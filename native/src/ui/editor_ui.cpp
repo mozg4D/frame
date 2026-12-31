@@ -61,8 +61,8 @@ void EditorUi::resetForNewScene() {
     textEditMode_        = TextEditMode::None;
     textEditEntity_      = EntityId::invalid();
     textEditBuffer_.clear();
-    textEditCaret_       = 0;
-    textEditSelectAll_   = false;
+    textField_ = {}; textPointer_ = false; textHistory_.clear(); textBefore_.clear();
+    nameTipDue_=-1; nameTipText_.clear(); nameTipOwner_=EntityId::invalid(); nameTipMaterial_=kInvalidU32;
     browserDragging_     = false;
     browserDragEntity_   = EntityId::invalid();
     browserDragRoots_.clear();
@@ -146,8 +146,8 @@ void EditorUi::beginRenameSelectedEntity(const SceneStore& scene) {
     textEditMode_      = TextEditMode::RenameEntity;
     textEditEntity_    = sel;
     textEditBuffer_    = scene.names()[scene.toDense(sel)];
-    textEditCaret_     = textEditBuffer_.size();
-    textEditSelectAll_ = true;
+    textHistory_.clear();
+    textField_ = {0,textEditBuffer_.size(),false,true};
 }
 
 bool EditorUi::takeUvBeforeSnapshot(CanonicalMesh& outBefore) {

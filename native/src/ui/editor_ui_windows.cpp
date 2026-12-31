@@ -296,7 +296,7 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
 
 EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
                                                      UiRenderer& uiRenderer,
-                                                     YogaUiContext& yoga,
+                                                     UiContext& uiTree,
                                                      const gpu::WindowInputState& input,
                                                      u32 viewW,
                                                      u32 viewH,
@@ -334,7 +334,7 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
                             input.rightClicked || input.leftDoubleClicked;
     const f32 stMouseX = stCanHover ? input.mouseX : -1.0e6f;
     const f32 stMouseY = stCanHover ? input.mouseY : -1.0e6f;
-    yoga.beginLayout(uiRenderer, viewW, viewH, sc, stMouseX, stMouseY,
+    uiTree.beginLayout(uiRenderer, viewW, viewH, sc, stMouseX, stMouseY,
                      input.leftClicked, input.leftJustPressed, input.leftDoubleClicked, input.rightClicked);
 
     BoxStyle root{};
@@ -348,7 +348,7 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
     if (kind == StandaloneToolKind::SceneControl) root.bgColor = packRgba8(0x20, 0x20, 0x20, 255);
     else if (kind == StandaloneToolKind::Help)    root.bgColor = packRgba8(0x1D, 0x1D, 0x1D, 255);
     else if (kind == StandaloneToolKind::Doc)     root.bgColor = packRgba8(0x1B, 0x1B, 0x1B, 255);
-    yoga.beginBox(root);
+    uiTree.beginBox(root);
 
     u32 uvCanvasNode = 0;
 
@@ -358,7 +358,7 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
         body.dir = FlexDir::Column; body.flexGrow = 1.0f; body.padX = 16.0f; body.padY = 14.0f; body.clipChildren = true;
         body.bgColor = packRgba8(0x1B, 0x1B, 0x1B, 255);
         body.borderWidth = 0.0f; body.radiusDip = 0.0f; body.interactive = true;
-        yoga.beginBox(body, kActDocBodyClick);
+        uiTree.beginBox(body, kActDocBodyClick);
         const std::string& dtxt = scene.documentation().text();
         std::string show = dtxt.empty() ? std::string("|") : withCaretMarker(dtxt, docCaret_);
         const size_t colsPerLine = static_cast<size_t>(std::max(16, static_cast<int>((W / sc - 32.0f) / 8.4f)));
@@ -385,39 +385,39 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
         const int maxScrollL = std::max(0, static_cast<int>(wrappedLines.size()) - visLines);
         docScrollLine_ = std::clamp(docScrollLine_, 0, maxScrollL);
         for (int li = docScrollLine_; li < std::min<int>(static_cast<int>(wrappedLines.size()), docScrollLine_ + visLines); ++li) {
-            yoga.addText(wrappedLines[static_cast<size_t>(li)].empty() ? " " : wrappedLines[static_cast<size_t>(li)],
+            uiTree.addText(wrappedLines[static_cast<size_t>(li)].empty() ? " " : wrappedLines[static_cast<size_t>(li)],
                          FontKind::Mono, 14.0f, palette::kTextEdit);
         }
-        yoga.endBox();
+        uiTree.endBox();
     } else if (kind == StandaloneToolKind::UvEditor) {
         BoxStyle cv{}; cv.flexGrow = 1.0f; cv.bgColor = packRgba8(0x19, 0x1B, 0x1F, 255); cv.interactive = true;
-        uvCanvasNode = yoga.beginBox(cv);
-        yoga.endBox();
+        uvCanvasNode = uiTree.beginBox(cv);
+        uiTree.endBox();
     } else if (kind == StandaloneToolKind::SceneControl) {
         bool hasActiveWidgets = false;
         u32 wIdx = 0;
         for (const auto& prog : scene.programs().all()) {
             if (!prog.enabled || prog.widgets.empty()) continue;
             hasActiveWidgets = true;
-            yoga.addText(truncStr(prog.title, 40), FontKind::Mono, 14.0f, palette::kTabTopLine);
+            uiTree.addText(truncStr(prog.title, 40), FontKind::Mono, 14.0f, palette::kTabTopLine);
             for (const auto& w : prog.widgets) {
                 if (wIdx >= 32u) break;
                 const u32 baseAct = kActProgWidgetBase + wIdx * 3u;
                 BoxStyle wr{}; wr.dir = FlexDir::Row; wr.align = Align::Center; wr.justify = Justify::SpaceBetween; wr.heightDip = 20.0f;
-                yoga.beginBox(wr);
-                yoga.addText(truncStr(w.label, 22), FontKind::Mono, 14.0f, palette::kTextEdit);
+                uiTree.beginBox(wr);
+                uiTree.addText(truncStr(w.label, 22), FontKind::Mono, 14.0f, palette::kTextEdit);
                 if (w.kind == "slider") {
-                    BoxStyle sg{}; sg.dir = FlexDir::Row; sg.align = Align::Center; sg.gap = 3.0f; yoga.beginBox(sg);
-                    yoga.addButton("-", baseAct + 0u, false, 14.0f, 4, 1.0f);
-                    yoga.addText(fmtCompact(w.value, 2), FontKind::Mono, 14.0f, palette::kAxisY);
-                    yoga.addButton("+", baseAct + 2u, false, 14.0f, 4, 1.0f);
-                    yoga.endBox();
+                    BoxStyle sg{}; sg.dir = FlexDir::Row; sg.align = Align::Center; sg.gap = 3.0f; uiTree.beginBox(sg);
+                    uiTree.addButton("-", baseAct + 0u, false, 14.0f, 4, 1.0f);
+                    uiTree.addText(fmtCompact(w.value, 2), FontKind::Mono, 14.0f, palette::kAxisY);
+                    uiTree.addButton("+", baseAct + 2u, false, 14.0f, 4, 1.0f);
+                    uiTree.endBox();
                 } else if (w.kind == "toggle") {
-                    yoga.addButton(w.boolVal ? "ON" : "OFF", baseAct + 1u, w.boolVal, 14.0f, 5, 1.5f);
+                    uiTree.addButton(w.boolVal ? "ON" : "OFF", baseAct + 1u, w.boolVal, 14.0f, 5, 1.5f);
                 } else {
-                    yoga.addButton("Run", baseAct + 1u, false, 14.0f, 5, 1.5f);
+                    uiTree.addButton("Run", baseAct + 1u, false, 14.0f, 5, 1.5f);
                 }
-                yoga.endBox();
+                uiTree.endBox();
                 ++wIdx;
             }
         }
@@ -426,33 +426,33 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
             for (const auto& ln : wrapWords(
                      "Scene Control runs AI-written code that can extend any part of Frame: add interfaces, tools, custom objects and behavior. Tell your AI assistant what you want and ask it to use Scene Control.",
                      cols)) {
-                yoga.addText(ln, FontKind::Mono, 14.0f, palette::kTextDim);
+                uiTree.addText(ln, FontKind::Mono, 14.0f, palette::kTextDim);
             }
         }
     } else {
         const size_t cols = static_cast<size_t>(std::max(30, static_cast<int>((W / sc - 24.0f) / 8.2f)));
-        yoga.addText("For people", FontKind::Mono, 14.0f, palette::kTextEdit);
+        uiTree.addText("For people", FontKind::Mono, 14.0f, palette::kTextEdit);
         for (const auto& ln : wrapWords(
                  "Unsure how to use a tool? Ask AI. Try asking your AI assistant, \"Help me model a phone stand in the Frame window I have open.\" If you've already started a model, save it and tell your AI assistant where to find it.",
                  cols)) {
-            yoga.addText(ln, FontKind::Mono, 14.0f, palette::kTextDim);
+            uiTree.addText(ln, FontKind::Mono, 14.0f, palette::kTextDim);
         }
-        BoxStyle gap{}; gap.heightDip = 8.0f; yoga.beginBox(gap); yoga.endBox();
-        yoga.addText("For AI assistants", FontKind::Mono, 14.0f, palette::kTextEdit);
+        BoxStyle gap{}; gap.heightDip = 8.0f; uiTree.beginBox(gap); uiTree.endBox();
+        uiTree.addText("For AI assistants", FontKind::Mono, 14.0f, palette::kTextEdit);
         for (const auto& ln : wrapWords(
                  "Start with app.describe and scene.inspect. Give each parallel task its own project file (.hash) and link parts with Instance -> File. Save to share progress. Use scene.file.wait for updates. On conflict, keep the draft and review scene.file.changes.",
                  cols)) {
-            yoga.addText(ln, FontKind::Mono, 14.0f, palette::kTextDim);
+            uiTree.addText(ln, FontKind::Mono, 14.0f, palette::kTextDim);
         }
     }
 
-    yoga.endBox();
-    yoga.endLayoutAndEmit();
-    const u32 actClicked = yoga.clickedAction();
+    uiTree.endBox();
+    uiTree.endLayoutAndEmit();
+    const u32 actClicked = uiTree.clickedAction();
 
     // Draw interactive UV canvas when detached UV window is active (ZERO text inside canvas, exact HTML parity!)
     if (kind == StandaloneToolKind::UvEditor && uvCanvasNode) {
-        const Vec4f ur = yoga.nodeRectPx(uvCanvasNode);
+        const Vec4f ur = uiTree.nodeRectPx(uvCanvasNode);
         const f32 uw = std::max(ur.z - ur.x, 1.0f);
         const f32 uh = std::max(ur.w - ur.y, 1.0f);
         const f32 baseScale = std::min(uw, uh) * 0.86f;
@@ -611,7 +611,7 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
         }
         desiredStandaloneCursor_ = uvPanning_ ? gpu::CursorKind::SizeAll : gpu::CursorKind::Hand;
     } else {
-        const u32 stHov = yoga.hoveredAction();
+        const u32 stHov = uiTree.hoveredAction();
         desiredStandaloneCursor_ = (kind == StandaloneToolKind::Doc && editingDoc_) ? gpu::CursorKind::IBeam
                                  : (stHov != 0u) ? gpu::CursorKind::Hand
                                  : gpu::CursorKind::Arrow;
@@ -664,7 +664,7 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
     }
 
     if (kind != StandaloneToolKind::UvEditor) {
-        const u32 hovAct = yoga.hoveredAction();
+        const u32 hovAct = uiTree.hoveredAction();
         if (kind == StandaloneToolKind::Doc && editingDoc_) {
             desiredStandaloneCursor_ = gpu::CursorKind::IBeam;
         } else if (hovAct != 0u) {

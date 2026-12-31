@@ -1,3 +1,4 @@
+#include "geometry/ui_tooltip.hpp"
 #include "editor/animation_edit.hpp"
 #include "editor_ui_internal.hpp"
 #include "render/sample_count.hpp"
@@ -26,7 +27,7 @@ f64 authoredValue(const AnimationTrack& track, f64 value) {
 // =============================================================================
 
 EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
-                                        YogaUiContext& yoga,
+                                        UiContext& uiTree,
                                         const gpu::WindowInputState& input,
                                         u32 viewW,
                                         u32 viewH,
@@ -64,15 +65,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     // Clamp effective treeHeightDip_ non-destructively (preserving preferredTreeHeightDip_ across resizes)
     // and adapt #panels min-height on very short / high-DPI windows so #hud never overflows off-screen.
     const f32 fixedBarsDip   = 32.0f + 36.0f + 32.0f + 32.0f + 32.0f + 30.0f + 20.0f + 78.0f;
-    const f32 availFlexDip   = std::max(48.0f, (H / sc) - fixedBarsDip);
-    const f32 panelsMinDip   = std::clamp(availFlexDip - 40.0f, 24.0f, 100.0f);
-    const f32 minTreeDip     = std::min(40.0f, std::max(24.0f, availFlexDip - panelsMinDip));
-    const f32 maxTreeDip     = std::max(minTreeDip, availFlexDip - panelsMinDip);
-    if (!treeResizing_) {
-        treeHeightDip_ = std::clamp(preferredTreeHeightDip_, minTreeDip, maxTreeDip);
-    } else {
-        treeHeightDip_ = std::clamp(treeHeightDip_, minTreeDip, maxTreeDip);
-    }
+    const auto split = sidebarLimits(H / sc, fixedBarsDip);
+    const f32 panelsMinDip = split.manager, minTreeDip = split.minimum, maxTreeDip = split.maximum;
+    treeHeightDip_ = split.tree(treeResizing_ ? treeHeightDip_ : preferredTreeHeightDip_);
     if (showCurves_ && !curvesHeightInited_) {
         curvesHeightDip_    = (preferredCurvesHeightDip_ > 0.0f) ? preferredCurvesHeightDip_ : std::max(120.0f, (H / sc) * 0.5f);
         curvesHeightInited_ = true;
@@ -606,26 +601,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 !trimmed.empty() && trimmed != scene.materials()[targetMat].name) {
                 scene.renameMaterialWithUndo(targetMat, trimmed);
             }
-        } else if (textEditMode_ == TextEditMode::ParamSplineText && textEditEntity_.isValid() && scene.isAlive(textEditEntity_)) {
-            std::vector<EntityId> targets = selectedSameTypeEntities(scene);
-            if (targets.empty()) targets.push_back(textEditEntity_);
-            if (targets.size() > 1u) {
-                auto beforeSnaps = scene.beginAttributes(targets);
-                for (EntityId tgt : targets) {
-                    if (const auto* ps = scene.paramSplineDesc(tgt)) {
-                        parametric::ParamSplineDesc next = *ps;
-                        next.text = textEditBuffer_;
-                        scene.setParamSplineDesc(tgt, next, false);
-                    }
-                }
-                scene.finishAttributes(beforeSnaps, "Edit Text");
-            } else if (const auto* ps = scene.paramSplineDesc(textEditEntity_)) {
-                if (ps->text != textEditBuffer_) {
-                    parametric::ParamSplineDesc next = *ps;
-                    next.text = textEditBuffer_;
-                    scene.setParamSplineDesc(textEditEntity_, next, true);
-                }
-            }
+        } else if (textEditMode_ == TextEditMode::ParamSplineText) {
+            scene.finishAttributes(textBefore_,"Edit Text");
         } else if (textEditMode_ == TextEditMode::RenameMorphPose && textEditEntity_.isValid() && scene.isAlive(textEditEntity_)) {
             const std::string trimmed = trimWs(textEditBuffer_);
             if (auto* mt = scene.morphTag(textEditEntity_); mt && renameMorphPoseIdx_ < mt->poses.size() &&
@@ -664,8 +641,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         renameMatIdx_      = kInvalidU32;
         renameMorphPoseIdx_ = kInvalidU32;
         textEditBuffer_.clear();
-        textEditCaret_     = 0;
-        textEditSelectAll_ = false;
+        textField_ = {};
+        textHistory_.clear();
+        textPointer_ = false;
     };
 
     // -------------------------------------------------------------------------
@@ -676,93 +654,99 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     }
 
     if (textEditMode_ != TextEditMode::None) {
-        textEditCaret_ = std::min(textEditCaret_, textEditBuffer_.size());
-        const bool teCtrl = input.keyPressedCtrl || input.ctrlDown;
-        const bool isMultiline = (textEditMode_ == TextEditMode::ParamSplineText);
-        const size_t maxBytes  = isMultiline ? 16384u : 4096u;
-        if (input.keyPressed == VK_ESCAPE) {
-            textEditMode_       = TextEditMode::None;
-            textEditEntity_     = EntityId::invalid();
-            renameMatIdx_       = kInvalidU32;
-            renameMorphPoseIdx_ = kInvalidU32;
-            textEditBuffer_.clear();
-            textEditCaret_      = 0;
-            textEditSelectAll_  = false;
-        } else if (input.keyPressed == VK_RETURN) {
-            if (isMultiline && !teCtrl) {
-                if (textEditSelectAll_) { textEditBuffer_.clear(); textEditCaret_ = 0; textEditSelectAll_ = false; }
-                if (textEditBuffer_.size() + 1u <= maxBytes) {
-                    textEditBuffer_.insert(textEditCaret_, 1, '\n');
-                    ++textEditCaret_;
-                }
-            } else {
-                commitActiveTextEdit();
+        auto& field=textField_;
+        auto& buffer=textEditBuffer_;
+        field.focused=true;
+        field.multiline=textEditMode_==TextEditMode::ParamSplineText;
+        const bool ctrl=input.keyPressedCtrl || input.ctrlDown;
+        const bool shift=input.shiftDown;
+        const auto key=input.keyPressed;
+        field.anchor=std::min(field.anchor,buffer.size());
+        field.caret=std::min(field.caret,buffer.size());
+        const size_t a=std::min(field.anchor,field.caret), b=std::max(field.anchor,field.caret);
+        auto move=[&](size_t pos) {
+            field.caret=pos;
+            if (!shift) field.anchor=pos;
+        };
+        bool modified=false;
+        auto insert=[&](std::string_view text) {
+            const size_t limit=field.multiline ? 16384u : 4096u;
+            const size_t available=limit-std::min(limit,buffer.size()-(b-a));
+            std::string clean;
+            for (size_t i=0;i<text.size();) {
+                const size_t start=i;
+                const auto cp=spline_font::nextUtf8(text,i);
+                if (cp==127 || (cp<32 && !(cp=='\n' && field.multiline))) continue;
+                if (clean.size()+i-start>available) break;
+                clean.append(text.substr(start,i-start));
             }
-        } else if (teCtrl && input.keyPressed == 'A') {
-            textEditSelectAll_ = true;
-            textEditCaret_     = textEditBuffer_.size();
-        } else if (teCtrl && input.keyPressed == 'C') {
-            gpu::Win32Window::copyTextToClipboard(nullptr, textEditBuffer_);
-        } else if (teCtrl && input.keyPressed == 'V') {
+            if (clean.empty()) return;
+            modified=textHistory_.change(buffer,field.anchor,field.caret,a,b,clean);
+        };
+        auto erase=[&](size_t first,size_t last){
+            modified=textHistory_.change(buffer,field.anchor,field.caret,first,last,{});
+        };
+        if (key==VK_ESCAPE) {
+            textEditMode_=TextEditMode::None;
+            textEditEntity_=EntityId::invalid();
+            renameMatIdx_=renameMorphPoseIdx_=kInvalidU32;
+            scene.finishAttributes(textBefore_);
+            textHistory_.clear();
+            buffer.clear();field={};textPointer_=false;
+        } else if (ctrl && (key=='Z'||key=='Y')) {
+            modified=textHistory_.replay(buffer,field.anchor,field.caret,key=='Y'||shift);
+        } else if (key==VK_RETURN) {
+            if (field.multiline && !ctrl) insert("\n");
+            else commitActiveTextEdit();
+        } else if (ctrl && key=='A') {
+            field.anchor=0; field.caret=buffer.size();
+        } else if (ctrl && (key=='C'||key=='X')) {
+            if (a!=b) {
+                if (gpu::Win32Window::copyTextToClipboard(nullptr,buffer.substr(a,b-a)) && key=='X') erase(a,b);
+            }
+        } else if (ctrl && key=='V') {
             std::string clip;
-            if (gpu::Win32Window::readTextFromClipboard(nullptr, clip) && !clip.empty()) {
-                std::string clean;
-                for (u8 b : clip) {
-                    if (b == '\r') continue;
-                    if (b == '\n' && !isMultiline) continue;
-                    if (b >= 32u || b >= 0x80u || (b == '\n' && isMultiline)) clean.push_back(static_cast<char>(b));
-                }
-                if (!clean.empty()) {
-                    if (textEditSelectAll_) { textEditBuffer_.clear(); textEditCaret_ = 0; textEditSelectAll_ = false; }
-                    if (textEditBuffer_.size() + clean.size() > maxBytes) {
-                        clean.resize(maxBytes - std::min(maxBytes, textEditBuffer_.size()));
-                    }
-                    textEditBuffer_.insert(textEditCaret_, clean);
-                    textEditCaret_ += clean.size();
-                }
+            if (gpu::Win32Window::readTextFromClipboard(nullptr,clip)) insert(clip);
+        } else if (key==VK_LEFT) {
+            move(!shift && a!=b ? a : utf8PrevChar(buffer,field.caret));
+        } else if (key==VK_RIGHT) {
+            move(!shift && a!=b ? b : utf8NextChar(buffer,field.caret));
+        } else if (key==VK_HOME) {
+            const size_t pos=ctrl || !field.caret ? std::string::npos : buffer.rfind('\n',field.caret-1);
+            move(pos==std::string::npos ? 0 : pos+1);
+        } else if (key==VK_END) {
+            move(ctrl ? buffer.size() : std::min(buffer.size(),buffer.find('\n',field.caret)));
+        } else if ((key==VK_UP || key==VK_DOWN) && field.multiline) {
+            auto probe=field;
+            probe.pointer={field.cursor.x,field.cursor.y+(key==VK_DOWN?1.5f:-.5f)*GlyphAtlas::lineHeightPx(14.f*sc)};
+            const auto r=lastTextEditRect_;
+            const auto pad=std::round(4.f*sc);
+            drawField(uiRenderer.textAtlas(),[](GpuUiQuad){},probe,{r.x+pad*.5f,r.y+pad,r.z-pad*.5f,r.w-pad},r,buffer,0,14.f*sc);
+            move(probe.hit);
+        } else if (key==VK_BACK) {
+            erase(a==b ? utf8PrevChar(buffer,a) : a,b);
+        } else if (key==VK_DELETE) {
+            erase(a,a==b ? utf8NextChar(buffer,b) : b);
+        } else if (!input.textInput.empty()) {
+            insert(input.textInput);
+        }
+        if (modified && field.multiline && scene.isAlive(textEditEntity_)) {
+            // Capture the target list once. A selection change during typing
+            // cannot redirect an outstanding edit to another Text object.
+            if (textBefore_.empty()) {
+                auto targets=selectedSameTypeEntities(scene);
+                if (std::find(targets.begin(),targets.end(),textEditEntity_)==targets.end())
+                    targets={textEditEntity_};
+                textBefore_=scene.beginAttributes(targets);
             }
-        } else if (input.keyPressed == VK_LEFT) {
-            textEditSelectAll_ = false;
-            textEditCaret_ = utf8PrevChar(textEditBuffer_, textEditCaret_);
-        } else if (input.keyPressed == VK_RIGHT) {
-            textEditSelectAll_ = false;
-            textEditCaret_ = utf8NextChar(textEditBuffer_, textEditCaret_);
-        } else if (input.keyPressed == VK_HOME) {
-            textEditSelectAll_ = false;
-            textEditCaret_ = 0;
-        } else if (input.keyPressed == VK_END) {
-            textEditSelectAll_ = false;
-            textEditCaret_ = textEditBuffer_.size();
-        } else if (input.keyPressed == VK_BACK) {
-            if (textEditSelectAll_) {
-                textEditBuffer_.clear();
-                textEditCaret_     = 0;
-                textEditSelectAll_ = false;
-            } else if (textEditCaret_ > 0) {
-                const size_t prev = utf8PrevChar(textEditBuffer_, textEditCaret_);
-                textEditBuffer_.erase(prev, textEditCaret_ - prev);
-                textEditCaret_ = prev;
-            }
-        } else if (input.keyPressed == VK_DELETE) {
-            if (textEditSelectAll_) {
-                textEditBuffer_.clear();
-                textEditCaret_     = 0;
-                textEditSelectAll_ = false;
-            } else if (textEditCaret_ < textEditBuffer_.size()) {
-                const size_t nxt = utf8NextChar(textEditBuffer_, textEditCaret_);
-                textEditBuffer_.erase(textEditCaret_, nxt - textEditCaret_);
-            }
-        } else if (!input.textInput.empty() && !input.ctrlDown) {
-            std::string add;
-            for (u8 b : input.textInput) {
-                if (b >= 32u || b >= 0x80u) add.push_back(static_cast<char>(b));
-            }
-            if (!add.empty()) {
-                if (textEditSelectAll_) { textEditBuffer_.clear(); textEditCaret_ = 0; textEditSelectAll_ = false; }
-                if (textEditBuffer_.size() + add.size() <= maxBytes) {
-                    textEditBuffer_.insert(textEditCaret_, add);
-                    textEditCaret_ += add.size();
-                }
+            for (const auto& before:textBefore_) {
+                if (before.params.field!=EntityMetaField::ParamSplineDesc) continue;
+                const auto id=scene.findByGuid(before.params.entityGuid);
+                if (!scene.isAlive(id)) continue;
+                const auto* ps=scene.paramSplineDesc(id);
+                if (!ps || ps->shape!=SplineShapeType::Text || ps->text==buffer) continue;
+                auto desc=*ps;desc.text=buffer;
+                scene.setParamSplineDesc(id,desc,false);
             }
         }
     }
@@ -1550,13 +1534,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     }
 
     // -------------------------------------------------------------------------
-    // 3. Build Yoga Flexbox Layout Tree (exact HTML #app = #frame-views + #panel)
+    // 3. Build Frame Flexbox Layout Tree (exact HTML #app = #frame-views + #panel)
     // -------------------------------------------------------------------------
     const bool uiCanHover = input.mouseInside || input.leftJustPressed || input.leftClicked ||
                             input.rightClicked || input.leftDoubleClicked;
     const f32 uiMouseX = uiCanHover ? input.mouseX : -1.0e6f;
     const f32 uiMouseY = uiCanHover ? input.mouseY : -1.0e6f;
-    yoga.beginLayout(uiRenderer, viewW, viewH, sc, uiMouseX, uiMouseY,
+    uiTree.beginLayout(uiRenderer, viewW, viewH, sc, uiMouseX, uiMouseY,
                      input.leftClicked, input.leftJustPressed, input.leftDoubleClicked, input.rightClicked);
 
     // Viewport pane open-window 16x16 buttons (.frame-view-open top-right of each visible pane!)
@@ -1579,8 +1563,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             ob.icon                = IconId::ViewOpen;
             ob.iconTint            = packRgba8(0x77, 0x77, 0x77, 255);
             ob.hoverIconTint       = packRgba8(0xAA, 0xAA, 0xAA, 255);
-            yoga.beginBox(ob, kActPaneOpenBase + idx);
-            yoga.endBox();
+            uiTree.beginBox(ob, kActPaneOpenBase + idx);
+            uiTree.endBox();
         }
     }
 
@@ -1638,14 +1622,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         u32 rowOff = 0;
         u32 nid    = 0;
     };
-    std::vector<std::pair<u32, u32>> visibleRowNodes;     // (rowOffset, yogaNodeIdx)
+    std::vector<std::pair<u32, u32>> visibleRowNodes;     // (rowOffset, layoutNodeIdx)
     std::vector<std::pair<u32, u32>> visibleRowNameNodes; // (rowOffset, nameBoxNodeIdx)
     std::vector<VisibleMatTag> rowMatTagNodes;
     std::vector<VisibleTagBox> rowTagBoxNodes;
-    std::vector<std::pair<u32, u32>> matCardSphereNodes; // (matIdx, yogaNodeIdx)
+    std::vector<std::pair<u32, u32>> matCardSphereNodes; // (matIdx, layoutNodeIdx)
     std::vector<std::pair<u32, u32>> matCardBoxNodes;    // (matIdx, cardNodeIdx)
     std::vector<std::pair<u32, u32>> matCardNameNodes;   // (matIdx, nameNodeIdx)
-    std::vector<std::pair<std::filesystem::path, u32>> texLibNodes; // (path, yogaNodeIdx)
+    std::vector<std::pair<std::filesystem::path, u32>> texLibNodes; // (path, layoutNodeIdx)
     std::vector<u32> sceneTexAssetIndices;
 
     // -------------------------------------------------------------------------
@@ -1662,7 +1646,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         row.justify     = Justify::SpaceBetween;
         row.heightDip   = 20.0f;
         row.flexShrink  = 0.0f;
-        yoga.beginBox(row);
+        uiTree.beginBox(row);
         {
             BoxStyle lb{};
             lb.dir         = FlexDir::Row;
@@ -1671,9 +1655,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             lb.heightDip   = 20.0f;
             lb.interactive = true;
             lb.blocksViewportInput = true;
-            yoga.beginBox(lb, labelActionOverride != 0u ? labelActionOverride : (kActNumScrubBase + fieldId));
-            yoga.addText(label, FontKind::Mono, 14.0f, effLabCol);
-            yoga.endBox();
+            uiTree.beginBox(lb, labelActionOverride != 0u ? labelActionOverride : (kActNumScrubBase + fieldId));
+            uiTree.addText(label, FontKind::Mono, 14.0f, effLabCol);
+            uiTree.endBox();
 
             const bool editing = (editFieldId_ == fieldId);
             const bool mixed   = !editing && isAttrFieldMixed(scene, fieldId, state);
@@ -1692,18 +1676,18 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             inp.borderWidth = editing ? 1.0f : 0.0f;
             inp.interactive = true;
             inp.blocksViewportInput = true;
-            const u32 nId = yoga.beginBox(inp, kActNumEditBase + fieldId);
+            const u32 nId = uiTree.beginBox(inp, kActNumEditBase + fieldId);
             if (editing) activeNumEditNode = nId;
             if (showMultPlaceholder) {
-                yoga.addText("multiple", FontKind::Mono, 14.0f, palette::kTextDim);
+                uiTree.addText("multiple", FontKind::Mono, 14.0f, palette::kTextDim);
             } else {
-                yoga.addText(editing ? editBuffer_ : fmtFieldDisplay(fieldId, val, decimals),
+                uiTree.addText(editing ? editBuffer_ : fmtFieldDisplay(fieldId, val, decimals),
                              FontKind::Mono, 14.0f,
                              editing ? packRgba8(255, 255, 255, 255) : effValCol);
             }
-            yoga.endBox();
+            uiTree.endBox();
         }
-        yoga.endBox();
+        uiTree.endBox();
     };
 
     auto emitTripleNumRow = [&](const char* label, u32 f0, f64 v0, u32 f1, f64 v1, u32 f2, f64 v2, int dec = 1) {
@@ -1722,7 +1706,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         row.justify    = Justify::SpaceBetween;
         row.heightDip  = 20.0f;
         row.flexShrink = 0.0f;
-        yoga.beginBox(row);
+        uiTree.beginBox(row);
         {
             BoxStyle lb{};
             lb.dir         = FlexDir::Row;
@@ -1731,15 +1715,15 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             lb.heightDip   = 20.0f;
             lb.interactive = true;
             lb.blocksViewportInput = true;
-            yoga.beginBox(lb, kActNumScrubBase + f0);
-            yoga.addText(label, FontKind::Mono, 14.0f, anyKeyed ? palette::kAnimKeyed : (anyTracked ? palette::kAnimTrack : palette::kTextDim));
-            yoga.endBox();
+            uiTree.beginBox(lb, kActNumScrubBase + f0);
+            uiTree.addText(label, FontKind::Mono, 14.0f, anyKeyed ? palette::kAnimKeyed : (anyTracked ? palette::kAnimTrack : palette::kTextDim));
+            uiTree.endBox();
         }
         BoxStyle ctrls{};
         ctrls.dir   = FlexDir::Row;
         ctrls.align = Align::Center;
         ctrls.gap   = 2.0f;
-        yoga.beginBox(ctrls);
+        uiTree.beginBox(ctrls);
         for (int i = 0; i < 3; ++i) {
             const bool ed    = (editFieldId_ == fids[i]);
             const bool mixed = !ed && isAttrFieldMixed(scene, fids[i], state);
@@ -1759,18 +1743,18 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             inp.borderWidth = ed ? 1.0f : 0.0f;
             inp.interactive = true;
             inp.blocksViewportInput = true;
-            const u32 nId = yoga.beginBox(inp, kActNumEditBase + fids[i]);
+            const u32 nId = uiTree.beginBox(inp, kActNumEditBase + fids[i]);
             if (ed) activeNumEditNode = nId;
             if (showMult) {
-                yoga.addText("multiple", FontKind::Mono, 14.0f, palette::kTextDim);
+                uiTree.addText("multiple", FontKind::Mono, 14.0f, palette::kTextDim);
             } else {
-                yoga.addText(ed ? editBuffer_ : fmtFieldDisplay(fids[i], vals[i], dec), FontKind::Mono, 14.0f,
+                uiTree.addText(ed ? editBuffer_ : fmtFieldDisplay(fids[i], vals[i], dec), FontKind::Mono, 14.0f,
                              ed ? packRgba8(255, 255, 255, 255) : vCol);
             }
-            yoga.endBox();
+            uiTree.endBox();
         }
-        yoga.endBox();
-        yoga.endBox();
+        uiTree.endBox();
+        uiTree.endBox();
     };
 
     // -------------------------------------------------------------------------
@@ -1785,7 +1769,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         panel.heightPct           = 100.0f;
         panel.bgColor             = palette::kBgDark; // #101010
         panel.blocksViewportInput = true;
-        yoga.beginBox(panel);
+        uiTree.beginBox(panel);
 
         // === 4.1 #filebar (8 x 32x32 icons matching index.html line 22944!) ===
         {
@@ -1794,13 +1778,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             fb.align      = Align::Center;
             fb.heightDip  = 32.0f;
             fb.flexShrink = 0.0f;
-            yoga.beginBox(fb);
-            yoga.addIconButton(IconId::NewFile,  kActBaseHost + static_cast<u32>(EditorHostEvent::NewScene), false, 32, 32, 6);
-            openBtnNode = yoga.addIconButton(IconId::Open,     kActFileOpenMenu, false, 32, 32, 6);
-            saveBtnNode = yoga.addIconButton(IconId::Save,     kActFileSaveMenu, false, 32, 32, 6);
-            yoga.addIconButton(IconId::Download, kActBaseHost + static_cast<u32>(EditorHostEvent::ExportScene), false, 32, 32, 6);
-            yoga.addIconButton(IconId::Share,    kActBaseHost + static_cast<u32>(EditorHostEvent::ShareScene), false, 32, 32, 6);
-            yoga.addIconButton(IconId::Control,  kActToggleControl, state.sceneControlWindowOpen, 32, 32, 6);
+            uiTree.beginBox(fb);
+            uiTree.addIconButton(IconId::NewFile,  kActBaseHost + static_cast<u32>(EditorHostEvent::NewScene), false, 32, 32, 6);
+            openBtnNode = uiTree.addIconButton(IconId::Open,     kActFileOpenMenu, false, 32, 32, 6);
+            saveBtnNode = uiTree.addIconButton(IconId::Save,     kActFileSaveMenu, false, 32, 32, 6);
+            uiTree.addIconButton(IconId::Download, kActBaseHost + static_cast<u32>(EditorHostEvent::ExportScene), false, 32, 32, 6);
+            uiTree.addIconButton(IconId::Share,    kActBaseHost + static_cast<u32>(EditorHostEvent::ShareScene), false, 32, 32, 6);
+            uiTree.addIconButton(IconId::Control,  kActToggleControl, state.sceneControlWindowOpen, 32, 32, 6);
             // #btnDocs ("Doc" text button, 32x32)
             {
                 const bool docOn = state.docWindowOpen || showDoc_;
@@ -1818,13 +1802,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 db.borderWidth = docOn ? 1.0f : 0.0f;
                 db.interactive = true;
                 db.blocksViewportInput = true;
-                yoga.beginBox(db, kActToggleDoc);
-                yoga.addText("Doc", FontKind::Mono, 14.0f, palette::kTextEdit);
-                yoga.endBox();
+                uiTree.beginBox(db, kActToggleDoc);
+                uiTree.addText("Doc", FontKind::Mono, 14.0f, palette::kTextEdit);
+                uiTree.endBox();
             }
-            yoga.addIconButton(treeAllFolded_ ? IconId::BrowserFolded : IconId::BrowserUnfolded,
+            uiTree.addIconButton(treeAllFolded_ ? IconId::BrowserFolded : IconId::BrowserUnfolded,
                                kActFoldAllTree, false, 32, 32, 6);
-            yoga.endBox();
+            uiTree.endBox();
         }
 
         // === 4.2 #obWrap (Virtualized Objects Browser, 17dip rows) ===
@@ -1836,11 +1820,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             ob.bgColor             = palette::kBgDark;
             ob.clipChildren        = true;
             ob.blocksViewportInput = true;
-            browserWrapNode = yoga.beginBox(ob);
+            browserWrapNode = uiTree.beginBox(ob);
 
             ensureTreeCache(scene);
             const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
-            constexpr f32 kRowHDip = 17.0f;
+            constexpr f32 kRowHDip = kObjectRowHeight;
             browserVisibleRows_ = std::max<u32>(1u, static_cast<u32>(std::floor(treeHeightDip_ / kRowHDip)));
             const f64 maxScroll = std::max(0.0, static_cast<f64>(totalRows) - static_cast<f64>(browserVisibleRows_));
             browserScrollRows_  = std::clamp(browserScrollRows_, 0.0, maxScroll);
@@ -1885,7 +1869,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 rs.borderWidth         = isMatDrop ? 1.0f : 0.0f;
                 rs.interactive         = true;
                 rs.blocksViewportInput = true;
-                const u32 rNode = yoga.beginBox(rs, kActRowSelectBase + r);
+                const u32 rNode = uiTree.beginBox(rs, kActRowSelectBase + r);
                 visibleRowNodes.emplace_back(r, rNode);
 
                 // Indent
@@ -1895,8 +1879,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     ind.widthDip   = static_cast<f32>(clampedIndent) * 14.0f;
                     ind.heightDip  = kRowHDip;
                     ind.flexShrink = 0.0f;
-                    yoga.beginBox(ind);
-                    yoga.endBox();
+                    uiTree.beginBox(ind);
+                    uiTree.endBox();
                 }
 
                 // 16x16 Fold button (or hole)
@@ -1911,13 +1895,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         fb.hasIcon      = true;
                         fb.icon         = expand ? IconId::TreeMinus : IconId::TreePlus;
                     }
-                    yoga.beginBox(fb, hasKids ? (kActRowFoldBase + r) : 0u);
-                    yoga.endBox();
+                    uiTree.beginBox(fb, hasKids ? (kActRowFoldBase + r) : 0u);
+                    uiTree.endBox();
                 }
 
                 // Gather tags for layout width calculation (HTML frameBrowserRowLayout parity!)
                 const bool renaming = (textEditMode_ == TextEditMode::RenameEntity && textEditEntity_ == eid);
-                std::string dispName = renaming ? withCaretMarker(textEditBuffer_, textEditCaret_) : names[slot];
+                std::string dispName = renaming ? textEditBuffer_ : names[slot];
                 if (!renaming && dispName.empty()) dispName = "Object_" + std::to_string(slot);
 
                 std::vector<u32> matChipIds;
@@ -1934,11 +1918,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                       (hasUvTag ? 1u : 0u) + (hasMorph ? 1u : 0u) +
                                       (hasCurv ? 1u : 0u) + (hasPhys ? 1u : 0u) + (hasQuadPatch ? 1u : 0u);
 
-                const f32 spaceDip  = std::max(0.0f, kSidebarWidthDip - static_cast<f32>(clampedIndent) * 14.0f - 48.0f);
-                const f32 nameNeed  = uiRenderer.textAtlas().measureUtf8(dispName, FontKind::Mono, 14.0f * sc).x / sc + 4.0f;
-                const f32 tagNeed   = static_cast<f32>(totalTags) * 17.0f;
-                const f32 tagWidth  = std::max(0.0f, std::min(tagNeed, spaceDip - std::min(nameNeed, std::max(56.0f, spaceDip * 0.4f))));
-                const f32 nameWidth = std::max(0.0f, spaceDip - tagWidth);
+                const f32 nameNeed = uiRenderer.textAtlas().measureUtf8(dispName, FontKind::Mono, 14.0f * sc).x / sc + 4.0f;
+                const auto columns = browserColumns(kSidebarWidthDip, indent, nameNeed, totalTags);
+                const f32 nameWidth = columns.nameWidth, tagWidth = columns.tagWidth;
 
                 // Name box (.ob-namebox: exact HTML nameWidth, clipped!)
                 {
@@ -1951,18 +1933,19 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     nb.padX         = 2.0f;
                     nb.clipChildren = true;
                     nb.bgColor      = renaming ? packRgba8(0x11, 0x11, 0x11, 255) : 0;
-                    const u32 nbNode = yoga.beginBox(nb);
+                    const u32 nbNode = uiTree.beginBox(nb);
                     visibleRowNameNodes.emplace_back(r, nbNode);
                     if (renaming) activeTextEditNode = nbNode;
                     const u32 nameCol = renaming ? packRgba8(255, 255, 255, 255) : entityPaletteColor(scene, slot);
-                    yoga.addText(std::move(dispName), FontKind::Mono, 14.0f, nameCol);
-                    yoga.endBox();
+                    if (renaming) uiTree.field(dispName,nameCol,&textField_);
+                    else uiTree.addText(std::move(dispName), FontKind::Mono, 14.0f, nameCol);
+                    uiTree.endBox();
                 }
 
                 // .ob-spacer
                 {
                     BoxStyle sp{}; sp.flexGrow = 1.0f; sp.minWidthDip = 0.0f;
-                    yoga.beginBox(sp); yoga.endBox();
+                    uiTree.beginBox(sp); uiTree.endBox();
                 }
 
                 // Right-aligned Tag Chips (.ob-tagbox: 16x16 each, margin-left 1px, #aaa inset hover, #fff selected)
@@ -1975,7 +1958,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     tbWrap.heightDip    = kRowHDip;
                     tbWrap.clipChildren = true;
                     tbWrap.flexShrink   = 0.0f;
-                    const u32 tbNode = yoga.beginBox(tbWrap);
+                    const u32 tbNode = uiTree.beginBox(tbWrap);
                     if (!matChipIds.empty()) rowTagBoxNodes.push_back({r, tbNode});
 
                     for (u32 ci = 0; ci < static_cast<u32>(matChipIds.size()); ++ci) {
@@ -1993,9 +1976,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         tg.hoverBorderColor = tSel ? packRgba8(255, 255, 255, 255) : packRgba8(0xAA, 0xAA, 0xAA, 255);
                         tg.hoverBorderWidth = 1.0f;
                         tg.interactive      = true;
-                        const u32 tn = yoga.beginBox(tg, kActRowTagMatBase + r * 32u + ci);
+                        const u32 tn = uiTree.beginBox(tg, kActRowTagMatBase + r * 32u + ci);
                         rowMatTagNodes.push_back({r, ci, matChipIds[ci], tn});
-                        yoga.endBox();
+                        uiTree.endBox();
                     }
                     if (hasUvTag) {
                         const bool tSel = (selectedTagKind_ == SelectedTagKind::Uv && selectedTagOwner_ == eid);
@@ -2014,9 +1997,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         tg.hoverBorderColor = tSel ? packRgba8(255, 255, 255, 255) : packRgba8(0xAA, 0xAA, 0xAA, 255);
                         tg.hoverBorderWidth = 1.0f;
                         tg.interactive      = true;
-                        yoga.beginBox(tg, kActRowTagUvBase + r);
-                        yoga.addText("UV", FontKind::Mono, 14.0f, palette::kTextEdit);
-                        yoga.endBox();
+                        uiTree.beginBox(tg, kActRowTagUvBase + r);
+                        uiTree.addText("UV", FontKind::Mono, 14.0f, palette::kTextEdit);
+                        uiTree.endBox();
                     }
                     if (hasMorph) {
                         const bool tSel = (selectedTagKind_ == SelectedTagKind::Morph && selectedTagOwner_ == eid);
@@ -2035,9 +2018,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         tg.hoverBorderColor = tSel ? packRgba8(255, 255, 255, 255) : packRgba8(0xAA, 0xAA, 0xAA, 255);
                         tg.hoverBorderWidth = 1.0f;
                         tg.interactive      = true;
-                        yoga.beginBox(tg, kActRowTagMorphBase + r);
-                        yoga.addText("M", FontKind::Mono, 14.0f, packRgba8(0xC7, 0xE3, 0xE8, 255));
-                        yoga.endBox();
+                        uiTree.beginBox(tg, kActRowTagMorphBase + r);
+                        uiTree.addText("M", FontKind::Mono, 14.0f, packRgba8(0xC7, 0xE3, 0xE8, 255));
+                        uiTree.endBox();
                     }
                     if (hasCurv) {
                         const bool tSel = (selectedTagKind_ == SelectedTagKind::Curvature && selectedTagOwner_ == eid);
@@ -2056,9 +2039,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         tg.hoverBorderColor = tSel ? packRgba8(255, 255, 255, 255) : packRgba8(0xAA, 0xAA, 0xAA, 255);
                         tg.hoverBorderWidth = 1.0f;
                         tg.interactive      = true;
-                        yoga.beginBox(tg, kActRowTagCurvBase + r);
-                        yoga.addText("C", FontKind::Mono, 14.0f, packRgba8(0xE8, 0xF2, 0xFA, 255));
-                        yoga.endBox();
+                        uiTree.beginBox(tg, kActRowTagCurvBase + r);
+                        uiTree.addText("C", FontKind::Mono, 14.0f, packRgba8(0xE8, 0xF2, 0xFA, 255));
+                        uiTree.endBox();
                     }
                     if (hasPhys) {
                         const bool tSel = (selectedTagKind_ == SelectedTagKind::Physics && selectedTagOwner_ == eid);
@@ -2077,9 +2060,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         tg.hoverBorderColor = tSel ? packRgba8(255, 255, 255, 255) : packRgba8(0xAA, 0xAA, 0xAA, 255);
                         tg.hoverBorderWidth = 1.0f;
                         tg.interactive      = true;
-                        yoga.beginBox(tg, kActRowTagPhysBase + r);
-                        yoga.addText("P", FontKind::Mono, 14.0f, packRgba8(0xC8, 0xF5, 0xD6, 255));
-                        yoga.endBox();
+                        uiTree.beginBox(tg, kActRowTagPhysBase + r);
+                        uiTree.addText("P", FontKind::Mono, 14.0f, packRgba8(0xC8, 0xF5, 0xD6, 255));
+                        uiTree.endBox();
                     }
                     if (hasQuadPatch) {
                         const bool tSel = (selectedTagKind_ == SelectedTagKind::QuadPatch && selectedTagOwner_ == eid);
@@ -2098,11 +2081,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         tg.hoverBorderColor = tSel ? packRgba8(255, 255, 255, 255) : packRgba8(0xAA, 0xAA, 0xAA, 255);
                         tg.hoverBorderWidth = 1.0f;
                         tg.interactive      = true;
-                        yoga.beginBox(tg, kActRowTagQuadPatchBase + r);
-                        yoga.addText("Q", FontKind::Mono, 14.0f, packRgba8(0xD6, 0xF4, 0xFA, 255));
-                        yoga.endBox();
+                        uiTree.beginBox(tg, kActRowTagQuadPatchBase + r);
+                        uiTree.addText("Q", FontKind::Mono, 14.0f, packRgba8(0xD6, 0xF4, 0xFA, 255));
+                        uiTree.endBox();
                     }
-                    yoga.endBox(); // .ob-tagbox
+                    uiTree.endBox(); // .ob-tagbox
                 }
 
                 // Right 32dip group: Show/Hide (16x16) + Enable/Disable (16x16)
@@ -2115,9 +2098,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     sh.interactive  = true;
                     sh.hasIcon      = true;
                     sh.icon         = isVis ? IconId::TreeShow : IconId::TreeHide;
-                    const u32 shNode = yoga.beginBox(sh, kActRowShowBase + r);
+                    const u32 shNode = uiTree.beginBox(sh, kActRowShowBase + r);
                     if (firstVisColNode == 0u) firstVisColNode = shNode;
-                    yoga.endBox();
+                    uiTree.endBox();
 
                     const bool hasEn = canEntityDisable(kinds[slot]);
                     BoxStyle en{};
@@ -2130,14 +2113,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         en.hasIcon      = true;
                         en.icon         = isEn ? IconId::TreeEnable : IconId::TreeDisable;
                     }
-                    const u32 enNode = yoga.beginBox(en, hasEn ? (kActRowEnableBase + r) : 0u);
+                    const u32 enNode = uiTree.beginBox(en, hasEn ? (kActRowEnableBase + r) : 0u);
                     if (firstEnColNode == 0u) firstEnColNode = enNode;
-                    yoga.endBox();
+                    uiTree.endBox();
                 }
 
-                yoga.endBox(); // row
+                uiTree.endBox(); // row
             }
-            yoga.endBox(); // #obWrap
+            uiTree.endBox(); // #obWrap
         }
 
         // === 4.3 #tabstrip (36dip tall, #000 bg, resizable divider + 6 tabs + right actions) ===
@@ -2150,13 +2133,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             ts.flexShrink          = 0.0f;
             ts.bgColor             = palette::kBgBlack; // #000000
             ts.blocksViewportInput = true;
-            tabstripNode = yoga.beginBox(ts);
+            tabstripNode = uiTree.beginBox(ts);
 
             // Left .tabgrp (5 x 32x32; Plugins tab temporarily hidden in native Frame.exe)
             if (activeTab_ == PanelTab::Plugins) activeTab_ = PanelTab::Attributes;
             BoxStyle tg{};
             tg.dir = FlexDir::Row;
-            yoga.beginBox(tg);
+            uiTree.beginBox(tg);
             constexpr std::array<std::pair<PanelTab, IconId>, 5> kTabs = {{
                 {PanelTab::Attributes, IconId::TabAttributes},
                 {PanelTab::Objects,    IconId::TabObjects},
@@ -2178,11 +2161,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 tb.interactive    = true;
                 tb.hasIcon        = true;
                 tb.icon           = ico;
-                const u32 tabNode = yoga.beginBox(tb, kActTabBase + static_cast<u32>(tab));
+                const u32 tabNode = uiTree.beginBox(tb, kActTabBase + static_cast<u32>(tab));
                 if (tab == PanelTab::MatEditor) tabMatEditorNode = tabNode;
-                yoga.endBox();
+                uiTree.endBox();
             }
-            yoga.endBox();
+            uiTree.endBox();
 
             // Right .tabact (Add Material on MatEditor / Delete Unused on Materials, #111 hover!)
             auto emitTabActionBtn = [&](IconId icon, u32 act) {
@@ -2197,8 +2180,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 ab.blocksViewportInput = true;
                 ab.hasIcon             = true;
                 ab.icon                = icon;
-                yoga.beginBox(ab, act);
-                yoga.endBox();
+                uiTree.beginBox(ab, act);
+                uiTree.endBox();
             };
             if (activeTab_ == PanelTab::MatEditor) {
                 emitTabActionBtn(IconId::TabAddMaterial, kActMatAdd);
@@ -2262,7 +2245,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 }
             }
 
-            yoga.endBox(); // #tabstrip
+            uiTree.endBox(); // #tabstrip
         }
 
         // === 4.4 #panels (flex: 1 — active tab content!) ===
@@ -2285,7 +2268,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             } else if (activeTab_ == PanelTab::Textures) {
                 pn.scrollOffsetYDip = texGridScrollDip_;
             }
-            panelsNode = yoga.beginBox(pn);
+            panelsNode = uiTree.beginBox(pn);
 
             // -----------------------------------------------------------------
             // TAB 0: Attributes Manager (#attributesPanel)
@@ -2296,7 +2279,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 ac.padX       = 4.0f;
                 ac.padY       = 4.0f;
                 ac.flexShrink = 0.0f;
-                panelContentNode = yoga.beginBox(ac);
+                panelContentNode = uiTree.beginBox(ac);
 
                 const EntityId sel = scene.selectedEntity();
                 bool multiMismatch = false;
@@ -2385,13 +2368,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     else if (selectedTagKind_ == SelectedTagKind::Morph && selectedTagOwner_ == sel && scene.morphTag(sel)) {
                         const MorphTag* mt = scene.morphTag(sel);
                         BoxStyle r{}; r.dir = FlexDir::Row; r.align = Align::Center; r.justify = Justify::End; r.heightDip = 22.0f;
-                        yoga.beginBox(r);
-                        BoxStyle mg{}; mg.dir = FlexDir::Row; mg.gap = 2.0f; yoga.beginBox(mg);
-                        yoga.addButton("Solve",     kActMorphModeSolve, mt->mode == MorphMode::Solve,     14.0f, 5, 2);
-                        yoga.addButton("Modelling", kActMorphModeModel, mt->mode == MorphMode::Modelling, 14.0f, 5, 2);
-                        yoga.addButton("Edit",      kActMorphModeEdit,  mt->mode == MorphMode::Edit,      14.0f, 5, 2);
-                        yoga.endBox();
-                        yoga.endBox();
+                        uiTree.beginBox(r);
+                        BoxStyle mg{}; mg.dir = FlexDir::Row; mg.gap = 2.0f; uiTree.beginBox(mg);
+                        uiTree.addButton("Solve",     kActMorphModeSolve, mt->mode == MorphMode::Solve,     14.0f, 5, 2);
+                        uiTree.addButton("Modelling", kActMorphModeModel, mt->mode == MorphMode::Modelling, 14.0f, 5, 2);
+                        uiTree.addButton("Edit",      kActMorphModeEdit,  mt->mode == MorphMode::Edit,      14.0f, 5, 2);
+                        uiTree.endBox();
+                        uiTree.endBox();
                         if (mt->mode != MorphMode::Modelling) {
                             const u32 poseCap = static_cast<u32>(std::min<size_t>(mt->poses.size(), kMaxMorphPoseFields));
                             for (u32 pi = 0; pi < poseCap; ++pi) {
@@ -2401,15 +2384,15 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                                            textEditEntity_ == sel && renameMorphPoseIdx_ == pi);
                                 if (renamingPose) {
                                     BoxStyle pr{}; pr.dir = FlexDir::Row; pr.align = Align::Center; pr.heightDip = 20.0f; pr.flexShrink = 0.0f;
-                                    yoga.beginBox(pr);
+                                    uiTree.beginBox(pr);
                                     BoxStyle eb{}; eb.dir = FlexDir::Row; eb.align = Align::Center; eb.flexGrow = 1.0f; eb.heightDip = 18.0f;
                                     eb.padX = 3.0f; eb.radiusDip = 3.0f; eb.bgColor = packRgba8(0x11, 0x11, 0x11, 255);
                                     eb.borderColor = palette::kMatCardSel; eb.borderWidth = 1.0f;
-                                    const u32 eNode = yoga.beginBox(eb);
+                                    const u32 eNode = uiTree.beginBox(eb);
                                     activeTextEditNode = eNode;
-                                    yoga.addText(withCaretMarker(textEditBuffer_, textEditCaret_), FontKind::Mono, 14.0f, packRgba8(255, 255, 255, 255));
-                                    yoga.endBox();
-                                    yoga.endBox();
+                                    uiTree.field(textEditBuffer_,0xffffffffu,&textField_);
+                                    uiTree.endBox();
+                                    uiTree.endBox();
                                 } else {
                                     emitAttrNumRow(truncStr(pose.name, 18).c_str(), kMorphWeightBase + pi, pose.weight, 1,
                                                    isActivePose ? palette::kAnimTrack : palette::kTextDim,
@@ -2419,58 +2402,58 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         }
                         if (mt->mode == MorphMode::Edit) {
                             BoxStyle ab{}; ab.dir = FlexDir::Row; ab.align = Align::Center; ab.justify = Justify::End; ab.heightDip = 22.0f; ab.padTop = 2.0f; ab.gap = 3.0f;
-                            yoga.beginBox(ab);
+                            uiTree.beginBox(ab);
                             if (mt->activePoseIndex < mt->poses.size()) {
-                                yoga.addButton("Commit Pose", kActBaseHost + static_cast<u32>(EditorHostEvent::MorphUpdateActivePose),
+                                uiTree.addButton("Commit Pose", kActBaseHost + static_cast<u32>(EditorHostEvent::MorphUpdateActivePose),
                                                false, 14.0f, 5, 1.5f);
                             }
-                            yoga.addButton("Add Morph", kActBaseHost + static_cast<u32>(EditorHostEvent::MorphCapturePose),
+                            uiTree.addButton("Add Morph", kActBaseHost + static_cast<u32>(EditorHostEvent::MorphCapturePose),
                                            false, 14.0f, 5, 1.5f);
-                            yoga.endBox();
+                            uiTree.endBox();
                         }
                     } else if (selectedTagKind_ == SelectedTagKind::Physics && selectedTagOwner_ == sel && scene.physicsTag(sel)) {
                         const SplinePhysicsTag* pt = scene.physicsTag(sel);
                         BoxStyle r0{}; r0.dir = FlexDir::Row; r0.align = Align::Center; r0.justify = Justify::SpaceBetween; r0.heightDip = 20.0f;
-                        yoga.beginBox(r0);
-                        yoga.addText("physics", FontKind::Mono, 14.0f, palette::kTextDim);
-                        yoga.addButton(pt->enabled ? "on" : "off", kActPhysicsToggle, pt->enabled, 14.0f, 5, 1.5f);
-                        yoga.endBox();
+                        uiTree.beginBox(r0);
+                        uiTree.addText("physics", FontKind::Mono, 14.0f, palette::kTextDim);
+                        uiTree.addButton(pt->enabled ? "on" : "off", kActPhysicsToggle, pt->enabled, 14.0f, 5, 1.5f);
+                        uiTree.endBox();
                         emitAttrNumRow("stretch", kPhysStiff, pt->stretchStiff, 2);
                         emitAttrNumRow("bend",    kPhysBend,  pt->bendStiff,    2);
                         emitAttrNumRow("damping", kPhysDamp,  pt->damping,      3);
                         emitAttrNumRow("follow",  kPhysFollow, pt->followStiff, 2);
                         emitTripleNumRow("gravity", kPhysGravityX, pt->gravity.x, kPhysGravityY, pt->gravity.y, kPhysGravityZ, pt->gravity.z, 2);
                         BoxStyle rg{}; rg.dir = FlexDir::Row; rg.align = Align::Center; rg.justify = Justify::SpaceBetween; rg.heightDip = 20.0f;
-                        yoga.beginBox(rg);
-                        yoga.addText("ground", FontKind::Mono, 14.0f, palette::kTextDim);
-                        yoga.addButton(pt->hasGroundY ? "on" : "off", kActPhysicsGroundTog, pt->hasGroundY, 14.0f, 5, 1.5f);
-                        yoga.endBox();
+                        uiTree.beginBox(rg);
+                        uiTree.addText("ground", FontKind::Mono, 14.0f, palette::kTextDim);
+                        uiTree.addButton(pt->hasGroundY ? "on" : "off", kActPhysicsGroundTog, pt->hasGroundY, 14.0f, 5, 1.5f);
+                        uiTree.endBox();
                         if (pt->hasGroundY) {
                             emitAttrNumRow((std::string("ground y ") + scene.displayUnit().suffix).c_str(), kPhysGroundY, pt->groundY * uSc, 2);
                         }
                         emitAttrNumRow("iterations",  kPhysIters,    static_cast<f64>(pt->iterations), 0);
                         emitAttrNumRow("vertex mass", kPhysVertMass, pt->vertexMass, 2);
                         BoxStyle pb{}; pb.dir = FlexDir::Row; pb.align = Align::Center; pb.justify = Justify::End; pb.heightDip = 22.0f; pb.padTop = 2.0f; pb.gap = 3.0f;
-                        yoga.beginBox(pb);
-                        yoga.addButton("Pin",   kActBaseHost + static_cast<u32>(EditorHostEvent::PhysicsPinSelectedVerts),   false, 14.0f, 5, 1.5f);
-                        yoga.addButton("Unpin", kActBaseHost + static_cast<u32>(EditorHostEvent::PhysicsUnpinSelectedVerts), false, 14.0f, 5, 1.5f);
-                        yoga.addButton("Reset", kActPhysicsReset, false, 14.0f, 5, 1.5f);
-                        yoga.endBox();
+                        uiTree.beginBox(pb);
+                        uiTree.addButton("Pin",   kActBaseHost + static_cast<u32>(EditorHostEvent::PhysicsPinSelectedVerts),   false, 14.0f, 5, 1.5f);
+                        uiTree.addButton("Unpin", kActBaseHost + static_cast<u32>(EditorHostEvent::PhysicsUnpinSelectedVerts), false, 14.0f, 5, 1.5f);
+                        uiTree.addButton("Reset", kActPhysicsReset, false, 14.0f, 5, 1.5f);
+                        uiTree.endBox();
                     } else if (selectedTagKind_ == SelectedTagKind::Curvature && selectedTagOwner_ == sel && scene.curvatureTag(sel)) {
                         const CurvatureTag* ct = scene.curvatureTag(sel);
                         BoxStyle r = makeWrapRow();
-                        yoga.beginBox(r);
-                        yoga.addText("mode", FontKind::Mono, 14.0f, palette::kTextDim);
-                        BoxStyle bg = makeBtnGrp(); yoga.beginBox(bg);
-                        yoga.addButton("Bend",     kActCurvModeBend,  ct->mode == CurvatureMode::Bend,     14.0f, 5, 1.5f);
-                        yoga.addButton("Gaussian", kActCurvModeGauss, ct->mode == CurvatureMode::Gaussian, 14.0f, 5, 1.5f);
-                        yoga.endBox(); yoga.endBox();
+                        uiTree.beginBox(r);
+                        uiTree.addText("mode", FontKind::Mono, 14.0f, palette::kTextDim);
+                        BoxStyle bg = makeBtnGrp(); uiTree.beginBox(bg);
+                        uiTree.addButton("Bend",     kActCurvModeBend,  ct->mode == CurvatureMode::Bend,     14.0f, 5, 1.5f);
+                        uiTree.addButton("Gaussian", kActCurvModeGauss, ct->mode == CurvatureMode::Gaussian, 14.0f, 5, 1.5f);
+                        uiTree.endBox(); uiTree.endBox();
                         emitAttrNumRow((std::string("smooth ") + scene.displayUnit().suffix).c_str(), kCurvSmooth, ct->smooth * uSc, 2);
                         BoxStyle r2{}; r2.dir = FlexDir::Row; r2.align = Align::Center; r2.justify = Justify::SpaceBetween; r2.heightDip = 20.0f;
-                        yoga.beginBox(r2);
-                        yoga.addText("retopology", FontKind::Mono, 14.0f, palette::kTextDim);
-                        yoga.addButton(ct->retopology ? "on" : "off", kActCurvRetopoTog, ct->retopology, 14.0f, 5, 1.5f);
-                        yoga.endBox();
+                        uiTree.beginBox(r2);
+                        uiTree.addText("retopology", FontKind::Mono, 14.0f, palette::kTextDim);
+                        uiTree.addButton(ct->retopology ? "on" : "off", kActCurvRetopoTog, ct->retopology, 14.0f, 5, 1.5f);
+                        uiTree.endBox();
                         if (ct->retopology) {
                             emitAttrNumRow("angle \xC2\xB0", kCurvAngle, ct->angleDeg, 1);
                             emitAttrNumRow((std::string("deviation ") + scene.displayUnit().suffix).c_str(), kCurvDev, ct->deviation * uSc, 3);
@@ -2483,12 +2466,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     else if ((state.meshLineCutActive || state.splineLineCutActive) &&
                              (k == EntityKind::Mesh || k == EntityKind::Spline || k == EntityKind::SplinePatch)) {
                         BoxStyle r{}; r.dir = FlexDir::Row; r.align = Align::Center; r.justify = Justify::SpaceBetween; r.heightDip = 20.0f;
-                        yoga.beginBox(r);
-                        yoga.addText("visible only", FontKind::Mono, 14.0f, palette::kTextDim);
-                        yoga.addButton(state.meshLineCutVisibleOnly ? "on" : "off",
+                        uiTree.beginBox(r);
+                        uiTree.addText("visible only", FontKind::Mono, 14.0f, palette::kTextDim);
+                        uiTree.addButton(state.meshLineCutVisibleOnly ? "on" : "off",
                                        kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleMeshLineCutVisibleOnly),
                                        state.meshLineCutVisibleOnly, 14.0f, 5, 1.5f);
-                        yoga.endBox();
+                        uiTree.endBox();
                     }
                     // Object-Type Attributes (exact index.html definitions & renderAttributes())
                     else if (k == EntityKind::Mesh) {
@@ -2531,20 +2514,20 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 auto emitEnumLab = [&](const char* txt, u32 labAct) {
                                     BoxStyle lb{}; lb.dir = FlexDir::Row; lb.align = Align::Center; lb.flexGrow = 1.0f;
                                     lb.heightDip = 20.0f; lb.interactive = true; lb.blocksViewportInput = true;
-                                    yoga.beginBox(lb, labAct);
-                                    yoga.addText(txt, FontKind::Mono, 14.0f, palette::kTextDim);
-                                    yoga.endBox();
+                                    uiTree.beginBox(lb, labAct);
+                                    uiTree.addText(txt, FontKind::Mono, 14.0f, palette::kTextDim);
+                                    uiTree.endBox();
                                 };
                                 BoxStyle r1{}; r1.dir = FlexDir::Row; r1.align = Align::Center; r1.justify = Justify::SpaceBetween; r1.heightDip = 20.0f;
-                                yoga.beginBox(r1);
+                                uiTree.beginBox(r1);
                                 emitEnumLab("type", kActParamHwTypeLab);
-                                yoga.addButton(typeMix ? "multiple" : pd->hardwareType, kActParamHwTypeCyc, false, 14.0f, 5, 1.5f);
-                                yoga.endBox();
+                                uiTree.addButton(typeMix ? "multiple" : pd->hardwareType, kActParamHwTypeCyc, false, 14.0f, 5, 1.5f);
+                                uiTree.endBox();
                                 BoxStyle r2{}; r2.dir = FlexDir::Row; r2.align = Align::Center; r2.justify = Justify::SpaceBetween; r2.heightDip = 20.0f;
-                                yoga.beginBox(r2);
+                                uiTree.beginBox(r2);
                                 emitEnumLab("size", kActParamHwSizeLab);
-                                yoga.addButton(sizeMix ? "multiple" : pd->hardwareSize, kActParamHwSizeCyc, false, 14.0f, 5, 1.5f);
-                                yoga.endBox();
+                                uiTree.addButton(sizeMix ? "multiple" : pd->hardwareSize, kActParamHwSizeCyc, false, 14.0f, 5, 1.5f);
+                                uiTree.endBox();
                                 if (pd->shape == SplineShapeType::Bolt) {
                                     const bool lenMix = isChoiceMixed([&](EntityId e) {
                                         const auto* d = scene.paramSolidDesc(e);
@@ -2556,10 +2539,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                     const f64 lenMm  = pd->exactBoltLength.resolve(pd->boltLength, scToMm);
                                     const std::string lenLbl = lenMix ? "multiple" : (fmtCompact(lenMm, 1) + " mm");
                                     BoxStyle r3{}; r3.dir = FlexDir::Row; r3.align = Align::Center; r3.justify = Justify::SpaceBetween; r3.heightDip = 20.0f;
-                                    yoga.beginBox(r3);
+                                    uiTree.beginBox(r3);
                                     emitEnumLab("length", kActParamBoltLenLab);
-                                    yoga.addButton(lenLbl, kActParamBoltLenCyc, false, 14.0f, 5, 1.5f);
-                                    yoga.endBox();
+                                    uiTree.addButton(lenLbl, kActParamBoltLenCyc, false, 14.0f, 5, 1.5f);
+                                    uiTree.endBox();
                                 }
                                 emitAttrNumRow("angle approximation", kParamDim2, pd->approxAngleDeg, 0);
                             }
@@ -2581,21 +2564,18 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                     const auto* d = scene.paramSplineDesc(e); return d ? d->text : std::string{};
                                 });
                                 BoxStyle ta{};
-                                ta.dir = FlexDir::Row; ta.align = Align::Start; ta.minHeightDip = 48.0f;
+                                ta.dir = FlexDir::Row; ta.align = Align::Start; ta.heightDip = 57.0f;
                                 ta.padX = 4.0f; ta.padY = 4.0f; ta.radiusDip = 4.0f; ta.flexShrink = 0.0f;
                                 ta.bgColor = packRgba8(0x11, 0x11, 0x11, 255);
                                 ta.borderColor = edT ? palette::kMatCardSel : 0;
                                 ta.borderWidth = edT ? 1.0f : 0.0f;
                                 ta.interactive = true; ta.blocksViewportInput = true;
-                                const u32 taNode = yoga.beginBox(ta, kActParamTextEdit);
+                                const u32 taNode = uiTree.beginBox(ta, kActParamTextEdit);
                                 if (edT) activeTextEditNode = taNode;
-                                if (txtMix) {
-                                    yoga.addText("multiple", FontKind::Mono, 14.0f, palette::kTextDim);
-                                } else {
-                                    yoga.addText(edT ? withCaretMarker(textEditBuffer_, textEditCaret_) : ps->text,
-                                                 FontKind::Mono, 14.0f, palette::kTextEdit);
-                                }
-                                yoga.endBox();
+                                if (edT) uiTree.field(textEditBuffer_,palette::kTextEdit,&textField_);
+                                else if (txtMix) uiTree.addText("multiple",FontKind::Mono,14.f,palette::kTextDim);
+                                else uiTree.field(ps->text,palette::kTextEdit);
+                                uiTree.endBox();
                                 emitAttrNumRow("angle approximation", kParamDim2, ps->approxAngleDeg, 0);
                             } else if (ps->shape == SplineShapeType::Helix) {
                                 emitAttrNumRow("start diameter",      kParamDim1, ps->startDiameter * uSc, 2);
@@ -2613,14 +2593,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                     const auto* d = scene.paramSplineDesc(e); return d ? d->pulleyProfile : std::string{};
                                 });
                                 BoxStyle pr = makeWrapRow();
-                                yoga.beginBox(pr);
-                                yoga.addText("profile", FontKind::Mono, 14.0f, palette::kTextDim);
-                                BoxStyle pg = makeBtnGrp(); yoga.beginBox(pg);
+                                uiTree.beginBox(pr);
+                                uiTree.addText("profile", FontKind::Mono, 14.0f, palette::kTextDim);
+                                BoxStyle pg = makeBtnGrp(); uiTree.beginBox(pg);
                                 static constexpr const char* kProfs[5] = {"GT2", "GT3", "GT5", "H3M", "H5M"};
                                 for (u32 pi = 0; pi < 5; ++pi) {
-                                    yoga.addButton(kProfs[pi], kActPulleyProfBase + pi, !profMix && ps->pulleyProfile == kProfs[pi], 14.0f, 3.5f, 1.5f);
+                                    uiTree.addButton(kProfs[pi], kActPulleyProfBase + pi, !profMix && ps->pulleyProfile == kProfs[pi], 14.0f, 3.5f, 1.5f);
                                 }
-                                yoga.endBox(); yoga.endBox();
+                                uiTree.endBox(); uiTree.endBox();
                                 emitAttrNumRow("teeth",               kParamDim1, static_cast<f64>(ps->teeth), 0);
                                 emitAttrNumRow("bore diameter",       kParamDim3, ps->boreDiameter * uSc, 2);
                                 emitAttrNumRow("angle approximation", kParamDim4, ps->approxAngleDeg, 0);
@@ -2645,20 +2625,20 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 return true;
                             });
                             BoxStyle r1 = makeWrapRow();
-                            yoga.beginBox(r1);
-                            yoga.addText("mode", FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle bg = makeBtnGrp(); yoga.beginBox(bg);
-                            yoga.addButton("cad",     kActSplineModeCad, !modeMix && pm == SplinePatchMode::Cad,     14.0f, 5, 1.5f);
-                            yoga.addButton("organic", kActSplineModeOrg, !modeMix && pm == SplinePatchMode::Organic, 14.0f, 5, 1.5f);
-                            yoga.endBox(); yoga.endBox();
+                            uiTree.beginBox(r1);
+                            uiTree.addText("mode", FontKind::Mono, 14.0f, palette::kTextDim);
+                            BoxStyle bg = makeBtnGrp(); uiTree.beginBox(bg);
+                            uiTree.addButton("cad",     kActSplineModeCad, !modeMix && pm == SplinePatchMode::Cad,     14.0f, 5, 1.5f);
+                            uiTree.addButton("organic", kActSplineModeOrg, !modeMix && pm == SplinePatchMode::Organic, 14.0f, 5, 1.5f);
+                            uiTree.endBox(); uiTree.endBox();
                             if (pm == SplinePatchMode::Organic) {
                                 emitAttrNumRow("subdivision", kSplineSubdiv, static_cast<f64>(sub), 0);
                             }
                             BoxStyle r2{}; r2.dir = FlexDir::Row; r2.align = Align::Center; r2.justify = Justify::SpaceBetween; r2.heightDip = 20.0f;
-                            yoga.beginBox(r2);
-                            yoga.addText("auto lod", FontKind::Mono, 14.0f, palette::kTextDim);
-                            yoga.addButton(lodMix ? "multiple" : (autoL ? "on" : "off"), kActSplineLodTog, !lodMix && autoL, 14.0f, 5, 1.5f);
-                            yoga.endBox();
+                            uiTree.beginBox(r2);
+                            uiTree.addText("auto lod", FontKind::Mono, 14.0f, palette::kTextDim);
+                            uiTree.addButton(lodMix ? "multiple" : (autoL ? "on" : "off"), kActSplineLodTog, !lodMix && autoL, 14.0f, 5, 1.5f);
+                            uiTree.endBox();
                         } else if (const auto* sd = scene.splineData(sel)) {
                             emitAttrNumRow("angle approximation", kSplineApproxDeg, sd->cage.approxAngle, 0);
                         }
@@ -2670,23 +2650,23 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             const bool erMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.extrudeParams(e); return p ? p->endBevelRound : false; });
                             emitAttrNumRow("offset", kExtDepth, ep->offsetMm() * (uSc / 1000), 2);
                             BoxStyle cr = makeWrapRow();
-                            yoga.beginBox(cr);
-                            yoga.addText("Caps", FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle cg = makeBtnGrp(); yoga.beginBox(cg);
-                            yoga.addButton("Start", kActExtCapStart, !csMix && ep->capStart, 14.0f, 5, 1.5f);
-                            yoga.addButton("End",   kActExtCapEnd,   !ceMix && ep->capEnd,   14.0f, 5, 1.5f);
-                            yoga.endBox(); yoga.endBox();
+                            uiTree.beginBox(cr);
+                            uiTree.addText("Caps", FontKind::Mono, 14.0f, palette::kTextDim);
+                            BoxStyle cg = makeBtnGrp(); uiTree.beginBox(cg);
+                            uiTree.addButton("Start", kActExtCapStart, !csMix && ep->capStart, 14.0f, 5, 1.5f);
+                            uiTree.addButton("End",   kActExtCapEnd,   !ceMix && ep->capEnd,   14.0f, 5, 1.5f);
+                            uiTree.endBox(); uiTree.endBox();
                             if (ep->capStart) {
                                 const f64 sb = ep->startMm();
                                 emitAttrNumRow("start fillet", kExtBevel, sb * (uSc / 1000), 2);
                                 if (sb > 0) {
                                     BoxStyle sr = makeWrapRow();
-                                    yoga.beginBox(sr);
-                                    yoga.addText("start fillet type", FontKind::Mono, 14.0f, palette::kTextDim);
-                                    BoxStyle sg = makeBtnGrp(); yoga.beginBox(sg);
-                                    yoga.addButton("flat",  kActExtStartFlat,  !srMix && !ep->startBevelRound, 14.0f, 4, 1.5f);
-                                    yoga.addButton("round", kActExtStartRound, !srMix &&  ep->startBevelRound, 14.0f, 4, 1.5f);
-                                    yoga.endBox(); yoga.endBox();
+                                    uiTree.beginBox(sr);
+                                    uiTree.addText("start fillet type", FontKind::Mono, 14.0f, palette::kTextDim);
+                                    BoxStyle sg = makeBtnGrp(); uiTree.beginBox(sg);
+                                    uiTree.addButton("flat",  kActExtStartFlat,  !srMix && !ep->startBevelRound, 14.0f, 4, 1.5f);
+                                    uiTree.addButton("round", kActExtStartRound, !srMix &&  ep->startBevelRound, 14.0f, 4, 1.5f);
+                                    uiTree.endBox(); uiTree.endBox();
                                 }
                             }
                             if (ep->capEnd) {
@@ -2694,12 +2674,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 emitAttrNumRow("end fillet", kExtEndBevel, eb * (uSc / 1000), 2);
                                 if (eb > 0) {
                                     BoxStyle er = makeWrapRow();
-                                    yoga.beginBox(er);
-                                    yoga.addText("end fillet type", FontKind::Mono, 14.0f, palette::kTextDim);
-                                    BoxStyle eg = makeBtnGrp(); yoga.beginBox(eg);
-                                    yoga.addButton("flat",  kActExtEndFlat,  !erMix && !ep->endBevelRound, 14.0f, 4, 1.5f);
-                                    yoga.addButton("round", kActExtEndRound, !erMix &&  ep->endBevelRound, 14.0f, 4, 1.5f);
-                                    yoga.endBox(); yoga.endBox();
+                                    uiTree.beginBox(er);
+                                    uiTree.addText("end fillet type", FontKind::Mono, 14.0f, palette::kTextDim);
+                                    BoxStyle eg = makeBtnGrp(); uiTree.beginBox(eg);
+                                    uiTree.addButton("flat",  kActExtEndFlat,  !erMix && !ep->endBevelRound, 14.0f, 4, 1.5f);
+                                    uiTree.addButton("round", kActExtEndRound, !erMix &&  ep->endBevelRound, 14.0f, 4, 1.5f);
+                                    uiTree.endBox(); uiTree.endBox();
                                 }
                             }
                         }
@@ -2711,12 +2691,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         if (const auto* sp = scene.sweepParams(sel)) {
                             const bool mvMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.sweepParams(e); return p ? p->parallelMovement : false; });
                             BoxStyle mr = makeWrapRow();
-                            yoga.beginBox(mr);
-                            yoga.addText("movement", FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle mg = makeBtnGrp(); yoga.beginBox(mg);
-                            yoga.addButton("parallel", kActSwpMoveParallel, !mvMix &&  sp->parallelMovement, 14.0f, 4, 1.5f);
-                            yoga.addButton("tangent",  kActSwpMoveTangent,  !mvMix && !sp->parallelMovement, 14.0f, 4, 1.5f);
-                            yoga.endBox(); yoga.endBox();
+                            uiTree.beginBox(mr);
+                            uiTree.addText("movement", FontKind::Mono, 14.0f, palette::kTextDim);
+                            BoxStyle mg = makeBtnGrp(); uiTree.beginBox(mg);
+                            uiTree.addButton("parallel", kActSwpMoveParallel, !mvMix &&  sp->parallelMovement, 14.0f, 4, 1.5f);
+                            uiTree.addButton("tangent",  kActSwpMoveTangent,  !mvMix && !sp->parallelMovement, 14.0f, 4, 1.5f);
+                            uiTree.endBox(); uiTree.endBox();
                         }
                     } else if (k == EntityKind::Unite) {
                         if (const auto* up = scene.uniteParams(sel)) {
@@ -2725,22 +2705,22 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             emitAttrNumRow("smoothing mm", kUniteSmooth, up->smoothingMm, 6);
                             emitAttrNumRow("optimize %",   kUniteOpt,    static_cast<f64>(up->optimize), 0);
                             BoxStyle fr{}; fr.dir = FlexDir::Row; fr.align = Align::Center; fr.justify = Justify::SpaceBetween; fr.heightDip = 20.0f;
-                            yoga.beginBox(fr);
-                            yoga.addText("fast", FontKind::Mono, 14.0f, palette::kTextDim);
-                            yoga.addButton(fMix ? "multiple" : (up->fast ? "on" : "off"), kActUniteFastTog, !fMix && up->fast, 14.0f, 5, 1.5f);
-                            yoga.endBox();
+                            uiTree.beginBox(fr);
+                            uiTree.addText("fast", FontKind::Mono, 14.0f, palette::kTextDim);
+                            uiTree.addButton(fMix ? "multiple" : (up->fast ? "on" : "off"), kActUniteFastTog, !fMix && up->fast, 14.0f, 5, 1.5f);
+                            uiTree.endBox();
                         }
                     } else if (k == EntityKind::Boolean) {
                         if (const auto* bp = scene.booleanParams(sel)) {
                             const bool opMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.booleanParams(e); return p ? static_cast<int>(p->op) : 0; });
                             BoxStyle br = makeWrapRow();
-                            yoga.beginBox(br);
-                            yoga.addText("op", FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle bg = makeBtnGrp(); yoga.beginBox(bg);
-                            yoga.addButton("subtract",  kActBoolSub, !opMix && bp->op == cad::BooleanOp::Subtract,  14.0f, 4, 1.5f);
-                            yoga.addButton("intersect", kActBoolInt, !opMix && bp->op == cad::BooleanOp::Intersect, 14.0f, 4, 1.5f);
-                            yoga.addButton("union",     kActBoolUni, !opMix && bp->op == cad::BooleanOp::Union,     14.0f, 4, 1.5f);
-                            yoga.endBox(); yoga.endBox();
+                            uiTree.beginBox(br);
+                            uiTree.addText("op", FontKind::Mono, 14.0f, palette::kTextDim);
+                            BoxStyle bg = makeBtnGrp(); uiTree.beginBox(bg);
+                            uiTree.addButton("subtract",  kActBoolSub, !opMix && bp->op == cad::BooleanOp::Subtract,  14.0f, 4, 1.5f);
+                            uiTree.addButton("intersect", kActBoolInt, !opMix && bp->op == cad::BooleanOp::Intersect, 14.0f, 4, 1.5f);
+                            uiTree.addButton("union",     kActBoolUni, !opMix && bp->op == cad::BooleanOp::Union,     14.0f, 4, 1.5f);
+                            uiTree.endBox(); uiTree.endBox();
                         }
                     } else if (k == EntityKind::Symmetry) {
                         if (const auto* sp = scene.symmetryParams(sel)) {
@@ -2756,19 +2736,19 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             const bool msMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.symmetryParams(e); return p ? p->morphSymmetry : false; });
                             if (symHasMorph) {
                                 BoxStyle mr{}; mr.dir = FlexDir::Row; mr.align = Align::Center; mr.justify = Justify::SpaceBetween; mr.heightDip = 20.0f;
-                                yoga.beginBox(mr);
-                                yoga.addText("Morph", FontKind::Mono, 14.0f, palette::kTextDim);
-                                yoga.addButton("symmetry", kActSymMorphTog, !msMix && sp->morphSymmetry, 14.0f, 5, 1.5f);
-                                yoga.endBox();
+                                uiTree.beginBox(mr);
+                                uiTree.addText("Morph", FontKind::Mono, 14.0f, palette::kTextDim);
+                                uiTree.addButton("symmetry", kActSymMorphTog, !msMix && sp->morphSymmetry, 14.0f, 5, 1.5f);
+                                uiTree.endBox();
                             }
                             BoxStyle sr = makeWrapRow();
-                            yoga.beginBox(sr);
-                            yoga.addText("axis", FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle sg = makeBtnGrp(); yoga.beginBox(sg);
-                            yoga.addButton("X", kActSymToggleX, !axMix && sp->axisX, 14.0f, 6, 1.5f);
-                            yoga.addButton("Y", kActSymToggleY, !ayMix && sp->axisY, 14.0f, 6, 1.5f);
-                            yoga.addButton("Z", kActSymToggleZ, !azMix && sp->axisZ, 14.0f, 6, 1.5f);
-                            yoga.endBox(); yoga.endBox();
+                            uiTree.beginBox(sr);
+                            uiTree.addText("axis", FontKind::Mono, 14.0f, palette::kTextDim);
+                            BoxStyle sg = makeBtnGrp(); uiTree.beginBox(sg);
+                            uiTree.addButton("X", kActSymToggleX, !axMix && sp->axisX, 14.0f, 6, 1.5f);
+                            uiTree.addButton("Y", kActSymToggleY, !ayMix && sp->axisY, 14.0f, 6, 1.5f);
+                            uiTree.addButton("Z", kActSymToggleZ, !azMix && sp->axisZ, 14.0f, 6, 1.5f);
+                            uiTree.endBox(); uiTree.endBox();
                         }
                     } else if (k == EntityKind::Cloner) {
                         if (const auto* cp = scene.clonerParams(sel)) {
@@ -2781,13 +2761,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             const bool alMix  = isChoiceMixed([&](EntityId e) { const auto* p = scene.clonerParams(e); return p ? p->splineAlignTangent : true; });
                             const bool tgtMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.clonerParams(e); return p ? p->targetGuid : Guid128{}; });
                             BoxStyle tr = makeWrapRow();
-                            yoga.beginBox(tr);
-                            yoga.addText("type", FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle tg = makeBtnGrp(); yoga.beginBox(tg);
-                            yoga.addButton("radial", kActClnModeRadial, !modeMix && cp->mode == ClonerMode::Radial, 14.0f, 4.5f, 1.5f);
-                            yoga.addButton("matrix", kActClnModeMatrix, !modeMix && (cp->mode == ClonerMode::Grid || cp->mode == ClonerMode::Linear), 14.0f, 4.5f, 1.5f);
-                            yoga.addButton("object", kActClnModeObject, !modeMix && cp->mode == ClonerMode::Surface, 14.0f, 4.5f, 1.5f);
-                            yoga.endBox(); yoga.endBox();
+                            uiTree.beginBox(tr);
+                            uiTree.addText("type", FontKind::Mono, 14.0f, palette::kTextDim);
+                            BoxStyle tg = makeBtnGrp(); uiTree.beginBox(tg);
+                            uiTree.addButton("radial", kActClnModeRadial, !modeMix && cp->mode == ClonerMode::Radial, 14.0f, 4.5f, 1.5f);
+                            uiTree.addButton("matrix", kActClnModeMatrix, !modeMix && (cp->mode == ClonerMode::Grid || cp->mode == ClonerMode::Linear), 14.0f, 4.5f, 1.5f);
+                            uiTree.addButton("object", kActClnModeObject, !modeMix && cp->mode == ClonerMode::Surface, 14.0f, 4.5f, 1.5f);
+                            uiTree.endBox(); uiTree.endBox();
 
                             if (cp->mode == ClonerMode::Radial) {
                                 emitAttrNumRow("count",  kClnCount,  static_cast<f64>(cp->effectiveRadialOrObjectCount()), 0);
@@ -2795,8 +2775,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 emitAttrNumRow("angle",  kClnAngle,  cp->endAngleDeg, 1);
                             } else if (cp->mode == ClonerMode::Surface) {
                                 BoxStyle dr{}; dr.dir = FlexDir::Row; dr.align = Align::Center; dr.justify = Justify::SpaceBetween; dr.heightDip = 20.0f;
-                                yoga.beginBox(dr);
-                                yoga.addText("object", FontKind::Mono, 14.0f, palette::kTextDim);
+                                uiTree.beginBox(dr);
+                                uiTree.addText("object", FontKind::Mono, 14.0f, palette::kTextDim);
                                 std::string tName = tgtMix ? "multiple" : "Drop object";
                                 EntityId tgtId = EntityId::invalid();
                                 if (!tgtMix) {
@@ -2813,10 +2793,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 db.borderColor = refDropFocused_ ? palette::kMatCardSel : 0;
                                 db.borderWidth = refDropFocused_ ? 1.0f : 0.0f;
                                 db.interactive = true;
-                                refDropNode = yoga.beginBox(db, kActClnPickTarget);
+                                refDropNode = uiTree.beginBox(db, kActClnPickTarget);
                                 refDropOwner = sel;
-                                yoga.addText(truncStr(tName, 16), FontKind::Mono, 14.0f, tgtMix ? palette::kTextDim : palette::kTextEdit);
-                                yoga.endBox(); yoga.endBox();
+                                uiTree.addText(truncStr(tName, 16), FontKind::Mono, 14.0f, tgtMix ? palette::kTextDim : palette::kTextEdit);
+                                uiTree.endBox(); uiTree.endBox();
 
                                 const bool tgtIsSpline = tgtId.isValid() && scene.isAlive(tgtId) &&
                                     (scene.kinds()[scene.toDense(tgtId)] == EntityKind::Spline ||
@@ -2825,12 +2805,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                     emitAttrNumRow("step",   kClnSplineStep,   cp->splineStep * uSc, 2);
                                     emitAttrNumRow("offset", kClnSplineOffset, cp->splineOffset * uSc, 2);
                                     BoxStyle ar = makeWrapRow();
-                                    yoga.beginBox(ar);
-                                    yoga.addText("align", FontKind::Mono, 14.0f, palette::kTextDim);
-                                    BoxStyle ag = makeBtnGrp(); yoga.beginBox(ag);
-                                    yoga.addButton("parallel", kActClnAlignParallel, !alMix && !cp->splineAlignTangent, 14.0f, 4, 1.5f);
-                                    yoga.addButton("tangent",  kActClnAlignTangent,  !alMix &&  cp->splineAlignTangent, 14.0f, 4, 1.5f);
-                                    yoga.endBox(); yoga.endBox();
+                                    uiTree.beginBox(ar);
+                                    uiTree.addText("align", FontKind::Mono, 14.0f, palette::kTextDim);
+                                    BoxStyle ag = makeBtnGrp(); uiTree.beginBox(ag);
+                                    uiTree.addButton("parallel", kActClnAlignParallel, !alMix && !cp->splineAlignTangent, 14.0f, 4, 1.5f);
+                                    uiTree.addButton("tangent",  kActClnAlignTangent,  !alMix &&  cp->splineAlignTangent, 14.0f, 4, 1.5f);
+                                    uiTree.endBox(); uiTree.endBox();
                                 } else {
                                     emitAttrNumRow("count", kClnCount, static_cast<f64>(cp->effectiveRadialOrObjectCount()), 0);
                                 }
@@ -2841,23 +2821,23 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
 
                             // ± x y z header (exact index.html .cloner-random-head!)
                             BoxStyle rh{}; rh.dir = FlexDir::Row; rh.align = Align::Center; rh.justify = Justify::SpaceBetween; rh.heightDip = 18.0f; rh.padTop = 2.0f;
-                            yoga.beginBox(rh);
-                            yoga.addText("\xC2\xB1", FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle ah{}; ah.dir = FlexDir::Row; ah.gap = 2.0f; yoga.beginBox(ah);
+                            uiTree.beginBox(rh);
+                            uiTree.addText("\xC2\xB1", FontKind::Mono, 14.0f, palette::kTextDim);
+                            BoxStyle ah{}; ah.dir = FlexDir::Row; ah.gap = 2.0f; uiTree.beginBox(ah);
                             auto axCell = [&](const char* ax, u32 col) {
                                 BoxStyle c{}; c.dir = FlexDir::Row; c.justify = Justify::End; c.widthDip = 50.0f; c.padRight = 3.0f;
-                                yoga.beginBox(c); yoga.addText(ax, FontKind::Mono, 14.0f, col); yoga.endBox();
+                                uiTree.beginBox(c); uiTree.addText(ax, FontKind::Mono, 14.0f, col); uiTree.endBox();
                             };
                             axCell("x", palette::kAxisX); axCell("y", palette::kAxisY); axCell("z", palette::kAxisZ);
-                            yoga.endBox(); yoga.endBox();
+                            uiTree.endBox(); uiTree.endBox();
 
                             emitTripleNumRow("pos",   kClnRandPosX, cp->randomPos.x * uSc, kClnRandPosY, cp->randomPos.y * uSc, kClnRandPosZ, cp->randomPos.z * uSc, 1);
                             emitTripleNumRow("angle", kClnRandAngX, cp->randomAngleDeg.x, kClnRandAngY, cp->randomAngleDeg.y, kClnRandAngZ, cp->randomAngleDeg.z, 1);
                             BoxStyle ur{}; ur.dir = FlexDir::Row; ur.align = Align::Center; ur.justify = Justify::SpaceBetween; ur.heightDip = 20.0f;
-                            yoga.beginBox(ur);
-                            yoga.addText("uniform scale", FontKind::Mono, 14.0f, palette::kTextDim);
-                            yoga.addButton(uniMix ? "multiple" : (cp->uniformScale ? "on" : "off"), kActClnUniformTog, !uniMix && cp->uniformScale, 14.0f, 5, 1.5f);
-                            yoga.endBox();
+                            uiTree.beginBox(ur);
+                            uiTree.addText("uniform scale", FontKind::Mono, 14.0f, palette::kTextDim);
+                            uiTree.addButton(uniMix ? "multiple" : (cp->uniformScale ? "on" : "off"), kActClnUniformTog, !uniMix && cp->uniformScale, 14.0f, 5, 1.5f);
+                            uiTree.endBox();
                             if (cp->uniformScale) emitAttrNumRow("scale %", kClnRandSclX, cp->randomScale.x, 1);
                             else emitTripleNumRow("scale %", kClnRandSclX, cp->randomScale.x, kClnRandSclY, cp->randomScale.y, kClnRandSclZ, cp->randomScale.z, 1);
                             emitAttrNumRow("seed", kClnSeed, static_cast<f64>(cp->seed), 0);
@@ -2866,8 +2846,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         if (const auto* ip = scene.instanceParams(sel)) {
                             const bool srcMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.instanceParams(e); return p ? p->sourceGuid : Guid128{}; });
                             BoxStyle r1{}; r1.dir = FlexDir::Row; r1.align = Align::Center; r1.justify = Justify::SpaceBetween; r1.heightDip = 20.0f;
-                            yoga.beginBox(r1);
-                            yoga.addText("object", FontKind::Mono, 14.0f, palette::kTextDim);
+                            uiTree.beginBox(r1);
+                            uiTree.addText("object", FontKind::Mono, 14.0f, palette::kTextDim);
                             std::string sName = srcMix ? "multiple" : "Drop object";
                             if (!srcMix) {
                                 for (u32 i = 0; i < scene.count(); ++i) {
@@ -2879,30 +2859,30 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             db.borderColor = refDropFocused_ ? palette::kMatCardSel : 0;
                             db.borderWidth = refDropFocused_ ? 1.0f : 0.0f;
                             db.interactive = true;
-                            refDropNode = yoga.beginBox(db, kActInstancePick);
+                            refDropNode = uiTree.beginBox(db, kActInstancePick);
                             refDropOwner = sel;
-                            yoga.addText(truncStr(sName, 17), FontKind::Mono, 14.0f, srcMix ? palette::kTextDim : palette::kTextEdit);
-                            yoga.endBox(); yoga.endBox();
+                            uiTree.addText(truncStr(sName, 17), FontKind::Mono, 14.0f, srcMix ? palette::kTextDim : palette::kTextEdit);
+                            uiTree.endBox(); uiTree.endBox();
 
                             BoxStyle r2{}; r2.dir = FlexDir::Row; r2.align = Align::Center; r2.justify = Justify::SpaceBetween; r2.heightDip = 20.0f;
-                            yoga.beginBox(r2);
-                            yoga.addText("file", FontKind::Mono, 14.0f, palette::kTextDim);
+                            uiTree.beginBox(r2);
+                            uiTree.addText("file", FontKind::Mono, 14.0f, palette::kTextDim);
                             std::string fname = ip->externalFile.empty() ? "Choose file\xE2\x80\xA6" : std::filesystem::path(ip->externalFile).filename().string();
-                            yoga.addButton(truncStr(fname, 16), kActBaseHost + static_cast<u32>(EditorHostEvent::LinkExternalInstanceFile), false, 14.0f, 4, 1.5f);
-                            yoga.endBox();
+                            uiTree.addButton(truncStr(fname, 16), kActBaseHost + static_cast<u32>(EditorHostEvent::LinkExternalInstanceFile), false, 14.0f, 4, 1.5f);
+                            uiTree.endBox();
                             if (!ip->externalFile.empty()) {
                                 BoxStyle r3{}; r3.dir = FlexDir::Row; r3.align = Align::Center; r3.justify = Justify::End; r3.heightDip = 22.0f;
-                                yoga.beginBox(r3);
-                                yoga.addButton("Reload file", kActBaseHost + static_cast<u32>(EditorHostEvent::ReloadExternalInstances), false, 14.0f, 5, 2);
-                                yoga.endBox();
+                                uiTree.beginBox(r3);
+                                uiTree.addButton("Reload file", kActBaseHost + static_cast<u32>(EditorHostEvent::ReloadExternalInstances), false, 14.0f, 5, 2);
+                                uiTree.endBox();
                             }
                         }
                     } else if (k == EntityKind::Target) {
                         if (const auto* tp = scene.targetParams(sel)) {
                             const bool tgtMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.targetParams(e); return p ? p->targetGuid : Guid128{}; });
                             BoxStyle r1{}; r1.dir = FlexDir::Row; r1.align = Align::Center; r1.justify = Justify::SpaceBetween; r1.heightDip = 20.0f;
-                            yoga.beginBox(r1);
-                            yoga.addText("object", FontKind::Mono, 14.0f, palette::kTextDim);
+                            uiTree.beginBox(r1);
+                            uiTree.addText("object", FontKind::Mono, 14.0f, palette::kTextDim);
                             std::string tName = tgtMix ? "multiple" : "Drop object";
                             if (!tgtMix) {
                                 for (u32 i = 0; i < scene.count(); ++i) {
@@ -2914,10 +2894,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             db.borderColor = refDropFocused_ ? palette::kMatCardSel : 0;
                             db.borderWidth = refDropFocused_ ? 1.0f : 0.0f;
                             db.interactive = true;
-                            refDropNode = yoga.beginBox(db, kActTargetPick);
+                            refDropNode = uiTree.beginBox(db, kActTargetPick);
                             refDropOwner = sel;
-                            yoga.addText(truncStr(tName, 17), FontKind::Mono, 14.0f, tgtMix ? palette::kTextDim : palette::kTextEdit);
-                            yoga.endBox(); yoga.endBox();
+                            uiTree.addText(truncStr(tName, 17), FontKind::Mono, 14.0f, tgtMix ? palette::kTextDim : palette::kTextEdit);
+                            uiTree.endBox(); uiTree.endBox();
                         }
                     } else if (k == EntityKind::Plant) {
                         if (const auto* pp = scene.plantParams(sel)) {
@@ -2925,19 +2905,19 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             // 2 rows x 8 SVG 32x32 preset icons full-bleed across panel (exact index.html .plant-presets!)
                             BoxStyle pg{}; pg.dir = FlexDir::Column; pg.marginLeft = -4.0f; pg.marginRight = -4.0f;
                             pg.marginTop = 3.0f; pg.marginBottom = 3.0f; pg.flexShrink = 0.0f;
-                            yoga.beginBox(pg);
+                            uiTree.beginBox(pg);
                             for (u32 rowI = 0; rowI < 2; ++rowI) {
                                 BoxStyle prow{}; prow.dir = FlexDir::Row; prow.heightDip = 32.0f; prow.flexShrink = 0.0f;
-                                yoga.beginBox(prow);
+                                uiTree.beginBox(prow);
                                 for (u32 colI = 0; colI < 8; ++colI) {
                                     const u32 idx = rowI * 8u + colI;
                                     const auto& btn = kPlantPresetButtons[idx];
-                                    yoga.addIconButton(btn.icon, kActPlantPresetBase + static_cast<u32>(btn.preset),
+                                    uiTree.addIconButton(btn.icon, kActPlantPresetBase + static_cast<u32>(btn.preset),
                                                        !pMix && pp->preset == btn.preset, 32.0f, 32.0f, 4.0f);
                                 }
-                                yoga.endBox();
+                                uiTree.endBox();
                             }
-                            yoga.endBox();
+                            uiTree.endBox();
                             emitAttrNumRow("seed",         kPlantSeed,    static_cast<f64>(pp->seed), 0);
                             emitAttrNumRow("day of year",  kPlantDay,     pp->dayOfYear, 0);
                             emitAttrNumRow("growth",       kPlantGrowth,  pp->growth, 1);
@@ -2961,15 +2941,15 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
 
                             // Resolution x / y
                             BoxStyle rr{}; rr.dir = FlexDir::Row; rr.align = Align::Center; rr.justify = Justify::SpaceBetween; rr.heightDip = 20.0f;
-                            yoga.beginBox(rr);
+                            uiTree.beginBox(rr);
                             {
                                 BoxStyle lb{}; lb.dir = FlexDir::Row; lb.align = Align::Center; lb.flexGrow = 1.0f; lb.heightDip = 20.0f;
                                 lb.interactive = true; lb.blocksViewportInput = true;
-                                yoga.beginBox(lb, kActNumScrubBase + kCamResX);
-                                yoga.addText("resolution", FontKind::Mono, 14.0f, palette::kTextDim);
-                                yoga.endBox();
+                                uiTree.beginBox(lb, kActNumScrubBase + kCamResX);
+                                uiTree.addText("resolution", FontKind::Mono, 14.0f, palette::kTextDim);
+                                uiTree.endBox();
                             }
-                            BoxStyle rg{}; rg.dir = FlexDir::Row; rg.gap = 3.0f; yoga.beginBox(rg);
+                            BoxStyle rg{}; rg.dir = FlexDir::Row; rg.gap = 3.0f; uiTree.beginBox(rg);
                             const u32 rf[2] = {kCamResX, kCamResY};
                             const f64 rv[2] = {static_cast<f64>(cp->resX), static_cast<f64>(cp->resY)};
                             for (int i = 0; i < 2; ++i) {
@@ -2981,47 +2961,47 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 inp.bgColor = ed ? packRgba8(0x11, 0x11, 0x11, 255) : 0; inp.hoverBgColor = 0;
                                 inp.borderColor = ed ? palette::kMatCardSel : 0; inp.borderWidth = ed ? 1.0f : 0.0f;
                                 inp.interactive = true; inp.blocksViewportInput = true;
-                                const u32 nId = yoga.beginBox(inp, kActNumEditBase + rf[i]);
+                                const u32 nId = uiTree.beginBox(inp, kActNumEditBase + rf[i]);
                                 if (ed) activeNumEditNode = nId;
-                                if (showM) yoga.addText("multiple", FontKind::Mono, 14.0f, palette::kTextDim);
-                                else yoga.addText(ed ? editBuffer_ : fmtFieldDisplay(rf[i], rv[i], 0), FontKind::Mono, 14.0f, ed ? packRgba8(255, 255, 255, 255) : palette::kTextEdit);
-                                yoga.endBox();
+                                if (showM) uiTree.addText("multiple", FontKind::Mono, 14.0f, palette::kTextDim);
+                                else uiTree.addText(ed ? editBuffer_ : fmtFieldDisplay(rf[i], rv[i], 0), FontKind::Mono, 14.0f, ed ? packRgba8(255, 255, 255, 255) : palette::kTextEdit);
+                                uiTree.endBox();
                             }
-                            yoga.endBox(); yoga.endBox();
+                            uiTree.endBox(); uiTree.endBox();
 
                             emitAttrNumRow("samples", kCamSamples, static_cast<f64>(cp->samples), 0);
 
                             BoxStyle r2 = makeWrapRow();
-                            yoga.beginBox(r2);
-                            yoga.addText("renderer", FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle bg = makeBtnGrp(); yoga.beginBox(bg);
-                            yoga.addButton("Path tracer", kActCamRendererPT, !ptMix &&  cp->usePathTracer, 14.0f, 4, 1.5f);
-                            yoga.addButton("Viewport",    kActCamRendererVP, !ptMix && !cp->usePathTracer, 14.0f, 4, 1.5f);
-                            yoga.endBox(); yoga.endBox();
+                            uiTree.beginBox(r2);
+                            uiTree.addText("renderer", FontKind::Mono, 14.0f, palette::kTextDim);
+                            BoxStyle bg = makeBtnGrp(); uiTree.beginBox(bg);
+                            uiTree.addButton("Path tracer", kActCamRendererPT, !ptMix &&  cp->usePathTracer, 14.0f, 4, 1.5f);
+                            uiTree.addButton("Viewport",    kActCamRendererVP, !ptMix && !cp->usePathTracer, 14.0f, 4, 1.5f);
+                            uiTree.endBox(); uiTree.endBox();
 
                             BoxStyle r3{}; r3.dir = FlexDir::Row; r3.align = Align::Center; r3.justify = Justify::SpaceBetween; r3.heightDip = 20.0f;
-                            yoga.beginBox(r3);
-                            yoga.addText("realtime", FontKind::Mono, 14.0f, palette::kTextDim);
-                            yoga.addButton(rtMix ? "multiple" : (cp->realtime ? "on" : "off"), kActCamRealtimeTog, !rtMix && cp->realtime, 14.0f, 5, 1.5f);
-                            yoga.endBox();
+                            uiTree.beginBox(r3);
+                            uiTree.addText("realtime", FontKind::Mono, 14.0f, palette::kTextDim);
+                            uiTree.addButton(rtMix ? "multiple" : (cp->realtime ? "on" : "off"), kActCamRealtimeTog, !rtMix && cp->realtime, 14.0f, 5, 1.5f);
+                            uiTree.endBox();
 
                             BoxStyle r3n = makeWrapRow(20.0f);
-                            yoga.beginBox(r3n);
-                            yoga.addText("realtime during navigation", FontKind::Mono, 14.0f, palette::kTextDim);
-                            yoga.addButton(navMix ? "multiple" : (cp->realtimeDuringNav ? "on" : "off"), kActCamNavRtTog, !navMix && cp->realtimeDuringNav, 14.0f, 5, 1.5f);
-                            yoga.endBox();
+                            uiTree.beginBox(r3n);
+                            uiTree.addText("realtime during navigation", FontKind::Mono, 14.0f, palette::kTextDim);
+                            uiTree.addButton(navMix ? "multiple" : (cp->realtimeDuringNav ? "on" : "off"), kActCamNavRtTog, !navMix && cp->realtimeDuringNav, 14.0f, 5, 1.5f);
+                            uiTree.endBox();
 
                             BoxStyle r4 = makeWrapRow();
-                            yoga.beginBox(r4);
-                            yoga.addText("environment", FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle eg = makeBtnGrp(); yoga.beginBox(eg);
-                            yoga.addButton("off",     kActCamEnvOff,     !envMix && envVal == 1, 14.0f, 4, 1.5f);
-                            yoga.addButton("default", kActCamEnvDefault, !envMix && envVal == 0, 14.0f, 4, 1.5f);
-                            yoga.addButton("image",   kActCamEnvImage,   !envMix && envVal == 2, 14.0f, 4, 1.5f);
-                            yoga.endBox(); yoga.endBox();
+                            uiTree.beginBox(r4);
+                            uiTree.addText("environment", FontKind::Mono, 14.0f, palette::kTextDim);
+                            BoxStyle eg = makeBtnGrp(); uiTree.beginBox(eg);
+                            uiTree.addButton("off",     kActCamEnvOff,     !envMix && envVal == 1, 14.0f, 4, 1.5f);
+                            uiTree.addButton("default", kActCamEnvDefault, !envMix && envVal == 0, 14.0f, 4, 1.5f);
+                            uiTree.addButton("image",   kActCamEnvImage,   !envMix && envVal == 2, 14.0f, 4, 1.5f);
+                            uiTree.endBox(); uiTree.endBox();
 
                             BoxStyle r5 = makeWrapRow();
-                            yoga.beginBox(r5);
+                            uiTree.beginBox(r5);
                             const bool isActiveCam = (sel == state.activeCameraEntity);
                             std::string renderLbl = "render";
                             if (isActiveCam && state.exportActive) {
@@ -3031,21 +3011,21 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 const u32 pct = render::pendingSamplePercent(state.ptStatus.accumulatedSpp, cp->samples);
                                 renderLbl = std::to_string(pct) + "%";
                             }
-                            yoga.addText(renderLbl, FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle rg2 = makeBtnGrp(); yoga.beginBox(rg2);
+                            uiTree.addText(renderLbl, FontKind::Mono, 14.0f, palette::kTextDim);
+                            BoxStyle rg2 = makeBtnGrp(); uiTree.beginBox(rg2);
                             const bool stopView  = state.exportActive && state.exportKind == 1u;
                             const bool stopImage = state.exportActive && state.exportKind == 2u;
                             const bool stopVideo = state.exportActive && state.exportKind == 3u;
-                            yoga.addButton(stopView  ? "stop" : "view",
+                            uiTree.addButton(stopView  ? "stop" : "view",
                                            kActBaseHost + static_cast<u32>(stopView ? EditorHostEvent::CameraCancelExport : EditorHostEvent::CameraExportViewPng),
                                            stopView, 14.0f, 4, 1.5f);
-                            yoga.addButton(stopImage ? "stop" : "image",
+                            uiTree.addButton(stopImage ? "stop" : "image",
                                            kActBaseHost + static_cast<u32>(stopImage ? EditorHostEvent::CameraCancelExport : EditorHostEvent::CameraRenderPng),
                                            stopImage, 14.0f, 4, 1.5f);
-                            yoga.addButton(stopVideo ? "stop" : "video",
+                            uiTree.addButton(stopVideo ? "stop" : "video",
                                            kActBaseHost + static_cast<u32>(stopVideo ? EditorHostEvent::CameraCancelExport : EditorHostEvent::CameraRenderVideo),
                                            stopVideo, 14.0f, 4, 1.5f);
-                            yoga.endBox(); yoga.endBox();
+                            uiTree.endBox(); uiTree.endBox();
                         }
                     } else if (k == EntityKind::Light) {
                         if (const auto* lp = scene.lightParams(sel)) {
@@ -3058,41 +3038,41 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             if (sap->kind == "car") {
                                 const bool cpMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.stockAssetParams(e); return p ? p->preset : std::string{}; });
                                 BoxStyle cr{}; cr.dir = FlexDir::Row; cr.align = Align::Center; cr.justify = Justify::SpaceBetween; cr.heightDip = 20.0f;
-                                yoga.beginBox(cr);
+                                uiTree.beginBox(cr);
                                 {
                                     BoxStyle lb{}; lb.dir = FlexDir::Row; lb.align = Align::Center; lb.flexGrow = 1.0f;
                                     lb.heightDip = 20.0f; lb.interactive = true; lb.blocksViewportInput = true;
-                                    yoga.beginBox(lb, kActStockCarPresetLab);
-                                    yoga.addText("color preset", FontKind::Mono, 14.0f, palette::kTextDim);
-                                    yoga.endBox();
+                                    uiTree.beginBox(lb, kActStockCarPresetLab);
+                                    uiTree.addText("color preset", FontKind::Mono, 14.0f, palette::kTextDim);
+                                    uiTree.endBox();
                                 }
-                                yoga.addButton(cpMix ? "multiple" : sap->preset, kActStockCarPresetCyc, false, 14.0f, 5, 1.5f);
-                                yoga.endBox();
+                                uiTree.addButton(cpMix ? "multiple" : sap->preset, kActStockCarPresetCyc, false, 14.0f, 5, 1.5f);
+                                uiTree.endBox();
                             } else if (sap->kind == "human") {
                                 const bool tMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.stockAssetParams(e); return p ? p->preset : std::string{}; });
                                 const bool pMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.stockAssetParams(e); return p ? p->pose : std::string{}; });
                                 BoxStyle r1 = makeWrapRow();
-                                yoga.beginBox(r1);
-                                yoga.addText("type", FontKind::Mono, 14.0f, palette::kTextDim);
-                                BoxStyle g1 = makeBtnGrp(); yoga.beginBox(g1);
-                                yoga.addButton("man",   kActStockHumanMan,   !tMix && sap->preset == "man", 14.0f, 5, 1.5f);
-                                yoga.addButton("woman", kActStockHumanWoman, !tMix && sap->preset != "man", 14.0f, 5, 1.5f);
-                                yoga.endBox(); yoga.endBox();
+                                uiTree.beginBox(r1);
+                                uiTree.addText("type", FontKind::Mono, 14.0f, palette::kTextDim);
+                                BoxStyle g1 = makeBtnGrp(); uiTree.beginBox(g1);
+                                uiTree.addButton("man",   kActStockHumanMan,   !tMix && sap->preset == "man", 14.0f, 5, 1.5f);
+                                uiTree.addButton("woman", kActStockHumanWoman, !tMix && sap->preset != "man", 14.0f, 5, 1.5f);
+                                uiTree.endBox(); uiTree.endBox();
 
                                 BoxStyle r2 = makeWrapRow();
-                                yoga.beginBox(r2);
-                                yoga.addText("pose", FontKind::Mono, 14.0f, palette::kTextDim);
-                                BoxStyle g2 = makeBtnGrp(); yoga.beginBox(g2);
-                                yoga.addButton("stand", kActStockHumanStand, !pMix && sap->pose == "stand", 14.0f, 4.5f, 1.5f);
-                                yoga.addButton("sit",   kActStockHumanSit,   !pMix && sap->pose == "sit",   14.0f, 4.5f, 1.5f);
-                                yoga.addButton("walk",  kActStockHumanWalk,  !pMix && sap->pose == "walk",  14.0f, 4.5f, 1.5f);
-                                yoga.endBox(); yoga.endBox();
+                                uiTree.beginBox(r2);
+                                uiTree.addText("pose", FontKind::Mono, 14.0f, palette::kTextDim);
+                                BoxStyle g2 = makeBtnGrp(); uiTree.beginBox(g2);
+                                uiTree.addButton("stand", kActStockHumanStand, !pMix && sap->pose == "stand", 14.0f, 4.5f, 1.5f);
+                                uiTree.addButton("sit",   kActStockHumanSit,   !pMix && sap->pose == "sit",   14.0f, 4.5f, 1.5f);
+                                uiTree.addButton("walk",  kActStockHumanWalk,  !pMix && sap->pose == "walk",  14.0f, 4.5f, 1.5f);
+                                uiTree.endBox(); uiTree.endBox();
                             }
                         }
                         emitAttrNumRow("Crease Angle", kMeshCreaseDeg, state.selectedCreaseDeg, 2);
                     }
                 }
-                yoga.endBox();
+                uiTree.endBox();
             }
 
             // -----------------------------------------------------------------
@@ -3102,7 +3082,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 BoxStyle grid{};
                 grid.dir  = FlexDir::Row;
                 grid.wrap = true;
-                yoga.beginBox(grid);
+                uiTree.beginBox(grid);
                 struct LibItem { bool empty; IconId icon; EditorHostEvent ev; };
                 // Exact order from index.html line 21214:
                 // ['square','circle','polyhedron','text','helix','gear','pulley',null,
@@ -3132,18 +3112,18 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 for (const auto& it : kLib) {
                     if (it.empty) {
                         BoxStyle sp{}; sp.widthDip = 32.0f; sp.heightDip = 32.0f; sp.flexShrink = 0.0f;
-                        yoga.beginBox(sp); yoga.endBox();
+                        uiTree.beginBox(sp); uiTree.endBox();
                     } else {
                         BoxStyle b{};
                         b.widthDip = 32.0f; b.heightDip = 32.0f; b.flexShrink = 0.0f;
                         b.hoverBgColor = packRgba8(0x3A, 0x3A, 0x3A, 255);
                         b.interactive = true; b.blocksViewportInput = true;
                         b.hasIcon = true; b.icon = it.icon;
-                        yoga.beginBox(b, kActBaseHost + static_cast<u32>(it.ev));
-                        yoga.endBox();
+                        uiTree.beginBox(b, kActBaseHost + static_cast<u32>(it.ev));
+                        uiTree.endBox();
                     }
                 }
-                yoga.endBox();
+                uiTree.endBox();
             }
 
             // -----------------------------------------------------------------
@@ -3156,7 +3136,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 me.padX       = 4.0f;
                 me.padY       = 3.0f;
                 me.flexShrink = 0.0f;
-                panelContentNode = yoga.beginBox(me);
+                panelContentNode = uiTree.beginBox(me);
 
                 // Top section: 53x53 sphere preview + 27x22 color tex btn | H/S/L bars + numeric inputs
                 {
@@ -3166,7 +3146,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     top.gap        = 8.0f;
                     top.heightDip  = 54.0f;
                     top.flexShrink = 0.0f;
-                    yoga.beginBox(top);
+                    uiTree.beginBox(top);
 
                     // Left 53x53 preview sphere container
                     {
@@ -3181,7 +3161,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         pv.checkerCellDip      = 8.0f;
                         pv.interactive         = true;
                         pv.blocksViewportInput = true;
-                        matPreviewNode = yoga.beginBox(pv, kActMatPreviewDrag);
+                        matPreviewNode = uiTree.beginBox(pv, kActMatPreviewDrag);
 
                         // Bottom-right 27x22 Load Color Texture button
                         const u32 colAsset = mat.mapAssets[kMapColor];
@@ -3200,10 +3180,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         tb.icon                = IconId::TexLoad;
                         tb.interactive         = true;
                         tb.blocksViewportInput = true;
-                        matTexSlotNodes[kMapColor] = yoga.beginBox(tb, kActMatSlotBase + kMapColor);
-                        yoga.endBox();
+                        matTexSlotNodes[kMapColor] = uiTree.beginBox(tb, kActMatSlotBase + kMapColor);
+                        uiTree.endBox();
 
-                        yoga.endBox();
+                        uiTree.endBox();
                     }
 
                     // Right H/S/L rows (3 rows x 16dip + 3dip gap = 54dip)
@@ -3212,7 +3192,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         rhs.dir      = FlexDir::Column;
                         rhs.flexGrow = 1.0f;
                         rhs.gap      = 3.0f;
-                        yoga.beginBox(rhs);
+                        uiTree.beginBox(rhs);
 
                         constexpr const char* kHslLabs[3] = {"H", "S", "L"};
                         const u32 hslFids[3] = {kMatHue, kMatSat, kMatLit};
@@ -3227,12 +3207,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             r.align     = Align::Center;
                             r.heightDip = 16.0f;
                             r.gap       = 4.0f;
-                            yoga.beginBox(r);
+                            uiTree.beginBox(r);
 
                             BoxStyle lb{}; lb.widthDip = 12.0f; lb.heightDip = 16.0f; lb.interactive = true; lb.blocksViewportInput = true;
-                            yoga.beginBox(lb, kActNumScrubBase + hslFids[i]);
-                            yoga.addText(kHslLabs[i], FontKind::Mono, 14.0f, hslLabCol);
-                            yoga.endBox();
+                            uiTree.beginBox(lb, kActNumScrubBase + hslFids[i]);
+                            uiTree.addText(kHslLabs[i], FontKind::Mono, 14.0f, hslLabCol);
+                            uiTree.endBox();
 
                             BoxStyle bar{};
                             bar.flexGrow    = 1.0f;
@@ -3240,8 +3220,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             bar.radiusDip   = 3.0f;
                             bar.interactive = true;
                             bar.blocksViewportInput = true;
-                            hslBarNodes[static_cast<size_t>(i)] = yoga.beginBox(bar, kActHslBarBase + static_cast<u32>(i));
-                            yoga.endBox();
+                            hslBarNodes[static_cast<size_t>(i)] = uiTree.beginBox(bar, kActHslBarBase + static_cast<u32>(i));
+                            uiTree.endBox();
 
                             const bool ed = (editFieldId_ == hslFids[i]);
                             BoxStyle inp{};
@@ -3258,17 +3238,17 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             inp.borderWidth = ed ? 1.0f : 0.0f;
                             inp.interactive = true;
                             inp.blocksViewportInput = true;
-                            const u32 nId = yoga.beginBox(inp, kActNumEditBase + hslFids[i]);
+                            const u32 nId = uiTree.beginBox(inp, kActNumEditBase + hslFids[i]);
                             if (ed) activeNumEditNode = nId;
-                            yoga.addText(ed ? editBuffer_ : fmtFieldDisplay(hslFids[i], hslVals[i], 1),
+                            uiTree.addText(ed ? editBuffer_ : fmtFieldDisplay(hslFids[i], hslVals[i], 1),
                                          FontKind::Mono, 14.0f, ed ? packRgba8(255, 255, 255, 255) : hslValCol);
-                            yoga.endBox();
+                            uiTree.endBox();
 
-                            yoga.endBox();
+                            uiTree.endBox();
                         }
-                        yoga.endBox();
+                        uiTree.endBox();
                     }
-                    yoga.endBox(); // top
+                    uiTree.endBox(); // top
                 }
 
                 // Bottom section: top 3 rows share width with right-aligned 105x48 7x3 PAL color grid!
@@ -3279,14 +3259,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     topP.align      = Align::Start;
                     topP.padTop     = 7.0f;
                     topP.flexShrink = 0.0f;
-                    yoga.beginBox(topP);
+                    uiTree.beginBox(topP);
 
                     // Left 3 rows (Emissive, Roughness, Metalness)
                     BoxStyle lp3{};
                     lp3.dir      = FlexDir::Column;
                     lp3.gap      = 3.0f;
                     lp3.flexShrink = 0.0f;
-                    yoga.beginBox(lp3);
+                    uiTree.beginBox(lp3);
 
                     auto emitMatTexSlotBtn = [&](u32 mapSlot) {
                         const u32 aIdx = mat.mapAssets[mapSlot];
@@ -3304,8 +3284,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         tb.icon         = IconId::TexLoadSmall;
                         tb.interactive  = true;
                         tb.blocksViewportInput = true;
-                        matTexSlotNodes[mapSlot] = yoga.beginBox(tb, kActMatSlotBase + mapSlot);
-                        yoga.endBox();
+                        matTexSlotNodes[mapSlot] = uiTree.beginBox(tb, kActMatSlotBase + mapSlot);
+                        uiTree.endBox();
                     };
 
                     auto emitMatParamRow = [&](u32 mapSlot, const char* label, u32 fieldId, f64 val, int dec, bool wide, bool showNormalY = false) {
@@ -3319,7 +3299,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         r.heightDip  = 16.0f;
                         r.gap        = 2.0f;
                         r.flexShrink = 0.0f;
-                        yoga.beginBox(r);
+                        uiTree.beginBox(r);
 
                         if (mapSlot != kInvalidU32) {
                             emitMatTexSlotBtn(mapSlot);
@@ -3334,8 +3314,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         lb.flexShrink = 0.0f;
                         lb.interactive = true;
                         lb.blocksViewportInput = true;
-                        yoga.beginBox(lb, kActNumScrubBase + fieldId);
-                        yoga.addText(label, FontKind::Mono, 14.0f, mLabCol);
+                        uiTree.beginBox(lb, kActNumScrubBase + fieldId);
+                        uiTree.addText(label, FontKind::Mono, 14.0f, mLabCol);
                         if (showNormalY) {
                             const bool hasNorm = (mat.mapAssets[kMapNormal] != kInvalidU32);
                             BoxStyle ny{};
@@ -3350,12 +3330,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             ny.hoverBgColor = hasNorm ? packRgba8(0x3A, 0x3A, 0x3A, 255) : 0;
                             ny.interactive  = hasNorm;
                             ny.blocksViewportInput = hasNorm;
-                            yoga.beginBox(ny, hasNorm ? kActMatNormalY : 0u);
-                            yoga.addText((hasNorm && mat.normalY < 0.0) ? "\xE2\x88\x92Y" : "+Y",
+                            uiTree.beginBox(ny, hasNorm ? kActMatNormalY : 0u);
+                            uiTree.addText((hasNorm && mat.normalY < 0.0) ? "\xE2\x88\x92Y" : "+Y",
                                          FontKind::Mono, 14.0f, hasNorm ? palette::kTextEdit : palette::kTextDim);
-                            yoga.endBox();
+                            uiTree.endBox();
                         }
-                        yoga.endBox();
+                        uiTree.endBox();
 
                         const bool ed = (editFieldId_ == fieldId);
                         BoxStyle inp{};
@@ -3373,19 +3353,19 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         inp.borderWidth = ed ? 1.0f : 0.0f;
                         inp.interactive = true;
                         inp.blocksViewportInput = true;
-                        const u32 nId = yoga.beginBox(inp, kActNumEditBase + fieldId);
+                        const u32 nId = uiTree.beginBox(inp, kActNumEditBase + fieldId);
                         if (ed) { activeNumEditNode = nId; activeNumEditPadDip = 3.0f; }
-                        yoga.addText(ed ? editBuffer_ : fmtFieldDisplay(fieldId, val, dec),
+                        uiTree.addText(ed ? editBuffer_ : fmtFieldDisplay(fieldId, val, dec),
                                      FontKind::Mono, 14.0f, ed ? packRgba8(255, 255, 255, 255) : mValCol);
-                        yoga.endBox();
+                        uiTree.endBox();
 
-                        yoga.endBox();
+                        uiTree.endBox();
                     };
 
                     emitMatParamRow(kMapEmission, "Emissive",  kMatEmm,   mat.emm,   1, false);
                     emitMatParamRow(kMapRough,    "Roughness", kMatRough, mat.rough, 1, false);
                     emitMatParamRow(kMapMetal,    "Metalness", kMatMetal, mat.metal, 1, false);
-                    yoga.endBox();
+                    uiTree.endBox();
 
                     // Right 7x3 PAL quick color swatch grid (105 x 48 dip, #fff hover inset border!)
                     BoxStyle palBox{};
@@ -3394,7 +3374,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     palBox.widthDip   = 105.0f;
                     palBox.heightDip  = 48.0f;
                     palBox.flexShrink = 0.0f;
-                    yoga.beginBox(palBox);
+                    uiTree.beginBox(palBox);
                     for (u32 pi = 0; pi < 21; ++pi) {
                         const auto& ph = kMaterialPaletteHsl[pi];
                         const Vec3f rgb = MaterialRecord::hslToSrgb(ph.h, ph.s, ph.l);
@@ -3408,12 +3388,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         sw.hoverBorderWidth = 1.0f;
                         sw.interactive      = true;
                         sw.blocksViewportInput = true;
-                        yoga.beginBox(sw, kActMatPalBase + pi);
-                        yoga.endBox();
+                        uiTree.beginBox(sw, kActMatPalBase + pi);
+                        uiTree.endBox();
                     }
-                    yoga.endBox();
+                    uiTree.endBox();
 
-                    yoga.endBox(); // topP
+                    uiTree.endBox(); // topP
 
                     // Remaining Material Editor rows (exact HTML order & UV-gated AO!)
                     bool matHasUv = false;
@@ -3453,7 +3433,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     restP.dir    = FlexDir::Column;
                     restP.padTop = 3.0f;
                     restP.gap    = 3.0f;
-                    yoga.beginBox(restP);
+                    uiTree.beginBox(restP);
                     emitMatParamRow(kMapOpacity,    "Transparency", kMatOpac,     mat.opac,      1, true);
                     emitMatParamRow(kMapNormal,     "Normal",       kMatBump,     mat.bump,      1, true, true);
                     if (matHasUv) {
@@ -3463,21 +3443,21 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         aoRow.heightDip  = 16.0f;
                         aoRow.gap        = 2.0f;
                         aoRow.flexShrink = 0.0f;
-                        yoga.beginBox(aoRow);
+                        uiTree.beginBox(aoRow);
                         emitMatTexSlotBtn(kMapAo);
                         BoxStyle aol{}; aol.dir = FlexDir::Row; aol.align = Align::Center; aol.widthDip = 97.0f; aol.heightDip = 16.0f;
-                        yoga.beginBox(aol);
-                        yoga.addText("AO", FontKind::Mono, 14.0f, palette::kTextDim);
-                        yoga.endBox();
-                        yoga.endBox();
+                        uiTree.beginBox(aol);
+                        uiTree.addText("AO", FontKind::Mono, 14.0f, palette::kTextDim);
+                        uiTree.endBox();
+                        uiTree.endBox();
                     }
                     emitMatParamRow(kInvalidU32,    "IOR",          kMatIor,      mat.ior,       3, true);
                     emitMatParamRow(kInvalidU32,    "SSS",          kMatSss,      mat.sss,       1, true);
                     emitMatParamRow(kInvalidU32,    "SSS radius",   kMatSssRad,   mat.sssRadius, 3, true);
-                    yoga.endBox();
+                    uiTree.endBox();
                 }
 
-                yoga.endBox();
+                uiTree.endBox();
             }
 
             // -----------------------------------------------------------------
@@ -3491,7 +3471,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 ml.padX       = 2.0f;
                 ml.padY       = 2.0f;
                 ml.flexShrink = 0.0f;
-                panelContentNode = yoga.beginBox(ml);
+                panelContentNode = uiTree.beginBox(ml);
 
                 const auto& mats = scene.materials();
                 for (u32 mi = 0; mi < static_cast<u32>(mats.size()); ++mi) {
@@ -3515,16 +3495,16 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     card.borderWidth         = selM ? 1.0f : 0.0f;
                     card.interactive         = true;
                     card.blocksViewportInput = true;
-                    const u32 cNode = yoga.beginBox(card, kActMatCardBase + mi);
+                    const u32 cNode = uiTree.beginBox(card, kActMatCardBase + mi);
                     matCardBoxNodes.emplace_back(mi, cNode);
 
                     BoxStyle sph{};
                     sph.widthDip   = 53.0f;
                     sph.heightDip  = 53.0f;
                     sph.flexShrink = 0.0f;
-                    const u32 sNode = yoga.beginBox(sph);
+                    const u32 sNode = uiTree.beginBox(sph);
                     matCardSphereNodes.emplace_back(mi, sNode);
-                    yoga.endBox();
+                    uiTree.endBox();
 
                     BoxStyle nm{};
                     nm.dir = FlexDir::Row; nm.align = Align::Center; nm.justify = Justify::Center;
@@ -3535,16 +3515,16 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     nm.borderWidth  = renM ? 1.0f : 0.0f;
                     nm.interactive  = true;
                     nm.blocksViewportInput = true;
-                    const u32 nmNode = yoga.beginBox(nm, kActMatCardRenameBase + mi);
+                    const u32 nmNode = uiTree.beginBox(nm, kActMatCardRenameBase + mi);
                     matCardNameNodes.emplace_back(mi, nmNode);
                     if (renM) activeTextEditNode = nmNode;
-                    yoga.addText(renM ? (textEditBuffer_ + "_") : truncStr(mats[mi].name, 6),
-                                 FontKind::Mono, 14.0f, renM ? packRgba8(255, 255, 255, 255) : palette::kTextDim);
-                    yoga.endBox();
+                    if (renM) uiTree.field(textEditBuffer_,0xffffffffu,&textField_);
+                    else uiTree.addText(truncStr(mats[mi].name,6),FontKind::Mono,14.f,palette::kTextDim);
+                    uiTree.endBox();
 
-                    yoga.endBox();
+                    uiTree.endBox();
                 }
-                yoga.endBox();
+                uiTree.endBox();
             }
 
             // -----------------------------------------------------------------
@@ -3555,7 +3535,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 tg.dir        = FlexDir::Row;
                 tg.wrap       = true;
                 tg.flexShrink = 0.0f;
-                panelContentNode = yoga.beginBox(tg);
+                panelContentNode = uiTree.beginBox(tg);
 
                 u32 cardIdx = 0;
                 // Collect built-in texture filenames so scene assets loaded from built-ins do not create duplicate cards!
@@ -3588,8 +3568,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     tc.borderWidth         = onT ? 1.0f : 0.0f;
                     tc.interactive         = true;
                     tc.blocksViewportInput = true;
-                    yoga.beginBox(tc, kActTexCardBase + cardIdx);
-                    yoga.endBox();
+                    uiTree.beginBox(tc, kActTexCardBase + cardIdx);
+                    uiTree.endBox();
                     sceneTexAssetIndices.push_back(ai);
                     ++cardIdx;
                 }
@@ -3610,13 +3590,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         tc.borderWidth         = onT ? 1.0f : 0.0f;
                         tc.interactive         = true;
                         tc.blocksViewportInput = true;
-                        const u32 tn = yoga.beginBox(tc, kActTexCardBase + cardIdx);
+                        const u32 tn = uiTree.beginBox(tc, kActTexCardBase + cardIdx);
                         texLibNodes.emplace_back(fullPath, tn);
-                        yoga.endBox();
+                        uiTree.endBox();
                         ++cardIdx;
                     }
                 }
-                yoga.endBox();
+                uiTree.endBox();
             }
 
             // -----------------------------------------------------------------
@@ -3626,7 +3606,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 BoxStyle pg{};
                 pg.dir  = FlexDir::Row;
                 pg.wrap = true;
-                yoga.beginBox(pg);
+                uiTree.beginBox(pg);
                 BoxStyle item{};
                 item.widthDip            = 32.0f;
                 item.heightDip           = 32.0f;
@@ -3637,12 +3617,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 item.blocksViewportInput = true;
                 item.hasIcon             = true;
                 item.icon                = IconId::PluginAtomic;
-                yoga.beginBox(item, kActPluginToggleBase);
-                yoga.endBox();
-                yoga.endBox();
+                uiTree.beginBox(item, kActPluginToggleBase);
+                uiTree.endBox();
+                uiTree.endBox();
             }
 
-            yoga.endBox(); // #panels
+            uiTree.endBox(); // #panels
         }
 
         // === 4.5 #modelbar (8 x 32x32 icons matching index.html!) ===
@@ -3651,16 +3631,16 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             mb.dir        = FlexDir::Row;
             mb.heightDip  = 32.0f;
             mb.flexShrink = 0.0f;
-            yoga.beginBox(mb);
-            yoga.addIconButton(IconId::Instance, kActBaseHost + static_cast<u32>(EditorHostEvent::CreateInstance), false, 32, 32, 6);
-            yoga.addIconButton(IconId::Boolean,  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateBoolean),  false, 32, 32, 6);
-            yoga.addIconButton(IconId::Unite,    kActBaseHost + static_cast<u32>(EditorHostEvent::CreateUnite),    false, 32, 32, 6);
-            yoga.addIconButton(IconId::Symmetry, kActBaseHost + static_cast<u32>(EditorHostEvent::CreateSymmetry), false, 32, 32, 6);
-            yoga.addIconButton(IconId::Cloner,   kActBaseHost + static_cast<u32>(EditorHostEvent::CreateCloner),   false, 32, 32, 6);
-            camBtnNode = yoga.addIconButton(IconId::Camera, kActCamBtn, false, 32, 32, 6, 1.0f, true, true); // corner triangle -> Target!
-            yoga.addIconButton(IconId::Light,    kActBaseHost + static_cast<u32>(EditorHostEvent::CreateLight),    false, 32, 32, 6);
-            yoga.addIconButton(IconId::Solo,     kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleIsolate),  state.isolated, 32, 32, 6);
-            yoga.endBox();
+            uiTree.beginBox(mb);
+            uiTree.addIconButton(IconId::Instance, kActBaseHost + static_cast<u32>(EditorHostEvent::CreateInstance), false, 32, 32, 6);
+            uiTree.addIconButton(IconId::Boolean,  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateBoolean),  false, 32, 32, 6);
+            uiTree.addIconButton(IconId::Unite,    kActBaseHost + static_cast<u32>(EditorHostEvent::CreateUnite),    false, 32, 32, 6);
+            uiTree.addIconButton(IconId::Symmetry, kActBaseHost + static_cast<u32>(EditorHostEvent::CreateSymmetry), false, 32, 32, 6);
+            uiTree.addIconButton(IconId::Cloner,   kActBaseHost + static_cast<u32>(EditorHostEvent::CreateCloner),   false, 32, 32, 6);
+            camBtnNode = uiTree.addIconButton(IconId::Camera, kActCamBtn, false, 32, 32, 6, 1.0f, true, true); // corner triangle -> Target!
+            uiTree.addIconButton(IconId::Light,    kActBaseHost + static_cast<u32>(EditorHostEvent::CreateLight),    false, 32, 32, 6);
+            uiTree.addIconButton(IconId::Solo,     kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleIsolate),  state.isolated, 32, 32, 6);
+            uiTree.endBox();
         }
 
         // === 4.6 #modelbar2 (8 x 32x32 icons matching index.html!) ===
@@ -3669,19 +3649,19 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             mb2.dir        = FlexDir::Row;
             mb2.heightDip  = 32.0f;
             mb2.flexShrink = 0.0f;
-            yoga.beginBox(mb2);
+            uiTree.beginBox(mb2);
             const bool isVtx = (state.editMode == mesh_edit::EditMode::Vertex);
             const bool isEdg = (state.editMode == mesh_edit::EditMode::Edge);
             const bool isPol = (state.editMode == mesh_edit::EditMode::Polygon);
-            yoga.addIconButton(IconId::ModeVertex, kActBaseHost + static_cast<u32>(isVtx ? EditorHostEvent::SetEditModeObject : EditorHostEvent::SetEditModeVertex), isVtx, 32, 32, 6);
-            yoga.addIconButton(IconId::ModeEdge,   kActBaseHost + static_cast<u32>(isEdg ? EditorHostEvent::SetEditModeObject : EditorHostEvent::SetEditModeEdge),   isEdg, 32, 32, 6);
-            yoga.addIconButton(IconId::ModeFace,   kActBaseHost + static_cast<u32>(isPol ? EditorHostEvent::SetEditModeObject : EditorHostEvent::SetEditModePolygon), isPol, 32, 32, 6);
-            yoga.addIconButton(IconId::Spline,     kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleSplineDraw), state.splineDrawActive, 32, 32, 6);
-            yoga.addIconButton(IconId::Extrude,    kActBaseHost + static_cast<u32>(EditorHostEvent::CreateExtrude),    false, 32, 32, 6);
-            yoga.addIconButton(IconId::Lathe,      kActBaseHost + static_cast<u32>(EditorHostEvent::CreateLathe),      false, 32, 32, 6);
-            yoga.addIconButton(IconId::Sweep,      kActBaseHost + static_cast<u32>(EditorHostEvent::CreateSweep),      false, 32, 32, 6);
-            yoga.addIconButton(IconId::SplinePatch, kActBaseHost + static_cast<u32>(EditorHostEvent::CreateSplinePatch), false, 32, 32, 6);
-            yoga.endBox();
+            uiTree.addIconButton(IconId::ModeVertex, kActBaseHost + static_cast<u32>(isVtx ? EditorHostEvent::SetEditModeObject : EditorHostEvent::SetEditModeVertex), isVtx, 32, 32, 6);
+            uiTree.addIconButton(IconId::ModeEdge,   kActBaseHost + static_cast<u32>(isEdg ? EditorHostEvent::SetEditModeObject : EditorHostEvent::SetEditModeEdge),   isEdg, 32, 32, 6);
+            uiTree.addIconButton(IconId::ModeFace,   kActBaseHost + static_cast<u32>(isPol ? EditorHostEvent::SetEditModeObject : EditorHostEvent::SetEditModePolygon), isPol, 32, 32, 6);
+            uiTree.addIconButton(IconId::Spline,     kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleSplineDraw), state.splineDrawActive, 32, 32, 6);
+            uiTree.addIconButton(IconId::Extrude,    kActBaseHost + static_cast<u32>(EditorHostEvent::CreateExtrude),    false, 32, 32, 6);
+            uiTree.addIconButton(IconId::Lathe,      kActBaseHost + static_cast<u32>(EditorHostEvent::CreateLathe),      false, 32, 32, 6);
+            uiTree.addIconButton(IconId::Sweep,      kActBaseHost + static_cast<u32>(EditorHostEvent::CreateSweep),      false, 32, 32, 6);
+            uiTree.addIconButton(IconId::SplinePatch, kActBaseHost + static_cast<u32>(EditorHostEvent::CreateSplinePatch), false, 32, 32, 6);
+            uiTree.endBox();
         }
 
         // === 4.7 #toolbar (8 x 32x32 icons matching index.html!) ===
@@ -3690,26 +3670,26 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             tb.dir        = FlexDir::Row;
             tb.heightDip  = 32.0f;
             tb.flexShrink = 0.0f;
-            yoga.beginBox(tb);
+            uiTree.beginBox(tb);
 
             // Solid/Render/Off & Isoparms/Wire/Off NEVER show blue active background — icon + 0.4 opacity when off!
             const bool surfOff = isSurfaceOff(state.shadingMode);
             const IconId surfIcon = render::isRenderShadingMode(state.shadingMode) ? IconId::ShadingRender : IconId::ShadingSolid;
-            yoga.addIconButton(surfIcon, kActBaseHost + static_cast<u32>(EditorHostEvent::CycleSurfaceMode),
+            uiTree.addIconButton(surfIcon, kActBaseHost + static_cast<u32>(EditorHostEvent::CycleSurfaceMode),
                                false, 32, 32, 6, surfOff ? 0.4f : 1.0f, false);
 
             const bool linesOff = isLinesOff(state.shadingMode);
             const IconId linesIcon = isLinesWire(state.shadingMode) ? IconId::ShadingWire : IconId::ShadingCage;
-            yoga.addIconButton(linesIcon, kActBaseHost + static_cast<u32>(EditorHostEvent::CycleLinesMode),
+            uiTree.addIconButton(linesIcon, kActBaseHost + static_cast<u32>(EditorHostEvent::CycleLinesMode),
                                false, 32, 32, 6, linesOff ? 0.4f : 1.0f, false);
 
-            yoga.addIconButton(IconId::Grid,   kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleQuantize),   gizmo.quantizeEnabled(), 32, 32, 6);
-            yoga.addIconButton(IconId::Magnet, kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleSnap),       gizmo.snapEnabled(),     32, 32, 6);
-            yoga.addIconButton(IconId::Globe,  kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleCoordSpace), gizmo.coordSpace() == editor::CoordSpace::World, 32, 32, 6);
-            yoga.addIconButton(IconId::Arrow,  kActBaseHost + static_cast<u32>(EditorHostEvent::TogglePivotEdit),  gizmo.pivotEdit(),       32, 32, 6);
-            yoga.addIconButton(IconId::Cube,   kActBaseHost + static_cast<u32>(EditorHostEvent::AutoPivot),        false,                   32, 32, 6);
-            yoga.addIconButton(IconId::Square, kActToggleUv,                                                       state.uvProjectionMode,  32, 32, 6);
-            yoga.endBox();
+            uiTree.addIconButton(IconId::Grid,   kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleQuantize),   gizmo.quantizeEnabled(), 32, 32, 6);
+            uiTree.addIconButton(IconId::Magnet, kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleSnap),       gizmo.snapEnabled(),     32, 32, 6);
+            uiTree.addIconButton(IconId::Globe,  kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleCoordSpace), gizmo.coordSpace() == editor::CoordSpace::World, 32, 32, 6);
+            uiTree.addIconButton(IconId::Arrow,  kActBaseHost + static_cast<u32>(EditorHostEvent::TogglePivotEdit),  gizmo.pivotEdit(),       32, 32, 6);
+            uiTree.addIconButton(IconId::Cube,   kActBaseHost + static_cast<u32>(EditorHostEvent::AutoPivot),        false,                   32, 32, 6);
+            uiTree.addIconButton(IconId::Square, kActToggleUv,                                                       state.uvProjectionMode,  32, 32, 6);
+            uiTree.endBox();
         }
 
         // === 4.8 #timeline (30dip compact row matching index.html!) ===
@@ -3753,14 +3733,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             tlb.heightDip  = 30.0f;
             tlb.padLeft    = 2.0f;
             tlb.flexShrink = 0.0f;
-            timelineRowNode = yoga.beginBox(tlb);
+            timelineRowNode = uiTree.beginBox(tlb);
 
             {
                 BoxStyle lb{}; lb.dir = FlexDir::Row; lb.align = Align::Center; lb.minWidthDip = 40.0f; lb.heightDip = 20.0f;
                 lb.interactive = true; lb.blocksViewportInput = true;
-                yoga.beginBox(lb, kActNumScrubBase + kTlCurFrame);
-                yoga.addText(speedLbl, FontKind::Mono, 14.0f, palette::kTextDim);
-                yoga.endBox();
+                uiTree.beginBox(lb, kActNumScrubBase + kTlCurFrame);
+                uiTree.addText(speedLbl, FontKind::Mono, 14.0f, palette::kTextDim);
+                uiTree.endBox();
             }
 
             auto tlInput = [&](u32 fid, f64 val) {
@@ -3778,30 +3758,30 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 inp.hoverBgColor = 0;
                 inp.interactive = true;
                 inp.blocksViewportInput = true;
-                const u32 nId = yoga.beginBox(inp, kActNumEditBase + fid);
+                const u32 nId = uiTree.beginBox(inp, kActNumEditBase + fid);
                 if (ed) activeNumEditNode = nId;
-                yoga.addText(ed ? editBuffer_ : fmtFieldDisplay(fid, val, 0), FontKind::Mono, 14.0f, palette::kTextEdit);
-                yoga.endBox();
+                uiTree.addText(ed ? editBuffer_ : fmtFieldDisplay(fid, val, 0), FontKind::Mono, 14.0f, palette::kTextEdit);
+                uiTree.endBox();
             };
 
             tlInput(kTlCurFrame, tl.currentFrame);
             {
                 BoxStyle sep{}; sep.dir = FlexDir::Row; sep.align = Align::Center; sep.marginLeft = 1.0f; sep.marginRight = 1.0f;
-                yoga.beginBox(sep);
-                yoga.addText("/", FontKind::Mono, 14.0f, palette::kTextDim);
-                yoga.endBox();
+                uiTree.beginBox(sep);
+                uiTree.addText("/", FontKind::Mono, 14.0f, palette::kTextDim);
+                uiTree.endBox();
             }
             tlInput(kTlTotalFrames, tl.endFrame);
 
-            yoga.addIconButton(tl.playing ? IconId::TlPause : IconId::TlPlay,
+            uiTree.addIconButton(tl.playing ? IconId::TlPause : IconId::TlPlay,
                                kActBaseHost + static_cast<u32>(EditorHostEvent::AnimTogglePlay), false, 28, 28, 3, 1.0f, false);
-            yoga.addIconButton(IconId::TlLoop,
+            uiTree.addIconButton(IconId::TlLoop,
                                kActBaseHost + static_cast<u32>(EditorHostEvent::AnimToggleLoop), tl.loop, 28, 28, 3);
-            yoga.addIconButton(IconId::TlPrev,
+            uiTree.addIconButton(IconId::TlPrev,
                                kActBaseHost + static_cast<u32>(EditorHostEvent::AnimPrevKey), false, 28, 28, 3, 1.0f, false);
-            yoga.addIconButton(IconId::TlNext,
+            uiTree.addIconButton(IconId::TlNext,
                                kActBaseHost + static_cast<u32>(EditorHostEvent::AnimNextKey), false, 28, 28, 3, 1.0f, false);
-            yoga.endBox();
+            uiTree.endBox();
         }
 
         // === 4.9 #units (20dip row: unit − mm +  rescale − +) ===
@@ -3814,37 +3794,37 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             ur.padY       = 2.0f;
             ur.gap        = 8.0f;
             ur.flexShrink = 0.0f;
-            yoga.beginBox(ur);
+            uiTree.beginBox(ur);
 
             auto uBtn = [&](const char* txt, u32 act) {
                 BoxStyle b{};
                 b.dir = FlexDir::Row; b.align = Align::Center; b.justify = Justify::Center;
                 b.widthDip = 16.0f; b.heightDip = 16.0f; b.radiusDip = 3.0f; b.flexShrink = 0.0f;
                 b.hoverBgColor = palette::kBgHover; b.interactive = true; b.blocksViewportInput = true;
-                yoga.beginBox(b, act);
-                yoga.addText(txt, FontKind::Mono, 14.0f, palette::kTextEdit);
-                yoga.endBox();
+                uiTree.beginBox(b, act);
+                uiTree.addText(txt, FontKind::Mono, 14.0f, palette::kTextEdit);
+                uiTree.endBox();
             };
 
             BoxStyle g1{}; g1.dir = FlexDir::Row; g1.align = Align::Center; g1.gap = 2.0f;
-            yoga.beginBox(g1);
-            yoga.addText("unit", FontKind::Mono, 14.0f, palette::kTextDim);
+            uiTree.beginBox(g1);
+            uiTree.addText("unit", FontKind::Mono, 14.0f, palette::kTextDim);
             uBtn("\xE2\x88\x92", kActUnitDec);
             BoxStyle uv{}; uv.dir = FlexDir::Row; uv.justify = Justify::Center; uv.minWidthDip = 26.0f;
-            yoga.beginBox(uv);
-            yoga.addText(scene.displayUnit().suffix, FontKind::Mono, 14.0f, palette::kTextEdit);
-            yoga.endBox();
+            uiTree.beginBox(uv);
+            uiTree.addText(scene.displayUnit().suffix, FontKind::Mono, 14.0f, palette::kTextEdit);
+            uiTree.endBox();
             uBtn("+", kActUnitInc);
-            yoga.endBox();
+            uiTree.endBox();
 
             BoxStyle g2{}; g2.dir = FlexDir::Row; g2.align = Align::Center; g2.gap = 2.0f;
-            yoga.beginBox(g2);
-            yoga.addText("rescale", FontKind::Mono, 14.0f, palette::kTextDim);
+            uiTree.beginBox(g2);
+            uiTree.addText("rescale", FontKind::Mono, 14.0f, palette::kTextDim);
             uBtn("\xE2\x88\x92", kActBaseHost + static_cast<u32>(EditorHostEvent::RescaleDown));
             uBtn("+", kActBaseHost + static_cast<u32>(EditorHostEvent::RescaleUp));
-            yoga.endBox();
+            uiTree.endBox();
 
-            yoga.endBox();
+            uiTree.endBox();
         }
 
         // === 4.10 #hud (Coordinate Manager: position | rotation | size + x/y/z!) ===
@@ -3857,7 +3837,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             hud.padBottom  = 1.0f;
             hud.gap        = 2.0f;
             hud.flexShrink = 0.0f;
-            hudNode = yoga.beginBox(hud);
+            hudNode = uiTree.beginBox(hud);
 
             const EntityId sel = scene.selectedEntity();
             const bool hasSel  = sel.isValid() && scene.isAlive(sel);
@@ -3892,8 +3872,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             hdr.align     = Align::Center;
             hdr.heightDip = 20.0f;
             hdr.gap       = 2.0f;
-            yoga.beginBox(hdr);
-            BoxStyle sp{}; sp.widthDip = 10.0f; sp.flexShrink = 0.0f; yoga.beginBox(sp); yoga.endBox();
+            uiTree.beginBox(hdr);
+            BoxStyle sp{}; sp.widthDip = 10.0f; sp.flexShrink = 0.0f; uiTree.beginBox(sp); uiTree.endBox();
             struct PsrHead { const char* name; u32 act; u32 maskBit; int grpIdx; };
             constexpr std::array<PsrHead, 3> kPsrH = {{
                 {"position", kActCurvesTogPos, 1u, 0},
@@ -3940,13 +3920,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 }
                 hb.interactive         = (hasSel && !sclDisabled);
                 hb.blocksViewportInput = (hasSel && !sclDisabled);
-                const u32 hNode = yoga.beginBox(hb, (hasSel && !sclDisabled) ? ph.act : 0u);
+                const u32 hNode = uiTree.beginBox(hb, (hasSel && !sclDisabled) ? ph.act : 0u);
                 hudHeaderNodes[static_cast<size_t>(ph.grpIdx)] = hNode;
                 const u32 txtCol = grpTracked ? (grpKeyed ? palette::kAnimKeyed : palette::kAnimTrack) : palette::kTextDim;
-                yoga.addText(ph.name, FontKind::Mono, 14.0f, txtCol);
-                yoga.endBox();
+                uiTree.addText(ph.name, FontKind::Mono, 14.0f, txtCol);
+                uiTree.endBox();
             }
-            yoga.endBox();
+            uiTree.endBox();
 
             Vec3d posDisp{}, rotDeg{}, scl{};
             if (hasSel) readSelectedCoords(scene, gizmo.coordSpace(), gizmo.pivotEdit(), posDisp, rotDeg, scl, meshes, compSel);
@@ -3970,13 +3950,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 row.align     = Align::Center;
                 row.heightDip = 16.0f;
                 row.gap       = 2.0f;
-                yoga.beginBox(row);
+                uiTree.beginBox(row);
 
                 BoxStyle ax{}; ax.widthDip = 10.0f; ax.flexShrink = 0.0f;
                 ax.interactive = hasSel; ax.blocksViewportInput = true;
-                yoga.beginBox(ax, hasSel ? (kActNumScrubBase + kPosF[a]) : 0u);
-                yoga.addText(kAxNames[a], FontKind::Mono, 14.0f, kAxCols[a]);
-                yoga.endBox();
+                uiTree.beginBox(ax, hasSel ? (kActNumScrubBase + kPosF[a]) : 0u);
+                uiTree.addText(kAxNames[a], FontKind::Mono, 14.0f, kAxCols[a]);
+                uiTree.endBox();
 
                 auto hudCell = [&](int colIdx, u32 fid, f64 val, AnimChannelKind ch, bool disabled) {
                     const bool ed = (editFieldId_ == fid);
@@ -3997,27 +3977,27 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     cell.borderWidth = ed ? 1.0f : 0.0f;
                     cell.interactive = !disabled;
                     cell.blocksViewportInput = true;
-                    const u32 nId = yoga.beginBox(cell, disabled ? 0u : (kActNumEditBase + fid));
+                    const u32 nId = uiTree.beginBox(cell, disabled ? 0u : (kActNumEditBase + fid));
                     hudCellNodes[static_cast<size_t>(a * 3 + colIdx)] = nId;
                     if (ed) activeNumEditNode = nId;
                     if (hasSel && !disabled) {
                         const u32 tc = ed ? packRgba8(255, 255, 255, 255) : channelColor(ch, palette::kTextEdit);
-                        yoga.addText(ed ? editBuffer_ : fmtFieldDisplay(fid, val, 4), FontKind::Mono, 14.0f, tc);
+                        uiTree.addText(ed ? editBuffer_ : fmtFieldDisplay(fid, val, 4), FontKind::Mono, 14.0f, tc);
                     }
-                    yoga.endBox();
+                    uiTree.endBox();
                 };
 
                 hudCell(0, kPosF[a], pArr[a], kChPos[a], !hasSel);
                 hudCell(1, kRotF[a], rArr[a], kChRot[a], !hasSel);
                 hudCell(2, kSclF[a], sArr[a], kChScl[a], !hasSel || gizmo.pivotEdit());
 
-                yoga.endBox();
+                uiTree.endBox();
             }
 
-            yoga.endBox(); // #hud
+            uiTree.endBox(); // #hud
         }
 
-        yoga.endBox(); // #panel
+        uiTree.endBox(); // #panel
     }
 
     // -------------------------------------------------------------------------
@@ -4037,7 +4017,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         crv.heightDip           = cHDip;
         crv.bgColor             = palette::kBgDark; // #101010
         crv.blocksViewportInput = true;
-        yoga.beginBox(crv);
+        uiTree.beginBox(crv);
 
         // 1px #000 resizable top divider (#frame-curves-divider; hit band ±3px handled in press logic)
         BoxStyle div{};
@@ -4045,8 +4025,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         div.bgColor      = palette::kBgBlack;
         div.hoverBgColor = 0;
         div.interactive  = true;
-        curvesDividerNode = yoga.beginBox(div);
-        yoga.endBox();
+        curvesDividerNode = uiTree.beginBox(div);
+        uiTree.endBox();
 
         // Full-bleed curve plotting canvas + bottom 16px #1b1b1b track strip
         BoxStyle cv{};
@@ -4054,8 +4034,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         cv.bgColor             = palette::kBgDark;
         cv.interactive         = true;
         cv.blocksViewportInput = true;
-        curvesCanvasNode = yoga.beginBox(cv);
-        yoga.endBox();
+        curvesCanvasNode = uiTree.beginBox(cv);
+        uiTree.endBox();
 
         // Floating #frame-curves-modes (shown ONLY when !trackOnly && visibleChannels >= 2)
         std::vector<std::string> visCurveLabels;
@@ -4073,7 +4053,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             modes.posTopDip  = 3.0f;
             modes.widthDip   = std::max(0.0f, cWDip - 28.0f);
             modes.heightDip  = 18.0f;
-            yoga.beginBox(modes);
+            uiTree.beginBox(modes);
             auto emitModePill = [&](const std::string& lbl, u32 act, bool active, u32 txtCol = 0u) {
                 BoxStyle pb{};
                 pb.dir                 = FlexDir::Row;
@@ -4088,10 +4068,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 pb.borderColor         = active ? palette::kBorderActive : packRgba8(0x44, 0x44, 0x44, 255);
                 pb.interactive         = true;
                 pb.blocksViewportInput = true;
-                yoga.beginBox(pb, act);
+                uiTree.beginBox(pb, act);
                 const u32 tc = (txtCol != 0u) ? txtCol : (active ? packRgba8(255, 255, 255, 255) : palette::kTextEdit);
-                yoga.addText(lbl, FontKind::Mono, 11.0f, tc);
-                yoga.endBox();
+                uiTree.addText(lbl, FontKind::Mono, 11.0f, tc);
+                uiTree.endBox();
             };
             if (curvesViewMode_ >= 1u) {
                 auto pillLbl = [](const std::string& s) -> std::string {
@@ -4118,7 +4098,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             emitModePill("Time", kActCurvesMode1D, curvesViewMode_ == 0u);
             emitModePill("2D",   kActCurvesMode2D, curvesViewMode_ == 1u);
             if (visibleChannels >= 3u) emitModePill("3D", kActCurvesMode3D, curvesViewMode_ == 2u);
-            yoga.endBox();
+            uiTree.endBox();
         }
 
         // Floating #frame-curves-close (24x24 regular, 16x16 in trackOnly, 16x16 CurvesClose icon)
@@ -4136,19 +4116,19 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         cl.radiusDip           = 0.0f;
         cl.interactive         = true;
         cl.blocksViewportInput = true;
-        yoga.beginBox(cl, kActCurvesClose);
+        uiTree.beginBox(cl, kActCurvesClose);
         {
             BoxStyle ic{};
             ic.widthDip  = 16.0f;
             ic.heightDip = 16.0f;
             ic.hasIcon   = true;
             ic.icon      = IconId::CurvesClose;
-            yoga.beginBox(ic);
-            yoga.endBox();
+            uiTree.beginBox(ic);
+            uiTree.endBox();
         }
-        yoga.endBox();
+        uiTree.endBox();
 
-        yoga.endBox();
+        uiTree.endBox();
     }
 
     // -------------------------------------------------------------------------
@@ -4169,13 +4149,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         doc.borderWidth         = 0.0f;
         doc.radiusDip           = 0.0f;
         doc.blocksViewportInput = true;
-        yoga.beginBox(doc);
+        uiTree.beginBox(doc);
 
         BoxStyle body{};
         body.dir = FlexDir::Column; body.flexGrow = 1.0f; body.padX = 16.0f; body.padY = 14.0f; body.clipChildren = true;
         body.bgColor = packRgba8(0x1B, 0x1B, 0x1B, 255);
         body.borderWidth = 0.0f; body.radiusDip = 0.0f; body.interactive = true;
-        docBodyNode = yoga.beginBox(body, kActDocBodyClick);
+        docBodyNode = uiTree.beginBox(body, kActDocBodyClick);
         const std::string& dtxt = scene.documentation().text();
         std::string show = dtxt.empty() ? std::string("|") : withCaretMarker(dtxt, docCaret_);
 
@@ -4204,11 +4184,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         const int maxScrollL = std::max(0, static_cast<int>(wrappedLines.size()) - visLines);
         docScrollLine_ = std::clamp(docScrollLine_, 0, maxScrollL);
         for (int li = docScrollLine_; li < std::min<int>(static_cast<int>(wrappedLines.size()), docScrollLine_ + visLines); ++li) {
-            yoga.addText(wrappedLines[static_cast<size_t>(li)].empty() ? " " : wrappedLines[static_cast<size_t>(li)],
+            uiTree.addText(wrappedLines[static_cast<size_t>(li)].empty() ? " " : wrappedLines[static_cast<size_t>(li)],
                          FontKind::Mono, 14.0f, palette::kTextEdit);
         }
-        yoga.endBox();
-        yoga.endBox();
+        uiTree.endBox();
+        uiTree.endBox();
     }
 
     // Scene Control opens directly as a standalone OS window (no inline modal / Pop button!)
@@ -4223,8 +4203,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         bd.heightDip           = H / sc;
         bd.bgColor             = packRgba8(0, 0, 0, 97);
         bd.blocksViewportInput = true;
-        yoga.beginBox(bd);
-        yoga.endBox();
+        uiTree.beginBox(bd);
+        uiTree.endBox();
 
         const f32 helpW = std::min(520.0f, std::max(300.0f, vpRect.z / sc - 24.0f));
         BoxStyle hb{};
@@ -4240,23 +4220,23 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         hb.borderWidth         = 1.0f;
         hb.radiusDip           = 6.0f;
         hb.blocksViewportInput = true;
-        helpBoxNode = yoga.beginBox(hb);
+        helpBoxNode = uiTree.beginBox(hb);
 
         const size_t cols = static_cast<size_t>(std::max(30, static_cast<int>((helpW - 24.0f) / 8.2f)));
-        yoga.addText("For people", FontKind::Mono, 14.0f, palette::kTextEdit);
+        uiTree.addText("For people", FontKind::Mono, 14.0f, palette::kTextEdit);
         for (const auto& ln : wrapWords(
                  "Unsure how to use a tool? Ask AI. Try asking your AI assistant, \"Help me model a phone stand in the Frame window I have open.\" If you've already started a model, save it and tell your AI assistant where to find it.",
                  cols)) {
-            yoga.addText(ln, FontKind::Mono, 14.0f, palette::kTextDim);
+            uiTree.addText(ln, FontKind::Mono, 14.0f, palette::kTextDim);
         }
-        BoxStyle gap{}; gap.heightDip = 8.0f; yoga.beginBox(gap); yoga.endBox();
-        yoga.addText("For AI assistants", FontKind::Mono, 14.0f, palette::kTextEdit);
+        BoxStyle gap{}; gap.heightDip = 8.0f; uiTree.beginBox(gap); uiTree.endBox();
+        uiTree.addText("For AI assistants", FontKind::Mono, 14.0f, palette::kTextEdit);
         for (const auto& ln : wrapWords(
                  "Start with app.describe and scene.inspect. Give each parallel task its own project file (.hash) and link parts with Instance -> File. Save to share progress. Use scene.file.wait for updates. On conflict, keep the draft and review scene.file.changes.",
                  cols)) {
-            yoga.addText(ln, FontKind::Mono, 14.0f, palette::kTextDim);
+            uiTree.addText(ln, FontKind::Mono, 14.0f, palette::kTextDim);
         }
-        yoga.endBox();
+        uiTree.endBox();
     }
 
     // -------------------------------------------------------------------------
@@ -4285,7 +4265,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         m.borderWidth         = isCamTools ? 0.0f : 1.0f;
         m.radiusDip           = isCamTools ? 0.0f : 4.0f;
         m.blocksViewportInput = true;
-        menuNode = yoga.beginBox(m);
+        menuNode = uiTree.beginBox(m);
 
         for (u32 i = 0; i < static_cast<u32>(menuItems_.size()); ++i) {
             const auto& it = menuItems_[i];
@@ -4297,8 +4277,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 ib.hoverBgColor = palette::kMenuHover;
                 ib.interactive = true; ib.blocksViewportInput = true;
                 ib.hasIcon = true; ib.icon = it.icon;
-                yoga.beginBox(ib, kActMenuBase + i);
-                yoga.endBox();
+                uiTree.beginBox(ib, kActMenuBase + i);
+                uiTree.endBox();
             } else {
                 BoxStyle ib{};
                 ib.dir          = FlexDir::Row;
@@ -4309,20 +4289,20 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 ib.hoverBgColor = palette::kMenuHover;
                 ib.interactive  = true;
                 ib.blocksViewportInput = true;
-                yoga.beginBox(ib, kActMenuBase + i);
+                uiTree.beginBox(ib, kActMenuBase + i);
                 const std::string lbl = it.checked ? ("\xE2\x9C\x93 " + it.label) : it.label;
-                yoga.addText(lbl, FontKind::Mono, 14.0f, it.checked ? palette::kTabTopLine : palette::kTextEdit);
-                yoga.endBox();
+                uiTree.addText(lbl, FontKind::Mono, 14.0f, it.checked ? palette::kTabTopLine : palette::kTextEdit);
+                uiTree.endBox();
             }
         }
-        yoga.endBox();
+        uiTree.endBox();
     }
 
-    // Solve Yoga layout and emit base quads!
-    yoga.endLayoutAndEmit();
+    // Solve Frame layout and emit base quads!
+    uiTree.endLayoutAndEmit();
 
     if (editFieldId_ != kNumNone && activeNumEditNode != 0) {
-        const Vec4f r = yoga.nodeRectPx(activeNumEditNode);
+        const Vec4f r = uiTree.nodeRectPx(activeNumEditNode);
         const Vec4f clipR = insideRect(r.x + 2.0f, r.y + 2.0f, lastPanelsRect_) ? lastPanelsRect_ : fullClip;
         const f32 fontPx = 14.0f * sc;
         const f32 fullW  = uiRenderer.textAtlas().measureUtf8(editBuffer_, FontKind::Mono, fontPx).x;
@@ -4347,50 +4327,50 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     }
 
     // Record resolved rects for next-frame hit tests & custom post-layout GPU overlays
-    lastBrowserRect_   = yoga.nodeRectPx(browserWrapNode);
-    lastTabstripRect_  = yoga.nodeRectPx(tabstripNode);
-    lastPanelsRect_      = yoga.nodeRectPx(panelsNode);
-    lastTimelineRowRect_ = timelineRowNode ? yoga.nodeRectPx(timelineRowNode) : Vec4f{};
-    lastHudRect_         = hudNode ? yoga.nodeRectPx(hudNode) : Vec4f{};
+    lastBrowserRect_   = uiTree.nodeRectPx(browserWrapNode);
+    lastTabstripRect_  = uiTree.nodeRectPx(tabstripNode);
+    lastPanelsRect_      = uiTree.nodeRectPx(panelsNode);
+    lastTimelineRowRect_ = timelineRowNode ? uiTree.nodeRectPx(timelineRowNode) : Vec4f{};
+    lastHudRect_         = hudNode ? uiTree.nodeRectPx(hudNode) : Vec4f{};
     for (size_t hi = 0; hi < 3u; ++hi) {
-        lastHudHeaderRects_[hi] = hudHeaderNodes[hi] ? yoga.nodeRectPx(hudHeaderNodes[hi]) : Vec4f{};
+        lastHudHeaderRects_[hi] = hudHeaderNodes[hi] ? uiTree.nodeRectPx(hudHeaderNodes[hi]) : Vec4f{};
     }
     for (size_t ci = 0; ci < 9u; ++ci) {
-        lastHudCellRects_[ci] = hudCellNodes[ci] ? yoga.nodeRectPx(hudCellNodes[ci]) : Vec4f{};
+        lastHudCellRects_[ci] = hudCellNodes[ci] ? uiTree.nodeRectPx(hudCellNodes[ci]) : Vec4f{};
     }
-    lastTextEditRect_  = activeTextEditNode ? yoga.nodeRectPx(activeTextEditNode) : Vec4f{};
-    lastOpenBtnRect_   = openBtnNode ? yoga.nodeRectPx(openBtnNode) : Vec4f{};
-    lastSaveBtnRect_   = saveBtnNode ? yoga.nodeRectPx(saveBtnNode) : Vec4f{};
-    lastCamBtnRect_    = yoga.nodeRectPx(camBtnNode);
-    lastMenuRect_      = menuNode ? yoga.nodeRectPx(menuNode) : Vec4f{};
-    lastDocBodyRect_   = docBodyNode ? yoga.nodeRectPx(docBodyNode) : Vec4f{};
-    lastHelpRect_      = helpBoxNode ? yoga.nodeRectPx(helpBoxNode) : Vec4f{};
-    lastRefDropRect_   = refDropNode ? yoga.nodeRectPx(refDropNode) : Vec4f{};
+    lastTextEditRect_  = activeTextEditNode ? uiTree.nodeRectPx(activeTextEditNode) : Vec4f{};
+    lastOpenBtnRect_   = openBtnNode ? uiTree.nodeRectPx(openBtnNode) : Vec4f{};
+    lastSaveBtnRect_   = saveBtnNode ? uiTree.nodeRectPx(saveBtnNode) : Vec4f{};
+    lastCamBtnRect_    = uiTree.nodeRectPx(camBtnNode);
+    lastMenuRect_      = menuNode ? uiTree.nodeRectPx(menuNode) : Vec4f{};
+    lastDocBodyRect_   = docBodyNode ? uiTree.nodeRectPx(docBodyNode) : Vec4f{};
+    lastHelpRect_      = helpBoxNode ? uiTree.nodeRectPx(helpBoxNode) : Vec4f{};
+    lastRefDropRect_   = refDropNode ? uiTree.nodeRectPx(refDropNode) : Vec4f{};
     lastRefDropOwner_  = refDropOwner;
 
     lastVisibleRowRects_.clear();
     lastVisibleRowRects_.reserve(visibleRowNodes.size());
     for (const auto& [off, nid] : visibleRowNodes) {
-        lastVisibleRowRects_.emplace_back(off, yoga.nodeRectPx(nid));
+        lastVisibleRowRects_.emplace_back(off, uiTree.nodeRectPx(nid));
     }
     lastVisibleRowNameRects_.clear();
     lastVisibleRowNameRects_.reserve(visibleRowNameNodes.size());
     for (const auto& [off, nid] : visibleRowNameNodes) {
-        lastVisibleRowNameRects_.emplace_back(off, yoga.nodeRectPx(nid));
+        lastVisibleRowNameRects_.emplace_back(off, uiTree.nodeRectPx(nid));
     }
     if (firstVisColNode != 0u) {
-        const Vec4f vr = yoga.nodeRectPx(firstVisColNode);
+        const Vec4f vr = uiTree.nodeRectPx(firstVisColNode);
         lastVisColX0_ = vr.x;
         lastVisColX1_ = vr.z;
     }
     if (firstEnColNode != 0u) {
-        const Vec4f er = yoga.nodeRectPx(firstEnColNode);
+        const Vec4f er = uiTree.nodeRectPx(firstEnColNode);
         lastEnColX0_ = er.x;
         lastEnColX1_ = er.z;
     }
     if (panelContentNode != 0u) {
         const Vec4f pr = lastPanelsRect_;
-        const Vec4f cr = yoga.nodeRectPx(panelContentNode);
+        const Vec4f cr = uiTree.nodeRectPx(panelContentNode);
         const f32 viewHDip    = std::max(0.0f, (pr.w - pr.y) / sc);
         const f32 contentHDip = std::max(0.0f, (cr.w - cr.y) / sc);
         const f32 maxScDip    = std::max(0.0f, contentHDip - viewHDip);
@@ -4400,7 +4380,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         }
     }
     for (u32 s = 0; s < 8; ++s) {
-        lastMatTexSlotRects_[s] = matTexSlotNodes[s] ? yoga.nodeRectPx(matTexSlotNodes[s]) : Vec4f{};
+        lastMatTexSlotRects_[s] = matTexSlotNodes[s] ? uiTree.nodeRectPx(matTexSlotNodes[s]) : Vec4f{};
     }
 
     // -------------------------------------------------------------------------
@@ -4409,13 +4389,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     // -------------------------------------------------------------------------
 
     // 8.1 Objects Browser material tag spheres + .ob-dropline (2px #5a8aff, indented or root-bottom!)
-    lastTabMatEditorRect_ = tabMatEditorNode ? yoga.nodeRectPx(tabMatEditorNode) : Vec4f{};
+    lastTabMatEditorRect_ = tabMatEditorNode ? uiTree.nodeRectPx(tabMatEditorNode) : Vec4f{};
     lastRowMatTagRects_.clear();
     {
         const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
         const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
         for (const auto& mt : rowMatTagNodes) {
-            const Vec4f r = yoga.nodeRectPx(mt.nid);
+            const Vec4f r = uiTree.nodeRectPx(mt.nid);
             if (firstRow + mt.rowOff < totalRows) {
                 const u32 sl = flatFastPath_ ? (firstRow + mt.rowOff) : treeRows_[firstRow + mt.rowOff].denseSlot;
                 lastRowMatTagRects_.push_back({scene.entityIds()[sl], mt.chipIdx, r});
@@ -4424,7 +4404,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 Vec4f clip = lastBrowserRect_;
                 for (const auto& tb : rowTagBoxNodes) {
                     if (tb.rowOff == mt.rowOff) {
-                        const Vec4f tr = yoga.nodeRectPx(tb.nid);
+                        const Vec4f tr = uiTree.nodeRectPx(tb.nid);
                         clip = {std::max(clip.x, tr.x), std::max(clip.y, tr.y), std::min(clip.z, tr.z), std::min(clip.w, tr.w)};
                         break;
                     }
@@ -4477,14 +4457,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     if (activeTab_ == PanelTab::MatEditor && activeMaterial_ < scene.materials().size()) {
         const MaterialRecord& mat = scene.materials()[activeMaterial_];
         if (matPreviewNode) {
-            const Vec4f r = yoga.nodeRectPx(matPreviewNode);
+            const Vec4f r = uiTree.nodeRectPx(matPreviewNode);
             const u32 colAsset = mat.mapAssets[kMapColor];
             const u32 colSrv   = (colAsset != kInvalidU32) ? matSys.textureSrvForAsset(scene, colAsset) : kInvalidU32;
             uiRenderer.pushMaterialSphere(r, lastPanelsRect_, mat, colSrv, true);
             // Re-emit color texture button on top of sphere!
             if (matTexSlotNodes[kMapColor]) {
-                const Vec4f tr = yoga.nodeRectPx(matTexSlotNodes[kMapColor]);
-                const bool colHov = yoga.isNodeHovered(matTexSlotNodes[kMapColor]);
+                const Vec4f tr = uiTree.nodeRectPx(matTexSlotNodes[kMapColor]);
+                const bool colHov = uiTree.isNodeHovered(matTexSlotNodes[kMapColor]);
                 const u32 bgC = colHov ? packRgba8(0x3A, 0x3A, 0x3A, 255) : packRgba8(0x29, 0x29, 0x29, 255);
                 uiRenderer.pushRect(tr, lastPanelsRect_, bgC, 0.0f, packRgba8(0x08, 0x08, 0x08, 255), 1.0f);
                 if (colAsset != kInvalidU32) {
@@ -4504,7 +4484,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         constexpr u32 kParamOverlaySlots[] = {kMapEmission, kMapRough, kMapMetal, kMapOpacity, kMapNormal, kMapAo};
         for (u32 s : kParamOverlaySlots) {
             if (matTexSlotNodes[s] == 0 || mat.mapAssets[s] == kInvalidU32) continue;
-            const Vec4f tr = yoga.nodeRectPx(matTexSlotNodes[s]);
+            const Vec4f tr = uiTree.nodeRectPx(matTexSlotNodes[s]);
             const f32 cx = (tr.x + tr.z) * 0.5f, cy = (tr.y + tr.w) * 0.5f;
             uiRenderer.pushIcon(IconId::TexClearSmall,
                                 {cx - 7.0f * sc, cy - 6.0f * sc, cx + 7.0f * sc, cy + 6.0f * sc},
@@ -4523,7 +4503,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         }
         for (int i = 0; i < 3; ++i) {
             if (hslBarNodes[static_cast<size_t>(i)]) {
-                const Vec4f r = yoga.nodeRectPx(hslBarNodes[static_cast<size_t>(i)]);
+                const Vec4f r = uiTree.nodeRectPx(hslBarNodes[static_cast<size_t>(i)]);
                 lastHslBarRects_[static_cast<size_t>(i)] = r;
                 uiRenderer.pushHslGradient(r, lastPanelsRect_, static_cast<f32>(mat.h), static_cast<f32>(mat.s), static_cast<f32>(mat.l),
                                            static_cast<u32>(i), 3.0f * sc);
@@ -4547,11 +4527,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     lastMatCardRects_.clear();
     lastMatCardNameRects_.clear();
     if (activeTab_ == PanelTab::Materials) {
-        for (const auto& [mi, nid] : matCardBoxNodes)  lastMatCardRects_.emplace_back(mi, yoga.nodeRectPx(nid));
-        for (const auto& [mi, nid] : matCardNameNodes) lastMatCardNameRects_.emplace_back(mi, yoga.nodeRectPx(nid));
+        for (const auto& [mi, nid] : matCardBoxNodes)  lastMatCardRects_.emplace_back(mi, uiTree.nodeRectPx(nid));
+        for (const auto& [mi, nid] : matCardNameNodes) lastMatCardNameRects_.emplace_back(mi, uiTree.nodeRectPx(nid));
         for (const auto& [mi, nid] : matCardSphereNodes) {
             if (mi < scene.materials().size()) {
-                const Vec4f r = yoga.nodeRectPx(nid);
+                const Vec4f r = uiTree.nodeRectPx(nid);
                 const u32 colAsset = scene.materials()[mi].mapAssets[kMapColor];
                 const u32 colSrv   = (colAsset != kInvalidU32) ? matSys.textureSrvForAsset(scene, colAsset) : kInvalidU32;
                 uiRenderer.pushMaterialSphere(r, lastPanelsRect_, scene.materials()[mi], colSrv, false);
@@ -4566,30 +4546,59 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             };
             uiRenderer.pushRect(mr, lastPanelsRect_, packRgba8(0x63, 0x94, 0xFF, 28), 0.0f, packRgba8(0x63, 0x94, 0xFF, 255), 1.0f);
         }
-        // Clipped-name hover tooltip when hovering a truncated material card name!
-        if (!menuOpen_ && !matMarqueeActive_ && !assetDragging_ && textEditMode_ != TextEditMode::RenameMaterial) {
-            for (const auto& [mi, nr] : lastMatCardNameRects_) {
-                if (mi < scene.materials().size() && scene.materials()[mi].name.size() > 6u &&
-                    insideRect(input.mouseX, input.mouseY, nr)) {
-                    const std::string& full = scene.materials()[mi].name;
-                    const Vec2f ts = uiRenderer.textAtlas().measureUtf8(full, FontKind::Mono, 13.0f * sc);
-                    const f32 pad = 5.0f * sc;
-                    const f32 tw  = ts.x + pad * 2.0f;
-                    const f32 th  = ts.y + pad * 1.4f;
-                    const f32 tx  = std::clamp((nr.x + nr.z - tw) * 0.5f, 4.0f, std::max(4.0f, W - tw - 4.0f));
-                    const f32 ty  = std::max(4.0f, nr.y - th - 4.0f * sc);
-                    const Vec4f tr{tx, ty, tx + tw, ty + th};
-                    uiRenderer.pushRect(tr, fullClip, packRgba8(0x18, 0x18, 0x18, 245), 4.0f * sc, packRgba8(0x55, 0x55, 0x55, 255), 1.0f);
-                    uiRenderer.pushText(full, tx + pad, ty + pad * 0.6f, tr, FontKind::Mono, 13.0f * sc, palette::kTextEdit);
-                    break;
+    }
+
+    // Wake only the overlay after the dwell time, including while the scene is idle.
+    {
+        EntityId owner=EntityId::invalid();
+        u32 material=kInvalidU32;
+        std::string_view name;
+        const bool canShow=input.mouseInside && !input.focusLost && !input.wheelDelta &&
+            !capturesMouse() && !input.middleDown && !input.rightDown && !input.keyPressed &&
+            textEditMode_==TextEditMode::None && !editFieldId_;
+        if (canShow && insideRect(input.mouseX,input.mouseY,lastBrowserRect_)) {
+            const u32 count=flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
+            for (const auto& [offset,r]:lastVisibleRowNameRects_) {
+                if (!insideRect(input.mouseX,input.mouseY,r)) continue;
+                const u32 idx=u32(browserScrollRows_)+offset;
+                if (idx>=count) break;
+                const u32 slot=flatFastPath_?idx:treeRows_[idx].denseSlot;
+                const auto& label=scene.names()[slot];
+                if (uiRenderer.textAtlas().measureUtf8(label,FontKind::Mono,14*sc).x+2*std::round(2*sc)>r.z-r.x) {
+                    owner=scene.entityIds()[slot];
+                    name=label;
                 }
+                break;
             }
+        } else if (canShow && activeTab_==PanelTab::Materials && insideRect(input.mouseX,input.mouseY,lastPanelsRect_)) {
+            for (const auto& [mi,r]:lastMatCardNameRects_) {
+                if (mi>=scene.materials().size() || !insideRect(input.mouseX,input.mouseY,r)) continue;
+                const auto& label=scene.materials()[mi].name;
+                if (truncStr(label,6)!=label) {material=mi;name=label;}
+                break;
+            }
+        }
+        if (name.empty()) {
+            nameTipDue_=-1;
+            nameTipText_.clear();
+        } else if (nameTipDue_<0 || owner!=nameTipOwner_ || material!=nameTipMaterial_ || name!=nameTipText_ ||
+                   std::abs(input.mouseX-nameTipAt_.x)>3*sc || std::abs(input.mouseY-nameTipAt_.y)>3*sc) {
+            nameTipAt_={input.mouseX,input.mouseY};
+            nameTipOwner_=owner; nameTipMaterial_=material; nameTipText_=name;
+            nameTipDue_=nowSec+kNameTipDelay;
+        } else if (nowSec>=nameTipDue_) {
+            const auto tip=nameTipRect(name,nameTipAt_,{W,H},sc);
+            const f32 pad=std::round(4*sc);
+            const Vec4f r{tip.x,tip.y,tip.x+tip.width,tip.y+tip.height};
+            uiRenderer.pushRect(r,fullClip,0xff272727,3*sc,0xff555555,std::max(1.f,sc));
+            FieldState field;field.multiline=true;
+            uiRenderer.pushField(name,field,{r.x+pad,r.y+pad,r.z-pad,r.w-pad},fullClip,14*sc,0xffeeeeee);
         }
     }
 
     // 8.4 Docked Curve Editor Graph (#frame-curves-canvas — Time v(t), 2D Y(X), 3D Z(X,Y) Delaunay + 16px #1b1b1b Track!)
     if (showCurves_ && curvesCanvasNode) {
-        const Vec4f cr = yoga.nodeRectPx(curvesCanvasNode);
+        const Vec4f cr = uiTree.nodeRectPx(curvesCanvasNode);
         lastCurvesCanvasRect_ = cr;
         const auto& tl = scene.animation().timeline();
         const f64 tlSpanF = std::max(tl.endFrame - tl.startFrame, 1.0);
@@ -5600,7 +5609,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         return 0u;
     };
     if (std::abs(input.wheelDelta) > 1e-4f && !menuOpen_) {
-        const u32 hovAct = yoga.hoveredAction();
+        const u32 hovAct = uiTree.hoveredAction();
         u32 wheelFid = kNumNone;
         if (!input.ctrlDown) {
             if (hovAct >= kActNumEditBase && hovAct < kActNumEditBase + kMaxNumericFieldId) {
@@ -5692,10 +5701,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     // -------------------------------------------------------------------------
     // 10. Handle Divider Dragging, Browser DnD, Asset DnD, Press & Click Actions
     // -------------------------------------------------------------------------
-    const u32 actPressed = yoga.pressedAction();
-    const u32 actClicked = yoga.clickedAction();
-    const u32 actDbl     = yoga.doubleClickedAction();
-    const u32 actRight   = yoga.rightClickedAction();
+    const u32 actPressed = uiTree.pressedAction();
+    const u32 actClicked = uiTree.clickedAction();
+    const u32 actDbl     = uiTree.doubleClickedAction();
+    const u32 actRight   = uiTree.rightClickedAction();
 
     // Blur-commit active numeric field or inline text edit if user presses anywhere outside!
     if (input.leftJustPressed && editFieldId_ != kNumNone && actPressed != kActNumEditBase + editFieldId_) {
@@ -5705,7 +5714,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         const bool insideEdit = (lastTextEditRect_.z > lastTextEditRect_.x) &&
                                 insideRect(input.mouseX, input.mouseY, lastTextEditRect_);
         if (!insideEdit) commitActiveTextEdit();
+        else {
+            textPointer_=true;
+            textField_.caret=textField_.hit;
+            if (!input.shiftDown) textField_.anchor=textField_.caret;
+        }
     }
+    if (textPointer_ && input.leftDown) textField_.caret=textField_.hit;
+    if (!input.leftDown) textPointer_=false;
     if (input.leftJustPressed && refDropFocused_ &&
         actPressed != kActClnPickTarget && actPressed != kActInstancePick && actPressed != kActTargetPick) {
         refDropFocused_ = false;
@@ -5722,10 +5738,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
          input.mouseY <= lastTabstripRect_.y + 3.0f * sc);
     const bool hoverTabstripBg =
         insideRect(input.mouseX, input.mouseY, lastTabstripRect_) &&
-        !isTabStripBtn(yoga.hoveredAction()) && !isTabStripBtn(actPressed);
+        !isTabStripBtn(uiTree.hoveredAction()) && !isTabStripBtn(actPressed);
     const bool hoverCurvesDivider =
         showCurves_ && curvesDividerNode != 0 && [&]() {
-            const Vec4f dvr = yoga.nodeRectPx(curvesDividerNode);
+            const Vec4f dvr = uiTree.nodeRectPx(curvesDividerNode);
             return input.mouseX >= dvr.x && input.mouseX <= dvr.z &&
                    input.mouseY >= dvr.y - 3.0f * sc && input.mouseY <= dvr.w + 3.0f * sc;
         }();
@@ -5976,7 +5992,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     }
 
     // ArrowDown while hovering #btnRender opens the 32x32 Target popup (OP-14.02 keyboard parity!)
-    if (!menuOpen_ && input.keyPressed == VK_DOWN && yoga.hoveredAction() == kActCamBtn) {
+    if (!menuOpen_ && input.keyPressed == VK_DOWN && uiTree.hoveredAction() == kActCamBtn) {
         openCameraTargetMenu(lastCamBtnRect_.x, lastCamBtnRect_.w, false);
     }
 
@@ -6787,8 +6803,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 textEditMode_      = TextEditMode::RenameEntity;
                 textEditEntity_    = scene.entityIds()[sl];
                 textEditBuffer_    = scene.names()[sl];
-                textEditCaret_     = textEditBuffer_.size();
-                textEditSelectAll_ = true;
+                textHistory_.clear(); textField_ = {0,textEditBuffer_.size(),false,true};
             }
         } else if (actDbl >= kActRowTagMatBase && actDbl < kActRowTagMatBase + 100000u) {
             const u32 rel = actDbl - kActRowTagMatBase;
@@ -6841,8 +6856,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 materialAnchor_ = mi;
                 textEditMode_      = TextEditMode::RenameMaterial;
                 textEditBuffer_    = scene.materials()[mi].name;
-                textEditCaret_     = textEditBuffer_.size();
-                textEditSelectAll_ = true;
+                textHistory_.clear(); textField_ = {0,textEditBuffer_.size(),false,true};
             }
         } else if (actDbl >= kActMatCardBase && actDbl < kActMatCardBase + 2000u) {
             const u32 mi = actDbl - kActMatCardBase;
@@ -6867,8 +6881,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     textEditEntity_     = selE;
                     renameMorphPoseIdx_ = pi;
                     textEditBuffer_     = mt->poses[pi].name;
-                    textEditCaret_      = textEditBuffer_.size();
-                    textEditSelectAll_  = true;
+                    textHistory_.clear(); textField_ = {0,textEditBuffer_.size(),false,true};
                 }
             }
         } else if (actDbl >= kActNumEditBase && actDbl < kActNumEditBase + kMaxNumericFieldId) {
@@ -6917,7 +6930,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     if (menuDragReleaseArmed_ && !input.leftDown) {
         menuDragReleaseArmed_ = false;
         menuPressOriginAct_   = 0u;
-        const u32 hovMenu = yoga.hoveredAction();
+        const u32 hovMenu = uiTree.hoveredAction();
         if (menuOpen_ && hovMenu >= kActMenuBase && hovMenu < kActMenuBase + 64u) {
             dragMenuAct = hovMenu;
         } else if (camWasDragged &&
@@ -6947,8 +6960,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         textEditMode_      = TextEditMode::RenameEntity;
                         textEditEntity_    = menuContextEntity_;
                         textEditBuffer_    = scene.names()[scene.toDense(menuContextEntity_)];
-                        textEditCaret_     = textEditBuffer_.size();
-                        textEditSelectAll_ = true;
+                        textHistory_.clear(); textField_ = {0,textEditBuffer_.size(),false,true};
                     } else if (item.uiAction == kActMenuAddPhys && menuContextEntity_.isValid() && scene.isAlive(menuContextEntity_)) {
                         const EntityId pe = menuContextEntity_;
                         const Guid128 pg = scene.guids()[scene.toDense(pe)];
@@ -7269,8 +7281,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                     textEditEntity_     = tgt;
                                     renameMorphPoseIdx_ = pi;
                                     textEditBuffer_     = mt->poses[pi].name;
-                                    textEditCaret_      = textEditBuffer_.size();
-                                    textEditSelectAll_  = true;
+                                    textHistory_.clear(); textField_ = {0,textEditBuffer_.size(),false,true};
                                 } else if (item.uiAction == kActMenuMorphRowMoveUp && pi > 0u) {
                                     if (mt->reorderPose(pi, pi - 1u)) {
                                         scene.markCadDirty();
@@ -7343,6 +7354,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         renameMatIdx_   = activeMaterial_;
                         textEditMode_   = TextEditMode::RenameMaterial;
                         textEditBuffer_ = scene.materials()[activeMaterial_].name;
+                        textHistory_.clear(); textField_ = {0,textEditBuffer_.size(),false,true};
                     } else if (item.uiAction == kActMenuMatDel) {
                         std::vector<u32> delList;
                         for (u32 mIdx : selectedMaterials_) {
@@ -8202,13 +8214,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             applyEnumIndex(actClicked, sel, (curI + 1) % cnt, true);
                         }
                     }
-                } else if (actClicked == kActParamTextEdit) {
+                } else if (actClicked == kActParamTextEdit && textEditMode_!=TextEditMode::ParamSplineText) {
                     if (const auto* ps = scene.paramSplineDesc(sel)) {
                         textEditMode_      = TextEditMode::ParamSplineText;
                         textEditEntity_    = sel;
                         textEditBuffer_    = ps->text;
-                        textEditCaret_     = textEditBuffer_.size();
-                        textEditSelectAll_ = true;
+                        textHistory_.clear(); textField_ = {0,textEditBuffer_.size(),false,true};
                     }
                 } else if (actClicked >= kActPulleyProfBase && actClicked < kActPulleyProfBase + 5u) {
                     static constexpr const char* kProfs[5] = {"GT2","GT3","GT5","H3M","H5M"};
@@ -8472,7 +8483,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             treePainting_ || browserDragging_ || browserMarqueeActive_ || assetDragging_ ||
                             scrubFieldId_ != kNumNone || enumScrubAct_ != 0u || hslBarDragging_ >= 0 ||
                             editFieldId_ != kNumNone || textEditMode_ != TextEditMode::None || menuDragReleaseArmed_;
-        const u32 hovBtn = input.mouseInside ? yoga.hoveredAction() : 0u;
+        const u32 hovBtn = input.mouseInside ? uiTree.hoveredAction() : 0u;
         if (suppressHoverMenuBtnAct_ != 0u && hovBtn != suppressHoverMenuBtnAct_) {
             suppressHoverMenuBtnAct_ = 0u;
         }
@@ -8528,7 +8539,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     // 14. Resolve Desired Cursor for Main Window (matching HTML CSS cursors)
     // -------------------------------------------------------------------------
     {
-        const u32 hovAct = yoga.hoveredAction();
+        const u32 hovAct = uiTree.hoveredAction();
         auto isNumFieldAct = [&](u32 a) -> bool {
             return (a >= kActNumEditBase && a < kActNumEditBase + kMaxNumericFieldId) ||
                    (a >= kActNumScrubBase && a < kActNumScrubBase + kMaxNumericFieldId) ||

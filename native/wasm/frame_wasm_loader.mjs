@@ -2227,6 +2227,13 @@ export async function loadFrameWasm(wasmSource) {
             return primitives.splinePrimitive(ex, takeBytesHandle, type, params, offset);
         },
 
+        installSplineFont(bytes) {
+            const p = allocBytes(bytes);
+            if (!ex.frame_wasm_spline_font_install(p, bytes.byteLength)) {
+                ex.frame_wasm_free(p);
+                throw new Error('Invalid Frame font data');
+            }
+        },
         splineFontControlBytes() {
             const h = ex.frame_wasm_spline_font_control_bytes();
             return takeBytesHandle(h);

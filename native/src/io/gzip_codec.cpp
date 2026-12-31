@@ -131,6 +131,8 @@ struct BitReader {
 
 struct HuffmanTree {
     static constexpr int kMaxBits = 15;
+    static constexpr int kPrefixBits = 9;
+    std::array<u16, 1 << kPrefixBits> prefix{};
     std::array<u16, kMaxBits + 1> counts{};
     std::array<u16, 320>          symbols{};
     u16                           maxLen = 0;
@@ -170,11 +172,35 @@ struct HuffmanTree {
                 symbols[idx] = static_cast<u16>(sym);
             }
         }
+        // Short canonical codes cover most literals and distances. DEFLATE
+        // packs them MSB first in an LSB-first buffer. Replicate suffixes
+        // so a single lookup also works near the last byte of a block.
+        prefix.fill(0);
+        unsigned code = 0, index = 0;
+        for (int len = 1; len <= kPrefixBits; ++len) {
+            code <<= 1;
+            for (unsigned j=0;j<counts[len];++j,++code) {
+                unsigned k=0;
+                for (int b=0;b<len;++b) k=(k<<1)|((code>>b)&1u);
+                const auto entry=static_cast<u16>((symbols[index++]<<4)|len);
+                for (;k<prefix.size();k+=1u<<len) prefix[k]=entry;
+            }
+        }
         return true;
     }
 
     bool decode(BitReader& br, u16& outSym) const {
         if (maxLen == 0) return false;
+        br.fill(kPrefixBits);
+        const u16 entry=prefix[br.bits & (prefix.size()-1)];
+        if (entry) {
+            const int len=entry&15;
+            if (br.nbits<len) return false;
+            br.nbits-=len;
+            br.bits>>=len;
+            outSym=entry>>4;
+            return true;
+        }
         int code  = 0;
         int first = 0;
         int index = 0;

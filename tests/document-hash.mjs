@@ -522,7 +522,7 @@ async function branchFlags(page,web,desktop,dir){
   const toggle=page.locator('.ob-foldcell[title$=" Branch"]');
   const verify=async flags=>{
     assert.equal(await toggle.getAttribute('title'),(flags&4?'Expand':'Collapse')+' Branch');
-    assert.equal(await page.locator('.ob-name[title="Leaf"]').count(),flags&4?0:1);
+    assert.equal(await page.locator('.ob-name[aria-label="Leaf"]').count(),flags&4?0:1);
     const {visible,enabled}=(await web('scene.inspect')).objects.find(o=>o.name==='Branch');
     assert.deepEqual([visible,enabled],[!!(flags&1),!!(flags&2)]);
   };

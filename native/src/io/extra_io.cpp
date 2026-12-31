@@ -3,6 +3,7 @@
 
 #include "core/utf8_path.hpp"
 #include "geometry/spline_authoring.hpp"
+#include "geometry/spline_font.hpp"
 #include "geometry/spline_edit.hpp"
 #include "io/gltf_io.hpp"
 #include "io/gzip_codec.hpp"
@@ -1661,6 +1662,18 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
     };
     // The core module is a runtime dependency even for scenes without plugins.
     if (!embed("wasm/frame-core.wasm")) return false;
+    bool cjk = spline_font::usesSupplement(scene.documentation().text());
+    for (u32 i=0; !cjk && i<scene.count(); ++i) {
+        const auto* param=scene.paramSplineDesc(scene.entityIds()[i]);
+        cjk=spline_font::usesSupplement(scene.names()[i]) ||
+            (param && param->shape==SplineShapeType::Text && spline_font::usesSupplement(param->text));
+    }
+    if (cjk) {
+        const auto bytes=spline_font::supplementData();
+        if (bytes.empty()) return fail("Missing the CJK font pack required by this Player");
+        embedded.insert("fonts/cjk.fgp");
+        blobs.push_back({"fonts/cjk.fgp","application/octet-stream",{bytes.begin(),bytes.end()}});
+    }
 
     SceneAssetUsage usage{};
     if (!analyzeSceneAssetUsage(scene, usage, outError)) return false;

@@ -26,7 +26,6 @@ set(FRAME_THIRD_PARTY "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 set(FRAME_AGILITY_DIR "${FRAME_THIRD_PARTY}/agility_sdk/build/native")
 set(FRAME_WINPIX_DIR  "${FRAME_THIRD_PARTY}/winpix")
 set(FRAME_D3D12MA_DIR    "${FRAME_THIRD_PARTY}/d3d12ma")
-set(FRAME_YOGA_DIR       "${FRAME_THIRD_PARTY}/yoga")
 set(FRAME_STREAMLINE_DIR "${FRAME_THIRD_PARTY}/streamline")
 set(FRAME_LIBWEBP_DIR    "${FRAME_THIRD_PARTY}/libwebp")
 set(FRAME_WEBVIEW2_DIR   "${FRAME_THIRD_PARTY}/webview2")
@@ -75,15 +74,6 @@ target_compile_definitions(frame_d3d12ma PRIVATE
     WIN32_LEAN_AND_MEAN
 )
 target_compile_options(frame_d3d12ma PRIVATE /W0 /EHsc)
-
-# Meta Yoga v3.2.1 (CSS Flexbox layout engine, zero /WX surprises)
-file(GLOB_RECURSE FRAME_YOGA_SOURCES CONFIGURE_DEPENDS
-    "${FRAME_YOGA_DIR}/yoga/*.cpp"
-)
-add_library(frame_yoga STATIC ${FRAME_YOGA_SOURCES})
-target_include_directories(frame_yoga PUBLIC "${FRAME_YOGA_DIR}")
-target_compile_features(frame_yoga PUBLIC cxx_std_20)
-target_compile_options(frame_yoga PRIVATE /W0 /EHsc /utf-8)
 
 # Google libwebp decoder (BSD, static C library for WebP textures on all Windows machines without Store codec)
 set(FRAME_HAS_LIBWEBP OFF)
@@ -210,15 +200,13 @@ add_library(frame_ui STATIC
     src/ui/svg_icon_atlas.cpp
     src/ui/text_atlas.cpp
     src/ui/ui_renderer.cpp
-    src/ui/yoga_ui.cpp
+    src/ui/ui_context.cpp
 )
 target_include_directories(frame_ui PUBLIC src)
 target_link_libraries(frame_ui PUBLIC
     frame_gpu
     frame_render
     frame_editor
-    frame_yoga
-    dwrite.lib
     d2d1.lib
 )
 if(EXISTS "${FRAME_WEBVIEW2_DIR}/build/native/include/WebView2.h" AND EXISTS "${FRAME_WEBVIEW2_DIR}/build/native/x64/WebView2LoaderStatic.lib")
@@ -468,6 +456,7 @@ if(Python3_Interpreter_FOUND)
             --out-dir "${FRAME_BUNDLE_DIR}"
             --hub-exe "$<TARGET_FILE:frame_hub>"
         DEPENDS ${ALL_DXIL_SHADERS}
+            "${CMAKE_CURRENT_SOURCE_DIR}/../fonts/cjk.fgp"
             ${FRAME_STOCK_MODELS}
             ${FRAME_STOCK_TEXTURES}
             frame_hub
@@ -478,7 +467,8 @@ if(Python3_Interpreter_FOUND)
         VERBATIM
     )
     add_custom_target(frame_bundle_gen DEPENDS "${FRAME_BUNDLE_BIN}" "${FRAME_BUNDLE_ICO}" "${FRAME_BUNDLE_RC}")
-    set_source_files_properties("${FRAME_BUNDLE_RC}" PROPERTIES OBJECT_DEPENDS "${FRAME_BUNDLE_BIN};${FRAME_BUNDLE_ICO}")
+    set_source_files_properties("${FRAME_BUNDLE_RC}" PROPERTIES OBJECT_DEPENDS
+        "${FRAME_BUNDLE_BIN};${FRAME_BUNDLE_ICO};${CMAKE_CURRENT_SOURCE_DIR}/../fonts/cjk.fgp")
     set(FRAME_NATIVE_RC_SRC "${FRAME_BUNDLE_RC}")
 
     add_custom_command(

@@ -1,3 +1,4 @@
+#include "geometry/spline_font.hpp"
 #include "editor_ui_internal.hpp"
 #include <charconv>
 
@@ -48,9 +49,15 @@ std::string fmtCount(u32 v) {
 }
 
 std::string truncStr(const std::string& s, size_t maxChars) {
-    if (s.size() <= maxChars) return s;
-    if (maxChars <= 1) return s.substr(0, maxChars);
-    return s.substr(0, maxChars - 1) + "\xE2\x80\xA6"; // …
+    if (maxChars==0) return {};
+    size_t pos=0, cut=0, columns=0;
+    while (pos<s.size()) {
+        const auto cp=spline_font::nextUtf8(s,pos);
+        columns+=spline_font::supplementaryScript(cp)?2u:1u;
+        if (columns<maxChars) cut=pos;
+        if (columns>maxChars) return s.substr(0,cut)+"\xe2\x80\xa6";
+    }
+    return s;
 }
 
 bool insideRect(f32 x, f32 y, Vec4f r) {

@@ -362,6 +362,10 @@ set(CORE_IO_EXPORTS
     _frame_wasm_organic_edge_density_pack
     _frame_wasm_spline_primitive
     _frame_wasm_spline_font_control_bytes
+    _frame_wasm_spline_font_install
+    _frame_wasm_ui_name_tip
+    _frame_wasm_ui_paint
+    _frame_wasm_ui_sidebar
     _frame_wasm_hardware_catalog_v1
     _frame_wasm_hardware_choice_v1
     _frame_wasm_hardware_auto_name

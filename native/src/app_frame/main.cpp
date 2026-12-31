@@ -7,6 +7,7 @@
 #include "editor/selection_tools.hpp"
 #include "editor/component_selection.hpp"
 #include "geometry/cage_resolver.hpp"
+#include "geometry/spline_font.hpp"
 #include "editor/author_contract.hpp"
 #include "render/sample_count.hpp"
 #include "editor/pixel_plan.hpp"
@@ -20,6 +21,17 @@ using namespace frame::app;
 namespace reply = frame::editor::reply;
 
 int main(int argc, char** argv) {
+    spline_font::setSupplementProvider([]() -> std::span<const u8> {
+        // Uncompressed RCDATA remains mapped in the image. This callback
+        // runs once, lazily, on the first lookup outside the base font.
+        const HMODULE image=GetModuleHandleW(nullptr);
+        const HRSRC res=FindResourceW(image,MAKEINTRESOURCEW(102),RT_RCDATA);
+        if (!res || SizeofResource(image,res)!=spline_font::kSupplementSize) return {};
+        const HGLOBAL data=LoadResource(image,res);
+        const auto* ptr=data?static_cast<const u8*>(LockResource(data)):nullptr;
+        if (!ptr) return {};
+        return {ptr,spline_font::kSupplementSize};
+    });
     ExpansionBudget::queryBytes = []() -> u64 {
         MEMORYSTATUSEX stats{};
         stats.dwLength = sizeof(stats);
@@ -446,7 +458,7 @@ int main(int argc, char** argv) {
 
     ui::UiRenderer uiRenderer;
     uiRenderer.init(dx12, shaderDir);
-    ui::YogaUiContext yogaUi;
+    ui::UiContext editorLayout;
     ui::EditorUi      editorUi;
 
     SceneStore             scene;
@@ -4358,7 +4370,7 @@ int main(int argc, char** argv) {
         WindowPaint                        paint;
         ui::StandaloneToolKind             kind = ui::StandaloneToolKind::Doc;
         std::unique_ptr<gpu::Win32Window>  win;
-        std::unique_ptr<ui::YogaUiContext> yoga;
+        std::unique_ptr<ui::UiContext> uiTree;
     };
     std::vector<DetachedToolWindow> detachedToolWindows;
     const bool isHeadlessAiMode = aiPipeMode || (!aiScriptPath.empty() && aiExitAfterRun);
@@ -4579,7 +4591,7 @@ int main(int argc, char** argv) {
         DetachedToolWindow tw{};
         tw.kind = kind;
         tw.win  = std::make_unique<gpu::Win32Window>();
-        tw.yoga = std::make_unique<ui::YogaUiContext>();
+        tw.uiTree = std::make_unique<ui::UiContext>();
         if (tw.win->create(dx12, title, twW, twH, true, false)) {
             detachedToolWindows.push_back(std::move(tw));
             if (kind == ui::StandaloneToolKind::Doc) editorUi.setStandaloneDocOpen(true);
@@ -6500,12 +6512,12 @@ int main(int argc, char** argv) {
         if (pendingFrames) --pendingFrames;
         if (!mainMin && !overlayOnly) updatePaneRects();
         const bool pointerOnUi = overlayOnly && (editorUi.capturesMouse() ||
-            (in.mouseInside && yogaUi.blocksViewportAt(in.mouseX, in.mouseY)));
+            (in.mouseInside && editorLayout.blocksViewportAt(in.mouseX, in.mouseY)));
         bool updateMain = !mainMin && (!overlayOnly || (!hideUi && (mainPaint.hover || updateUi)));
-        // The current Yoga layout is sufficient on bare viewport pixels. There
+        // The current Frame layout is sufficient on bare viewport pixels. There
         // is no object-hover pass in the desktop shaders. Selection handles,
         // drawing tools and editing previews have their own hit tests below.
-        if (overlayOnly && updateMain && !updateUi && !pointerOnUi && !editorUi.wantsMouse(yogaUi) &&
+        if (overlayOnly && updateMain && !updateUi && !pointerOnUi && !editorUi.wantsMouse(editorLayout) &&
             editMode == mesh_edit::EditMode::Object && !scene.selectedCount() &&
             !splineDrawActive && !splineLineCutActive && !meshLineCutActive &&
             gizmo.hoveredPart() == editor::GizmoPart::None) {
@@ -6804,7 +6816,7 @@ int main(int argc, char** argv) {
         // Passive input resolves hover before emitting the overlays, so the
         // first changed pixel is correct even when the cursor immediately stops.
         auto emitMainUi = [&]() {
-        // 2. Build 3D Scene Helpers, Spline/Component Overlays & 3D Gizmo for ALL visible panes (W3.6 + W3.7), then update Editor Yoga UI
+        // 2. Build 3D Scene Helpers, Spline/Component Overlays & 3D Gizmo for ALL visible panes (W3.6 + W3.7), then update Editor Frame UI
         hoveredPaneIdx = paneIndexAt(in.mouseX, in.mouseY);
         gizmo.setDisplayUnitScale(scene.displayUnit().perMeter());
         {
@@ -7159,7 +7171,7 @@ int main(int argc, char** argv) {
             ? ui::EditorHostEvent::None
             : editorUi.updateAndEmit(
                   uiRenderer,
-                  yogaUi,
+                  editorLayout,
                   uiIn,
                   mainWin.width(),
                   mainWin.height(),
@@ -8656,7 +8668,7 @@ int main(int argc, char** argv) {
 
         // 3. Viewport interaction (Quad-View aware, surface-anchored navigation, Component & Object Gizmo!)
         hoveredPaneIdx = paneIndexAt(in.mouseX, in.mouseY);
-        const bool uiBlocksNow     = overlayOnly ? pointerOnUi : editorUi.wantsMouse(yogaUi);
+        const bool uiBlocksNow     = overlayOnly ? pointerOnUi : editorUi.wantsMouse(editorLayout);
         const bool vpGestureActive = mainViewportPressOwned || gizmo.isDragging() || marqueeDragging ||
                                      motionKeyDragging || splineDrawDraggingH || splineDirectDragActive;
         if (!uiBlocksNow && !benchmarkMode &&
@@ -12674,7 +12686,7 @@ int main(int argc, char** argv) {
             const f32 twScale = tw.win->dpiScale() * userUiScale;
             uiRenderer.beginSubPass(twW, twH, twScale);
             const ui::EditorHostEvent twEv = editorUi.renderStandaloneToolWindow(
-                tw.kind, uiRenderer, *tw.yoga, tw.win->input(), twW, twH, twScale,
+                tw.kind, uiRenderer, *tw.uiTree, tw.win->input(), twW, twH, twScale,
                 scene, cmdBus, materials, renderer.lastCullStats(), dx12.profiler(),
                 dx12.caps().adapterName, uiState, assets.canonical, &compSel);
             tw.win->setCursor(editorUi.desiredStandaloneCursor());

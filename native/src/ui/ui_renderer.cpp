@@ -225,30 +225,19 @@ void UiRenderer::pushTriangle(Vec2f aPx, Vec2f bPx, Vec2f cPx, Vec4f clipPx, u32
     quads_.push_back(q);
 }
 
+void UiRenderer::pushField(std::string_view text, FieldState& field, Vec4f rect, Vec4f clip, f32 size, u32 color) {
+    drawField(textAtlas_,[&](GpuUiQuad q){
+        if ((q.kindAndTex&255u)==1) q.kindAndTex = 1u | (textAtlas_.srv(q.kindAndTex >> 8u) << 8u);
+        quads_.push_back(q);
+    },field,rect,clip,text,color,size);
+}
+
 void UiRenderer::pushText(std::string_view utf8, f32 xPx, f32 yPx, Vec4f clipPx,
                           FontKind font, f32 sizePx, u32 colorRgba8) {
-    const u32 szInt = static_cast<u32>(std::lround(std::clamp(sizePx, 8.0f, 72.0f)));
-    const f32 baselineY = std::floor(yPx + textAtlas_.baselineOffsetPx(font, static_cast<f32>(szInt)));
-    f32 penX = std::floor(xPx);
-
-    size_t pos = 0;
-    while (pos < utf8.size()) {
-        const u32 cp = DirectWriteTextAtlas::nextUtf8(utf8, pos);
-        if (cp == 0) break;
-        const GlyphInfo& g = textAtlas_.getGlyph(cp, font, szInt);
-        if (g.widthPx > 0.0f && g.heightPx > 0.0f) {
-            const f32 gx = std::floor(penX + g.bearingX);
-            const f32 gy = std::floor(baselineY + g.bearingY);
-            GpuUiQuad q{};
-            q.rectPx     = {gx, gy, gx + g.widthPx, gy + g.heightPx};
-            q.uvRect     = {g.u0, g.v0, g.u1, g.v1};
-            q.clipRectPx = clipPx;
-            q.colorRgba8 = colorRgba8;
-            q.kindAndTex = 1u | (g.atlasSrv << 8u);
-            quads_.push_back(q);
-        }
-        penX += g.advanceX;
-    }
+    textAtlas_.text([&](GpuUiQuad q) {
+        q.kindAndTex = 1u | (textAtlas_.srv(q.kindAndTex >> 8u) << 8u);
+        quads_.push_back(q);
+    }, utf8, xPx, yPx, clipPx, font, sizePx, colorRgba8);
 }
 
 void UiRenderer::render(ID3D12GraphicsCommandList7* cmd,

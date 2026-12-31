@@ -410,7 +410,21 @@ export async function materialSharingChecks(page){
     await assign(first.hash,a);await assign(other.hash,b);s=await state();
     check('Different primitive types reuse matching properties regardless of label',slots(s,first.hash)[0]===a.uid&&slots(s,other.hash)[0]===a.uid&&!s.materials.some(m=>m.uid===b.uid));
     await page.locator('#tabObjects').click();
-    check('Object tags paint the shared finish without encoded image copies',await page.locator('.ob-tag.material canvas').evaluateAll(chips=>chips.length===2&&chips.every(c=>new Set(c.getContext('2d').getImageData(0,0,c.width,c.height).data).size>8)));
+    check('Object tags paint the shared finish on both visible GPU tile regions',await page.locator('.ob-tag.material').evaluateAll(chips=>{
+      const tree=document.getElementById('obCanvas'),bounds=tree.getBoundingClientRect();
+      const copy=document.createElement('canvas');copy.width=tree.width;copy.height=tree.height;
+      const ctx=copy.getContext('2d',{willReadFrequently:true});
+      // Read the current WebGPU image in the task that submitted it.
+      frameDrawBrowser();
+      ctx.drawImage(tree,0,0);
+      const scale=tree.width/bounds.width;
+      return chips.length===2&&chips.every(chip=>{
+        const r=chip.getBoundingClientRect();
+        const x=Math.round((r.left-bounds.left+2)*scale),y=Math.round((r.top-bounds.top+2)*scale);
+        const px=ctx.getImageData(x,y,12*scale,12*scale).data;
+        return new Set(new Uint32Array(px.buffer)).size>8;
+      });
+    }));
     await page.locator('#row-'+other.id+' .ob-tag.material').click();await editValue('inpRough',38);s=await state();
     const altered=slots(s,other.hash)[0];
     check('Editing an object material tag forks only its shared assignment',altered!==a.uid&&s.materials.find(m=>m.uid===altered)?.rough===38&&s.materials.find(m=>m.uid===a.uid)?.rough===37);

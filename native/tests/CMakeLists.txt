@@ -4,6 +4,11 @@ option(FRAME_TEST_COVERAGE "Instrument portable native tests for gcov coverage" 
 
 find_package(Threads REQUIRED)
 
+add_executable(frame_ui_layout_tests ui_layout.cpp)
+target_include_directories(frame_ui_layout_tests PRIVATE "${FRAME_TEST_SRC}")
+target_compile_features(frame_ui_layout_tests PRIVATE cxx_std_23)
+add_test(NAME native.cpu.UiLayout COMMAND frame_ui_layout_tests)
+
 include("${FRAME_TEST_SRC}/core_sources.cmake")
 add_library(frame_test_core STATIC
     ${FRAME_CORE_SOURCES}
@@ -17,6 +22,9 @@ add_library(frame_test_core STATIC
 target_include_directories(frame_test_core PUBLIC "${FRAME_TEST_SRC}")
 target_link_libraries(frame_test_core PUBLIC Threads::Threads)
 target_compile_features(frame_test_core PUBLIC cxx_std_23)
+add_executable(frame_ui_glyph_tests ui_glyphs.cpp)
+target_link_libraries(frame_ui_glyph_tests PRIVATE frame_test_core)
+add_test(NAME native.cpu.UiGlyphs COMMAND frame_ui_glyph_tests "${CMAKE_CURRENT_LIST_DIR}/../../fonts/cjk.fgp")
 # A newly added production core translation unit must not silently disappear
 # from portable tests or the coverage denominator.
 get_target_property(FRAME_LISTED_CORE_SOURCES frame_test_core SOURCES)

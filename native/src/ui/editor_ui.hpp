@@ -2,6 +2,7 @@
 
 #include "core/math.hpp"
 #include "core/types.hpp"
+#include "core/ui_edit.hpp"
 #include "editor/command_bus.hpp"
 #include "editor/numeric_scrub.hpp"
 #include "editor/selection.hpp"
@@ -20,7 +21,7 @@
 #include "scene/viewport_camera.hpp"
 #include "ui/svg_icons.hpp"
 #include "ui/ui_renderer.hpp"
-#include "ui/yoga_ui.hpp"
+#include "ui/ui_context.hpp"
 
 #include <algorithm>
 #include <array>
@@ -305,7 +306,7 @@ enum class PanelTab : u8 {
     Plugins    = 5,
 };
 
-// Exact HTML-parity Frame Desktop Native Editor UI powered by Meta Yoga v3.2.1 + DirectWrite + Direct2D SVG Atlas:
+// Exact HTML-parity Frame Desktop Native Editor UI powered by shared Frame layout + Frame glyph atlas + Direct2D SVG Atlas:
 // - Right 256dip #panel (#101010):
 //   - #filebar (8x32 SVG icons: New, Open+menu, Save+formats menu, Download, Share, Control, Doc, Fold/Unfold)
 //   - #obWrap (Virtualized Objects Browser, 17px rows, frameObjectPalette colors, tags, Show/Enable paint, DnD, F2 rename)
@@ -339,7 +340,7 @@ struct MultiPaneOverlays {
 
 class EditorUi {
 public:
-    static constexpr f32 kSidebarWidthDip = 256.0f;
+    static constexpr f32 kSidebarWidthDip = kPanelWidth;
 
     void resetForNewScene();
 
@@ -347,7 +348,7 @@ public:
     Vec4f viewportRectPx(u32 winW, u32 winH, f32 effUiScale, bool hideUi) const;
 
     EditorHostEvent updateAndEmit(UiRenderer& uiRenderer,
-                                  YogaUiContext& yoga,
+                                  UiContext& uiTree,
                                   const gpu::WindowInputState& input,
                                   u32 viewW,
                                   u32 viewH,
@@ -385,7 +386,7 @@ public:
     // Renders a popped-out Doc / UV Editor / Scene Control / Help panel inside its own independent Win32 OS window!
     EditorHostEvent renderStandaloneToolWindow(StandaloneToolKind kind,
                                                UiRenderer& uiRenderer,
-                                               YogaUiContext& yoga,
+                                               UiContext& uiTree,
                                                const gpu::WindowInputState& input,
                                                u32 viewW,
                                                u32 viewH,
@@ -448,6 +449,7 @@ public:
     f64 nextRedrawAfter(f64 paintedAt) const {
         f64 next = std::numeric_limits<f64>::infinity();
         if (!toastText_.empty() && toastExpireSec_ > paintedAt) next = toastExpireSec_;
+        if (nameTipDue_>paintedAt) next=std::min(next,nameTipDue_);
         if (menuOpen_ && hoverMenuLeaveStartSec_ >= 0.0 && hoverMenuLeaveStartSec_ + kHoverLeaveSec > paintedAt)
             next = std::min(next, hoverMenuLeaveStartSec_ + kHoverLeaveSec);
         return next;
@@ -488,7 +490,7 @@ public:
                mouseX >= lastPanelsRect_.x && mouseX <= lastPanelsRect_.z &&
                mouseY >= lastPanelsRect_.y && mouseY <= lastPanelsRect_.w;
     }
-    bool wantsMouse(const YogaUiContext& yoga) const { return yoga.wantsMouse() || capturesMouse(); }
+    bool wantsMouse(const UiContext& uiTree) const { return uiTree.wantsMouse() || capturesMouse(); }
     bool capturesMouse() const {
         return scrubFieldId_ != 0 || pendingNumScrubField_ != 0 ||
                enumScrubAct_ != 0u || hslBarDragging_ >= 0 ||
@@ -1027,13 +1029,20 @@ private:
     // Auto-fading Toast notice (#shareNotice / status)
     std::string toastText_;
     f64         toastExpireSec_ = 0.0;
+    f64         nameTipDue_ = -1;
+    Vec2f       nameTipAt_{};
+    EntityId    nameTipOwner_ = EntityId::invalid();
+    u32         nameTipMaterial_ = kInvalidU32;
+    std::string nameTipText_;
 
     // Inline text editing state (Entity Rename, Material Rename, Param Text)
     TextEditMode textEditMode_      = TextEditMode::None;
     EntityId     textEditEntity_    = EntityId::invalid();
     std::string  textEditBuffer_;
-    size_t       textEditCaret_     = 0;
-    bool         textEditSelectAll_ = false;
+    FieldState   textField_{};
+    EditHistory  textHistory_;
+    std::vector<SceneStore::AttributeEdit> textBefore_;
+    bool         textPointer_ = false;
 
     // Display units (default Millimeters matching Frame HTML!)
 

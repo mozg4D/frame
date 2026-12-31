@@ -21,6 +21,9 @@
 #include "geometry/spline_outline.hpp"
 #include "geometry/spline_outline_cage.hpp"
 #include "geometry/spline_primitives.hpp"
+#include "geometry/spline_font.hpp"
+#include "geometry/ui_surface.hpp"
+#include "geometry/ui_tooltip.hpp"
 #include "geometry/spline_sampling.hpp"
 #include "geometry/stock_audit.hpp"
 #include "editor/spline_ops_edit.hpp"
@@ -4136,6 +4139,74 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_param_solid_cage(uint32_t shapeKind,
     if (resolved.present) writeResolvedPlan(w, resolved);
     else if (rflags & 128u) return resolveCageBytes(cage, {}, std::move(w));
     return storeBytesResult(std::move(w.data));
+}
+
+// A successful install pins this one allocation for the WASM instance.
+// Failure (including a duplicate install) leaves ownership with the caller.
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_font_install(const uint8_t* p, uint32_t size) {
+    if (!p || size != frame::spline_font::kSupplementSize || frame::spline_font::hasSupplement()) return 0;
+    return frame::spline_font::installSupplement({p, size}) ? 1u : 0u;
+}
+
+FRAME_WASM_EXPORT const float* frame_wasm_ui_name_tip(const char* bytes,uint32_t size,
+        float x,float y,float width,float height,float scale) {
+    using namespace frame::ui;
+    static NameTipRect rect;
+    if (!bytes || !size || !(scale>0 && width>0 && height>0)) return nullptr;
+    rect=nameTipRect({bytes,size},{x*scale,y*scale},{width*scale,height*scale},scale);
+    return &rect.x;
+}
+
+// A paint submission borrows typed input and returns (quads,count,pages,
+// pageCount). The browser copies these views directly to the existing device
+// before the next call into the module. No live DOM or serialized paint list.
+FRAME_WASM_EXPORT const uint32_t* frame_wasm_ui_paint(frame::ui::Widget* input,uint32_t n,
+        const char* bytes,uint32_t size,float width,float height,float scale) {
+    using namespace frame::ui;
+    static Surface surface;
+    static bool installed=false;
+    static std::vector<uint32_t> pages;
+    static uint32_t out[4];
+    if ((n && !input) || (!bytes && size) || !(width>0 && height>0 && scale>0)) return nullptr;
+    if (installed!=frame::spline_font::hasSupplement()) {
+        surface.atlas.clear();
+        installed=frame::spline_font::hasSupplement();
+    }
+    surface.paint({input,n},{bytes,size},width,height,scale);
+    pages.clear();
+    for(auto& p:surface.atlas.pages()) {
+        pages.insert(pages.end(),{uint32_t(uintptr_t(p.pixels.data())),p.x0,p.y0,p.x1,p.y1});
+        p.clean();
+    }
+    out[0]=uint32_t(uintptr_t(surface.quads.data()));out[1]=uint32_t(surface.quads.size());
+    out[2]=uint32_t(uintptr_t(pages.data()));out[3]=uint32_t(pages.size()/5);
+    return out;
+}
+
+// The eleven rows are desktop link, file actions, tree, tabs, manager,
+// two model rows, tools, timeline, units and transform fields. All geometry
+// crosses the host boundary in a single call, only when a split changes.
+FRAME_WASM_EXPORT const float* frame_wasm_ui_sidebar(float width,float height,float wanted,
+        float link,float file,float tabs,float model,float tools,float toolbar,
+        float timeline,float units,float hud) {
+    using namespace frame::ui;
+    static Layout layout;
+    static std::array<PixelRect,11> rows;
+    static_assert(sizeof(PixelRect)==4*sizeof(float));
+    const auto split=sidebarLimits(height,link+file+tabs+model+tools+toolbar+timeline+units+hud);
+    const float sizes[]={link,file,split.tree(wanted),tabs,0,model,tools,toolbar,timeline,units,hud};
+    layout.clear();
+    layout.append(frame::kInvalidU32,{});
+    for(unsigned j=0;j<rows.size();++j){
+        LayoutStyle child;
+        child.heightDip=sizes[j];
+        child.flexShrink=0;
+        if(j==4){child.flexGrow=1;child.minHeightDip=split.manager;}
+        layout.append(0,child);
+    }
+    layout.solve(width,height);
+    for(unsigned j=0;j<rows.size();++j) rows[j]=layout.rect(j+1);
+    return &rows[0].x;
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_spline_font_control_bytes() {

@@ -41,6 +41,7 @@ set(FRAME_GEOMETRY_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/geometry/spline_outline_cage.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/spline_patch.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/spline_primitives.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/geometry/ui_paint.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/spline_sampling.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/stock_audit.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/surface_builder.cpp"

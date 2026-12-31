@@ -9903,7 +9903,7 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
         editor::CommandBus uiBus;
         editor::registerCoreSceneCommands(uiBus, uiScene);
         editor::TransformGizmo uiGizmo;
-        ui::YogaUiContext yoga;
+        ui::UiContext uiTree;
         ui::EditorUi editorUi;
         ui::EditorUiState st{};
         st.effUiScale = 1.0f;
@@ -9916,19 +9916,19 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
         inHover.mouseX      = 1184.0f + 16.0f;
         inHover.mouseY      = 16.0f;
         uiRenderer.beginFrame(kWinW, kWinH, 1.0f);
-        editorUi.updateAndEmit(uiRenderer, yoga, inHover, kWinW, kWinH, uiScene, uiBus, uiGizmo, materials,
+        editorUi.updateAndEmit(uiRenderer, uiTree, inHover, kWinW, kWinH, uiScene, uiBus, uiGizmo, materials,
                                renderer.lastCullStats(), dx12.profiler(), "TestGPU", st, emptyDl, emptyDl, false, {});
-        const u32 actWhileInside = yoga.hoveredAction();
-        const bool wantsInside   = editorUi.wantsMouse(yoga);
+        const u32 actWhileInside = uiTree.hoveredAction();
+        const bool wantsInside   = editorUi.wantsMouse(uiTree);
         CHECK(actWhileInside != 0u && wantsInside, "Hovering sidebar icon with mouseInside=true lights up icon action");
 
         // Exact same mouseX/mouseY, but cursor has exited the Win32 window (WM_MOUSELEAVE -> mouseInside=false)!
         gpu::WindowInputState inLeft = inHover;
         inLeft.mouseInside = false;
         uiRenderer.beginFrame(kWinW, kWinH, 1.0f);
-        editorUi.updateAndEmit(uiRenderer, yoga, inLeft, kWinW, kWinH, uiScene, uiBus, uiGizmo, materials,
+        editorUi.updateAndEmit(uiRenderer, uiTree, inLeft, kWinW, kWinH, uiScene, uiBus, uiGizmo, materials,
                                renderer.lastCullStats(), dx12.profiler(), "TestGPU", st, emptyDl, emptyDl, false, {});
-        CHECK(yoga.hoveredAction() == 0u && !editorUi.wantsMouse(yoga),
+        CHECK(uiTree.hoveredAction() == 0u && !editorUi.wantsMouse(uiTree),
               "mouseInside=false immediately clears sidebar icon hover & wantsMouse at identical cursor coordinates");
 
         // Wheel scrolling over attribute name labels (both numeric scrub label and enum cycle label) mutates field values!
@@ -9942,9 +9942,9 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
             probe.mouseX = static_cast<f32>(kWinW) - 210.0f;
             probe.mouseY = py;
             uiRenderer.beginFrame(kWinW, kWinH, 1.0f);
-            editorUi.updateAndEmit(uiRenderer, yoga, probe, kWinW, kWinH, uiScene, uiBus, uiGizmo, materials,
+            editorUi.updateAndEmit(uiRenderer, uiTree, probe, kWinW, kWinH, uiScene, uiBus, uiGizmo, materials,
                                    renderer.lastCullStats(), dx12.profiler(), "TestGPU", st, emptyDl, emptyDl, false, {});
-            const u32 act = yoga.hoveredAction();
+            const u32 act = uiTree.hoveredAction();
             if (numLabX < 0.0f && act >= 12000u && act < 13000u) { numLabX = probe.mouseX; numLabY = py; }
             if (enumLabX < 0.0f && act == 974u) { enumLabX = probe.mouseX; enumLabY = py; }
             if (numLabX >= 0.0f && enumLabX >= 0.0f) break;
@@ -9955,7 +9955,7 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
             gpu::WindowInputState wIn{};
             wIn.mouseInside = true; wIn.mouseX = numLabX; wIn.mouseY = numLabY; wIn.wheelDelta = 1.0f;
             uiRenderer.beginFrame(kWinW, kWinH, 1.0f);
-            editorUi.updateAndEmit(uiRenderer, yoga, wIn, kWinW, kWinH, uiScene, uiBus, uiGizmo, materials,
+            editorUi.updateAndEmit(uiRenderer, uiTree, wIn, kWinW, kWinH, uiScene, uiBus, uiGizmo, materials,
                                    renderer.lastCullStats(), dx12.profiler(), "TestGPU", st, emptyDl, emptyDl, false, {});
             const f64 afterAngle = uiScene.paramSolidDesc(nutRes.affectedEntity)->approxAngleDeg;
             CHECK(afterAngle > beforeAngle, "Wheel scrolling over numeric attribute label increments value");
@@ -9965,7 +9965,7 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
             gpu::WindowInputState wIn{};
             wIn.mouseInside = true; wIn.mouseX = enumLabX; wIn.mouseY = enumLabY; wIn.wheelDelta = 1.0f;
             uiRenderer.beginFrame(kWinW, kWinH, 1.0f);
-            editorUi.updateAndEmit(uiRenderer, yoga, wIn, kWinW, kWinH, uiScene, uiBus, uiGizmo, materials,
+            editorUi.updateAndEmit(uiRenderer, uiTree, wIn, kWinW, kWinH, uiScene, uiBus, uiGizmo, materials,
                                    renderer.lastCullStats(), dx12.profiler(), "TestGPU", st, emptyDl, emptyDl, false, {});
             const std::string afterSize = uiScene.paramSolidDesc(nutRes.affectedEntity)->hardwareSize;
             CHECK(afterSize != beforeSize, "Wheel scrolling over enum attribute label ('size') cycles value");
@@ -9994,7 +9994,7 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
             ledger.restoreEnvelope(gone, one);
             ledger.eraseOwner(gone);
         }
-        ui::YogaUiContext yoga;
+        ui::UiContext uiTree;
         ui::EditorUi browser;
         editor::TransformGizmo gizmo;
         editor::GizmoDrawList empty{};
@@ -10003,7 +10003,7 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
         const auto frame = [&](gpu::WindowInputState in) {
             in.mouseInside = in.mouseY > 0; // Idle layout must not open a file menu.
             in.mouseX = x;
-            browser.updateAndEmit(uiRenderer, yoga, in, w, h, scene, bus, gizmo, materials,
+            browser.updateAndEmit(uiRenderer, uiTree, in, w, h, scene, bus, gizmo, materials,
                                   renderer.lastCullStats(), dx12.profiler(), "TestGPU", {}, empty, empty, false, {});
         };
         const auto rowY = [&](EntityId id) {
@@ -12406,11 +12406,11 @@ static void testWave5UiIconsMaterialParity(JobSystem& jobs) {
     }
 
 #if !defined(FRAME_TEST_CPU_ONLY)
-    // 3. DirectWrite 14px -> 16px lineHeight, radial gradients, the Atomic plugin icon & preserved shader icons
+    // 3. Frame glyph atlas 14px -> 16px lineHeight, radial gradients, the Atomic plugin icon & preserved shader icons
     {
-        CHECK(std::abs(ui::DirectWriteTextAtlas::lineHeightPx(14.0f) - 16.0f) < 0.01f &&
-              std::abs(ui::DirectWriteTextAtlas::lineHeightPx(28.0f) - 32.0f) < 0.01f,
-              "DirectWriteTextAtlas lineHeightPx matches HTML 16px at 14px monospace");
+        CHECK(std::abs(ui::TextAtlas::lineHeightPx(14.0f) - 16.0f) < 0.01f &&
+              std::abs(ui::TextAtlas::lineHeightPx(28.0f) - 32.0f) < 0.01f,
+              "TextAtlas lineHeightPx matches HTML 16px at 14px monospace");
 
         const ui::IconId wave5Icons[] = {
             ui::IconId::TabMaterialMgr, ui::IconId::TabMaterials,
@@ -12460,7 +12460,7 @@ static void testWave5UiIconsMaterialParity(JobSystem& jobs) {
               "EditorUiState & EditorHostEvent expose Wave 5 UV/LineCut modes");
     }
 #else
-    reportUnavailable("Wave5UiIconsMaterialParity: Windows DirectWrite & Direct2D UI checks");
+    reportUnavailable("Wave5UiIconsMaterialParity: Windows Frame glyph atlas & Direct2D UI checks");
 #endif
 }
 
@@ -14191,7 +14191,7 @@ static void testWave6Cat1To3Parity(JobSystem& jobs,
 
 #if !defined(FRAME_TEST_CPU_ONLY)
     // -------------------------------------------------------------------------
-    // Category 1 (Real Win32 + DX12 + Yoga UI): Chrome/Titlebar, Resize/HiDPI,
+    // Category 1 (Real Win32 + DX12 + Frame UI): Chrome/Titlebar, Resize/HiDPI,
     //   Tabstrip/TreeResize Drag & Persistence, 5-Tab Strip, Cursors, F1 Help
     //   Modal Backdrop, Hover Open/Save Menus, Drop Open/Merge Menu
     // -------------------------------------------------------------------------
@@ -14248,7 +14248,7 @@ static void testWave6Cat1To3Parity(JobSystem& jobs,
         editor::CommandBus bus;
         editor::registerCoreSceneCommands(bus, sc);
         editor::TransformGizmo gizmo;
-        ui::YogaUiContext yoga;
+        ui::UiContext uiTree;
         ui::EditorUi editorUi;
         ui::EditorUiState st{};
         editor::GizmoDrawList emptyDl{};
@@ -14257,7 +14257,7 @@ static void testWave6Cat1To3Parity(JobSystem& jobs,
             st.effUiScale = scale;
             st.osDpiScale = scale;
             uiRenderer.beginFrame(w, h, scale);
-            return editorUi.updateAndEmit(uiRenderer, yoga, inp, w, h, sc, bus, gizmo, materials,
+            return editorUi.updateAndEmit(uiRenderer, uiTree, inp, w, h, sc, bus, gizmo, materials,
                                           renderer.lastCullStats(), dx12.profiler(), "TestGPU", st,
                                           emptyDl, emptyDl, false, {}, meshes, nullptr, nullptr);
         };
@@ -14379,7 +14379,7 @@ static void testWave6Cat1To3Parity(JobSystem& jobs,
             clickOut.mouseY = 10.0f;
             clickOut.leftDown = true; clickOut.leftJustPressed = true;
             pumpUi(1440u, 860u, 1.0f, clickOut);
-            CHECK(!editorUi.isHelpVisible() && editorUi.wantsMouse(yoga),
+            CHECK(!editorUi.isHelpVisible() && editorUi.wantsMouse(uiTree),
                   "W6.1 OP-01.07 clicking Help backdrop closes Help AND blocks click-through to viewport");
         }
 
@@ -15114,9 +15114,9 @@ static void testWave6Cat4To6Parity(JobSystem& jobs,
 
 #if !defined(FRAME_TEST_CPU_ONLY)
     // -------------------------------------------------------------------------
-    // PART D (Hardware DX12 + Real Yoga EditorUi):
+    // PART D (Hardware DX12 + Real Frame EditorUi):
     //   - DX12 VisBuf Pick (Persp, Ortho, Transparent Front, Symmetry Reflection) & GPU Marquee
-    //   - Yoga #hud 3-column alignment, Numeric expression/untouched/scrub/arrows/wheel/Display Units
+    //   - Frame #hud 3-column alignment, Numeric expression/untouched/scrub/arrows/wheel/Display Units
     // -------------------------------------------------------------------------
     {
         gpu::Dx12Context dx12;
@@ -15258,7 +15258,7 @@ static void testWave6Cat4To6Parity(JobSystem& jobs,
             targets.destroy(dx12);
         }
 
-        // 2. Real Yoga EditorUi Category 6 Verification (OP-06.01 .. OP-06.06)
+        // 2. Real Frame EditorUi Category 6 Verification (OP-06.01 .. OP-06.06)
         {
             SceneStore scUi;
             std::vector<CanonicalMesh> msUi;
@@ -15275,7 +15275,7 @@ static void testWave6Cat4To6Parity(JobSystem& jobs,
             editor::CommandBus bus;
             editor::registerCoreSceneCommands(bus, scUi);
             editor::TransformGizmo gizmo;
-            ui::YogaUiContext yoga;
+            ui::UiContext uiTree;
             ui::EditorUi editorUi;
             ui::EditorUiState st{};
             editor::GizmoDrawList emptyDl{};
@@ -15284,7 +15284,7 @@ static void testWave6Cat4To6Parity(JobSystem& jobs,
                 st.effUiScale = scale;
                 st.osDpiScale = scale;
                 uiRenderer.beginFrame(w, h, scale);
-                const auto ev = editorUi.updateAndEmit(uiRenderer, yoga, inp, w, h, scUi, bus, gizmo, materials,
+                const auto ev = editorUi.updateAndEmit(uiRenderer, uiTree, inp, w, h, scUi, bus, gizmo, materials,
                                                        renderer.lastCullStats(), dx12.profiler(), "TestGPU", st,
                                                        emptyDl, emptyDl, false, {}, msUi, nullptr, nullptr);
                 scUi.evaluateHierarchy(jobs);
@@ -15307,7 +15307,7 @@ static void testWave6Cat4To6Parity(JobSystem& jobs,
                     const f32 hw  = hdrs[col].z - hdrs[col].x;
                     if (std::abs(cells[ci].x - hdrs[col].x) > 1.5f || std::abs(cw - hw) > 1.5f) aligned = false;
                 }
-                CHECK(aligned, "W6.2 OP-06.01 Native Yoga #hud headers & 9 cells strictly aligned in 3 equal columns");
+                CHECK(aligned, "W6.2 OP-06.01 Native Frame #hud headers & 9 cells strictly aligned in 3 equal columns");
             }
 
             pump(1440u, 860u, 1.0f, idle);
@@ -16545,7 +16545,7 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
 
 #if !defined(FRAME_TEST_CPU_ONLY)
     // =========================================================================
-    // Hardware DX12 + Yoga UI Verification for Categories 7-9
+    // Hardware DX12 + Frame UI Verification for Categories 7-9
     // =========================================================================
     {
         gpu::Dx12Context dx12;
@@ -16557,9 +16557,9 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
             render::MaterialSystem materials;
             ui::UiRenderer uiRenderer;
             CHECK(renderer.init(dx12, shaderDir) && materials.init(dx12) && uiRenderer.init(dx12, shaderDir),
-                  "W6.3 DX12 renderer & Yoga UI initialized");
+                  "W6.3 DX12 renderer & Frame UI initialized");
 
-            // Yoga Attributes UI check: Nut & Washer expose angle approximation (kParamDim2), Plant Seed max=99999 & Day integer!
+            // Frame Attributes UI check: Nut & Washer expose angle approximation (kParamDim2), Plant Seed max=99999 & Day integer!
             {
                 SceneStore scUi;
                 std::vector<CanonicalMesh> msUi;
@@ -16574,29 +16574,29 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
 
                 const auto seedSpec = ui::EditorUi::numericFieldSpec(ui::EditorUi::kPlantSeed, scUi, 1000.0);
                 const auto daySpec  = ui::EditorUi::numericFieldSpec(ui::EditorUi::kPlantDay, scUi, 1000.0);
-                CHECK(seedSpec.maxVal >= 99999.0 && seedSpec.isInt, "W6.3 OP-07.06 Yoga kPlantSeed supports 0..99999 integer");
+                CHECK(seedSpec.maxVal >= 99999.0 && seedSpec.isInt, "W6.3 OP-07.06 Frame kPlantSeed supports 0..99999 integer");
                 CHECK(daySpec.isInt && daySpec.minVal == 1.0 && daySpec.maxVal == 365.0,
-                      "W6.3 OP-07.06 Yoga kPlantDay is integer 1..365");
+                      "W6.3 OP-07.06 Frame kPlantDay is integer 1..365");
 
-                // Render Yoga UI frame with Nut selected & verify apply works without crash
+                // Render Frame UI frame with Nut selected & verify apply works without crash
                 scUi.selectSingle(nut.affectedEntity);
                 editor::TransformGizmo gizmo;
-                ui::YogaUiContext yoga;
+                ui::UiContext uiTree;
                 ui::EditorUi editorUi;
                 ui::EditorUiState st{};
                 editor::GizmoDrawList emptyDl{};
                 gpu::WindowInputState idle{};
                 uiRenderer.beginFrame(1280u, 800u, 1.0f);
-                editorUi.updateAndEmit(uiRenderer, yoga, idle, 1280u, 800u, scUi, busUi, gizmo, materials,
+                editorUi.updateAndEmit(uiRenderer, uiTree, idle, 1280u, 800u, scUi, busUi, gizmo, materials,
                                        renderer.lastCullStats(), dx12.profiler(), "TestGPU", st,
                                        emptyDl, emptyDl, false, {}, msUi, nullptr, nullptr);
                 // Also switch selection to Plant and render cleanly
                 scUi.selectSingle(pl.affectedEntity);
                 uiRenderer.beginFrame(1280u, 800u, 1.0f);
-                editorUi.updateAndEmit(uiRenderer, yoga, idle, 1280u, 800u, scUi, busUi, gizmo, materials,
+                editorUi.updateAndEmit(uiRenderer, uiTree, idle, 1280u, 800u, scUi, busUi, gizmo, materials,
                                        renderer.lastCullStats(), dx12.profiler(), "TestGPU", st,
                                        emptyDl, emptyDl, false, {}, msUi, nullptr, nullptr);
-                CHECK(true, "W6.3 Yoga Attributes UI renders Nut & Plant inspectors cleanly");
+                CHECK(true, "W6.3 Frame Attributes UI renders Nut & Plant inspectors cleanly");
             }
 
             // DX12 Render Smoke: render Boolean scene & verify VisBuf hit!
@@ -17219,7 +17219,7 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
 
 #if !defined(FRAME_TEST_CPU_ONLY)
     // =========================================================================
-    // Native Yoga / EditorUi Cat 11-12 Verification
+    // Native Frame / EditorUi Cat 11-12 Verification
     // =========================================================================
     {
         gpu::Dx12Context dx12;
@@ -17227,7 +17227,7 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
             render::VisBufRenderer renderer;
             render::MaterialSystem materials;
             ui::UiRenderer uiRenderer;
-            ui::YogaUiContext yoga;
+            ui::UiContext uiTree;
             ui::EditorUi editorUi;
             CHECK(renderer.init(dx12, shaderDir) && materials.init(dx12) && uiRenderer.init(dx12, shaderDir),
                   "W6.4 DX12 + UiRenderer init for native UI checks");
@@ -17258,7 +17258,7 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
 
             auto runUiFrame = [&](const gpu::WindowInputState& inp) -> ui::EditorHostEvent {
                 uiRenderer.beginFrame(1280u, 820u, 1.0f);
-                return editorUi.updateAndEmit(uiRenderer, yoga, inp, 1280u, 820u, scUi, busUi, gzUi, materials,
+                return editorUi.updateAndEmit(uiRenderer, uiTree, inp, 1280u, 820u, scUi, busUi, gzUi, materials,
                                               renderer.lastCullStats(), dx12.profiler(), "TestGPU", st,
                                               emptyDl, emptyDl, false, {}, msUi, nullptr, nullptr);
             };
@@ -17290,8 +17290,8 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
             CHECK(true, "OP-12.01 Camera attributes (wrapped rows, lowercase env) render cleanly");
 
             uiRenderer.beginSubPass(640u, 480u, 1.0f);
-            ui::YogaUiContext uvYoga;
-            editorUi.renderStandaloneToolWindow(ui::StandaloneToolKind::UvEditor, uiRenderer, uvYoga, idle, 640u, 480u, 1.0f,
+            ui::UiContext uvFrame;
+            editorUi.renderStandaloneToolWindow(ui::StandaloneToolKind::UvEditor, uiRenderer, uvFrame, idle, 640u, 480u, 1.0f,
                                                 scUi, busUi, materials, renderer.lastCullStats(), dx12.profiler(), "TestGPU",
                                                 st, msUi, nullptr);
             CHECK(true, "OP-11.07 Inspection-only UV Viewer renders cleanly");
@@ -17854,7 +17854,7 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
 
 #if !defined(FRAME_TEST_CPU_ONLY)
     // =========================================================================
-    // Hardware DX12 / DXR / Yoga UI / Media Foundation MP4 Verification
+    // Hardware DX12 / DXR / Frame UI / Media Foundation MP4 Verification
     // =========================================================================
     {
         gpu::Dx12Context dx12;
@@ -17863,7 +17863,7 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
             render::MaterialSystem matSys;
             render::DxrPathTracer pt;
             ui::UiRenderer uiRenderer;
-            ui::YogaUiContext yoga;
+            ui::UiContext uiTree;
             ui::EditorUi editorUi;
             CHECK(visBuf.init(dx12, shaderDir) && matSys.init(dx12) &&
                   pt.init(dx12, shaderDir) && uiRenderer.init(dx12, shaderDir),
@@ -17890,8 +17890,8 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
                 gpu::WindowInputState idle{};
 
                 uiRenderer.beginFrame(640u, 480u, 1.0f);
-                ui::YogaUiContext uvYoga;
-                editorUi.renderStandaloneToolWindow(ui::StandaloneToolKind::UvEditor, uiRenderer, uvYoga, idle, 640u, 480u, 1.0f,
+                ui::UiContext uvFrame;
+                editorUi.renderStandaloneToolWindow(ui::StandaloneToolKind::UvEditor, uiRenderer, uvFrame, idle, 640u, 480u, 1.0f,
                                                     scUi, busUi, matSys, visBuf.lastCullStats(), dx12.profiler(), "TestGPU",
                                                     st, msUi, nullptr);
                 u32 textQuads = 0u, lineQuads = 0u;
@@ -17915,7 +17915,7 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
                 st.selectedPatchCells = &selCells;
                 scUi.selectSingle(spId);
                 uiRenderer.beginFrame(640u, 480u, 1.0f);
-                editorUi.renderStandaloneToolWindow(ui::StandaloneToolKind::UvEditor, uiRenderer, uvYoga, idle, 640u, 480u, 1.0f,
+                editorUi.renderStandaloneToolWindow(ui::StandaloneToolKind::UvEditor, uiRenderer, uvFrame, idle, 640u, 480u, 1.0f,
                                                     scUi, busUi, matSys, visBuf.lastCullStats(), dx12.profiler(), "TestGPU",
                                                     st, msUi, nullptr);
                 u32 spTextQuads = 0u, spLineQuads = 0u;
@@ -18965,11 +18965,11 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
             st.osDpiScale = 1.0f;
             st.docWindowOpen = true;
             gpu::WindowInputState idle{};
-            ui::YogaUiContext yoga;
+            ui::UiContext uiTree;
             editor::TransformGizmo gizmoUi;
             editor::GizmoDrawList emptyDl{};
             uiRenderer.beginFrame(1280u, 800u, 1.0f);
-            editorUi.updateAndEmit(uiRenderer, yoga, idle, 1280u, 800u, scUi, busUi, gizmoUi, matSys,
+            editorUi.updateAndEmit(uiRenderer, uiTree, idle, 1280u, 800u, scUi, busUi, gizmoUi, matSys,
                                    visBuf.lastCullStats(), dx12.profiler(), "TestGPU", st,
                                    emptyDl, emptyDl, false, Vec4f{}, msUi, nullptr);
             CHECK(uiRenderer.quads().size() > 100u,
@@ -18997,11 +18997,11 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
             scUi.documentation().setText("Line one\nLine two", true, 1.0);
             editorUi.setStandaloneDocOpen(true);
             uiRenderer.beginFrame(640u, 480u, 1.0f);
-            ui::YogaUiContext docYoga;
-            editorUi.renderStandaloneToolWindow(ui::StandaloneToolKind::Doc, uiRenderer, docYoga, idle, 640u, 480u, 1.0f,
+            ui::UiContext docFrame;
+            editorUi.renderStandaloneToolWindow(ui::StandaloneToolKind::Doc, uiRenderer, docFrame, idle, 640u, 480u, 1.0f,
                                                 scUi, busUi, matSys, visBuf.lastCullStats(), dx12.profiler(), "TestGPU",
                                                 st, msUi, nullptr);
-            CHECK(uiRenderer.quads().size() > 10u && docYoga.hoveredAction() == 0u,
+            CHECK(uiRenderer.quads().size() > 10u && docFrame.hoveredAction() == 0u,
                   "OP-17.01 Standalone Doc window renders pure borderless text field without chrome");
 
             // Regression checks: Bolt analytical cages, Oil Tank cylH=0 smooth sphere, Text bottom-left (0,0), Soft Cube CAD/Organic fullness

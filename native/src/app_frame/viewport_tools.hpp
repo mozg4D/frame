@@ -45,7 +45,7 @@
 #include "ui/editor_ui.hpp"
 #include "ui/scene_control_host.hpp"
 #include "ui/ui_renderer.hpp"
-#include "ui/yoga_ui.hpp"
+#include "ui/ui_context.hpp"
 
 #include <algorithm>
 #include <array>

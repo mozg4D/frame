@@ -3,7 +3,13 @@
 The two packs contain precomputed contours for the shared C++ Text geometry.
 The base lives in the shared C++ module with lazy per-page decoding. The CJK
 directory can be searched by Unicode code point without loading any outlines.
-The optional CJK pack has no editor download path yet.
+The same outlines feed the UI glyph atlas and Text geometry. The site fetches
+the CJK data once per session when a visible name or a Text string first needs
+it. The standalone Frame.html requests the same integrity-checked file from
+the published site. Neither path sends the character or a region hint.
+Frame.exe maps its embedded copy on demand. Save as HTML embeds the pack when
+the document contains a CJK name, Text value or scene documentation. This
+keeps the exported Player usable offline.
 
 | File | Code points | Knots | Bytes | Pages | Largest inflated page |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -94,8 +100,8 @@ infer a plane from the Bézier controls if the anchors alone are collinear.
 
 The [C++23 decoder](../native/src/geometry/spline_font_pack.hpp) borrows
 a byte span. Validate a directory before searching it. A page borrows its
-inflated data until the selected glyphs are decoded. No CJK bytes belong
-in the startup bundle.
+inflated data until the selected glyphs are decoded. Each thread keeps at
+most eight inflated pages and 256 decoded glyphs in the lookup cache.
 
 All fixed-width fields are unsigned little-endian 32-bit integers. The header
 contains four ASCII bytes `FGP2`, zero, the code point count and the page count.

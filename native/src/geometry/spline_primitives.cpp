@@ -3,6 +3,8 @@
 #include "core/math.hpp"
 #include "geometry/frame_font_data.hpp"
 #include "geometry/spline_font_pack.hpp"
+#include "geometry/spline_font.hpp"
+#include <atomic>
 #include "geometry/spline_sampling.hpp"
 #include "io/gzip_codec.hpp"
 
@@ -353,53 +355,52 @@ PulleySpec lookupPulley(std::string_view name) {
     return {2.0, 0.254, kGt2Pts, std::size(kGt2Pts)};
 }
 
-struct FontContourVertex {
-    Vec3d point{};
-    Vec3d ha{};
-    Vec3d hb{};
-    bool  soft = false;
-};
+using spline_font::FontContourVertex;
+using spline_font::FontGlyph;
 
-struct FontGlyph {
-    u32 codepoint = 0;
-    f64 advance = 0.0;
-    std::vector<std::vector<FontContourVertex>> contours;
-};
+bool inflateFontPage(const font_pack::Entry& entry, std::vector<u8>& bytes, font_pack::Page& page) {
+    bytes.clear();
+    return io::rawDeflateDecompress(entry.compressed, bytes, entry.size) &&
+           bytes.size()==entry.size && io::crc32(bytes)==entry.crc && page.open(bytes);
+}
+
+void assignGlyph(FontGlyph& g, u32 cp, const font_pack::Glyph& input) {
+    namespace ef = frame::parametric::embedded_font;
+    const f64 scale = 100.0 / (font_pack::height[input.face] * 32);
+    g.contours.clear();
+    g.codepoint = cp;
+    g.advance = input.advance * (32 * scale);
+    const f64 originX = -g.advance * 0.5;
+    const f64 originY = ef::kBaseline;
+    g.contours.reserve(input.ends.size());
+    size_t start = 0;
+    for (const u32 end : input.ends) {
+        auto& loop = g.contours.emplace_back();
+        loop.reserve(end - start);
+        for (; start < end; ++start) {
+            const auto& e = input.edges[start];
+            loop.push_back({{e.p.x * scale + originX, e.p.y * scale + originY, 0},
+                            {e.ha.x * scale, e.ha.y * scale, 0}, {e.hb.x * scale, e.hb.y * scale, 0},
+                            e.ha.x != 0 || e.ha.y != 0 || e.hb.x != 0 || e.hb.y != 0});
+        }
+    }
+}
 
 struct FontPage {
     std::array<u16, 256> index{};
     std::vector<FontGlyph> glyphs;
 
     bool load(const font_pack::Entry& entry) {
-        namespace ef = frame::parametric::embedded_font;
         std::vector<u8> bytes;
         font_pack::Page page;
-        if (!io::rawDeflateDecompress(entry.compressed, bytes, entry.size) ||
-            bytes.size() != entry.size || io::crc32(bytes) != entry.crc || !page.open(bytes)) return false;
+        if (!inflateFontPage(entry,bytes,page)) return false;
         font_pack::Glyph input;
         for (u32 slot = 0; slot < 256; ++slot) {
             const auto record = page.lookup(static_cast<u8>(slot));
             if (record.empty()) continue;
             if (!font_pack::decode(record, input)) return false;
-            const f64 scale = 100.0 / (font_pack::height[input.face] * 32);
-            auto& g = glyphs.emplace_back();
+            assignGlyph(glyphs.emplace_back(), (entry.key << 8) | slot, input);
             index[slot] = static_cast<u16>(glyphs.size());
-            g.codepoint = (entry.key << 8) | slot;
-            g.advance = input.advance * (32 * scale);
-            const f64 originX = -g.advance * 0.5;
-            const f64 originY = ef::kBaseline;
-            g.contours.reserve(input.ends.size());
-            size_t start = 0;
-            for (const u32 end : input.ends) {
-                auto& loop = g.contours.emplace_back();
-                loop.reserve(end - start);
-                for (; start < end; ++start) {
-                    const auto& e = input.edges[start];
-                    loop.push_back({{e.p.x * scale + originX, e.p.y * scale + originY, 0},
-                                    {e.ha.x * scale, e.ha.y * scale, 0}, {e.hb.x * scale, e.hb.y * scale, 0},
-                                    e.ha.x != 0 || e.ha.y != 0 || e.hb.x != 0 || e.hb.y != 0});
-                }
-            }
         }
         return true;
     }
@@ -440,37 +441,118 @@ std::vector<u32> decodeUtf8Codepoints(std::string_view s) {
     std::vector<u32> out;
     out.reserve(s.size());
     size_t i = 0;
-    while (i < s.size()) {
-        const u8 b0 = static_cast<u8>(s[i]);
-        if (b0 < 0x80u) {
-            out.push_back(b0);
-            ++i;
-        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < s.size()) {
-            const u32 cp = ((b0 & 0x1Fu) << 6) | (static_cast<u8>(s[i + 1]) & 0x3Fu);
-            out.push_back(cp);
-            i += 2;
-        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < s.size()) {
-            const u32 cp = ((b0 & 0x0Fu) << 12) |
-                           ((static_cast<u8>(s[i + 1]) & 0x3Fu) << 6) |
-                           (static_cast<u8>(s[i + 2]) & 0x3Fu);
-            out.push_back(cp);
-            i += 3;
-        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < s.size()) {
-            const u32 cp = ((b0 & 0x07u) << 18) |
-                           ((static_cast<u8>(s[i + 1]) & 0x3Fu) << 12) |
-                           ((static_cast<u8>(s[i + 2]) & 0x3Fu) << 6) |
-                           (static_cast<u8>(s[i + 3]) & 0x3Fu);
-            out.push_back(cp);
-            i += 4;
-        } else {
-            out.push_back(static_cast<u32>('?'));
-            ++i;
-        }
-    }
+    while (i<s.size()) out.push_back(spline_font::nextUtf8(s,i));
     return out;
 }
 
+// A large script pack stays compressed. Each thread retains at most eight
+// inflated pages and 256 decoded glyphs, independent of document size.
+std::atomic<const u8*> supplement{nullptr};
+spline_font::SupplementProvider source=nullptr;
+
+struct ScriptCache {
+    struct Block {
+        u32 key = kInvalidU32;
+        std::vector<u8> bytes;
+        font_pack::Page page;
+    };
+    std::array<Block,8> blocks;
+    std::array<FontGlyph,256> glyphs;
+    font_pack::Glyph decoded;
+
+    const FontGlyph* find(font_pack::Pack pack, u32 cp) {
+        auto& glyph=glyphs[(cp*2654435761u)>>24];
+        if (glyph.codepoint==cp) return &glyph;
+        const auto key=cp>>8;
+        auto& block=blocks[key%blocks.size()];
+        if (block.key!=key) {
+            const auto i=pack.find(cp);
+            if (i==pack.pages()) return nullptr;
+            const auto e=pack.entry(i);
+            block.key=kInvalidU32;
+            if (!inflateFontPage(e,block.bytes,block.page)) return nullptr;
+            block.key=key;
+        }
+        const auto record=block.page.lookup(static_cast<u8>(cp));
+        if (record.empty() || !font_pack::decode(record,decoded) || decoded.face!=2) return nullptr;
+        assignGlyph(glyph,cp,decoded);
+        return &glyph;
+    }
+};
+
 } // namespace
+} // namespace frame::spline_primitives
+
+namespace frame::spline_font {
+
+bool validSupplement(std::span<const u8> data) {
+    const font_pack::Pack pack{data};
+    return data.size()==kSupplementSize && pack.valid() && pack.glyphs()==43506 &&
+           pack.pages()==374 && io::crc32(data)==kSupplementCrc;
+}
+
+bool installSupplement(std::span<const u8> data) {
+    if (!validSupplement(data)) return false;
+    const u8* absent=nullptr;
+    return spline_primitives::supplement.compare_exchange_strong(absent,data.data()) || absent==data.data();
+}
+
+void setSupplementProvider(SupplementProvider provider) {
+    spline_primitives::source=provider;
+}
+
+std::span<const u8> supplementData() {
+    if (spline_primitives::source && !hasSupplement()) {
+        static std::once_flag once;
+        std::call_once(once, [] { installSupplement(spline_primitives::source()); });
+    }
+    if (const auto* p=spline_primitives::supplement.load()) return {p,kSupplementSize};
+    return {};
+}
+
+u32 nextUtf8(std::string_view text, size_t& at) {
+    if (at>=text.size()) return 0;
+    const u8 b=static_cast<u8>(text[at++]);
+    if (b<=0x7f) return b;
+    if (b<0xc2 || b>0xf4) return 0xfffd;
+    const unsigned n=b<0xe0?1:b<0xf0?2:3;
+    if (text.size()-at<n) return 0xfffd;
+    u32 cp=b&(0x3fu>>n);
+    for (unsigned j=0;j<n;++j) {
+        const u8 c=static_cast<u8>(text[at+j]);
+        if ((c&0xc0)!=0x80) return 0xfffd;
+        cp=(cp<<6)|(c&63);
+    }
+    if ((n==2 && cp<0x800) || (n==3 && cp<0x10000) ||
+        (cp>=0xd800 && cp<=0xdfff) || cp>0x10ffff) return 0xfffd;
+    at+=n;
+    return cp;
+}
+
+bool usesSupplement(std::string_view text) {
+    for (size_t i=0;i<text.size();) {
+        const u32 cp=nextUtf8(text,i);
+        if (supplementaryScript(cp) && lookup(cp)) return true;
+    }
+    return false;
+}
+
+bool hasSupplement() {
+    return spline_primitives::supplement.load()!=nullptr;
+}
+
+const FontGlyph* lookup(u32 cp) {
+    if (const auto* g=spline_primitives::embeddedFont().find(cp)) return g;
+    if (!supplementaryScript(cp)) return nullptr;
+    const auto bytes=supplementData();
+    if (bytes.empty()) return nullptr;
+    static thread_local spline_primitives::ScriptCache cache;
+    return cache.find(font_pack::Pack{bytes},cp);
+}
+
+} // namespace frame::spline_font
+
+namespace frame::spline_primitives {
 
 EmbeddedFontInfo embeddedFontInfo() {
     namespace ef = frame::parametric::embedded_font;
@@ -853,7 +935,7 @@ bool buildProfilePrimitive(ProfileKind kind,
         namespace ef = frame::parametric::embedded_font;
         const auto& font = embeddedFont();
         auto findGlyph = [&](u32 cp) -> const FontGlyph* {
-            const auto* glyph = font.find(cp);
+            const auto* glyph = spline_font::lookup(cp);
             return glyph ? glyph : font.find(static_cast<u32>('?'));
         };
 

@@ -6,6 +6,7 @@
 #include "scene/material.hpp"
 #include "ui/svg_icon_atlas.hpp"
 #include "ui/text_atlas.hpp"
+#include "geometry/ui_field.hpp"
 
 #include <array>
 #include <filesystem>
@@ -13,22 +14,6 @@
 #include <vector>
 
 namespace frame::ui {
-
-// Matches shaders/common.slang UiQuad (80 bytes)
-struct GpuUiQuad {
-    Vec4f rectPx;       // x0, y0, x1, y1
-    Vec4f uvRect;       // u0, v0, u1, v1
-    Vec4f clipRectPx;   // x0, y0, x1, y1
-    u32   colorRgba8    = 0xFFFFFFFFu;
-    u32   borderRgba8   = 0;
-    f32   radiusPx      = 0.0f;
-    f32   borderWidthPx = 0.0f;
-    u32   kindAndTex    = 0; // 0=Rect, 1=Text, 2=Line, 3=Tri, 4=TexRect, 5=SvgIcon, 6=HslGrad, 7=MatSphere, 8=Checker
-    u32   pad0          = 0;
-    u32   pad1          = 0;
-    u32   pad2          = 0;
-};
-static_assert(sizeof(GpuUiQuad) == 80);
 
 class UiRenderer {
 public:
@@ -67,6 +52,7 @@ public:
 
     void pushTriangle(Vec2f aPx, Vec2f bPx, Vec2f cPx, Vec4f clipPx, u32 colorRgba8);
 
+    void pushField(std::string_view text, FieldState& field, Vec4f rect, Vec4f clip, f32 size, u32 color);
     void pushText(std::string_view utf8, f32 xPx, f32 yPx, Vec4f clipPx,
                   FontKind font, f32 sizePx, u32 colorRgba8);
 
@@ -78,14 +64,14 @@ public:
                 D3D12_CPU_DESCRIPTOR_HANDLE dstRtv,
                 bool transitionToPresent = true);
 
-    DirectWriteTextAtlas& textAtlas() { return textAtlas_; }
+    TextAtlas& textAtlas() { return textAtlas_; }
     SvgIconAtlas&         iconAtlas() { return iconAtlas_; }
     u32 passStart() const { return passStart_; }
     const std::vector<GpuUiQuad>& quads() const { return quads_; }
 
 private:
     gpu::Dx12Context* ctx_ = nullptr;
-    DirectWriteTextAtlas textAtlas_;
+    TextAtlas textAtlas_;
     SvgIconAtlas         iconAtlas_;
     gpu::ComPtr<ID3D12PipelineState> psoUi_;
 

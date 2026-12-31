@@ -414,8 +414,8 @@ The [FGP2 reader](src/geometry/spline_font_pack.hpp) supplies the same
 812 glyphs to both hosts. Pages are inflated on first use. Smooth joints
 use one direction and two lengths. An isolated two-arc profile derives its
 plane from the controls when its anchors alone do not determine a plane.
-No generator crease thresholds changed. The optional CJK pack stays outside
-the embedded font and still requires a delivery path.
+No generator crease thresholds changed. The optional CJK pack is independent
+of the base font. See [delivery and encoding](../fonts/README.md).
 
 In `2026 31 dec 04:05`, the optimized WASM shrank from 11,120,171 to
 11,058,807 bytes versus `46312a91`. The 35,753-byte embedded data keeps
@@ -433,6 +433,30 @@ are distinct and the sampled ring has nonzero projected area. The dense
 probe checks 512 dots in both offset directions and retraced arcs with
 different sampling angles. `curvedTextSweep` and `planarExtrude` passed
 55 browser checks, including conversion to an editable cage and HASH reopen.
+
+## Shared UI
+
+The desktop uses [Frame layout](src/core/ui_layout.hpp) for editor windows
+and panels. Both targets use its sidebar limits and Browser columns. The
+[glyph atlas](src/geometry/ui_paint.cpp) rasterizes the spline font into
+bounded R8 pages. Only dirty regions go to the active GPU device. The
+[field](src/geometry/ui_field.hpp) measures text, wraps lines, maps pointer
+positions, and draws selection, composition and the caret. The Windows
+adapter uses UTF-8 offsets and the browser uses UTF-16 offsets.
+
+The web [surface](src/geometry/ui_surface.hpp) takes a typed widget array
+and a single UTF-8 pool. WebGPU draws the Browser, dock, Text editor and
+name tips. The browser retains focus targets, clipboard and IME events,
+including a temporary textarea for the mobile keyboard. The dock still
+measures HTML control bounds. Other panels and detached editors still have
+host-specific rendering and event handlers.
+
+Use `node tests/ui-browser.mjs` and `node tests/ui-browser.mjs --standalone`
+for the DPR 1 input, name tip and offline Player checks. Touch emulation
+covers keyboard resizing in Chromium. Check platform keyboards separately.
+The native tests in [ui_layout.cpp](tests/ui_layout.cpp) and
+[ui_glyphs.cpp](tests/ui_glyphs.cpp) exercise layout, font data, caret
+positions and clipping without a GPU.
 
 ## Shared file and shader contracts
 

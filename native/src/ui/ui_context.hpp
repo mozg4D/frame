@@ -5,48 +5,14 @@
 #include "ui/svg_icons.hpp"
 #include "ui/ui_renderer.hpp"
 
-#include <yoga/Yoga.h>
+#include "core/ui_layout.hpp"
 
 #include <string>
 #include <vector>
 
 namespace frame::ui {
 
-enum class FlexDir : u8 { Row, Column };
-enum class Align   : u8 { Stretch, Start, Center, End };
-enum class Justify : u8 { Start, Center, End, SpaceBetween };
-
-struct BoxStyle {
-    FlexDir dir     = FlexDir::Column;
-    Align   align   = Align::Stretch;
-    Justify justify = Justify::Start;
-    bool    wrap    = false;
-
-    f32     widthDip     = -1.0f; // <0 = auto
-    f32     heightDip    = -1.0f;
-    f32     minWidthDip  = -1.0f;
-    f32     minHeightDip = -1.0f;
-    f32     widthPct     = -1.0f;
-    f32     heightPct    = -1.0f;
-    f32     flexBasisDip = -1.0f; // >=0 sets explicit YGNodeStyleSetFlexBasis (use 0 for equal 1fr columns!)
-    f32     flexGrow     = 0.0f;
-    f32     flexShrink   = 1.0f;
-    f32     padX         = 0.0f;
-    f32     padY         = 0.0f;
-    f32     padLeft      = -1.0f;
-    f32     padRight     = -1.0f;
-    f32     padTop       = -1.0f;
-    f32     padBottom    = -1.0f;
-    f32     gap          = 0.0f;
-    f32     posLeftDip   = -1.0f; // >=0 enables absolute positioning
-    f32     posTopDip    = -1.0f;
-    f32     posRightDip  = -1.0f;
-    f32     posBottomDip = -1.0f;
-    f32     marginLeft   = 0.0f;
-    f32     marginRight  = 0.0f;
-    f32     marginTop    = 0.0f;
-    f32     marginBottom = 0.0f;
-
+struct BoxStyle : LayoutStyle {
     u32     bgColor          = 0;
     u32     hoverBgColor     = 0;
     u32     borderColor      = 0;
@@ -69,20 +35,17 @@ struct BoxStyle {
     u32     checkerBColor  = 0;
     f32     checkerCellDip = 8.0f;
 
-    bool    clipChildren        = false;
-    f32     scrollOffsetYDip    = 0.0f; // Vertical scroll offset applied to children inside clipped container
     bool    interactive         = false;
     bool    blocksViewportInput = false;
 };
 
-// CSS-Flexbox-semantics declarative UI tree powered by Meta Yoga v3.2.1 + DirectWrite + Direct2D SVG Atlas.
-class YogaUiContext {
+// Desktop paint adapter for the shared pixel layout and hit regions.
+class UiContext {
 public:
-    YogaUiContext();
-    ~YogaUiContext();
+    UiContext() = default;
 
-    YogaUiContext(const YogaUiContext&) = delete;
-    YogaUiContext& operator=(const YogaUiContext&) = delete;
+    UiContext(const UiContext&) = delete;
+    UiContext& operator=(const UiContext&) = delete;
 
     void beginLayout(UiRenderer& renderer,
                      u32 viewportWidthPx,
@@ -99,7 +62,7 @@ public:
     u32 beginBox(const BoxStyle& style, u32 actionId = 0);
     void endBox();
 
-    // Leaf label measured via DirectWrite at exact physical pixel size
+    // Leaf label measured via Frame glyph atlas at exact physical pixel size
     void addText(std::string text, FontKind font, f32 fontSizeDip, u32 colorRgba8);
 
     // Compact HTML Frame attribute/text button helper
@@ -111,8 +74,15 @@ public:
                       f32 radiusDip = 6.0f, f32 opacity = 1.0f,
                       bool showActiveBox = true, bool cornerTriangle = false);
 
-    // Solves Yoga CSS Flexbox layout, performs hit-testing, and emits batched GPU quads.
+    // Solves Frame CSS Flexbox layout, performs hit-testing, and emits batched GPU quads.
     void endLayoutAndEmit();
+    void field(std::string_view text, u32 color, FieldState* state = nullptr) {
+        auto& node=nodes_[stack_.back()];
+        node.field=state;
+        node.isField=true;
+        node.textColor=color;
+        node.text=text;
+    }
 
     u32   clickedAction() const { return clickedAction_; }
     u32   pressedAction() const { return pressedAction_; }
@@ -128,26 +98,26 @@ public:
 
 private:
     struct Node {
-        YGNodeRef yg = nullptr;
         BoxStyle  style{};
         u32       actionId = 0;
         bool      isText   = false;
+        bool      isField  = false;
+        FieldState* field = nullptr;
         std::string text;
         FontKind  font        = FontKind::Mono;
         f32       fontSizeDip = 14.0f;
         u32       textColor   = 0xFFFFFFFFu;
         Vec4f     resolvedRect{};
         bool      hovered     = false;
-        std::vector<u32> children;
     };
 
-    void emitRecursive(u32 idx, f32 parentX, f32 parentY, Vec4f clipPx);
+    void paint(u32 idx);
     void resetNodes();
 
-    YGConfigRef        ygConfig_ = nullptr;
+    Layout             layout_;
     UiRenderer*        renderer_ = nullptr;
     std::vector<Node>  nodes_;
-    std::vector<Vec4f> hitRects_;
+    std::vector<PixelRect> hitRects_;
     std::vector<u32>   stack_;
 
     u32  viewW_         = 1;
