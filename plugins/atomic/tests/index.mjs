@@ -185,6 +185,25 @@ async function extendedChecks(page) {
       (await cc('status')).atoms === 0 &&
         (await call('scene.inspect')).objects.find(n => n.hash === row.hash)?.type === 'group'
     );
+    const { children: parts } = await call('scene.convert', { id: row.hash });
+    check('Make Editable expands all detached placements with their materials',
+      parts.length === 216 && parts.every(o => o.type === 'mesh' && o.tags.some(t => t.kind === 'material')));
+    const distant = parts.at(-1);
+    await call('scene.select', { ids: [distant.hash] });
+    check('A distant detached placement can be selected and revealed', await page.locator('#row-' + distant.id + '.sel').isVisible());
+    const sameSTL = async () => (await call('scene.export', { format: 'stl' })).bytes === stl.bytes;
+    check('The hidden sphere template is not an extra placement', await sameSTL());
+    await call('edit.history', { action: 'undo' });
+    check('Undo restores compact storage without losing spheres',
+      (await call('scene.inspect')).objects.filter(o => o.parent === row.hash).length === 1 && await sameSTL());
+    await call('edit.history', { action: 'redo' });
+    check('Redo restores editable placements once',
+      (await call('scene.inspect')).objects.filter(o => o.parent === row.hash).length === 216 && await sameSTL());
+    await call('edit.history', { action: 'undo' });
+    const connected = await call('scene.connect', { ids: [row.hash] });
+    check('Connect includes every compact placement once',
+      connected.objects.length === 1 && connected.objects[0].type === 'mesh' && await sameSTL());
+    await call('edit.history', { action: 'undo' });
     await call('scene.update', { id: row.hash, parent: ch });
     check('regular instances placed back inside Atomic are ignored', (await cc('status')).atoms === 0);
 
@@ -590,7 +609,8 @@ async function revisionChecks(page) {
 
     await call('scene.select', { ids: [oxygen.hash] });
     const instances = scene.objects.filter(o => o.parent === oxygen.hash && o.type === 'instance');
-    if (instances.length) {
+    check('Small detached sets retain individual instances', instances.length > 0);
+    {
       const tag = scene.objects.find(n => n.hash === oxygen.hash).tags.find(t => t.kind === 'material');
       const mat = scene.materials[tag.material];
       check('Detached atom preserves its assigned species material color', Math.abs(mat.h - 240) < 1e-6 && mat.s > 99, mat);
@@ -607,12 +627,17 @@ async function revisionChecks(page) {
     await call('scene.select', { ids: [parent.hash] });
     scene = await call('scene.inspect');
     const pn = scene.objects.find(n => n.hash === parent.hash), branch = page.locator(`#row-${pn.id}`);
-    check('Generic Browser marks large branch red', (await branch.locator('.ob-limited').count()) === 1);
-    await branch.locator('[data-action="fold"]').click();
-    check(
-      'Large branch remains collapsed',
-      (await branch.getAttribute('aria-expanded')) === 'false' && (await page.locator('#obInner .ob-row').count()) < 30
-    );
+    const fold = branch.locator('[data-action="fold"]');
+    check('Browser opens a large ordinary branch', (await branch.getAttribute('aria-expanded')) === 'true');
+    await fold.click();
+    check('The branch collapses on request', (await branch.getAttribute('aria-expanded')) === 'false');
+    await fold.click();
+    const children = scene.objects.filter(o => o.parent === parent.hash);
+    check('The branch reopens with all children', (await branch.getAttribute('aria-expanded')) === 'true' &&
+      children.length === 129 && await page.evaluate(ids => ids.every(id => frameBrowserWindow.index.has(id)), children.map(o => o.id)));
+    const last = children.at(-1);
+    await call('scene.select', { ids: [last.hash] });
+    check('A distant child can be selected and revealed', await page.locator(`#row-${last.id}.sel`).isVisible());
 
     await call('scene.delete', { ids: scene.objects.filter(o => !o.parent).map(o => o.hash) });
     await call('diagnostics.frame', { frames: 2 });

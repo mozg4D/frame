@@ -24,7 +24,7 @@ enum class Status : u32 {
     HierarchyCycle       = 6,
     PluginAddressOverlap = 7,
     InvalidShareLink     = 8,
-    PayloadLimitExceeded = 9,
+    StorageUnavailable   = 9,
     NotFound             = 10,
 };
 
@@ -76,6 +76,7 @@ struct ObjectMetaRow {
     u16     bits           = 0u;
     u8      badLengths     = 0u;
     u8      lightCount     = 0u;
+    bool    pointRadius    = false;
     Mat4d   matrixMm       = Mat4d::identity();
     Mat4d   pivotMm        = Mat4d::identity();
     Mat4d   projectionMm   = Mat4d::identity();
@@ -99,7 +100,6 @@ struct GlobalMeta {
     u8   unitLen                 = 0u;
     u8   unit0                   = 2u;
     u8   unit1                   = 2u;
-    f64  maxLightIntensity       = 100000.0;
 };
 
 enum class IgnoredFeatureKind : u8 {
@@ -120,6 +120,8 @@ struct ValidationResult {
     std::vector<u8>                resolvedTypes;
     std::vector<IgnoredFeatureRow> ignoredFeatures;
 };
+
+bool validLightRecord(std::span<const f64> light, bool pointRadius);
 
 Status validateHashDocumentPlan(const GlobalMeta& global,
                                 std::span<const ObjectMetaRow> objects,
@@ -209,9 +211,6 @@ Status planExportSubset(std::span<const ExportNodeRow> nodes,
 // =============================================================================
 // 4. Unified Share URL v1 & Legacy #hash= Binary Codec
 // =============================================================================
-
-inline constexpr size_t kSharePackedLimitBytes   = 16ull * 1024ull * 1024ull;
-inline constexpr size_t kShareUnpackedLimitBytes = 512ull * 1024ull * 1024ull;
 
 Status encodeShareUrl(std::span<const u8> rawHashBytes,
                       std::string_view baseUrl,

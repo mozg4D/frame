@@ -1,3 +1,4 @@
+import {gzipSync} from 'node:zlib';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {chromium} from 'playwright';
@@ -38,6 +39,8 @@ export function instrumentShell(html, wasm) {
   const before = (anchor,code)=>replace(anchor,code+'\n'+anchor);
   const tag = source.match(/<meta name="frame-wasm" content="sha256-[^"]+">/)[0];
   replace(tag,'<meta name="frame-wasm" content="sha256-'+createHash('sha256').update(wasm).digest('base64')+'">');
+  const payload = source.match(/<script id="frame-core" type="text\/plain">([^<]+)<\/script>/)[1];
+  replace(payload,gzipSync(wasm).toString('base64'));
   before('function commitHierarchy(op,ids){','('+install.toString().replaceAll('\r\n','\n')+')();');
   after('compiled=mod;ex=inst.exports;mem=inst.exports.memory;',
     'window.testPlannerEntries = ex.frame_test_ungroup_entries; window.testGestureCount=ex.frame_test_gesture_count; '+
@@ -70,8 +73,7 @@ export function instrumentShell(html, wasm) {
 
 // Pin only the test browser's loopback endpoint to the Hub in its private
 // profile. The release path loads the ordinary shell and WASM unchanged.
-export async function documentBrowser({port, shell, wasm} = {}) {
-  assert.equal(!!shell,!!wasm);
+export async function documentBrowser({port, shell} = {}) {
   const server = await serve();
   let browser;
   async function close() { await browser?.close(); await server.close(); }
@@ -82,7 +84,6 @@ export async function documentBrowser({port, shell, wasm} = {}) {
     const page = await browser.newPage({viewport:{width:1280,height:900},deviceScaleFactor:1,serviceWorkers:'block'});
     if(shell){
       await page.route(server.url+'/index.html',route=>route.fulfill({body:shell,contentType:'text/html; charset=utf-8'}));
-      await page.route(server.url+'/wasm/frame-core.wasm',route=>route.fulfill({body:wasm,contentType:'application/wasm'}));
     }
     await page.goto(server.url+'/index.html');
     await ready(page);

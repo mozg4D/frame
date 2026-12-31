@@ -773,10 +773,8 @@ void hashRoundtrip(Bundle& a,Bundle& b,const std::string& transport,const std::f
         // W4A-02 requires HTML Player export to embed every referenced external texture asset (and fail if missing).
         // Stage an isolated temporary application root with the fixture's UTF-8 external PNG companion so the repo stays clean.
         const auto htmlRoot = temp / "html-app-root";
-        std::filesystem::create_directories(htmlRoot / "wasm");
         std::filesystem::create_directories(htmlRoot / "textures");
         std::filesystem::copy_file(repo / "index.html", htmlRoot / "index.html", std::filesystem::copy_options::overwrite_existing);
-        std::filesystem::copy_file(repo / "wasm" / "frame-core.wasm", htmlRoot / "wasm" / "frame-core.wasm", std::filesystem::copy_options::overwrite_existing);
         std::vector<u8> extPng;
         expect(hash::decodeBase64Url("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZlWQAAAAASUVORK5CYII=", extPng), "decode external PNG fixture");
         writeBytes(htmlRoot / pathFromUtf8("textures/внешняя.png"), extPng);
@@ -868,12 +866,15 @@ void compareHashProperty(const Bundle& a,const Bundle& b,const std::string& prop
 void exchangeRoundtrip(const std::string& format,Bundle& a,Bundle& b,const std::filesystem::path& temp,bool reflected=false,bool textured=false) {
     makeExchange(a,reflected,textured);std::vector<u8> data;std::string error;io::MeshImportResult result;
     const auto file=temp/pathFromUtf8("модель_"+format+(reflected?"-reflected":"")+(textured?"-textured":"")+"."+(format=="ply_ascii"?"ply":format));
-    bool exported=false,loaded=false;
-    if(format=="glb") {exported=io::saveGlbFile(file,a.scene,a.meshes,&error);if(exported)loaded=io::loadGlbFile(file,b.scene,b.meshes,b.jobs,result,false,&error);}
-    else if(format=="obj") {exported=io::saveObjFile(file,a.scene,a.meshes,1000,&error);if(exported)loaded=io::loadObjFile(file,b.scene,b.meshes,b.jobs,result,false,.001,&error);}
-    else if(format=="stl") {exported=io::saveStlFile(file,a.scene,a.meshes,1000,&error);if(exported)loaded=io::loadStlFile(file,b.scene,b.meshes,b.jobs,result,false,.001,&error);}
-    else if(format=="ply_ascii") {exported=io::exportSceneToPlyBytes(a.scene,a.meshes,data,false);if(exported){writeBytes(file,data);loaded=io::loadExtraFormatFile(file,b.scene,b.meshes,b.jobs,result,false,.001,&error);}}
-    else {exported=io::saveExtraFormatFile(file,a.scene,a.meshes,1000,&error);if(exported)loaded=io::loadExtraFormatFile(file,b.scene,b.meshes,b.jobs,result,false,.001,&error);}
+    bool exported=false;
+    if(format=="glb") exported=io::saveGlbFile(file,a.scene,a.meshes,&error);
+    else if(format=="obj") exported=io::saveObjFile(file,a.scene,a.meshes,1000,&error);
+    else if(format=="stl") exported=io::saveStlFile(file,a.scene,a.meshes,1000,&error);
+    else if(format=="ply_ascii") {
+        exported=io::exportSceneToPlyBytes(a.scene,a.meshes,data,false);
+        if(exported) writeBytes(file,data);
+    } else exported=io::saveExtraFormatFile(file,a.scene,a.meshes,1000,&error);
+    const bool loaded=exported && io::loadExtraFormatFile(file,b.scene,b.meshes,b.jobs,result,false,.001,&error);
     expect(exported,"export "+format+": "+error);expect(loaded,"import "+format+": "+error);expect(result.importedEntities>0&&result.importedMeshes>0,"import result has geometry");
 }
 void compareTextureContent(const Bundle& a,const Bundle& b) {
@@ -1123,7 +1124,7 @@ Parsed parse(std::string_view format,const Bytes& data,SceneStore& scene,std::ve
         const auto path=dir/std::filesystem::path(std::u8string(u8"модель_восстановление.gltf"));
         std::ofstream f(path,std::ios::binary);f.write(reinterpret_cast<const char*>(data.data()),std::streamsize(data.size()));f.close();
         if(!f) throw std::runtime_error("could not write glTF negative fixture");
-        p.ok=io::importGltfJsonFile(path,scene,meshes,jobs,r,false,&p.error);
+        p.ok=io::loadExtraFormatFile(path,scene,meshes,jobs,r,false,.001,&p.error);
     } else if(format=="hash") {
         hash::HashDocument d; p.ok=hash::decodeHashBytes(data,d,&p.error);
         if(p.ok) {hash::HashImportResult hr;p.hasErrorParameter=false;p.ok=hash::importHashToScene(d,scene,meshes,jobs,hr);}
@@ -1216,7 +1217,7 @@ Tests buildNegativeCases(const std::filesystem::path& repo,const std::filesystem
     const std::map<std::string,std::string> source={{"obj","native/src/io/mesh_io.cpp:365-585"},{"stl","native/src/io/mesh_io.cpp:160-287"},
         {"stl-ascii","native/src/io/mesh_io.cpp:224-255"},{"ply","native/src/io/extra_io.cpp:231-410"},{"ply-binary","native/src/io/extra_io.cpp:336-402"},
         {"vtk","native/src/io/extra_io.cpp:458-671"},{"svg","native/src/io/extra_io.cpp:1357-1825"},{"dxf","native/src/io/extra_io.cpp:1953-2593"},
-        {"step","native/src/io/step_io.cpp:1077-1220"},{"glb","native/src/io/gltf_io.cpp:232-1033"},{"gltf","native/src/io/extra_io.cpp:2598-2642"},
+        {"step","native/src/io/web_io_step.cpp"},{"glb","native/src/io/gltf_io.cpp:232-1033"},{"gltf","native/src/io/extra_io.cpp:2598-2642"},
         {"3mf","native/src/io/extra_io.cpp:738-1060"},{"hash","native/src/io/hash_codec.cpp:567-873,1243-2659"},
         {"gzip","native/src/io/gzip_codec.cpp"},{"share","native/src/io/hash_codec.cpp:4045-4065"}};
     auto add=[&](std::string format,std::string label,Bytes bytes,bool boundary=false,bool preserve=true){
@@ -1572,10 +1573,10 @@ bool importBytes(const std::vector<u8>& b,const std::string& ext,const fs::path&
         if(!ok) error="importHashToScene returned false (API has no error argument)";
         return ok;
     }
-    if(ext==".obj") return io::importObjBytes(b,name,path.parent_path(),m.scene,m.meshes,jobs,r,false,.001,&error);
+    if(ext==".obj") return io::loadExtraFormatFile(path,m.scene,m.meshes,jobs,r,false,.001,&error);
     if(ext==".stl") return io::importStlBytes(b,name,m.scene,m.meshes,jobs,r,false,.001,&error);
     if(ext==".glb") return io::importGlbBytes(b,name,m.scene,m.meshes,jobs,r,false,&error);
-    if(ext==".gltf") return io::importGltfJsonFile(path,m.scene,m.meshes,jobs,r,false,&error);
+    if(ext==".gltf") return io::loadExtraFormatFile(path,m.scene,m.meshes,jobs,r,false,.001,&error);
     if(ext==".ply") return io::importPlyBytes(b,name,m.scene,m.meshes,jobs,r,false,.001,&error);
     if(ext==".vtk") return io::importVtkBytes(b,name,m.scene,m.meshes,jobs,r,false,.001,&error);
     if(ext==".3mf") return io::import3mfBytes(b,name,m.scene,m.meshes,jobs,r,false,.001,&error);
@@ -1682,7 +1683,7 @@ void compareBounds(Checks& c,const Bounds& a,const Bounds& b,const std::string& 
 std::string number(double v) { std::ostringstream s;s<<std::setprecision(17)<<v;return s.str(); }
 void compareMetrics(const Metrics& a,const Metrics& b,const std::string& label,bool step=false,bool svg=false) {
     Checks c;
-    // Text exporters use six significant decimal digits; STEP welds at 0.01 mm.
+    // STEP round trips through tessellated surfaces and Float32 coordinates.
     // Closed-volume/area errors still fail well before visible geometry drift.
     const double abs=step?2e-5:2e-7,rel=step?2e-3:2e-5;
     if(!step)c.check(a.triangles==b.triangles,"triangle count "+std::to_string(a.triangles)+" -> "+std::to_string(b.triangles));
@@ -1981,7 +1982,7 @@ std::vector<std::pair<std::string,std::function<void()>>> buildCases(const std::
         rt::Bundle model;
         io::MeshImportResult result;
         std::string error;
-        const bool ok=io::importGltfJsonFile(dir/"DamagedHelmet.gltf",model.scene,model.meshes,model.jobs,result,false,&error);
+        const bool ok=io::loadExtraFormatFile(dir/"DamagedHelmet.gltf",model.scene,model.meshes,model.jobs,result,false,.001,&error);
         rt::expect(ok,"external-buffer/image glTF import: "+error);
         corpus::Checks checks;
         for(const auto& [name,slot]:files) {

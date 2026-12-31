@@ -6,6 +6,35 @@
 
 namespace frame::unicode {
 
+constexpr int hexDigit(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+// Return the first malformed byte, or the end of a valid UTF-8 sequence.
+// XML rejects errors. DXF preserves each valid run and replaces bad bytes.
+inline std::size_t validUtf8Prefix(std::string_view text) noexcept {
+    const auto* bytes = reinterpret_cast<const unsigned char*>(text.data());
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const auto first = bytes[i];
+        if (first < 0x80) { ++i; continue; }
+        if (first < 0xc2 || first > 0xf4) break;
+        const std::size_t count = first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
+        if (text.size() - i < count) break;
+        const auto second = bytes[i + 1];
+        if ((second & 0xc0) != 0x80 || (first == 0xe0 && second < 0xa0) ||
+            (first == 0xed && second >= 0xa0) || (first == 0xf0 && second < 0x90) ||
+            (first == 0xf4 && second >= 0x90) ||
+            (count > 2 && (bytes[i + 2] & 0xc0) != 0x80) ||
+            (count > 3 && (bytes[i + 3] & 0xc0) != 0x80)) break;
+        i += count;
+    }
+    return i;
+}
+
 // Tag 12 retains isolated UTF-16 units as WTF-8 inside the editor. The wire
 // representation is always UTF-8 JSON, with those units escaped individually.
 inline void appendCodePoint(std::string& out, std::uint32_t cp) {
@@ -28,12 +57,9 @@ inline bool readJsonUnit(std::string_view src, std::size_t& at, std::string& out
     const auto hex = [&](std::uint32_t& value) {
         if (src.size() - at < 4) return false;
         for (unsigned i = 0; i < 4; ++i) {
-            const char c = src[at++];
-            value <<= 4;
-            if (c >= '0' && c <= '9') value |= static_cast<unsigned>(c - '0');
-            else if (c >= 'a' && c <= 'f') value |= static_cast<unsigned>(10 + c - 'a');
-            else if (c >= 'A' && c <= 'F') value |= static_cast<unsigned>(10 + c - 'A');
-            else return false;
+            const int digit = hexDigit(src[at++]);
+            if (digit < 0) return false;
+            value = (value << 4) | static_cast<unsigned>(digit);
         }
         return true;
     };

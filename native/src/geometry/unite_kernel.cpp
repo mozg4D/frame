@@ -1,4 +1,4 @@
-// Shared C++23 Unite kernel compiled into both Frame.exe and wasm/frame-core.wasm.
+// Shared C++23 Unite kernel compiled into both Frame.exe and the embedded WASM core.
 // Prepare polygon soup for directional solid rasterization, sparse volume filtering,
 // adaptive contouring, and region/QEM contour refinement.
 #include "geometry/unite_kernel.hpp"
@@ -788,6 +788,80 @@ int contour_slab(Surface* s, const int16_t* field, int nx, int ny, int nz, int f
     const Axes axes{{ox, oy, oz}, pitch, {xs, ys, zs}};
     if (optimize) return unite_contour::adaptive(*s, field, nx, ny, nz, firstZ, axes, optimize);
     return regular_grid(s, field, nx, ny, nz, 0, 0, firstZ, axes);
+}
+
+const char* build_relax_input(RelaxInput& out, U n, std::span<const U> indices,
+                              const uint8_t* classes, const uint8_t* locks, bool gpu,
+                              std::span<const U> edgeIndices, std::span<const U> edgeFlags,
+                              const float* stepCaps) {
+    if (indices.size() % 3 || indices.size() > UINT32_MAX) return "Relaxation requires indexed triangles";
+    if (edgeIndices.size() != U64(edgeFlags.size()) * 2 || edgeIndices.size() > UINT32_MAX)
+        return "Edge-constraint buffer size mismatch";
+
+    // The shader expects n+1 absolute offsets, two constraint neighbors per
+    // vertex and sorted, distinct neighbors. Scatter in place, then compact.
+    const U64 base = U64(n) * 3 + 1;
+    const U64 words = base + indices.size() * U64(2);
+    const U64 classBytes = (U64(n) + 3) & ~U64(3);
+    const U64 prefix = classBytes + U64(n) * (gpu ? 5 : 1) * sizeof(U);
+    const U64 bytes = prefix + words * sizeof(U);
+    if (words > UINT32_MAX || bytes > out.bytes.max_size() || bytes > ExpansionBudget::remainingBytes())
+        return "Relaxation topology does not fit in memory";
+    out.bytes.assign(static_cast<size_t>(bytes), 0);
+    auto* cls = out.bytes.data();
+    auto* state = reinterpret_cast<U*>(cls + classBytes);
+    out.vertexState = {state, n};
+    out.reference = {reinterpret_cast<float*>(state + n), gpu ? size_t(n) * 4 : 0};
+    auto* adj = reinterpret_cast<U*>(cls + prefix);
+    for (U v : indices) {
+        if (v >= n) return "Relaxation index outside vertex buffer";
+        adj[v] += 2;
+    }
+    adj[0] += static_cast<U>(base);
+    for (U v = 1; v <= n; ++v) adj[v] += adj[v - 1];
+    for (size_t i = 0; i < indices.size(); i += 3) {
+        for (U k = 0; k < 3; ++k) {
+            U& end = adj[indices[i + k]];
+            adj[--end] = indices[i + (k + 1) % 3];
+            adj[--end] = indices[i + (k + 2) % 3];
+        }
+    }
+    U write = static_cast<U>(base);
+    for (U v = 0; v < n; ++v) {
+        const U first = adj[v], end = adj[v + 1];
+        std::sort(adj + first, adj + end);
+        adj[v] = write;
+        U prev = none;
+        for (U i = first; i < end; ++i) {
+            const U value = adj[i];
+            if (value != v && value != prev) adj[write++] = value;
+            prev = value;
+        }
+        cls[v] = locks && locks[v] ? 0 : classes ? classes[v] : 2;
+        if (gpu) out.reference[size_t(v) * 4 + 3] = stepCaps ? stepCaps[v] : 1.0e38f;
+    }
+    adj[n] = write;
+    auto* constraints = adj + n + 1;
+    std::fill_n(constraints, size_t(n) * 2, none);
+    for (size_t e = 0; e < edgeFlags.size(); ++e) {
+        if (!edgeFlags[e]) continue;
+        const U a = edgeIndices[e * 2], b = edgeIndices[e * 2 + 1];
+        if (a >= n || b >= n) return "Invalid constrained edge";
+        if (state[a] < 2) constraints[2 * a + state[a]] = b;
+        if (state[b] < 2) constraints[2 * b + state[b]] = a;
+        ++state[a];
+        ++state[b];
+        for (U v : {a, b}) cls[v] = (edgeFlags[e] & 8u) || !cls[v] ? 0 : 1;
+    }
+    for (U v = 0; v < n; ++v) {
+        const U degree = state[v];
+        if (degree && degree != 2) cls[v] = 0;
+        if (cls[v] > 2) return "Unknown vertex constraint class";
+        state[v] = cls[v] | (std::min(15u, degree) << 4);
+    }
+    out.adjacency = {adj, write};
+    out.bytes.resize(static_cast<size_t>(prefix + U64(write) * sizeof(U)));
+    return nullptr;
 }
 
 #include "geometry/unite_field.hpp"

@@ -11,11 +11,6 @@ namespace frame::cage_resolver {
 
 struct ResolveOptions {
     f64 tolerance = 1e-7;
-    u32 curveSamples = 16;
-    // Optional caller budgets. Zero leaves the search unconstrained by counts.
-    u32 maxCycleVisits = 0;
-    u32 maxCandidates = 0;
-    u32 maxSearchNodes = 0;
     std::string_view previousSelectionKey{};
 };
 
@@ -53,8 +48,6 @@ struct ResolveDiagnostics {
 
     bool hasCycleVisits = false;
     u32 cycleVisits = 0;
-    bool hasCycleSearchComplete = false;
-    bool cycleSearchComplete = true;
     bool planarCycleShortcut = false;
 
     bool hasInternalPlanarPartitionsSkipped = false;
@@ -62,13 +55,9 @@ struct ResolveDiagnostics {
 
     bool hasCandidates = false;
     u32 candidates = 0;
-    bool hasCandidateCapReached = false;
-    bool candidateCapReached = false;
 
     bool hasSearchNodes = false;
     u32 searchNodes = 0;
-    bool hasSelectionSearchComplete = false;
-    bool selectionSearchComplete = true;
     bool hasImprovingSolutions = false;
     u32 improvingSolutions = 0;
     bool hasScore = false;
@@ -76,7 +65,6 @@ struct ResolveDiagnostics {
     bool hasAmbiguousSelection = false;
     bool ambiguousSelection = false;
     bool forcedSelection = false;
-    bool searchLimited = false;
     u32 ignoredAmbiguousCells = 0;
     u32 independentSearches = 0;
     bool partial = false;
@@ -122,14 +110,14 @@ inline bool translatedRingCandidate(size_t sequences) { return sequences >= 1000
 // Returns false if the cage does not satisfy the translated-ring certificate.
 bool resolveTranslatedRingCells(const SplineCageData& cage, ResolveResult& outResult);
 
-// Full spatial cage topology resolver matching index.html K.buildSplineSurface.resolve().
+// Full spatial cage topology resolver.
 // Returns false (with optional outError) on invalid inputs such as coincident endpoints.
 bool resolveCage(const SplineCageData& cage,
                  const ResolveOptions& options,
                  ResolveResult& outResult,
                  std::string* outError = nullptr);
 
-// Shared sweep-line even-odd nesting matching index.html nestPlanarRegions().
+// Shared sweep-line even-odd nesting.
 struct PlanarNestRegion {
     u32 component = 0u;
     std::vector<Vec2d> poly;

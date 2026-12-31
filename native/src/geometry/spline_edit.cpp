@@ -1,14 +1,13 @@
 #include "geometry/spline_edit.hpp"
-#include "geometry/mesh_edit.hpp"
+#include "core/expansion_budget.hpp"
 #include "geometry/spline_authoring.hpp"
+#include "geometry/spline_sampling.hpp"
 #include "geometry/spline_bevel.hpp"
 #include "geometry/spline_outline_cage.hpp"
 #include "geometry/surface_recognition.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
-#include <numeric>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -42,21 +41,6 @@ Vec3d mapPlane2D(f64 u, f64 v, u8 planeAxis) {
     case 2:
     default: return {u, v, 0.0}; // XY plane
     }
-}
-
-f32 distSqPtToSeg2D(Vec2f p, Vec2f a, Vec2f b, f32& outT) {
-    const Vec2f ab = b - a;
-    const f32 len2 = ab.x * ab.x + ab.y * ab.y;
-    if (len2 < 1e-8f) {
-        outT = 0.0f;
-        const Vec2f d = p - a;
-        return d.x * d.x + d.y * d.y;
-    }
-    const f32 t = std::clamp(((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / len2, 0.0f, 1.0f);
-    outT = t;
-    const Vec2f q = a + ab * t;
-    const Vec2f d = p - q;
-    return d.x * d.x + d.y * d.y;
 }
 
 } // namespace
@@ -208,121 +192,6 @@ SplineCageData makeSquareSpline(f64 width, f64 height, f64 cornerRadius, u8 plan
     return cage;
 }
 
-SplineCageData makeNGonSpline(f64 radius, u32 sides, u8 planeAxis) {
-    SplineCageData cage{};
-    cage.version = 4;
-    const u32 n = std::clamp(sides, 3u, 64u);
-    const f64 r = std::max(radius, 1e-9);
-
-    SplineSequence seq{};
-    seq.id     = nextIdStr(cage, "q");
-    seq.closed = true;
-    seq.first  = 0;
-
-    for (u32 i = 0; i < n; ++i) {
-        const f64 ang = (2.0 * kPiD * static_cast<f64>(i)) / static_cast<f64>(n);
-        cage.vertices.push_back({nextIdStr(cage, "v"), mapPlane2D(r * std::cos(ang), r * std::sin(ang), planeAxis)});
-    }
-    for (u32 i = 0; i < n; ++i) {
-        SplineSegment seg{};
-        seg.id       = nextIdStr(cage, "s");
-        seg.a        = i;
-        seg.b        = (i + 1u) % n;
-        seg.sequence = seq.id;
-        seq.segments.push_back(static_cast<u32>(cage.segments.size()));
-        cage.segments.push_back(std::move(seg));
-    }
-    cage.sequences.push_back(std::move(seq));
-    return cage;
-}
-
-SplineCageData makeHelixSpline(f64 radius, f64 height, f64 turns, u32 ptsPerTurn) {
-    SplineCageData cage{};
-    cage.version = 4;
-    const f64 r   = std::max(radius, 1e-4);
-    const f64 trn = std::max(turns, 0.25);
-    const u32 ppt = std::clamp(ptsPerTurn, 4u, 32u);
-    const u32 totalSteps = std::max<u32>(static_cast<u32>(std::ceil(trn * static_cast<f64>(ppt))), 4u);
-    const f64 totalAng   = trn * 2.0 * kPiD;
-    const f64 dAng       = totalAng / static_cast<f64>(totalSteps);
-    const f64 dyPerRad   = height / totalAng;
-
-    SplineSequence seq{};
-    seq.id     = nextIdStr(cage, "q");
-    seq.closed = false;
-    seq.first  = 0;
-
-    std::vector<Vec3d> derivs(totalSteps + 1);
-    for (u32 i = 0; i <= totalSteps; ++i) {
-        const f64 ang = dAng * static_cast<f64>(i);
-        const f64 c   = std::cos(ang);
-        const f64 s   = std::sin(ang);
-        cage.vertices.push_back({nextIdStr(cage, "v"), {r * c, dyPerRad * ang, r * s}});
-        derivs[i] = {-r * s * (dAng / 3.0), dyPerRad * (dAng / 3.0), r * c * (dAng / 3.0)};
-    }
-    for (u32 i = 0; i < totalSteps; ++i) {
-        SplineSegment seg{};
-        seg.id       = nextIdStr(cage, "s");
-        seg.a        = i;
-        seg.b        = i + 1u;
-        seg.ha       = derivs[i];
-        seg.hb       = -derivs[i + 1u];
-        seg.sequence = seq.id;
-        seq.segments.push_back(static_cast<u32>(cage.segments.size()));
-        cage.segments.push_back(std::move(seg));
-    }
-    cage.sequences.push_back(std::move(seq));
-    return cage;
-}
-
-SplineCageData makeLatheProfileSpline(f64 radius, f64 height) {
-    SplineCageData cage{};
-    cage.version = 4;
-    const f64 r = std::max(radius, 0.1);
-    const f64 h = std::max(height, 0.2);
-
-    // Classic smooth vase / goblet profile in XY plane (X >= 0, revolves around Y axis)
-    const Vec3d pts[5] = {
-        {0.0,     0.0,      0.0},
-        {r * 0.7, 0.0,      0.0},
-        {r * 1.0, h * 0.38, 0.0},
-        {r * 0.45,h * 0.76, 0.0},
-        {r * 0.65,h,        0.0},
-    };
-    const Vec3d ha[4] = {
-        {r * 0.25, 0.0,      0.0},
-        {r * 0.28, h * 0.12, 0.0},
-        {-r * 0.05,h * 0.18, 0.0},
-        {0.0,      h * 0.10, 0.0},
-    };
-    const Vec3d hb[4] = {
-        {-r * 0.25, 0.0,      0.0},
-        {r * 0.08, -h * 0.14, 0.0},
-        {r * 0.10, -h * 0.14, 0.0},
-        {-r * 0.08,-h * 0.06, 0.0},
-    };
-
-    SplineSequence seq{};
-    seq.id     = nextIdStr(cage, "q");
-    seq.closed = false;
-    seq.first  = 0;
-
-    for (u32 i = 0; i < 5; ++i) cage.vertices.push_back({nextIdStr(cage, "v"), pts[i]});
-    for (u32 i = 0; i < 4; ++i) {
-        SplineSegment seg{};
-        seg.id       = nextIdStr(cage, "s");
-        seg.a        = i;
-        seg.b        = i + 1u;
-        seg.ha       = ha[i];
-        seg.hb       = hb[i];
-        seg.sequence = seq.id;
-        seq.segments.push_back(static_cast<u32>(cage.segments.size()));
-        cage.segments.push_back(std::move(seg));
-    }
-    cage.sequences.push_back(std::move(seq));
-    return cage;
-}
-
 SplineCageData makeArcSpline(f64 radius, f64 startAngleDeg, f64 endAngleDeg, u8 planeAxis) {
     SplineCageData cage{};
     cage.version = 4;
@@ -365,7 +234,6 @@ SplineCageData makeSplineWithHole(f64 outerRadius, f64 innerRadius, u8 planeAxis
     SplineCageData inner = makeCircleSpline(std::min(innerRadius, outerRadius * 0.8), planeAxis);
 
     const u32 vOff = static_cast<u32>(outer.vertices.size());
-    const u32 sOff = static_cast<u32>(outer.segments.size());
 
     for (auto& v : inner.vertices) {
         v.id = nextIdStr(outer, "v");
@@ -383,7 +251,6 @@ SplineCageData makeSplineWithHole(f64 outerRadius, f64 innerRadius, u8 planeAxis
         seq.segments.push_back(static_cast<u32>(outer.segments.size()));
         outer.segments.push_back(std::move(s));
     }
-    (void)sOff;
     outer.sequences.push_back(std::move(seq));
     return outer;
 }
@@ -393,19 +260,8 @@ SplineCageData makeSplineWithHole(f64 outerRadius, f64 innerRadius, u8 planeAxis
 // =============================================================================
 
 Vec3d evalCubic(Vec3d p0, Vec3d h0Rel, Vec3d h1Rel, Vec3d p1, f64 t) {
-    const f64 u  = 1.0 - t;
-    const f64 u2 = u * u;
-    const f64 t2 = t * t;
-    const Vec3d c1 = p0 + h0Rel;
-    const Vec3d c2 = p1 + h1Rel;
-    return p0 * (u2 * u) + c1 * (3.0 * u2 * t) + c2 * (3.0 * u * t2) + p1 * (t2 * t);
-}
-
-Vec3d evalCubicDeriv(Vec3d p0, Vec3d h0Rel, Vec3d h1Rel, Vec3d p1, f64 t) {
-    const f64 u = 1.0 - t;
-    const Vec3d c1 = p0 + h0Rel;
-    const Vec3d c2 = p1 + h1Rel;
-    return (c1 - p0) * (3.0 * u * u) + (c2 - c1) * (6.0 * u * t) + (p1 - c2) * (3.0 * t * t);
+    const Vec3d cp[4] = {p0, p0 + h0Rel, p1 + h1Rel, p1};
+    return spline_sampling::cubicPoint(cp, t);
 }
 
 void sampleSegment(const SplineCageData& cage, u32 segIdx, u32 subdiv, std::vector<Vec3d>& outPts) {
@@ -414,118 +270,13 @@ void sampleSegment(const SplineCageData& cage, u32 segIdx, u32 subdiv, std::vect
     if (seg.a >= cage.vertices.size() || seg.b >= cage.vertices.size()) return;
     const Vec3d p0 = cage.vertices[seg.a].pos;
     const Vec3d p1 = cage.vertices[seg.b].pos;
-    const bool straight = (dot(seg.ha, seg.ha) < 1e-16 && dot(seg.hb, seg.hb) < 1e-16);
-    const u32 steps = straight ? 1u : std::clamp(subdiv, 1u, 64u);
-    outPts.reserve(outPts.size() + steps + 1u);
-    for (u32 i = 0; i <= steps; ++i) {
+    const bool straight = spline_sampling::isStraightCubic(p0, p1, seg.ha, seg.hb);
+    const u32 steps = straight ? 1u : std::max(subdiv, 1u);
+    const u64 size = static_cast<u64>(outPts.size()) + steps + 1u;
+    if (size > outPts.capacity() && !ExpansionBudget{}.reserve(outPts, size)) return;
+    for (u64 i = 0; i <= steps; ++i) {
         const f64 t = static_cast<f64>(i) / static_cast<f64>(steps);
         outPts.push_back(evalCubic(p0, seg.ha, seg.hb, p1, t));
-    }
-}
-
-void extractOrderedPolylines(const SplineCageData& cage, u32 subdivPerCurve, std::vector<SampledPolyline>& outPolylines) {
-    outPolylines.clear();
-    if (cage.segments.empty() || cage.vertices.empty()) return;
-
-    std::vector<u8> segUsed(cage.segments.size(), 0u);
-
-    auto appendOrderedSegs = [&](const std::vector<u32>& segList, u32 startVert, bool closedHint) {
-        if (segList.empty()) return;
-        SampledPolyline pl{};
-        u32 curV = startVert;
-        if (curV == kInvalidU32) {
-            const auto& s0 = cage.segments[segList[0]];
-            if (segList.size() > 1) {
-                const auto& s1 = cage.segments[segList[1]];
-                curV = (s0.b == s1.a || s0.b == s1.b) ? s0.a : s0.b;
-            } else {
-                curV = s0.a;
-            }
-        }
-        const u32 firstV = curV;
-
-        for (size_t si = 0; si < segList.size(); ++si) {
-            const u32 idx = segList[si];
-            if (idx >= cage.segments.size()) continue;
-            segUsed[idx] = 1u;
-            const auto& seg = cage.segments[idx];
-            if (seg.a >= cage.vertices.size() || seg.b >= cage.vertices.size()) continue;
-
-            const bool rev = (curV == seg.b);
-            const Vec3d p0 = cage.vertices[rev ? seg.b : seg.a].pos;
-            const Vec3d p1 = cage.vertices[rev ? seg.a : seg.b].pos;
-            const Vec3d h0 = rev ? seg.hb : seg.ha;
-            const Vec3d h1 = rev ? seg.ha : seg.hb;
-
-            const bool straight = (dot(h0, h0) < 1e-16 && dot(h1, h1) < 1e-16);
-            const u32 steps = straight ? 1u : std::clamp(subdivPerCurve, 2u, 64u);
-            const u32 startStep = pl.points.empty() ? 0u : 1u;
-            for (u32 k = startStep; k <= steps; ++k) {
-                const f64 t = static_cast<f64>(k) / static_cast<f64>(steps);
-                pl.points.push_back(evalCubic(p0, h0, h1, p1, t));
-                pl.isKnot.push_back((k == 0u || k == steps) ? 1u : 0u);
-            }
-            curV = rev ? seg.a : seg.b;
-        }
-
-        pl.closed = closedHint || (curV == firstV && pl.points.size() >= 3);
-        if (pl.closed && pl.points.size() >= 2) {
-            const Vec3d d = pl.points.back() - pl.points.front();
-            if (dot(d, d) < 1e-12) {
-                pl.points.pop_back();
-                if (!pl.isKnot.empty()) pl.isKnot.pop_back();
-                if (!pl.isKnot.empty()) pl.isKnot.front() = 1u;
-            }
-        }
-        if (pl.points.size() >= 2) outPolylines.push_back(std::move(pl));
-    };
-
-    // 1. Follow authored sequences first
-    for (const auto& seq : cage.sequences) {
-        if (!seq.segments.empty()) {
-            appendOrderedSegs(seq.segments, seq.first, seq.closed);
-        }
-    }
-
-    // 2. Trace any remaining unsequenced segments into maximal chains/loops
-    std::vector<std::vector<u32>> adj(cage.vertices.size());
-    for (u32 i = 0; i < cage.segments.size(); ++i) {
-        if (segUsed[i]) continue;
-        const auto& s = cage.segments[i];
-        if (s.a < cage.vertices.size() && s.b < cage.vertices.size()) {
-            adj[s.a].push_back(i);
-            if (s.b != s.a) adj[s.b].push_back(i);
-        }
-    }
-
-    auto traceFrom = [&](u32 startSeg, u32 startV) {
-        std::vector<u32> chain;
-        u32 curSeg = startSeg;
-        u32 curV   = startV;
-        while (curSeg != kInvalidU32 && !segUsed[curSeg]) {
-            segUsed[curSeg] = 1u;
-            chain.push_back(curSeg);
-            const auto& s = cage.segments[curSeg];
-            const u32 nextV = (s.a == curV) ? s.b : s.a;
-            curV = nextV;
-            u32 nextSeg = kInvalidU32;
-            for (u32 cand : adj[curV]) {
-                if (!segUsed[cand]) { nextSeg = cand; break; }
-            }
-            curSeg = nextSeg;
-        }
-        appendOrderedSegs(chain, startV, curV == startV && chain.size() >= 2);
-    };
-
-    // Start open chains at degree-1 vertices first
-    for (u32 v = 0; v < cage.vertices.size(); ++v) {
-        if (adj[v].size() == 1 && !segUsed[adj[v][0]]) {
-            traceFrom(adj[v][0], v);
-        }
-    }
-    // Remaining closed loops
-    for (u32 i = 0; i < cage.segments.size(); ++i) {
-        if (!segUsed[i]) traceFrom(i, cage.segments[i].a);
     }
 }
 
@@ -625,61 +376,49 @@ SplinePickHit pickSplineControl(const SplineCageData& cage,
         if (best.kind == SplinePickKind::Vertex) return best;
     }
 
-    // 3. Third priority: Sampled cubic curve segments with 24-step exact screen-space ternary refinement
+    // Coarse display chords nominate a span. The same projected-cubic
+    // refinement used by the web viewport handles the final measurement.
     if ((pickMask & 4u) != 0u) {
-        f32 bestSegD2 = maxD2;
-        u32 bestSubK  = 0;
-        constexpr u32 kCoarseN = 24u;
+        const Vec2d cursor{mouseX, mouseY};
+        f64 bestSegD2 = maxD2;
+        f64 lo = 0., hi = 1.;
         std::vector<Vec3d> pts;
         for (u32 si = 0; si < cage.segments.size(); ++si) {
             pts.clear();
-            sampleSegment(cage, si, kCoarseN, pts);
+            sampleSegment(cage, si, 24u, pts);
             if (pts.size() < 2) continue;
-            const u32 nSeg = static_cast<u32>(pts.size() - 1u);
-            for (u32 k = 0; k < nSeg; ++k) {
-                Vec2f p0{}, p1{};
-                if (!projectWorld(ownerWorld.transformPoint(pts[k]), p0)) continue;
-                if (!projectWorld(ownerWorld.transformPoint(pts[k + 1u]), p1)) continue;
-                f32 localT = 0.0f;
-                const f32 d2 = distSqPtToSeg2D(mouse, p0, p1, localT);
-                if (d2 < bestSegD2) {
-                    bestSegD2     = d2;
-                    best.kind     = SplinePickKind::Segment;
-                    best.index    = si;
-                    best.segmentT = (static_cast<f64>(k) + static_cast<f64>(localT)) / static_cast<f64>(nSeg);
-                    best.distPx   = std::sqrt(d2);
-                    bestSubK      = k;
+            const size_t spans = pts.size() - 1;
+            Vec2f a{}, b{};
+            bool visible = projectWorld(ownerWorld.transformPoint(pts.front()), a);
+            for (size_t k = 0; k < spans; ++k) {
+                const bool next = projectWorld(ownerWorld.transformPoint(pts[k + 1]), b);
+                if (visible && next) {
+                    const f64 d2 = spline_sampling::chordDistanceSquared(cursor, {a.x, a.y}, {b.x, b.y});
+                    if (d2 < bestSegD2) {
+                        bestSegD2 = d2;
+                        best.index = si;
+                        lo = k ? static_cast<f64>(k - 1) / spans : 0.;
+                        hi = static_cast<f64>(std::min(spans, k + 2)) / spans;
+                    }
                 }
+                a = b;
+                visible = next;
             }
         }
-        if (best.kind == SplinePickKind::Segment && best.index < cage.segments.size()) {
+        if (best.index != kInvalidU32) {
             const auto& s = cage.segments[best.index];
-            if (s.a < cage.vertices.size() && s.b < cage.vertices.size()) {
-                const Vec3d pa = cage.vertices[s.a].pos;
-                const Vec3d pb = cage.vertices[s.b].pos;
-                f64 lo = std::max(0.0, (static_cast<f64>(bestSubK) - 1.0) / static_cast<f64>(kCoarseN));
-                f64 hi = std::min(1.0, (static_cast<f64>(bestSubK) + 2.0) / static_cast<f64>(kCoarseN));
-                auto evalScreenD2 = [&](f64 t) -> f64 {
-                    Vec2f sp{};
-                    if (!projectWorld(ownerWorld.transformPoint(evalCubic(pa, s.ha, s.hb, pb, t)), sp)) return 1e30;
-                    const f64 dx = static_cast<f64>(mouse.x - sp.x);
-                    const f64 dy = static_cast<f64>(mouse.y - sp.y);
-                    return dx * dx + dy * dy;
-                };
-                for (int it = 0; it < 24; ++it) {
-                    const f64 m1 = lo + (hi - lo) * (1.0 / 3.0);
-                    const f64 m2 = hi - (hi - lo) * (1.0 / 3.0);
-                    if (evalScreenD2(m1) < evalScreenD2(m2)) hi = m2;
-                    else lo = m1;
-                }
-                const f64 refinedT = 0.5 * (lo + hi);
-                const f64 refD2 = evalScreenD2(refinedT);
-                if (refD2 < 1e29) {
-                    best.segmentT = refinedT;
-                    best.distPx   = static_cast<f32>(std::sqrt(refD2));
-                }
-                best.localPos = evalCubic(pa, s.ha, s.hb, pb, best.segmentT);
-            }
+            const Vec3d pa = cage.vertices[s.a].pos, pb = cage.vertices[s.b].pos;
+            const Vec3d cp[4] = {pa, pa + s.ha, pb + s.hb, pb};
+            const auto hit = spline_sampling::refineCubic(cp, cursor, lo, hi, [&](Vec3d p) {
+                Vec2f screen{};
+                const bool visible = projectWorld(ownerWorld.transformPoint(p), screen);
+                return Vec3d{screen.x, screen.y, visible ? 1. : 0.};
+            });
+            if (hit.distance > hitRadiusPx) return {};
+            best.kind = SplinePickKind::Segment;
+            best.segmentT = hit.t;
+            best.distPx = static_cast<f32>(hit.distance);
+            best.localPos = hit.point;
         }
     }
     return best;
@@ -1170,8 +909,8 @@ std::vector<u32> outlineSplineSelection(SplineCageData& cage,
     frame::spline_outline_cage::PreparedSplineOutline prepared{};
     frame::spline_outline_cage::OutlineApplyResult res{};
     std::string err;
-    if (!frame::spline_outline_cage::prepareSplineOutlineFlexible(work, segIds, opts, prepared, &err) ||
-        !frame::spline_outline_cage::applySplineOutline(work, segIds, offsetDist, opts, &prepared, res, &err)) {
+    if (!frame::spline_outline_cage::prepareSplineOutline(work, segIds, opts, prepared, &err) ||
+        !frame::spline_outline_cage::applySplineOutline(work, segIds, offsetDist, opts.inner, prepared, res, &err)) {
         return newSegs;
     }
 
@@ -1289,277 +1028,101 @@ bool setVertexHandlesSoft(SplineCageData& cage, u32 vertIdx) {
     return setVertexHandles(cage, {&vertIdx, 1}, TangentMode::Soft);
 }
 
-bool convertMeshToSplinePatch(const CanonicalMesh& mesh,
-                              SplineCageData& outCage,
-                              f32 creaseAngleDeg) {
-    outCage = SplineCageData{};
-    outCage.version = 4;
-    const u32 tc = static_cast<u32>(mesh.indices.size() / 3);
-    if (tc == 0 || mesh.positions.empty()) return false;
-
-    // 1. Unified engineering surface recognition (planes, cylinders, cones, spheres,
-    //    translated & revolved solids, multi-component parts) in millimeter scale.
+bool convertMeshToSplinePatch(const CanonicalMesh& mesh, MeshToPatchPlan& out) {
+    namespace sr = surface_recognition;
+    out = {};
+    if (mesh.indices.empty() || mesh.indices.size() % 3 || mesh.indices.size() > UINT32_MAX ||
+        mesh.positions.empty() || mesh.positions.size() > UINT32_MAX ||
+        std::ranges::any_of(mesh.indices, [&](u32 v) { return v >= mesh.positions.size(); })) return false;
+    const u32 nv = static_cast<u32>(mesh.positions.size());
+    const u32 nc = static_cast<u32>(mesh.indices.size());
+    sr::RecognitionResult rec;
     {
-        const u32 vc = static_cast<u32>(mesh.positions.size());
-        std::vector<f64> posMm(static_cast<size_t>(vc) * 3u);
-        for (u32 i = 0; i < vc; ++i) {
-            posMm[static_cast<size_t>(i) * 3u + 0u] = static_cast<f64>(mesh.positions[i].x) * 1000.0;
-            posMm[static_cast<size_t>(i) * 3u + 1u] = static_cast<f64>(mesh.positions[i].y) * 1000.0;
-            posMm[static_cast<size_t>(i) * 3u + 2u] = static_cast<f64>(mesh.positions[i].z) * 1000.0;
+        std::vector<f64> mm;
+        if (!ExpansionBudget{ExpansionBudget::remainingBytes()}.reserve(mm, u64(nv) * 3)) return false;
+        for (const auto& p : mesh.positions) {
+            mm.push_back(p.x * 1000.);
+            mm.push_back(p.y * 1000.);
+            mm.push_back(p.z * 1000.);
         }
-        frame::surface_recognition::RecognitionOptions rOpts{};
-        rOpts.featureAngle = std::clamp(static_cast<f64>(creaseAngleDeg), 5.0, 175.0);
-        frame::surface_recognition::RecognitionResult rec{};
-        std::string recErr;
-        if (frame::surface_recognition::recognizeMesh(
-                nullptr, posMm.data(), vc, mesh.indices.data(), static_cast<u32>(mesh.indices.size()),
-                rOpts, rec, &recErr)) {
-            SplineCageData cand{};
-            bool haveCand = false;
-            if (rec.hasData && !rec.data.segments.empty() && rec.report.fallback != "source-triangles") {
-                cand = std::move(rec.data);
-                rescaleSplineCage(cand, 0.001);
-                haveCand = true;
-            } else if (rec.hasParts && !rec.parts.empty()) {
-                cand.version = 4;
-                cand.approxAngle = 10.0;
-                cand.nextId = 1u;
-                for (auto& part : rec.parts) {
-                    if (part.data.segments.empty()) continue;
-                    rescaleSplineCage(part.data, 0.001);
-                    const u32 vOff = static_cast<u32>(cand.vertices.size());
-                    const u32 sOff = static_cast<u32>(cand.segments.size());
-                    for (auto& v : part.data.vertices) {
-                        v.id = spline_authoring::nextBase36Id(cand.nextId, 'v');
-                        cand.vertices.push_back(std::move(v));
-                    }
-                    std::unordered_map<std::string, std::string> qMap;
-                    for (auto& q : part.data.sequences) {
-                        const std::string newQid = spline_authoring::nextBase36Id(cand.nextId, 'q');
-                        qMap.emplace(q.id, newQid);
-                        q.id = newQid;
-                        if (q.first != kInvalidU32) q.first += vOff;
-                        for (u32& si : q.segments) si += sOff;
-                        cand.sequences.push_back(std::move(q));
-                    }
-                    for (auto& s : part.data.segments) {
-                        s.id = spline_authoring::nextBase36Id(cand.nextId, 's');
-                        s.a += vOff;
-                        s.b += vOff;
-                        auto qi = qMap.find(s.sequence);
-                        if (qi != qMap.end()) s.sequence = qi->second;
-                        cand.segments.push_back(std::move(s));
-                    }
-                }
-                haveCand = !cand.segments.empty();
-            }
-            if (haveCand) {
-                if (cand.sourceCells.empty()) cand.sourceCells = resolveSplineCells(cand);
-                if (!cand.sourceCells.empty()) {
-                    outCage = std::move(cand);
-                    return true;
-                }
-            }
-        }
+        if (!sr::recognizeMesh(nullptr, mm.data(), nv, mesh.indices.data(), nc, {}, rec)) return false;
     }
-
-    const auto topo = mesh_edit::LogicalMeshTopology::build(mesh);
-    const u32 nv = topo.logicalVertexCount();
-    if (nv < 3) return false;
-
-    // Per-triangle face normals & logical corner triples
-    std::vector<Vec3d> triNormals(tc, {0.0, 1.0, 0.0});
-    std::vector<std::array<u32, 3>> triVerts(tc);
-    for (u32 t = 0; t < tc; ++t) {
-        const u32 a = topo.vertToLogical[mesh.indices[t * 3 + 0]];
-        const u32 b = topo.vertToLogical[mesh.indices[t * 3 + 1]];
-        const u32 c = topo.vertToLogical[mesh.indices[t * 3 + 2]];
-        triVerts[t] = {a, b, c};
-        const Vec3f pa = topo.logicalPositions[a];
-        const Vec3f pb = topo.logicalPositions[b];
-        const Vec3f pc = topo.logicalPositions[c];
-        const Vec3d e1{pb.x - pa.x, pb.y - pa.y, pb.z - pa.z};
-        const Vec3d e2{pc.x - pa.x, pc.y - pa.y, pc.z - pa.z};
-        const Vec3d n = cross(e1, e2);
-        const f64 nl = length(n);
-        triNormals[t] = nl > 1e-12 ? (n * (1.0 / nl)) : Vec3d{0.0, 1.0, 0.0};
-    }
-
-    // 1. Pair coplanar/smooth adjacent triangles into convex quads (longest/coplanar diagonal first)
-    struct PairCand {
-        u32 t0;
-        u32 t1;
-        f64 score;
-        std::array<u32, 4> quad;
+    auto prepare = [&](SplineCageData& cage) {
+        if (cage.segments.empty()) return false;
+        if (cage.sourceCells.empty()) cage.sourceCells = resolveSplineCells(cage);
+        if (cage.sourceCells.empty()) return false;
+        rescaleSplineCage(cage, 0.001);
+        if (mesh.hasLocalOrigin()) for (auto& v : cage.vertices) v.pos = v.pos + mesh.localOrigin;
+        return true;
     };
-    std::vector<PairCand> cands;
-    cands.reserve(topo.uniqueEdges.size());
-    const f64 quadCosMin = std::cos(18.0 * (kPiD / 180.0));
-
-    for (size_t ei = 0; ei < topo.uniqueEdges.size(); ++ei) {
-        const auto& inc = topo.edgeIncidentTris[ei];
-        if (inc.size() != 2) continue;
-        const u32 t0 = inc[0];
-        const u32 t1 = inc[1];
-        const f64 dp = dot(triNormals[t0], triNormals[t1]);
-        if (dp < quadCosMin) continue;
-
-        const mesh_edit::EdgeKey ek = topo.uniqueEdges[ei];
-        // Find ordered loop of t0 such that shared edge is (u -> v) in t0, then opposite vertex in t1 is w1
-        const auto& v0 = triVerts[t0];
-        const auto& v1 = triVerts[t1];
-        int ePos0 = -1;
-        for (int k = 0; k < 3; ++k) {
-            if (mesh_edit::EdgeKey::make(v0[k], v0[(k + 1) % 3]) == ek) { ePos0 = k; break; }
-        }
-        if (ePos0 < 0) continue;
-        const u32 q0 = v0[ePos0];
-        const u32 q2 = v0[(ePos0 + 1) % 3];
-        const u32 q3 = v0[(ePos0 + 2) % 3];
-        u32 q1 = kInvalidU32;
-        for (int k = 0; k < 3; ++k) {
-            if (v1[k] != q0 && v1[k] != q2) { q1 = v1[k]; break; }
-        }
-        if (q1 == kInvalidU32 || q1 == q3) continue;
-
-        // Convexity check in face plane
-        const Vec3d p0{topo.logicalPositions[q0].x, topo.logicalPositions[q0].y, topo.logicalPositions[q0].z};
-        const Vec3d p1{topo.logicalPositions[q1].x, topo.logicalPositions[q1].y, topo.logicalPositions[q1].z};
-        const Vec3d p2{topo.logicalPositions[q2].x, topo.logicalPositions[q2].y, topo.logicalPositions[q2].z};
-        const Vec3d p3{topo.logicalPositions[q3].x, topo.logicalPositions[q3].y, topo.logicalPositions[q3].z};
-        const Vec3d fn = normalize(triNormals[t0] + triNormals[t1]);
-        const f64 c0 = dot(cross(p1 - p0, p2 - p1), fn);
-        const f64 c1 = dot(cross(p2 - p1, p3 - p2), fn);
-        const f64 c2 = dot(cross(p3 - p2, p0 - p3), fn);
-        const f64 c3 = dot(cross(p0 - p3, p1 - p0), fn);
-        if (!((c0 > 0 && c1 > 0 && c2 > 0 && c3 > 0) || (c0 < 0 && c1 < 0 && c2 < 0 && c3 < 0))) continue;
-
-        // Prefer merging along the diagonal that produces the most rectangular quad
-        const f64 diagLen = length(p2 - p0);
-        const f64 score = dp * 10.0 + diagLen;
-        std::array<u32, 4> q = (c0 > 0) ? std::array<u32, 4>{q0, q1, q2, q3}
-                                        : std::array<u32, 4>{q0, q3, q2, q1};
-        cands.push_back({t0, t1, score, q});
+    if (rec.hasData) {
+        if (!prepare(rec.data)) return false;
+        out.batches.emplace_back().push_back(std::move(rec.data));
+        return true;
     }
-
-    std::sort(cands.begin(), cands.end(), [](const PairCand& a, const PairCand& b) { return a.score > b.score; });
-
-    std::vector<u8> triUsed(tc, 0);
-    std::vector<std::vector<u32>> polyFaces;
-    std::vector<Vec3d> polyNormals;
-    polyFaces.reserve(tc);
-    polyNormals.reserve(tc);
-
-    for (const auto& c : cands) {
-        if (triUsed[c.t0] || triUsed[c.t1]) continue;
-        triUsed[c.t0] = 1;
-        triUsed[c.t1] = 1;
-        polyFaces.push_back({c.quad[0], c.quad[1], c.quad[2], c.quad[3]});
-        polyNormals.push_back(normalize(triNormals[c.t0] + triNormals[c.t1]));
-    }
-    for (u32 t = 0; t < tc; ++t) {
-        if (triUsed[t]) continue;
-        polyFaces.push_back({triVerts[t][0], triVerts[t][1], triVerts[t][2]});
-        polyNormals.push_back(triNormals[t]);
-    }
-
-    // 2. Emit logical vertices & unique polygon cage edges + cells
-    outCage.vertices.reserve(nv);
-    for (u32 v = 0; v < nv; ++v) {
-        const Vec3f p = topo.logicalPositions[v];
-        outCage.vertices.push_back({"v" + std::to_string(outCage.nextId++), {p.x, p.y, p.z}});
-    }
-
-    std::unordered_map<mesh_edit::EdgeKey, u32, mesh_edit::EdgeKeyHash> edgeToSeg;
-    std::vector<std::vector<u32>> segIncidentFaces;
-
-    auto getOrAddSeg = [&](u32 a, u32 b, bool& outRev) -> u32 {
-        const mesh_edit::EdgeKey ek = mesh_edit::EdgeKey::make(a, b);
-        auto it = edgeToSeg.find(ek);
-        if (it != edgeToSeg.end()) {
-            const auto& s = outCage.segments[it->second];
-            outRev = (s.a != a);
-            return it->second;
-        }
-        const u32 si = static_cast<u32>(outCage.segments.size());
-        SplineSegment seg{};
-        seg.id = "s" + std::to_string(outCage.nextId++);
-        seg.a  = a;
-        seg.b  = b;
-        outCage.segments.push_back(std::move(seg));
-        segIncidentFaces.emplace_back();
-        edgeToSeg.emplace(ek, si);
-        outRev = false;
-        return si;
-    };
-
-    outCage.sourceCells.reserve(polyFaces.size());
-    for (u32 fi = 0; fi < polyFaces.size(); ++fi) {
-        const auto& fv = polyFaces[fi];
-        if (fv.size() < 3) continue;
-        SplineCell cell{};
-        std::vector<SplineCellEdgeRef> loop;
-        loop.reserve(fv.size());
-        for (size_t k = 0; k < fv.size(); ++k) {
-            bool rev = false;
-            const u32 si = getOrAddSeg(fv[k], fv[(k + 1) % fv.size()], rev);
-            loop.push_back({si, rev});
-            segIncidentFaces[si].push_back(fi);
-        }
-        cell.loops.push_back(std::move(loop));
-        outCage.sourceCells.push_back(std::move(cell));
-    }
-
-    // 3. Mark open boundaries & crease edges (`angle > creaseAngleDeg`) as `boundary = true`
-    const f64 creaseCos = std::cos(static_cast<f64>(std::clamp(creaseAngleDeg, 0.0f, 180.0f)) * (kPiD / 180.0));
-    std::vector<Vec3d> vertNormals(nv, {0.0, 0.0, 0.0});
-    for (u32 fi = 0; fi < polyFaces.size(); ++fi) {
-        for (u32 v : polyFaces[fi]) vertNormals[v] = vertNormals[v] + polyNormals[fi];
-    }
-    for (auto& vn : vertNormals) {
-        const f64 l = length(vn);
-        vn = l > 1e-12 ? (vn * (1.0 / l)) : Vec3d{0.0, 1.0, 0.0};
-    }
-
-    for (u32 si = 0; si < outCage.segments.size(); ++si) {
-        const auto& inc = segIncidentFaces[si];
-        const bool isOpenBoundary = (inc.size() < 2);
-        bool isHard = (inc.size() != 2);
-        if (inc.size() == 2) {
-            if (dot(polyNormals[inc[0]], polyNormals[inc[1]]) < creaseCos) isHard = true;
-        }
-        // Only true open mesh boundaries (inc.size() < 2) carry `boundary = true`; closed interior creases stay `soft = false` without `boundary` (BUG-C010).
-        outCage.segments[si].hasBoundary = isOpenBoundary;
-        outCage.segments[si].boundary    = isOpenBoundary;
-        outCage.segments[si].hasSoft     = !isHard;
-        outCage.segments[si].soft        = !isHard;
-
-        // Smooth tangent projection onto vertex tangent plane for non-crease edges!
-        if (!isHard) {
-            auto& seg = outCage.segments[si];
-            const Vec3d pa = outCage.vertices[seg.a].pos;
-            const Vec3d pb = outCage.vertices[seg.b].pos;
-            const Vec3d chord = pb - pa;
-            const f64 clen = length(chord);
-            if (clen > 1e-9) {
-                const Vec3d na = vertNormals[seg.a];
-                const Vec3d nb = vertNormals[seg.b];
-                Vec3d ta = chord - na * dot(chord, na);
-                Vec3d tb = (-chord) - nb * dot(-chord, nb);
-                if (length(ta) > 1e-9) seg.ha = normalize(ta) * (clen / 3.0);
-                if (length(tb) > 1e-9) seg.hb = normalize(tb) * (clen / 3.0);
+    if (!rec.hasParts || rec.parts.empty()) return false;
+    std::vector<u8> accepted(nc / 3);
+    for (bool closed : {true, false}) {
+        std::vector<SplineCageData> batch;
+        for (auto& part : rec.parts) {
+            if (part.closed != closed) continue;
+            if (part.faces.empty() || !prepare(part.data)) return false;
+            for (u32 f : part.faces) {
+                if (f >= accepted.size() || accepted[f]) return false;
+                accepted[f] = 1;
             }
+            batch.push_back(std::move(part.data));
         }
-        SplineSequence sq{};
-        sq.id       = "q" + std::to_string(si);
-        sq.closed   = false;
-        sq.first    = outCage.segments[si].a;
-        sq.segments = {si};
-        outCage.segments[si].sequence = sq.id;
-        outCage.sequences.push_back(std::move(sq));
+        if (!batch.empty()) out.batches.push_back(std::move(batch));
     }
+    if (out.batches.empty()) return false;
+    if (std::ranges::find(accepted, 0) == accepted.end()) return true;
 
-    return !outCage.sourceCells.empty();
+    // Compact the original logical rows, not UV and normal aliases. Rebuild
+    // shading rows from the exact authored UV of each surviving corner.
+    sr::MeshRemainder rest;
+    std::span<const u32> indices = mesh.indices;
+    std::vector<u32> logical;
+    if (!mesh.sourceRows.extra.empty() && mesh.hasSourceRows()) {
+        logical.reserve(nc);
+        for (u32 v : mesh.indices) logical.push_back(mesh.sourceRows.source(v));
+        indices = logical;
+    }
+    if (!sr::buildRemainder(nv, indices, accepted, rest)) return false;
+    auto& cm = out.remainder;
+    cm.name = "Unrecognized";
+    cm.localOrigin = mesh.localOrigin;
+    cm.creaseAngleDeg = mesh.creaseAngleDeg;
+    cm.hasCustomUvProjection = mesh.hasCustomUvProjection;
+    cm.uvProjectionMatrix = mesh.uvProjectionMatrix;
+    cm.hasAuthoredUv = mesh.hasAuthoredUv;
+    cm.indices = std::move(rest.indices);
+    cm.positions.reserve(rest.sourceVertices.size());
+    for (u32 v : rest.sourceVertices) cm.positions.push_back(mesh.positions[v]);
+    std::vector<f32> uv;
+    if (cm.hasAuthoredUv) {
+        if (mesh.uvs.size() != nv) return false;
+        uv.reserve(cm.indices.size() * 2);
+        for (u32 f : rest.faces) for (size_t k = 0; k < 3; ++k) {
+            const auto& pair = mesh.uvs[mesh.indices[size_t(f) * 3 + k]];
+            uv.push_back(pair.x);
+            uv.push_back(pair.y);
+        }
+    }
+    const auto remap = [&](const auto& original, auto& compact) {
+        if (original.size() != accepted.size()) return;
+        compact.reserve(rest.faces.size());
+        for (u32 f : rest.faces) compact.push_back(original[f]);
+    };
+    remap(mesh.triEdgeFlags, cm.triEdgeFlags);
+    remap(mesh.triCellIds, cm.triCellIds);
+    remap(mesh.triMaterialIds, cm.triMaterialIds);
+    cm.materialPalette = mesh.materialPalette;
+    cm.captureSourceRows();
+    cm.computeCreaseNormalsPreservingRows(uv);
+    cm.recomputeBounds();
+    out.sourceFaces.assign(rest.faces.begin(), rest.faces.end());
+    return true;
 }
 
 } // namespace frame::spline_edit

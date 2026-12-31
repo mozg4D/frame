@@ -29,7 +29,9 @@ def scan_sources():
         block, start = b['id'], b['startLine']
         source = '\n'.join(lines[start-1:b['endLine']])
         body = source.split('>', 1)[1].rsplit('</script>', 1)[0]
-        if block.endswith('-shell'):
+        if block == 'frame-core':
+            b['language'] = 'wasm'
+        elif block.endswith('-shell'):
             b['language'] = 'html'
         elif block.endswith('-wgsl') or block in {'frame-unite-filter', 'frame-camera-aa', 'frame-normal-map-kernel'}:
             b['language'] = 'wgsl'

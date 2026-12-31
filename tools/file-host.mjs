@@ -20,12 +20,19 @@ export async function startFileHost({paths,origin='https://mozg4d.github.io',por
   const key=req.headers.authorization?.replace(/^Bearer /,''),route=req.url,root=route==='/frame-file/v1/connect',session=root?null:sessions.get(key);
   if(root?!equal(key,token):!session){reply(403,{error:'File host session is not authorized',code:'FILE_HOST_DENIED'});req.resume();return;}
   if(!['/frame-file/v1/connect','/frame-file/v1/file','/frame-file/v1/disconnect'].includes(route)){reply(404,{error:'Unknown file host route'});req.resume();return;}
-  try{let bytes=0,parts=[];for await(const chunk of req){bytes+=chunk.length;if(bytes>1500000){reply(413,{error:'File host chunk is too large'});req.destroy();return;}parts.push(chunk);}const body=JSON.parse(Buffer.concat(parts).toString('utf8'));
+  if(session)session.active++;
+  try{
+   req.setEncoding('utf8');
+   let text='';
+   for await(const chunk of req)text+=chunk;
+   const body=JSON.parse(text);
+   if(closed||session&&!sessions.has(key))throw Error('File host session was closed');
    if(root){const resumed=typeof body?.session==='string'?sessions.get(body.session):null;if(resumed){resumed.last=Date.now();reply(200,{session:body.session,idleMs});return;}const id=randomBytes(32).toString('hex');if(closed)throw Error('File host is closed');sessions.set(id,{transfers:new Set(),last:Date.now(),active:0});reply(200,{session:id,idleMs});return;}
-   session.last=Date.now();session.active++;try{if(route==='/frame-file/v1/disconnect'){await dispose(key);reply(200,{closed:true});}else{const begin=body?.op==='beginRead'||body?.op==='beginWrite',metadata=body?.op==='stat';if(!begin&&!metadata&&!session.transfers.has(body?.id))throw Error('Unknown or unauthorized file transfer');const result=await bridge.call(body);if(begin){if(!sessions.has(key)){await bridge.call({op:'abort',id:result.id});throw Error('File host session was closed');}session.transfers.add(result.id);}else if(body.op==='finish'||body.op==='abort')session.transfers.delete(body.id);reply(200,result);}}finally{session.active--;session.last=Date.now();}
+   if(route==='/frame-file/v1/disconnect'){await dispose(key);reply(200,{closed:true});}else{const begin=body?.op==='beginRead'||body?.op==='beginWrite',metadata=body?.op==='stat';if(!begin&&!metadata&&!session.transfers.has(body?.id))throw Error('Unknown or unauthorized file transfer');const result=await bridge.call(body);if(begin){if(!sessions.has(key)){await bridge.call({op:'abort',id:result.id});throw Error('File host session was closed');}session.transfers.add(result.id);}else if(body.op==='finish'||body.op==='abort')session.transfers.delete(body.id);reply(200,result);}
   }catch(error){reply(400,{error:error.message,code:error.code==='FILE_CONFLICT'?'FILE_CONFLICT':'FILE_HOST_REJECTED'});}
+  finally{if(session){session.active--;session.last=Date.now();}}
  });
- server.requestTimeout=120000;server.headersTimeout=15000;server.maxHeadersCount=32;
+ server.requestTimeout=120000;server.headersTimeout=15000;
  await new Promise((resolve,reject)=>{server.once('error',reject);server.listen({host:'127.0.0.1',port},resolve);});authority='127.0.0.1:'+server.address().port;
  const sweep=setInterval(()=>{for(const [key,s]of sessions)if(!s.active&&Date.now()-s.last>idleMs)void dispose(key);},Math.min(idleMs,30000));sweep.unref();
  const close=async()=>{if(closed)return;closed=true;clearInterval(sweep);await Promise.all([...sessions.keys()].map(dispose));await bridge.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));};

@@ -493,32 +493,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_anchor(const uint8_t* ptr, uint32_t 
     return storeBytesResult(std::move(w.buf));
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_morph_frame(const uint8_t* ptr, uint32_t len) {
-    if (!ptr || !readableRange(ptr, len, 1u)) {
-        setLastError("morph_frame input out of bounds");
-        return 0u;
-    }
-    WireReader r(ptr, len);
-    if (!r.expectTag("MRFR")) { setLastError("morph_frame invalid header"); return 0u; }
-    const PointMap pm = readPointMap(r);
-    const Vec3d center = r.readVec3d();
-    const std::vector<std::string> excluded = r.readStringList();
-    const bool hasAllIds = r.readU8() != 0u;
-    const std::vector<std::string> allIds = hasAllIds ? r.readStringList() : std::vector<std::string>{};
-    if (!r.ok) { setLastError("morph_frame truncated input"); return 0u; }
-
-    MorphFrame out{};
-    std::string err;
-    if (!computeFrame(pm, center, excluded, allIds, out, &err)) {
-        setLastError(err.empty() ? "Morph needs control points" : err);
-        return 0u;
-    }
-    WireWriter w;
-    w.writeTag("MRFO");
-    writeFrame(w, out);
-    return storeBytesResult(std::move(w.buf));
-}
-
 FRAME_WASM_EXPORT uint32_t frame_wasm_morph_region(const uint8_t* ptr, uint32_t len) {
     if (!ptr || !readableRange(ptr, len, 1u)) {
         setLastError("morph_region input out of bounds");
@@ -550,28 +524,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_region(const uint8_t* ptr, uint32_t 
     WireWriter w;
     w.writeTag("MRRO");
     writeRegion(w, out);
-    return storeBytesResult(std::move(w.buf));
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_morph_fit(const uint8_t* ptr, uint32_t len) {
-    if (!ptr || !readableRange(ptr, len, 1u)) {
-        setLastError("morph_fit input out of bounds");
-        return 0u;
-    }
-    WireReader r(ptr, len);
-    if (!r.expectTag("MRFT")) { setLastError("morph_fit invalid header"); return 0u; }
-    const PointMap p = readPointMap(r);
-    const PointMap target = readPointMap(r);
-    const std::vector<std::string> ids = r.readStringList();
-    if (!r.ok) { setLastError("morph_fit truncated input"); return 0u; }
-
-    const RigidFitResult res = fitRigid(p, target, ids);
-    WireWriter w;
-    w.writeTag("MRF1");
-    w.writeVec3d(res.center);
-    for (int i = 0; i < 4; ++i) w.writeF64(res.rotation[i]);
-    w.writeVec3d(res.translation);
-    w.writeF64(res.error);
     return storeBytesResult(std::move(w.buf));
 }
 

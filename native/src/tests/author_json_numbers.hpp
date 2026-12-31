@@ -5,6 +5,11 @@
 
 namespace frame::tests {
 
+inline hash::FrameValue normalizedAuthorFixture(hash::FrameValue value) {
+    editor::ai_detail::normalizeAuthorNumbers(value);
+    return value;
+}
+
 template<class Check>
 void authorRecordOrder(Check check, const hash::FrameValue& sample) {
     using namespace editor::author;
@@ -64,7 +69,7 @@ void authorJsonNumbers(Check check) {
     auto wire = [](std::string_view json) {
         FrameValue value;
         std::vector<u8> bytes;
-        if (decodeArgumentText(json, value)) hash::encodeFrameValue(authorValue(value), bytes);
+        if (decodeArgumentText(json, value)) hash::encodeFrameValue(normalizedAuthorFixture(value), bytes);
         return bytes;
     };
     auto tag = [&](std::string_view json) {
@@ -126,7 +131,7 @@ void authorJsonNumbers(Check check) {
         check(false, "G11-06 parse unordered record");
         return;
     }
-    auto rows = authorValue(raw);
+    auto rows = normalizedAuthorFixture(raw);
     const auto expected = wire(R"({"records":[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"opaque",)"
                                R"("name":"Test","payload":{"data":{"z":-0,"a":1},"format":"x","version":1},)"
                                R"("refs":[],"revision":0}],"revision":1,"version":1})");
@@ -158,7 +163,7 @@ void authorJsonNumbers(Check check) {
         check(false, "G11-06 parse author JSON");
         return;
     }
-    auto env = authorValue(parsed);
+    auto env = normalizedAuthorFixture(parsed);
     auto& record = env.findKeyMut("records")->arrayVal.front();
     auto& data = *record.findKeyMut("payload")->findKeyMut("data");
     auto& a = data.findKeyMut("a")->strVal;

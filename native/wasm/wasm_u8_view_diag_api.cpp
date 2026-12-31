@@ -1,8 +1,9 @@
 #include "frame_wasm_abi.hpp"
+#include "core/expansion_budget.hpp"
+#include "scene/viewport_camera.hpp"
 
 #include "editor/render_diagnostics.hpp"
 #include "editor/view_state.hpp"
-#include "render/sample_count.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -42,10 +43,10 @@ struct ByteReader {
         pos += 4u;
         return true;
     }
-    bool readI64(i64& out) noexcept {
-        if (!rem(8u)) return false;
-        std::memcpy(&out, ptr + pos, 8u);
-        pos += 8u;
+    bool words(u64 count, std::span<const u32>& out) noexcept {
+        if (count > (len - pos) / sizeof(u32) || reinterpret_cast<uintptr_t>(ptr + pos) % alignof(u32)) return false;
+        out = {reinterpret_cast<const u32*>(ptr + pos), static_cast<size_t>(count)};
+        pos += out.size_bytes();
         return true;
     }
     bool readF64(f64& out) noexcept {
@@ -58,13 +59,6 @@ struct ByteReader {
         if (!rem(4u)) return false;
         if (std::memcmp(ptr + pos, expected, 4u) != 0) return false;
         pos += 4u;
-        return true;
-    }
-    bool readStr(std::string_view& out) noexcept {
-        u32 n = 0u;
-        if (!readU32(n) || !rem(n)) return false;
-        out = std::string_view(reinterpret_cast<const char*>(ptr + pos), n);
-        pos += n;
         return true;
     }
 };
@@ -103,44 +97,30 @@ struct ByteWriter {
     }
 };
 
-editor::view::FloatingOriginState gFloatingOrigin{};
 editor::view::ViewWindowRegistry  gViewWindows{};
 
 } // namespace
 
 // =============================================================================
-// 1. Canonical 9-mode shading parse, bijective hash<->saved & flags/transitions
+// 1. Shading properties for the web renderer
 // =============================================================================
-FRAME_WASM_EXPORT uint32_t frame_wasm_view_shading_v1(uint32_t op,
-                                                      uint32_t val,
-                                                      const uint8_t* ptr,
-                                                      uint32_t len) {
-    setLastError({});
+FRAME_WASM_EXPORT uint32_t frame_wasm_open_view(uint32_t source, uint32_t* out) {
+    if (!out || !readableRange(out, 6u, sizeof(uint32_t), alignof(uint32_t))) return 0;
+    editor::view::WindowViews views;
+    if (gViewWindows.open(source, views) != editor::view::ViewStatus::Ok) return 0;
+    out[0] = views.root;
+    out[1] = views.placement;
+    std::copy(views.pane.begin(), views.pane.end(), out + 2);
+    return 1;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_close_view(uint32_t root) {
+    return gViewWindows.close(root);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_shading_flags(uint32_t ordinal) {
     using namespace editor::view;
-    if (op == 0u || op == 1u) {
-        if (!ptr || len == 0u || len > 64u || !readableRange(ptr, len, 1u)) return 0xFFFFFFFFu;
-        const std::string_view tok(reinterpret_cast<const char*>(ptr), len);
-        ShadingHashCode h{};
-        u8 saved = 0u;
-        if (!parseShadingMode(tok, op == 1u, h, saved)) return 0xFFFFFFFFu;
-        return static_cast<u32>(h);
-    }
-    if (op == 2u) {
-        if (val >= kShadingCount) return 0xFFFFFFFFu;
-        return shadingHashToSaved(static_cast<u8>(val));
-    }
-    if (op == 3u) {
-        if (val >= kShadingCount) return 0xFFFFFFFFu;
-        return shadingSavedToHash(static_cast<u8>(val));
-    }
-    if (op == 4u) {
-        const u8 hashOrd = static_cast<u8>(val & 0xFFu);
-        const u8 webKind = static_cast<u8>((val >> 8u) & 3u);
-        if (hashOrd >= kShadingCount) return 0xFFFFFFFFu;
-        return packShadingInfo(static_cast<ShadingHashCode>(hashOrd), webKind);
-    }
-    setLastError("Unsupported view_shading op");
-    return 0xFFFFFFFFu;
+    return ordinal < kShadingCount ? packShadingInfo(static_cast<ShadingHashCode>(ordinal)) : UINT32_MAX;
 }
 
 // =============================================================================
@@ -227,169 +207,20 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_view_camera_math_v1(uint32_t op,
 }
 
 // =============================================================================
-// 3. Floating Origin 128 m state machine (viewport + path tracer)
+// 3. The host owns the current origin for each viewport and path tracer.
 // =============================================================================
-FRAME_WASM_EXPORT uint32_t frame_wasm_floating_origin_v1(uint32_t op,
-                                                         double* buf,
-                                                         uint32_t count) {
-    setLastError({});
-    using namespace editor::view;
-    if (op == 0u) {
-        gFloatingOrigin.reset();
-        return 1u;
-    }
-    if (!buf || count == 0u || !readableRange(buf, count, sizeof(double), alignof(double))) {
-        setLastError("Invalid floating_origin buffer");
-        return 0xFFFFFFFFu;
-    }
-    if (op == 1u) {
-        // Sync/evaluate viewport rebase.
-        // In: [curOriginMm(3), anchorMm(3), interactionActive] (7)
-        // Out: [deltaMm(3), newOriginMm(3), rebaseCount]
-        if (count < 7u) { setLastError("Buffer too small for EvalViewportRebase"); return 0xFFFFFFFFu; }
-        if (!std::isfinite(buf[0]) || !std::isfinite(buf[1]) || !std::isfinite(buf[2])) {
-            setLastError("Non-finite floating origin");
-            return 0xFFFFFFFFu;
-        }
-        gFloatingOrigin.originMm = {buf[0], buf[1], buf[2]};
-        Vec3d delta{};
-        const bool rebased = gFloatingOrigin.evaluateViewportRebase(
-            {buf[3], buf[4], buf[5]}, buf[6] != 0.0, delta);
-        buf[0] = delta.x; buf[1] = delta.y; buf[2] = delta.z;
-        buf[3] = gFloatingOrigin.originMm.x;
-        buf[4] = gFloatingOrigin.originMm.y;
-        buf[5] = gFloatingOrigin.originMm.z;
-        buf[6] = static_cast<f64>(gFloatingOrigin.rebaseCount);
-        return rebased ? 1u : 0u;
-    }
-    if (op == 2u) {
-        // Sync/evaluate path tracer rebase.
-        // In: [curPtOriginMm(3), camPosMm(3)] (6) -> Out: [deltaMm(3), newPtOriginMm(3), ptRebases] (7)
-        if (count < 7u) { setLastError("Buffer too small for EvalPathTracerRebase"); return 0xFFFFFFFFu; }
-        if (!std::isfinite(buf[0]) || !std::isfinite(buf[1]) || !std::isfinite(buf[2])) {
-            setLastError("Non-finite floating origin");
-            return 0xFFFFFFFFu;
-        }
-        gFloatingOrigin.pathTracerOriginMm = {buf[0], buf[1], buf[2]};
-        Vec3d delta{};
-        const bool rebased = gFloatingOrigin.evaluatePathTracerRebase({buf[3], buf[4], buf[5]}, delta);
-        buf[0] = delta.x; buf[1] = delta.y; buf[2] = delta.z;
-        buf[3] = gFloatingOrigin.pathTracerOriginMm.x;
-        buf[4] = gFloatingOrigin.pathTracerOriginMm.y;
-        buf[5] = gFloatingOrigin.pathTracerOriginMm.z;
-        buf[6] = static_cast<f64>(gFloatingOrigin.pathTracerRebases);
-        return rebased ? 1u : 0u;
-    }
-    if (op == 3u) {
-        // Read state: [originMm(3), radiusMm, rebaseCount, ptOriginMm(3), ptRebases] (9)
-        if (count < 9u) { setLastError("Buffer too small for ReadState"); return 0xFFFFFFFFu; }
-        buf[0] = gFloatingOrigin.originMm.x;
-        buf[1] = gFloatingOrigin.originMm.y;
-        buf[2] = gFloatingOrigin.originMm.z;
-        buf[3] = kRebaseRadiusMm;
-        buf[4] = static_cast<f64>(gFloatingOrigin.rebaseCount);
-        buf[5] = gFloatingOrigin.pathTracerOriginMm.x;
-        buf[6] = gFloatingOrigin.pathTracerOriginMm.y;
-        buf[7] = gFloatingOrigin.pathTracerOriginMm.z;
-        buf[8] = static_cast<f64>(gFloatingOrigin.pathTracerRebases);
-        return 1u;
-    }
-    setLastError("Unsupported floating_origin op");
-    return 0xFFFFFFFFu;
+FRAME_WASM_EXPORT uint32_t frame_wasm_needs_rebase(double x, double y, double z,
+                                                    double ax, double ay, double az, uint32_t active) {
+    return editor::view::needsRebase({x, y, z}, {ax, ay, az}, active != 0);
 }
 
 // =============================================================================
-// 4. Atomic view.set planner ('VSET' -> 'VSOU')
-// =============================================================================
-FRAME_WASM_EXPORT uint32_t frame_wasm_plan_view_set_v1(const uint8_t* ptr, uint32_t bytes) {
-    setLastError({});
-    if (!ptr || bytes < 4u || !readableRange(ptr, bytes, 1u)) {
-        setLastError("Invalid plan_view_set input");
-        return 0u;
-    }
-    ByteReader r{ptr, bytes, 0u};
-    u32 presentMask = 0u, ctxFlags = 0u, curIdx = 0u, openCount = 0u, camLen = 0u;
-    i64 reqIdx = 0;
-    u8 boolFlags = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
-    std::string_view shading, mode, coords, focus;
-    if (!r.readTag("VSET") || !r.readU32(presentMask) || !r.readU32(ctxFlags) ||
-        !r.readU32(curIdx) || !r.readI64(reqIdx) ||
-        !r.readU8(boolFlags) || !r.readU8(p1) || !r.readU8(p2) || !r.readU8(p3) ||
-        !r.readU32(openCount) || !r.readU32(camLen) ||
-        openCount > 4096u || camLen > 64u ||
-        !r.rem(static_cast<size_t>(openCount) * 4u + static_cast<size_t>(camLen) * 8u)) {
-        setLastError("Malformed VSET header");
-        return 0u;
-    }
-    std::vector<u32> openViews(openCount);
-    for (u32 i = 0u; i < openCount; ++i) r.readU32(openViews[i]);
-    std::vector<f64> cam(camLen);
-    for (u32 i = 0u; i < camLen; ++i) r.readF64(cam[i]);
-    if (!r.readStr(shading) || !r.readStr(mode) || !r.readStr(coords) || !r.readStr(focus) || r.pos != r.len) {
-        setLastError("Malformed VSET strings");
-        return 0u;
-    }
-
-    editor::view::ViewSetRequest req{};
-    req.presentMask    = presentMask;
-    req.index          = reqIdx;
-    req.single         = (boolFlags & 1u) != 0u;
-    req.snap           = (boolFlags & 2u) != 0u;
-    req.quantize       = (boolFlags & 4u) != 0u;
-    req.pivot          = (boolFlags & 8u) != 0u;
-    req.uv             = (boolFlags & 16u) != 0u;
-    req.focusSelection = (boolFlags & 32u) != 0u;
-    req.allowLegacyShadingAliases = (boolFlags & 64u) != 0u;
-    req.shading        = shading;
-    req.mode           = mode;
-    req.coordinates    = coords;
-    req.focus          = focus;
-    req.camera         = cam;
-
-    editor::view::ViewSetContext ctx{};
-    ctx.currentIndex            = curIdx;
-    ctx.currentDetached         = (ctxFlags & 1u) != 0u;
-    ctx.mainNavOwnedByAnimation = (ctxFlags & 2u) != 0u;
-    ctx.gestureActive           = (ctxFlags & 4u) != 0u;
-    ctx.currentSnap             = (ctxFlags & 8u) != 0u;
-    ctx.currentQuantize         = (ctxFlags & 16u) != 0u;
-    ctx.currentPivot            = (ctxFlags & 32u) != 0u;
-    ctx.currentUv               = (ctxFlags & 64u) != 0u;
-    ctx.openDetachedIndices     = openViews;
-
-    editor::view::ViewSetPlan plan{};
-    std::string err;
-    const auto st = editor::view::planViewSet(req, ctx, plan, err);
-
-    const u32 outFlags =
-        (plan.targetDetached ? 1u : 0u) |
-        (plan.single ? 2u : 0u) |
-        (plan.finalSnap ? 4u : 0u) |
-        (plan.finalQuantize ? 8u : 0u) |
-        (plan.finalPivot ? 16u : 0u) |
-        (plan.finalUv ? 32u : 0u) |
-        (plan.applyCamToMain ? 64u : 0u) |
-        (plan.camSingle ? 128u : 0u);
-
-    ByteWriter w;
-    w.tag("VSOU");
-    w.u32v(static_cast<u32>(st));
-    w.u32v(plan.applyMask);
-    w.u32v(plan.targetIndex);
-    w.u32v(static_cast<u32>(plan.shadingHash));
-    w.u32v(static_cast<u32>(plan.shadingSaved));
-    w.u8v(plan.modeCode);
-    w.u8v(plan.coordsCode);
-    w.u8v(plan.camActiveIndex);
-    w.u8v(0u);
-    w.u32v(outFlags);
-    for (u8 s : plan.camHashShadings) w.u8v(s);
-    w.str(err);
-    return storeBytesResult(std::move(w.out));
+// 4. Toolbar and shortcut toggles. API commands use the session dispatcher.
+FRAME_WASM_EXPORT uint32_t frame_wasm_view_tools(uint32_t before, uint32_t mask, uint32_t values) {
+    return editor::view::resolveViewTools(before, mask, values);
 }
 
-// =============================================================================
-// 5. Render settings, phase state machine, export preflight & sample batches
+// 5. Render samples, phase state machine and export preflight
 // =============================================================================
 FRAME_WASM_EXPORT uint32_t frame_wasm_render_settings_v1(uint32_t op,
                                                          const double* inBuf,
@@ -405,21 +236,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_render_settings_v1(uint32_t op,
     }
     using namespace editor::render_cfg;
     if (op == 0u) {
-        // NormalizeSettings: in[8]=[usePT, samples, envMode, rtNav, realtime, resX, resY, fov] -> out[8]
-        if (inN < 8u || outN < 8u) return static_cast<u32>(editor::view::ViewStatus::InvalidArgument);
-        const u8 env = (std::isfinite(inBuf[2]) && inBuf[2] >= 0.0 && inBuf[2] <= 2.0) ? static_cast<u8>(inBuf[2]) : 0u;
-        const auto n = normalizeRenderSettings(
-            inBuf[0] != 0.0, inBuf[1], env, inBuf[3] != 0.0, inBuf[4] != 0.0, inBuf[5], inBuf[6], inBuf[7]);
-        outBuf[0] = n.usePathTracer ? 1.0 : 0.0;
-        outBuf[1] = static_cast<f64>(n.samples);
-        outBuf[2] = static_cast<f64>(n.envMode);
-        outBuf[3] = n.realtimeDuringNav ? 1.0 : 0.0;
-        outBuf[4] = n.realtime ? 1.0 : 0.0;
-        outBuf[5] = static_cast<f64>(n.resX);
-        outBuf[6] = static_cast<f64>(n.resY);
-        outBuf[7] = n.fovDeg;
+        outBuf[0] = clampRenderSamples(inBuf[0]);
         return 0u;
     }
+    const auto safeU32 = [](f64 v) noexcept -> u32 {
+        if (!std::isfinite(v) || v <= 0.0) return 0u;
+        return v >= UINT32_MAX ? UINT32_MAX : static_cast<u32>(v);
+    };
     if (op == 1u) {
         // ComputePhase:
         // in header (15): [isPT, hasErrors, syncPending, hasExportJob, exportProgress, exportSamples, targetSamples,
@@ -429,18 +252,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_render_settings_v1(uint32_t op,
         // out: [phase, running, progress, samples, targetSamples, visible, hasImage, interactive, slicing, viewPhase[0..N-1]]
         if (inN < 15u || outN < 9u) return static_cast<u32>(editor::view::ViewStatus::InvalidArgument);
         const f64 vcRaw = inBuf[14];
-        if (!std::isfinite(vcRaw) || vcRaw < 0.0 || vcRaw > 1024.0) {
+        if (!std::isfinite(vcRaw) || vcRaw < 0 || vcRaw != std::trunc(vcRaw) ||
+            vcRaw > (inN - 15u) / 6u || vcRaw > outN - 9u) {
             return static_cast<u32>(editor::view::ViewStatus::InvalidArgument);
         }
         const u32 vc = static_cast<u32>(vcRaw);
-        if (inN < 15u + vc * 6u || outN < 9u + vc) {
+        if (vc && u64(vc) * (sizeof(RenderViewPhaseRow) + sizeof(RenderPhase)) > ExpansionBudget::remainingBytes())
             return static_cast<u32>(editor::view::ViewStatus::InvalidArgument);
-        }
-        auto safeU32 = [](f64 v) noexcept -> u32 {
-            if (!std::isfinite(v) || v <= 0.0) return 0u;
-            if (v >= static_cast<f64>(std::numeric_limits<u32>::max())) return std::numeric_limits<u32>::max();
-            return static_cast<u32>(v);
-        };
         std::vector<RenderViewPhaseRow> rows(vc);
         for (u32 i = 0u; i < vc; ++i) {
             const double* r = inBuf + 15u + static_cast<size_t>(i) * 6u;
@@ -484,10 +302,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_render_settings_v1(uint32_t op,
         return 0u;
     }
     if (op == 2u) {
-        // ExportPreflight: in[10]=[kind, hasCam, busy, start, end, total, resX, resY, maxDim, targetSpp] -> out[4]=[first, last, count, batchSpp]
-        if (inN < 10u || outN < 4u) return static_cast<u32>(editor::view::ViewStatus::InvalidArgument);
+        if (inN != 9u || outN < 3u) return static_cast<u32>(editor::view::ViewStatus::InvalidArgument);
         const f64 kRaw = inBuf[0];
-        if (!std::isfinite(kRaw) || kRaw < 0.0 || kRaw > 4.0) {
+        if (!std::isfinite(kRaw) || std::trunc(kRaw) != kRaw || kRaw < 0.0 || kRaw > 4.0) {
             setLastError("Invalid export kind");
             return static_cast<u32>(editor::view::ViewStatus::InvalidArgument);
         }
@@ -501,18 +318,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_render_settings_v1(uint32_t op,
             setLastError("Invalid export frame range");
             return static_cast<u32>(editor::view::ViewStatus::OutOfRange);
         }
-        auto safeU32 = [](f64 v) noexcept -> u32 {
-            if (!std::isfinite(v) || v <= 0.0) return 0u;
-            if (v >= static_cast<f64>(std::numeric_limits<u32>::max())) return std::numeric_limits<u32>::max();
-            return static_cast<u32>(v);
-        };
         RenderExportPlan plan{};
         std::string err;
         const auto st = preflightRenderExport(
             static_cast<RenderExportKind>(static_cast<u8>(kRaw)),
             inBuf[1] != 0.0, inBuf[2] != 0.0,
             startF, endF, totalF,
-            safeU32(inBuf[6]), safeU32(inBuf[7]), safeU32(inBuf[8]), safeU32(inBuf[9]),
+            safeU32(inBuf[6]), safeU32(inBuf[7]), safeU32(inBuf[8]),
             plan, err);
         if (st != editor::view::ViewStatus::Ok) {
             setLastError(err);
@@ -521,34 +333,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_render_settings_v1(uint32_t op,
         outBuf[0] = static_cast<f64>(plan.firstFrame);
         outBuf[1] = static_cast<f64>(plan.lastFrame);
         outBuf[2] = static_cast<f64>(plan.frameCount);
-        outBuf[3] = static_cast<f64>(plan.batchSpp);
         return 0u;
     }
-    if (op == 3u) {
-        // SampleBatch: in[5]=[accum, req, limit, frame, progressive] -> out[4]=[first, count, saturated, pct]
-        if (inN < 5u || outN < 4u) return static_cast<u32>(editor::view::ViewStatus::InvalidArgument);
-        auto safeU32 = [](f64 v) noexcept -> u32 {
-            if (!std::isfinite(v) || v <= 0.0) return 0u;
-            if (v >= static_cast<f64>(std::numeric_limits<u32>::max())) return std::numeric_limits<u32>::max();
-            return static_cast<u32>(v);
-        };
-        const u32 accum = safeU32(inBuf[0]);
-        const u32 req   = safeU32(inBuf[1]);
-        const u32 lim   = safeU32(inBuf[2]);
-        const u32 frm   = safeU32(inBuf[3]);
-        const auto b = frame::render::pathSampleBatch(accum, req, lim, frm, inBuf[4] != 0.0);
-        outBuf[0] = static_cast<f64>(b.first);
-        outBuf[1] = static_cast<f64>(b.count);
-        outBuf[2] = b.saturated ? 1.0 : 0.0;
-        outBuf[3] = static_cast<f64>(frame::render::pendingSamplePercent(frame::render::addSampleCount(accum, b.count), lim));
-        return 0u;
-    }
-    setLastError("Unsupported render_settings op");
+
     return static_cast<u32>(editor::view::ViewStatus::InvalidArgument);
 }
 
 // =============================================================================
-// 6. Diagnostics & View Windows ('DNRM' oct16 normals, 'DPIX' pixel summary, 'VWIN' windows)
+// 6. Diagnostics (DNRM normals, DPIX pixel summary and DMSH mesh)
 // =============================================================================
 FRAME_WASM_EXPORT uint32_t frame_wasm_diagnostics_view_v1(const uint8_t* ptr, uint32_t bytes) {
     setLastError({});
@@ -561,51 +353,23 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_diagnostics_view_v1(const uint8_t* ptr, ui
 
     if (std::memcmp(ptr, "DNRM", 4u) == 0) {
         u32 totalNormals = 0u, cornerCount = 0u, reqCount = 0u, partCount = 0u;
+        std::span<const u32> meshIndices, reqCorners;
+        std::vector<editor::diag::NormalsOct16Part> parts;
+        ExpansionBudget storage{ExpansionBudget::remainingBytes()};
         if (!r.readTag("DNRM") || !r.readU32(totalNormals) || !r.readU32(cornerCount) ||
             !r.readU32(reqCount) || !r.readU32(partCount) ||
-            partCount > 65536u) {
-            setLastError("Malformed DNRM header");
+            !r.words(cornerCount, meshIndices) || !r.words(reqCount, reqCorners) ||
+            partCount > (r.len - r.pos) / (3 * sizeof(u32)) || !storage.reserve(parts, partCount)) {
+            setLastError("Malformed DNRM header or insufficient storage");
             return 0u;
         }
-        const u64 hdrNeed = static_cast<u64>(cornerCount) * 4ull + static_cast<u64>(reqCount) * 4ull;
-        if (hdrNeed > static_cast<u64>(r.len - r.pos)) {
-            setLastError("Malformed DNRM header");
-            return 0u;
-        }
-        std::vector<u32> meshIndices(cornerCount);
-        if (cornerCount > 0u) {
-            std::memcpy(meshIndices.data(), r.ptr + r.pos, static_cast<size_t>(cornerCount) * 4u);
-            r.pos += static_cast<size_t>(cornerCount) * 4u;
-        }
-        std::vector<u32> reqCorners(reqCount);
-        if (reqCount > 0u) {
-            std::memcpy(reqCorners.data(), r.ptr + r.pos, static_cast<size_t>(reqCount) * 4u);
-            r.pos += static_cast<size_t>(reqCount) * 4u;
-        }
-        std::vector<std::vector<u32>> partRenderIdx(partCount), partNormRecs(partCount);
-        std::vector<editor::diag::NormalsOct16Part> parts(partCount);
-        for (u32 pi = 0u; pi < partCount; ++pi) {
-            u32 cStart = 0u, cCount = 0u, nCount = 0u;
-            if (!r.readU32(cStart) || !r.readU32(cCount) || !r.readU32(nCount)) {
+        for (u32 pi = 0; pi < partCount; ++pi) {
+            auto& part = parts.emplace_back();
+            if (!r.readU32(part.cornerStart) || !r.readU32(part.cornerCount) || !r.readU32(part.normalCount) ||
+                !r.words(part.cornerCount, part.renderIndices) || !r.words(u64(part.normalCount) * 2, part.normalRecords)) {
                 setLastError("Malformed DNRM part");
                 return 0u;
             }
-            const u64 partNeed = static_cast<u64>(cCount) * 4ull + static_cast<u64>(nCount) * 8ull;
-            if (partNeed > static_cast<u64>(r.len - r.pos)) {
-                setLastError("Malformed DNRM part");
-                return 0u;
-            }
-            partRenderIdx[pi].resize(cCount);
-            if (cCount > 0u) {
-                std::memcpy(partRenderIdx[pi].data(), r.ptr + r.pos, static_cast<size_t>(cCount) * 4u);
-                r.pos += static_cast<size_t>(cCount) * 4u;
-            }
-            partNormRecs[pi].resize(static_cast<size_t>(nCount) * 2u);
-            if (nCount > 0u) {
-                std::memcpy(partNormRecs[pi].data(), r.ptr + r.pos, static_cast<size_t>(nCount) * 8u);
-                r.pos += static_cast<size_t>(nCount) * 8u;
-            }
-            parts[pi] = {cStart, cCount, nCount, partRenderIdx[pi], partNormRecs[pi]};
         }
         if (r.pos != r.len) {
             setLastError("Trailing bytes in DNRM");
@@ -614,6 +378,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_diagnostics_view_v1(const uint8_t* ptr, ui
         editor::diag::NormalsAuditReport rep{};
         std::string err;
         const auto st = editor::diag::evaluateNormalsOct16(totalNormals, meshIndices, parts, reqCorners, rep, err);
+        if (!ExpansionBudget{ExpansionBudget::remainingBytes()}.reserve(w.out, 36 + u64(rep.samples.size()) * 20 + err.size())) {
+            setLastError("Insufficient storage for DNRO");
+            return 0u;
+        }
         w.tag("DNRO");
         w.u32v(static_cast<u32>(st));
         w.u32v(rep.records);
@@ -652,46 +420,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_diagnostics_view_v1(const uint8_t* ptr, ui
         w.u32v(s.count);
         w.u32v(s.nonBackgroundPixels);
         w.f64v(s.meanLuma);
-        return storeBytesResult(std::move(w.out));
-    }
-
-    if (std::memcmp(ptr, "VWIN", 4u) == 0) {
-        u32 action = 0u, index = 0u, flags = 0u;
-        if (!r.readTag("VWIN") || !r.readU32(action) || !r.readU32(index) || !r.readU32(flags) || r.pos != r.len) {
-            setLastError("Malformed VWIN packet");
-            return 0u;
-        }
-        editor::view::ViewStatus st = editor::view::ViewStatus::Ok;
-        u32 outPrimary = gViewWindows.activeIndex();
-        u32 outSlot = 0u;
-        std::string err;
-        switch (action) {
-        case 0u: gViewWindows.reset(); outPrimary = gViewWindows.activeIndex(); break;
-        case 1u: st = gViewWindows.open(static_cast<u8>(index > 255u ? 255u : index), (flags & 1u) != 0u, outPrimary, outSlot, err); break;
-        case 2u: st = gViewWindows.focus(index, err); outPrimary = gViewWindows.activeIndex(); break;
-        case 3u: st = gViewWindows.close(index, (flags & 1u) != 0u, outPrimary, err); break;
-        case 4u: st = gViewWindows.setLayout(index, (flags & 1u) != 0u, err); outPrimary = gViewWindows.activeIndex(); break;
-        case 5u: st = gViewWindows.setLifecycle(index, (flags & 1u) != 0u, (flags & 2u) != 0u, err); break;
-        case 6u: outPrimary = gViewWindows.activeIndex(); break;
-        default:
-            setLastError("Unsupported VWIN action");
-            return 0u;
-        }
-        const auto& rows = gViewWindows.entries();
-        w.tag("VWOU");
-        w.u32v(static_cast<u32>(st));
-        w.u32v(outPrimary);
-        w.u32v(outSlot);
-        w.u32v(static_cast<u32>(rows.size()));
-        for (const auto& e : rows) {
-            w.u32v(e.index);
-            w.u32v(e.slot);
-            w.u8v(e.kind);
-            w.u8v((e.single ? 1u : 0u) | (e.ready ? 2u : 0u) | (e.closing ? 4u : 0u) | (e.detached ? 8u : 0u));
-            w.u8v(0u);
-            w.u8v(0u);
-        }
-        w.str(err);
         return storeBytesResult(std::move(w.out));
     }
 

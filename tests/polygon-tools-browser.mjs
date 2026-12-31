@@ -64,8 +64,11 @@ function seam(g,a,b,tolerance=.001){
   const seen=new Set([start]);for(const v of seen)for(const w of neighbours.get(v)||[])seen.add(w);
   return seen.has(end);
 }
+const filter=isMainModule(import.meta.url)&&!process.argv[2]?.startsWith('-')?process.argv[2]:null;
+let exercised=0;
 async function test(name,fn){
-  if(process.argv[2]&&!name.includes(process.argv[2]))return;
+  if(filter&&!name.includes(filter))return;
+  exercised++;
   try{const start=performance.now();await fn();console.log('PASS '+name+' ('+Math.round(performance.now()-start)+' ms)');}
   catch(error){console.error('FAIL '+name+' '+error.message);failures.push(name);}
 }
@@ -221,6 +224,29 @@ try{
         await page.keyboard.press('Enter');await call('edit.history',{action:'undo'});assert.deepEqual(await geometry(n.hash),quad);
       });
     }
+
+    await test(storage+' Line Cut uses matching button release',async()=>{
+      const n=await fixture(quad,'polygon',storage),a=await project(n.hash,[-30,10,0]),b=await project(n.hash,[33,22,0]);
+      const control=page.locator('[aria-label="Line cut visible only"]');
+      await choose(a,'Line Cut');
+      await page.locator('#btnSnap').hover();await page.mouse.down();
+      assert.equal(await control.count(),1);
+      await page.mouse.move(...a);await page.mouse.up();
+      assert.equal(await control.count(),1);
+      await page.mouse.click(...a);
+      await page.mouse.move(...b);await page.mouse.down();
+      await page.evaluate(()=>new Promise(ok=>requestAnimationFrame(()=>requestAnimationFrame(ok))));
+      assert.deepEqual(await geometry(n.hash),quad);
+      await page.keyboard.press('Escape');await page.mouse.up();
+      assert.deepEqual(await geometry(n.hash),quad);
+      await choose(a,'Line Cut');await page.mouse.click(...a);await page.mouse.click(...b);
+      await page.mouse.down({button:'right'});
+      await page.evaluate(()=>new Promise(ok=>requestAnimationFrame(()=>requestAnimationFrame(ok))));
+      assert.equal(await control.count(),1);
+      await page.mouse.up({button:'right'});await state();
+      assert.equal(await control.count(),0);assert.equal(await page.locator('#menu').isHidden(),true);
+      await call('edit.history',{action:'undo'});assert.deepEqual(await geometry(n.hash),quad);
+    });
     await test(storage+' Line Cut continuous strokes and background',async()=>{
       const n=await fixture(quad,'polygon',storage),a=[-45,30,0],bend=[-13,8,0],b=[33,22,0];
       await call('scene.select',{ids:[n.hash],mode:'polygon',components:[0]});
@@ -423,6 +449,7 @@ try{
       assert.equal(await page.evaluate(()=>timelineFrame),25);assert.deepEqual(current.view.frame,before.frame);assert.deepEqual(current.view.camera,before.camera);
     }
   });
+  assert.ok(exercised,'No polygon gestures matched '+filter);
   assert.deepEqual(await page.evaluate(()=>gestureGPUErrors),[]);assert.deepEqual(errors,[]);assert.deepEqual(failures,[]);
 }finally{await app.close();}
     return finalizeCapturedScript("polygonToolGestures", _logs, _exitCode);
@@ -470,14 +497,35 @@ finally{report.indexSHA256=createHash('sha256').update(await readFile(new URL('.
 }
 
 // October25 polygons
-  // Resolve and inspect the current menu button in one browser task. A menu may
-// rebuild between separate selector-resolution and ElementHandle.evaluate calls.
-export async function readMenuOutline(page){
- return page.evaluate(()=>{
-  const button=document.querySelector('#menu button');
-  if(!button)return {present:false,isConnected:false,stillFirstMenuButton:false,className:null,text:null,focus:false,focusVisible:false,outlineStyle:null,outline:null,outlineWidth:null,outlineColor:null,ownerDocumentURL:null};
-  const style=getComputedStyle(button);
-  return {present:true,isConnected:button.isConnected,stillFirstMenuButton:button===document.querySelector('#menu button'),className:button.className,text:button.textContent,focus:button.matches(':focus'),focusVisible:button.matches(':focus-visible'),outlineStyle:style.outlineStyle,outline:style.outline,outlineWidth:style.outlineWidth,outlineColor:style.outlineColor,ownerDocumentURL:button.ownerDocument.URL};
+// The DOM buttons only handle input. Read the painted rows in the same
+// animation frame as the shared WebGPU menu submission.
+async function readMenuRows(page){
+ return page.evaluate(async()=>{
+  const root=document.getElementById('menu'),canvas=root.querySelector('canvas');
+  const buttons=[...root.querySelectorAll('button')].slice(0,2);
+  if(!canvas||buttons.length!==2)return [];
+  root.dispatchEvent(new Event('scroll'));
+  await new Promise(resolve=>FrameUI.queue(resolve));
+  const bounds=canvas.getBoundingClientRect(),copy=document.createElement('canvas');
+  copy.width=canvas.width;copy.height=canvas.height;
+  const ctx=copy.getContext('2d',{willReadFrequently:true});
+  ctx.drawImage(canvas,0,0);
+  const {data}=ctx.getImageData(0,0,copy.width,copy.height);
+  const sx=copy.width/bounds.width,sy=copy.height/bounds.height;
+  return buttons.map(button=>{
+   const r=button.getBoundingClientRect(),x=Math.round(5*sx);
+   const y0=Math.round((r.top-bounds.top)*sy),y1=Math.round((r.bottom-bounds.top)*sy);
+   const i=(Math.floor((y0+y1)/2)*copy.width+x)*4;
+   let blue=false;
+   for(let y=y0;y<y1;y++)for(let x=0;x<copy.width;x++){
+    if(x>1&&x<copy.width-2&&y>y0+1&&y<y1-2)continue;
+    const k=(y*copy.width+x)*4;
+    if(data[k]===143&&data[k+1]===184&&data[k+2]===255&&data[k+3])blue=true;
+   }
+   return {text:button.textContent,focused:button.matches(':focus'),keyboard:button.matches(':focus-visible'),
+    transparent:getComputedStyle(button).opacity==='0',hovered:button.matches(':hover'),
+    color:Array.from(data.subarray(i,i+4)).join(','),blue};
+  });
  });
 }
 export async function polygonFeedbackChecks(page){
@@ -490,7 +538,20 @@ export async function polygonFeedbackChecks(page){
   await plane(70);await call('view.set',{focus:a.hash,shading:'wireframe'});let rect=await page.locator('#frame-engine-canvas').boundingBox(),box=[rect.x+2,rect.y+2,rect.x+rect.width-2,rect.y+rect.height-2];
   for(const [mode,count]of [['vertex',4],['edge',5],['polygon',2]]){await call('scene.select',{ids:[a.hash],mode});let r=await measure(mode+' active-owner marquee',1200,()=>call('selection.rectangle',{rect:box}));check(mode+' marquee stays inside the active mesh',r.counts.reduce((s,n)=>s+n,0)===count&&r.rectangle.candidateObjects===1,r);await measure(mode+' inversion',800,()=>call('selection.invert'));check(mode+' invert can empty the component selection while retaining its owner',(await state()).selection.objects.includes(a.hash)&&(await state()).selection.counts.every(v=>!v),(await state()).selection);await call('selection.invert');check(mode+' invert can restore all components',(await state()).selection.counts.reduce((s,n)=>s+n,0)===count,(await state()).selection);}
   await call('scene.select',{ids:[a.hash],mode:'vertex',components:[]});let at=await project(a.hash,[-60,10,0]);for(let i=0;i<2;i++){await page.mouse.click(...at);await state();check('Repeated surface click retains vertex-mode owner '+i,(await state()).objects.find(o=>o.hash===a.hash)?.selected,(await state()).selection);}
-  await call('scene.select',{ids:[a.hash],mode:'vertex',components:[0]});await page.mouse.move(150,150);await page.keyboard.press('KeyI');await state();check('Physical I inverts the active mesh vertex selection',(await state()).selection.counts.reduce((s,n)=>s+n,0)===3,(await state()).selection);await menu(await project(a.hash,[-60,10,0]));check('Vertex context menu offers Invert Selection (I)',await page.getByRole('menuitem',{name:'Invert Selection (I)',exact:true}).isVisible());const menuOutline=await readMenuOutline(page);check('Context menu focus has no blue outline',menuOutline.present&&menuOutline.isConnected&&menuOutline.stillFirstMenuButton&&menuOutline.outlineStyle==='none',menuOutline);await page.keyboard.press('Escape');
+  await call('scene.select',{ids:[a.hash],mode:'vertex',components:[0]});await page.mouse.move(150,150);await page.keyboard.press('KeyI');await state();check('Physical I inverts the active mesh vertex selection',(await state()).selection.counts.reduce((s,n)=>s+n,0)===3,(await state()).selection);await menu(await project(a.hash,[-60,10,0]));check('Vertex context menu offers Invert Selection (I)',await page.getByRole('menuitem',{name:'Invert Selection (I)',exact:true}).isVisible());
+  const second=page.locator('#menu button').nth(1);
+  await second.hover();
+  const pointerRows=await readMenuRows(page),active='58,58,58,255',idle='38,38,38,255';
+  check('Pointer focus uses the painted menu row without a blue DOM outline',
+   pointerRows.length===2&&pointerRows[0].focused&&pointerRows[1].hovered&&pointerRows[1].color===active&&
+   pointerRows.every(r=>r.transparent&&!r.blue),pointerRows);
+  await page.mouse.move(1,1);
+  await page.keyboard.press('Tab');
+  const keyboardRows=await readMenuRows(page);
+  check('Tab moves visible keyboard focus between WebGPU menu rows',
+   keyboardRows.length===2&&keyboardRows[0].color===idle&&keyboardRows[1].keyboard&&keyboardRows[1].color===active&&
+   keyboardRows.every(r=>r.transparent&&!r.blue),keyboardRows);
+  await page.keyboard.press('Escape');
   await clear();a=await call('scene.create',{type:'car'});await call('view.set',{index:0,mode:'vertex',focus:a.hash});await call('diagnostics.frame',{frames:2});check('Parametric Car has no editable vertex markers',(await state()).stats.vertexDisplay.vertices===0,(await state()).stats);let rejected=false;try{await call('scene.select',{ids:[a.hash],mode:'vertex',components:[0]});}catch{rejected=true;}check('Explicit component IDs on parametric Car reject before mutation',rejected);for(const mode of ['vertex','edge','polygon']){await call('scene.select',{ids:[a.hash],mode});rect=await page.locator('#frame-engine-canvas').boundingBox();const r=await call('selection.rectangle',{rect:[rect.x+2,rect.y+2,rect.x+rect.width-2,rect.y+rect.height-2]});check('Parametric '+mode+' marquee stays empty',r.counts.every(n=>!n),r);}
   const stockTag=(await state()).objects.find(o=>o.hash===a.hash).tags.find(t=>t.mask);await page.evaluate(([hash,mask])=>frameEngine.restorePolygonSelection(hash,mask),[a.hash,stockTag.mask]);check('Material selection cannot edit a parametric Car',(await state()).selection.counts.every(v=>!v));a=await call('scene.convert',{id:a.hash});await call('scene.select',{ids:[a.hash],mode:'vertex'});await call('diagnostics.frame',{frames:1});check('Make Editable exposes Car vertices',(await state()).stats.vertexDisplay.vertices>0);
   await clear();a=await plane();await call('view.set',{focus:a.hash,mode:'polygon'});await call('scene.select',{ids:[a.hash],mode:'polygon'});at=await project(a.hash,[20,-20,0]);await call('selection.pick',{x:at[0],y:at[1]});const mat=await call('material.create',{name:'Selected red',params:{h:0,s:80,l:50}});await call('scene.select',{ids:[a.hash],mode:'polygon'});await call('selection.pick',{x:at[0],y:at[1]});await page.evaluate(async([hash,uid])=>{await frameAssignMaterial(nodes.find(n=>n.nativeHash===hash).id,materials.findIndex(m=>m.uid===uid));},[a.hash,mat.uid]);await state();let appearance=await call('diagnostics.appearance',{id:a.hash,faces:[0,1]});check('Material starts on exactly one polygon',appearance.materials.some(m=>m.material===mat.uid&&m.triangles===1),appearance);

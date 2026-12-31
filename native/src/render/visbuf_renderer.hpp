@@ -1,5 +1,7 @@
 #pragma once
 
+#include "editor/view_state.hpp"
+
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "geometry/canonical_mesh.hpp"
@@ -23,9 +25,6 @@ class Dx12SplinePatchGenerator;
 enum class ShadingMode : u32 {
     Solid          = 0,
     SolidWire      = 1,
-    Meshlets       = 2,
-    MotionVectors  = 3,
-    Curvature      = 4,
     Render         = 5,
     RenderWire     = 6,
     Wireframe      = 7,
@@ -35,8 +34,27 @@ enum class ShadingMode : u32 {
     Off            = 11, // Surface=Off,   Lines=Off (grid/axes/helpers only)
 };
 
-inline bool isRenderShadingMode(ShadingMode m) {
-    return m == ShadingMode::Render || m == ShadingMode::RenderWire || m == ShadingMode::RenderIsoparms;
+// DX12 values are part of the shader interface. Use HASH codes for all view decisions.
+inline constexpr std::array<ShadingMode, editor::view::kShadingCount> kShadingByHash{
+    ShadingMode::Solid, ShadingMode::Wireframe, ShadingMode::SolidWire, ShadingMode::IsoparmsOnly,
+    ShadingMode::SolidIsoparms, ShadingMode::Off, ShadingMode::Render, ShadingMode::RenderWire,
+    ShadingMode::RenderIsoparms
+};
+constexpr auto hashShading(ShadingMode mode) {
+    const auto it = std::find(kShadingByHash.begin(), kShadingByHash.end(), mode);
+    return static_cast<editor::view::ShadingHashCode>(it - kShadingByHash.begin());
+}
+constexpr ShadingMode rendererShading(editor::view::ShadingHashCode code) {
+    return kShadingByHash[static_cast<u8>(code)];
+}
+constexpr u8 shadingModeToSavedCode(ShadingMode mode) {
+    return editor::view::shadingHashToSaved(static_cast<u8>(hashShading(mode)));
+}
+constexpr ShadingMode savedCodeToShadingMode(u8 code) {
+    return kShadingByHash[editor::view::shadingSavedToHash(code)];
+}
+constexpr bool isRenderShadingMode(ShadingMode m) {
+    return editor::view::isRenderShading(hashShading(m));
 }
 
 struct PickResultCpu {
@@ -290,12 +308,7 @@ public:
     }
 
     // Read-only GPU mega-buffer accessors shared with DXR Path Tracer (zero vertex duplication!)
-    const gpu::GpuBuffer&    meshesBuf() const { return meshesBuf_; }
     const gpu::GpuBuffer&    verticesBuf() const { return verticesBuf_; }
-    const gpu::GpuBuffer&    meshletsBuf() const { return meshletsBuf_; }
-    const gpu::GpuBuffer&    meshletVertsBuf() const { return meshletVertsBuf_; }
-    const gpu::GpuBuffer&    meshletTrisBuf() const { return meshletTrisBuf_; }
-    const gpu::GpuBuffer&    meshMatTableBuf() const { return meshMatTableBuf_; }
     const gpu::GpuBuffer&    instancesBuf() const { return instancesBuf_; }
     const std::vector<u32>&  meshVertexBases() const { return meshVertexBases_; }
     u64                      meshUploadRevision() const { return meshUploadRevision_; }

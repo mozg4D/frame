@@ -37,7 +37,7 @@ async function sourceFiles(directory) {
 }
 
 export async function sourceIdentity({native = false, executable} = {}) {
-  const files = ['index.html', 'wasm/frame-core.wasm', 'tests/shared-contract-suite.mjs', 'tests/native-test-harness.mjs', 'tests/native-shared.mjs', 'tests/web-shared.mjs', 'tests/suite.js', 'tests/features-suite.js', 'tests/view-suite.js'];
+  const files = ['index.html', 'tests/shared-contract-suite.mjs', 'tests/native-test-harness.mjs', 'tests/native-shared.mjs', 'tests/web-shared.mjs', 'tests/suite.js', 'tests/features-suite.js', 'tests/view-suite.js'];
   if (native) files.push('native/tests/frame_core_bridge.cpp',
     ...(await sourceFiles(resolve(repoRoot, 'native/src'))).map(p => relative(repoRoot, p)));
   else files.push('tools/browser.mjs');

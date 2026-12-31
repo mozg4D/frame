@@ -1,4 +1,5 @@
 #include "editor/component_selection.hpp"
+#include "geometry/incident_rows.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -34,8 +35,6 @@ struct ResolvedSplineCompHash {
         return (static_cast<size_t>(c.kind) * 2654435761u) ^ static_cast<size_t>(c.index);
     }
 };
-
-constexpr u32 kMaxTopoCount = 1u << 26;
 
 inline u32 topoVertexCount(const SplineCageTopologyView& topo) noexcept {
     return topo.vertexCount ? topo.vertexCount : static_cast<u32>(topo.vertexIds.size());
@@ -428,15 +427,25 @@ bool invertMeshSelection(Mode mode,
                          std::span<const u32> currentIndices,
                          std::vector<u32>& outInverted) {
     outInverted.clear();
-    if (mode == Mode::Object || elementCount > kMaxTopoCount) return false;
-    std::vector<u8> present(elementCount, 0u);
+    if (mode == Mode::Object) return false;
+    ExpansionBudget budget{ExpansionBudget::remainingBytes()};
+    const size_t minimum = elementCount - std::min<size_t>(elementCount, currentIndices.size());
+    if (minimum > outInverted.max_size() ||
+        (minimum > outInverted.capacity() && u64(minimum) * sizeof(u32) > budget.remaining)) return false;
+    std::vector<u32> present;
+    const u64 words = (u64(elementCount) + 31u) / 32u;
+    if (!budget.reserve(present, words)) return false;
+    present.resize(static_cast<size_t>(words));
+    u32 missing = elementCount;
     for (u32 idx : currentIndices) {
-        if (idx < elementCount) present[idx] = 1u;
+        if (idx >= elementCount) continue;
+        u32& word = present[idx / 32u];
+        const u32 mask = 1u << (idx % 32u);
+        missing -= !(word & mask);
+        word |= mask;
     }
-    outInverted.reserve(elementCount);
-    for (u32 i = 0; i < elementCount; ++i) {
-        if (!present[i]) outInverted.push_back(i);
-    }
+    if (!budget.reserve(outInverted, missing)) return false;
+    visitMaskIndices<true>(present, elementCount, [&](u32 i) { outInverted.push_back(i); });
     return true;
 }
 
@@ -456,7 +465,7 @@ u32 resolveSplineSeedVertex(const SplineCageTopologyView& topo, const ResolvedSp
         if (comp.index < sCount && topo.segB[comp.index] < vCount) return topo.segB[comp.index];
         return kInvalidU32;
     case SplineTokenKind::Cell:
-        if (comp.index < topo.cellCount && topo.cellEdgeOffsets.size() >= static_cast<size_t>(topo.cellCount) + 1u) {
+        if (comp.index < topo.cellCount && topo.cellEdgeOffsets.size() > topo.cellCount) {
             const u32 b = topo.cellEdgeOffsets[comp.index];
             const u32 e = topo.cellEdgeOffsets[comp.index + 1u];
             if (b <= e && e <= topo.cellEdges.size()) {
@@ -473,71 +482,115 @@ u32 resolveSplineSeedVertex(const SplineCageTopologyView& topo, const ResolvedSp
     return kInvalidU32;
 }
 
+namespace {
+
+struct IncidentRows {
+    std::vector<size_t> offsets;
+    std::vector<u32> items;
+
+    template<u32 Width, class VertexAt>
+    bool build(u32 vertices, size_t count, VertexAt vertexAt, ExpansionBudget& budget) {
+        return buildIncidentRows<Width>(offsets, items, vertices, count, vertexAt,
+                                        [](u32 i, u32) { return i; }, budget);
+    }
+
+    std::span<const u32> operator[](u32 vertex) const {
+        return std::span<const u32>(items).subspan(offsets[vertex], offsets[vertex + 1] - offsets[vertex]);
+    }
+};
+
+struct Connected {
+    std::vector<u32> ids;
+    std::vector<u8> vertices, items;
+    size_t vertexHits = 0, itemHits = 0;
+    ExpansionBudget budget{ExpansionBudget::remainingBytes()};
+
+    template<u32 Width, class VertexAt>
+    bool visit(u32 count, size_t itemCount, VertexAt input, std::span<const u32> seeds) {
+        if (!count || itemCount > UINT32_MAX ||
+            std::none_of(seeds.begin(), seeds.end(), [=](u32 v) { return v < count; })) return false;
+
+        // A sparse packet can reference the entire u32 ID range. Bound scratch
+        // by the references actually supplied, including isolated seed vertices.
+        const u64 refs = u64(itemCount) * Width + seeds.size();
+        if (refs < count) {
+            if (!budget.reserve(ids, refs)) return false;
+            for (u32 i = 0; i < itemCount; ++i) {
+                for (u32 c = 0; c < Width; ++c) {
+                    const u32 v = input(i, c);
+                    if (v < count) ids.push_back(v);
+                }
+            }
+            for (u32 v : seeds) if (v < count) ids.push_back(v);
+            std::sort(ids.begin(), ids.end());
+            ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        }
+        const u32 n = ids.empty() ? count : static_cast<u32>(ids.size());
+        auto row = [&](u32 v) {
+            return ids.empty() || v >= count ? v :
+                static_cast<u32>(std::lower_bound(ids.begin(), ids.end(), v) - ids.begin());
+        };
+        auto corner = [&](u32 i, u32 c) { return row(input(i, c)); };
+        if (!budget.reserve(vertices, n) || !budget.reserve(items, itemCount)) return false;
+        vertices.resize(n);
+        items.resize(itemCount);
+        auto scratch = budget;
+        IncidentRows incident;
+        std::vector<u32> queue;
+        if (!scratch.reserve(queue, n) || !incident.build<Width>(n, itemCount, corner, scratch)) return false;
+        auto enqueue = [&](u32 v) {
+            if (v >= n || vertices[v]) return;
+            vertices[v] = 1u;
+            queue.push_back(v);
+        };
+        for (u32 seed : seeds) enqueue(row(seed));
+        for (size_t pos = 0; pos < queue.size(); ++pos) {
+            for (u32 i : incident[queue[pos]]) {
+                if (items[i]) continue;
+                items[i] = 1u;
+                ++itemHits;
+                for (u32 c = 0; c < Width; ++c) enqueue(corner(i, c));
+            }
+        }
+        vertexHits = queue.size();
+        return true;
+    }
+
+    bool collect(std::vector<u32>& out, bool byVertex) {
+        if (!budget.reserve(out, byVertex ? vertexHits : itemHits)) return false;
+        const auto& marks = byVertex ? vertices : items;
+        for (u32 i = 0; i < marks.size(); ++i) {
+            if (marks[i]) out.push_back(byVertex && !ids.empty() ? ids[i] : i);
+        }
+        return true;
+    }
+};
+
+} // namespace
+
 bool traverseSplineConnected(Mode mode,
                              const SplineCageTopologyView& topo,
                              std::span<const u32> seedVertices,
                              std::vector<u32>& outItems) {
     outItems.clear();
     if (mode == Mode::Object) return false;
-    const u32 vCount = topoVertexCount(topo);
-    const u32 sCount = static_cast<u32>(std::min(topo.segA.size(), topo.segB.size()));
-    if (vCount == 0u || vCount > kMaxTopoCount || sCount > kMaxTopoCount || seedVertices.empty()) return false;
-
-    // Flat CSR vertex -> incident segments
-    std::vector<u32> degree(vCount, 0u);
-    for (u32 si = 0; si < sCount; ++si) {
-        if (topo.segA[si] < vCount) ++degree[topo.segA[si]];
-        if (topo.segB[si] < vCount) ++degree[topo.segB[si]];
-    }
-    std::vector<u32> offsets(static_cast<size_t>(vCount) + 1u, 0u);
-    for (u32 vi = 0; vi < vCount; ++vi) offsets[vi + 1u] = offsets[vi] + degree[vi];
-    std::vector<u32> adj(offsets[vCount], 0u);
-    std::vector<u32> cursor = offsets;
-    for (u32 si = 0; si < sCount; ++si) {
-        if (topo.segA[si] < vCount) adj[cursor[topo.segA[si]]++] = si;
-        if (topo.segB[si] < vCount) adj[cursor[topo.segB[si]]++] = si;
-    }
-
-    std::vector<u8> visV(vCount, 0u);
-    std::vector<u8> visS(sCount, 0u);
-    std::vector<u32> q;
-    q.reserve(vCount);
-    for (u32 sv : seedVertices) {
-        if (sv < vCount && !visV[sv]) {
-            visV[sv] = 1u;
-            q.push_back(sv);
-        }
-    }
-    if (q.empty()) return false;
-
-    for (size_t qi = 0; qi < q.size(); ++qi) {
-        const u32 v = q[qi];
-        for (u32 k = offsets[v]; k < offsets[v + 1u]; ++k) {
-            const u32 si = adj[k];
-            visS[si] = 1u;
-            const u32 a = topo.segA[si];
-            const u32 b = topo.segB[si];
-            if (a < vCount && !visV[a]) { visV[a] = 1u; q.push_back(a); }
-            if (b < vCount && !visV[b]) { visV[b] = 1u; q.push_back(b); }
-        }
-    }
-
-    if (mode == Mode::Vertex) {
-        for (u32 vi = 0; vi < vCount; ++vi) if (visV[vi]) outItems.push_back(vi);
-    } else if (mode == Mode::Edge) {
-        for (u32 si = 0; si < sCount; ++si) if (visS[si]) outItems.push_back(si);
-    } else if (mode == Mode::Polygon) {
-        if (topo.cellEdgeOffsets.size() >= static_cast<size_t>(topo.cellCount) + 1u) {
-            for (u32 ci = 0; ci < topo.cellCount; ++ci) {
-                const u32 b = topo.cellEdgeOffsets[ci];
-                const u32 e = topo.cellEdgeOffsets[ci + 1u];
-                if (b > e || e > topo.cellEdges.size()) continue;
-                for (u32 i = b; i < e; ++i) {
-                    const u32 si = topo.cellEdges[i];
-                    if (si < sCount && visS[si]) {
-                        outItems.push_back(ci);
-                        break;
-                    }
+    const size_t sCount = std::min(topo.segA.size(), topo.segB.size());
+    auto corner = [&](u32 i, u32 c) { return c ? topo.segB[i] : topo.segA[i]; };
+    Connected result;
+    if (!result.visit<2>(topoVertexCount(topo), sCount, corner, seedVertices)) return false;
+    if (mode == Mode::Vertex || mode == Mode::Edge) {
+        if (!result.collect(outItems, mode == Mode::Vertex)) return false;
+    } else if (mode == Mode::Polygon && topo.cellEdgeOffsets.size() > topo.cellCount) {
+        if (!result.budget.reserve(outItems, topo.cellCount)) return false;
+        for (u32 ci = 0; ci < topo.cellCount; ++ci) {
+            const u32 b = topo.cellEdgeOffsets[ci];
+            const u32 e = topo.cellEdgeOffsets[ci + 1u];
+            if (b > e || e > topo.cellEdges.size()) continue;
+            for (u32 i = b; i < e; ++i) {
+                const u32 si = topo.cellEdges[i];
+                if (si < sCount && result.items[si]) {
+                    outItems.push_back(ci);
+                    break;
                 }
             }
         }
@@ -555,76 +608,22 @@ bool traverseMeshConnected(Mode mode,
     if (outVerts) outVerts->clear();
     if (outEdges) outEdges->clear();
     if (outFaces) outFaces->clear();
-    if (mode == Mode::Object || vertexCount == 0u || vertexCount > kMaxTopoCount || seedLogicalVerts.empty()) return false;
-    const u32 triCount = static_cast<u32>(logicalTriIndices.size() / 3u);
-    if (triCount > kMaxTopoCount) return false;
-
-    // CSR vertex -> incident triangles
-    std::vector<u32> degree(vertexCount, 0u);
-    for (u32 fi = 0; fi < triCount; ++fi) {
-        for (u32 c = 0; c < 3u; ++c) {
-            const u32 v = logicalTriIndices[static_cast<size_t>(fi) * 3u + c];
-            if (v < vertexCount) ++degree[v];
-        }
-    }
-    std::vector<u32> offsets(static_cast<size_t>(vertexCount) + 1u, 0u);
-    for (u32 vi = 0; vi < vertexCount; ++vi) offsets[vi + 1u] = offsets[vi] + degree[vi];
-    std::vector<u32> vertTris(offsets[vertexCount], 0u);
-    std::vector<u32> cursor = offsets;
-    for (u32 fi = 0; fi < triCount; ++fi) {
-        for (u32 c = 0; c < 3u; ++c) {
-            const u32 v = logicalTriIndices[static_cast<size_t>(fi) * 3u + c];
-            if (v < vertexCount) vertTris[cursor[v]++] = fi;
-        }
-    }
-
-    std::vector<u8> visV(vertexCount, 0u);
-    std::vector<u8> visF(triCount, 0u);
-    std::vector<u32> q;
-    q.reserve(vertexCount);
-    for (u32 sv : seedLogicalVerts) {
-        if (sv < vertexCount && !visV[sv]) {
-            visV[sv] = 1u;
-            q.push_back(sv);
-        }
-    }
-    if (q.empty()) return false;
-
-    for (size_t qi = 0; qi < q.size(); ++qi) {
-        const u32 v = q[qi];
-        for (u32 k = offsets[v]; k < offsets[v + 1u]; ++k) {
-            const u32 fi = vertTris[k];
-            if (visF[fi]) continue;
-            visF[fi] = 1u;
-            for (u32 c = 0; c < 3u; ++c) {
-                const u32 nv = logicalTriIndices[static_cast<size_t>(fi) * 3u + c];
-                if (nv < vertexCount && !visV[nv]) {
-                    visV[nv] = 1u;
-                    q.push_back(nv);
-                }
-            }
-        }
-    }
-
-    bool any = false;
-    if (outVerts) {
-        for (u32 vi = 0; vi < vertexCount; ++vi) if (visV[vi]) outVerts->push_back(vi);
-        if (mode == Mode::Vertex) any = !outVerts->empty();
-    }
-    if (outFaces) {
-        for (u32 fi = 0; fi < triCount; ++fi) if (visF[fi]) outFaces->push_back(fi);
-        if (mode == Mode::Polygon) any = !outFaces->empty();
+    if (mode == Mode::Object) return false;
+    const size_t triCount = logicalTriIndices.size() / 3u;
+    auto corner = [&](u32 i, u32 c) { return logicalTriIndices[size_t(i) * 3u + c]; };
+    Connected result;
+    if (!result.visit<3>(vertexCount, triCount, corner, seedLogicalVerts)) return false;
+    if (outEdges && !result.budget.reserve(*outEdges, u64(result.itemHits) * 3)) return false;
+    if (outVerts && !result.collect(*outVerts, true)) return false;
+    if (outFaces && !result.collect(*outFaces, false)) {
+        if (outVerts) outVerts->clear();
+        return false;
     }
     if (outEdges) {
         for (u32 fi = 0; fi < triCount; ++fi) {
-            if (!visF[fi]) continue;
-            const u32 v[3] = {
-                logicalTriIndices[static_cast<size_t>(fi) * 3u + 0u],
-                logicalTriIndices[static_cast<size_t>(fi) * 3u + 1u],
-                logicalTriIndices[static_cast<size_t>(fi) * 3u + 2u],
-            };
+            if (!result.items[fi]) continue;
             for (u32 e = 0; e < 3u; ++e) {
-                const u32 a = v[e], b = v[(e + 1u) % 3u];
+                const u32 a = corner(fi, e), b = corner(fi, (e + 1u) % 3u);
                 if (a < vertexCount && b < vertexCount && a != b) {
                     outEdges->push_back({std::min(a, b), std::max(a, b)});
                 }
@@ -634,9 +633,8 @@ bool traverseMeshConnected(Mode mode,
             return l.a != r.a ? l.a < r.a : l.b < r.b;
         });
         outEdges->erase(std::unique(outEdges->begin(), outEdges->end()), outEdges->end());
-        if (mode == Mode::Edge) any = !outEdges->empty();
     }
-    return any || !q.empty();
+    return true;
 }
 
 bool walkSplineLoop(u32 vertexCount,
@@ -650,25 +648,16 @@ bool walkSplineLoop(u32 vertexCount,
                     std::vector<u32>& outVerts) {
     outSegs.clear();
     outVerts.clear();
-    const u32 sCount = static_cast<u32>(std::min({segA.size(), segB.size(), ha.size(), hb.size()}));
-    if (vertexCount == 0u || vertexCount > kMaxTopoCount || sCount > kMaxTopoCount ||
-        vertexPos.size() < vertexCount || seedSeg >= sCount) return false;
-    if (segA[seedSeg] >= vertexCount || segB[seedSeg] >= vertexCount) return false;
+    const size_t sCount = std::min({segA.size(), segB.size(), ha.size(), hb.size()});
+    if (vertexPos.size() < vertexCount || seedSeg >= sCount || sCount > UINT32_MAX ||
+        segA[seedSeg] >= vertexCount || segB[seedSeg] >= vertexCount) return false;
 
-    // Flat CSR star adjacency preserving segment encounter order
-    std::vector<u32> degree(vertexCount, 0u);
-    for (u32 si = 0; si < sCount; ++si) {
-        if (segA[si] < vertexCount) ++degree[segA[si]];
-        if (segB[si] < vertexCount) ++degree[segB[si]];
-    }
-    std::vector<u32> offsets(static_cast<size_t>(vertexCount) + 1u, 0u);
-    for (u32 vi = 0; vi < vertexCount; ++vi) offsets[vi + 1u] = offsets[vi] + degree[vi];
-    std::vector<u32> star(offsets[vertexCount], 0u);
-    std::vector<u32> cursor = offsets;
-    for (u32 si = 0; si < sCount; ++si) {
-        if (segA[si] < vertexCount) star[cursor[segA[si]]++] = si;
-        if (segB[si] < vertexCount) star[cursor[segB[si]]++] = si;
-    }
+    ExpansionBudget budget{ExpansionBudget::remainingBytes()};
+    IncidentRows star;
+    auto corner = [&](u32 i, u32 c) { return c ? segB[i] : segA[i]; };
+    if (!budget.take(u64(vertexCount) + sCount) || !star.build<2>(vertexCount, sCount, corner, budget) ||
+        !budget.reserve(outSegs, sCount) ||
+        !budget.reserve(outVerts, std::min<u64>(vertexCount, u64(sCount) + 1))) return false;
 
     auto outgoing = [&](u32 si, u32 v) -> Vec3d {
         const bool isA = (segA[si] == v);
@@ -690,11 +679,10 @@ bool walkSplineLoop(u32 vertexCount,
         while (vertex < vertexCount) {
             const Vec3d a = outgoing(edge, vertex);
             const f64 lenA = std::hypot(std::hypot(a.x, a.y), a.z);
-            u32 candCount = 0u;
+            size_t candCount = 0u;
             u32 bestSeg   = kInvalidU32;
             f64 bestScore = std::numeric_limits<f64>::infinity();
-            for (u32 k = offsets[vertex]; k < offsets[vertex + 1u]; ++k) {
-                const u32 nb = star[k];
+            for (u32 nb : star[vertex]) {
                 if (nb == edge) continue;
                 ++candCount;
                 const Vec3d b = outgoing(nb, vertex);
@@ -980,7 +968,7 @@ void filterSplineMarquee(Mode mode,
 
     // Polygon (SplinePatch cell) marquee: hit if any loop edge of the cell intersects the rect,
     // or if the rect center lies inside the projected boundary polygon of the cell!
-    if (mode == Mode::Polygon && topo.cellEdgeOffsets.size() >= static_cast<size_t>(topo.cellCount) + 1u) {
+    if (mode == Mode::Polygon && topo.cellEdgeOffsets.size() > topo.cellCount) {
         for (u32 ci = 0; ci < topo.cellCount; ++ci) {
             const u32 b = topo.cellEdgeOffsets[ci];
             const u32 e = topo.cellEdgeOffsets[ci + 1u];

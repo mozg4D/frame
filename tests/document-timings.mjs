@@ -68,7 +68,7 @@ async function replay(call) {
 }
 // Time reads of one stable hierarchy. Include transport in each sample,
 // with setup, warmup and verification outside the timed call.
-async function prepareNested(call,checkGroups,checkTarget){
+async function prepareNested(call){
   const isTarget=i=>branches&&i%2===1;
   await call('scene.new');
   const ids=[];
@@ -92,10 +92,8 @@ async function prepareNested(call,checkGroups,checkTarget){
       assert.equal(o.parent,ids[i-1]??null);
       assert.equal(o.worldMatrix[12],42.25);
       assert.equal(o.type,isTarget(i)?'target':'group');
-      if(isTarget(i)?checkTarget:checkGroups){
-        assert.deepEqual(o.sources,isTarget(i+1)?[]:ids.slice(i+1,i+2));
-        assert.deepEqual(o.bounds.center,[42.25,0,0]);
-      }
+      assert.deepEqual(o.sources,isTarget(i+1)?[]:ids.slice(i+1,i+2));
+      assert.deepEqual(o.bounds.center,[42.25,0,0]);
     }
     return {durations:{'inspect.nested':elapsed},sizes:{'inspect.nested':{
       request:bytes(['scene.inspect',{}]),reply:bytes(state)}},
@@ -103,9 +101,7 @@ async function prepareNested(call,checkGroups,checkTarget){
   };
 }
 
-// Recreate the same hierarchy for each sample. The original f0c7990 web
-// editor doubles B's translation on the second Redo of one wrap. Time only
-// the two history calls. The correctness fixture exercises repeated replay.
+// Time Undo and Redo on a fresh hierarchy for every sample.
 async function replayHistory(call,verify){
   await call('scene.new');
   const create=async name=>(await call('scene.create',{type:'group',name})).hash;
@@ -152,8 +148,7 @@ async function replayHistory(call,verify){
   return {durations,sizes,fixture};
 }
 
-// Measure a wrap and its inverse under a large translation. Retain the
-// previous builds' rounded coordinates in the report for comparison.
+// Measure a wrap and its inverse under a large translation.
 async function replayPrecision(call,verify){
   await call('scene.new');
   const create=async(name,parent)=>(await call('scene.create',{type:'group',name,...parent&&{parent}})).hash;
@@ -174,7 +169,6 @@ async function replayPrecision(call,verify){
   assert.equal(grouped.objects.length,4);
   assert.equal(wrap.parent,p);
   assert.deepEqual(grouped.selection.objects,[wrap.hash]);
-  // The original desktop supports only the selection form.
   const lifted=await time('scene.ungroup',{});
   assert.equal(lifted.objects.length,3);
   const locals=(state,parent)=>[a,b].map(id=>{
@@ -195,9 +189,8 @@ async function replayPrecision(call,verify){
 }
 
 // Each repeat starts at the same root link and replaces the Redo branch.
-// Keep inspection and status reads outside the timed round trips. The
-// original PWA predates status. Its history cost is intentionally absent.
-async function prepareParent(call,modern){
+// Keep inspection and status reads outside the timed round trips.
+async function prepareParent(call){
   await call('scene.new');
   const create=async name=>(await call('scene.create',{type:'group',name})).hash;
   const id=await create('A'),parent=await create('B');
@@ -205,7 +198,7 @@ async function prepareParent(call,modern){
   await call('transform.set',{ids:[parent],coordinates:'world',channel:'position',axis:0,value:42.25});
   await call('scene.select',{ids:[]});
   const history=action=>call('edit.history',{action});
-  if(modern)await history('clear');
+  await history('clear');
   const check=async attached=>{
     const s=await call('scene.inspect'),a=s.objects.find(o=>o.hash===id);
     assert.equal(s.objects.length,34);
@@ -221,11 +214,9 @@ async function prepareParent(call,modern){
       const result=await call(name,args);
       durations[key]=ms(performance.now()-start);
       sizes[key]={request:bytes([name,args]),reply:bytes(result)};
-      if(modern){
-        const h=await history('status');
-        assert.deepEqual([h.undoDepth,h.redoDepth],attached?[1,0]:[0,1]);
-        retained.push(h.historyBytes);
-      }
+      const h=await history('status');
+      assert.deepEqual([h.undoDepth,h.redoDepth],attached?[1,0]:[0,1]);
+      retained.push(h.historyBytes);
       return check(attached);
     };
     const camera=await step('assign','scene.update',{id,parent},true);
@@ -240,12 +231,8 @@ async function prepareParent(call,modern){
 // Keep the same 34 unrelated rows through the entire run. A fresh owner
 // replaces the pending Redo on each iteration. Collect status and inspect
 // the branch outside the timed calls. Early hosts have no history status.
-async function prepareCreation(call,build,backend){
-  const modern=build.label!=='original',type=target?'target':'group';
-  // The original EXE compensated the parent on both kinds. By U2.3i
-  // only group placement was fixed. Keep the two measurements distinct.
-  const previousTarget=target&&build.revision==='10a9e981688ac300dfcb00e5d5e5bdee23616eb0';
-  const worldX=backend==='desktop'&&(!modern||previousTarget)?0:42.25;
+async function prepareCreation(call){
+  const type=target?'target':'group',worldX=42.25;
   await call('scene.new');
   const create=async name=>(await call('scene.create',{type:'group',name})).hash;
   const parent=await create('Parent');
@@ -253,7 +240,7 @@ async function prepareCreation(call,build,backend){
   await call('transform.set',{ids:[parent],coordinates:'world',channel:'position',axis:0,value:42.25});
   await call('scene.select',{ids:[]});
   const history=action=>call('edit.history',{action});
-  if(modern)await history('clear');
+  await history('clear');
   return async()=>{
     const durations={},sizes={};
     let hash,camera;
@@ -263,11 +250,9 @@ async function prepareCreation(call,build,backend){
       durations[key]=ms(performance.now()-start);
       if(key==='create')hash=result.hash;
       const size=sizes[key]={request:bytes([name,args]),reply:bytes(result)};
-      if(modern){
-        const status=await history('status');
-        assert.deepEqual([status.undoDepth,status.redoDepth],present?[1,0]:[0,1]);
-        size.historyBytes=status.historyBytes;
-      }
+      const status=await history('status');
+      assert.deepEqual([status.undoDepth,status.redoDepth],present?[1,0]:[0,1]);
+      size.historyBytes=status.historyBytes;
       const s=await call('scene.inspect');
       assert.equal(s.objects.length,present?35:34);
       assert.equal(s.objects.find(o=>o.hash===parent).worldMatrix[12],42.25);
@@ -299,8 +284,7 @@ async function prepareFreeze(call,build) {
   await call('transform.set',{ids:[goal],channel:'position',axis:1,value:100,coordinates:'world'});
   await call('scene.update',{id:goal,params:{object:owner}});
   const history=action=>call('edit.history',{action});
-  const modern=build.label!=='original';
-  if(modern)await history('clear');
+  await history('clear');
   return async()=>{
     const durations={},sizes={};
     let camera,correct=0;
@@ -309,11 +293,9 @@ async function prepareFreeze(call,build) {
       const reply=await call(name,args);
       durations[key]=ms(performance.now()-start);
       const size=sizes[key]={request:bytes([name,args]),reply:bytes(reply)};
-      if(modern){
-        const status=await history('status');
-        assert.deepEqual([status.undoDepth,status.redoDepth],deleted?[1,0]:[0,1]);
-        size.historyBytes=status.historyBytes;
-      }
+      const status=await history('status');
+      assert.deepEqual([status.undoDepth,status.redoDepth],deleted?[1,0]:[0,1]);
+      size.historyBytes=status.historyBytes;
       const s=await call('scene.inspect'),row=s.objects.find(o=>o.hash===owner);
       assert.equal(s.objects.length,deleted?34:35);
       assert.equal(s.objects.some(o=>o.hash===goal),!deleted);
@@ -344,8 +326,7 @@ async function prepareOrigin(call,build) {
   await call('scene.update',{id:goal,params:{object:owner}});
   await call('scene.update',{id:goal,enabled:false});
   const history=action=>call('edit.history',{action});
-  const modern=build.label!=='original';
-  if(modern)await history('clear');
+  await history('clear');
   return async()=>{
     const durations={},sizes={};
     let camera,correct=0;
@@ -354,11 +335,9 @@ async function prepareOrigin(call,build) {
       const reply=await call(name,args);
       durations[key]=ms(performance.now()-start);
       const size=sizes[key]={request:bytes([name,args]),reply:bytes(reply)};
-      if(modern){
-        const status=await history('status');
-        assert.deepEqual([status.undoDepth,status.redoDepth],active?[1,0]:[0,1]);
-        size.historyBytes=status.historyBytes;
-      }
+      const status=await history('status');
+      assert.deepEqual([status.undoDepth,status.redoDepth],active?[1,0]:[0,1]);
+      size.historyBytes=status.historyBytes;
       const scene=await call('scene.inspect'),row=scene.objects.find(o=>o.hash===owner);
       assert.equal(scene.objects.length,35);
       assert.equal(scene.objects.find(o=>o.hash===goal).enabled,active);
@@ -434,8 +413,7 @@ async function prepareHorizon(call,build) {
     {id:goal,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,100,0,0,1]}]});
   await call('scene.update',{id:goal,params:{object:eye}});
   const history=action=>call('edit.history',{action});
-  const modern=build.label!=='original';
-  if(modern)await history('clear');
+  await history('clear');
   return async()=>{
     const durations={},sizes={};
     let camera,correct=0;
@@ -444,11 +422,9 @@ async function prepareHorizon(call,build) {
       const reply=await call(name,args);
       durations[key]=ms(performance.now()-start);
       const size=sizes[key]={request:bytes([name,args]),reply:bytes(reply)};
-      if(modern){
-        const status=await history('status');
-        assert.deepEqual([status.undoDepth,status.redoDepth],disabled?[1,0]:[0,1]);
-        size.historyBytes=status.historyBytes;
-      }
+      const status=await history('status');
+      assert.deepEqual([status.undoDepth,status.redoDepth],disabled?[1,0]:[0,1]);
+      size.historyBytes=status.historyBytes;
       const scene=await call('scene.inspect'),row=scene.objects.find(o=>o.hash===eye);
       assert.equal(scene.objects.length,35);
       assert.equal(scene.objects.find(o=>o.hash===goal).enabled,!disabled);
@@ -484,8 +460,7 @@ async function prepareAim(call,build) {
   await call('scene.update',{id:turn,params:{object:outer}});
   await call('scene.update',{id:turn,enabled:false});
   const history=action=>call('edit.history',{action});
-  const modern=build.label!=='original';
-  if(modern)await history('clear');
+  await history('clear');
   return async()=>{
     const durations={},sizes={};
     let camera,correct=0;
@@ -494,11 +469,9 @@ async function prepareAim(call,build) {
       const reply=await call(name,args);
       durations[key]=ms(performance.now()-start);
       const size=sizes[key]={request:bytes([name,args]),reply:bytes(reply)};
-      if(modern){
-        const status=await history('status');
-        assert.deepEqual([status.undoDepth,status.redoDepth],active?[1,0]:[0,1]);
-        size.historyBytes=status.historyBytes;
-      }
+      const status=await history('status');
+      assert.deepEqual([status.undoDepth,status.redoDepth],active?[1,0]:[0,1]);
+      size.historyBytes=status.historyBytes;
       const s=await call('scene.inspect'),m=s.objects.find(o=>o.hash===owner).worldMatrix;
       assert.equal(s.objects.length,35);
       const x=active?1:0,y=1-x;
@@ -518,15 +491,14 @@ async function prepareAim(call,build) {
 
 // Keep the same target, parent and two constrained owners. Reset to the
 // first link outside the measured calls, with the previous Redo pending.
-async function prepareLink(call,build) {
+async function prepareLink(call) {
   await call('scene.new');
   const group=async name=>(await call('scene.create',{type:'group',name})).hash;
   const parent=await group('Parent'),a=await group('First'),b=await group('Next');
   for(let i=0;i<31;i++)await group('Unrelated '+i);
   const hash=(await call('scene.create',{type:'target',name:'Aim',parent,params:{object:a}})).hash;
   const history=action=>call('edit.history',{action});
-  const modern=build.label!=='original';
-  if(modern)await history('clear');
+  await history('clear');
   return async()=>{
     const durations={},sizes={};
     let camera;
@@ -535,11 +507,9 @@ async function prepareLink(call,build) {
       const reply=await call(name,args);
       durations[key]=ms(performance.now()-start);
       const size=sizes[key]={request:bytes([name,args]),reply:bytes(reply)};
-      if(modern){
-        const status=await history('status');
-        assert.deepEqual([status.undoDepth,status.redoDepth],active?[1,0]:[0,1]);
-        size.historyBytes=status.historyBytes;
-      }
+      const status=await history('status');
+      assert.deepEqual([status.undoDepth,status.redoDepth],active?[1,0]:[0,1]);
+      size.historyBytes=status.historyBytes;
       const s=await call('scene.inspect'),row=s.objects.find(o=>o.hash===hash);
       assert.equal(s.objects.length,35);
       assert.equal(row.parent,parent);
@@ -554,9 +524,7 @@ async function prepareLink(call,build) {
   };
 }
 
-// Time complete API round trips. The previous EXE has no group result on
-// update and incomplete groups on creation, wrap and promotion. Keep it in
-// the comparison and record each payload size, including those differences.
+// Time complete API round trips and retain the payload sizes.
 async function replayReplies(call,verify){
   await call('scene.new');
   const durations={},sizes={},complete={};
@@ -589,8 +557,7 @@ async function replayReplies(call,verify){
   return {durations,sizes,fixture:{camera:digest(JSON.stringify(s.view.camera)),complete}};
 }
 
-// Save the custom order each time. Reusing a reopened document as the
-// next source would hide the previous desktop writer's change to K.all.
+// Export a fresh document with a fixed custom order on each run.
 async function replayHash(call,verify) {
   await call('scene.new');
   const create=async(name,parent)=>(await call('scene.create',{type:'group',name,...parent&&{parent}})).hash;
@@ -639,14 +606,13 @@ async function measure(build,backend,counters) {
       horizon?await prepareHorizon(host.call,build):
       freeze?await prepareFreeze(host.call,build):
       aim?await prepareAim(host.call,build):
-      link?await prepareLink(host.call,build):
-      creation||target?await prepareCreation(host.call,build,backend):
+      link?await prepareLink(host.call):
+      creation||target?await prepareCreation(host.call):
       replies?()=>replayReplies(host.call,build.label==='current'):
-      parent?await prepareParent(host.call,build.label!=='original'):
+      parent?await prepareParent(host.call):
       precision?()=>replayPrecision(host.call,build.label==='current'):
       history?()=>replayHistory(host.call,build.label==='current'):
-      nested||branches?await prepareNested(host.call,backend==='web'||build.label!=='original',
-        backend==='web'||build.label==='current'):()=>replay(host.call);
+      nested||branches?await prepareNested(host.call):()=>replay(host.call);
     const {fixture,durations:coldMs}=await run();
     if(!modes.length && build.label==='current'){
       assert.deepEqual(fixture.before,['B','A','P']);

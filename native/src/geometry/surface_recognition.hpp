@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+namespace frame::cage_resolver { struct ResolveDiagnostics; }
+
 namespace frame::surface_recognition {
 
 struct RecognitionOptions {
@@ -27,6 +29,14 @@ struct SourceTopologyInfo {
     bool valid               = false;
     u32  components          = 0;
     i32  eulerCharacteristic = 0;
+};
+
+struct SurfaceCheck {
+    SourceTopologyInfo source;
+    std::vector<std::array<u32, 3>> triangles;
+
+    bool accepts(const SplineCageData& cage, const cage_resolver::ResolveDiagnostics& diagnostics,
+                 std::span<const f64> positions, std::span<const u32> indices) const;
 };
 
 struct RegionReport {
@@ -86,21 +96,20 @@ struct RecognitionResult {
     std::vector<RecognizedPart> parts;
     bool                        hasData  = false;
     SplineCageData              data{};
-    // When fallback == "source-triangles", version == 3 vertex-ID triangles are also recorded here.
-    std::vector<std::array<std::string, 3>> sourceTriangleVertIds;
     RecognitionReport           report{};
 };
 
-// Exact port of FrameGeometryKernel `recognitionSubset(positions, indices, ids)`.
-void extractSubset(const f32* posPtr,
-                   u32 vertCount,
-                   const u32* idxPtr,
-                   u32 idxCount,
-                   std::span<const u32> faceIds,
-                   std::vector<f32>& outVerts,
-                   std::vector<u32>& outIndices);
+// All indices refer to the input except for indices, which index the compact
+// vertex list. Preserve face and corner order for UVs and material masks.
+struct MeshRemainder {
+    std::vector<u32> faces;
+    std::vector<u32> sourceVertices;
+    std::vector<u32> indices;
+};
 
-// Exact port of FrameGeometryKernel `createEngineeringRecognition().recognize(positions, indices, options)`.
+bool buildRemainder(u32 vertexCount, std::span<const u32> indices,
+                    std::span<const u8> accepted, MeshRemainder& out);
+
 // Accepts either Float32 (`posF32`) or Float64 (`posF64`) positions (one of them non-null).
 bool recognizeMesh(const f32* posF32,
                    const f64* posF64,

@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BASELINE = -49.300000000000004
 LINE_HEIGHT = 184.20000000000002
 CONTROL_SHA = "98b4b25d0d3123b1675477661270bfbade1c48dbf17f023424ab6bc58d0ed0be"
-ORIGINAL = "944eb7b7024443408b7e6327e5b07560cffeda41:wasm/frame-core.wasm"
+ORIGINAL = "5e566d75631f08713c14a37882ae0ff74aab2b0a:native/src/geometry/frame_font_data.hpp"
 
 
 def plus(a, b):
@@ -60,36 +60,53 @@ def restore(loop, stats):
 
 
 def original(stats):
-    # The runtime may already contain the packed font. Always fit from the
-    # canonical Float64 source in Git, never from a lossy previous build.
-    module = subprocess.check_output(["git", "show", ORIGINAL], cwd=ROOT)
-    script = """
-import fs from 'node:fs';
-import {loadFrameWasm} from './native/wasm/frame_wasm_loader.mjs';
-const core = await loadFrameWasm(fs.readFileSync(0));
-process.stdout.write(core.splineFontControlBytes());
-"""
-    raw = subprocess.check_output(["node", "--input-type=module", "-e", script], cwd=ROOT, input=module)
-    if sha256(raw).hexdigest() != CONTROL_SHA:
-        raise ValueError("The original 591-glyph reference changed")
-    pos = 0
+    # Read the canonical Float64 control net directly from its text source.
+    header = subprocess.check_output(["git", "show", ORIGINAL], cwd=ROOT, text=True)
 
-    def take(fmt):
-        nonlocal pos
-        item = struct.unpack_from("<"+fmt, raw, pos)
-        pos += struct.calcsize("<"+fmt)
-        return item
+    def table(name, cast=int):
+        body = header.split(name+"[", 1)[1].split("{", 1)[1].split("}", 1)[0]
+        return [cast(v) for v in body.split(",") if v.strip()]
 
-    while pos < len(raw):
-        cp, advance, count = take("IdI")
-        paths = []
+    def unpack(name):
+        value = shift = 0
+        for byte in table(name):
+            value |= (byte & 127) << shift
+            if byte < 128:
+                yield value
+                value = shift = 0
+            else:
+                shift += 7
+        if shift:
+            raise ValueError("Truncated font table")
+
+    numbers = table("kNumbers", float)
+    rows = unpack("kContours")
+    loops = []
+    for count in rows:
+        loop = []
         for _ in range(count):
-            loop = []
-            for _ in range(take("I")[0]):
-                item = take("9dB")
-                loop.append((item[:2], item[3:5], item[6:8], item[9]))
-            paths.append(restore(loop, stats))
-        yield cp, advance, paths
+            anchor = numbers[next(rows)], numbers[next(rows)]
+            flags = next(rows)
+            a = (numbers[next(rows)], numbers[next(rows)]) if flags & 2 else (0., 0.)
+            b = (numbers[next(rows)], numbers[next(rows)]) if flags & 4 else (0., 0.)
+            loop.append((anchor, a, b, flags & 1))
+        loops.append(loop)
+
+    glyphs = unpack("kCharacters")
+    controls = [(cp, numbers[next(glyphs)], [loops[next(glyphs)] for _ in range(next(glyphs))])
+                for cp in glyphs]
+    controls.sort(key=lambda row: row[0] if 48 <= row[0] <= 57 else 58)
+    digest = sha256()
+    for cp, width, paths in controls:
+        digest.update(struct.pack("<IdI", cp, width, len(paths)))
+        for path in paths:
+            digest.update(struct.pack("<I", len(path)))
+            for p, a, b, soft in path:
+                digest.update(struct.pack("<9dB", *p, 0, *a, 0, *b, 0, soft))
+    if digest.hexdigest() != CONTROL_SHA:
+        raise ValueError("The original 591-glyph reference changed")
+    for cp, width, paths in controls:
+        yield cp, width, [restore(list(path), stats) for path in paths]
 
 
 def write_header(directory, destination):

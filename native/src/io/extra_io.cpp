@@ -1,12 +1,16 @@
 #include "io/extra_io.hpp"
+#include "io/file_policy.hpp"
 #include "io/polygon_import.hpp"
+#include "io/uri.hpp"
 
 #include "core/utf8_path.hpp"
+#include "core/protocol_json.hpp"
+#include "editor/plugin_contract.hpp"
 #include "geometry/spline_authoring.hpp"
 #include "geometry/spline_font.hpp"
 #include "geometry/spline_edit.hpp"
 #include "io/gltf_io.hpp"
-#include "io/gzip_codec.hpp"
+#include "io/three_mf_writer.hpp"
 #include "io/hash_codec.hpp"
 #include "io/web_io.hpp"
 #ifndef __EMSCRIPTEN__
@@ -25,9 +29,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#ifndef __EMSCRIPTEN__
-#include <fstream>
-#endif
 #include <iomanip>
 #include <limits>
 #include <new>
@@ -39,30 +40,6 @@
 namespace frame::io {
 
 namespace {
-
-#ifndef __EMSCRIPTEN__
-bool readFileBytes(const std::filesystem::path& path, std::vector<u8>& out, std::string* outError) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f.is_open()) {
-        if (outError) *outError = "Cannot open file: " + pathToUtf8(path);
-        return false;
-    }
-    const auto sz = f.tellg();
-    if (sz < 0 || static_cast<u64>(sz) > out.max_size()) {
-        if (outError) *outError = "Invalid file size: " + pathToUtf8(path);
-        return false;
-    }
-    out.resize(static_cast<size_t>(sz));
-    f.seekg(0, std::ios::beg);
-    if (sz > 0) f.read(reinterpret_cast<char*>(out.data()), sz);
-    if (!f.good()) {
-        out.clear();
-        if (outError) *outError = "Truncated file: " + pathToUtf8(path);
-        return false;
-    }
-    return true;
-}
-#endif
 
 bool finitePosition(Vec3d p) {
     constexpr f64 limit = static_cast<f64>(std::numeric_limits<f32>::max());
@@ -146,27 +123,7 @@ bool importMeshTransaction(SceneStore& scene, std::vector<CanonicalMesh>& meshes
     }, outResult, outError);
 }
 
-#ifndef __EMSCRIPTEN__
-bool writeFileBytes(const std::filesystem::path& path, std::span<const u8> data, std::string* outError) {
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f.is_open()) {
-        if (outError) *outError = "Cannot write file: " + pathToUtf8(path);
-        return false;
-    }
-    if (!data.empty()) f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-    return f.good();
-}
-#endif
-
 u32 readU32LE(const u8* p) { u32 v; std::memcpy(&v, p, 4); return v; }
-void appendU16LE(std::vector<u8>& out, u16 v) { out.push_back(static_cast<u8>(v & 0xFFu)); out.push_back(static_cast<u8>((v >> 8) & 0xFFu)); }
-void appendU32LE(std::vector<u8>& out, u32 v) {
-    out.push_back(static_cast<u8>(v & 0xFFu));
-    out.push_back(static_cast<u8>((v >> 8) & 0xFFu));
-    out.push_back(static_cast<u8>((v >> 16) & 0xFFu));
-    out.push_back(static_cast<u8>((v >> 24) & 0xFFu));
-}
-
 void finalizeImportedMesh(CanonicalMesh&& cm,
                           const std::string& entityName,
                           SceneStore& scene,
@@ -638,183 +595,88 @@ static bool import3mfBytesImpl(std::span<const u8> bytes, const std::string& nam
 bool exportSceneTo3mfBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
                            std::vector<u8>& outBytes, f64 sceneToMmScale) {
     outBytes.clear();
-    std::vector<EvaluatedOccurrence> occs;
-    if (!scene.collectEvaluatedOccurrences(occs, false)) return false;
+    std::vector<EvaluatedOccurrence> occurrences;
+    if (!scene.collectEvaluatedOccurrences(occurrences, false)) return false;
 
-    // Collect distinct parts & material colors for multi-part + multi-material 3MF!
-    struct PartOut {
-        u32                objId = 2;
-        std::string        name;
-        u32                pindex = 0;
-        std::vector<Vec3f> pos;
-        std::vector<u32>   idx;
-        std::vector<u32>   triMaterials;
+    std::vector<ThreeMfMaterial> materials;
+    std::unordered_map<u32, u32> byColor;
+    auto color = [&](u32 rgba, std::string_view name) {
+        auto [it, inserted] = byColor.try_emplace(rgba, static_cast<u32>(materials.size()));
+        if (inserted) materials.push_back({.name = name.empty() ? "Mat_" + std::to_string(materials.size() + 1) : std::string(name), .rgba8 = rgba});
+        return it->second;
     };
-    std::vector<u32> matColors;
-    std::vector<std::string> matNames;
-    auto findOrAddMat = [&](u32 rgba, const std::string& mname) -> u32 {
-        for (size_t i = 0; i < matColors.size(); ++i) {
-            if (matColors[i] == rgba) return static_cast<u32>(i);
+    std::unordered_map<u32, u32> byMaterial;
+    auto material = [&](u32 id, u32 fallback) {
+        if (id >= scene.materials().size()) return fallback;
+        auto [it, inserted] = byMaterial.try_emplace(id);
+        if (inserted) {
+            const auto& m = scene.materials()[id];
+            it->second = color(m.previewRgba8(), m.name);
         }
-        matColors.push_back(rgba);
-        matNames.push_back(mname.empty() ? ("Mat_" + std::to_string(matColors.size())) : mname);
-        return static_cast<u32>(matColors.size() - 1u);
+        return it->second;
     };
 
-    std::vector<PartOut> parts;
-    for (const auto& occ : occs) {
+    std::vector<ThreeMfNode> nodes;
+    std::unordered_map<u32, u32> owners;
+    std::vector<ThreeMfPart> parts;
+    struct Source { const CanonicalMesh* mesh; u32 material; };
+    std::vector<Source> sources;
+    for (const auto& occ : occurrences) {
         if (occ.meshIndex >= meshes.size()) continue;
-        const CanonicalMesh& cm = meshes[occ.meshIndex];
-        if (cm.positions.empty() || cm.indices.size() < 3) continue;
-        PartOut po{};
-        po.objId = static_cast<u32>(parts.size() + 2u);
-        po.name  = cm.name.empty() ? ("Part_" + std::to_string(parts.size() + 1u)) : cm.name;
-        for (char& c : po.name) if (c == '"' || c == '<' || c == '>' || c == '&') c = '_';
-        u32 col = occ.colorRgba8;
-        std::string mname;
-        if (occ.ownerId.isValid() && scene.isAlive(occ.ownerId)) {
-            const u32 mid = scene.effectiveMaterialId(occ.ownerId);
-            if (mid < scene.materials().size()) {
-                col   = scene.materials()[mid].previewRgba8();
-                mname = scene.materials()[mid].name;
+        const auto& mesh = meshes[occ.meshIndex];
+        if (mesh.positions.empty() || mesh.indices.empty()) continue;
+        if (mesh.positions.size() > UINT32_MAX || mesh.indices.size() % 3 || mesh.indices.size() / 3 > UINT32_MAX)
+            return false;
+
+        auto id = occ.ownerId;
+        const bool alive = id.isValid() && scene.isAlive(id);
+        const u32 mid = alive ? scene.effectiveMaterialId(id) : UINT32_MAX;
+        const u32 base = mid < scene.materials().size() ? material(mid, 0) : color(occ.colorRgba8, {});
+        const u32 faceMaterial = material(occ.materialId, base);
+        for (u32 m : mesh.materialPalette) material(m, base);
+
+        u32 owner = UINT32_MAX, child = UINT32_MAX;
+        while (id.isValid() && scene.isAlive(id)) {
+            const u32 slot = scene.toDense(id);
+            auto [it, inserted] = owners.try_emplace(slot, static_cast<u32>(nodes.size()));
+            if (child == UINT32_MAX) owner = it->second;
+            else nodes[child].parent = it->second;
+            if (!inserted) break;
+            child = it->second;
+            nodes.push_back({scene.names()[slot]});
+            id = scene.parentOf(id);
+        }
+        if (owner == UINT32_MAX) {
+            owner = static_cast<u32>(nodes.size());
+            nodes.push_back({mesh.name});
+        }
+        parts.push_back({owner, static_cast<u32>(mesh.positions.size()), static_cast<u32>(mesh.indices.size() / 3),
+                         base, mesh.indices.size() < 12, occ.world});
+        sources.push_back({&mesh, faceMaterial});
+    }
+
+    ThreeMfWriter writer;
+    std::vector<u8> bytes;
+    if (!writer.begin(materials, nodes, std::move(parts), sceneToMmScale, bytes)) return false;
+    std::array<u32, 4096> faceColors;
+    for (const auto& source : sources) {
+        const auto& mesh = *source.mesh;
+        if (!writer.vertices(mesh.positions, bytes)) return false;
+        const size_t count = mesh.indices.size() / 3;
+        for (size_t first = 0; first < count; first += faceColors.size()) {
+            const size_t n = std::min(faceColors.size(), count - first);
+            for (size_t i = 0; i < n; ++i) {
+                const size_t face = first + i;
+                const u32 slot = face < mesh.triMaterialIds.size() ? mesh.triMaterialIds[face] : 0;
+                faceColors[i] = slot && slot <= mesh.materialPalette.size()
+                    ? material(mesh.materialPalette[slot - 1], source.material) : source.material;
             }
+            if (!writer.triangles(std::span(mesh.indices).subspan(first * 3, n * 3),
+                                  std::span(faceColors).first(n), bytes)) return false;
         }
-        po.pindex = findOrAddMat(col, mname);
-        const bool flip = (occ.world.determinant3x3() < 0.0);
-        po.pos.reserve(cm.positions.size());
-        for (const Vec3f& p : cm.positions) {
-            const Vec3d wp = occ.world.transformPoint({p.x, p.y, p.z}) * sceneToMmScale;
-            if (!std::isfinite(wp.x) || !std::isfinite(wp.y) || !std::isfinite(wp.z) ||
-                !std::isfinite(static_cast<f32>(wp.x)) || !std::isfinite(static_cast<f32>(wp.y)) ||
-                !std::isfinite(static_cast<f32>(wp.z))) {
-                return false;
-            }
-            po.pos.push_back({static_cast<f32>(wp.x), static_cast<f32>(wp.y), static_cast<f32>(wp.z)});
-        }
-        po.idx.reserve(cm.indices.size());
-        for (size_t t = 0; t + 2 < cm.indices.size(); t += 3) {
-            u32 material = occ.materialId;
-            const size_t triangle = t / 3;
-            if (triangle < cm.triMaterialIds.size()) {
-                const u32 slot = cm.triMaterialIds[triangle];
-                if (slot && slot <= cm.materialPalette.size()) material = cm.materialPalette[slot - 1];
-            }
-            po.triMaterials.push_back(material < scene.materials().size()
-                ? findOrAddMat(scene.materials()[material].previewRgba8(), scene.materials()[material].name)
-                : po.pindex);
-            po.idx.push_back(cm.indices[t + 0]);
-            po.idx.push_back(cm.indices[t + (flip ? 2 : 1)]);
-            po.idx.push_back(cm.indices[t + (flip ? 1 : 2)]);
-        }
-        parts.push_back(std::move(po));
     }
-    if (parts.empty()) return false;
-
-    std::ostringstream xml;
-    xml << std::setprecision(std::numeric_limits<f32>::max_digits10);
-    xml << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-        << "<model unit=\"millimeter\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n"
-        << " <resources>\n"
-        << "  <basematerials id=\"1\">\n";
-    for (size_t i = 0; i < matColors.size(); ++i) {
-        char hex[16];
-        std::snprintf(hex, sizeof(hex), "#%02X%02X%02X",
-                      matColors[i] & 0xFFu, (matColors[i] >> 8) & 0xFFu, (matColors[i] >> 16) & 0xFFu);
-        std::string mn = matNames[i];
-        for (char& c : mn) if (c == '"' || c == '<' || c == '>' || c == '&') c = '_';
-        xml << "   <base name=\"" << mn << "\" displaycolor=\"" << hex << "\"/>\n";
-    }
-    xml << "  </basematerials>\n";
-    for (const auto& po : parts) {
-        xml << "  <object id=\"" << po.objId << "\" name=\"" << po.name << "\" type=\"model\" pid=\"1\" pindex=\"" << po.pindex << "\"><mesh><vertices>\n";
-        for (const Vec3f& p : po.pos) {
-            // Frame Y-up -> 3MF Z-up: (x, -z, y)
-            xml << "   <vertex x=\"" << p.x << "\" y=\"" << (-p.z) << "\" z=\"" << p.y << "\"/>\n";
-        }
-        xml << "  </vertices><triangles>\n";
-        for (size_t t = 0; t + 2 < po.idx.size(); t += 3) {
-            xml << "   <triangle v1=\"" << po.idx[t] << "\" v2=\"" << po.idx[t + 1] << "\" v3=\"" << po.idx[t + 2]
-                << "\" pid=\"1\" p1=\"" << po.triMaterials[t / 3] << "\"/>\n";
-        }
-        xml << "  </triangles></mesh></object>\n";
-    }
-    xml << " </resources>\n <build>\n";
-    for (const auto& po : parts) {
-        xml << "  <item objectid=\"" << po.objId << "\"/>\n";
-    }
-    xml << " </build>\n</model>\n";
-
-    const std::string contentTypes =
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-        "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
-        "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
-        "<Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>"
-        "</Types>";
-    const std::string rels =
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
-        "<Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>"
-        "</Relationships>";
-
-    struct ZipEntry { std::string name; std::vector<u8> raw; std::vector<u8> comp; u32 crc = 0; u32 lfhOff = 0; u16 method = 8; };
-    std::vector<ZipEntry> entries;
-    auto addEntry = [&](std::string nm, const std::string& body) {
-        ZipEntry e{};
-        e.name = std::move(nm);
-        e.raw.assign(body.begin(), body.end());
-        e.crc = crc32(e.raw);
-        if (rawDeflateCompress(e.raw, e.comp) && e.comp.size() < e.raw.size()) {
-            e.method = 8u;
-        } else {
-            e.method = 0u;
-            e.comp = e.raw;
-        }
-        entries.push_back(std::move(e));
-    };
-    addEntry("[Content_Types].xml", contentTypes);
-    addEntry("_rels/.rels", rels);
-    addEntry("3D/3dmodel.model", xml.str());
-
-    for (auto& e : entries) {
-        e.lfhOff = static_cast<u32>(outBytes.size());
-        appendU32LE(outBytes, 0x04034B50u);
-        appendU16LE(outBytes, 20u);
-        appendU16LE(outBytes, 0u);
-        appendU16LE(outBytes, e.method);
-        appendU16LE(outBytes, 0u); appendU16LE(outBytes, 0u);
-        appendU32LE(outBytes, e.crc);
-        appendU32LE(outBytes, static_cast<u32>(e.comp.size()));
-        appendU32LE(outBytes, static_cast<u32>(e.raw.size()));
-        appendU16LE(outBytes, static_cast<u16>(e.name.size()));
-        appendU16LE(outBytes, 0u);
-        outBytes.insert(outBytes.end(), e.name.begin(), e.name.end());
-        outBytes.insert(outBytes.end(), e.comp.begin(), e.comp.end());
-    }
-    const u32 cdOff = static_cast<u32>(outBytes.size());
-    for (const auto& e : entries) {
-        appendU32LE(outBytes, 0x02014B50u);
-        appendU16LE(outBytes, 20u); appendU16LE(outBytes, 20u);
-        appendU16LE(outBytes, 0u);
-        appendU16LE(outBytes, e.method);
-        appendU16LE(outBytes, 0u); appendU16LE(outBytes, 0u);
-        appendU32LE(outBytes, e.crc);
-        appendU32LE(outBytes, static_cast<u32>(e.comp.size()));
-        appendU32LE(outBytes, static_cast<u32>(e.raw.size()));
-        appendU16LE(outBytes, static_cast<u16>(e.name.size()));
-        appendU16LE(outBytes, 0u); appendU16LE(outBytes, 0u);
-        appendU16LE(outBytes, 0u); appendU16LE(outBytes, 0u);
-        appendU32LE(outBytes, 0u);
-        appendU32LE(outBytes, e.lfhOff);
-        outBytes.insert(outBytes.end(), e.name.begin(), e.name.end());
-    }
-    const u32 cdSize = static_cast<u32>(outBytes.size()) - cdOff;
-    appendU32LE(outBytes, 0x06054B50u);
-    appendU16LE(outBytes, 0u); appendU16LE(outBytes, 0u);
-    appendU16LE(outBytes, static_cast<u16>(entries.size()));
-    appendU16LE(outBytes, static_cast<u16>(entries.size()));
-    appendU32LE(outBytes, cdSize);
-    appendU32LE(outBytes, cdOff);
-    appendU16LE(outBytes, 0u);
+    if (!writer.finish(bytes)) return false;
+    outBytes = std::move(bytes);
     return true;
 }
 
@@ -961,12 +823,12 @@ bool exportSceneToSvgBytes(const SceneStore& scene, std::span<const CanonicalMes
     auto fin3 = [](const Vec3d& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
     std::ostringstream paths;
     paths << std::setprecision(std::numeric_limits<f64>::max_digits10);
-    f64 minX = 1e30, minY = 1e30, maxX = -1e30, maxY = -1e30;
+    f64 minX = std::numeric_limits<f64>::infinity(), minY = minX, maxX = -minX, maxY = -minX;
     auto expand2 = [&](f64 x, f64 y) {
         minX = std::min(minX, x); maxX = std::max(maxX, x);
         minY = std::min(minY, y); maxY = std::max(maxY, y);
     };
-    u32 exportedCount = 0;
+    bool exported = false;
 
     // 1. Export all visible, unconsumed editable Splines & ParamSplines as exact cubic Bezier paths (XZ plane, SVG Y-down)!
     for (u32 i = 0; i < scene.count(); ++i) {
@@ -987,12 +849,12 @@ bool exportSceneToSvgBytes(const SceneStore& scene, std::span<const CanonicalMes
             expand2(c1.x, -c1.z); expand2(c2.x, -c2.z);
             paths << "M" << pa.x << "," << (-pa.z) << " C" << c1.x << "," << (-c1.z) << " "
                   << c2.x << "," << (-c2.z) << " " << pb.x << "," << (-pb.z) << " ";
-            ++exportedCount;
+            exported = true;
         }
         paths << "\"/>\n";
     }
 
-    // 2. Also project triangle mesh wireframe outlines (XZ projection) when meshes are present!
+    // Project every visible mesh triangle into the XZ plane.
     std::vector<EvaluatedOccurrence> occs;
     if (!scene.collectEvaluatedOccurrences(occs, false)) return false;
     for (const auto& occ : occs) {
@@ -1000,9 +862,10 @@ bool exportSceneToSvgBytes(const SceneStore& scene, std::span<const CanonicalMes
         const CanonicalMesh& cm = meshes[occ.meshIndex];
         if (cm.positions.empty() || cm.indices.size() < 3) continue;
         const size_t tc = cm.indices.size() / 3;
-        const size_t stride = std::max<size_t>(1, tc / 4000u);
         paths << " <path fill=\"none\" stroke=\"#444\" stroke-width=\"0.35\" d=\"";
-        for (size_t t = 0; t < tc; t += stride) {
+        for (size_t t = 0; t < tc; ++t) {
+            if (cm.indices[3*t] >= cm.positions.size() || cm.indices[3*t+1] >= cm.positions.size() ||
+                cm.indices[3*t+2] >= cm.positions.size()) return false;
             const Vec3f& a = cm.positions[cm.indices[t * 3 + 0]];
             const Vec3f& b = cm.positions[cm.indices[t * 3 + 1]];
             const Vec3f& c = cm.positions[cm.indices[t * 3 + 2]];
@@ -1013,12 +876,12 @@ bool exportSceneToSvgBytes(const SceneStore& scene, std::span<const CanonicalMes
             expand2(wa.x, -wa.z); expand2(wb.x, -wb.z); expand2(wc.x, -wc.z);
             paths << "M" << wa.x << "," << (-wa.z) << " L" << wb.x << "," << (-wb.z)
                   << " L" << wc.x << "," << (-wc.z) << " Z ";
-            ++exportedCount;
+            exported = true;
         }
         paths << "\"/>\n";
     }
 
-    if (exportedCount == 0) return false;
+    if (!exported || !paths) return false;
     if (!std::isfinite(minX) || !std::isfinite(maxX) || !std::isfinite(minY) || !std::isfinite(maxY)) return false;
     const f64 pad = std::max(5.0, std::max(maxX - minX, maxY - minY) * 0.05);
     const f64 vx = 0.0, vy = 0.0;
@@ -1029,11 +892,14 @@ bool exportSceneToSvgBytes(const SceneStore& scene, std::span<const CanonicalMes
     svg << std::setprecision(std::numeric_limits<f64>::max_digits10);
     svg << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         << "<svg xmlns=\"http://www.w3.org/2000/svg\" overflow=\"visible\" width=\"" << vw << "mm\" height=\"" << vh
-        << "mm\" viewBox=\"" << vx << " " << vy << " " << vw << " " << vh << "\">\n"
-        << paths.str()
-        << "</svg>\n";
-    const std::string s = svg.str();
-    outBytes.assign(s.begin(), s.end());
+        << "mm\" viewBox=\"" << vx << " " << vy << " " << vw << " " << vh << "\">\n";
+    if (!svg) return false;
+    const auto header = svg.view(), body = paths.view();
+    constexpr std::string_view footer = "</svg>\n";
+    if (header.size() > outBytes.max_size() - footer.size() ||
+        body.size() > outBytes.max_size() - header.size() - footer.size()) return false;
+    outBytes.reserve(header.size() + body.size() + footer.size());
+    for (const auto part : {header, body, footer}) outBytes.insert(outBytes.end(), part.begin(), part.end());
     return true;
 }
 
@@ -1259,52 +1125,42 @@ bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneSto
 bool loadExtraFormatFile(const std::filesystem::path& path, SceneStore& scene,
                          std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
                          bool merge, f64 mmToSceneScale, std::string* outError,
-                         std::optional<std::span<const u8>> payload) {
+                         std::optional<std::span<const u8>> payload, const FileReadObserver& observe) {
     return checkedExtraImport([&] {
         std::string ext = pathToUtf8(path.extension());
         for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         const std::string stem = pathToUtf8(path.stem());
+        const auto parser = policy::modelParser(ext);
+        if (parser.empty() || parser == "hash") {
+            if (outError) *outError = "Unsupported file format: " + ext;
+            return false;
+        }
+        const ImportFiles* files = nullptr;
 #ifdef __EMSCRIPTEN__
+        (void)observe;
         if (!payload) {
             if (outError) *outError = "Filesystem import unavailable in WASM";
             return false;
         }
-        if (ext == ".obj") return importObjBytes(*payload, stem, {}, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
-        if (ext == ".stl") return importStlBytes(*payload, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
-        if (ext == ".glb" || ext == ".gltf") return importGlbBytes(*payload, stem, scene, meshes, jobs, outResult, merge, outError);
-        if (ext == ".step" || ext == ".stp") return importStepBytes(*payload, stem, scene, meshes, jobs, outResult, merge, outError);
-        if (ext != ".ply" && ext != ".vtk" && ext != ".3mf" && ext != ".svg" && ext != ".dxf") {
-            if (outError) *outError = "Unsupported file format: " + ext;
-            return false;
-        }
-        const auto bytes = *payload;
 #else
-        if (ext == ".obj") return payload
-            ? importObjBytes(*payload, stem, {}, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError)
-            : loadObjFile(path, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
-        if (ext == ".stl") return payload
-            ? importStlBytes(*payload, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError)
-            : loadStlFile(path, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
-        if (ext == ".glb" || ext == ".gltf") {
-            if (payload) return importGlbBytes(*payload, stem, scene, meshes, jobs, outResult, merge, outError);
-            if (ext == ".gltf") return importGltfJsonFile(path, scene, meshes, jobs, outResult, merge, outError);
-            return loadGlbFile(path, scene, meshes, jobs, outResult, merge, outError);
-        }
-        if (ext == ".step" || ext == ".stp") return payload
-            ? importStepBytes(*payload, stem, scene, meshes, jobs, outResult, merge, outError)
-            : importStepFile(path, scene, meshes, jobs, outResult, merge, outError);
-        if (ext != ".ply" && ext != ".vtk" && ext != ".3mf" && ext != ".svg" && ext != ".dxf") {
-            if (outError) *outError = "Unsupported file format: " + ext;
-            return false;
-        }
+        ImportFiles disk{path.parent_path(), observe};
         std::vector<u8> storage;
-        if (!payload && !readFileBytes(path, storage, outError)) return false;
-        const auto bytes = payload.value_or(std::span<const u8>(storage));
+        if (!payload) {
+            files = &disk;
+            if (!readFileBytes(path, storage, outError, files, ext == ".glb" ? UINT32_MAX : UINT64_MAX)) return false;
+            payload = storage;
+        }
 #endif
-        if (ext == ".ply") return importPlyBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
-        if (ext == ".vtk") return importVtkBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
-        if (ext == ".3mf") return import3mfBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
-        if (ext == ".svg") {
+        const auto bytes = *payload;
+        if (parser == "obj") return importObjBytes(bytes, stem, files, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
+        if (parser == "stl") return importStlBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
+        if (parser == "gltf")
+            return importGlbBytes(bytes, stem, scene, meshes, jobs, outResult, merge, outError, files);
+        if (parser == "step") return importStepBytes(bytes, stem, scene, meshes, jobs, outResult, merge, outError);
+        if (parser == "ply") return importPlyBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
+        if (parser == "vtk") return importVtkBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
+        if (parser == "3mf") return import3mfBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
+        if (parser == "svg") {
             const bool ok = importSvgBytes(bytes, stem, scene, jobs, outResult, merge, mmToSceneScale, outError);
             if (ok && !merge) meshes.clear();
             return ok;
@@ -1508,7 +1364,7 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
         canonicalSceneBase = std::filesystem::canonical(sceneBaseDir, sec);
         if (sec) canonicalSceneBase.clear();
     }
-    const std::string source(reinterpret_cast<const char*>(templateBytes.data()), templateBytes.size());
+    const std::string_view source(reinterpret_cast<const char*>(templateBytes.data()), templateBytes.size());
     const size_t head = source.find("<head");
     const size_t startAt = head == std::string::npos ? std::string::npos : source.find('>', head);
     const size_t headEnd = startAt == std::string::npos ? std::string::npos : source.find("</head>", startAt);
@@ -1518,6 +1374,7 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
 
     // Inspect real markup only; strings inside the pristine scripts and styles
     // are not resource tags. Remove the editor's icon/manifest links in the head.
+    std::string_view bootstrap, policy;
     std::vector<std::pair<size_t, size_t>> removeLinks;
     for (size_t cursor = 0; cursor < source.size();) {
         const size_t at = source.find('<', cursor);
@@ -1529,7 +1386,7 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
         }
         size_t pos = at + 1;
         while (pos < source.size() && (std::isalnum(static_cast<unsigned char>(source[pos])) || source[pos] == '-')) ++pos;
-        std::string tag = source.substr(at + 1, pos - at - 1);
+        std::string tag(source.substr(at + 1, pos - at - 1));
         for (char& ch : tag) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         char quote = 0;
         size_t end = pos;
@@ -1559,11 +1416,33 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
         if (tag == "script" || tag == "style") {
             const size_t close = source.find("</" + tag, cursor);
             if (close == std::string::npos) return fail("Unterminated application script or style");
+            // The matching editor template owns the single offline bootstrap.
+            // Extract it only from within its script, never from another shell.
+            if (tag == "script") {
+                const auto script = source.substr(cursor, close - cursor);
+                constexpr std::string_view begin = "/*!frame-player-start*/", endMark = "/*!frame-player-end*/";
+                constexpr std::string_view csp = "/*!frame-player-csp*/\"";
+                const auto first = script.find(begin);
+                if (first != script.npos) {
+                    const auto last = script.find(endMark, first + begin.size());
+                    const auto key = script.find(csp, last);
+                    if (!bootstrap.empty() || last == script.npos || key == script.npos)
+                        return fail("Invalid HTML Player bootstrap");
+                    bootstrap = script.substr(first + begin.size(), last - first - begin.size());
+                    const auto value = key + csp.size(), finish = script.find('"', value);
+                    if (finish == script.npos) return fail("Invalid HTML Player policy");
+                    policy = script.substr(value, finish - value);
+                }
+            }
             cursor = source.find('>', close);
             if (cursor == std::string::npos) return fail("Unterminated application script or style");
             ++cursor;
         }
     }
+    if (!bootstrap.starts_with("function ") || !bootstrap.ends_with('}') ||
+        !policy.starts_with("default-src 'none';") || !policy.contains("connect-src blob: data:;") ||
+        policy.find_first_of("<>&\\\r\n") != policy.npos)
+        return fail("Missing or invalid HTML Player bootstrap and isolation policy");
     std::string cleanHead;
     size_t cursor = startAt + 1;
     for (const auto& [begin, end] : removeLinks) {
@@ -1576,7 +1455,7 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
     blobs[0].mime = "application/x-frame-hash";
     if (!hash::exportSceneToHash(scene, meshes, blobs[0].data, 1000.0, true, perspectiveCamera))
         return fail("Cannot encode the HTML Player scene");
-    std::unordered_set<std::string> embedded;
+    std::unordered_map<std::string, size_t> embedded;
     auto mimeFor = [](std::string path) -> std::string {
         for (char& c : path) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (path.ends_with(".json")) return "application/json";
@@ -1621,24 +1500,12 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
             std::any_of(resource.begin(), resource.end(), [](unsigned char ch) { return ch < 32; }))
             return fail("Invalid application-relative Player resource: " + resource);
         const size_t query = resource.find('?');
-        const std::string pathPart = resource.substr(0, query);
         std::string decoded;
-        auto hex = [](char ch) -> int {
-            if (ch >= '0' && ch <= '9') return ch - '0';
-            if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-            if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-            return -1;
-        };
-        for (size_t i = 0; i < pathPart.size(); ++i) {
-            unsigned char ch = pathPart[i];
-            if (ch == '%') {
-                if (i + 2 >= pathPart.size() || hex(pathPart[i + 1]) < 0 || hex(pathPart[i + 2]) < 0)
-                    return fail("Invalid escape in Player resource path");
-                ch = static_cast<unsigned char>(hex(pathPart[i + 1]) * 16 + hex(pathPart[i + 2])); i += 2;
-            }
-            if (ch < 32 || ch == '\\' || ch == ':' || ch == '#') return fail("Invalid Player resource path");
-            decoded.push_back(static_cast<char>(ch));
-        }
+        if (!decodeUriComponent(std::string_view(resource).substr(0, query), decoded))
+            return fail("Invalid escape in Player resource path");
+        if (std::any_of(decoded.begin(), decoded.end(), [](unsigned char ch) {
+                return ch < 32 || ch == '\\' || ch == ':' || ch == '#';
+            })) return fail("Invalid Player resource path");
         const auto relative = pathFromUtf8(decoded).lexically_normal();
         if (relative.empty() || relative.is_absolute() || *relative.begin() == "..") return fail("Player resource escapes application root");
         std::string genericRel = pathToUtf8(relative);
@@ -1650,14 +1517,14 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
             else { key.push_back('%'); key.push_back(hexDigits[ch >> 4]); key.push_back(hexDigits[ch & 15]); }
         }
         if (query != std::string::npos) key += resource.substr(query);
-        if (!embedded.insert(key).second) return true;
+        if (!embedded.emplace(key, blobs.size()).second) return true;
         std::vector<u8> bytes;
         if (!readResourceBytes(relative, bytes)) return fail("Cannot embed Player resource: " + resource);
         blobs.push_back({key, mimeFor(genericRel), std::move(bytes)});
         return true;
     };
     auto addText = [&](const std::string& path, const std::string& text) {
-        embedded.insert(path);
+        embedded.emplace(path, blobs.size());
         blobs.push_back({path, "application/json", std::vector<u8>(text.begin(), text.end())});
     };
     bool cjk = spline_font::usesSupplement(scene.documentation().text());
@@ -1669,7 +1536,7 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
     if (cjk) {
         const auto bytes=spline_font::supplementData();
         if (bytes.empty()) return fail("Missing the CJK font pack required by this Player");
-        embedded.insert("fonts/cjk.fgp");
+        embedded.emplace("fonts/cjk.fgp", blobs.size());
         blobs.push_back({"fonts/cjk.fgp","application/octet-stream",{bytes.begin(),bytes.end()}});
     }
 
@@ -1700,111 +1567,39 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
         if (!embed(std::string("models/human-") + sex + "-1-" + pose + ".hash")) return false;
     for (const auto& path : usage.declaredResources) if (!embed(path)) return false;
 
-    // Embed ONLY plugins actually used or declared by the scene (e.g. atomic from disk or detachable FRMP plugin:atomic block).
-    auto jsonString = [](std::string_view text) {
-        std::string escaped;
-        constexpr char hex[] = "0123456789abcdef";
-        for (unsigned char ch : text) {
-            if (ch == '"' || ch == '\\') { escaped.push_back('\\'); escaped.push_back(static_cast<char>(ch)); }
-            else if (ch < 32 || ch == '<' || ch == '&' || ch == '>') {
-                escaped += "\\u00"; escaped.push_back(hex[ch >> 4]); escaped.push_back(hex[ch & 15]);
-            } else escaped.push_back(static_cast<char>(ch));
-        }
-        return escaped;
-    };
-    auto extractTopJsonString = [](std::string_view json, std::string_view key, std::string& outVal) -> bool {
-        outVal.clear();
-        const std::string needle = "\"" + std::string(key) + "\"";
-        size_t p = json.find(needle);
-        if (p == std::string_view::npos) return false;
-        p += needle.size();
-        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
-        if (p >= json.size() || json[p] != ':') return false;
-        ++p;
-        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
-        if (p >= json.size() || json[p] != '"') return false;
-        ++p;
-        while (p < json.size()) {
-            const char ch = json[p++];
-            if (ch == '"') return true;
-            if (ch == '\\' && p < json.size()) { outVal.push_back(json[p++]); continue; }
-            outVal.push_back(ch);
-        }
-        return false;
-    };
-    auto extractJsonStringArray = [](std::string_view json, std::string_view key, std::vector<std::string>& outArr) {
-        outArr.clear();
-        const std::string needle = "\"" + std::string(key) + "\"";
-        size_t p = json.find(needle);
-        if (p == std::string_view::npos) return;
-        p += needle.size();
-        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
-        if (p >= json.size() || json[p] != ':') return;
-        ++p;
-        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
-        if (p >= json.size() || json[p] != '[') return;
-        ++p;
-        while (p < json.size()) {
-            while (p < json.size() && (std::isspace(static_cast<unsigned char>(json[p])) || json[p] == ',')) ++p;
-            if (p >= json.size() || json[p] == ']') break;
-            if (json[p] != '"') break;
-            ++p;
-            std::string item;
-            while (p < json.size() && json[p] != '"') {
-                if (json[p] == '\\' && p + 1u < json.size()) ++p;
-                item.push_back(json[p++]);
-            }
-            if (p < json.size() && json[p] == '"') { ++p; outArr.push_back(std::move(item)); }
-        }
-    };
-
-    std::vector<std::string> neededPlugins = usage.usedPlugins;
-    for (const auto& dp : usage.declaredPlugins) {
-        if (std::find(neededPlugins.begin(), neededPlugins.end(), dp) == neededPlugins.end()) {
-            neededPlugins.push_back(dp);
-        }
-    }
+    // The editor and HTML exporter validate the same external plugin contract.
+    auto neededPlugins = std::move(usage.usedPlugins);
+    neededPlugins.insert(neededPlugins.end(), usage.declaredPlugins.begin(), usage.declaredPlugins.end());
     std::sort(neededPlugins.begin(), neededPlugins.end());
+    neededPlugins.erase(std::unique(neededPlugins.begin(), neededPlugins.end()), neededPlugins.end());
 
     std::ostringstream pluginIndexOss, pluginIconsOss;
     pluginIndexOss << '[';
     pluginIconsOss << '[';
     bool firstPlug = true;
     for (const std::string& pid : neededPlugins) {
-        const bool validPid = !pid.empty() && pid.size() <= 128u &&
-                              ((pid[0] >= 'a' && pid[0] <= 'z') || (pid[0] >= '0' && pid[0] <= '9')) &&
-                              std::all_of(pid.begin(), pid.end(), [](char c) {
-                                  return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
-                              });
-        if (!validPid) return fail("Used Player plugin resources are unavailable: " + pid);
-        const std::string manifestRel = "plugins/" + pid + "/plugin.json";
-        std::vector<u8> manifestBytes;
-        if (!readResourceBytes(pathFromUtf8(manifestRel), manifestBytes) || manifestBytes.empty()) {
-            return fail("Used Player plugin resources are unavailable to the native exporter: " + pid);
-        }
-        const std::string_view mJson(reinterpret_cast<const char*>(manifestBytes.data()), manifestBytes.size());
-        std::string pName, pModule, pIcon;
-        if (!extractTopJsonString(mJson, "name", pName) || pName.empty()) pName = pid;
-        if (!extractTopJsonString(mJson, "module", pModule) || pModule.empty()) {
-            return fail("Invalid Player plugin manifest (missing module): " + pid);
-        }
-        if (!extractTopJsonString(mJson, "icon", pIcon) || pIcon.empty()) {
-            return fail("Invalid Player plugin manifest (missing icon): " + pid);
-        }
+        if (!editor::plugin::isValidPluginId(pid)) return fail("Invalid Player plugin id: " + pid);
+        const auto prefix = "plugins/" + pid + "/";
+        const std::string manifestRel = prefix + "plugin.json";
         if (!embed(manifestRel)) return false;
-        if (!embed("plugins/" + pid + "/" + pModule)) return false;
-        if (!embed("plugins/" + pid + "/" + pIcon)) return false;
-        std::vector<std::string> extraAssets;
-        extractJsonStringArray(mJson, "assets", extraAssets);
-        for (const std::string& assetRel : extraAssets) {
-            if (!embed("plugins/" + pid + "/" + assetRel)) return false;
+        const auto& bytes = blobs[embedded.at(manifestRel)].data;
+        hash::FrameValue manifest;
+        std::string error;
+        if (bytes.empty() || !protocol::JsonParser({reinterpret_cast<const char*>(bytes.data()), bytes.size()}).parse(manifest) ||
+            editor::plugin::validateManifest(manifest, pid, {}, {}, error, true) != editor::plugin::PluginStatus::Ok)
+            return fail("Invalid Player plugin manifest: " + pid + " " + error);
+        const auto icon = manifest.getString("icon");
+        if (icon.empty()) return fail("Invalid Player plugin manifest (missing icon): " + pid);
+        if (!embed(prefix + manifest.getString("module")) || !embed(prefix + icon)) return false;
+        if (const auto* assets = manifest.findKey("assets")) {
+            for (const auto& asset : assets->arrayVal) if (!embed(prefix + asset.strVal)) return false;
         }
         if (!firstPlug) { pluginIndexOss << ','; pluginIconsOss << ','; }
         firstPlug = false;
-        pluginIndexOss << '"' << jsonString(pid + "/plugin.json") << '"';
-        pluginIconsOss << "{\"id\":\"" << jsonString(pid)
-                       << "\",\"name\":\"" << jsonString(pName)
-                       << "\",\"icon\":\"" << jsonString(pid + "/" + pIcon) << "\"}";
+        pluginIndexOss << unicode::jsonEscape(pid + "/plugin.json");
+        pluginIconsOss << "{\"id\":" << unicode::jsonEscape(pid)
+                       << ",\"name\":" << unicode::jsonEscape(manifest.getString("name"))
+                       << ",\"icon\":" << unicode::jsonEscape(pid + "/" + icon) << '}';
     }
     pluginIndexOss << ']';
     pluginIconsOss << ']';
@@ -1815,51 +1610,30 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
         sceneName.resize(sceneName.size() - std::strlen(extension)); break;
     }
     sceneName += ".hash";
+    // Script data is ordinary JSON with literal '<' escaped to prevent a
+    // document title or resource name from closing the manifest element.
+    const auto scriptJson = [](std::string_view value) {
+        auto encoded = unicode::jsonEscape(value);
+        for (auto pos = encoded.find('<'); pos != encoded.npos; pos = encoded.find('<', pos + 6))
+            encoded.replace(pos, 1, "\\u003c");
+        return encoded;
+    };
     std::ostringstream metadata;
-    metadata << "{\"name\":\"" << jsonString(sceneName)
-             << "\",\"sourceURL\":\"https://frame.local/index.html\",\"links\":null,\"files\":[";
+    metadata << "{\"name\":" << scriptJson(sceneName)
+             << ",\"sourceURL\":\"https://frame.local/index.html\",\"links\":null,\"files\":[";
     for (size_t i = 0; i < blobs.size(); ++i) {
         if (i) metadata << ',';
-        metadata << "{\"path\":";
-        if (i == 0) metadata << "null";
-        else metadata << '"' << jsonString(blobs[i].path) << '"';
-        metadata << ",\"type\":\"" << blobs[i].mime << "\",\"size\":" << blobs[i].data.size() << '}';
+        metadata << "{\"path\":" << (i == 0 ? "null" : scriptJson(blobs[i].path))
+                 << ",\"type\":\"" << blobs[i].mime << "\",\"size\":" << blobs[i].data.size() << '}';
     }
     metadata << "]}";
-                static constexpr const char* kPolicy =
-                    "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data:; "
-                    "style-src 'unsafe-inline' blob: data:; img-src blob: data:; font-src blob: data:; "
-                    "media-src blob: data:; connect-src blob: data:; worker-src blob: data:; "
-                    "frame-src blob: data:; base-uri 'none'; object-src 'none'; form-action 'none'";
-                static constexpr const char* kBootJs =
-                    "(function(){"
-                    "const manifest=document.getElementById('frame-player-manifest'),info=JSON.parse(manifest.textContent),"
-                    "parts=info.files.map(()=>[]),urls=new Map(),files=new Map(),base=new URL('.',location.href),original=new URL('.',info.sourceURL);"
-                    "function canonical(path){return decodeURIComponent(path).split('/').map(p=>encodeURIComponent(p).replace(/[!'()*]/g,c=>'%'+c.charCodeAt(0).toString(16).toUpperCase())).join('/');}"
-                    "function key(value){const raw=String(value),url=new URL(raw,base);"
-                    "for(const root of [base,original])if(url.origin===root.origin&&url.pathname.startsWith(root.pathname))return canonical(url.pathname.slice(root.pathname.length))+url.search;"
-                    "throw Error('Resource is not embedded in this player: '+raw);}"
-                    "for(const block of document.querySelectorAll('script[data-frame-player-bytes]')){"
-                    "const index=Number(block.dataset.framePlayerBytes);"
-                    "if(!Number.isInteger(index)||!parts[index])throw Error('Invalid embedded player resource');"
-                    "const bytes=atob(block.textContent.trim()),part=new Uint8Array(bytes.length);"
-                    "for(let i=0;i<bytes.length;i++)part[i]=bytes.charCodeAt(i);parts[index].push(part);block.remove();}"
-                    "const blobs=info.files.map((row,i)=>{const blob=new Blob(parts[i],{type:row.type});parts[i]=null;"
-                    "if(blob.size!==row.size)throw Error('Incomplete embedded player resource: '+(row.path||info.name));"
-                    "if(row.path!==null)files.set(row.path,blob);return blob;});"
-                    "const blob=value=>{const path=key(value),file=files.get(path);if(!file)throw Error('Resource is not embedded in this player: '+String(value));return file;};"
-                    "const resource=value=>{const raw=String(value);if(/^(data:|blob:)/i.test(raw))return raw;"
-                    "const path=key(raw);if(!urls.has(path))urls.set(path,URL.createObjectURL(blob(raw)));return urls.get(path);};"
-                    "document.documentElement.setAttribute('data-frame-player','');"
-                    "window.frameHTMLPlayer={scene:blobs[0],name:info.name,links:info.links,blob,resource};"
-                    "manifest.remove();})();";
 
     std::ostringstream out;
     out << source.substr(0, startAt + 1)
         << "\n<meta charset=\"utf-8\">\n<meta name=\"frame-player\" content=\"1\">\n"
-        << "<meta http-equiv=\"Content-Security-Policy\" content=\"" << kPolicy << "\">\n"
+        << "<meta http-equiv=\"Content-Security-Policy\" content=\"" << policy << "\">\n"
         << "<link rel=\"icon\" href=\"data:,\">\n<script id=\"frame-player-manifest\" type=\"application/json\">"
-        << metadata.str() << "</script>\n";
+        << metadata.view() << "</script>\n";
     constexpr size_t blockBytes = 192u * 1024u;
     for (size_t i = 0; i < blobs.size(); ++i) {
         const auto& data = blobs[i].data;
@@ -1869,8 +1643,9 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
                 << hash::encodeBase64(std::span<const u8>(data.data() + offset, size)) << "</script>\n";
         }
     }
-    out << "<script>" << kBootJs << "</script>\n" << cleanHead << source.substr(headEnd);
-    const std::string result = out.str();
+    out << "<script>(" << bootstrap << ")();</script>\n" << cleanHead << source.substr(headEnd);
+    if (!out) return fail("Cannot write HTML Player output");
+    const auto result = out.view();
     outBytes.assign(result.begin(), result.end());
     return true;
 #if defined(__cpp_exceptions)

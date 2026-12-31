@@ -2,11 +2,12 @@
 import gzip
 from pathlib import Path
 import struct
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
+from architecture import ARCHIVE, EARLY_ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
 from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, require_material_edit_links, require_uv_edit_links, require_replica_eval_links, require_spline_ops_links, require_mesh_ops_links, require_anim_edit_links, require_morph_links, require_physics_links, require_hash_plan_links, require_file_policy_links, require_doc_session_links, require_plugin_contract_links, require_scene_control_links, require_field_descriptor_batch_links, require_view_state_links, require_render_diagnostics_links, require_collab_contract_links, require_belt_routing_links, require_mesh_inspect_links, require_mesh_to_patch_links, require_soft_selection_links, require_wasm_editor_core_links, require_gizmo_gesture_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_solo_links, require_delete_links, require_creation_links, require_copy_links, require_convert_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
@@ -23,6 +24,19 @@ def scan_text(text, lang='js'):
     scan = Scan()
     scan.parse('index.html' if lang == 'js' else 'native/src/app_frame/main.cpp', 'sample', text, lang=lang)
     return scan
+
+
+class BrowserOperations(unittest.TestCase):
+    def test_unique_current_operations(self):
+        from architecture import browser_bindings
+        def parse(*keys):
+            table = ''.join("\n          '" + key + "': run," for key in keys)
+            return browser_bindings('const sessionBridge = createFrameSessionBridge({\n        hostOps: {' +
+                                    table + '\n        }\n      });', ['mesh.edit', 'scene.open'])
+        self.assertEqual(parse('mesh.edit'), ['mesh.edit'])
+        for keys in [(), ('mesh.edit', 'mesh.edit'), ('scene.open', 'retired')]:
+            with self.assertRaises(ValueError):
+                parse(*keys)
 
 
 class InventoryTests(unittest.TestCase):
@@ -55,21 +69,21 @@ class InventoryTests(unittest.TestCase):
 
     def test_receipt_selection(self):
         with patch('architecture.subprocess.check_output') as git:
-            self.assertEqual(receipt_for('U2.2e')['stage'], 'U2.2e')
-            with self.assertRaises(ValueError):
-                receipt_for('../U0')
-            with self.assertRaises(ValueError):
-                receipt_for('U3bh-cleanup/other')
-            with patch.object(Path, 'read_bytes', return_value=b'{"stage":"U3bh-cleanup"}'):
-                self.assertEqual(receipt_for('U3bh-cleanup')['stage'], 'U3bh-cleanup')
+            for stage in ('../U0', 'U3bh-cleanup/other', 'current/..'):
+                with self.assertRaises(ValueError):
+                    receipt_for(stage)
+            with patch.object(Path, 'read_bytes', return_value=b'{"stage":"current"}'):
+                self.assertEqual(receipt_for('current')['stage'], 'current')
             with patch.object(Path, 'read_bytes', return_value=b'{'):
                 with self.assertRaises(ValueError):
-                    receipt_for('U3w')
+                    receipt_for('current')
             git.assert_not_called()
-            git.return_value = b'{"stage":"U1.4","revision":"abc"}'
-            with patch.object(Path, 'read_bytes', side_effect=FileNotFoundError):
-                self.assertEqual(trend(receipt_for('U1.4'))['deliveryBytes'], {})
-            self.assertEqual(git.call_args.args[0], ['git', 'cat-file', 'blob', f'{ARCHIVE}:native/evidence/U1.4.json'])
+            git.return_value = b'{"stage":"U3bh-cleanup"}'
+            self.assertEqual(receipt_for('U3bh-cleanup')['stage'], 'U3bh-cleanup')
+            self.assertEqual(git.call_args.args[0], ['git', 'cat-file', 'blob', f'{ARCHIVE}:native/evidence/U3bh-cleanup.json'])
+            git.side_effect = [subprocess.CalledProcessError(128, 'git'), b'{"stage":"U1.4","revision":"abc"}']
+            self.assertEqual(trend(receipt_for('U1.4'))['deliveryBytes'], {})
+            self.assertEqual(git.call_args.args[0], ['git', 'cat-file', 'blob', f'{EARLY_ARCHIVE}:native/evidence/U1.4.json'])
 
     def test_hardware_needs_both_choosers_and_bound_views(self):
         names = {'frame::parametric::chooseHardware'}
@@ -143,8 +157,8 @@ class InventoryTests(unittest.TestCase):
         objects = {'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp', 'spline_line_cut.cpp',
                    'cage_resolver.cpp', 'spline_generators.cpp', 'surface_builder.cpp'}
         abi = {'frame_wasm_spline_' + name for name in
-               ('tangent_ends', 'set_soft', 'carry_handles', 'boundaries', 'delete_elements', 'set_sequence', 'split', 'split_edit', 'line_cut', 'copy_plan', 'extrude_v1')}
-        abi.update({'frame_wasm_spline_classify_cell', 'frame_wasm_spline_surface_kinds', 'frame_wasm_cage_resolve',
+               ('tangent_ends', 'set_soft', 'carry_handles', 'boundaries', 'delete_elements', 'set_sequence', 'split', 'split_edit', 'line_cut', 'extrude_v1')}
+        abi.update({'frame_wasm_spline_surface_kinds', 'frame_wasm_cage_resolve',
                     'frame_wasm_cage_translated_rings', 'frame_wasm_cage_ring_candidate'})
         reader = 'frame::(anonymous namespace)::readBoundaries'
         pc.add(reader)
@@ -278,12 +292,20 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(differences(x, descriptor(['y', 'x'], True)), [])
         self.assertEqual(differences(x, descriptor(['x'], False)), ['schema', 'required', 'readOnlyHint'])
 
+    def test_operation_registration_uses_the_live_catalogue(self):
+        scan = scan_text('void f(){bus.registerCommand(Operation::Batch, executor);}', 'cpp')
+        self.assertEqual(len(scan.registrations['native', 'api.batch']), 1)
+        with self.assertRaisesRegex(ValueError, 'Unknown catalogue operation'):
+            scan_text('void f(){bus.registerCommand(Operation::NotACommand, executor);}', 'cpp')
+
     def test_unknown_dynamic_registration_fails_closed(self):
         with self.assertRaisesRegex(ValueError, 'dynamic registerCommand'):
             scan_text('void a(){bus.registerCommand({variable, "desc", {}}, executor);}', 'cpp')
 
     def test_new_command_enters_union_before_review(self):
-        scan = scan_text("register('example.new', 'Test', {}, false, () => {});")
+        table = 'const commandCatalog=(()=>{return {"example.new":[1,"Test",{},false]};})();'
+        self.assertFalse(scan_text(table).registrations)
+        scan = scan_text(table + 'bindFrameCommands(commandCatalog, tools, collaboration, sessionBridge.exec, runBatch);')
         live = {'web':[], 'native':[{'name':'example.live'}]}
         _, names, problems = command_union(scan, {'example.old':'U2'}, live)
         self.assertEqual(names, {'example.old','example.new','example.live'})
@@ -350,7 +372,9 @@ class InventoryTests(unittest.TestCase):
         pe[0x180:0x184] = b'\x90\x90\x90\xc3'
         pe[0x190:0x190 + 64] = core_id.encode('ascii')
 
-        html = b'<script id="frame-core" type="text/plain">' + b64encode(gzip.compress(wasm)) + b'</script>'
+        from hashlib import sha256
+        html = (b'<meta name="frame-wasm" content="sha256-' + b64encode(sha256(wasm).digest()) + b'">'
+                b'<script id="frame-core" type="text/plain">' + b64encode(gzip.compress(wasm)) + b'</script>')
         def build_overlay(html_payload):
             gz_html = gzip.compress(html_payload)
             base = len(pe)
@@ -607,15 +631,15 @@ class InventoryTests(unittest.TestCase):
 
     def test_project_link_proof_requires_objects_symbol_and_wasm_export(self):
         pc = {'frame::editor::ai_detail::registerViewAndDiagnostics'}
-        web = set()
+        web = {'frame::projectPointMm'}
         objects = {'pure_math.cpp', 'viewport_camera.cpp', 'frame_ai_views.cpp'}
-        functions = {'frame_wasm_project_point_v1'}
-        exports = ['frame_wasm_project_point_v1']
-        refs = {'frame_wasm_project_point_v1'}
+        functions = {'frame_wasm_doc_session_exec_v1'}
+        exports = ['frame_wasm_doc_session_exec_v1']
+        refs = {'frame_wasm_doc_session_exec_v1'}
         proof = require_project_links(pc, web, objects, functions, exports, refs)
         self.assertEqual(proof['desktop'], 'frame::editor::ai_detail::registerViewAndDiagnostics')
         self.assertEqual(proof['implementation'], 'frame::projectPointMm')
-        self.assertEqual(proof['wasmExport'], 'frame_wasm_project_point_v1')
+        self.assertEqual(proof['wasmExport'], 'frame_wasm_doc_session_exec_v1')
         self.assertFalse(proof['projectStandalone'])
         with self.assertRaises(ValueError):
             require_project_links(set(), web, objects, functions, exports, refs)
@@ -781,7 +805,7 @@ class InventoryTests(unittest.TestCase):
               'frame::editor::planDrop', 'frame::SceneStore::reparentOrReorderRootsWithUndo'}
         objects = {'command_service.cpp', 'documentation.cpp', 'author_contract.cpp', 'ungroup.cpp', 'file_instance.cpp',
                    'scene_instances.cpp', 'scene_hierarchy.cpp', 'parent_edit.cpp'}
-        abi = {'frame_wasm_doc_session_history_v1', 'frame_wasm_doc_session_dispatch_v1', 'frame_wasm_doc_v1', 'frame_wasm_write_instance_v1', 'frame_wasm_instance_local_v1', 'frame_wasm_instance_source_v1', 'frame_wasm_author_transform_v1',
+        abi = {'frame_wasm_doc_session_history_v1', 'frame_wasm_doc_session_exec_v1', 'frame_wasm_doc_v1', 'frame_wasm_write_instance_v1', 'frame_wasm_instance_local_v1', 'frame_wasm_instance_source_v1', 'frame_wasm_author_transform_v1',
                'frame_wasm_move_rows_v1'}
         web = {'frame::Mat4d::tryInverseAffine', 'frame::doc::references'}
         for missing in web:
@@ -868,7 +892,7 @@ class InventoryTests(unittest.TestCase):
         objects = {'author_contract.cpp', 'frame_value.cpp', 'frame_ai_collaboration.cpp'}
         abis = ['frame_wasm_author_validate_v1',
                 'frame_wasm_author_transform_v1',
-                'frame_wasm_doc_session_dispatch_v1',
+                'frame_wasm_doc_session_exec_v1',
                 'frame_wasm_author_reference_status_v1']
         proof = require_author_links(pc, web, objects, set(abis), abis, set(abis))
         self.assertEqual(proof['wasmExports'], abis)
@@ -913,9 +937,8 @@ class InventoryTests(unittest.TestCase):
               'frame::editor::creation::resolveCreateName'}
         objs = {'creation_edit.cpp', 'scene_creation.cpp', 'frame_ai_tools.cpp'}
         abis = ['frame_wasm_creation_catalog_v1',
-                'frame_wasm_validate_params_v1',
                 'frame_wasm_plan_creation_placement_v1',
-                'frame_wasm_validate_create_inputs_v1']
+                'frame_wasm_doc_session_exec_v1']
         proof = require_creation_links(pc, pc, objs, set(abis), abis, set(abis))
         self.assertEqual(proof['wasmExports'], abis)
         self.assertTrue(proof['wasmValidateStandalone'])
@@ -1077,22 +1100,22 @@ class InventoryTests(unittest.TestCase):
               'frame::SceneStore::resolvePickedOccurrence'}
         web = {'frame::editor::replica::objectRelativeFrame',
                'frame::editor::replica::computeDirtyReplicaClosure',
-               'frame::editor::replica::evaluateReplicaGraph',
-               'frame::editor::replica::materializeRunSlice'}
+               'frame::editor::replica::planReplicaFamily',
+               'frame::editor::replica::resolvePickOccurrence'}
         objs = {'replica_graph.cpp', 'cloner.cpp', 'scene_instances.cpp',
                 'frame_ai_views.cpp', 'frame_ai_editing.cpp'}
         abis = ['frame_wasm_relative_frame_v1',
                 'frame_wasm_surface_cofactor_v1',
                 'frame_wasm_replica_dirty_v1',
-                'frame_wasm_replica_eval_v1',
-                'frame_wasm_replica_materialize_v1',
-                'frame_wasm_replica_pick_v1']
+                'frame_wasm_replica_plan_v1',
+                'frame_wasm_symmetry_placements', 'frame_wasm_pack_object_frames_v1',
+                'frame_wasm_replica_pick_v1', 'frame_wasm_doc_replica_rows_v1']
         proof = require_replica_eval_links(pc, web, objs, set(abis), abis, set(abis))
         self.assertEqual(proof['wasmExports'], abis)
         self.assertTrue(proof['wasmRelativeStandalone'])
         self.assertTrue(proof['wasmDirtyStandalone'])
-        self.assertTrue(proof['wasmEvalStandalone'])
-        self.assertTrue(proof['wasmMaterializeStandalone'])
+        self.assertTrue(proof['wasmPlanStandalone'])
+        self.assertTrue(proof['wasmPickStandalone'])
         for missing in abis:
             with self.assertRaises(ValueError):
                 require_replica_eval_links(pc, web, objs, set(abis), abis, set(abis) - {missing})
@@ -1112,10 +1135,11 @@ class InventoryTests(unittest.TestCase):
                  'frame::spline_outline_cage::applySplineOutline',
                  'frame::spline_authoring::applySplineCopyOrExtrude'}
         sp_web = {'frame::editor::spline_ops::planMaterialRemapRanges',
-                  'frame::spline_outline_cage::prepareSplineOutlinePlanar'}
+                  'frame::spline_outline_cage::prepareSplineOutline', 'frame::spline_outline_cage::applySplineOutline'}
         sp_objs = {'spline_ops_edit.cpp', 'spline_outline_cage.cpp', 'spline_authoring.cpp', 'frame_ai_editing.cpp'}
         sp_abis = ['frame_wasm_spline_edit_plan_v1',
-                   'frame_wasm_spline_extrude_v1',
+                   'frame_wasm_spline_extrude_v1', 'frame_wasm_spline_outline_prepare',
+                   'frame_wasm_spline_outline_apply', 'frame_wasm_spline_outline_free',
                    'frame_wasm_patch_remap_v1']
         sproof = require_spline_ops_links(sp_pc, sp_web, sp_objs, set(sp_abis), sp_abis, set(sp_abis))
         self.assertEqual(sproof['wasmExports'], sp_abis)
@@ -1154,7 +1178,6 @@ class InventoryTests(unittest.TestCase):
                  'frame::editor::anim_edit::editSpatialTangent'}
         a_objs = {'animation_edit.cpp', 'animation.cpp', 'frame_ai_animation.cpp', 'editor_ui_fields.cpp'}
         a_abis = ['frame_wasm_anim_plan_key_v1',
-                  'frame_wasm_anim_batch_v1',
                   'frame_wasm_anim_timeline_v1',
                   'frame_wasm_anim_apply_psr_v1',
                   'frame_wasm_anim_timed_graph_v1',
@@ -1215,6 +1238,13 @@ class InventoryTests(unittest.TestCase):
                    'frame_wasm_share_link_v1']
         hproof = require_hash_plan_links(hp_pc, hp_web, hp_objs, set(hp_abis), hp_abis, set(hp_abis))
         self.assertEqual(hproof['wasmExports'], hp_abis)
+        inline = hp_web - {'frame::hash::plan::computeIndexVersion'}
+        with self.assertRaises(ValueError):
+            require_hash_plan_links(hp_pc, inline, hp_objs, set(hp_abis), hp_abis, set(hp_abis))
+        proof = require_hash_plan_links(hp_pc, inline, hp_objs, set(hp_abis), hp_abis, set(hp_abis),
+            "11:void std::__2::__introsort<int, frame::hash::plan::computeIndexVersion(std::span<int>)::cmp>()")
+        self.assertTrue(proof['wasmIndexSort'])
+        self.assertFalse(proof['wasmIndexStandalone'])
         for missing in hp_abis:
             with self.assertRaises(ValueError):
                 require_hash_plan_links(hp_pc, hp_web, hp_objs, set(hp_abis), hp_abis, set(hp_abis) - {missing})
@@ -1277,8 +1307,8 @@ class InventoryTests(unittest.TestCase):
 
     def test_u8a_view_origin_render_and_diagnostics_link_proof(self):
         vs_objs = {'view_state.cpp', 'frame_ai_views.cpp', 'scene_instances.cpp', 'viewport_bounds.cpp'}
-        vs_abis = ['frame_wasm_view_shading_v1', 'frame_wasm_view_camera_math_v1',
-                   'frame_wasm_floating_origin_v1', 'frame_wasm_plan_view_set_v1']
+        vs_abis = ['frame_wasm_shading_flags', 'frame_wasm_view_camera_math_v1',
+                   'frame_wasm_needs_rebase', 'frame_wasm_view_tools', 'frame_wasm_open_view', 'frame_wasm_close_view', 'frame_wasm_doc_session_exec_v1']
         self.assertEqual(
             require_view_state_links(set(), set(), vs_objs, set(vs_abis), vs_abis, set(vs_abis))['wasmExports'],
             vs_abis)
@@ -1303,7 +1333,7 @@ class InventoryTests(unittest.TestCase):
 
     def test_u10a_collab_and_app_describe_link_proof(self):
         objs = {'collab_contract.cpp', 'frame_ai_collaboration.cpp', 'frame_ai_tools.cpp'}
-        abis = ['frame_wasm_doc_session_dispatch_v1', 'frame_wasm_doc_session_host_v1']
+        abis = ['frame_wasm_doc_session_exec_v1', 'frame_wasm_doc_session_host_v1']
         self.assertEqual(
             require_collab_contract_links(set(), set(), objs, set(abis), abis, set(abis))['wasmExports'],
             abis)
@@ -1320,7 +1350,7 @@ class InventoryTests(unittest.TestCase):
         cases = [
             (require_belt_routing_links, {'belt_routing.cpp', 'frame_ai_views.cpp'}, 'frame_wasm_belt_route'),
             (require_mesh_inspect_links, {'mesh_edit.cpp', 'frame_ai_editing.cpp'}, 'frame_wasm_mesh_topology_v1'),
-            (require_mesh_to_patch_links, {'surface_recognition.cpp', 'spline_edit.cpp', 'frame_ai_editing.cpp'}, 'frame_wasm_surface_recognize'),
+            (require_mesh_to_patch_links, {'surface_recognition.cpp', 'spline_edit.cpp', 'scene_hierarchy.cpp', 'frame_ai_editing.cpp'}, 'frame_wasm_surface_recognize'),
             (require_soft_selection_links, {'mesh_edit.cpp', 'frame_ai_views.cpp'}, 'frame_wasm_soft_selection_weights'),
         ]
         for fn, objs, abi in cases:
@@ -1351,12 +1381,16 @@ class InventoryTests(unittest.TestCase):
             'frame::editor::ai_detail::registerCollaborationAndData',
             'frame::editor::ai_detail::executeCommand',
         }
-        abis = ['frame_wasm_doc_session_default_v1', 'frame_wasm_doc_session_create_v1',
-                'frame_wasm_doc_session_destroy_v1', 'frame_wasm_doc_session_reset_v1',
-                'frame_wasm_doc_session_dispatch_v1', 'frame_wasm_doc_session_exec_v1',
+        abis = ['frame_wasm_doc_session_default_v1', 'frame_wasm_doc_session_exec_v1',
                 'frame_wasm_doc_session_mesh_meta_v1', 'frame_wasm_doc_session_views_v1',
                 'frame_wasm_doc_session_host_v1', 'frame_wasm_doc_session_history_v1',
                 'frame_wasm_doc_session_batch_v1']
+        pc = syms - {'frame::editor::ai_detail::registerCoreAppAndCatalogue'}
+        for rows in ({1}, {1, 2}, {1, 3}, {2, 3}):
+            with self.assertRaises(ValueError):
+                require_wasm_editor_core_links(pc, syms, objs, set(abis), abis, set(abis), rows)
+        inline = require_wasm_editor_core_links(pc, syms, objs, set(abis), abis, set(abis), {1, 2, 3})
+        self.assertEqual(inline['desktopCatalogueHandlers'], [1, 2, 3])
         proof = require_wasm_editor_core_links(syms, syms, objs, set(abis), abis, set(abis))
         self.assertEqual(proof['wasmExports'], abis)
         self.assertTrue(proof['desktopStandalone'])

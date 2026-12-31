@@ -153,17 +153,14 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
     // =========================================================================
     // 5. Materials & Tags (exact Web canonical schemas)
     // =========================================================================
-    bus.registerCommand(
-        {"material.remove", "Remove material tags from an object (1 Undo)",
-         {{"id", ArgType::EntityId, true}, {"tag", ArgType::String, false}}},
+    bus.registerCommand(Operation::MaterialRemove,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, HostEffectKind::ImageDecode, "materialRemove", args);
+                return suspendHostCommand(*state, scene, args);
             }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             const u32 sl = scene.toDense(id);
-            const u32 mi = scene.meshIndices()[sl];
             const auto* beforeTags = scene.materialTags(id);
             const bool hadNoTags = (!beforeTags || beforeTags->empty());
             u32 afterBase = scene.materialIds()[sl];
@@ -191,26 +188,17 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     return {true, "No material assignment to remove", id};
                 afterBase = kInvalidU32;
             }
-            const bool clearDirect = hadNoTags && afterTags.empty();
             HistoryEntry history{"Remove Material", {}};
             scene.appendMaterialTagEdit(history, id, afterBase, std::move(afterTags), meshes);
             scene.commitHistory(std::move(history));
-            if (!meshes && state->effects) {
-                state->effects->emitPostEffect(HostEffectKind::MeshApplyMaterialTags, reply::record({
-                    {"id", scene.guids()[sl].toHex()}, {"meshIndex", mi}, {"clearDirectSlots", clearDirect}
-                }));
-            }
+
             return {true, "Removed material assignment", id};
         });
 
-    bus.registerCommand(
-        {"material.assign", "Assign a material to an entity, explicit triangle faces, persistent patch cells (index or edge-key), named surfaces, or current selection (1 Undo)",
-         {{"id", ArgType::EntityId, true}, {"material", ArgType::String, true},
-          {"selection", ArgType::Bool, false}, {"faces", ArgType::Any, false},
-          {"cells", ArgType::Any, false}, {"surface", ArgType::String, false}, {"surfaces", ArgType::Any, false}}},
+    bus.registerCommand(Operation::MaterialAssign,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, HostEffectKind::ImageDecode, "materialAssign", args);
+                return suspendHostCommand(*state, scene, args);
             }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
@@ -358,21 +346,14 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             newTag.surfaceNames = std::move(surfList);
             if (!scene.assignMaskedMaterialWithUndo(id, std::move(newTag), meshes))
                 return {false, "Invalid material mask or stale patch selection"};
-            if (!meshes && state->effects) {
-                state->effects->emitPostEffect(HostEffectKind::MeshApplyMaterialTags, reply::record({
-                    {"id", scene.guids()[slot].toHex()}, {"meshIndex", mi}
-                }));
-            }
+
             return {true, "Assigned masked material", id};
         });
 
-    bus.registerCommand(
-        {"material.surfaces", "List, define, delete, or validate persistent named patch surfaces (stored by canonical cell edge-key signatures across tessellation rebuilds and HASH save/open)",
-         {{"id", ArgType::EntityId, true}, {"action", ArgType::String, false},
-          {"name", ArgType::String, false}, {"cells", ArgType::Any, false}, {"selection", ArgType::Bool, false}}},
+    bus.registerCommand(Operation::MaterialSurfaces,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, HostEffectKind::ImageDecode, "materialSurfaces", args);
+                return suspendHostCommand(*state, scene, args);
             }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
@@ -424,22 +405,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             };
 
             if (action == "list") {
-                if (!meshes && !cellKeys.empty() && mi != kInvalidU32 && state->effects) {
-                    auto* fx = state->effects;
-                    const u32 rSlot = fx->nextRequestSlot();
-                    if (const auto* rep = fx->replyFor(rSlot)) {
-                        if (rep->ok && rep->blob.size() >= cellKeys.size() * 8u) {
-                            std::vector<u32> pairs(cellKeys.size() * 2u);
-                            std::memcpy(pairs.data(), rep->blob.data(), pairs.size() * 4u);
-                            return emitList(&pairs);
-                        }
-                        return emitList();
-                    }
-                    fx->queueRequest(rSlot, HostEffectKind::MeshReadback, reply::record({
-                        {"op", "patchCellRanges"}, {"id", hashHex}, {"meshIndex", mi}, {"cellCount", cellKeys.size()}
-                    }));
-                    return CommandResult::suspendForHostEffects();
-                }
+
                 return emitList();
             }
             if (action == "validate") return materialReport(scene.validateMaterials(meshes, id), hashHex);
@@ -569,10 +535,6 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                             }
                         }
                     }
-                } else if (state && state->effects) {
-                    state->effects->emitPostEffect(HostEffectKind::MeshApplyMaterialTags, reply::record({
-                        {"id", ownerGuid.toHex()}, {"meshIndex", self.meshIndices()[self.toDense(eid)]}
-                    }));
                 }
                 self.markMeshPaletteDirty();
             };
@@ -587,12 +549,10 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             return emitList();
         });
 
-    bus.registerCommand(
-        {"diagnostics.materials", "Validate all material tags, named patch surfaces, and face masks across the scene or a single object before saving",
-         {{"id", ArgType::EntityId, false}}},
+    bus.registerCommand(Operation::DiagnosticsMaterials,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, HostEffectKind::MeshReadback, "diagnosticsMaterials", args);
+                return suspendHostCommand(*state, scene, args);
             }
             EntityId filter = EntityId::invalid();
             if (const auto* idp = CommandBus::getArg<EntityId>(args, "id"); idp && idp->isValid()) {
@@ -610,14 +570,10 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             return materialReport(scene.validateMaterials(meshes, filter), {}, checkedObjects, checkedTags, checkedSurfaces);
         });
 
-    bus.registerCommand(
-        {"material.texture", "Assign, instance, or remove a texture slot on a non-default material (1 Undo)",
-         {{"material", ArgType::String, true}, {"slot", ArgType::String, true}, {"url", ArgType::String, false},
-          {"asset", ArgType::String, false}, {"base64", ArgType::String, false}, {"name", ArgType::String, false},
-          {"channel", ArgType::String, false}, {"packed", ArgType::Bool, false}, {"remove", ArgType::Bool, false}}},
+    bus.registerCommand(Operation::MaterialTexture,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, HostEffectKind::ImageDecode, "materialTexture", args);
+                return suspendHostCommand(*state, scene, args);
             }
             u32 mid = kInvalidU32;
             if (!resolveMaterialToken(scene, *CommandBus::getArg<std::string>(args, "material"), mid) || mid >= scene.materials().size())
@@ -690,29 +646,6 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                         if (!state->viewport.decodeImage(rec, rgba, rec.width, rec.height))
                             return {false, "Invalid image", {}, "INVALID_ARGUMENT"};
                         op.alpha = slot == kMapColor && MaterialRecord::hasAlpha(rgba);
-                    } else if (state->effects) {
-                        auto* fx = state->effects;
-                        const u32 rSlot = fx->nextRequestSlot();
-                        if (const auto* rep = fx->replyFor(rSlot)) {
-                            if (!rep->ok) {
-                                return {false, rep->errorMessage.empty() ? "Invalid image" : rep->errorMessage,
-                                        {}, staticErrorCode(rep->errorCode.empty() ? "INVALID_ARGUMENT" : rep->errorCode)};
-                            }
-                            rec.width  = static_cast<u32>(rep->data.findKey("width") ? rep->data.findKey("width")->asNumber(0) : 0);
-                            rec.height = static_cast<u32>(rep->data.findKey("height") ? rep->data.findKey("height")->asNumber(0) : 0);
-                            if (!rep->blob.empty()) rec.encodedBytes = rep->blob;
-                            if (const auto* ha = rep->data.findKey("hasAlpha"); ha && ha->kind == FrameValue::Kind::Bool) {
-                                op.alpha = (slot == kMapColor) && ha->boolVal;
-                            }
-                        } else {
-                            auto p = reply::record({
-                                {"op", "decodeTexture"}, {"slot", toLowerCopy(name)},
-                                {"name", rec.path}, {"checkAlpha", slot == kMapColor}
-                            });
-                            if (url) reply::field(p, "url", *url);
-                            fx->queueRequest(rSlot, HostEffectKind::ImageDecode, std::move(p), rec.encodedBytes);
-                            return CommandResult::suspendForHostEffects();
-                        }
                     }
                     aid = scene.addTextureAsset(std::move(rec));
                 }
@@ -779,12 +712,10 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
         return root;
     };
 
-    bus.registerCommand(
-        {"tag.list", "List available tag kinds and tag summary across the scene", {}},
+    bus.registerCommand(Operation::TagList,
         [&scene, state](const CommandArgs&) -> CommandResult {
             if (state && state->effects) {
-                return suspendForHostEffect(*state, HostEffectKind::PluginRuntimeOp,
-                    reply::record({{"op", "tagList"}}));
+                return suspendForHostEffect(*state);
             }
             u32 morphCnt = 0, physCnt = 0, curvCnt = 0, matCnt = 0;
             for (u32 i = 0; i < scene.count(); ++i) {
@@ -807,12 +738,10 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 {"morph", morphCnt}, {"physics", physCnt}, {"curvature", curvCnt}, {"material", matCnt}});
         });
 
-    bus.registerCommand(
-        {"tag.read", "Read detailed state of a tag (kind: morph|physics|curvature or plugin tag) on entities",
-         {{"ids", ArgType::EntityList, true}, {"kind", ArgType::String, true}}},
+    bus.registerCommand(Operation::TagRead,
         [&scene, meshes, state, findPluginTagDecl, readOpaqueAuthoring, authoringBucketConst](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, HostEffectKind::PluginRuntimeOp, "tagRead", args);
+                return suspendHostCommand(*state, scene, args);
             }
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             if (ids.empty()) return {false, "ids must not be empty"};
@@ -822,11 +751,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             FrameValue plugDecl{};
             const bool isPlugin = !isBuiltin && findPluginTagDecl(rawK, plugDecl);
             if (!isBuiltin && !isPlugin) {
-                if (state && state->effects) {
-                    return suspendForHostEffect(*state, HostEffectKind::PluginRuntimeOp, reply::record({
-                        {"op", "tagRead"}, {"args", commandArgsToFrameValue(scene, args)}
-                    }));
-                }
+
                 return {false, "Unknown tag kind: " + k};
             }
             for (auto id : ids) if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
@@ -887,13 +812,10 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             return result;
         });
 
-    bus.registerCommand(
-        {"tag.set", "Create, enable, disable, or configure a tag (morph|physics|curvature or plugin tag) on entities",
-         {{"ids", ArgType::EntityList, true}, {"kind", ArgType::String, true}, {"enabled", ArgType::Bool, true},
-          {"uid", ArgType::String, false}, {"add", ArgType::Bool, false}, {"params", ArgType::Any, false}}},
+    bus.registerCommand(Operation::TagSet,
         [&scene, meshes, state, findPluginTagDecl, readOpaqueAuthoring, authoringBucket, authoringBucketConst](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, HostEffectKind::PluginRuntimeOp, "tagSet", args);
+                return suspendHostCommand(*state, scene, args);
             }
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             if (ids.empty()) return {false, "ids must not be empty"};
@@ -903,30 +825,13 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             FrameValue plugDecl{};
             const bool isPlugin = !isBuiltin && findPluginTagDecl(rawK, plugDecl);
             if (!isBuiltin && !isPlugin) {
-                if (state && state->effects) {
-                    return suspendForHostEffect(*state, HostEffectKind::PluginRuntimeOp, reply::record({
-                        {"op", "tagSet"}, {"args", commandArgsToFrameValue(scene, args)}
-                    }));
-                }
+
                 return {false, "Unknown tag kind: " + k};
             }
             for (EntityId id : ids) {
                 if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             }
-            if (!meshes && k == "morph" && state && state->effects) {
-                bool needsHostMeshMorph = false;
-                for (EntityId id : ids) {
-                    if (!scene.resolveSplineSource(id).isValid() && scene.kinds()[scene.toDense(id)] == EntityKind::Mesh) {
-                        needsHostMeshMorph = true;
-                        break;
-                    }
-                }
-                if (needsHostMeshMorph) {
-                    return suspendForHostEffect(*state, HostEffectKind::MorphPolygonOp, reply::record({
-                        {"op", "tagSetMorph"}, {"args", commandArgsToFrameValue(scene, args)}
-                    }));
-                }
-            }
+
             const bool en = *CommandBus::getArg<bool>(args, "enabled");
             const ValueArgument pStr{args, "params"};
             const auto& pObj = pStr.value();
@@ -964,7 +869,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                         }
                     }
                 }
-                std::vector<plugin::TagTargetPlan> plan;
+                plugin::TagSetPlan plan;
                 std::string planErr;
                 const auto st = plugin::planPluginTagSet(
                     plugDecl, rawK, static_cast<u32>(uniqueIds.size()), en, addFlag,
@@ -974,7 +879,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     return {false, planErr, {}, st == plugin::PluginStatus::TagNotFound ? "NOT_FOUND" : "INVALID_ARGUMENT"};
                 }
                 bool anyChanged = false;
-                for (const auto& p : plan) if (p.action != plugin::TagPlanAction::Noop) { anyChanged = true; break; }
+                for (const auto& p : plan.targets) if (p.action != plugin::TagPlanAction::Noop) { anyChanged = true; break; }
                 if (!anyChanged) return {true, "Updated " + rawK + " tag", uniqueIds[0]};
 
                 struct OpaqueSnap { Guid128 guid; std::optional<std::vector<u8>> bytes; };
@@ -988,7 +893,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     const Guid128 guid = scene.guids()[scene.toDense(eid)];
                     const auto* prev = scene.opaqueObjectParams(eid);
                     beforeSnaps.push_back({guid, prev ? std::optional<std::vector<u8>>(*prev) : std::nullopt});
-                    const auto& step = plan[ti];
+                    const auto& step = plan.targets[ti];
                     if (step.action != plugin::TagPlanAction::Noop) {
                         FrameValue& auth = authoringBucket(roots[ti]);
                         FrameValue* tags = auth.findKeyMut("tags");
@@ -1000,7 +905,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                             FrameValue nt = FrameValue::makeObject();
                             nt.objectVal.emplace_back("kind", FrameValue::makeString(rawK));
                             nt.objectVal.emplace_back("uid", FrameValue::makeString(scene.allocateFreshGuid().toHex()));
-                            nt.objectVal.emplace_back("params", step.normalizedParams);
+                            nt.objectVal.emplace_back("params", plan.params(step));
                             tags->arrayVal.push_back(std::move(nt));
                         } else if (step.action == plugin::TagPlanAction::Update) {
                             const auto& matched = existing[step.matchedTag];
@@ -1010,7 +915,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                                 const FrameValue* tu = t.findKey("uid");
                                 if (tk && tk->kind == FrameValue::Kind::String && tk->strVal == rawK &&
                                     (matched.uid.empty() || (tu && tu->kind == FrameValue::Kind::String && tu->strVal == matched.uid))) {
-                                    t.set("params", step.normalizedParams);
+                                    t.set("params", plan.params(step));
                                     break;
                                 }
                             }
@@ -1274,13 +1179,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             if (!anyTagChanged) {
                 return {true, "Updated " + k + " tag", ids[0]};
             }
-            if (!meshes && k == "curvature" && state && state->effects) {
-                auto ownersArr = reply::array(ids.size());
-                for (EntityId id : ids) reply::item(ownersArr, scene.guids()[scene.toDense(id)].toHex());
-                state->effects->emitPostEffect(HostEffectKind::CadPublish, reply::record({
-                    {"owners", std::move(ownersArr)}, {"forceFullLod", false}
-                }));
-            }
+
 
             std::vector<TagSnap> afterSnaps;
             afterSnaps.reserve(ids.size());
@@ -1304,16 +1203,10 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
     // =========================================================================
     // 6. Morph & Physics (exact Web canonical schemas)
     // =========================================================================
-    bus.registerCommand(
-        {"morph.edit", "Inspect or edit MorphTag poses, mode, weights, interpolation, regions, solve, or reference",
-         {{"id", ArgType::EntityId, true}, {"action", ArgType::String, true}, {"name", ArgType::String, false},
-          {"pose", ArgType::String, false}, {"mode", ArgType::String, false}, {"values", ArgType::Any, false},
-          {"deltas", ArgType::Any, false}, {"regions", ArgType::Any, false}, {"frame", ArgType::Int, false},
-          {"min", ArgType::Double, false}, {"max", ArgType::Double, false}, {"interpolation", ArgType::String, false},
-          {"nativeCurves", ArgType::Bool, false}, {"groups", ArgType::Any, false}, {"reference", ArgType::Bool, false}}},
+    bus.registerCommand(Operation::MorphEdit,
         [&scene, meshes, state, readDouble](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, HostEffectKind::MorphPolygonOp, "morphEdit", args);
+                return suspendHostCommand(*state, scene, args);
             }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
@@ -1374,29 +1267,13 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 return tagResult(*mt, true);
             }
 
-            if (!meshes && act != "inspect" && state->effects) {
-                const EntityKind ek = scene.kinds()[scene.toDense(id)];
-                const EntityId splineSrc = scene.resolveSplineSource(id);
-                const auto* existingMt = scene.morphTag(id);
-                const bool isPolyAdd = (act == "addtag" || act == "create") && !splineSrc.isValid() && ek == EntityKind::Mesh;
-                const bool isPolyExisting = existingMt && !existingMt->isSplineDomain;
-                if (isPolyAdd || isPolyExisting) {
-                    return suspendForHostEffect(*state, HostEffectKind::MorphPolygonOp, reply::record({
-                        {"op", "edit"}, {"args", commandArgsToFrameValue(scene, args)}
-                    }));
-                }
-            }
+
 
             auto commitMorphUndo = prepareMorphUndo(scene, id, meshes);
             auto evalNow = [&]() {
                 scene.markCadDirty();
                 if (meshes) scene.publishCad(*meshes);
-                else if (state->effects) {
-                    state->effects->emitPostEffect(HostEffectKind::CadPublish, reply::record({
-                        {"owners", reply::list(std::array<std::string, 1>{scene.guids()[scene.toDense(id)].toHex()})},
-                        {"forceFullLod", false}
-                    }));
-                }
+
             };
 
             if (act == "addtag" || act == "create") {
@@ -2059,13 +1936,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             return {false, "Unknown morph.edit action: " + act};
         });
 
-    bus.registerCommand(
-        {"morph.importSkeleton", "Inspect or import skeletal animation poses onto a MorphTag",
-         {{"url", ArgType::String, false}, {"base64", ArgType::String, false}, {"name", ArgType::String, false},
-          {"id", ArgType::EntityId, false}, {"animation", ArgType::Int, false}, {"skin", ArgType::Int, false},
-          {"samples", ArgType::Int, false}, {"fps", ArgType::Double, false}, {"frameStart", ArgType::Int, false},
-          {"frameEnd", ArgType::Int, false}, {"mode", ArgType::String, false}, {"times", ArgType::Any, false},
-          {"inspectOnly", ArgType::Bool, false}, {"clearExisting", ArgType::Bool, false}}},
+    bus.registerCommand(Operation::MorphImportSkeleton,
         [&scene, meshes, state, readDouble](const CommandArgs& args) -> CommandResult {
             const auto* inspect = CommandBus::getArg<bool>(args, "inspectOnly");
             const auto* clear = CommandBus::getArg<bool>(args, "clearExisting");
@@ -2078,10 +1949,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 return {false, "Provide exactly one of url or base64", {}, "INVALID_ARGUMENT"};
             if (args.contains("id") && (!id || !scene.isAlive(*id))) return {false, "Skeleton target not found", {}, "NOT_FOUND"};
             if (!meshes && state->effects && !(inspect && *inspect)) {
-                return suspendForHostEffect(*state, HostEffectKind::MorphPolygonOp, reply::record({
-                    {"op", "importSkeleton"},
-                    {"args", commandArgsToFrameValue(scene, args)}
-                }));
+                return suspendHostCommand(*state, scene, args);
             }
 
             io::ParsedGltfScene data{};
@@ -2098,15 +1966,15 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     } else if (!meshes && state->effects) {
                         auto* fx = state->effects;
                         const u32 slot = fx->nextRequestSlot();
-                        if (const auto* rep = fx->replyFor(slot)) {
+                        if (auto* rep = fx->replyFor(slot)) {
                             if (!rep->ok) {
                                 return {false, rep->errorMessage.empty() ? ("Failed to open glTF/GLB skeleton file: " + *url) : rep->errorMessage,
                                         EntityId::invalid(), staticErrorCode(rep->errorCode)};
                             }
-                            bytes = rep->blob;
+                            bytes = std::move(rep->blob);
                         } else {
-                            fx->queueRequest(slot, HostEffectKind::SceneFileIo, reply::record({
-                                {"op", "readBytes"}, {"url", *url}
+                            fx->queueRequest(slot, reply::record({
+                                {"inspectOnly", true}, {"url", *url}
                             }));
                             return CommandResult::suspendForHostEffects();
                         }
@@ -2169,27 +2037,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 const auto* quad = scene.quadPatchTag(*id);
                 if (quad) return {false, "Morph requires an editable source mesh", {}, "UNSUPPORTED"};
             }
-            if (!meshes) {
-                if (auto* fx = state->effects) {
-                    const u32 slot = fx->nextRequestSlot();
-                    if (const auto* rep = fx->replyFor(slot)) {
-                        if (!rep->ok) {
-                            return {false, rep->errorMessage.empty() ? "Host skeleton import failed" : rep->errorMessage,
-                                    EntityId::invalid(), staticErrorCode(rep->errorCode)};
-                        }
-                        return CommandResult::data(rep->data);
-                    }
-                    auto params = reply::record({
-                        {"op", "importSkeleton"},
-                        {"args", commandArgsToFrameValue(scene, args)},
-                        {"skin", static_cast<u32>(req.skinIndex)},
-                        {"animation", static_cast<u32>(req.animationIndex)}
-                    });
-                    fx->queueRequest(slot, HostEffectKind::MorphPolygonOp, std::move(params));
-                    return CommandResult::suspendForHostEffects();
-                }
-                return {false, "Host skeleton import unavailable without mesh storage", {}, "UNAVAILABLE"};
-            }
+            if (!meshes) return {false, "Skeleton import needs mesh storage", {}, "UNAVAILABLE"};
             auto& dest = *meshes;
             JobSystem jobs(1);
             auto run = [&] { return io::importSkeleton(data, name ? *name : "skeleton.glb", scene, dest, jobs, req, &error); };
@@ -2237,7 +2085,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 cfg.masses.emplace_back(vertIdStrings[i], pt.vertexMasses[i]);
             }
         }
-        const auto counts = physics_edit::summarizePhysicsCounts(std::optional<physics_edit::PhysicsConfigMm>(cfg), vertIds);
+        const auto counts = physics_edit::summarizePhysicsCounts(cfg, vertIds);
         reply::Value ground;
         if (pt.hasGroundY) reply::assign(ground, pt.groundY * 1000.0);
         return CommandResult::fields({{"id", scene.guids()[scene.toDense(id)].toHex()},
@@ -2252,12 +2100,10 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             {"gravity", reply::xyz(pt.gravity * 1000.0)}}, id);
     };
 
-    bus.registerCommand(
-        {"physics.inspect", "Inspect XPBD SplinePhysicsTag particles, constraints, gravity, masses, and colliders",
-         {{"id", ArgType::EntityId, true}}},
+    bus.registerCommand(Operation::PhysicsInspect,
         [&scene, meshes, state, buildPhysicsInspectResult](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, HostEffectKind::MeshReadback, "physicsInspect", args);
+                return suspendHostCommand(*state, scene, args);
             }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             const auto* pt = (id.isValid() && scene.isAlive(id)) ? scene.physicsTag(id) : nullptr;
@@ -2265,32 +2111,24 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             return buildPhysicsInspectResult(id, *pt);
         });
 
-    bus.registerCommand(
-        {"physics.reset", "Reset XPBD spline physics particles back to rest spline cage",
-         {{"id", ArgType::EntityId, false}}},
+    bus.registerCommand(Operation::PhysicsReset,
         [&scene, meshes, state, buildPhysicsInspectResult](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, HostEffectKind::MorphPolygonOp, "physicsReset", args);
+                return suspendHostCommand(*state, scene, args);
             }
             const auto* idArg = CommandBus::getArg<EntityId>(args, "id");
             if (!idArg || !idArg->isValid()) {
                 auto resetIds = reply::array();
-                std::vector<std::string> ownersHex;
                 for (u32 sl = 0u; sl < scene.count(); ++sl) {
                     const EntityId eid = scene.entityIds()[sl];
                     if (scene.physicsTag(eid)) {
                         const auto h = scene.guids()[sl].toHex();
                         reply::item(resetIds, h);
-                        ownersHex.push_back(h);
                     }
                 }
                 scene.restoreAllSplinePhysicsToRest();
                 if (meshes) scene.publishCad(*meshes);
-                else if (state->effects && !ownersHex.empty()) {
-                    state->effects->emitPostEffect(HostEffectKind::CadPublish, reply::record({
-                        {"owners", reply::list(ownersHex)}, {"forceFullLod", false}, {"isPhysicsStep", true}
-                    }));
-                }
+
                 auto res = CommandResult::fields({{"reset", std::move(resetIds)}});
                 res.message = "Physics reset to rest cage";
                 return res;
@@ -2303,24 +2141,16 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             pt->restoreToRest(sd->cage);
             scene.markCadDirty();
             if (meshes) scene.publishCad(*meshes);
-            else if (state->effects) {
-                state->effects->emitPostEffect(HostEffectKind::CadPublish, reply::record({
-                    {"owners", reply::list(std::array<std::string, 1>{scene.guids()[scene.toDense(id)].toHex()})},
-                    {"forceFullLod", false}, {"isPhysicsStep", true}
-                }));
-            }
+
             auto res = buildPhysicsInspectResult(id, *pt);
             res.message = "Physics reset to rest cage";
             return res;
         });
 
-    bus.registerCommand(
-        {"physics.setMasses", "Set defaultMass or per-vertex masses map on SplinePhysicsTag",
-         {{"id", ArgType::EntityId, true}, {"masses", ArgType::Any, false},
-          {"defaultMass", ArgType::Double, false}, {"replace", ArgType::Bool, false}}},
+    bus.registerCommand(Operation::PhysicsSetMasses,
         [&scene, meshes, state, readDouble](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, HostEffectKind::MorphPolygonOp, "physicsSetMasses", args);
+                return suspendHostCommand(*state, scene, args);
             }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
@@ -2418,12 +2248,10 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             return {true, "Updated physics masses", id};
         });
 
-    bus.registerCommand(
-        {"physics.step", "Advance active XPBD spline physics simulation by N steps",
-         {{"id", ArgType::EntityId, false}, {"steps", ArgType::Int, false}, {"dt", ArgType::Double, false}}},
+    bus.registerCommand(Operation::PhysicsStep,
         [&scene, meshes, state, readDouble](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, HostEffectKind::MorphPolygonOp, "physicsStep", args);
+                return suspendHostCommand(*state, scene, args);
             }
             const EntityId onlyId = CommandBus::getArg<EntityId>(args, "id") ? *CommandBus::getArg<EntityId>(args, "id") : EntityId::invalid();
             const i64 reqSteps = CommandBus::getArg<i64>(args, "steps") ? *CommandBus::getArg<i64>(args, "steps") : 1;
@@ -2490,15 +2318,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     stepped = reqSteps;
                 }
             }
-            if (!meshes && state->effects && !dirtyOwners.empty()) {
-                auto ownersArr = reply::array(dirtyOwners.size());
-                for (const auto& g : dirtyOwners) reply::item(ownersArr, g.toHex());
-                state->effects->emitPostEffect(HostEffectKind::CadPublish, reply::record({
-                    {"owners", std::move(ownersArr)},
-                    {"forceFullLod", false},
-                    {"isPhysicsStep", true}
-                }));
-            }
+
             if (onlyId.isValid() && scene.isAlive(onlyId)) {
                 if (const auto* pt = scene.physicsTag(onlyId))
                     return CommandResult::fields({{"steps", stepped}, {"step", pt->simStep},

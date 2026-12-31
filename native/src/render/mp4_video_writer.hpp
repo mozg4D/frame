@@ -46,7 +46,6 @@ public:
     bool isOpen() const { return open_; }
     bool isMp4() const { return open_ && !aviFallback_; }
     u32  framesWritten() const { return frameCount_; }
-    const std::filesystem::path& actualPath() const { return actualPath_; }
 
 private:
     bool openMediaFoundation(const std::filesystem::path& path, std::string* outError);

@@ -1063,8 +1063,8 @@ bool applySplineOutline3D(const SplineCageData& data,
     return true;
 }
 
-// Exact port of FrameGeometryKernel/index.html `innerOutline`: bridges source corners
-// to the nearest generated vertex per component, clears `sourceCells`, and sets `version = 2`.
+// Connect each source corner to the nearest generated vertex in its components.
+// The added edges invalidate the authored cell list.
 void connectOutlineInnerRings(const SplineCageData& base,
                               std::span<const std::string> sourceSegIds,
                               OutlineApplyResult& res) {
@@ -1280,7 +1280,7 @@ OutlineAnalysis analyzeSplineOutline(const SplineCageData& data,
     return out;
 }
 
-bool prepareSplineOutlinePlanar(const SplineCageData& data,
+static bool prepareSplineOutlinePlanar(const SplineCageData& data,
                                 const std::vector<std::string>& segmentIds,
                                 const OutlineOptions& options,
                                 PreparedSplineOutline& outPrepared,
@@ -1321,7 +1321,7 @@ bool prepareSplineOutlinePlanar(const SplineCageData& data,
     return spline_outline::prepareOutline(paths, fitTol, outPrepared.prepared2D, outError);
 }
 
-bool prepareSplineOutlineFlexible(const SplineCageData& data,
+bool prepareSplineOutline(const SplineCageData& data,
                                   const std::vector<std::string>& segmentIds,
                                   const OutlineOptions& options,
                                   PreparedSplineOutline& outPrepared,
@@ -1373,21 +1373,12 @@ bool prepareSplineOutlineFlexible(const SplineCageData& data,
 bool applySplineOutline(const SplineCageData& data,
                         const std::vector<std::string>& segmentIds,
                         f64 distance,
-                        const OutlineOptions& options,
-                        const PreparedSplineOutline* cached,
+                        bool inner,
+                        const PreparedSplineOutline& prep,
                         OutlineApplyResult& outResult,
                         std::string* outError) {
     if (!std::isfinite(distance)) {
         if (outError) *outError = "Outline: distance must be finite";
-        return false;
-    }
-    if (!isValidSplineCageGeometry(data)) {
-        if (outError) *outError = "Outline: invalid spline cage geometry";
-        return false;
-    }
-    if (options.normal.has_value() &&
-        (!std::isfinite(options.normal->x) || !std::isfinite(options.normal->y) || !std::isfinite(options.normal->z))) {
-        if (outError) *outError = "Outline: invalid preferred normal";
         return false;
     }
     if (std::abs(distance) < 1e-12) {
@@ -1396,9 +1387,9 @@ bool applySplineOutline(const SplineCageData& data,
         outResult.hasPlane = false;
         return true;
     }
-    if (cached && cached->is3D) {
-        if (!applySplineOutline3D(data, distance, *cached, outResult, outError)) return false;
-        if (options.inner) {
+    if (prep.is3D) {
+        if (!applySplineOutline3D(data, distance, prep, outResult, outError)) return false;
+        if (inner) {
             connectOutlineInnerRings(data, segmentIds, outResult);
         } else if (!outResult.data.sourceCells.empty() || outResult.data.version >= 3) {
             outResult.data.sourceCells.clear();
@@ -1406,17 +1397,10 @@ bool applySplineOutline(const SplineCageData& data,
         }
         return true;
     }
-    PreparedSplineOutline localPrep{};
-    const PreparedSplineOutline* prep = cached;
-    if (!prep) {
-        if (!prepareSplineOutlinePlanar(data, segmentIds, options, localPrep, outError)) return false;
-        prep = &localPrep;
-    }
-
     spline_outline::OutlineResult offsetRes{};
-    if (!spline_outline::offsetOutline(prep->prepared2D, distance, 4.0, offsetRes, outError)) return false;
+    if (!spline_outline::offsetOutline(prep.prepared2D, distance, 4.0, offsetRes, outError)) return false;
 
-    const auto& pl = prep->plane;
+    const auto& pl = prep.plane;
     auto lift = [&](Vec2d p) -> Vec3d {
         return pl.origin + (pl.u * p.x + pl.v * p.y);
     };
@@ -1426,7 +1410,7 @@ bool applySplineOutline(const SplineCageData& data,
     std::unordered_set<std::string> openIds;
     std::vector<std::string> openVertOrder;
     std::unordered_set<std::string> openVertices;
-    for (const auto& c : prep->analysis.chains) {
+    for (const auto& c : prep.analysis.chains) {
         if (c.closed) continue;
         for (const auto& e : c.edges) openIds.insert(e.id);
         for (const auto& v : c.vertices) {
@@ -1434,7 +1418,7 @@ bool applySplineOutline(const SplineCageData& data,
         }
     }
     if (!openIds.empty()) {
-        for (const auto& c : prep->analysis.chains) {
+        for (const auto& c : prep.analysis.chains) {
             if (c.closed) continue;
             std::vector<std::string> eids;
             eids.reserve(c.edges.size());
@@ -1541,74 +1525,11 @@ bool applySplineOutline(const SplineCageData& data,
     outResult.hasReport = true;
     outResult.report.is3D = false;
     outResult.report.stats2D = std::move(offsetRes.stats);
-    if (options.inner) {
+    if (inner) {
         connectOutlineInnerRings(data, segmentIds, outResult);
     } else if (!outResult.data.sourceCells.empty() || outResult.data.version >= 3) {
         outResult.data.sourceCells.clear();
         outResult.data.version = 2;
-    }
-    return true;
-}
-
-bool distributeSurfacePoints(const f32* posPtr,
-                             u32 vertCount,
-                             const u32* idxPtr,
-                             u32 idxCount,
-                             u32 count,
-                             u32 seed,
-                             std::vector<f64>& outSamples6,
-                             std::string* outError) {
-    const u32 triCount = idxCount / 3u;
-    if (!posPtr || !idxPtr || vertCount == 0u || triCount == 0u) {
-        if (outError) *outError = "Object Cloner needs nondegenerate surface triangles";
-        return false;
-    }
-    std::vector<f64> cumulative(triCount);
-    f64 total = 0.0;
-    for (u32 t = 0; t < triCount; ++t) {
-        const u32 i0 = idxPtr[t * 3u + 0u];
-        const u32 i1 = idxPtr[t * 3u + 1u];
-        const u32 i2 = idxPtr[t * 3u + 2u];
-        if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount) {
-            if (outError) *outError = "Invalid triangle index";
-            return false;
-        }
-        const Vec3d a{posPtr[i0 * 3u], posPtr[i0 * 3u + 1u], posPtr[i0 * 3u + 2u]};
-        const Vec3d b{posPtr[i1 * 3u], posPtr[i1 * 3u + 1u], posPtr[i1 * 3u + 2u]};
-        const Vec3d c{posPtr[i2 * 3u], posPtr[i2 * 3u + 1u], posPtr[i2 * 3u + 2u]};
-        total += length(cross(b - a, c - a)) * 0.5;
-        cumulative[t] = total;
-    }
-    if (!(total > 0.0) || !std::isfinite(total)) {
-        if (outError) *outError = "Object Cloner needs nondegenerate surface triangles";
-        return false;
-    }
-    auto nextRand = [&]() -> f64 {
-        seed = static_cast<u32>(seed * 1664525u + 1013904223u);
-        return static_cast<f64>(seed) / 4294967296.0;
-    };
-    outSamples6.resize(static_cast<size_t>(count) * 6u);
-    for (u32 i = 0; i < count; ++i) {
-        const f64 area = (static_cast<f64>(i) + nextRand()) / static_cast<f64>(count) * total;
-        u32 lo = 0u, hi = triCount - 1u;
-        while (lo < hi) {
-            const u32 m = (lo + hi) >> 1u;
-            if (cumulative[m] < area) lo = m + 1u;
-            else hi = m;
-        }
-        const u32 i0 = idxPtr[lo * 3u + 0u];
-        const u32 i1 = idxPtr[lo * 3u + 1u];
-        const u32 i2 = idxPtr[lo * 3u + 2u];
-        const Vec3d a{posPtr[i0 * 3u], posPtr[i0 * 3u + 1u], posPtr[i0 * 3u + 2u]};
-        const Vec3d b{posPtr[i1 * 3u], posPtr[i1 * 3u + 1u], posPtr[i1 * 3u + 2u]};
-        const Vec3d c{posPtr[i2 * 3u], posPtr[i2 * 3u + 1u], posPtr[i2 * 3u + 2u]};
-        const f64 u = std::sqrt(nextRand());
-        const f64 v = nextRand();
-        const Vec3d pt = a * (1.0 - u) + b * (u * (1.0 - v)) + c * (u * v);
-        const Vec3d n = norm3(cross(b - a, c - a));
-        const size_t o = static_cast<size_t>(i) * 6u;
-        outSamples6[o + 0] = pt.x; outSamples6[o + 1] = pt.y; outSamples6[o + 2] = pt.z;
-        outSamples6[o + 3] = n.x;  outSamples6[o + 4] = n.y;  outSamples6[o + 5] = n.z;
     }
     return true;
 }

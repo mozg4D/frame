@@ -23,7 +23,7 @@ struct PathSampleBatch {
 // A short final batch starts after all preceding samples. After the count
 // saturates an unlimited viewport can keep varying its seeds, like DLSS.
 constexpr PathSampleBatch pathSampleBatch(u32 accumulated, u32 requested, u32 limit, u32 frame, bool progressive) {
-    const u32 count = std::clamp(requested, 1u, 16u);
+    const u32 count = std::max(requested, 1u);
     if (progressive && (limit || accumulated < UINT32_MAX)) {
         const u32 ceiling = limit ? limit : UINT32_MAX;
         const u32 remaining = ceiling - std::min(ceiling, accumulated);

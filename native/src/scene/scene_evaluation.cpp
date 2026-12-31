@@ -519,24 +519,25 @@ bool SceneStore::visitProfileCages(EntityId owner, EntityId child,
     std::vector<std::string>* sourcePaths) const {
     if (!isAlive(child) || (owner.isValid() && !isAlive(owner))) return false;
     const bool groups = !owner.isValid() || kinds_[toDense(owner)] == EntityKind::SplinePatch;
-    return editor::visitProfiles(toDense(child), groups,
+    bool valid = true;
+    const bool walked = editor::visitProfiles(toDense(child), groups,
         [this](u32 slot) { return profileNode(slot); }, [&](std::span<const u32> path) {
-            const auto* data = splineData(entityIds_[path.back()]);
+            if (!valid) return;
+            const EntityId source = entityIds_[path.back()];
+            const auto* data = splineData(source);
             if (!data) return;
-            auto rel = owner.isValid() ? objectRelativeFrame(child, owner) : worldTransforms_[toDense(child)].metres();
-            for (size_t i = 1; i < path.size(); ++i) {
-                const auto parent = path[i - 1], slot = path[i];
-                const auto local = kinds_[parent] == EntityKind::Instance
-                    ? Mat4d::inverseAffine(localPivots_[slot].metres())
-                    : objectRelativeFrame(entityIds_[slot], entityIds_[parent]);
-                rel = Mat4d::mulAffine(rel, local);
+            const auto relative = objectRelativeFrame(source, owner, path);
+            if (!relative) {
+                valid = false;
+                return;
             }
             if (sourcePaths && !data->cage.vertices.empty()) {
                 auto& prefix = sourcePaths->emplace_back(guids_[path.back()].toHex());
                 for (u32 slot : path) if (kinds_[slot] == EntityKind::Instance) prefix += "/" + guids_[slot].toHex();
             }
-            visit(data->cage, rel);
+            visit(data->cage, relative->metres());
         });
+    return walked && valid;
 }
 
 void SceneStore::collectSplineCagesInGenSpace(EntityId genId, EntityId childId,
@@ -2055,23 +2056,14 @@ bool SceneStore::enterMorphEditSession(EntityId id) {
         mt->editSession.origWeights.reserve(mt->poses.size());
         for (const auto& p : mt->poses) mt->editSession.origWeights.push_back(p.weight);
         auto& tl = animation_.timeline();
-        editor::anim_edit::TimelineClock clock{};
-        clock.fps = tl.fps;
-        clock.startFrame = tl.startFrame;
-        clock.endFrame = tl.endFrame;
-        clock.currentFrame = tl.currentFrame;
-        clock.flags = (tl.playing ? editor::anim_edit::kClockPlaying : 0u) |
-                      (tl.loop ? editor::anim_edit::kClockLoop : 0u);
+        auto clock = editor::anim_edit::makeTimelineClock(tl, false);
         editor::anim_edit::enterMorphEditClock(clock);
         mt->editSession.origCurrentFrame = clock.savedFrame;
         mt->editSession.origStartFrame   = clock.savedStart;
         mt->editSession.origEndFrame     = clock.savedEnd;
         mt->editSession.origLoop         = clock.savedLoop != 0u;
-        animation_.stopPlayback();
-        tl.startFrame   = clock.startFrame;
-        tl.endFrame     = clock.endFrame;
-        tl.currentFrame = clock.currentFrame;
-        tl.loop         = (clock.flags & editor::anim_edit::kClockLoop) != 0u;
+        animation_.resetPlaybackClock();
+        editor::anim_edit::writeTimelineClock(tl, clock);
     }
     if (!mt->poses.empty() && mt->activePoseIndex >= mt->poses.size()) mt->activePoseIndex = 0u;
     for (size_t i = 0; i < mt->poses.size(); ++i) {
@@ -2117,21 +2109,14 @@ bool SceneStore::exitMorphEditSession(EntityId id) {
         mt->poses[i].weight = mt->editSession.origWeights[i];
     }
     auto& tl = animation_.timeline();
-    editor::anim_edit::TimelineClock clock{};
-    clock.fps = tl.fps;
-    clock.startFrame = tl.startFrame;
-    clock.endFrame = tl.endFrame;
-    clock.currentFrame = tl.currentFrame;
-    clock.flags = editor::anim_edit::kClockMorphEdit;
+    auto clock = editor::anim_edit::makeTimelineClock(tl, true);
     clock.savedFrame = mt->editSession.origCurrentFrame;
     clock.savedStart = mt->editSession.origStartFrame;
     clock.savedEnd   = mt->editSession.origEndFrame;
     clock.savedLoop  = mt->editSession.origLoop ? 1u : 0u;
     editor::anim_edit::exitMorphEditClock(clock);
-    tl.startFrame   = clock.startFrame;
-    tl.endFrame     = clock.endFrame;
-    tl.currentFrame = clock.currentFrame;
-    tl.loop         = (clock.flags & editor::anim_edit::kClockLoop) != 0u;
+    animation_.resetPlaybackClock();
+    editor::anim_edit::writeTimelineClock(tl, clock);
     if (animation_.hasTracks()) animation_.evaluateIntoScene(*this, tl.currentFrame);
     markCadDirty();
     return true;

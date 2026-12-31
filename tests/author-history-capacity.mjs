@@ -203,12 +203,12 @@ export function authorHistoryCapacityChecks() {
     assert.equal(refs(incoming)[0].unresolved, undefined);
   });
   check('Author writes stay outside atomic batches until cancellation is journaled', () => {
-    const r = frameWasm.editorSessionBatch(frameWasm.editorSession(), 4, {
+    const r = frameWasm.editorSessionBatch(frameWasm.editorSession(), 0, {
       commands: [{ name: 'authorData.replace', args: { owner: 'scene', expected: { epoch: '', revision: 0 }, records: [] } }],
       atomic: true
     });
-    assert.equal(r.valid, false);
-    assert.match(r.error, /not allowed/i);
+    assert.equal(r.kind, 0);
+    assert.match(r.errorMessage, /not allowed/i);
   });
   return {pass: true, checks};
 }

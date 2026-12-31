@@ -80,10 +80,21 @@ enum class TagPlanAction : u8 {
 };
 
 struct TagTargetPlan {
-    u32              targetIndex = 0u;
-    TagPlanAction    action      = TagPlanAction::Noop;
-    u32              matchedTag  = kInvalidU32;
-    hash::FrameValue normalizedParams{};
+    TagPlanAction action = TagPlanAction::Noop;
+    u32 matchedTag = kInvalidU32;
+    u32 parameters = kInvalidU32;
+};
+
+// Target order is implicit. New tags share one normalized set of defaults
+// and changes, while matched instances keep their individual parameters.
+struct TagSetPlan {
+    std::vector<TagTargetPlan> targets;
+    hash::FrameValue common;
+    std::vector<hash::FrameValue> overrides;
+
+    const hash::FrameValue& params(const TagTargetPlan& step) const {
+        return step.parameters == kInvalidU32 ? common : overrides[step.parameters];
+    }
 };
 
 PluginStatus planPluginTagSet(const hash::FrameValue& tagDeclFv,
@@ -94,7 +105,7 @@ PluginStatus planPluginTagSet(const hash::FrameValue& tagDeclFv,
                               std::optional<std::string_view> uidHex32,
                               const hash::FrameValue* changesFv,
                               std::span<const ExistingTagSummary> existingTags,
-                              std::vector<TagTargetPlan>& outPlan,
+                              TagSetPlan& outPlan,
                               std::string& outError);
 
 // Remaps authoring references (`authorData`, `instanceCloud`, `tags`, `plugin`, `recordValues`)

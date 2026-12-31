@@ -1,4 +1,5 @@
 #include "editor/command_bus.hpp"
+#include "editor/command_validation.hpp"
 #include "editor/frame_ai_bridge.hpp"
 #include "editor/frame_ai_internal.hpp"
 #include "editor/physics_edit.hpp"
@@ -53,16 +54,42 @@ bool CommandBus::matchesType(const CommandArg& arg, ArgType expected) {
     case ArgType::Bool:           return std::holds_alternative<bool>(arg);
     case ArgType::Int:            return std::holds_alternative<i64>(arg) || std::holds_alternative<u32>(arg);
     case ArgType::Double:         return std::holds_alternative<f64>(arg) || std::holds_alternative<i64>(arg) || std::holds_alternative<u32>(arg);
-    case ArgType::UInt32:         return std::holds_alternative<u32>(arg) || std::holds_alternative<i64>(arg);
     case ArgType::String:         return std::holds_alternative<std::string>(arg);
     case ArgType::Vec3d:          return std::holds_alternative<Vec3d>(arg);
-    case ArgType::Mat4d:          return std::holds_alternative<Mat4d>(arg);
     case ArgType::EntityId:       return std::holds_alternative<EntityId>(arg);
     case ArgType::EntityList:     return std::holds_alternative<std::vector<EntityId>>(arg);
-    case ArgType::TransformDelta: return std::holds_alternative<TransformDeltaEntry>(arg);
-    case ArgType::Material:       return std::holds_alternative<MaterialRecord>(arg);
     default:                      return false;
     }
+}
+
+static ArgType parameterType(const argument::Property& property) {
+    using namespace argument;
+    switch (property.binding) {
+    case Binding::Entity:   return ArgType::EntityId;
+    case Binding::Entities: return ArgType::EntityList;
+    case Binding::Vector:   return ArgType::Vec3d;
+    case Binding::Value:    return ArgType::Any;
+    case Binding::Automatic: break;
+    }
+    const auto& rule = *property.rule;
+    if (rule.alternate != Type::Any || !rule.choices.empty()) return ArgType::Any;
+    if (!rule.tokens.empty()) return ArgType::String;
+    switch (rule.type) {
+    case Type::Boolean: return ArgType::Bool;
+    case Type::Integer: return ArgType::Int;
+    case Type::Number:  return ArgType::Double;
+    case Type::String:  return ArgType::String;
+    default:            return ArgType::Any;
+    }
+}
+
+void CommandBus::registerCommand(Operation op, Handler handler) {
+    const auto& spec = *publicCommand(op);
+    CommandSchema schema{std::string(spec.name), std::string(spec.description), {}};
+    schema.params.reserve(spec.input->properties.size());
+    for (const auto& prop : spec.input->properties)
+        schema.params.push_back({std::string(prop.name), parameterType(prop), prop.required});
+    registerCommand(std::move(schema), std::move(handler));
 }
 
 void CommandBus::registerCommand(CommandSchema schema, Handler handler) {
@@ -110,13 +137,6 @@ bool CommandBus::validate(std::string_view name, const CommandArgs& args, std::s
             outError = "Type mismatch for parameter '" + p.name + "' in command '" + schema.name + "'";
             return false;
         }
-        if (p.type == ArgType::UInt32) {
-            if (const auto* n = std::get_if<i64>(&ait->second);
-                n && (*n < 0 || static_cast<u64>(*n) > std::numeric_limits<u32>::max())) {
-                outError = "Out-of-range UInt32 for parameter '" + p.name + "'";
-                return false;
-            }
-        }
         if (const auto* d = std::get_if<f64>(&ait->second)) {
             if (!std::isfinite(*d)) {
                 outError = "Non-finite Double for parameter '" + p.name + "'";
@@ -126,27 +146,6 @@ bool CommandBus::validate(std::string_view name, const CommandArgs& args, std::s
             if (!std::isfinite(v->x) || !std::isfinite(v->y) || !std::isfinite(v->z)) {
                 outError = "Non-finite Vec3d for parameter '" + p.name + "'";
                 return false;
-            }
-        } else if (const auto* m = std::get_if<Mat4d>(&ait->second)) {
-            for (f64 e : m->m) {
-                if (!std::isfinite(e)) {
-                    outError = "Non-finite Mat4d for parameter '" + p.name + "'";
-                    return false;
-                }
-            }
-        } else if (const auto* delta = std::get_if<TransformDeltaEntry>(&ait->second)) {
-            for (const auto& item : delta->items) {
-                if (!item.finite()) {
-                    outError = "Non-finite TransformDelta for parameter '" + p.name + "'";
-                    return false;
-                }
-            }
-        } else if (const auto* material = std::get_if<MaterialRecord>(&ait->second)) {
-            for (f64 e : material->toParamsArray()) {
-                if (!std::isfinite(e)) {
-                    outError = "Non-finite Material for parameter '" + p.name + "'";
-                    return false;
-                }
             }
         }
     }
@@ -181,9 +180,7 @@ CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& arg
             const auto arg = args.find(p.name);
             if (arg == args.end()) continue;
             std::optional<CommandArg> value;
-            if (p.type == ArgType::UInt32) {
-                if (const auto* n = std::get_if<i64>(&arg->second)) value = static_cast<u32>(*n);
-            } else if (p.type == ArgType::Int) {
+            if (p.type == ArgType::Int) {
                 if (const auto* n = std::get_if<u32>(&arg->second)) value = static_cast<i64>(*n);
             } else if (p.type == ArgType::Double) {
                 if (const auto* ni = std::get_if<i64>(&arg->second)) value = static_cast<f64>(*ni);
@@ -195,10 +192,12 @@ CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& arg
             }
         }
         struct HandlerScope {
-            uint32_t& current;
-            uint32_t previous;
-            ~HandlerScope() { current = previous; }
-        } scope{handlerTicket_, handlerTicket_};
+            CommandBus& bus;
+            uint32_t ticket;
+            const CommandSpec* previous;
+            ~HandlerScope() { bus.handlerTicket_ = ticket; bus.activeCommand_ = previous; }
+        } scope{*this, handlerTicket_, activeCommand_};
+        activeCommand_ = spec;
         handlerTicket_ = ticket;
         res = it->second.handler(normalized ? *normalized : args);
     }
@@ -208,15 +207,6 @@ CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& arg
     }
 
     if (spec && spec->result != ResultType::Handler && !res.ok && !res.code) res.code = "INVALID_ARGUMENT";
-    if (log_.size() >= kMaxLogEntries) {
-        log_.erase(log_.begin());
-    }
-    // The log also sees commands inside a batch or attributed request. Keep
-    // their status and owner without pinning successful API payloads.
-    const bool statusOnly = res.value || (spec && (spec->has(command::ReadOnly) ||
-        spec->has(command::Coordination) || spec->operation == Operation::History));
-    log_.push_back(CommandLogEntry{nextSeq_++, std::string(name),
-        res.ok && statusOnly ? CommandResult{true, {}, res.affectedEntity, res.code, res.projection} : res});
     if (reply == Reply::Api && res.ok && managed && projectReply) projectReply(spec->operation, res);
     if (reply == Reply::Status && res.value) ai_detail::projectCommandData(res);
     if (direct) service.step(ticket, res.ok);
@@ -278,12 +268,10 @@ void registerCoreSceneCommands(CommandBus& bus,
         return def;
     };
 
-    bus.registerCommand(
-        {"scene.group", std::string(commandSpec("scene.group")->description),
-         {{"ids", ArgType::EntityList, true}}},
+    bus.registerCommand(Operation::Group,
         [&scene, meshes, sharedState](const CommandArgs& args) -> CommandResult {
             if (!meshes && sharedState && sharedState->effects) {
-                return ai_detail::suspendHostCommand(*sharedState, scene, ai_detail::HostEffectKind::MeshEditKernel, "sceneGroup", args);
+                return ai_detail::suspendHostCommand(*sharedState, scene, args);
             }
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             const EntityId gid = scene.group(ids, defaultGroupName, true);
@@ -291,12 +279,10 @@ void registerCoreSceneCommands(CommandBus& bus,
             return {true, "Grouped selection", gid};
         });
 
-    bus.registerCommand(
-        {"scene.ungroup", std::string(commandSpec("scene.ungroup")->description),
-         {{"ids", ArgType::EntityList, false}}},
+    bus.registerCommand(Operation::Ungroup,
         [&scene, meshes, sharedState](const CommandArgs& args) -> CommandResult {
             if (!meshes && sharedState && sharedState->effects) {
-                return ai_detail::suspendHostCommand(*sharedState, scene, ai_detail::HostEffectKind::MeshEditKernel, "sceneUngroup", args);
+                return ai_detail::suspendHostCommand(*sharedState, scene, args);
             }
             const auto* ids = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             const u32 cnt = ids ? scene.ungroup(*ids) : scene.ungroupSelected();
@@ -304,12 +290,10 @@ void registerCoreSceneCommands(CommandBus& bus,
             return {true, "Ungrouped"};
         });
 
-    bus.registerCommand(
-        {"scene.duplicate", std::string(commandSpec("scene.duplicate")->description),
-         {{"ids", ArgType::EntityList, true}}},
+    bus.registerCommand(Operation::Duplicate,
         [&scene, meshes, sharedState](const CommandArgs& args) -> CommandResult {
             if (!meshes && sharedState && sharedState->effects) {
-                return ai_detail::suspendHostCommand(*sharedState, scene, ai_detail::HostEffectKind::MeshCreateUpload, "sceneDuplicate", args);
+                return ai_detail::suspendHostCommand(*sharedState, scene, args);
             }
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             if (ids.empty()) return {false, "No entities provided to duplicate"};
@@ -321,84 +305,42 @@ void registerCoreSceneCommands(CommandBus& bus,
             return duplicateStatus(created.size(), created[0]);
         });
 
-    bus.registerCommand(
-        {"edit.copy", "Copy selected root hierarchies into scene clipboard", {}},
+    bus.registerCommand(Operation::EditCopy,
         [&scene, clipboard, meshes, sharedState](const CommandArgs& args) -> CommandResult {
             if (!meshes && sharedState && sharedState->effects) {
-                return ai_detail::suspendHostCommand(*sharedState, scene, ai_detail::HostEffectKind::SceneFileIo, "clipboardCopy", args);
+                return ai_detail::suspendHostCommand(*sharedState, scene, args);
             }
             if (!clipboard) return {false, "Clipboard unavailable"};
             if (scene.selectedRoots().empty()) {
                 return CommandResult::fields({{"objects", static_cast<i64>(0)}, {"roots", static_cast<i64>(0)}});
             }
             if (!clipboard->copySelected(scene)) return {false, "Copy failed"};
-            if (!meshes && sharedState && sharedState->effects && !clipboard->frozenHostMeshes().empty()) {
-                auto leases = reply::array(clipboard->frozenHostMeshes().size());
-                for (const auto& [k, fm] : clipboard->frozenHostMeshes()) {
-                    reply::item(leases, reply::record({
-                        {"key", k}, {"meshIndex", fm.srcMeshIndex},
-                        {"hostHandle", static_cast<u64>(fm.meta.hostHandle)}
-                    }));
-                }
-                sharedState->effects->emitPostEffect(ai_detail::HostEffectKind::ClipboardMeshLease, reply::record({
-                    {"op", "copy"}, {"leases", std::move(leases)}
-                }));
-            }
             return CommandResult::fields({
                 {"objects", static_cast<i64>(clipboard->count())},
                 {"roots", static_cast<i64>(clipboard->rootCount())}
             });
         });
 
-    bus.registerCommand(
-        {"edit.paste", "Paste clipboard hierarchies into scene (one Undo)", {}},
+    bus.registerCommand(Operation::EditPaste,
         [&scene, clipboard, meshes, sharedState](const CommandArgs& args) -> CommandResult {
             if (!meshes && sharedState && sharedState->effects) {
-                return ai_detail::suspendHostCommand(*sharedState, scene, ai_detail::HostEffectKind::SceneFileIo, "clipboardPaste", args);
+                return ai_detail::suspendHostCommand(*sharedState, scene, args);
             }
             if (!clipboard) return {false, "Clipboard unavailable"};
             if (clipboard->empty()) {
-                if (!meshes && sharedState && sharedState->effects) {
-                    return ai_detail::suspendForHostEffect(*sharedState, ai_detail::HostEffectKind::SceneFileIo,
-                        reply::record({{"op", "clipboardPaste"}}));
-                }
                 return {true, "Pasted 0 root(s)", EntityId::invalid()};
             }
-            const u64 cadBefore = scene.cadGeneratorRevision();
             AuthorTransferError error;
             const auto pasted = clipboard->paste(scene, true, &error);
             if (error.code) return {false, std::move(error.message), EntityId::invalid(), error.code};
             if (pasted.empty()) return {false, "Paste produced no nodes"};
-            if (!meshes && sharedState && sharedState->effects) {
-                if (!clipboard->lastPastedHostCopies().empty()) {
-                    auto copies = reply::array(clipboard->lastPastedHostCopies().size());
-                    for (const auto& c : clipboard->lastPastedHostCopies()) {
-                        reply::item(copies, reply::record({
-                            {"srcMeshIndex", c.srcMeshIndex},
-                            {"srcHostHandle", static_cast<u64>(c.srcHostHandle)},
-                            {"dstMeshIndex", c.dstMeshIndex},
-                            {"dstGuid", c.dstGuid.toHex()}
-                        }));
-                    }
-                    sharedState->effects->emitPostEffect(ai_detail::HostEffectKind::ClipboardMeshLease, reply::record({
-                        {"op", "paste"}, {"copies", std::move(copies)}
-                    }));
-                }
-                if (scene.cadGeneratorRevision() != cadBefore) {
-                    sharedState->effects->emitPostEffect(ai_detail::HostEffectKind::CadPublish, reply::record({
-                        {"owners", reply::array()}, {"forceFullLod", false}
-                    }));
-                }
-            }
             return {true, "Pasted " + std::to_string(pasted.size()) + " root(s)", pasted[0]};
         });
 
-    bus.registerCommand(
-        {"material.rename", "Rename a non-default material (1 Undo)",
-         {{"material", ArgType::String, true}, {"name", ArgType::String, true}}},
+    bus.registerCommand(Operation::MaterialRename,
         [&scene, meshes, sharedState](const CommandArgs& args) -> CommandResult {
             if (!meshes && sharedState && sharedState->effects) {
-                return ai_detail::suspendHostCommand(*sharedState, scene, ai_detail::HostEffectKind::ImageDecode, "materialRename", args);
+                return ai_detail::suspendHostCommand(*sharedState, scene, args);
             }
             const auto& mats = scene.materials();
             std::vector<material::LookupRow> rows;
@@ -421,16 +363,10 @@ void registerCoreSceneCommands(CommandBus& bus,
             return CommandResult::fields({{"uid", scene.materials()[mid].uid.toHex()}, {"name", scene.materials()[mid].name}});
         });
 
-    bus.registerCommand(
-        {"physics.configure", "Configure SplinePhysicsTag enabled/defaultMass/gravity/damping/stiffness/bendStiffness/followStiffness/substeps/groundY/colliders/remove",
-         {{"id", ArgType::EntityId, true}, {"enabled", ArgType::Bool, false}, {"defaultMass", ArgType::Double, false},
-          {"gravity", ArgType::Vec3d, false}, {"damping", ArgType::Double, false}, {"stiffness", ArgType::Double, false},
-          {"bendStiffness", ArgType::Double, false}, {"followStiffness", ArgType::Double, false},
-          {"substeps", ArgType::Int, false}, {"groundY", ArgType::Any, false},
-          {"colliders", ArgType::Any, false}, {"remove", ArgType::Bool, false}}},
+    bus.registerCommand(Operation::PhysicsConfigure,
         [&scene, meshes, sharedState, readDouble](const CommandArgs& args) -> CommandResult {
             if (!meshes && sharedState && sharedState->effects) {
-                return ai_detail::suspendHostCommand(*sharedState, scene, ai_detail::HostEffectKind::MorphPolygonOp, "physicsConfigure", args);
+                return ai_detail::suspendHostCommand(*sharedState, scene, args);
             }
             const EntityId target = *CommandBus::getArg<EntityId>(args, "id");
             if (!target.isValid() || !scene.isAlive(target)) return {false, "Entity not alive"};
@@ -595,12 +531,10 @@ void registerCoreSceneCommands(CommandBus& bus,
             return {true, "Updated SplinePhysicsTag", target};
         });
 
-    bus.registerCommand(
-        {"material.create", "Create a new PBR material with optional name and params object",
-         {{"name", ArgType::String, false}, {"params", ArgType::Any, false}}},
+    bus.registerCommand(Operation::MaterialCreate,
         [&scene, meshes, sharedState](const CommandArgs& args) -> CommandResult {
             if (!meshes && sharedState && sharedState->effects) {
-                return ai_detail::suspendHostCommand(*sharedState, scene, ai_detail::HostEffectKind::ImageDecode, "materialCreate", args);
+                return ai_detail::suspendHostCommand(*sharedState, scene, args);
             }
             const auto* nameArg = CommandBus::getArg<std::string>(args, "name");
             std::optional<std::string_view> rawName;

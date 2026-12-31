@@ -10,7 +10,7 @@ import {anatomyData, anatomyPoint, fingerPoses} from "./scenes/morph-anatomy.mjs
 export async function morphTrajectoryChecks(page){
  const checks=[],timings=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},clear=async()=>{await call('render.stop');const s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});};
  try{
-  const golden=JSON.parse(await readFile(new URL('./scenes/morph-r248-reference.json',import.meta.url),'utf8')),parity=await page.evaluate(g=>{const outputs=g.samples.map(s=>FrameMorphMath.evaluate(g.model,s.values)),inverse=FrameMorphMath.inverse(g.model,g.targets,{tolerance:1e-6});return {outputs,inverse};},golden),maxError=Math.max(...golden.samples.flatMap((sample,i)=>Object.entries(sample.points).flatMap(([id,p])=>p.map((v,a)=>Math.abs(v-parity.outputs[i][id][a])))));
+  const golden=JSON.parse(await readFile(new URL('./scenes/morph-r248-reference.json',import.meta.url),'utf8')),parity=await page.evaluate(g=>{const outputs=g.samples.map(s=>frameWasm.morphEvaluate(g.model,s.values)),inverse=frameWasm.morphInverse(g.model,g.targets,{tolerance:1e-6});return {outputs,inverse};},golden),maxError=Math.max(...golden.samples.flatMap((sample,i)=>Object.entries(sample.points).flatMap(([id,p])=>p.map((v,a)=>Math.abs(v-parity.outputs[i][id][a])))));
   check('Arc/Spline composition matches unchanged main r248 numerical reference',maxError<1e-10,{maxError,source:golden.source});check('Bounded IK matches unchanged main r248 solver',parity.inverse.converged&&Math.max(...parity.inverse.values.map((v,i)=>Math.abs(v-golden.inverse.values[i])))<1e-9,{actual:parity.inverse,expected:golden.inverse});
   for(const kind of ['mesh','spline_patch']){
    await clear();const base=[0,0,10,100,0,0,0,100,0];let n,key,data;
@@ -137,6 +137,43 @@ export async function animationFeedbackChecks(page){
   await call('scene.open',{url:galleryFixture.url});const g=await state(),gc=g.objects.find(n=>n.type==='render'),root=g.objects.find(n=>n.name==='Textured models'),m=gc.worldMatrix,delta=root.bounds.center.map((v,i)=>v-m[12+i]),aim=delta.reduce((sum,v,i)=>sum+v*m[i],0)/Math.hypot(...delta);check('material gallery camera faces its models with a level horizon',aim>.98&&Math.abs(m[9])<1e-8,{aim,m});
   return {pass:true,checks,timings};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}
+}
+
+export async function curveButtonReleaseChecks(page){
+ const checks=[],check=(name,value)=>{checks.push({name,pass:!!value});assert.ok(value,name);};
+ const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+ await call('scene.new');
+ const cube=await call('scene.create',{type:'cube'});
+ for(const frame of [0,30])await call('animation.key',{id:cube.hash,path:'position',frame,value:[frame,frame,frame]});
+ await page.locator('[data-curves-toggle="position"]').click();
+ await page.waitForFunction(()=>frameCurves.open&&frameCurves.hits.some(h=>h.kind==='track'));
+ try{
+  const [x,y]=await page.evaluate(()=>{
+   const c=frameCurves,r=c.canvas.getBoundingClientRect(),ticks=c.hits.filter(h=>h.kind==='track');
+   return [r.x+(ticks[0].x+ticks.at(-1).x)/2,r.y+ticks[0].y];
+  });
+  const inserted=()=>page.evaluate(()=>frameCurves.channels.some(ch=>frameGetTrack(ch.h,ch.path).keys.has(15)));
+  await page.mouse.move(x,y);await page.keyboard.down('Control');
+  await page.mouse.down();check('Curves Ctrl press only arms an insertion',!await inserted());
+  await page.keyboard.press('Escape');await page.mouse.up();
+  check('Escape keeps the original animation keys',!await inserted());
+  await page.mouse.down();await page.mouse.up();await page.keyboard.up('Control');
+  check('Ctrl release inserts the key at the pressed frame',await inserted());
+  await call('edit.history',{action:'undo'});check('Curve insert undoes in one step',!await inserted());
+  await page.evaluate(()=>{frameCurves.mode='2d';frameDrawCurves();});
+  await page.waitForFunction(()=>!frameCurves.raf);
+  await page.mouse.move(x,y-60);await page.mouse.down({button:'right'});
+  await page.evaluate(()=>window.dispatchEvent(new Event('blur')));
+  await page.mouse.up({button:'right'});
+  check('Blur cancels a pending dependency-view menu',await page.evaluate(()=>$('menu').hidden&&!frameCurves.drag));
+  await page.mouse.down({button:'right'});check('Dependency view waits for right release',await page.locator('#menu').isHidden());
+  await page.mouse.up({button:'right'});check('Dependency right click opens the menu',await page.locator('#menu').isVisible());
+  await page.keyboard.press('Escape');
+  return {checks,timings:[]};
+ }finally{
+  await page.keyboard.up('Control');await page.mouse.up();await page.mouse.up({button:'right'});
+  await page.evaluate(()=>{frameCurves.mode='time';frameShowCurves(false);});
+ }
 }
 
 // October24 curves
@@ -431,11 +468,103 @@ export async function physicsCancellationChecks(page) {
   ]};
 }
 
+export async function timelineTransportChecks(page) {
+  const call = (name, args = {}) => page.evaluate(([n, a]) => frameAI.call(n, a), [name, args]);
+  const read = () => page.evaluate(() => {
+    const {frame, total, playing, loop} = timelineStatus();
+    return [frame, total, playing, loop, document.getElementById('tlLoop').ariaPressed === 'true'];
+  });
+  const checks = [], expect = async (name, ...values) => {
+    assert.deepEqual(await read(), values, name);
+    checks.push({name, pass:true});
+  };
+  const ui = await call('mesh.create', {vertices:[0,0,10,100,0,0,0,100,0], indices:[0,1,2]});
+  await call('morph.edit', {id:ui.hash, action:'create'});
+  await call('morph.edit', {id:ui.hash, action:'add', name:'Clock'});
+  await call('morph.edit', {id:ui.hash, action:'mode', mode:'Solve'});
+  await call('animation.seek', {frame:211});
+  await call('animation.seek', {frame:57});
+  await call('animation.loop', {enabled:true});
+  await expect('API seeks extend duration and publish loop once', 57,211,false,true,true);
+  await call('morph.edit', {id:ui.hash, action:'mode', mode:'Edit'});
+  await expect('Morph saves the current clock and enters paused without loop', 50,100,false,false,false);
+  await call('animation.seek', {frame:91});
+  await call('morph.edit', {id:ui.hash, action:'mode', mode:'Solve'});
+  await expect('Morph exit restores frame, duration and loop', 57,211,false,true,true);
+  await call('edit.history', {action:'undo'});
+  await expect('Undo leaves the isolated Morph clock consistent', 91,100,false,false,false);
+  await call('edit.history', {action:'redo'});
+  await expect('Redo restores the scene clock', 57,211,false,true,true);
+  await page.evaluate(() => setTimelineFrame(45.5));
+  await expect('UI scrubbing rounds to the nearest integer', 46,211,false,true,true);
+  await page.evaluate(() => setTimelineFrame(1000));
+  await expect('UI scrubbing stays within the authored duration', 211,211,false,true,true);
+  await call('animation.play');
+  await page.waitForFunction(() => timelineStatus().playing && timelineFrame < 211);
+  await call('animation.pause');
+  const paused = await read();
+  assert.equal(paused[2], false);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await expect('Loop wrap is live and pause drains pending presentation', ...paused);
+  await page.locator('#tlLoop').click();
+  await expect('UI loop click updates the clock and button together', paused[0],211,false,false,false);
+  return {pass:true,checks};
+}
+
+export async function animationVertexCaptureChecks(page) {
+  const checks = [], timings = [];
+  for (const storage of ['auto', 'texture']) {
+    const result = await page.evaluate(async storage => {
+      const call = (name,args={}) => frameAI.call(name,args);
+      await call('scene.new');
+      // A partial mask word and an additional readback after the first 4 MiB.
+      const count = 349539, vertices = new Array(count*3), indices = new Array(count);
+      for (let i = 0; i < count; ++i) {
+        const triangle = Math.floor(i/3);
+        indices[i] = i;
+        vertices[3*i] = (triangle%512)*4 + (i%3===1 ? 1 : 0);
+        vertices[3*i+1] = Math.floor(triangle/512)*4 + (i%3===2 ? 1 : 0);
+        vertices[3*i+2] = -(triangle%11);
+      }
+      const {hash} = await call('mesh.create',{storage,vertices,indices});
+      const owner = frameNodeByHash(hash), mesh = frameEngine.scene.meshes.find(m=>m.hashId===hash);
+      const device = frameEngine.renderer.device;
+      device.pushErrorScope('validation');
+      await call('scene.select',{ids:[hash],mode:'vertex',components:indices});
+      const start = performance.now(), captured = await frameEngine.animationSelection(owner);
+      const ms = performance.now() - start;
+      const mismatch = captured.findIndex(({h,path},i)=>{
+        const p = frameEngine.animationVertex(hash,i);
+        return h!==owner.id || path!=='pla:'+i || !p || p.some((v,k)=>v!==vertices[3*i+k]);
+      });
+      await call('scene.select',{ids:[hash],mode:'vertex',components:[count-1,32,31,0]});
+      const sparse = (await frameEngine.animationSelection(owner)).map(row=>row.path);
+      const explicit = (await frameEngine.animationSelection(owner,[count-1,0])).map(row=>row.path);
+      const validation = (await device.popErrorScope())?.message;
+      return {count, total:captured.length, mismatch, sparse, explicit, ms, paged:!!mesh.paged, validation};
+    },storage);
+    assert.equal(result.validation, undefined);
+    assert.equal(result.paged, storage==='texture');
+    assert.equal(result.total,result.count);
+    assert.equal(result.mismatch,-1);
+    assert.deepEqual(result.sparse,['pla:0','pla:31','pla:32','pla:'+(result.count-1)]);
+    assert.deepEqual(result.explicit,['pla:'+(result.count-1),'pla:0']);
+    const name = (result.paged?'PagedTexture':'GPUBuffer')+' captures '+result.count+' animated vertices in order';
+    checks.push({name,pass:true});
+    timings.push({name,ms:result.ms});
+  }
+  await page.evaluate(()=>frameAI.call('scene.new'));
+  return {pass:true,checks,timings};
+}
+
 export const animationMorphBrowserStages = [
+  {id:'animationVertexCapture',run:animationVertexCaptureChecks,isolated:true},
+  {id:"timelineTransport", run:timelineTransportChecks},
   {id: "physicsCancellation", run: physicsCancellationChecks},
   {id: "animationTransactionBrowser", run: animationTransactionBrowserChecks},
   {id: "animationFeedback", run: animationFeedbackChecks},
   {id: "october24Curves", run: october24CurvesChecks},
+  {id: "curveButtonRelease", run: curveButtonReleaseChecks},
   {id: "morphGesture", run: morphGestureChecks},
   {id: "morphSkeletonPhysics", run: morphSkeletonPhysicsChecks, script: true},
 ];

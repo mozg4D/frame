@@ -248,6 +248,99 @@ void limitHandles(f64 fa, f64 fb, Handles& h, f64& u1, f64& u2) {
 
 } // namespace
 
+bool curveHandles(const AxisKey* keys, u32 count, u32 index, const CurveChange& change, CurveHandles& result) {
+    if (!keys || index >= count) return false;
+    const AxisKey& key = keys[index];
+    if (key.mode > static_cast<u8>(KeyMode::Step) || !std::isfinite(key.frame)) return false;
+    result = {};
+    if (change.op == CurveOp::Hard) return true;
+    if (change.op == CurveOp::Soft) {
+        result.mode = KeyMode::Soft;
+        result.automatic = true;
+        return true;
+    }
+
+    result.mode = static_cast<KeyMode>(key.mode);
+    result.automatic = key.autoTangent != 0;
+    const bool soft = result.mode == KeyMode::Soft;
+    const bool incoming = soft || result.mode == KeyMode::Step;
+    const bool needsSpan = change.op != CurveOp::Read;
+    f64 left = std::numeric_limits<f64>::infinity(), right = left;
+    if (index && (needsSpan || incoming)) {
+        auto h = resolveHandles(keys, count, index - 1);
+        f64 u1, u2;
+        limitHandles(keys[index - 1].frame, key.frame, h, u1, u2);
+        left = std::max(0.0, key.frame - keys[index - 1].frame - h.da);
+        if (incoming) result.in = {-h.db, h.hb};
+    } else if (incoming && key.hasTin) {
+        result.in = {-key.tin, key.hasHin ? key.hin : 0.0};
+    }
+    if (index + 1 < count && (needsSpan || soft)) {
+        auto h = resolveHandles(keys, count, index);
+        f64 u1, u2;
+        limitHandles(key.frame, keys[index + 1].frame, h, u1, u2);
+        right = std::max(0.0, keys[index + 1].frame - key.frame - h.db);
+        if (soft) result.out = {h.da, h.ha};
+    } else if (soft && key.hasTout) {
+        result.out = {key.tout, key.hasHout ? key.hout : 0.0};
+    }
+    if (change.op == CurveOp::Read) return true;
+    const auto length = [](Handle v) { return std::hypot(v.time, v.value); };
+    const auto inverse = [](Handle v) { return Handle{-v.time, -v.value}; };
+
+    if (change.op == CurveOp::Equal) {
+        const f64 a = length(result.in), b = length(result.out);
+        if (a == 0 && b == 0) return false;
+        Handle dir;
+        if (change.side < 0 && b) dir = result.out;
+        else if (change.side > 0 && a) dir = inverse(result.in);
+        else {
+            dir = {(b ? result.out.time / b : 0) - (a ? result.in.time / a : 0),
+                   (b ? result.out.value / b : 0) - (a ? result.in.value / a : 0)};
+        }
+        if (length(dir) < 1e-12) dir = b ? result.out : inverse(result.in);
+        const f64 mag = length(dir);
+        if (!(mag > 0)) return false;
+        if (dir.time < 0) dir = inverse(dir);
+        dir = {dir.time / mag, dir.value / mag};
+        f64 reach = a * 0.5 + b * 0.5;
+        if (dir.time > 0) reach = std::min(reach, std::min(left, right) / dir.time);
+        result.out = {dir.time * reach, dir.value * reach};
+        result.in = inverse(result.out);
+    } else if (change.op == CurveOp::Drag && change.side != 0) {
+        const f64 fx = change.pixelsPerFrame, fy = change.pixelsPerValue;
+        if (!(fx > 0 && fy > 0 && std::isfinite(fx) && std::isfinite(fy))) return false;
+        const bool out = change.side > 0;
+        auto& selected = out ? result.out : result.in;
+        auto& opposite = out ? result.in : result.out;
+        const Handle old = selected;
+        const auto constrain = [&](Handle v, bool rightSide) -> Handle {
+            const f64 x = rightSide ? std::clamp(v.time, 0.0, right) : std::clamp(v.time, -left, 0.0);
+            if (x == v.time) return v;
+            // Preserve screen length when a handle reaches the neighboring tangent.
+            const f64 dx = std::abs(v.time) * fx, limit = std::abs(x) * fx;
+            const f64 remaining = std::sqrt(std::max(0.0, dx - limit)) * std::sqrt(dx + limit);
+            const f64 y = std::hypot(v.value, remaining / fy);
+            return {x, std::copysign(y, v.value == 0 ? old.value : v.value)};
+        };
+        selected = constrain(change.target, out);
+        if (!change.independent && length(old) > 1e-12 && length(selected) > 1e-12) {
+            const f64 norm = std::hypot(old.time * fx, old.value * fy);
+            const f64 ax = old.time * fx / norm, ay = old.value * fy / norm;
+            const f64 bx = selected.time * fx / norm, by = selected.value * fy / norm;
+            const f64 re = bx * ax + by * ay, im = by * ax - bx * ay;
+            const f64 x = opposite.time * fx, y = opposite.value * fy;
+            opposite = constrain({(x * re - y * im) / fx, (x * im + y * re) / fy}, !out);
+        }
+    } else return false;
+
+    if (!std::isfinite(result.in.time) || !std::isfinite(result.in.value) ||
+        !std::isfinite(result.out.time) || !std::isfinite(result.out.value)) return false;
+    result.mode = result.in == Handle{} && result.out == Handle{} ? KeyMode::Hard : KeyMode::Soft;
+    result.automatic = false;
+    return true;
+}
+
 bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8]) {
     if (!keys || !out8 || count < 2u || segIdx >= count - 1u) return false;
     const f64 fa = keys[segIdx].frame, fb = keys[segIdx + 1u].frame;

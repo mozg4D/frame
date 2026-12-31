@@ -1,4 +1,5 @@
 #include "render/gpu_spline_patch.hpp"
+#include "render/shader_source.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -51,22 +52,10 @@ void Dx12SplinePatchGenerator::compileDeferredPso(u32 index) {
     if (psoReady_[index].load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lock(psoMutex_);
     if (psoReady_[index].load(std::memory_order_relaxed) || !ctx_) return;
-    auto* dev     = ctx_->device();
-    auto* rootSig = ctx_->globalRootSignature();
-    auto makeComputePso = [&](const char* dxilName, const wchar_t* debugName) {
-        auto bytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / dxilName);
-        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-        desc.pRootSignature = rootSig;
-        desc.CS             = {bytes.data(), bytes.size()};
-        gpu::ComPtr<ID3D12PipelineState> pso;
-        DX_CHECK(dev->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso)));
-        pso->SetName(debugName);
-        return pso;
-    };
-    if (index == 0u)      psoPrepEdges_   = makeComputePso("rmf_prep_edges.dxil",   L"PsoRmfPrepEdges");
-    else if (index == 1u) psoPrepCells_   = makeComputePso("rmf_prep_cells.dxil",   L"PsoRmfPrepCells");
-    else if (index == 2u) psoEvalAliases_ = makeComputePso("rmf_eval_aliases.dxil", L"PsoRmfEvalAliases");
-    else                  psoOrganicEval_ = makeComputePso("rmf_organic_eval.dxil", L"PsoRmfOrganicEval");
+    if (index == 0u)      psoPrepEdges_   = makeComputePso(*ctx_, shaderDir_ / "rmf_prep_edges.dxil",   L"PsoRmfPrepEdges");
+    else if (index == 1u) psoPrepCells_   = makeComputePso(*ctx_, shaderDir_ / "rmf_prep_cells.dxil",   L"PsoRmfPrepCells");
+    else if (index == 2u) psoEvalAliases_ = makeComputePso(*ctx_, shaderDir_ / "rmf_eval_aliases.dxil", L"PsoRmfEvalAliases");
+    else                  psoOrganicEval_ = makeComputePso(*ctx_, shaderDir_ / "rmf_organic_eval.dxil", L"PsoRmfOrganicEval");
     psoReady_[index].store(true, std::memory_order_release);
 }
 

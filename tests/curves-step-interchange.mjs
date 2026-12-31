@@ -95,7 +95,7 @@ async function cpu() {
   const names=['framePackTrack','frameUnpackTrack','frameHasAxis','frameSortedFrames','frameCurveDimensions',
     'frameBaseNumbers','frameKeyNumbers','frameSampleRaw','frameSampleCurveComponent','frameSetAuto',
     'frameSetKeyComponent','frameKeyMode','frameHandleTime','frameSetHandleTime','frameSetMode',
-    'frameSegmentControl','frameBezierTime','frameAxisHandle','frameWriteAxisHandle','frameFreezeAxis',
+    'frameSegmentControl','frameTrackToAxisKeys','frameApplyAxisKeys','frameAxisHandle','frameWriteAxisHandle','frameFreezeAxis',
     'frameNewVectorKey','framePutAxisRecord','frameAxisRecord','frameDeleteAxisKey','frameInsertCurveKey'];
   const src=names.map(n=>extractFunction(html,n)).join('\n');
   const browser=new Function('globalThis',src+'\nreturn {'+names.join(',')+'};')({frameWasm:core});

@@ -19,11 +19,15 @@ def read_catalog(source):
         source = source.replace("TimelineState::maxExactFrame", maximum)
     tokens = {key: json.loads('[' + entries.rstrip().rstrip(',') + ']') for key, entries in
               re.findall(r'constexpr std::string_view (\w+)\[\] = \{([^{}]+)\};', source)}
+    if "view::kShadingTokens" in source:
+        header = (Path(__file__).resolve().parents[1] / "src/editor/view_state.hpp").read_text(encoding="utf-8")
+        entries = re.search(r"kShadingTokens\{([^{}]+)\}", header)[1]
+        tokens["view::kShadingTokens"] = json.loads("[" + entries.rstrip().rstrip(",") + "]")
     choices = {key: re.findall(r'&(\w+)', entries) for key, entries in
                re.findall(r'constexpr const Rule\* (\w+)\[\] = \{([^{}]+)\};', source)}
     properties = {}
     for key, entries in re.findall(r'constexpr Property (\w+)\[\] = \{(.*?)\n\};', source, re.S):
-        prop = re.compile(r'\{"([\w. -]+)", &(\w+)(, true)?\},')
+        prop = re.compile(r'\{"([\w. -]+)", &(\w+)(?:, (true|false))?(?:, Binding::(?:Entity|Entities|Vector|Value))?\},')
         fields = prop.findall(entries)
         if prop.sub('', entries).strip() or len({p[0] for p in fields}) != len(fields):
             raise ValueError(f"Invalid or duplicate command property in {key}")
@@ -40,7 +44,7 @@ def read_catalog(source):
             props = properties[opts.pop("properties")] if "properties" in opts else []
             schema["properties"] = {key: rules[child] for key, child, _ in props}
             schema["additionalProperties"] = opts.pop("open", "false") == "true"
-            required = [key for key, _, req in props if req]
+            required = [key for key, _, req in props if req == "true"]
             if required:
                 schema["required"] = required
         if "item" in opts:

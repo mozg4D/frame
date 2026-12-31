@@ -19,8 +19,9 @@ set(FRAME_OPT_FLAG "-${FRAME_WASM_OPT_LEVEL}")
 
 # Common compile flags for zero-exception, zero-RTTI, LTO C++23 WASM builds
 add_library(frame_wasm_opts INTERFACE)
-# In standalone mode emscripten_get_heap_max() reports the current committed size.
-set(FRAME_WASM_MAXIMUM_MEMORY 2147483648)
+# Standalone emscripten_get_heap_size() returns memory.size << 16 in
+# size_t. The exclusive byte end must fit wasm32 even at maximum growth.
+math(EXPR FRAME_WASM_MAXIMUM_MEMORY "(0xffffffff / 65536) * 65536")
 target_compile_definitions(frame_wasm_opts INTERFACE FRAME_WASM_MAXIMUM_MEMORY=${FRAME_WASM_MAXIMUM_MEMORY})
 target_compile_options(frame_wasm_opts INTERFACE
     ${FRAME_OPT_FLAG}
@@ -102,20 +103,18 @@ function(frame_configure_standalone_wasm TARGET_NAME EXPORT_LIST)
     endif()
 endfunction()
 
-# Target A: Pure Geometry Engine WASM (Boolean, Unite kernel, Plants)
-set(GEOM_EXPORTS
+# One standalone module serves the main thread and every worker.
+set(CORE_IO_EXPORTS
     _frame_wasm_abi_version
     _frame_wasm_core_source_id
     _frame_wasm_alloc
     _frame_wasm_free
     _frame_wasm_last_error_ptr
     _frame_wasm_last_error_len
-    _frame_wasm_mesh_header
-    _frame_wasm_mesh_free
     _frame_wasm_bytes_ptr
     _frame_wasm_bytes_len
     _frame_wasm_bytes_free
-    _frame_wasm_boolean
+    _frame_wasm_sha256_update
     _frame_wasm_plant_admit_v1
     _frame_wasm_plant_build_web
     _frame_wasm_plant_web_header
@@ -144,12 +143,10 @@ set(GEOM_EXPORTS
     _frame_wasm_unite_contour_volume
     _frame_wasm_unite_refine_contour
     _frame_wasm_unite_volume_ingest_hermite
-    _frame_wasm_unite_volume_clear_hermite
     _frame_wasm_unite_volume_hermite_overflow
     _frame_wasm_unite_prepare_hermite
     _frame_wasm_unite_hermite_qef_data
     _frame_wasm_unite_hermite_qef_meta
-    _frame_wasm_unite_solve_qef_batch
     _frame_wasm_unite_finish_hermite
     _frame_wasm_unite_volume_begin_restore
     _frame_wasm_unite_volume_restore_base_packed
@@ -159,21 +156,11 @@ set(GEOM_EXPORTS
     _frame_wasm_unite_volume_restore_tile
     _frame_wasm_unite_volume_finish_restore
     _frame_wasm_unite_prepare_relax
+    _frame_wasm_unite_relax_input
     _frame_wasm_unite_relax_vertex_class
     _frame_wasm_unite_relax_vertex_locks
     _frame_wasm_unite_relax_packed_field
     _frame_wasm_unite_relax_packed_field_len
-)
-add_executable(frame_geometry_wasm
-    wasm_geometry_api.cpp
-)
-target_include_directories(frame_geometry_wasm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(frame_geometry_wasm PRIVATE frame_geometry)
-frame_configure_standalone_wasm(frame_geometry_wasm "${GEOM_EXPORTS}")
-
-# Target B: Full Geometry + Scene + 11-Format I/O + Web Engine Accelerators WASM
-set(CORE_IO_EXPORTS
-    ${GEOM_EXPORTS}
     _frame_wasm_command_validate_v1
     _frame_wasm_command_open_v1
     _frame_wasm_command_step_v1
@@ -199,9 +186,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_light_profiles_v1
     _frame_wasm_studio_fill_v1
     _frame_wasm_creation_catalog_v1
-    _frame_wasm_validate_params_v1
     _frame_wasm_plan_creation_placement_v1
-    _frame_wasm_validate_create_inputs_v1
     _frame_wasm_pixel_plan_v1
     _frame_wasm_inverse_affine_v1
     _frame_wasm_rigid_frame_v1
@@ -253,12 +238,10 @@ set(CORE_IO_EXPORTS
     _frame_wasm_solo_visibility_v1
     _frame_wasm_plan_delete_v1
     _frame_wasm_reveal_row_v1
+    _frame_wasm_selection_indices_v1
     _frame_wasm_order_selection_v1
     _frame_wasm_toggle_selection_v1
-    _frame_wasm_gzip_compress
-    _frame_wasm_gzip_decompress
-    _frame_wasm_hash_prepare_predict
-    _frame_wasm_hash_restore_predict
+    _frame_wasm_hash_block_layout_v1
     _frame_wasm_hash_decode_block
     _frame_wasm_hash_encode_block
     _frame_wasm_hash_owners_v1
@@ -298,16 +281,15 @@ set(CORE_IO_EXPORTS
     _frame_wasm_poly_crease_cos
     _frame_wasm_poly_crease_normals
     _frame_wasm_surface_sample_areas
-    _frame_wasm_surface_sample_points
     _frame_wasm_surface_sample_points_range
-    _frame_wasm_cloner_path_indices
     _frame_wasm_cloner_path_create
     _frame_wasm_cloner_path_destroy
     _frame_wasm_relative_frame_v1
     _frame_wasm_surface_cofactor_v1
     _frame_wasm_replica_dirty_v1
-    _frame_wasm_replica_eval_v1
-    _frame_wasm_replica_materialize_v1
+    _frame_wasm_replica_plan_v1
+    _frame_wasm_symmetry_placements
+    _frame_wasm_pack_object_frames_v1
     _frame_wasm_replica_pick_v1
     _frame_wasm_cloner_placements
     _frame_wasm_fast_patch_wire_pack
@@ -340,24 +322,17 @@ set(CORE_IO_EXPORTS
     _frame_wasm_patch_mask
     _frame_wasm_uv_template
     _frame_wasm_uv_stats
-    _frame_wasm_parse_ply
-    _frame_wasm_parse_vtk
-    _frame_wasm_parse_obj
-    _frame_wasm_parse_stl
+    _frame_wasm_parse_mesh
     _frame_wasm_write_stl
     _frame_wasm_parsed_mesh_header
     _frame_wasm_parsed_mesh_free
-    _frame_wasm_spline_is_straight
     _frame_wasm_spline_carry_handles
     _frame_wasm_spline_tangent_ends
+    _frame_wasm_spline_points_v1
+    _frame_wasm_spline_pick_v1
     _frame_wasm_spline_split
     _frame_wasm_spline_split_edit
     _frame_wasm_spline_boundaries
-    _frame_wasm_spline_copy_plan
-    _frame_wasm_spline_stationary_params
-    _frame_wasm_spline_turn_integral
-    _frame_wasm_spline_adaptive_breaks
-    _frame_wasm_organic_edge_density_one
     _frame_wasm_organic_edge_density_pack
     _frame_wasm_spline_primitive
     _frame_wasm_spline_font_control_bytes
@@ -375,11 +350,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_cage_resolve
     _frame_wasm_cage_ring_candidate
     _frame_wasm_cage_translated_rings
-    _frame_wasm_cubic_fit
-    _frame_wasm_outline_prepare
-    _frame_wasm_outline_free
-    _frame_wasm_outline_offset
-    _frame_wasm_outline_arrangement
     _frame_wasm_spline_generate
     _frame_wasm_extrusion_reuse
     _frame_wasm_extrusion_plan_free
@@ -387,19 +357,10 @@ set(CORE_IO_EXPORTS
     _frame_wasm_boolean_begin
     _frame_wasm_boolean_session_header
     _frame_wasm_boolean_session_free
-    _frame_wasm_boolean_finish
     _frame_wasm_boolean_finish_f64
     _frame_wasm_boolean_result_header
     _frame_wasm_boolean_result_free
     _frame_wasm_boolean_planar
-    _frame_wasm_boolean_float_check
-    _frame_wasm_boolean_display_edges
-    _frame_wasm_boolean_triangulate_pslg
-    _frame_wasm_boolean_ray_vote_batch
-    _frame_wasm_boolean_ray_leaves_check
-    _frame_wasm_boolean_topo_check
-    _frame_wasm_normal_map_presets_v1
-    _frame_wasm_normal_map_generate
     _frame_wasm_spline_line_cut
     _frame_wasm_spline_bevel
     _frame_wasm_spline_outline_analyze
@@ -412,22 +373,9 @@ set(CORE_IO_EXPORTS
     _frame_wasm_mesh_edit_plan_v1
     _frame_wasm_clearance_plan_v1
     _frame_wasm_stock_audit_batch_v1
-    _frame_wasm_surface_distribute
     _frame_wasm_quad_patch_cage_v1
     _frame_wasm_surface_recognize
-    _frame_wasm_earcut_2d
-    _frame_wasm_surface_patch_create
-    _frame_wasm_surface_patch_free
-    _frame_wasm_surface_patch_eval
-    _frame_wasm_surface_patch_diff
-    _frame_wasm_surface_patch_transverse
-    _frame_wasm_surface_patch_enclosure
-    _frame_wasm_surface_builder_cell
-    _frame_wasm_spline_classify_cell
     _frame_wasm_spline_surface_kinds
-    _frame_wasm_spline_triangulate_planar
-    _frame_wasm_spline_orient_surface
-    _frame_wasm_spline_build_cell
     _frame_wasm_spline_build_surface
     _frame_wasm_source_accuracy
     _frame_wasm_spline_delete_elements
@@ -437,9 +385,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_spline_resolve_topology
     _frame_wasm_spline_validate
     _frame_wasm_morph_anchor
-    _frame_wasm_morph_frame
     _frame_wasm_morph_region
-    _frame_wasm_morph_fit
     _frame_wasm_morph_capture
     _frame_wasm_morph_adapt
     _frame_wasm_morph_adapt_polygon
@@ -452,9 +398,9 @@ set(CORE_IO_EXPORTS
     _frame_wasm_morph_skeleton_plan_v1
     _frame_wasm_decode_svg
     _frame_wasm_decode_3mf
+    _frame_wasm_write_3mf_v1
     _frame_wasm_parse_dxf
     _frame_wasm_parse_step
-    _frame_wasm_decode_gltf
     _frame_wasm_prepare_gltf
     _frame_wasm_finish_gltf
     _frame_wasm_eval_expr
@@ -463,14 +409,10 @@ set(CORE_IO_EXPORTS
     _frame_wasm_navigation_winner_v1
     _frame_wasm_cursor_zoom_v1
     _frame_wasm_navigation_plane_v1
-    _frame_wasm_project_point_v1
-    _frame_wasm_anim_auto_slope
     _frame_wasm_anim_segment_control
-    _frame_wasm_anim_bezier_time
-    _frame_wasm_anim_eval_cubic
+    _frame_wasm_anim_curve_handles
     _frame_wasm_anim_sample_batch
     _frame_wasm_anim_plan_key_v1
-    _frame_wasm_anim_batch_v1
     _frame_wasm_anim_timeline_v1
     _frame_wasm_anim_apply_psr_v1
     _frame_wasm_anim_timed_graph_v1
@@ -481,7 +423,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_physics_topology_v1
     _frame_wasm_author_ledger
     _frame_wasm_author_validate_text
-    _frame_wasm_author_validate_cas
     _frame_wasm_clearance_parts_v1
     _frame_wasm_clearance_copies_v1
     _frame_wasm_clearance_projection_v1
@@ -499,21 +440,20 @@ set(CORE_IO_EXPORTS
     _frame_wasm_plugin_contract_v1
     _frame_wasm_scene_control_v1
     _frame_wasm_field_descriptor_batch_v1
-    _frame_wasm_view_shading_v1
+    _frame_wasm_open_view
+    _frame_wasm_close_view
+    _frame_wasm_shading_flags
     _frame_wasm_view_camera_math_v1
-    _frame_wasm_floating_origin_v1
-    _frame_wasm_plan_view_set_v1
+    _frame_wasm_needs_rebase
+    _frame_wasm_view_tools
     _frame_wasm_render_settings_v1
     _frame_wasm_diagnostics_view_v1
     _frame_wasm_doc_session_default_v1
-    _frame_wasm_doc_session_create_v1
-    _frame_wasm_doc_session_destroy_v1
-    _frame_wasm_doc_session_reset_v1
-    _frame_wasm_doc_session_dispatch_v1
     _frame_wasm_doc_session_host_v1
     _frame_wasm_doc_session_history_v1
     _frame_wasm_doc_session_batch_v1
     _frame_wasm_doc_session_exec_v1
+    _frame_wasm_doc_replica_rows_v1
     _frame_wasm_doc_session_mesh_meta_v1
     _frame_wasm_doc_session_views_v1
     _frame_wasm_marquee_clip_6p_v1

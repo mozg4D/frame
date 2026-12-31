@@ -1,7 +1,7 @@
 #include "geometry/spline_primitives.hpp"
+#include "core/rounding.hpp"
 #include "geometry/frame_parametric.hpp"
 
-#include "geometry/cad_generators.hpp"
 #include "geometry/cage_resolver.hpp"
 #include "geometry/spline_edit.hpp"
 #include "geometry/spline_generators.hpp"
@@ -26,10 +26,6 @@ constexpr f64 kKappa = 0.5522847498307936; // 4/3 * tan(pi/8)
 
 inline f64 cleanZero(f64 v) {
     return (std::isfinite(v) && v != 0.0) ? v : 0.0;
-}
-
-inline f64 jsRound(f64 v) {
-    return std::floor(v + 0.5);
 }
 
 inline std::string base36Id(char prefix, u32 n) {
@@ -847,7 +843,7 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
                               ? desc.approxAngleDeg : 10.0;
     const f64 approx = (desc.shape == SplineShapeType::Cube)
                            ? 10.0
-                           : std::clamp(jsRound(rawApprox), 1.0, 180.0);
+                           : std::clamp(roundTiesUp(rawApprox), 1.0, 180.0);
 
     if (!std::isfinite(desc.unitScale)) return false;
     const f64 sxMm   = std::max(0.0, desc.exactSizeX.resolve(desc.sizeX, scToMm));

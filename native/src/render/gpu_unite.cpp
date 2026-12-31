@@ -1,4 +1,5 @@
 #include "render/gpu_unite.hpp"
+#include "render/shader_source.hpp"
 
 #include "geometry/unite_kernel.hpp"
 #include "geometry/patch_lod.hpp"
@@ -276,16 +277,8 @@ void Dx12UniteEvaluator::compileDeferredPso(u32 index) {
     if (psoReady_[index].load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lock(psoMutex_);
     if (psoReady_[index].load(std::memory_order_relaxed) || !ctx_) return;
-    auto* dev = ctx_->device();
     const auto& spec = kPsoSpecs[index];
-    auto bytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / spec.dxilName);
-    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-    desc.pRootSignature = rootSig_.Get();
-    desc.CS             = {bytes.data(), bytes.size()};
-    gpu::ComPtr<ID3D12PipelineState> pso;
-    DX_CHECK(dev->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso)));
-    pso->SetName(spec.debugName);
-    psos_[index] = std::move(pso);
+    psos_[index] = makeComputePso(*ctx_, shaderDir_ / spec.dxilName, spec.debugName, rootSig_.Get());
     psoReady_[index].store(true, std::memory_order_release);
 }
 
@@ -1289,54 +1282,11 @@ bool Dx12UniteEvaluator::relaxMesh(std::vector<f32>& positions,
     std::lock_guard<std::mutex> lock(evalMutex_);
     for (u32 i = kPsoRelaxInit; i <= kPsoRelaxValTris; ++i) compileDeferredPso(i);
 
-    // Build CSR adjacency buffer matching FrameUnite.buildAdjacencyCSR exactly:
-    //   [0..nv] offsets, [nv+1..3*nv] constraintNeighbors (0xffffffff), [3*nv+1..] unique neighbors
-    std::vector<u32> rawOffsets(static_cast<size_t>(nv) + 1u, 0u);
-    for (u32 idx : indices) {
-        if (idx >= nv) return false;
-        rawOffsets[static_cast<size_t>(idx) + 1u] += 2u;
-    }
-    for (u32 v = 0u; v < nv; ++v) rawOffsets[v + 1u] += rawOffsets[v];
-    std::vector<u32> rawNeighbors(rawOffsets[nv]);
-    std::vector<u32> cursor = rawOffsets;
-    for (u32 t = 0u; t < nt; ++t) {
-        const u32 tri[3] = {indices[3u * t], indices[3u * t + 1u], indices[3u * t + 2u]};
-        for (u32 k = 0u; k < 3u; ++k) {
-            const u32 v = tri[k];
-            rawNeighbors[cursor[v]++] = tri[(k + 1u) % 3u];
-            rawNeighbors[cursor[v]++] = tri[(k + 2u) % 3u];
-        }
-    }
-    u64 totalUnique = 0u;
-    for (u32 v = 0u; v < nv; ++v) {
-        const u32 beg = rawOffsets[v], end = rawOffsets[v + 1u];
-        std::sort(rawNeighbors.begin() + beg, rawNeighbors.begin() + end);
-        u32 prev = kInvalidU32;
-        for (u32 i = beg; i < end; ++i) {
-            if (rawNeighbors[i] != v && rawNeighbors[i] != prev) { ++totalUnique; prev = rawNeighbors[i]; }
-        }
-    }
-    const u32 baseOffset = 3u * nv + 1u;
-    std::vector<u32> adjBuf(static_cast<size_t>(baseOffset) + static_cast<size_t>(totalUnique), 0xFFFFFFFFu);
-    u32 writePos = baseOffset;
-    for (u32 v = 0u; v < nv; ++v) {
-        adjBuf[v] = writePos;
-        u32 prev = kInvalidU32;
-        for (u32 i = rawOffsets[v]; i < rawOffsets[v + 1u]; ++i) {
-            const u32 val = rawNeighbors[i];
-            if (val != v && val != prev) { adjBuf[writePos++] = val; prev = val; }
-        }
-    }
-    adjBuf[nv] = writePos;
-
-    std::vector<u32> vertexState(nv);
-    std::vector<f32> refInit(static_cast<size_t>(nv) * 4u, 0.0f);
-    for (u32 v = 0u; v < nv; ++v) {
-        u32 cls = vertexClass ? static_cast<u32>(vertexClass[v]) : 2u;
-        if (vertexLocks && vertexLocks[v]) cls = 0u;
-        vertexState[v] = cls & 3u;
-        refInit[static_cast<size_t>(v) * 4u + 3u] = 1.0e38f;
-    }
+    unite_kernel::RelaxInput input;
+    if (unite_kernel::build_relax_input(input, nv, indices, vertexClass, vertexLocks, true)) return false;
+    const auto adjBuf = input.adjacency;
+    const auto vertexState = input.vertexState;
+    const auto refInit = input.reference;
 
     const u64 posBytes    = static_cast<u64>(nv) * 12ull;
     const u64 normBytes   = static_cast<u64>(nv) * 16ull;

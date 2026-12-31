@@ -7,6 +7,7 @@ import {createHash, webcrypto} from 'node:crypto';
 import {dirname, resolve, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {extractBetween, extractScript, extractStatement} from '../source-extract.mjs';
+import {loadActualBrowserFrameWasmCore} from '../wasm-browser-core.mjs';
 
 globalThis.crypto ??= webcrypto;
 export const MAX_TOTAL_BYTES = 2_000_000; // Decimal MB: stricter than two MiB.
@@ -56,6 +57,8 @@ export function loadProductionCodecs() {
       '\nreturn createFrameHashCodec();')(undefined);
     const kernel = extractScript(html, 'frame-spline-kernel');
     const K = new Function(kernel + '\nreturn FrameSplineKernel();')();
+    const frameWasm = await loadActualBrowserFrameWasmCore();
+    K.attachWasm(frameWasm);
     const definitionsSource = between(html, 'const approximation = ', 'const polygonGenerator=');
     const boltLabels = extractStatement(html, 'const boltLabels =');
     const parameterSource = between(html, 'const FrameParameters=(()=>{', 'const FrameFields=(()=>{');
@@ -66,14 +69,14 @@ export function loadProductionCodecs() {
     const validateAuthoring = between(html, 'function frameValidateMorphKeys(', 'function frameUIMaterialSlots(');
     // The only host stub is "no optional plugin is loaded". All schema/codec/
     // cage validation below is the shipped implementation, not a second codec.
-    const factory = new Function('types', 'FrameValue', 'FramePlugins', 'K',
+    const factory = new Function('types', 'FrameValue', 'FramePlugins', 'K', 'globalThis',
       boltLabels + '\n' + definitionsSource +
-      '\nconst defaults = fields => Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,Array.isArray(v)?v[0]:v]));\n' +
+      '\n' + extractStatement(html, 'const defaults = (type,') + '\n' +
       authorDataSource + parameterSource + tagSource + splineSource +
       '\nconst S=createFrameSplineCodec(types);const FrameSpline={encodeShape:S.encode,K:()=>K};\n' +
       validatePhysics + validateAuthoring +
       '\nreturn {S,plants:FramePlants,definitions,validateAuthoring:frameValidateAuthoring,validateAuthorData:FrameAuthorData.envelope};');
-    return {H, K, ...factory(shapeTypes, H.values, {owner: () => null}, K)};
+    return {H, K, ...factory(shapeTypes, H.values, {owner: () => null}, K, {frameWasm})};
   })();
 }
 

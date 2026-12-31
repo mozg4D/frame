@@ -65,7 +65,12 @@ export async function instanceSplineCPUChecks(){
   const mixedCopy=add('mixedCopy','instance',null,'hmixed');
   check('Mixed group Instance filters each leaf without duplicating or losing occurrence frames',()=>assert.deepEqual(api.profileSources([mixedCopy],null,true).map(r=>[r.node.id,r.instances.map(n=>n.id)]),[['profile',['mixedCopy']]]));
   const FM=Function('FrameWasmCore','return ('+extractValue(html,'const FM=')+')')(frameWasm),worlds=new Map(),pivots=new Map();
-  const functions=extractBetween(html,'function splineOccurrenceFrame(','function instanceCreationFrame('),math=Function('FM','objectWorld','objectPivot','objectReference','objectRelativeFrame',functions+';return {splineOccurrenceFrame,splineOccurrencePivot};')(FM,h=>worlds.get(h)||FM.I(),h=>pivots.get(h)||FM.I(),objectReference,(from,to)=>FM.mul(FM.inv(worlds.get(to)||FM.I()),worlds.get(from)||FM.I())),near=(a,b)=>assert.ok(a.every((v,i)=>Math.abs(v-b[i])<1e-8),JSON.stringify({a:[...a],b:[...b]}));
+  const functions=extractBetween(html,'function objectRelativeFrame(','function splineInFrame(')+
+    extractBetween(html,'function splineOccurrenceInFrame(','function instanceCreationFrame(');
+  const getWorld=h=>worlds.get(h)||FM.I();
+  const math=Function('FM','objectLocal','transformParent','poseConstraints','frameNodeByHash','objectWorld','objectPivot','objectReference',
+    functions+';return {splineOccurrenceFrame:objectRelativeFrame,splineOccurrencePivot};')(
+    FM,getWorld,()=>null,new Map(),h=>nodes.find(n=>n.nativeHash===h),getWorld,h=>pivots.get(h)||FM.I(),objectReference),near=(a,b)=>assert.ok(a.every((v,i)=>Math.abs(v-b[i])<1e-8),JSON.stringify({a:[...a],b:[...b]}));
   worlds.set('hsource',FM.translation([4800,200,30]));pivots.set('hsource',FM.translation([5,7,0]));worlds.set('hcopy',FM.translation([120,230,340]));worlds.set('hex',FM.translation([-10,20,30]));
   check('Source stock placement cancels, authored source pivot stays at occurrence origin',()=>{const m=math.splineOccurrenceFrame('hsource','hex',[copy]);near(FM.point(m,[5,7,0]),[130,210,310]);near(FM.point(m,[15,27,0]),[140,230,310]);});
   const shear=FM.I();shear[0]=-2;shear[4]=.4;shear[5]=3;shear[10]=.5;shear.set([120,230,340],12);worlds.set('hcopy',shear);
@@ -127,10 +132,10 @@ const safe=span('const frameReplicaArrayMax=', 'function surfacePlacements(');
 const selection=extractFunction(text,'unionSelectionBounds');
 const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
 const core=await loadActualBrowserFrameWasmCore();
-const {frameClonerPlacementCount,countChecked,layout,pathIndex,union,selectionBytes}=new Function('FrameWasmCore',`
+const {frameClonerPlacementCount,countChecked,layout,union,selectionBytes}=new Function('FrameWasmCore',`
  ${safe}${selection}
  return {frameClonerPlacementCount,countChecked:frameReplicaPlacementCount,layout:frameReplicaLayout,
-   pathIndex:FrameWasmCore.clonerPathIndices,union:unionSelectionBounds,selectionBytes:frameReplicaSelectionBytes};
+   union:unionSelectionBounds,selectionBytes:frameReplicaSelectionBytes};
 `)(core);
 
 const radial=count=>({type:'radial',count});
@@ -157,18 +162,29 @@ assert.equal(selectionBytes(33554432,{maxStorageBufferBindingSize:134217728,maxB
 assert.throws(()=>selectionBytes(33554433,{maxStorageBufferBindingSize:134217728,maxBufferSize:268435456}),/GPU storage limit/);
 assert.throws(()=>layout({meshes:0xffffffff,curves:0,faces:0},{meshes:1,curves:0,faces:0}),/array length/);
 
-// Indexed spline path bounds must match the prior per-placement condition
-// exactly, including a negative start offset and near-endpoint tolerance.
+// Request placements through the same interval and path code as a live Cloner.
+const makePath=(length,step,offset,closed)=>core.createClonerPath(
+ [{points:[[0,0,0],[length,0,0]],closed}], [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],step,offset,false);
 for(const length of [1.27,10,23,-1+21.25])for(const step of [.125,1,2.13,60])
  for(const offset of [-102,-.3,0,2.2,20.25,1e-10])for(const closed of [false,true]){
-  const old=[],nominal=Math.max(1,Math.floor(length/step+1e-10)+(closed?0:1));
-  for(let i=0;i<nominal;i++){const d=i*step+offset;if(closed||d>=0&&d<=length+1e-9)old.push(i);}
-  const [start,end]=pathIndex(length,step,offset,closed);
-  assert.deepEqual(Array.from({length:end-start},(_,i)=>start+i),old,[length,step,offset,closed].join(','));
+  const expected=[],nominal=Math.max(1,Math.floor(length/step+1e-10)+(closed?0:1));
+  for(let i=0;i<nominal;i++){
+   const d=i*step+offset;
+   if(closed)expected.push(((d%length)+length)%length);
+   else if(d>=0&&d<=length+1e-9)expected.push(Math.min(length,d));
+  }
+  const path=makePath(length,step,offset,closed);
+  try{
+   assert.equal(path.length,expected.length,[length,step,offset,closed].join(','));
+   const take=core.clonerPlacements({type:'spline'},{length:path.length,pathHandle:path.handle},0,1);
+   for(const x of expected)assert.ok(Math.abs(take()[12]-x)<1e-9);
+  }finally{path.dispose();}
  }
-assert.deepEqual(pathIndex(15e6,1,0,false),[0,15000001]);
-assert.deepEqual(pathIndex(15e6,1,0,true),[0,15000000]);
-assert.equal(pathIndex(1,Number.MIN_VALUE,0,false),null,'Reject intervals beyond safe integer precision');
+for(const closed of [false,true]){
+ const path=makePath(15e6,1,0,closed);
+ try{assert.equal(path.length,closed?15000000:15000001);}finally{path.dispose();}
+}
+assert.throws(()=>makePath(1,Number.MIN_VALUE,0,false),/safe integer precision/);
 
 // The indexed generator must use the exact prior global seeded sequence,
 // including all draws for placements skipped by alternate source families.

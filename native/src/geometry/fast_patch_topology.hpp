@@ -227,18 +227,13 @@ struct EdgeArcSample {
     Vec3d exactTangent{};
 };
 
-// Direct 2D Earcut triangulation over interleaved [x0, y0, x1, y1, ...] coordinates.
-std::vector<u32> earcut2D(const std::vector<f64>& coords, const std::vector<u32>& holeIndices);
-
-// Shared planar even-odd Earcut triangulation (dominant-axis projection, collinear sample
-// pruning, zero-area ear drop, unmatched chord re-split, and area/manifold validation).
+// Project the outer contour and interior holes onto the dominant plane.
 // Pushes 3 vertex IDs per triangle (from loopVertexIds) into outTriangleIndices.
 bool triangulatePlanarLoops3D(const std::vector<std::vector<Vec3d>>& loopPositions,
                               const std::vector<std::vector<u32>>& loopVertexIds,
                               std::vector<u32>& outTriangleIndices,
                               std::string* outError = nullptr,
-                              PlanarTriangulationStats* outStats = nullptr,
-                              std::vector<Vec2d>* outFlatUv = nullptr);
+                              PlanarTriangulationStats* outStats = nullptr);
 
 // Return an offset in the same unit as the Float64 control bounds.
 bool controlOrigin(Vec3d lo, Vec3d hi, Vec3d& offset, f64 unitsPerMm = 1.0);

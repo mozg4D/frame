@@ -1,7 +1,6 @@
 // Exercise the actual Ctrl-copy adapter with the two WASM loaders. Geometry
 // publication is isolated here. Pointer history runs in the browser suite.
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
 import {readFile} from 'node:fs/promises';
 import {extractFunction, extractScript} from './source-extract.mjs';
 import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
@@ -9,12 +8,11 @@ import {loadFrameWasm} from '../native/wasm/frame_wasm_loader.mjs';
 
 const html = await readFile(new URL('../index.html',import.meta.url),'utf8');
 const core = await loadActualBrowserFrameWasmCore();
-const loader = await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm',import.meta.url)));
+const loader = await loadFrameWasm();
 const K = Function('globalThis','return ('+extractScript(html,'frame-spline-kernel')+')')({frameWasm:core})();
 
 function editor(source,frameWasm) {
   const names=['componentEdges','editPlan','prepareDragTopology'];
-  if (source.includes('function copySplineEdges(')) names.push('copySplineEdges');
   const body=names.map(name=>extractFunction(source,name)).join('\n');
   const controls=Function('globalThis','K',body+`
     const edit={}, selection=()=>edit.selection, canvas={dataset:{}};
@@ -103,44 +101,27 @@ for (const frameWasm of [core,loader]) {
   assert.ok(after[1].closed);
   assert.deepEqual(after[1].segments,[groups.selected[1],groups.selected[5]]);
 
-  for (const input of [[],[0],[0,0],[0,2],[0,1,2,0xffffffff]]) {
-    const rows=Uint32Array.from(input);
-    assert.throws(()=>frameWasm.splineCopyPlan(rows),/Invalid spline copy/);
-    assert.deepEqual([...rows],input);
-  }
-  assert.throws(()=>frameWasm.splineCopyPlan(new Float32Array([0,1])),/Invalid spline copy/);
-  const large=Uint32Array.from({length:2*8193},(_,i)=>i);
-  frameWasm.splineCopyPlan(large);
-  for(let i=0;i<large.length;i++)assert.equal(large[i],i>>>1);
 }
-// Exercise raw linear-memory checks independently of typed JS inputs.
+
+// Verify the real copy/extrusion endpoint rejects malformed wire ranges.
 const ex=loader.exports, memory=loader.memory, p=ex.frame_wasm_alloc(8);
 assert(p);
 try {
   new Uint32Array(memory.buffer,p,2).set([0,1]);
-  for (const [ptr,count] of [[0,1],[p,0],[p+1,1],[p,0xffffffff],[memory.buffer.byteLength-4,1]]) {
-    assert.equal(ex.frame_wasm_spline_copy_plan(ptr,count),0);
+  for (const [ptr,bytes] of [[0,8],[p,0],[p,8],[p,0xffffffff],[memory.buffer.byteLength-4,8]]) {
+    assert.equal(ex.frame_wasm_spline_extrude_v1(ptr,bytes),0);
     assert.deepEqual([...new Uint32Array(memory.buffer,p,2)],[0,1]);
   }
-  assert.equal(ex.frame_wasm_spline_copy_plan(p,1),1);
-  assert.deepEqual([...new Uint32Array(memory.buffer,p,2)],[0,0]);
 } finally {ex.frame_wasm_free(p);}
-console.log('PASS copy plan, both loaders, V4, branches, handles, repeated selection and large scratch');
+const large=fixture(Array.from({length:8193},(_,i)=>[2*i,2*i+1]));
+const copied=web(large.d,large.edges);
+assert.equal(copied.selected.length,large.edges.length);
+assert.equal(copied.copies.size,large.edges.length);
+assert.equal(Object.keys(copied.d.segments).length,large.edges.length*2);
+console.log('PASS copy/extrude, V4, branches, handles, repeated selection and large input');
 
 if (process.argv.includes('--bench')) {
-  // Count module pages after warming the largest input. This observes
-  // linear-memory growth only, not live C++ heap bytes or browser RSS.
-  const rows=new Uint32Array(2*32768), pages=[];
-  for(let i=0;i<12;i++){
-    for(let j=0;j<rows.length;j++)rows[j]=j;
-    loader.splineCopyPlan(rows);
-    assert.equal(rows.at(-1),32767);
-    if(i>=2)pages.push(memory.buffer.byteLength/65536);
-  }
-  console.log({isolatedEdges:32768,callsAfterWarmup:pages.length,wasmPages:pages});
-  const oldSource=execFileSync('git',['show','84cb06ccded4986d0487ed80246c2552d8e5e290:index.html'],
-    {encoding:'utf8',maxBuffer:16*1024*1024});
-  const old=editor(oldSource,core);
+  const other=editor(html,loader);
   let seed=419;
   const rand=n=>((seed=(Math.imul(seed,1664525)+1013904223)>>>0)%n);
   for(let i=0;i<512;i++){
@@ -153,23 +134,21 @@ if (process.argv.includes('--bench')) {
       const k=rand(j+1);[pairs[j],pairs[k]]=[pairs[k],pairs[j]];
     }
     const {d,edges}=fixture(pairs);
-    const before=old(d,edges), after=web(d,edges);
+    const before=other(d,edges), after=web(d,edges);
     assert.deepEqual(after,before,'copy of '+JSON.stringify(pairs));
   }
-  console.log('PASS 512 U3ad adapter comparisons');
+  console.log('PASS 512 copy fixtures with both loaders');
   for(const [edges,selected,isolated,repeats] of [[2,1,false,128],[1024,1,false,2],[128,128,false,4],[64,64,true,1]]){
     const f=fixture(Array.from({length:edges},(_,i)=>isolated?[2*i,2*i+1]:[i,i+1]));
-    const keys=f.edges.slice(0,selected), times=[[],[]], calls=[];
-    for(let i=0;i<12;i++)for(const side of (i%2?[1,0]:[0,1])){
-      const edit=side?web:old, batch=Array.from({length:repeats},()=>structuredClone(f.d));
-      const n=core.diagnostics().stats.splineAuthorOps, start=performance.now();
-      for(const d of batch)edit(f.d,keys,'edge','copy',d);
+    const keys=f.edges.slice(0,selected), times=[],pages=[];
+    for(let i=0;i<12;i++){
+      const batch=Array.from({length:repeats},()=>structuredClone(f.d));
+      const n=loader.diagnostics().stats.splineAuthorOps, start=performance.now();
+      for(const d of batch)other(f.d,keys,'edge','copy',d);
       const elapsed=(performance.now()-start)/repeats;
-      calls[side]=(core.diagnostics().stats.splineAuthorOps-n)/repeats;
-      if(i>=3)times[side].push(elapsed);
+      assert.equal(loader.diagnostics().stats.splineAuthorOps-n,repeats);
+      if(i>=3){times.push(elapsed);pages.push(memory.buffer.byteLength/65536);}
     }
-    assert.deepEqual(calls,[isolated?selected:1,1]);
-    const [prior,compact]=times.map(v=>v.sort((a,b)=>a-b)[4]);
-    console.log({edges,selected,isolated,calls,bytes:selected*8,samples:9,prior,compact,unit:'ms per drag preparation'});
+    console.log({edges,selected,isolated,samples:times.length,median:times.sort((a,b)=>a-b)[4],pages,unit:'ms per drag preparation'});
   }
 }

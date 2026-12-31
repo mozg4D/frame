@@ -271,7 +271,7 @@ bool MaterialSystem::readFileBytes(const std::filesystem::path& path, std::vecto
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) return false;
     const auto sz = f.tellg();
-    if (sz <= 0 || static_cast<u64>(sz) > std::min<u64>(out.max_size(), ExpansionBudget::available(SIZE_MAX))) return false;
+    if (sz <= 0 || static_cast<u64>(sz) > std::min<u64>(out.max_size(), ExpansionBudget::available())) return false;
     out.resize(static_cast<size_t>(sz));
     f.seekg(0);
     f.read(reinterpret_cast<char*>(out.data()), sz);
@@ -291,7 +291,7 @@ bool MaterialSystem::decodeImageBytes(std::span<const u8> encodedBytes, DecodedI
     if (encodedBytes.empty()) return false;
     auto fits = [](u32 w, u32 h) {
         return w && h && w <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION && h <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
-               u64(w) * h * 4 <= ExpansionBudget::available(SIZE_MAX);
+               u64(w) * h * 4 <= ExpansionBudget::available();
     };
 
 #ifdef FRAME_HAS_LIBWEBP

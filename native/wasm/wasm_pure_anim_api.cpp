@@ -1,4 +1,5 @@
 #include "frame_wasm_abi.hpp"
+#include "core/expansion_budget.hpp"
 #include "core/pure_math.hpp"
 #include "editor/animation_edit.hpp"
 #include "editor/physics_edit.hpp"
@@ -28,13 +29,6 @@ using frame::wasm_abi::readableRange;
 
 bool writableRange(void* ptr, size_t count, size_t width, size_t alignment = 1u) {
     return readableRange(ptr, count, width, alignment);
-}
-
-bool toSafeU64(double v, frame::u64& out) {
-    if (!std::isfinite(v) || v < 0.0 || v > 9007199254740991.0) return false;
-    if (std::floor(v) != v) return false;
-    out = static_cast<frame::u64>(v);
-    return true;
 }
 
 } // namespace
@@ -140,50 +134,6 @@ FRAME_WASM_EXPORT int32_t frame_wasm_navigation_plane_v1(const double* ray, int3
     return 1;
 }
 
-FRAME_WASM_EXPORT int32_t frame_wasm_project_point_v1(const double* world12,
-                                                      const double* params21,
-                                                      double* out6) {
-    if (!params21 || !out6) return 0;
-    if (world12 && !readableRange(world12, 12u, sizeof(double), alignof(double))) return 0;
-    if (!readableRange(params21, 21u, sizeof(double), alignof(double))) return 0;
-    if (!writableRange(out6, 6u, sizeof(double), alignof(double))) return 0;
-
-    if (!std::isfinite(params21[0]) || !std::isfinite(params21[1]) || !std::isfinite(params21[2])) return 0;
-    if (world12) {
-        for (int i = 0; i < 12; ++i) {
-            if (!std::isfinite(world12[i])) return 0;
-        }
-    }
-    const frame::ProjectedPoint res = frame::projectPointMm(
-        world12,
-        frame::Vec3d{params21[0], params21[1], params21[2]},
-        params21[3] != 0.0,
-        frame::Vec3d{params21[4], params21[5], params21[6]},
-        frame::Vec3d{params21[7], params21[8], params21[9]},
-        frame::Vec3d{params21[10], params21[11], params21[12]},
-        frame::Vec3d{params21[13], params21[14], params21[15]},
-        params21[16],
-        params21[17], params21[18], params21[19], params21[20],
-        false, 0.0);
-    if (!std::isfinite(res.worldMm.x) || !std::isfinite(res.worldMm.y) || !std::isfinite(res.worldMm.z)) return 0;
-    out6[0] = res.worldMm.x;
-    out6[1] = res.worldMm.y;
-    out6[2] = res.worldMm.z;
-    out6[3] = res.visible ? res.screen.x : 0.0;
-    out6[4] = res.visible ? res.screen.y : 0.0;
-    out6[5] = res.visible ? 1.0 : 0.0;
-    return 1;
-}
-
-FRAME_WASM_EXPORT double frame_wasm_anim_auto_slope(double fPrev,
-                                                    double vPrev,
-                                                    double fCur,
-                                                    double vCur,
-                                                    double fNext,
-                                                    double vNext) {
-    return frame::anim::autoSlopeFritschButland(fPrev, vPrev, fCur, vCur, fNext, vNext);
-}
-
 FRAME_WASM_EXPORT int32_t frame_wasm_anim_segment_control(const void* keysPtr,
                                                           uint32_t keyCount,
                                                           uint32_t segIdx,
@@ -195,20 +145,23 @@ FRAME_WASM_EXPORT int32_t frame_wasm_anim_segment_control(const void* keysPtr,
     return frame::anim::segmentControl(keys, keyCount, segIdx, out8) ? 1 : 0;
 }
 
-FRAME_WASM_EXPORT double frame_wasm_anim_bezier_time(double x0,
-                                                     double x1,
-                                                     double x2,
-                                                     double x3,
-                                                     double targetF) {
-    return frame::anim::solveBezierTime(x0, x1, x2, x3, targetF);
-}
-
-FRAME_WASM_EXPORT double frame_wasm_anim_eval_cubic(double y0,
-                                                    double y1,
-                                                    double y2,
-                                                    double y3,
-                                                    double u) {
-    return frame::anim::evalCubicScalar(y0, y1, y2, y3, u);
+FRAME_WASM_EXPORT int32_t frame_wasm_anim_curve_handles(const frame::anim::AxisKey* keys,
+    uint32_t count, uint32_t index, uint32_t op, int32_t side, uint32_t independent,
+    double dx, double dy, double fx, double fy, double* out6) {
+    using namespace frame::anim;
+    if (op > static_cast<uint32_t>(CurveOp::Soft) || index >= count ||
+        !readableRange(keys, count, sizeof(AxisKey), alignof(AxisKey)) ||
+        !writableRange(out6, 6, sizeof(double), alignof(double))) return 0;
+    CurveHandles h;
+    if (!curveHandles(keys, count, index, {static_cast<CurveOp>(op), side, independent != 0, {dx,dy}, fx,fy}, h))
+        return 0;
+    out6[0] = h.in.time;
+    out6[1] = h.in.value;
+    out6[2] = h.out.time;
+    out6[3] = h.out.value;
+    out6[4] = static_cast<double>(h.mode);
+    out6[5] = h.automatic ? 1.0 : 0.0;
+    return 1;
 }
 
 FRAME_WASM_EXPORT int32_t frame_wasm_anim_sample_batch(const void* keysPtr,
@@ -336,33 +289,6 @@ FRAME_WASM_EXPORT int32_t frame_wasm_author_validate_text(uint32_t kind, const c
         case 6u: return isValidObjectName(sv) ? 1 : 0;
         default: return -1;
     }
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_author_validate_cas(uint32_t mode,
-                                                          double a,
-                                                          double b,
-                                                          double c,
-                                                          double d,
-                                                          uint32_t e,
-                                                          uint32_t f) {
-    using namespace frame::author_rules;
-    if (mode == 0u) {
-        frame::u64 curEp = 0, expEp = 0, curRev = 0, expRev = 0;
-        if (!toSafeU64(a, curEp) || !toSafeU64(b, expEp)) return static_cast<uint32_t>(CasStatus::EpochConflict);
-        if (!toSafeU64(c, curRev) || !toSafeU64(d, expRev)) return static_cast<uint32_t>(CasStatus::EnvelopeRevConflict);
-        return static_cast<uint32_t>(validateCasEnvelope(curEp, expEp, curRev, expRev));
-    }
-    if (mode == 1u) {
-        const bool isNew = (e & 1u) != 0u;
-        const bool isRetired = (e & 2u) != 0u;
-        const bool sameContent = (e & 4u) != 0u;
-        frame::u64 prevRev = 0, nextRev = 0;
-        if (!toSafeU64(a, prevRev) || !toSafeU64(b, nextRev)) {
-            return static_cast<uint32_t>(CasStatus::RecordRevStepInvalid);
-        }
-        return static_cast<uint32_t>(validateCasRecordStep(isNew, isRetired, sameContent, prevRev, nextRev));
-    }
-    return static_cast<uint32_t>(CasStatus::RecordRevStepInvalid);
 }
 
 // =============================================================================
@@ -537,7 +463,12 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_anim_timeline_v1(uint32_t op,
     std::string err;
 
     switch (op) {
-    case 0u: { // Seek (arg0 = targetFrame, arg1 = fromFrame when flags&1)
+    case 0u: { // Seek (arg0 = targetFrame, arg1 = fromFrame when flags&1), flags&2 = UI scrub
+        if (flags & 2u) {
+            st = planScrub(c, arg0, true, phys);
+            if (st != Status::Ok) err = "Invalid timeline scrub";
+            break;
+        }
         const std::optional<double> fromF = (flags & 1u) ? std::optional<double>(arg1) : std::nullopt;
         st = planSeek(c, arg0, fromF, phys, &err);
         break;
@@ -568,6 +499,15 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_anim_timeline_v1(uint32_t op,
     }
     case 6u: { // ExitMorphEdit
         st = exitMorphEditClock(c, &err);
+        break;
+    }
+    case 7u: { // Evaluate the current frame or integrate a video sample without moving the clock.
+        if (!std::isfinite(arg0)) {
+            err = "Invalid evaluation frame";
+            st = Status::InvalidArgument;
+            break;
+        }
+        phys = physicsAtFrame(arg0, (flags & 1u) != 0u, (c.flags & kClockMorphEdit) != 0u);
         break;
     }
     default:
@@ -718,106 +658,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_anim_plan_key_v1(const uint8_t* ptr, uint3
         if (!axes[a].empty()) w.raw(axes[a].data(), axes[a].size() * sizeof(frame::anim::AxisKey));
     }
     return frame::wasm_abi::storeBytesResult(std::move(w.buf));
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_anim_batch_v1(const uint8_t* ptr, uint32_t bytes) {
-    using namespace frame::editor::anim_edit;
-    if (!ptr || bytes < 16u || !readableRange(ptr, bytes, 1u, 1u)) {
-        frame::wasm_abi::setLastError("Malformed ANBP packet");
-        return 0u;
-    }
-    U6aReader r{ptr, bytes, 0u};
-    uint32_t mode = 0u, flags = 0u, countOrLen = 0u;
-    if (!r.tag("ANBP") || !r.u32v(mode) || !r.u32v(flags) || !r.u32v(countOrLen)) {
-        frame::wasm_abi::setLastError("Malformed ANBP header");
-        return 0u;
-    }
-    U6aWriter w;
-    w.tag("ANBO");
-    if (mode == 0u) { // Encode raw batch -> FAB1 blob + chargedBytes
-        AnimationBatch batch{};
-        if (!r.f64v(batch.beforeEndFrame) || !r.f64v(batch.afterEndFrame) ||
-            !r.canCount(countOrLen, 48u)) {
-            frame::wasm_abi::setLastError("Truncated ANBP encode payload");
-            return 0u;
-        }
-        batch.tracks.reserve(countOrLen);
-        for (uint32_t ti = 0u; ti < countOrLen; ++ti) {
-            AnimationTrackDelta tr{};
-            uint8_t guidBytes[16]{};
-            uint8_t pad = 0u;
-            if (!r.bytes(guidBytes, 16u) || !r.u8v(tr.domain) || !r.u8v(tr.dims) ||
-                !r.u8v(tr.trackKind) || !r.u8v(pad) || !r.str(tr.path)) {
-                frame::wasm_abi::setLastError("Malformed ANBP track header");
-                return 0u;
-            }
-            tr.owner = frame::Guid128::fromWireBytes(guidBytes);
-            uint32_t bCnt[3]{}, aCnt[3]{};
-            for (int a = 0; a < 3; ++a) if (!r.u32v(bCnt[a])) { frame::wasm_abi::setLastError("Truncated ANBP before counts"); return 0u; }
-            for (int a = 0; a < 3; ++a) if (!r.u32v(aCnt[a])) { frame::wasm_abi::setLastError("Truncated ANBP after counts"); return 0u; }
-            uint64_t totalK = 0ull;
-            for (int a = 0; a < 3; ++a) totalK += static_cast<uint64_t>(bCnt[a]) + aCnt[a];
-            if (totalK > (r.len - r.pos) / sizeof(frame::anim::AxisKey)) {
-                frame::wasm_abi::setLastError("Truncated ANBP keys");
-                return 0u;
-            }
-            for (int a = 0; a < 3; ++a) {
-                tr.beforeKeys[a].resize(bCnt[a]);
-                if (bCnt[a] && !r.bytes(tr.beforeKeys[a].data(), bCnt[a] * sizeof(frame::anim::AxisKey))) { frame::wasm_abi::setLastError("Truncated ANBP before keys"); return 0u; }
-                tr.afterKeys[a].resize(aCnt[a]);
-                if (aCnt[a] && !r.bytes(tr.afterKeys[a].data(), aCnt[a] * sizeof(frame::anim::AxisKey))) { frame::wasm_abi::setLastError("Truncated ANBP after keys"); return 0u; }
-            }
-            batch.tracks.push_back(std::move(tr));
-        }
-        if (r.pos != r.len) { frame::wasm_abi::setLastError("Trailing ANBP bytes"); return 0u; }
-        std::vector<uint8_t> blob;
-        if (!encodeAnimationBatch(batch, blob)) {
-            w.u32v(static_cast<uint32_t>(Status::InvalidArgument));
-            w.u64v(0u);
-            w.u32v(0u);
-            return frame::wasm_abi::storeBytesResult(std::move(w.buf));
-        }
-        w.u32v(static_cast<uint32_t>(Status::Ok));
-        w.u64v(batch.heapBytes());
-        w.u32v(static_cast<uint32_t>(blob.size()));
-        w.raw(blob.data(), blob.size());
-        return frame::wasm_abi::storeBytesResult(std::move(w.buf));
-    }
-    if (mode == 1u) { // Decode FAB1 blob for Undo (flags&1) or Redo
-        if (!r.can(countOrLen) || r.pos + countOrLen != r.len) {
-            frame::wasm_abi::setLastError("Malformed ANBP replay blob");
-            return 0u;
-        }
-        AnimationBatch batch{};
-        std::string err;
-        if (!decodeAnimationBatch({r.p + r.pos, countOrLen}, batch, &err)) {
-            frame::wasm_abi::setLastError(err);
-            return 0u;
-        }
-        const bool inverse = (flags & 1u) != 0u;
-        w.u32v(static_cast<uint32_t>(Status::Ok));
-        w.u64v(batch.heapBytes());
-        w.f64v(inverse ? batch.beforeEndFrame : batch.afterEndFrame);
-        w.u32v(static_cast<uint32_t>(batch.tracks.size()));
-        for (const auto& tr : batch.tracks) {
-            uint8_t guidBytes[16]{};
-            tr.owner.toWireBytes(guidBytes);
-            w.raw(guidBytes, 16u);
-            w.u8v(tr.domain);
-            w.u8v(tr.dims);
-            w.u8v(tr.trackKind);
-            w.u8v(0u);
-            w.str(tr.path);
-            const auto* src = inverse ? tr.beforeKeys : tr.afterKeys;
-            for (int a = 0; a < 3; ++a) w.u32v(static_cast<uint32_t>(src[a].size()));
-            for (int a = 0; a < 3; ++a) {
-                if (!src[a].empty()) w.raw(src[a].data(), src[a].size() * sizeof(frame::anim::AxisKey));
-            }
-        }
-        return frame::wasm_abi::storeBytesResult(std::move(w.buf));
-    }
-    frame::wasm_abi::setLastError("Invalid ANBP mode");
-    return 0u;
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_anim_timed_graph_v1(const uint8_t* ptr, uint32_t bytes) {
@@ -1124,15 +964,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_physics_plan_v1(const uint8_t* ptr, uint32
         return frame::wasm_abi::storeBytesResult(std::move(w.buf));
     }
 
-    if (op == 4u) { // SummarizeCounts (U11)
-        std::optional<PhysicsConfigMm> cfg;
-        if (flags & 1u) {
-            PhysicsConfigMm c{};
-            if (!readPhysicsConfigMm(r, c)) {
-                frame::wasm_abi::setLastError("Truncated PHPL counts config");
-                return 0u;
-            }
-            cfg = std::move(c);
+    if (op == 4u) { // Ordered cage masses and counts
+        PhysicsConfigMm cfg;
+        if ((flags & 1u) && !readPhysicsConfigMm(r, cfg)) {
+            frame::wasm_abi::setLastError("Truncated PHPL counts config");
+            return 0u;
         }
         uint32_t vc = 0u;
         if (!r.u32v(vc) || !r.canCount(vc, 4u)) {
@@ -1153,11 +989,16 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_physics_plan_v1(const uint8_t* ptr, uint32
             frame::wasm_abi::setLastError("Trailing PHPL counts bytes");
             return 0u;
         }
-        const PhysicsMassSummary sum = summarizePhysicsCounts(cfg, vids);
+        std::vector<double> inverse;
+        const auto sum = summarizePhysicsCounts(cfg, vids, (flags & 2u) ? &inverse : nullptr);
         w.u32v(0u);
         w.u32v(sum.vertexCount);
         w.u32v(sum.dynamicVertices);
         w.u32v(sum.pinnedVertices);
+        if (!inverse.empty()) {
+            w.pad8();
+            w.raw(inverse.data(), inverse.size() * sizeof(double));
+        }
         return frame::wasm_abi::storeBytesResult(std::move(w.buf));
     }
 
@@ -1170,34 +1011,29 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_physics_topology_v1(const double* restPos3
                                                           const int32_t* edges2,
                                                           uint32_t eCount) {
     using namespace frame::editor::physics_edit;
-    if (vCount > (1u << 24) || eCount > (1u << 24)) {
-        frame::wasm_abi::setLastError("physics_topology_v1 count overflow");
-        return 0u;
-    }
-    if ((vCount > 0u && !readableRange(restPos3, static_cast<size_t>(vCount) * 3u, sizeof(double), alignof(double))) ||
-        (eCount > 0u && !readableRange(edges2, static_cast<size_t>(eCount) * 2u, sizeof(int32_t), alignof(int32_t)))) {
+    using Edge = std::array<frame::u32, 2>;
+    static_assert(sizeof(Edge) == 8 && sizeof(frame::Vec3d) == 24);
+    if (!readableRange(restPos3, vCount, sizeof(frame::Vec3d), alignof(frame::Vec3d)) ||
+        !readableRange(edges2, eCount, sizeof(Edge), alignof(Edge))) {
         frame::wasm_abi::setLastError("physics_topology_v1 buffer out of bounds");
         return 0u;
     }
-    std::vector<frame::Vec3d> restPos(vCount);
-    for (uint32_t i = 0u; i < vCount; ++i) {
-        restPos[i] = {restPos3[i * 3u + 0u], restPos3[i * 3u + 1u], restPos3[i * 3u + 2u]};
-    }
-    std::vector<std::array<frame::u32, 2>> edges(eCount);
-    for (uint32_t i = 0u; i < eCount; ++i) {
-        const int32_t a = edges2[i * 2u + 0u], b = edges2[i * 2u + 1u];
-        if (a < 0 || b < 0 || static_cast<uint32_t>(a) >= vCount || static_cast<uint32_t>(b) >= vCount) {
-            frame::wasm_abi::setLastError("physics_topology_v1 edge index out of range");
-            return 0u;
-        }
-        edges[i] = {static_cast<frame::u32>(a), static_cast<frame::u32>(b)};
-    }
+    const std::span<const frame::Vec3d> restPos(reinterpret_cast<const frame::Vec3d*>(restPos3), vCount);
+    const std::span<const Edge> edges(reinterpret_cast<const Edge*>(edges2), eCount);
     PhysicsTopology topo{};
     if (!buildPhysicsTopology(restPos, edges, topo)) {
         frame::wasm_abi::setLastError("physics_topology_v1 failed");
         return 0u;
     }
     U6aWriter w;
+    const uint64_t payload = 16 + uint64_t(topo.restEdgeLen.size()) * 8 + uint64_t(topo.bendPairs.size()) * 16 +
+        (uint64_t(topo.adjOffsets.size()) + topo.adjData.size()) * 4;
+    const uint64_t bytes = ((payload + 7) & ~uint64_t(7)) + uint64_t(topo.starPairs.size()) * 8;
+    frame::ExpansionBudget budget{frame::ExpansionBudget::remainingBytes()};
+    if (!budget.reserve(w.buf, bytes)) {
+        frame::wasm_abi::setLastError("Physics topology result does not fit in memory");
+        return 0;
+    }
     w.tag("PHTO");
     w.u32v(static_cast<uint32_t>(topo.restEdgeLen.size()));
     w.u32v(static_cast<uint32_t>(topo.bendPairs.size()));

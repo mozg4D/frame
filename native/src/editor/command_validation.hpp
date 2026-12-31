@@ -18,10 +18,14 @@ constexpr std::string_view typeName(Type type) {
     return names[static_cast<uint8_t>(type)];
 }
 struct Rule;
+// Explicit bindings distinguish owners from plain strings, and positions
+// from arbitrary arrays. Other arguments follow their scalar rule.
+enum class Binding : uint8_t { Automatic, Entity, Entities, Vector, Value };
 struct Property {
     std::string_view name;
     const Rule* rule;
     bool required = false;
+    Binding binding = Binding::Automatic;
 };
 
 struct Rule {

@@ -7,7 +7,7 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {pathToFileURL} from "node:url";
 import {H} from "./hash-codec-fixture.mjs";
-import {extractFunction, extractBetween, extractStatement} from "./source-extract.mjs";
+import {extractFunction, extractBetween, extractStatement, extractScript} from "./source-extract.mjs";
 
 // HTML player package
 export async function htmlPlayerPackageChecks(pool) {
@@ -205,8 +205,18 @@ try {
   const page = await context.newPage(), errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const path = join(directory, 'control.html');
-  await writeFile(path, '<!doctype html><meta charset="utf-8"><title>Scene Control host test</title><canvas id="viewport" width="400" height="100"></canvas>');
+  // Load the editor's embedded core and validation bridge without starting a renderer.
+  const bridge = extractStatement(extractScript(html, 'frame-native-engine'), 'const {FrameWasmCore,measureClearance}=(()=>{');
+  const digest = html.match(/<meta name="frame-wasm"[^>]+>/)[0];
+  await writeFile(path, `<!doctype html><meta charset="utf-8">${digest}<title>Scene Control host test</title>
+    <canvas id="viewport" width="400" height="100"></canvas>
+    <script id="frame-core" type="text/plain">${extractScript(html, 'frame-core')}</script>
+    <script>${extractScript(html, 'frame-popup-bootstrap')}</script>
+    <script>${extractFunction(html, 'createFrameHashCodec')}
+    const FrameHash=createFrameHashCodec();
+    ${bridge}</script>`);
   await page.goto(pathToFileURL(path).href);
+  assert.equal(await page.evaluate(() => frameWasm.ready), true);
   await page.evaluate(({controlSource, inputSource}) => {
     globalThis.frameHTMLPlayer = {scene: new Blob(), name: 'test.hash'};
     const state = window.__playerTest = {mounts: 0, cleaned: 0, lateCleaned: 0, editor: 0, clicks: 0, lifecycle: 0, popup: 0, close: 0, geometry: 0, keys: [], pointers: 0};

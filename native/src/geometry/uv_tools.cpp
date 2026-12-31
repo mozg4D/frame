@@ -1,6 +1,8 @@
 #include "geometry/uv_tools.hpp"
 
 #include "geometry/mesh_edit.hpp"
+#include "geometry/clearance_kernel.hpp"
+#include "geometry/spline_patch.hpp"
 #include "geometry/position_index.hpp"
 #include "io/gzip_codec.hpp"
 #include <charconv>
@@ -15,6 +17,68 @@
 #include <vector>
 
 namespace frame::uv_tools {
+
+bool projectMeshUv(std::span<const Vec3f> positions, std::span<const u32> indices,
+                   std::span<const Vec2f> uv, bool perCorner, Vec3d origin,
+                   std::span<const SplineCageData> patches, std::vector<ProjectedPatch>& out) {
+    out.clear();
+    if (patches.empty() || uv.size() != (perCorner ? indices.size() : positions.size())) return false;
+    clearance::SurfaceProjector projector;
+    if (!projector.build(positions, indices)) return false;
+    ExpansionBudget heap{ExpansionBudget::remainingBytes()};
+    std::vector<std::string_view> keys;
+    if (!heap.reserve(out, patches.size())) return false;
+    for (const auto& cage : patches) {
+        auto& table = out.emplace_back();
+        if (cage.sourceCells.empty() || !heap.reserve(table, cage.sourceCells.size())) return false;
+        for (const auto& cell : cage.sourceCells) {
+            auto& row = table.emplace_back();
+            if (cell.loops.empty() || cell.loops.front().empty()) continue;
+            const auto& loop = cell.loops.front();
+            if (!heap.reserve(row.uv, loop.size()) || !heap.grow(keys, loop.size())) return false;
+            keys.clear();
+            Vec3d center{};
+            size_t keyBytes = loop.size() - 1;
+            const auto point = [&](SplineCellEdgeRef ref) {
+                const auto& e = cage.segments[ref.edge];
+                return cage.vertices[ref.reversed ? e.b : e.a].pos - origin;
+            };
+            for (auto ref : loop) {
+                if (ref.edge >= cage.segments.size()) return false;
+                const auto& e = cage.segments[ref.edge];
+                if (e.a >= cage.vertices.size() || e.b >= cage.vertices.size() ||
+                    e.id.size() > row.key.max_size() - keyBytes) return false;
+                center = center + point(ref);
+                keys.emplace_back(e.id);
+                keyBytes += e.id.size();
+            }
+            if (!heap.take(keyBytes)) return false;
+            row.key.reserve(keyBytes);
+            std::sort(keys.begin(), keys.end());
+            for (auto id : keys) {
+                if (!row.key.empty()) row.key += '|';
+                row.key += id;
+            }
+            const auto size = static_cast<f64>(loop.size());
+            center = {center.x / size, center.y / size, center.z / size};
+            for (auto ref : loop) {
+                // Move just inside the cell to select the correct side of a UV seam.
+                Vec3d w;
+                const auto f = projector.nearest(point(ref) * .995 + center * .005, w);
+                if (f == kInvalidU32) return false;
+                const auto corner = [&](size_t k) {
+                    const size_t i = size_t(f) * 3 + k;
+                    return uv[perCorner ? i : indices[i]];
+                };
+                const auto a = corner(0), b = corner(1), c = corner(2);
+                row.uv.push_back({w.x * a.x + w.y * b.x + w.z * c.x,
+                                  w.x * a.y + w.y * b.y + w.z * c.y});
+            }
+        }
+    }
+    return true;
+}
+
 
 namespace {
 

@@ -3413,18 +3413,28 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       await call('material.remove',{id});await history('undo');
       check('native material history never changes geometry',triangles(await call('mesh.inspect',{id,topology:true}))===4);
     });
-    for(const value of [0,1e-9,1e9,-123.25])add('native-specific/field-CAS/'+value,'native-specific',async()=>{
-      await call('fields.write',{name:'answer',numValue:value});const first=await call('fields.read',{name:'answer'});
-      check('native typed field stores exact numeric value',closeNumber(first.value,value,Math.abs(value)*1e-12),first);
-      await call('fields.write',{name:'answer',numValue:42,expectedRevision:first.rev});
-      await rejected('fields.write',{name:'answer',numValue:43,expectedRevision:first.rev});
-      check('native stale revision cannot overwrite accepted number',(await call('fields.read',{name:'answer'})).value===42);
-      await history('undo');
-      check('native field Undo restores the first value',closeNumber((await call('fields.read',{name:'answer'})).value,value,Math.abs(value)*1e-12));
-      await history('undo');await rejected('fields.read',{name:'answer'});
-      check('undoing field creation removes it from discovery',!(await call('fields.list')).some(f=>f.name==='answer'));
-    });
   }
+
+  for(const value of [0,1e-9,1e9,123.25])add('fields/numeric-CAS/'+value,'fields',async()=>{
+    const {hash:owner}=await create('unite','Numeric fields',{params:{smoothing:5}});
+    const field='param:smoothing',read=()=>call('fields.read',{owner,field});
+    const write=({epoch,revision},value)=>({writes:[{owner,field,value,epoch,revision}]});
+    const initial=await read();
+    await call('fields.write',write(initial,value));
+    const first=await read();
+    check('numeric field keeps the authored value',first.value===value,first);
+    await rejected('fields.write',write(first,-123.25));
+    await call('fields.write',write(first,42));
+    await rejected('fields.write',write(first,43));
+    check('a stale revision cannot overwrite an accepted field',(await read()).value===42);
+    await history('undo');
+    check('Undo restores the authored field value',(await read()).value===value);
+    await history('undo');
+    check('Undo restores the original field value',(await read()).value===initial.value);
+    await history('undo');
+    await rejected('fields.read',{owner,field});
+    await rejected('fields.list',{owner});
+  });
 
   const discovered=await api.listTools();
   if(schemaChecks)for(const tool of discovered){

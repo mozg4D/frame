@@ -16,6 +16,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <variant>
 #include <vector>
@@ -37,6 +38,9 @@ constexpr u16 kFlagZip     = 256u;
 constexpr u16 kFlagPredict = 512u;
 constexpr u16 kFlagChunked = 1024u;
 constexpr u32 kChunkBytes  = 1572864u; // 1.5 MiB
+
+// In SPL1, omitted environment is off. Newly created cameras use the editor default.
+inline constexpr std::string_view kOmittedCameraEnvironment = "off";
 
 // All 26 canonical 128-bit XOR property keys (exact match to index.html FrameHash.K)
 namespace K {
@@ -83,7 +87,7 @@ bool writeOwnerIds(std::span<u8> wire, size_t count, ReadOwner readOwner) {
     return true;
 }
 
-// Low-level HASH prediction transforms (exact match to FrameHash.prepare / FrameHash.restore)
+// Low-level HASH prediction transforms
 bool preparePredict(std::span<const u8> raw, RecordType type, std::vector<u8>& out);
 struct PredictionChecks {
     bool finite = true;
@@ -138,6 +142,11 @@ constexpr void writeOwnerFields(u8 fields, Emit&& put) {
 
 // A zero flag uses the caller's raw bytes. Chunk slices have already
 // passed the eligibility checks on the complete record.
+// 0 keeps raw bytes, 1 encodes one block, otherwise the result is a chunk size.
+// For image detection the first 12 bytes suffice.
+u32 hashBlockLayout(RecordType type, u64 bytes, std::span<const u8> prefix);
+bool decodeHashBlock(RecordType type, u16 encoding, std::span<const u8> input, u64 limit,
+                     std::vector<u8>& out, PredictionChecks checks, std::string* error = nullptr);
 u16 encodeHashBlock(RecordType type, std::span<const u8> raw, std::vector<u8>& encoded, bool chunk = false);
 bool appendHashRecord(std::vector<u8>& out, Guid128 id, RecordType type, std::span<const u8> raw, bool compress);
 
@@ -279,11 +288,9 @@ u32 frameHslToRgba8(f64 hDeg, f64 sPct, f64 lPct, f64 opacityPct = 0.0);
 std::string encodeBase64(std::span<const u8> bytes);
 
 // Share links use canonical unpadded base64url(gzip(HASH)) under #scene=v1.
-// Import validates the fragment-local version, alphabet/pad bits and gzip header
-// before replacing the scene; limits are 16 MiB packed and 512 MiB decoded.
-// Legacy #hash= accepts raw HASH or gzip. Generic decodeBase64Url additionally
-// accepts standard base64 (for native binary API payloads) without Share limits.
-std::string encodeBase64Url(std::span<const u8> bytes);
+// Legacy #hash= also accepts raw HASH. An optional prefix is written directly
+// into the encoded output so the full base64 payload never needs a second copy.
+std::string encodeBase64Url(std::span<const u8> bytes, std::string_view prefix = {});
 bool decodeBase64Url(std::string_view input, std::vector<u8>& outBytes);
 bool encodeSceneToShareUrl(const SceneStore& scene,
                            std::span<const CanonicalMesh> meshes,

@@ -853,7 +853,7 @@ struct RelaxField {
     }
 };
 
-void relaxMeshCPU(std::vector<f32>& positions,
+bool relaxMeshCPU(std::vector<f32>& positions,
                   const std::vector<u32>& indices,
                   const uint8_t* vertexClass,
                   const uint8_t* vertexLocks,
@@ -870,43 +870,14 @@ void relaxMeshCPU(std::vector<f32>& positions,
                   JobSystem* jobs) {
     const u32 nv = static_cast<u32>(positions.size() / 3);
     const u32 nt = static_cast<u32>(indices.size() / 3);
-    if (nv == 0u || nt == 0u || iterations == 0u) return;
+    if (nv == 0u || nt == 0u || iterations == 0u) return true;
 
-    // Build CSR vertex adjacency matching FrameUnite.buildAdjacencyCSR.
-    std::vector<u32> rawOffsets(static_cast<size_t>(nv) + 1u, 0u);
-    for (u32 idx : indices) rawOffsets[static_cast<size_t>(idx) + 1u] += 2u;
-    for (u32 v = 0u; v < nv; ++v) rawOffsets[v + 1u] += rawOffsets[v];
-    std::vector<u32> rawNeighbors(rawOffsets[nv]);
-    std::vector<u32> cursor = rawOffsets;
-    for (u32 f = 0u; f < nt; ++f) {
-        const u32 tri[3] = {indices[3u * f], indices[3u * f + 1u], indices[3u * f + 2u]};
-        for (u32 k = 0u; k < 3u; ++k) {
-            const u32 v = tri[k];
-            rawNeighbors[cursor[v]++] = tri[(k + 1u) % 3u];
-            rawNeighbors[cursor[v]++] = tri[(k + 2u) % 3u];
-        }
-    }
-    std::vector<u32> adjOffsets(static_cast<size_t>(nv) + 1u, 0u);
-    std::vector<u32> adjNeighbors;
-    adjNeighbors.reserve(rawNeighbors.size());
-    for (u32 v = 0u; v < nv; ++v) {
-        adjOffsets[v] = static_cast<u32>(adjNeighbors.size());
-        const u32 beg = rawOffsets[v], end = rawOffsets[v + 1u];
-        std::sort(rawNeighbors.begin() + beg, rawNeighbors.begin() + end);
-        u32 prev = kInvalidU32;
-        for (u32 i = beg; i < end; ++i) {
-            const u32 val = rawNeighbors[i];
-            if (val != v && val != prev) { adjNeighbors.push_back(val); prev = val; }
-        }
-    }
-    adjOffsets[nv] = static_cast<u32>(adjNeighbors.size());
-
-    std::vector<std::atomic<u32>> vertexState(nv);
-    for (u32 v = 0u; v < nv; ++v) {
-        u32 cls = vertexClass ? static_cast<u32>(vertexClass[v]) : 2u;
-        if (vertexLocks && vertexLocks[v]) cls = 0u;
-        vertexState[v].store(cls & 3u, std::memory_order_relaxed);
-    }
+    unite_kernel::RelaxInput input;
+    if (unite_kernel::build_relax_input(input, nv, indices, vertexClass, vertexLocks, false)) return false;
+    const u64 scratch = u64(nv) * (10 * sizeof(f32) + 2 * sizeof(Vec3f));
+    if (scratch > ExpansionBudget::remainingBytes()) return false;
+    const auto adjacency = input.adjacency;
+    auto state = [&](u32 v) { return std::atomic_ref<u32>(input.vertexState[v]); };
 
     std::vector<f32> posBuf[2] = {positions, positions};
     std::vector<f32> proposal(positions.size());
@@ -947,19 +918,19 @@ void relaxMeshCPU(std::vector<f32>& positions,
                 const f32 mag = std::sqrt(fg[0] * fg[0] + fg[1] * fg[1] + fg[2] * fg[2]);
                 const Vec3f curN = (mag > 0.0f && std::isfinite(mag)) ? Vec3f{fg[0] / mag, fg[1] / mag, fg[2] / mag} : Vec3f{0.0f, 0.0f, 0.0f};
                 f32 minEdge = 1.0e38f;
-                for (u32 e = adjOffsets[v]; e < adjOffsets[v + 1u]; ++e) {
-                    const Vec3f q = loadV(posA, adjNeighbors[e]);
+                for (u32 e = adjacency[v]; e < adjacency[v + 1u]; ++e) {
+                    const Vec3f q = loadV(posA, adjacency[e]);
                     minEdge = std::min(minEdge, length(q - pos));
                 }
                 f32 limit = std::min(0.35f * minEdge, maxStepMm);
                 if (!(limit > 0.0f) || !std::isfinite(limit)) limit = 0.0f;
                 normals[v] = curN;
                 limits[v] = limit;
-                const u32 st = vertexState[v].load(std::memory_order_relaxed);
+                const u32 st = state(v).load(std::memory_order_relaxed);
                 const u32 cls = st & 3u;
                 bool frozen = (cls == 0u || cls == 1u || !(limit > 0.0f) || !(mag > 0.0f) ||
                                !std::isfinite(mag) || dot(refNormals[v], curN) <= normalAgreement);
-                vertexState[v].store((st & 0xFFu) | (frozen ? 256u : 0u), std::memory_order_relaxed);
+                state(v).store((st & 0xFFu) | (frozen ? 256u : 0u), std::memory_order_relaxed);
             }
         });
 
@@ -968,15 +939,15 @@ void relaxMeshCPU(std::vector<f32>& positions,
             for (u32 v = vb; v < ve; ++v) {
                 const Vec3f pos = loadV(posA, v);
                 storeV(proposal, v, pos);
-                const u32 st = vertexState[v].load(std::memory_order_relaxed);
+                const u32 st = state(v).load(std::memory_order_relaxed);
                 if (((st >> 8u) & 1u) != 0u) continue;
                 const u32 cls = st & 3u;
                 const Vec3f n = normals[v];
                 const f32 limit = limits[v];
                 Vec3f d{0.0f, 0.0f, 0.0f};
                 f32 totalW = 0.0f;
-                for (u32 e = adjOffsets[v]; e < adjOffsets[v + 1u]; ++e) {
-                    const u32 q = adjNeighbors[e];
+                for (u32 e = adjacency[v]; e < adjacency[v + 1u]; ++e) {
+                    const u32 q = adjacency[e];
                     const f32 cosVal = std::clamp(dot(n, normals[q]), -1.0f, 1.0f);
                     const f32 w = 1.0f + kCurvatureWeight * (1.0f - cosVal);
                     d = d + (loadV(posA, q) - pos) * w;
@@ -1002,7 +973,7 @@ void relaxMeshCPU(std::vector<f32>& positions,
             runParallel(jobs, nv, 256u, [&](u32 vb, u32 ve) {
                 for (u32 v = vb; v < ve; ++v) {
                     const Vec3f oldPos = loadV(posA, v);
-                    const u32 st = vertexState[v].load(std::memory_order_relaxed);
+                    const u32 st = state(v).load(std::memory_order_relaxed);
                     if (((st >> 8u) & 1u) != 0u) { storeV(posB, v, oldPos); continue; }
                     const Vec3f prop = loadV(proposal, v);
                     Vec3f cand = oldPos + (prop - oldPos) * scale;
@@ -1043,7 +1014,7 @@ void relaxMeshCPU(std::vector<f32>& positions,
                         localFail |= 1u; continue;
                     }
                     const f32 disp = length(cand - inp);
-                    const u32 st = vertexState[v].load(std::memory_order_relaxed);
+                    const u32 st = state(v).load(std::memory_order_relaxed);
                     const u32 frozen = (st >> 8u) & 1u;
                     if (!std::isfinite(disp) || disp > limits[v] || (frozen != 0u && disp != 0.0f)) localFail |= 2u;
                     bool badV = false;
@@ -1057,7 +1028,7 @@ void relaxMeshCPU(std::vector<f32>& positions,
                         const f32 dist = field.sampleDistEst(cand);
                         if (!(dist >= 0.0f) || !std::isfinite(dist) || dist > epsilonMm) { localFail |= 16u; badV = true; }
                     }
-                    if (badV && scale <= 0.25f) vertexState[v].fetch_or(256u, std::memory_order_relaxed);
+                    if (badV && scale <= 0.25f) state(v).fetch_or(256u, std::memory_order_relaxed);
                 }
                 if (localFail) failFlags.fetch_or(localFail, std::memory_order_relaxed);
             });
@@ -1096,9 +1067,9 @@ void relaxMeshCPU(std::vector<f32>& positions,
                     if (!checkTriSample((oa + ob + oc) * (1.0f / 3.0f), (ca + cb + cc) * (1.0f / 3.0f))) badDist = true;
                     if (badDist) { localFail |= 16u; badTri = true; }
                     if (badTri) {
-                        vertexState[ia].fetch_or(256u, std::memory_order_relaxed);
-                        vertexState[ib].fetch_or(256u, std::memory_order_relaxed);
-                        vertexState[ic].fetch_or(256u, std::memory_order_relaxed);
+                        state(ia).fetch_or(256u, std::memory_order_relaxed);
+                        state(ib).fetch_or(256u, std::memory_order_relaxed);
+                        state(ic).fetch_or(256u, std::memory_order_relaxed);
                     }
                 }
                 if (localFail) failFlags.fetch_or(localFail, std::memory_order_relaxed);
@@ -1122,6 +1093,7 @@ void relaxMeshCPU(std::vector<f32>& positions,
     if (acceptedIterations > 0u && lastFail == 0u) {
         positions = std::move(posBuf[ping]);
     }
+    return true;
 }
 
 } // namespace
@@ -1331,9 +1303,13 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
     surface = nullptr;
 
     // 5. Quality SDF relaxation (!fast) matching FrameUnite.relaxMeshGPU.
-    if (!params.fast && nv >= 4u && nv <= 400000u && ni >= 12u) {
+    if (!params.fast && nv >= 4u && ni >= 12u) {
         const u32 freeVerts = unite_kernel::prepare_relax(
             volume, vertsMm.data(), nv, idxs.data(), ni, nullptr, smoothingMm, cellSize);
+        if (freeVerts == UINT32_MAX) {
+            unite_kernel::end_volume(volume);
+            return false;
+        }
         if (freeVerts > 0u) {
             const int32_t* packedField = unite_kernel::relax_packed_field(volume);
             const u32 packedFieldLen = unite_kernel::relax_packed_field_len(volume);
@@ -1363,9 +1339,12 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
                 rf.oz = origin[2];
                 rf.invPitch = static_cast<f32>(1.0 / cellSize);
                 rf.pitch = static_cast<f32>(cellSize);
-                relaxMeshCPU(vertsMm, idxs, vClass, vLocks, rf, ro.iterations, ro.damping,
-                             ro.epsilonMm, ro.projIters, ro.projTolMm, ro.minAreaRatio,
-                             ro.normalAgreement, ro.maxBacktracks, ro.maxStepMm, jobs);
+                if (!relaxMeshCPU(vertsMm, idxs, vClass, vLocks, rf, ro.iterations, ro.damping,
+                                  ro.epsilonMm, ro.projIters, ro.projTolMm, ro.minAreaRatio,
+                                  ro.normalAgreement, ro.maxBacktracks, ro.maxStepMm, jobs)) {
+                    unite_kernel::end_volume(volume);
+                    return false;
+                }
             }
         }
     }

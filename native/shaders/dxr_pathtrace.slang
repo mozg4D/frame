@@ -32,10 +32,10 @@ struct PathTracePush {
     uint  ptMotionUav;
     uint  specHitDistUav;
 
-    uint  renderW;
-    uint  renderH;
+    uint  extent;
+    uint  samples;
     uint  firstSample;   // Zero-based first RNG sample, independent of the current batch size
-    uint  flagsAndSpp;   // 0..7 spp, 8 reset, 9 accumulate, 10 ground, 11 alpha, 12..15 Halton, 16..23 bounces, 24 saturated
+    uint  flags;         // 8 reset, 9 accumulate, 10 ground, 11 alpha, 12..15 Halton, 16..23 bounces, 24 saturated
 };
 
 // Camera subpixel jitter is stored in gFrame.hizParams.xy during PT dispatch? No — keep gFrame intact!
@@ -425,7 +425,7 @@ inline InstanceSurfaceHit traceInstanceSurface(RaytracingAccelerationStructure t
 
 // --- Shadow visibility ray: Hardware Any-Hit fast path on opaque scenes + zero-register-bloat opaque early-out ---
 inline float3 traceShadowVisibility(RaytracingAccelerationStructure tlas, float3 originGpu, float3 dir, float maxDist) {
-    if ((gPt.flagsAndSpp & (1u << 11u)) == 0u) {
+    if ((gPt.flags & (1u << 11u)) == 0u) {
         RayDesc r;
         r.Origin    = originGpu;
         r.Direction = dir;
@@ -629,7 +629,8 @@ inline float3 evalStudioNEE(RaytracingAccelerationStructure tlas, HitSurface s, 
 [numthreads(8, 8, 1)]
 void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
     uint2 px = dtid.xy;
-    if (px.x >= gPt.renderW || px.y >= gPt.renderH) return;
+    uint2 extent = uint2(gPt.extent & 0xffffu, gPt.extent >> 16u);
+    if (any(px >= extent)) return;
 
     RaytracingAccelerationStructure tlas = ResourceDescriptorHeap[gPt.tlasSrv];
     RWTexture2D<float4> noisyHdrOut      = ResourceDescriptorHeap[gPt.noisyHdrUav];
@@ -641,14 +642,14 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
     RWTexture2D<float2> ptMotionOut      = ResourceDescriptorHeap[gPt.ptMotionUav];
     RWTexture2D<float>  specHitDistOut   = ResourceDescriptorHeap[gPt.specHitDistUav];
 
-    uint spp        = max(gPt.flagsAndSpp & 0xFFu, 1u);
-    bool resetAccum = (gPt.flagsAndSpp & (1u << 8u)) != 0u;
-    bool useAccum   = (gPt.flagsAndSpp & (1u << 9u)) != 0u;
-    bool groundOn   = (gPt.flagsAndSpp & (1u << 10u)) != 0u;
-    uint jitterPhase = (gPt.flagsAndSpp >> 12u) & 15u;
-    uint maxBounces = max((gPt.flagsAndSpp >> 16u) & 0xFFu, 2u);
+    uint spp        = gPt.samples;
+    bool resetAccum = (gPt.flags & (1u << 8u)) != 0u;
+    bool useAccum   = (gPt.flags & (1u << 9u)) != 0u;
+    bool groundOn   = (gPt.flags & (1u << 10u)) != 0u;
+    uint jitterPhase = (gPt.flags >> 12u) & 15u;
+    uint maxBounces = (gPt.flags >> 16u) & 0xFFu;
 
-    float2 invRender  = float2(1.0f / float(gPt.renderW), 1.0f / float(gPt.renderH));
+    float2 invRender  = 1.0f / float2(extent);
     float2 unjitUv    = (float2(px) + 0.5f) * invRender;
 
     // G-Buffer outputs from primary hit of sample 0
@@ -1062,7 +1063,7 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
         } else {
             // Use the CPU sample ordinal. Adding one to a floating frame
             // count would lose precision after 2^24 dispatches.
-            bool saturated = (gPt.flagsAndSpp & (1u << 24u)) != 0u;
+            bool saturated = (gPt.flags & (1u << 24u)) != 0u;
             float n = saturated ? float(0xffffffffu) : float(gPt.firstSample + spp);
             float3 avg = lerp(accumOut[px].rgb, curSample, float(spp) / n);
             accumOut[px] = float4(avg, n);

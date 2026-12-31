@@ -1,6 +1,7 @@
 import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript, pluginEnabled} from "./test-policy.mjs";
 import assert from "node:assert/strict";
 import {H} from "./hash-codec-fixture.mjs";
+import {validatedBooleanVolume} from "./wasm-browser-core.mjs";
 import fs, {readFile} from "node:fs/promises";
 import {createHash} from "node:crypto";
 import {fileURLToPath} from "node:url";
@@ -594,8 +595,8 @@ try {
     assert.ok(afterUnique.stats.fastPatchPacks > 0, 'Expected WASM FastPatch wire pack on unique-patches.hash: ' + JSON.stringify(afterUnique.stats));
     console.log('PASS unique-patches.hash opened cleanly (fastPatchPacks=' + afterUnique.stats.fastPatchPacks + ')');
 
-    // 5. Exercise in-browser C++23 WASM geometry & format conversion directly on window.frameWasm
-    const wasmOps = await page.evaluate(() => {
+    // The editor sends its operands to the Boolean worker.
+    const diff = await page.evaluate(async () => {
         const box = (ox) => ({
             positions: new Float32Array([
                 ox,0,0, ox+1,0,0, ox+1,1,0, ox,1,0,
@@ -606,16 +607,15 @@ try {
                 3,6,2, 3,7,6, 0,4,7, 0,7,3, 1,2,6, 1,6,5,
             ]),
         });
-        const diff = window.frameWasm.boolean(box(0), box(0.5), 1, 44);
-        return {
-            diffVol: diff.signedVolume,
-            diffTris: diff.triCount,
-            diag: window.frameWasm.diagnostics(),
-        };
+        const a = box(0), b = box(0.5);
+        const result = await FrameGeometry.worker('boolean', {cmd:'run', op:1, partsA:[a], partsB:[b]},
+            [a.positions.buffer,a.indices.buffer,b.positions.buffer,b.indices.buffer]);
+        return {positions:Array.from(result.positions), indices:Array.from(result.indices), trusted:result.report.trusted};
     });
-    assert.ok(Math.abs(wasmOps.diffVol - 0.5) < 1e-3, 'Browser WASM Boolean volume wrong: ' + wasmOps.diffVol);
-    assert.ok(wasmOps.diag.stats.geometryOps >= 1);
-    console.log('PASS Browser WASM geometry ops:', { diffVol: +wasmOps.diffVol.toFixed(3), diffTris: wasmOps.diffTris });
+    assert.equal(diff.trusted, true);
+    const diffVol = validatedBooleanVolume(diff);
+    assert.ok(Math.abs(diffVol - 0.5) < 1e-3, 'Browser WASM Boolean volume wrong: ' + diffVol);
+    console.log('PASS Browser WASM Boolean worker:', {diffVol, diffTris:diff.indices.length / 3});
 
     // 6. Verify BUG-P032 fix: case-insensitive SVG physical length units (25.4MM, 101.6Q, 96pX)
     const svgCases = ['25.4MM', '101.6Q', '101.6q', '96pX'];

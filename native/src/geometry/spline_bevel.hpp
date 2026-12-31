@@ -34,13 +34,13 @@ struct BevelResult {
     BevelReport              report{};
 };
 
-// Shared cubic helpers matching index.html FrameGeometryKernel.
+// Cubic controls shared by curve and cage bevels.
 Vec3d robustCubicTangent(const std::array<Vec3d, 4>& cp, f64 t);
 bool splineHandlesDescribeLine(Vec3d a, Vec3d b, Vec3d ha, Vec3d hb, f64 tolerance = 0.0);
 std::pair<std::array<Vec3d, 4>, std::array<Vec3d, 4>> cubicSplitAt(const std::array<Vec3d, 4>& cp, f64 t);
 std::array<Vec3d, 4> cubicSubsegment(const std::array<Vec3d, 4>& cp, f64 t0 = 0.0, f64 t1 = 1.0);
 
-// Exact port of index.html FrameGeometryKernel `bevel(args)` (both curve vertex bevel & 3D cage edge bevel).
+// Bevel curve vertices or spatial cage edges.
 bool bevelCage(const SplineCageData& input,
                const BevelArgs& args,
                BevelResult& outResult,

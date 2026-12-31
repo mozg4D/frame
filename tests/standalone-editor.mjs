@@ -37,6 +37,14 @@ try {
   });
   assert.ok(result.editor && result.vendor && !result.fallback && result.plugins && result.id);
   console.log('PASS standalone editor, WASM, Atomic catalogue and Save as HTML',result.vendor,result.id);
+  const segments = await editor.evaluate(async () => {
+    await frameAI.call('scene.new');
+    const text = '\u4e2d\u65e5\ud55c\u{2000b}';
+    const created = await frameAI.call('scene.create',{type:'text',params:{text}});
+    return created.spline.segments;
+  });
+  assert.equal(segments,94,'Offline editor must decode all four glyphs from the local font pack');
+  console.log('PASS offline CJK contours and supplemental plane');
   await editor.context().close();
   await rm(path);
   const output = join(dir,'renamed player.html');

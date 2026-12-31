@@ -1,10 +1,14 @@
+#include "io/field_reader.hpp"
 #include "io/polygon_import.hpp"
+#include "geometry/planar_triangulation.hpp"
+#include "core/expansion_budget.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
-#include <cstdlib>
+#include <charconv>
+#include <unordered_map>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -23,230 +27,79 @@ bool triangulatePolygon3D(const Vec3f* verts, const uint32_t* polyIds, size_t po
         return true;
     }
 
-    auto pointAt = [&](size_t i) -> const Vec3f& { return verts[polyIds ? polyIds[i] : i]; };
-    double normal[3] = {0.0, 0.0, 0.0};
-    for (size_t i = 0; i < polyLen; ++i) {
-        const auto& a = pointAt(i);
-        const auto& b = pointAt((i + 1u) % polyLen);
-        const double ax = a.x, ay = a.y, az = a.z;
-        const double bx = b.x, by = b.y, bz = b.z;
-        normal[0] += (ay - by) * (az + bz);
-        normal[1] += (az - bz) * (ax + bx);
-        normal[2] += (ax - bx) * (ay + by);
-    }
-
-    uint32_t drops[3] = {0u, 1u, 2u};
-    std::sort(drops, drops + 3, [&](uint32_t a, uint32_t b) {
-        return std::abs(normal[a]) > std::abs(normal[b]);
-    });
-
-    std::vector<double> px(polyLen), py(polyLen);
-    std::vector<uint32_t> rem;
-    std::vector<uint32_t> out;
-
-
-    auto cross2 = [&](uint32_t a, uint32_t b, uint32_t c) -> double {
-        return (px[b] - px[a]) * (py[c] - py[a]) - (py[b] - py[a]) * (px[c] - px[a]);
+    auto point = [&](size_t i) {
+        const auto& v = verts[polyIds ? polyIds[i] : i];
+        return Vec3d{v.x, v.y, v.z};
     };
-
-    for (uint32_t drop : drops) {
-        const uint32_t ax0 = (drop == 0u) ? 1u : 0u;
-        const uint32_t ax1 = (drop == 2u) ? 1u : 2u;
+    // A warped polygon can fold across itself when a coordinate is simply
+    // dropped. Project onto the mean turning plane first. Weight larger rings by
+    // exterior angle so subdividing a straight side cannot bias the plane.
+    Vec3d normal{};
+    {
+        Vec3d prev = point(0) - point(polyLen - 1);
         for (size_t i = 0; i < polyLen; ++i) {
-            const auto& v = pointAt(i);
-            const double point[] = {v.x, v.y, v.z};
-            px[i] = point[ax0];
-            py[i] = point[ax1];
-        }
-        double area2 = 0.0;
-        for (size_t i = 0; i < polyLen; ++i) {
-            const size_t j = (i + 1u) % polyLen;
-            area2 += px[i] * py[j] - py[i] * px[j];
-        }
-        const double orient = area2 > 0.0 ? 1.0 : (area2 < 0.0 ? -1.0 : 0.0);
-        if (orient == 0.0) continue;
-
-        // Monotone rays in a single half-plane certify each successive ear.
-        // Emit the same order as clipping from corner zero, in linear time.
-        const u32 last = static_cast<u32>(polyLen - 1);
-        bool fan = true;
-        for (u32 i = 1; i < last; ++i) {
-            if (cross2(last, i - 1, i) * orient <= 1e-14 || cross2(last, 0, i) * orient <= 0) {
-                fan = false;
-                break;
-            }
-        }
-        if (fan) {
-            outLocalTris.reserve((polyLen - 2) * 3);
-            for (u32 i = 1; i < last - 1; ++i) outLocalTris.insert(outLocalTris.end(), {last, i - 1, i});
-            outLocalTris.insert(outLocalTris.end(), {last - 2, last - 1, last});
-            return true;
-        }
-        out.reserve((polyLen - 2u) * 3u);
-        rem.resize(polyLen);
-        for (size_t i = 0; i < polyLen; ++i) rem[i] = static_cast<uint32_t>(i);
-        out.clear();
-
-        while (rem.size() > 3u) {
-            bool clipped = false;
-            const size_t n = rem.size();
-            for (size_t i = 0; i < n; ++i) {
-                const uint32_t a = rem[(i + n - 1u) % n];
-                const uint32_t b = rem[i];
-                const uint32_t c = rem[(i + 1u) % n];
-                if (cross2(a, b, c) * orient <= 1e-14) continue;
-                bool contains = false;
-                for (size_t r = 0; r < n; ++r) {
-                    const uint32_t j = rem[r];
-                    if (j == a || j == b || j == c) continue;
-                    if ((px[a] == px[j] && py[a] == py[j]) ||
-                        (px[b] == px[j] && py[b] == py[j]) ||
-                        (px[c] == px[j] && py[c] == py[j])) continue;
-                    if (cross2(a, b, j) * orient >= 0.0 &&
-                        cross2(b, c, j) * orient >= 0.0 &&
-                        cross2(c, a, j) * orient >= 0.0) {
-                        contains = true;
-                        break;
-                    }
-                }
-                if (contains) continue;
-                out.push_back(a);
-                out.push_back(b);
-                out.push_back(c);
-                rem.erase(rem.begin() + static_cast<ptrdiff_t>(i));
-                clipped = true;
-                break;
-            }
-            if (!clipped) break;
-        }
-        if (rem.size() == 3u) {
-            out.push_back(rem[0]);
-            out.push_back(rem[1]);
-            out.push_back(rem[2]);
-            outLocalTris = std::move(out);
-            return true;
+            const Vec3d edge = point(i + 1 < polyLen ? i + 1 : 0) - point(i);
+            const Vec3d turn = cross(prev, edge);
+            const double len = std::sqrt(dot(turn, turn));
+            if (len > 0) normal = normal + turn * ((polyLen == 4 ? 1.0 : std::atan2(len, dot(prev, edge))) / len);
+            prev = edge;
         }
     }
-    return false;
+    const double square = dot(normal, normal);
+    if (!std::isfinite(square) || square == 0) return false;
+    const Vec3d origin = point(0);
+    auto flatten = [&](size_t i) {
+        const Vec3d v = point(i) - origin;
+        return v - normal * (dot(v, normal) / square);
+    };
+    const auto project = planar::projection(polyLen, flatten);
+    if (!project) return false;
+    std::vector<Vec2d> points;
+    points.reserve(polyLen);
+    std::vector<u32> corners, ends;
+    // OBJ can encode holes in one face by walking a bridge twice, once
+    // in each direction. Cut at repeated vertex IDs, discarding only
+    // two-edge bridge walks, and retain each original UV corner index.
+    if (polyIds && polyLen >= 8) {
+        std::unordered_map<u32, size_t> active;
+        std::vector<u32> stack;
+        for (size_t i = 0; i <= polyLen; ++i) {
+            const u32 id = polyIds[i == polyLen ? 0 : i];
+            const auto [it, inserted] = active.emplace(id, stack.size());
+            if (!inserted) {
+                const size_t first = it->second;
+                if (stack.size() - first >= 3) {
+                    corners.insert(corners.end(), stack.begin() + first, stack.end());
+                    ends.push_back(static_cast<u32>(corners.size()));
+                }
+                while (stack.size() > first + 1) {
+                    active.erase(polyIds[stack.back()]);
+                    stack.pop_back();
+                }
+                stack.pop_back();
+            }
+            if (i < polyLen) stack.push_back(static_cast<u32>(i));
+        }
+        if (corners.empty() || !stack.empty()) return false;
+        for (u32 i : corners) points.push_back((*project)(flatten(i)));
+    } else {
+        for (size_t i = 0; i < polyLen; ++i) points.push_back((*project)(flatten(i)));
+    }
+    if (!planar::triangulate(points, ends, outLocalTris)) return false;
+    if (!corners.empty()) for (u32& i : outLocalTris) i = corners[i];
+    return true;
 }
 
 // =============================================================================
 namespace {
 // =============================================================================
 
-inline bool parseStrictDouble(const char* ptr, size_t len, double& out) {
-    if (len == 0u) return false;
-    // Clinger's exact IEEE-754 binary64 fast path: <=15 decimal digits and 0..15 fractional digits
-    // has exact numerator (< 2^53) and exact denominator (10^k exact for k <= 22) -> 0 ULP vs strtod.
-    {
-        size_t i = 0u;
-        bool neg = false;
-        if (ptr[0] == '-') { neg = true; i = 1u; }
-        else if (ptr[0] == '+') { i = 1u; }
-        if (i < len) {
-            uint64_t mant = 0u;
-            uint32_t sigDigits = 0u;
-            uint32_t fracDigits = 0u;
-            bool seenDot = false;
-            bool seenDigit = false;
-            bool fastOk = true;
-            for (; i < len; ++i) {
-                const unsigned char c = static_cast<unsigned char>(ptr[i]);
-                if (c >= '0' && c <= '9') {
-                    seenDigit = true;
-                    const uint32_t d = static_cast<uint32_t>(c - '0');
-                    if (mant != 0u || d != 0u) {
-                        if (++sigDigits > 15u) { fastOk = false; break; }
-                        mant = mant * 10u + d;
-                    }
-                    if (seenDot) {
-                        if (++fracDigits > 15u) { fastOk = false; break; }
-                    }
-                } else if (c == '.' && !seenDot) {
-                    seenDot = true;
-                } else {
-                    fastOk = false;
-                    break;
-                }
-            }
-            if (fastOk && seenDigit) {
-                static constexpr double kPow10[16] = {
-                    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
-                    1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15
-                };
-                double v = static_cast<double>(mant);
-                if (fracDigits > 0u) v /= kPow10[fracDigits];
-                out = neg ? -v : v;
-                return true;
-            }
-        }
-    }
-    const std::string token(ptr, len);
-    const char* buf = token.c_str();
-    char* end = nullptr;
-    out = std::strtod(buf, &end);
-    return end == buf + len && std::isfinite(out);
-}
-
 inline bool parseStrictInt64(const char* ptr, size_t len, int64_t& out) {
-    if (len == 0u) return false;
-    size_t i = 0;
-    bool neg = false;
-    if (ptr[0] == '-' || ptr[0] == '+') {
-        neg = (ptr[0] == '-');
-        i = 1;
-        if (i >= len) return false;
-    }
-    uint64_t acc = 0;
-    for (; i < len; ++i) {
-        const unsigned char c = static_cast<unsigned char>(ptr[i]);
-        if (c < '0' || c > '9') return false;
-        const uint64_t d = static_cast<uint64_t>(c - '0');
-        if (acc > (std::numeric_limits<uint64_t>::max() - d) / 10u) return false;
-        acc = acc * 10u + d;
-    }
-    if (neg) {
-        if (acc > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ull) return false;
-        out = (acc == static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ull)
-                  ? std::numeric_limits<int64_t>::min()
-                  : -static_cast<int64_t>(acc);
-    } else {
-        if (acc > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
-        out = static_cast<int64_t>(acc);
-    }
-    return true;
-}
-
-inline uint16_t loadU16(const uint8_t* p, bool le) {
-    uint16_t v = 0;
-    std::memcpy(&v, p, 2);
-    return le == (std::endian::native == std::endian::little) ? v : std::byteswap(v);
-}
-
-inline uint32_t loadU32(const uint8_t* p, bool le) {
-    uint32_t v = 0;
-    std::memcpy(&v, p, 4);
-    return le == (std::endian::native == std::endian::little) ? v : std::byteswap(v);
-}
-
-inline uint64_t loadU64(const uint8_t* p, bool le) {
-    uint64_t v = 0;
-    std::memcpy(&v, p, 8);
-    return le == (std::endian::native == std::endian::little) ? v : std::byteswap(v);
-}
-
-inline float loadF32(const uint8_t* p, bool le) {
-    const uint32_t u = loadU32(p, le);
-    float f = 0.0f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
-inline double loadF64(const uint8_t* p, bool le) {
-    const uint64_t u = loadU64(p, le);
-    double d = 0.0;
-    std::memcpy(&d, &u, 8);
-    return d;
+    if (!len) return false;
+    const char* end = ptr + len;
+    if (*ptr == '+' && (++ptr == end || *ptr == '-')) return false;
+    const auto result = std::from_chars(ptr, end, out);
+    return result.ec == std::errc{} && result.ptr == end;
 }
 
 inline std::string_view trimWS(std::string_view s) {
@@ -315,22 +168,22 @@ inline bool readBinaryScalar(const uint8_t* data, size_t len, size_t& offset, co
     switch (spec.type) {
     case ScalarType::I8:  out = static_cast<double>(static_cast<int8_t>(p[0])); return true;
     case ScalarType::U8:  out = static_cast<double>(p[0]); return true;
-    case ScalarType::I16: out = static_cast<double>(static_cast<int16_t>(loadU16(p, le))); return true;
-    case ScalarType::U16: out = static_cast<double>(loadU16(p, le)); return true;
-    case ScalarType::I32: out = static_cast<double>(static_cast<int32_t>(loadU32(p, le))); return true;
-    case ScalarType::U32: out = static_cast<double>(loadU32(p, le)); return true;
+    case ScalarType::I16: out = static_cast<double>(static_cast<int16_t>(loadField<u16>(p, le))); return true;
+    case ScalarType::U16: out = static_cast<double>(loadField<u16>(p, le)); return true;
+    case ScalarType::I32: out = static_cast<double>(static_cast<int32_t>(loadField<u32>(p, le))); return true;
+    case ScalarType::U32: out = static_cast<double>(loadField<u32>(p, le)); return true;
     case ScalarType::I64: {
-        const int64_t v = static_cast<int64_t>(loadU64(p, le));
+        const int64_t v = static_cast<int64_t>(loadField<u64>(p, le));
         out = static_cast<double>(v);
         return std::abs(out) <= 9007199254740991.0;
     }
     case ScalarType::U64: {
-        const uint64_t v = loadU64(p, le);
+        const uint64_t v = loadField<u64>(p, le);
         out = static_cast<double>(v);
         return v <= 9007199254740991ull;
     }
-    case ScalarType::F32: out = static_cast<double>(loadF32(p, le)); return std::isfinite(out);
-    case ScalarType::F64: out = loadF64(p, le); return std::isfinite(out);
+    case ScalarType::F32: out = static_cast<double>(loadField<f32>(p, le)); return std::isfinite(out);
+    case ScalarType::F64: out = loadField<f64>(p, le); return std::isfinite(out);
     default: return false;
     }
 }
@@ -347,9 +200,20 @@ inline bool readAsciiToken(const uint8_t* data, size_t len, size_t& at, const ch
 
 } // namespace
 
+static bool appendPolygon(PolygonInput& mesh, std::span<const u32> ids, std::vector<u32>& local) {
+    if (ids.size() == 3) {
+        if (ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2])
+            mesh.indices.insert(mesh.indices.end(), ids.begin(), ids.end());
+        return true;
+    }
+    if (!triangulatePolygon3D(mesh.positions.data(), ids.data(), ids.size(), local)) return false;
+    for (u32 corner : local) mesh.indices.push_back(ids[corner]);
+    return true;
+}
+
 bool parsePly(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::string* error) {
     auto fail = [&](const char* message) { if (error) *error = message; return false; };
-    if (bytes.empty() || bytes.size() > UINT32_MAX || !std::isfinite(scale) || scale <= 0)
+    if (bytes.empty() || !std::isfinite(scale) || scale <= 0)
         return fail("Invalid PLY input or scale");
     const auto* dataPtr = bytes.data();
     const size_t byteLen = bytes.size();
@@ -381,7 +245,7 @@ bool parsePly(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::
     };
     struct PlyElem {
         std::string_view name;
-        uint32_t count = 0u;
+        size_t count = 0u;
         bool isVertex = false;
         bool isFace = false;
         std::vector<PlyProp> props;
@@ -411,7 +275,7 @@ bool parsePly(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::
             }
             PlyElem el{};
             el.name = tok[1];
-            el.count = static_cast<uint32_t>(cnt);
+            el.count = static_cast<size_t>(cnt);
             el.isVertex = (el.name == "vertex");
             el.isFace = (el.name == "face");
             elements.push_back(std::move(el));
@@ -483,14 +347,17 @@ bool parsePly(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::
         if (rowMin && e.count > (byteLen - offset - minBytes) / rowMin) return fail("Truncated PLY elements");
         minBytes += static_cast<uint64_t>(e.count) * rowMin;
     }
-    if (ve->count > mesh.positions.max_size() || fe->count >= mesh.indices.max_size())
+    if (ve->count > UINT32_MAX || ve->count > mesh.positions.max_size() || fe->count > mesh.indices.max_size() / 3)
         return fail("PLY buffers exceed addressable storage");
+    ExpansionBudget memory;
+    if (!memory.reserve(mesh.positions, ve->count) || !memory.reserve(mesh.indices, fe->count * 3))
+        return fail("Insufficient storage for PLY geometry");
     mesh.positions.resize(ve->count);
-    std::vector<uint32_t> starts(static_cast<size_t>(fe->count) + 1u, 0u);
-    std::vector<uint32_t> faceData;
-    faceData.reserve(std::min(size_t(fe->count), faceData.max_size() / 3u) * 3u);
-    uint32_t faceCount = 0u;
 
+    // If vertices precede faces, triangulate each polygon immediately. Otherwise
+    // retain only count-prefixed faces until their vertices have arrived.
+    const bool deferred = fe < ve;
+    std::vector<u32> faceData, localTris;
     size_t cursor = offset;
     auto readScalar = [&](const ScalarSpec& spec, double& val) -> bool {
         if (ascii) {
@@ -498,7 +365,7 @@ bool parsePly(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::
             if (!readAsciiToken(dataPtr, byteLen, cursor, tp, tl)) {
                 return fail("Truncated PLY");
             }
-            if (!parseStrictDouble(tp, tl, val)) {
+            if (!parseFieldDecimal({tp, tl}, val)) {
                 return fail("Invalid PLY scalar");
             }
         } else {
@@ -519,33 +386,30 @@ bool parsePly(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::
 
     for (const auto& e : elements) {
         if (e.props.empty()) continue;
-        for (uint32_t i = 0; i < e.count; ++i) {
+        for (size_t i = 0; i < e.count; ++i) {
             for (const auto& p : e.props) {
                 if (p.isList) {
                     double nVal = 0.0;
                     if (!readScalar(p.countType, nVal)) return false;
                     if (std::trunc(nVal) != nVal || nVal < 0.0 || nVal > (byteLen - cursor) / (ascii ? 1u : p.type.bytes)) { return fail("Invalid PLY list length"); }
-                    const uint32_t n = static_cast<uint32_t>(nVal);
-                    const uint32_t startUsed = static_cast<uint32_t>(faceData.size());
-                    bool valid = (n >= 3u);
-                    for (uint32_t j = 0; j < n; ++j) {
-                        double vVal = 0.0;
-                        if (!readScalar(p.type, vVal)) return false;
-                        if (p.isFaceIndices) {
-                            if (std::trunc(vVal) != vVal || vVal < 0.0 || vVal >= static_cast<double>(ve->count)) {
-                                valid = false;
-                            } else if (valid) {
-                                faceData.push_back(static_cast<uint32_t>(vVal));
-                            }
-                        }
-                    }
+                    const auto n = static_cast<size_t>(nVal);
                     if (p.isFaceIndices) {
-                        if (valid) {
-                            starts[faceCount] = startUsed;
-                            starts[++faceCount] = static_cast<uint32_t>(faceData.size());
-                        } else {
+                        if (n < 3 || n > UINT32_MAX || n + size_t(deferred) > faceData.max_size() - faceData.size() ||
+                            !memory.grow(faceData, faceData.size() + n + size_t(deferred)))
+                            return fail("Invalid PLY polygon size");
+                        if (deferred) faceData.push_back(static_cast<u32>(n));
+                    }
+                    for (size_t j = 0; j < n; ++j) {
+                        double vVal = 0;
+                        if (!readScalar(p.type, vVal)) return false;
+                        if (!p.isFaceIndices) continue;
+                        if (std::trunc(vVal) != vVal || vVal < 0 || vVal >= static_cast<double>(ve->count))
                             return fail("Invalid PLY polygon or index");
-                        }
+                        faceData.push_back(static_cast<u32>(vVal));
+                    }
+                    if (p.isFaceIndices && !deferred) {
+                        if (!appendPolygon(mesh, faceData, localTris)) return fail("Invalid PLY polygon");
+                        faceData.clear();
                     }
                 } else {
                     double vVal = 0.0;
@@ -561,28 +425,11 @@ bool parsePly(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::
         }
     }
 
-    mesh.indices.reserve(static_cast<size_t>(faceCount) * 3u);
-    std::vector<uint32_t> localTris;
-    for (uint32_t f = 0; f < faceCount; ++f) {
-        const uint32_t s0 = starts[f], s1 = starts[f + 1u];
-        const uint32_t len = s1 - s0;
-        const uint32_t* ids = faceData.data() + s0;
-        if (len == 3u) {
-            if (ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]) {
-                mesh.indices.push_back(ids[0]); mesh.indices.push_back(ids[1]); mesh.indices.push_back(ids[2]);
-            }
-        } else if (len > 3u) {
-            if (triangulatePolygon3D(mesh.positions.data(), ids, len, localTris)) {
-                for (uint32_t li : localTris) mesh.indices.push_back(ids[li]);
-            } else {
-                for (uint32_t j = 1u; j + 1u < len; ++j) {
-                    const uint32_t a = ids[0], b = ids[j], c = ids[j + 1u];
-                    if (a != b && b != c && a != c) {
-                        mesh.indices.push_back(a); mesh.indices.push_back(b); mesh.indices.push_back(c);
-                    }
-                }
-            }
-        }
+    for (size_t at = 0; at < faceData.size();) {
+        const size_t count = faceData[at++];
+        if (!appendPolygon(mesh, std::span(faceData).subspan(at, count), localTris))
+            return fail("Invalid PLY polygon");
+        at += count;
     }
     if (mesh.indices.empty()) {
         return fail("PLY has no valid polygon faces");
@@ -592,7 +439,7 @@ bool parsePly(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::
 
 bool parseVtk(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::string* error) {
     auto fail = [&](const char* message) { if (error) *error = message; return false; };
-    if (bytes.empty() || bytes.size() > UINT32_MAX || !std::isfinite(scale) || scale <= 0)
+    if (bytes.empty() || !std::isfinite(scale) || scale <= 0)
         return fail("Invalid VTK input or scale");
     const auto* dataPtr = bytes.data();
     const size_t byteLen = bytes.size();
@@ -634,7 +481,7 @@ bool parseVtk(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::
                 return fail("Invalid VTK signature");
             }
         }
-        if (!parseStrictDouble(verStr.data(), verStr.size(), version)) { return fail("Invalid VTK signature"); }
+        if (!parseFieldDecimal(verStr, version)) { return fail("Invalid VTK signature"); }
     }
     if (!readLine(line1) || !readLine(line2)) return false;
     const bool binary = (line2 == "BINARY");
@@ -646,7 +493,7 @@ bool parseVtk(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::
         if (s.empty()) { return fail("Invalid VTK count"); }
         for (char c : s) if (c < '0' || c > '9') { return fail("Invalid VTK count"); }
         int64_t v = 0;
-        if (!parseStrictInt64(s.data(), s.size(), v) || v < 0 || static_cast<uint64_t>(v) > byteLen) {
+        if (!parseStrictInt64(s.data(), s.size(), v) || v < 0 || v > UINT32_MAX || static_cast<uint64_t>(v) > byteLen) {
             return fail("Invalid VTK count");
         }
         out = static_cast<uint32_t>(v);
@@ -663,7 +510,7 @@ bool parseVtk(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::
         } else {
             const char* tp = nullptr; size_t tl = 0u;
             if (!readAsciiToken(dataPtr, byteLen, at, tp, tl)) { return fail("Truncated VTK array"); }
-            if (!parseStrictDouble(tp, tl, val)) { return fail("Invalid VTK scalar"); }
+            if (!parseFieldDecimal({tp, tl}, val)) { return fail("Invalid VTK scalar"); }
         }
         if (!spec.isFloat && (std::trunc(val) != val || std::abs(val) > 9007199254740991.0)) {
             return fail("Invalid VTK scalar");
@@ -677,36 +524,28 @@ bool parseVtk(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::
     std::vector<uint32_t> cellIds;
     std::vector<uint32_t> localTris;
 
-    auto emitCell = [&](bool surface, bool isPolygons) {
-        if (!surface) return;
-        const size_t len = cellIds.size();
-        if (len < 3u) return;
-        if (isPolygons) {
-            if (len == 3u) {
-                const uint32_t a = cellIds[0], b = cellIds[1], c = cellIds[2];
-                if (a != b && b != c && a != c) {
-                    mesh.indices.push_back(a); mesh.indices.push_back(b); mesh.indices.push_back(c);
-                }
-            } else if (triangulatePolygon3D(mesh.positions.data(), cellIds.data(), len, localTris)) {
-                for (uint32_t li : localTris) mesh.indices.push_back(cellIds[li]);
-            } else {
-                for (size_t j = 1u; j + 1u < len; ++j) {
-                    const uint32_t a = cellIds[0], b = cellIds[j], c = cellIds[j + 1u];
-                    if (a != b && b != c && a != c) {
-                        mesh.indices.push_back(a); mesh.indices.push_back(b); mesh.indices.push_back(c);
-                    }
-                }
-            }
-        } else {
-            for (size_t j = 2u; j < len; ++j) {
-                const uint32_t a = cellIds[j - 2u + (j & 1u)];
-                const uint32_t b = cellIds[j - 1u - (j & 1u)];
-                const uint32_t c = cellIds[j];
-                if (a != b && b != c && a != c) {
-                    mesh.indices.push_back(a); mesh.indices.push_back(b); mesh.indices.push_back(c);
-                }
+    auto readCell = [&](const ScalarSpec& type, u32 count, bool surface, bool polygon) {
+        if (surface && count < 3) return fail("Invalid VTK cell or index");
+        cellIds.clear();
+        for (u32 i = 0; i < count; ++i) {
+            double v;
+            if (!readScalar(type, v)) return false;
+            if (std::trunc(v) != v || v < 0 || v >= vertCount) return fail("Invalid VTK cell or index");
+            if (surface) cellIds.push_back(static_cast<u32>(v));
+        }
+        if (!surface) return true;
+        if (polygon) return appendPolygon(mesh, cellIds, localTris) || fail("Invalid VTK polygon");
+        for (size_t j = 2; j < count; ++j) {
+            const u32 a = cellIds[j - 2 + (j & 1)];
+            const u32 b = cellIds[j - 1 - (j & 1)];
+            const u32 c = cellIds[j];
+            if (a != b && b != c && a != c) {
+                mesh.indices.push_back(a);
+                mesh.indices.push_back(b);
+                mesh.indices.push_back(c);
             }
         }
+        return true;
     };
 
     const ScalarSpec intSpec = parseVtkScalarType("int");
@@ -776,16 +615,7 @@ bool parseVtk(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::
                 if (connSpec.type == ScalarType::Invalid) { return fail("Invalid VTK connectivity"); }
                 for (uint32_t i = 1u; i < n; ++i) {
                     const uint32_t len = offsets[i] - offsets[i - 1u];
-                    cellIds.clear();
-                    bool valid = true;
-                    for (uint32_t j = 0; j < len; ++j) {
-                        double v = 0.0;
-                        if (!readScalar(connSpec, v)) return false;
-                        if (std::trunc(v) != v || v < 0.0 || v >= static_cast<double>(vertCount)) valid = false;
-                        else if (valid) cellIds.push_back(static_cast<uint32_t>(v));
-                    }
-                    if (!valid || (surface && len < 3u)) return fail("Invalid VTK cell or index");
-                    emitCell(surface, isPolygons);
+                    if (!readCell(connSpec, len, surface, isPolygons)) return false;
                 }
             } else {
                 uint64_t consumed = 0u;
@@ -797,17 +627,8 @@ bool parseVtk(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::
                         return fail("Invalid VTK cell size");
                     }
                     const uint32_t len = static_cast<uint32_t>(lenVal);
-                    cellIds.clear();
-                    bool valid = true;
-                    for (uint32_t j = 0; j < len; ++j) {
-                        double v = 0.0;
-                        if (!readScalar(intSpec, v)) return false;
-                        if (std::trunc(v) != v || v < 0.0 || v >= static_cast<double>(vertCount)) valid = false;
-                        else if (valid) cellIds.push_back(static_cast<uint32_t>(v));
-                    }
-                    consumed += static_cast<uint64_t>(len) + 1u;
-                    if (!valid || (surface && len < 3u)) return fail("Invalid VTK cell or index");
-                    emitCell(surface, isPolygons);
+                    if (!readCell(intSpec, len, surface, isPolygons)) return false;
+                    consumed += static_cast<u64>(len) + 1;
                 }
                 if (consumed != size) { return fail("Invalid VTK cell extent"); }
             }
@@ -851,54 +672,88 @@ bool parseVtk(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::
     return true;
 }
 
+bool WavefrontReader::next() {
+    joined.clear();
+    while (!remaining.empty()) {
+        const size_t nl = remaining.find('\n');
+        auto part = remaining.substr(0, nl);
+        remaining.remove_prefix(nl == remaining.npos ? part.size() : nl + 1);
+        if (part.ends_with('\r')) part.remove_suffix(1);
+        if (nl != remaining.npos && part.ends_with('\\')) {
+            joined.append(part.substr(0, part.size() - 1)).push_back(' ');
+            if (!remaining.empty()) continue;
+            part = {};
+        }
+        if (!joined.empty()) part = joined.append(part);
+        line = trimWS(part.substr(0, part.find('#')));
+        if (line.empty()) {
+            joined.clear();
+            continue;
+        }
+        const size_t end = line.find_first_of(" \t\r\f\v");
+        key = line.substr(0, end);
+        value = trimWS(line.substr(key.size()));
+        return true;
+    }
+    return false;
+}
+
+static std::string_view wavefrontFilename(std::string_view s) {
+    return s.size() >= 2 && s.front() == '"' && s.back() == '"' ? s.substr(1, s.size() - 2) : s;
+}
+
+std::string_view WavefrontReader::library() const {
+    return key == "mtllib" ? wavefrontFilename(value) : std::string_view{};
+}
+
+std::string_view WavefrontReader::mapPath() const {
+    auto rest = value;
+    auto token = [&]() {
+        const auto word = rest.substr(0, rest.find_first_of(" \t"));
+        rest = trimWS(rest.substr(word.size()));
+        return word;
+    };
+    while (rest.starts_with('-')) {
+        const auto option = token();
+        if (option == "-o" || option == "-s" || option == "-t") {
+            // MTL texture offsets, scale and turbulence take one to three numbers.
+            for (int axis = 0; axis < 3; ++axis) {
+                const auto previous = rest;
+                const auto word = token();
+                double number;
+                if (!parseFieldDecimal(word, number)) {
+                    if (!axis) return {};
+                    rest = previous;
+                    break;
+                }
+            }
+        } else if (option == "-mm") {
+            token();
+            token();
+        } else if (option == "-bm" || option == "-boost" || option == "-texres" || option == "-clamp" ||
+                   option == "-imfchan" || option == "-type" || option == "-blendu" || option == "-blendv" ||
+                   option == "-cc" || option == "-colorspace") {
+            token();
+        } else return {};
+    }
+    return wavefrontFilename(rest);
+}
+
 bool parseObj(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::string* error) {
     auto fail = [&](const char* message) { if (error) *error = message; return false; };
-    if (bytes.empty() || bytes.size() > UINT32_MAX || !std::isfinite(scale) || scale <= 0)
+    if (bytes.empty() || !std::isfinite(scale) || scale <= 0)
         return fail("Invalid OBJ input or scale");
-    const auto* dataPtr = bytes.data();
-    const size_t byteLen = bytes.size();
-
-    // Handle backslash line continuations \\\r?\n -> ' ' (only copy if present)
-    std::vector<uint8_t> normalized;
-    const char* src = reinterpret_cast<const char*>(dataPtr);
-    size_t srcLen = byteLen;
-    {
-        bool hasCont = false;
-        for (size_t i = 0; i + 1u < byteLen; ++i) {
-            if (dataPtr[i] == '\\' && (dataPtr[i + 1u] == '\n' ||
-                                       (dataPtr[i + 1u] == '\r' && i + 2u < byteLen && dataPtr[i + 2u] == '\n'))) {
-                hasCont = true;
-                break;
-            }
-        }
-        if (hasCont) {
-            normalized.reserve(byteLen);
-            for (size_t i = 0; i < byteLen; ++i) {
-                if (dataPtr[i] == '\\') {
-                    if (i + 1u < byteLen && dataPtr[i + 1u] == '\n') {
-                        normalized.push_back(' '); i += 1u; continue;
-                    }
-                    if (i + 2u < byteLen && dataPtr[i + 1u] == '\r' && dataPtr[i + 2u] == '\n') {
-                        normalized.push_back(' '); i += 2u; continue;
-                    }
-                }
-                normalized.push_back(dataPtr[i]);
-            }
-            src = reinterpret_cast<const char*>(normalized.data());
-            srcLen = normalized.size();
-        }
-    }
-
+    WavefrontReader reader({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
     std::vector<Vec3f> positions;
     std::vector<Vec2f> texcoords;
     std::vector<u32> vertRemap;
     mesh.groups.push_back({0, {}});
-    std::string_view activeMtl, previousMtl;
+    std::string activeMtl;
     bool withUV = false;
 
     auto& ranges = mesh.ranges;
     auto keepName = [&](std::string_view name) {
-        const PolygonInput::Name ref{static_cast<uint32_t>(mesh.names.size()), static_cast<uint32_t>(name.size())};
+        const PolygonInput::Name ref{mesh.names.size(), name.size()};
         mesh.names.append(name);
         return ref;
     };
@@ -917,23 +772,9 @@ bool parseObj(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::
         return idx;
     };
 
-    size_t pos = 0u;
-    while (pos < srcLen) {
-        const void* nl = std::memchr(src + pos, '\n', srcLen - pos);
-        const size_t end = nl ? static_cast<size_t>(static_cast<const char*>(nl) - src) : srcLen;
-        std::string_view raw(src + pos, end - pos);
-        pos = nl ? (end + 1u) : srcLen;
-
-        // Strip comment '#'
-        const size_t hashPos = raw.find('#');
-        if (hashPos != std::string_view::npos) raw = raw.substr(0u, hashPos);
-        const std::string_view line = trimWS(raw);
-        if (line.empty()) continue;
-
-        splitWS(line, tok);
-        if (tok.empty()) continue;
-        const std::string_view kind = tok[0];
-
+    while (reader.next()) {
+        const auto kind = reader.key;
+        if (kind == "v" || kind == "vt" || kind == "f") splitWS(reader.line, tok);
         if (kind == "v") {
             Vec3f p;
             if (tok.size() < 4u) return fail("Invalid OBJ vertex");
@@ -941,31 +782,29 @@ bool parseObj(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::
             for (auto* component : {&p.x, &p.y, &p.z}) {
                 double value;
                 const auto token = tok[k++];
-                if (!parseStrictDouble(token.data(), token.size(), value)) return fail("Invalid OBJ vertex");
+                if (!parseFieldDecimal(token, value)) return fail("Invalid OBJ vertex");
                 *component = static_cast<float>(value * scale);
                 if (!std::isfinite(*component)) return fail("OBJ coordinate exceeds Float32 range");
             }
+            if (positions.size() == UINT32_MAX) return fail("OBJ vertex index exceeds 32 bits");
             positions.push_back(p);
         } else if (kind == "vt") {
             double u, v = 0;
-            if (tok.size() < 2 || !parseStrictDouble(tok[1].data(), tok[1].size(), u) ||
-                (tok.size() >= 3 && !parseStrictDouble(tok[2].data(), tok[2].size(), v)))
+            if (tok.size() < 2 || !parseFieldDecimal(tok[1], u) ||
+                (tok.size() >= 3 && !parseFieldDecimal(tok[2], v)))
                 return fail("Invalid OBJ texture coordinate");
             Vec2f uv{static_cast<float>(u), static_cast<float>(1.0 - v)};
             if (!std::isfinite(uv.x) || !std::isfinite(uv.y)) return fail("OBJ texture coordinate exceeds Float32 range");
             texcoords.push_back(uv);
         } else if (kind == "o" || kind == "g") {
-            const auto name = trimWS(line.substr(1));
+            const auto name = reader.value;
             const auto first = static_cast<u32>(mesh.indices.size());
             if (first != mesh.groups.back().first) mesh.groups.push_back({first, {}});
             mesh.groups.back().name = name.empty() ? "Group_" + std::to_string(mesh.groups.size()) : std::string(name);
         } else if (kind == "mtllib") {
-            if (line.size() > 6u) {
-                const std::string_view name = trimWS(line.substr(6u));
-                if (!name.empty()) mesh.libraries.push_back(keepName(name));
-            }
+            if (const auto name = reader.library(); !name.empty()) mesh.libraries.push_back(keepName(name));
         } else if (kind == "usemtl") {
-            activeMtl = line.size() > 6u ? trimWS(line.substr(6u)) : std::string_view{};
+            activeMtl = reader.value;
         } else if (kind == "f") {
             if (tok.size() < 4u) return fail("OBJ face has fewer than three corners");
             polygon.clear();
@@ -1012,26 +851,20 @@ bool parseObj(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::
             }
 
             const uint32_t triStart = static_cast<uint32_t>(mesh.indices.size() / 3u);
-            if (!triangulatePolygon3D(mesh.positions.data(), polyVerts.data(), polyVerts.size(), localTris)) {
-                localTris.clear();
-                for (uint32_t k = 1u; k + 1u < polyVerts.size(); ++k) {
-                    if (polyVerts[0] != polyVerts[k] && polyVerts[k] != polyVerts[k + 1u] && polyVerts[0] != polyVerts[k + 1u]) {
-                        localTris.push_back(0u); localTris.push_back(k); localTris.push_back(k + 1u);
-                    }
-                }
-            }
+            if (!triangulatePolygon3D(mesh.positions.data(), polyVerts.data(), polyVerts.size(), localTris))
+                return fail("Invalid OBJ polygon");
             for (uint32_t li : localTris) {
                 mesh.indices.push_back(polygon[li].v);
                 if (withUV) mesh.uv.push_back({polygon[li].u, polygon[li].tv});
             }
+            if (mesh.indices.size() > UINT32_MAX) return fail("OBJ corner index exceeds 32 bits");
             const uint32_t added = static_cast<uint32_t>(mesh.indices.size() / 3u) - triStart;
             if (added > 0u && !activeMtl.empty()) {
-                if (!ranges.empty() && previousMtl == activeMtl &&
+                if (!ranges.empty() && mesh.text(ranges.back().material) == activeMtl &&
                     ranges.back().start + ranges.back().count == triStart) {
                     ranges.back().count += added;
                 } else {
                     ranges.push_back({triStart, added, keepName(activeMtl)});
-                    previousMtl = activeMtl;
                 }
             }
         }

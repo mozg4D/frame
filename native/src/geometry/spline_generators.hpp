@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace frame::spline_generators {
@@ -48,6 +49,7 @@ struct GeneratorParams {
     LatheGenOptions   lathe{};
     SweepGenOptions   sweep{};
     bool              direct = false; // Request direct planar extrusion fast path if eligible
+    bool              resolvePatch = false;
 };
 
 // Native scene-metre wrapper parameters (converted x1000 internally for mm parity).
@@ -78,7 +80,10 @@ struct GeneratedQuadDescriptor {
 struct GeneratedFace {
     std::string id; // Numeric string for single source, "source:i:j" for merged independent sources
     bool        planar = false;
+    bool        hasArea = false;
+    bool        omitArea = false;
     u32         sides = 0;
+    f64         area = 0;
     std::vector<std::vector<SplineCellEdgeRef>> loops; // Indices into output cage.segments
     SurfaceKindTag surfaceKind = SurfaceKindTag::General;
     bool        generated = false;
@@ -103,10 +108,6 @@ struct GeneratedCellPlan {
     u32         independentSources = 1;
     bool        hasSweepRows = false;
     u32         sweepRows = 0;
-    bool        cycleSearchComplete = true;
-    bool        candidateCapReached = false;
-    bool        hasSelectionSearchComplete = false;
-    bool        selectionSearchComplete = true;
     bool        hasForcedSelection = false;
     bool        forcedSelection = true;
     std::string planarRule;
@@ -187,6 +188,17 @@ Vec3d profileNormal(const SplineCageData& cage);
 void stripStraightHandles(SplineCageData& cage);
 bool validateSplineCage(const SplineCageData& cage, std::string* outError = nullptr);
 SplineCageData mergeSplineCages(std::span<const SplineCageData> parts);
+
+// Editable connections retain authored IDs wherever possible. Generated
+// sources use stable prefixes instead. Both remap the same indexed cage.
+class CageConnection {
+public:
+    void append(SplineCageData& dst, const SplineCageData& src, const Mat4d& relative);
+
+private:
+    std::unordered_set<std::string> vertexIds_, segmentIds_, sequenceIds_;
+    u32 nextId_ = 1;
+};
 bool classifySurfaceCell(const SplineCageData& cage,
                          const std::vector<std::vector<SplineCellEdgeRef>>& loops,
                          bool planar,

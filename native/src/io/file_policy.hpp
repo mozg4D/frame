@@ -30,8 +30,15 @@ enum class FileError : u32 {
 
 const char* fileErrorCode(FileError err) noexcept;
 
-// Canonical 12-format model extension check (strips optional ?query or #fragment).
-bool isSupportedModelExtension(std::string_view filename) noexcept;
+// One extension list drives the file pickers and both hosts' import and export checks.
+inline constexpr std::string_view modelExtensions[]{
+    ".hash", ".stl", ".obj", ".gltf", ".glb", ".ply",
+    ".vtk", ".3mf", ".svg", ".step", ".stp", ".dxf",
+};
+
+// Parser name for an extension or URL, with aliases resolved. Views point into static storage.
+std::string_view modelParser(std::string_view filename) noexcept;
+inline bool isSupportedModelExtension(std::string_view filename) noexcept { return !modelParser(filename).empty(); }
 
 // Rejects empty, NUL/control (<0x20), leading separators, drive/ADS `:`, Windows DOS reserved
 // device names (CON/PRN/AUX/NUL/COM1..9/LPT1..9), and `..` escaping containment root.

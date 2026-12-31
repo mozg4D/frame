@@ -6,6 +6,7 @@
 #include <cfloat>
 #include <cmath>
 #include <limits>
+#include <unordered_map>
 
 namespace frame::spline_sampling {
 namespace {
@@ -334,7 +335,8 @@ ChordFit balanceChordTurns(const Vec3d cp[4], const std::vector<f64>& seed, f64 
     return fit;
 }
 
-bool nearStationarySubdivide(const Vec3d cp[4], f64 angleDeg, std::vector<AdaptiveBreak>& outBreaks) {
+bool nearStationarySubdivide(const Vec3d cp[4], f64 angleDeg, const std::vector<f64>& stationary,
+                             std::vector<AdaptiveBreak>& outBreaks) {
     const f64 scale = std::max({
         hypot3(cp[1] - cp[0]),
         hypot3(cp[2] - cp[0]),
@@ -356,17 +358,17 @@ bool nearStationarySubdivide(const Vec3d cp[4], f64 angleDeg, std::vector<Adapti
         std::array<Vec3d, 4> p;
         f64 a;
         f64 b;
-        i32 depth;
     };
     struct Entry {
         f64 t;
         Vec3d position;
+        bool stationary = false;
     };
 
     std::vector<Entry> l;
     l.push_back({0.0, cp[0]});
     std::vector<Item> stack;
-    stack.push_back({{rel[0], rel[1], rel[2], rel[3]}, 0.0, 1.0, 0});
+    stack.push_back({{rel[0], rel[1], rel[2], rel[3]}, 0.0, 1.0});
     bool precisionLimited = false;
 
     while (!stack.empty()) {
@@ -386,16 +388,16 @@ bool nearStationarySubdivide(const Vec3d cp[4], f64 angleDeg, std::vector<Adapti
             hypot3(sp[2] - sp[0]),
             hypot3(sp[3] - sp[0]),
         });
-        if (p > a && item.depth < 44 && m > o) {
+        const f64 mid = 0.5 * (item.a + item.b);
+        if (p > a && m > o && item.a < mid && mid < item.b) {
             const Vec3d e0 = (sp[0] + sp[1]) * 0.5;
             const Vec3d n0 = (sp[1] + sp[2]) * 0.5;
             const Vec3d r0 = (sp[2] + sp[3]) * 0.5;
             const Vec3d o0 = (e0 + n0) * 0.5;
             const Vec3d a0 = (n0 + r0) * 0.5;
             const Vec3d i0 = (o0 + a0) * 0.5;
-            const f64 mid = 0.5 * (item.a + item.b);
-            stack.push_back({{i0, a0, r0, sp[3]}, mid, item.b, item.depth + 1});
-            stack.push_back({{sp[0], e0, o0, i0}, item.a, mid, item.depth + 1});
+            stack.push_back({{i0, a0, r0, sp[3]}, mid, item.b});
+            stack.push_back({{sp[0], e0, o0, i0}, item.a, mid});
             continue;
         }
         if (p > a) precisionLimited = true;
@@ -414,10 +416,28 @@ bool nearStationarySubdivide(const Vec3d cp[4], f64 angleDeg, std::vector<Adapti
         }
     }
 
+    // Preserve isolated reversals in the precision-sensitive endpoint path.
+    // A cusp closer than roundoff to an endpoint has no distinct position.
+    for (f64 t : stationary) {
+        if (hypot3(cubicDerivative(cp, t)) > o) continue;
+        auto next = std::lower_bound(l.begin(), l.end(), t, [](const Entry& e, f64 x) { return e.t < x; });
+        const Entry cusp{t, cubicPoint(cp, t), true};
+        auto prev = next - 1;
+        const bool atPrev = hypot3(prev->position - cusp.position) <= o;
+        const bool atNext = hypot3(next->position - cusp.position) <= o;
+        if (atPrev && atNext) continue;
+        if (atPrev) {
+            if (prev != l.begin()) *prev = cusp;
+        } else if (atNext) {
+            if (next + 1 != l.end()) *next = cusp;
+        } else {
+            l.insert(next, cusp);
+        }
+    }
     const u8 flags = static_cast<u8>(kBreakFlagHasPrecisionLimited | (precisionLimited ? kBreakFlagPrecisionLimited : 0u));
     outBreaks.resize(l.size());
     for (size_t i = 0; i < l.size(); ++i) {
-        outBreaks[i] = {l[i].t, flags};
+        outBreaks[i] = {l[i].t, static_cast<u8>(flags | (l[i].stationary ? kBreakFlagStationary : 0u))};
     }
     return true;
 }
@@ -444,10 +464,6 @@ bool isStraightCubic(const Vec3d& p0, const Vec3d& p3, const Vec3d& ha, const Ve
     return check(ha) && check(hb);
 }
 
-bool isStraightCubicCp(const Vec3d cp[4]) {
-    return isStraightCubic(cp[0], cp[3], cp[1] - cp[0], cp[2] - cp[3]);
-}
-
 Vec3d cubicPoint(const Vec3d cp[4], f64 t) {
     const f64 a = 1.0 - t;
     const f64 i = a * a;
@@ -466,6 +482,26 @@ Vec3d cubicDerivative(const Vec3d cp[4], f64 t) {
         3.0 * a * a * (cp[1].y - cp[0].y) + 6.0 * a * t * (cp[2].y - cp[1].y) + 3.0 * t * t * (cp[3].y - cp[2].y),
         3.0 * a * a * (cp[1].z - cp[0].z) + 6.0 * a * t * (cp[2].z - cp[1].z) + 3.0 * t * t * (cp[3].z - cp[2].z),
     };
+}
+
+Vec3d cubicTangent(const std::array<Vec3d, 4>& c, f64 t) {
+    const Vec3d d = cubicDerivative(c.data(), t);
+    if (dot(d, d) > 1e-24) return d;
+    if (t <= 1e-12) {
+        for (int i = 1; i < 4; ++i) {
+            const Vec3d v = c[i] - c[0];
+            if (dot(v, v) > 1e-24) return v;
+        }
+    } else if (t >= 1.0 - 1e-12) {
+        for (int i = 2; i >= 0; --i) {
+            const Vec3d v = c[3] - c[i];
+            if (dot(v, v) > 1e-24) return v;
+        }
+    } else {
+        const Vec3d dd = ((c[2] - c[1] * 2.0 + c[0]) * (1.0 - t) + (c[3] - c[2] * 2.0 + c[1]) * t) * 6.0;
+        if (dot(dd, dd) > 1e-24) return dd;
+    }
+    return c[3] - c[0];
 }
 
 Vec3d cubicUnitTangent(const Vec3d cp[4], f64 t, i32 dir) {
@@ -491,6 +527,87 @@ f64 splineTurnIntegral(const Vec3d cp[4], f64 lo, f64 hi, f64 tolerance) {
     return turnIntegralRate(rate, lo, hi, tolerance);
 }
 
+namespace {
+template<class Eval>
+CubicParameters solveCubic(const std::array<f64, 4>& v, const Eval& at, f64 separation, bool includeStationary) {
+    const f64 a = -v[0] + 3.0 * v[1] - 3.0 * v[2] + v[3];
+    const f64 b = 3.0 * v[0] - 6.0 * v[1] + 3.0 * v[2];
+    const f64 c = 3.0 * (v[1] - v[0]);
+    constexpr f64 kEps = 128.0 * std::numeric_limits<f64>::epsilon();
+    std::array<f64, 4> cuts{0.};
+    size_t nCuts = 1;
+    const auto addCut = [&](f64 t) {
+        if (t > 0. && t < 1.) cuts[nCuts++] = t;
+    };
+    const f64 A = 3.0 * a;
+    const f64 B = 2.0 * b;
+    const f64 C = c;
+    if (std::abs(A) < kEps) {
+        if (std::abs(B) > kEps) addCut(-C / B);
+    } else {
+        const f64 d = B * B - 4.0 * A * C;
+        if (d >= 0.0) {
+            const f64 q = -0.5 * (B + (B < 0.0 ? -1.0 : 1.0) * std::sqrt(d));
+            if (q != 0.0) {
+                addCut(q / A);
+                addCut(C / q);
+            } else {
+                addCut(-B / (2.0 * A));
+            }
+        }
+    }
+
+    if (nCuts == 3 && cuts[1] > cuts[2]) std::swap(cuts[1], cuts[2]);
+    cuts[nCuts++] = 1.;
+    CubicParameters out;
+    const auto add = [&](f64 t) {
+        if (!out.count || t - out.values[out.count - 1] > separation) out.values[out.count++] = t;
+    };
+    f64 end = v[0];
+    for (size_t i = 1; i < nCuts; ++i) {
+        f64 lo = cuts[i - 1], hi = cuts[i];
+        f64 f = end;
+        if (std::abs(f) <= kEps || (includeStationary && i > 1)) add(lo);
+        end = at(hi);
+        if (!f || !end || (f < 0.) == (end < 0.)) continue;
+        if (nCuts == 2 && std::abs(A) <= kEps && std::abs(B) <= kEps) {
+            // The affine interpolant is already within evaluation roundoff.
+            add(f / (f - end));
+            continue;
+        }
+        for (;;) {
+            const f64 mid = (lo + hi) * 0.5;
+            if (mid == lo || mid == hi) break;
+            const f64 g = at(mid);
+            if (!g) { lo = hi = mid; break; }
+            if ((f < 0.) != (g < 0.)) {
+                hi = mid;
+            } else {
+                lo = mid;
+                f = g;
+            }
+        }
+        add((lo + hi) * 0.5);
+    }
+    if (std::abs(end) <= kEps) add(1.);
+    return out;
+}
+
+} // namespace
+
+CubicParameters cubicBernsteinRoots(const std::array<f64, 4>& vIn, f64 separation,
+                                    bool includeStationary) {
+    const f64 scale = std::max({std::abs(vIn[0]), std::abs(vIn[1]), std::abs(vIn[2]), std::abs(vIn[3])});
+    if (!(scale > 0.0) || !std::isfinite(scale)) return {};
+    const std::array<f64, 4> v = {vIn[0] / scale, vIn[1] / scale, vIn[2] / scale, vIn[3] / scale};
+    auto at = [&](f64 t) -> f64 {
+        const f64 s = 1.0 - t;
+        return s * s * s * v[0] + 3.0 * s * s * t * v[1] + 3.0 * s * t * t * v[2] + t * t * t * v[3];
+    };
+
+    return solveCubic(v, at, separation, includeStationary);
+}
+
 void stationaryParameters(const Vec3d cp[4], std::vector<f64>& outRoots) {
     outRoots.clear();
     const f64 tolerance = 1e-9 * std::max({
@@ -505,69 +622,52 @@ void stationaryParameters(const Vec3d cp[4], std::vector<f64>& outRoots) {
         const f64 c = (axis == 0 ? cp[3].x - cp[2].x : axis == 1 ? cp[3].y - cp[2].y : cp[3].z - cp[2].z);
         if (std::min({a, b, c}) > tolerance || std::max({a, b, c}) < -tolerance) return;
     }
-    auto speed = [&](f64 t) { return hypot3(cubicDerivative(cp, t)); };
-    f64 previous = speed(0.0);
-    f64 current = speed(1.0 / 256.0);
-    for (i32 i = 1; i < 256; ++i) {
-        const f64 next = speed(static_cast<f64>(i + 1) / 256.0);
-        if (current <= previous && current <= next) {
-            f64 lo = static_cast<f64>(i - 1) / 256.0;
-            f64 hi = static_cast<f64>(i + 1) / 256.0;
-            for (i32 j = 0; j < 40; ++j) {
-                const f64 left = lo + (hi - lo) / 3.0;
-                const f64 right = hi - (hi - lo) / 3.0;
-                if (speed(left) < speed(right)) hi = right;
-                else lo = left;
-            }
-            const f64 t = (lo + hi) * 0.5;
-            if (speed(t) <= tolerance) {
-                bool dup = false;
-                for (f64 other : outRoots) {
-                    if (std::abs(other - t) < 1e-6) { dup = true; break; }
-                }
-                if (!dup) outRoots.push_back(t);
+    // Velocity is a quadratic Bezier. Its dot product with acceleration
+    // gives the cubic derivative of squared speed, up to a positive factor.
+    const Vec3d a = cp[1] - cp[0], b = cp[2] - cp[1], c = cp[3] - cp[2];
+    const Vec3d d = b - a, e = c - b;
+    std::array<f64, 4> v{dot(a, d), (dot(a, e) + 2. * dot(b, d)) / 3.,
+                        (2. * dot(b, e) + dot(c, d)) / 3., dot(c, e)};
+    const f64 scale = std::max({std::abs(v[0]), std::abs(v[1]), std::abs(v[2]), std::abs(v[3])});
+    if (!(scale > 0.) || !std::isfinite(scale)) return;
+    for (auto& value : v) value /= scale;
+    // Keep velocity factored when testing sign near a multiple root.
+    const auto velocity = [&](f64 t) {
+        const f64 s = 1. - t;
+        return (a * s + b * t) * s + (b * s + c * t) * t;
+    };
+    const auto at = [&](f64 t) { return dot(velocity(t), d * (1. - t) + e * t) / scale; };
+    const auto roots = solveCubic(v, at, 0., false);
+    const f64 roundoff = 8. * DBL_EPSILON * std::max({hypot3(a), hypot3(b), hypot3(c)});
+    for (size_t i = 0; i < roots.size(); ++i) {
+        const f64 t = roots[i];
+        if (t <= 0. || t >= 1. || 3. * hypot3(velocity(t)) > tolerance) continue;
+        const f64 lo = i ? roots[i - 1] : 0., hi = i + 1 < roots.size() ? roots[i + 1] : 1.;
+        if (at((lo + t) * .5) > 0. || at((t + hi) * .5) < 0.) continue;
+        if (!outRoots.empty()) {
+            // Cancellation can split a double zero. Distinguish the minima
+            // only when the intervening velocity rises above roundoff.
+            const f64 mid = (outRoots.back() + t) * .5;
+            if (hypot3(velocity(mid)) <= roundoff) {
+                outRoots.back() = mid;
+                continue;
             }
         }
-        previous = current;
-        current = next;
+        outRoots.push_back(t);
     }
 }
 
-bool adaptiveCubicBreaks(const Vec3d cp[4], f64 angleDeg, std::vector<AdaptiveBreak>& outBreaks) {
-    outBreaks.clear();
-    for (i32 k = 0; k < 4; ++k) {
-        if (!isFiniteVec(cp[k])) return false;
-    }
-    const f64 angle = normalizeAngleDeg(angleDeg);
-    const Vec3d h1{cp[1].x * 0.5 - cp[0].x * 0.5, cp[1].y * 0.5 - cp[0].y * 0.5, cp[1].z * 0.5 - cp[0].z * 0.5};
-    const Vec3d h2{cp[2].x * 0.5 - cp[0].x * 0.5, cp[2].y * 0.5 - cp[0].y * 0.5, cp[2].z * 0.5 - cp[0].z * 0.5};
-    const Vec3d h3{cp[3].x * 0.5 - cp[0].x * 0.5, cp[3].y * 0.5 - cp[0].y * 0.5, cp[3].z * 0.5 - cp[0].z * 0.5};
-    const f64 maxC = std::max({
-        std::abs(h1.x), std::abs(h1.y), std::abs(h1.z),
-        std::abs(h2.x), std::abs(h2.y), std::abs(h2.z),
-        std::abs(h3.x), std::abs(h3.y), std::abs(h3.z),
-    });
-    if (!std::isfinite(maxC) || maxC == 0.0) {
-        outBreaks = {{0.0, kBreakFlagHasPrecisionLimited}, {1.0, kBreakFlagHasPrecisionLimited}};
-        return true;
-    }
-    const Vec3d rel[4] = {
-        {0.0, 0.0, 0.0},
-        {h1.x / maxC, h1.y / maxC, h1.z / maxC},
-        {h2.x / maxC, h2.y / maxC, h2.z / maxC},
-        {h3.x / maxC, h3.y / maxC, h3.z / maxC},
-    };
-
+static void fitCubicBreaks(const Vec3d rel[4], f64 angle, std::vector<AdaptiveBreak>& outBreaks) {
+    std::vector<f64> stationary;
+    stationaryParameters(rel, stationary);
     std::vector<AdaptiveBreak> nearBreaks;
-    const bool hasNear = nearStationarySubdivide(rel, angle, nearBreaks);
+    const bool hasNear = nearStationarySubdivide(rel, angle, stationary, nearBreaks);
     if (hasNear && (nearBreaks.size() <= 2 || (nearBreaks[0].flags & kBreakFlagPrecisionLimited) != 0u)) {
         outBreaks = std::move(nearBreaks);
-        return true;
+        return;
     }
 
     const TurnRate rate(rel);
-    std::vector<f64> stationary;
-    stationaryParameters(rel, stationary);
 
     std::vector<f64> stops;
     stops.reserve(stationary.size() + 2);
@@ -596,7 +696,7 @@ bool adaptiveCubicBreaks(const Vec3d cp[4], f64 angleDeg, std::vector<AdaptiveBr
 
     if (hasNear && total > 2.0 * kPiD + 1e-6) {
         outBreaks = std::move(nearBreaks);
-        return true;
+        return;
     }
 
     const f64 limit = angle * kPiD / 180.0;
@@ -607,14 +707,13 @@ bool adaptiveCubicBreaks(const Vec3d cp[4], f64 angleDeg, std::vector<AdaptiveBr
     for (i64 k = 1; k < countInit; ++k) {
         ts.push_back(splineTurnParameter(rate, table, total, static_cast<f64>(k) * total / static_cast<f64>(countInit)));
     }
-    for (f64 st : stationary) {
-        if (st > 1e-9 && st < 1.0 - 1e-9) {
-            bool dup = false;
-            for (f64 v : ts) {
-                if (std::abs(v - st) < 1e-7) { dup = true; break; }
-            }
-            if (!dup) ts.push_back(st);
-        }
+    if (!stationary.empty()) {
+        // A nearby sampling knot yields to the true stationary parameter.
+        // Never coalesce distinct stationary points with one another.
+        std::erase_if(ts, [&](f64 t) {
+            return t > 0. && std::ranges::any_of(stationary, [&](f64 st) { return std::abs(st - t) < 1e-7; });
+        });
+        ts.insert(ts.end(), stationary.begin(), stationary.end());
     }
     ts.push_back(1.0);
     std::sort(ts.begin(), ts.end());
@@ -659,13 +758,77 @@ bool adaptiveCubicBreaks(const Vec3d cp[4], f64 angleDeg, std::vector<AdaptiveBr
     outBreaks.resize(ts.size());
     for (size_t k = 0; k < ts.size(); ++k) {
         const f64 t = ts[k];
-        bool isStat = false;
-        for (f64 st : stationary) {
-            if (std::abs(st - t) < 1e-7) { isStat = true; break; }
-        }
+        const bool isStat = std::ranges::find(stationary, t) != stationary.end();
         outBreaks[k] = {t, isStat ? kBreakFlagStationary : static_cast<u8>(0u)};
     }
+}
+
+bool adaptiveCubicBreaks(const Vec3d cp[4], f64 angleDeg, std::vector<AdaptiveBreak>& outBreaks) {
+    outBreaks.clear();
+    for (i32 k = 0; k < 4; ++k) {
+        if (!isFiniteVec(cp[k])) return false;
+    }
+    const f64 angle = normalizeAngleDeg(angleDeg);
+    const Vec3d h1{cp[1].x * 0.5 - cp[0].x * 0.5, cp[1].y * 0.5 - cp[0].y * 0.5, cp[1].z * 0.5 - cp[0].z * 0.5};
+    const Vec3d h2{cp[2].x * 0.5 - cp[0].x * 0.5, cp[2].y * 0.5 - cp[0].y * 0.5, cp[2].z * 0.5 - cp[0].z * 0.5};
+    const Vec3d h3{cp[3].x * 0.5 - cp[0].x * 0.5, cp[3].y * 0.5 - cp[0].y * 0.5, cp[3].z * 0.5 - cp[0].z * 0.5};
+    const f64 maxC = std::max({
+        std::abs(h1.x), std::abs(h1.y), std::abs(h1.z),
+        std::abs(h2.x), std::abs(h2.y), std::abs(h2.z),
+        std::abs(h3.x), std::abs(h3.y), std::abs(h3.z),
+    });
+    if (!std::isfinite(maxC) || maxC == 0.0) {
+        outBreaks = {{0.0, kBreakFlagHasPrecisionLimited}, {1.0, kBreakFlagHasPrecisionLimited}};
+        return true;
+    }
+    const Vec3d rel[4] = {
+        {0.0, 0.0, 0.0},
+        {h1.x / maxC, h1.y / maxC, h1.z / maxC},
+        {h2.x / maxC, h2.y / maxC, h2.z / maxC},
+        {h3.x / maxC, h3.y / maxC, h3.z / maxC},
+    };
+
+    // Reuse only the knot parameters. Both hosts recompute positions and
+    // tangents from the authored Float64 controls, even on a cache hit.
+    using Key = std::array<u64, 10>;
+    struct Hash {
+        size_t operator()(const Key& key) const noexcept {
+            u64 h = 0;
+            for (u64 v : key) h = std::rotl(h ^ v, 27) * 0x9e3779b97f4a7c15ULL;
+            return static_cast<size_t>(h ^ (h >> 32));
+        }
+    };
+    const Key key = std::bit_cast<Key>(std::array{
+        angle, rel[1].x, rel[1].y, rel[1].z, rel[2].x, rel[2].y, rel[2].z, rel[3].x, rel[3].y, rel[3].z});
+    static thread_local std::unordered_map<Key, std::vector<AdaptiveBreak>, Hash> cache;
+    static thread_local size_t bytes = 0;
+    if (auto it = cache.find(key); it != cache.end()) {
+        outBreaks = it->second;
+        return true;
+    }
+    fitCubicBreaks(rel, angle, outBreaks);
+    constexpr size_t budget = 512 * 1024;
+    const size_t charge = sizeof(decltype(cache)::value_type) + 4 * sizeof(void*) + outBreaks.size() * sizeof(AdaptiveBreak);
+    if (charge <= budget) {
+        if (bytes + charge > budget) {
+            cache.clear();
+            bytes = 0;
+        }
+        cache.emplace(key, outBreaks);
+        bytes += charge;
+    }
     return true;
+}
+
+std::span<const AdaptiveBreak> segmentKnots(const Vec3d cp[4], Vec3d ha, Vec3d hb, f64 angleDeg,
+                                            std::vector<AdaptiveBreak>& scratch) {
+    static constexpr AdaptiveBreak endpoints[] = {
+        {0., kBreakFlagHasPrecisionLimited}, {1., kBreakFlagHasPrecisionLimited}
+    };
+    if (!isFiniteVec(cp[0]) || !isFiniteVec(cp[3]) || !isFiniteVec(ha) || !isFiniteVec(hb)) return {};
+    if (isStraightCubic(cp[0], cp[3], ha, hb)) return endpoints;
+    if (!adaptiveCubicBreaks(cp, angleDeg, scratch)) return {};
+    return scratch;
 }
 
 bool sampleCubicSegment(const Vec3d& p0,
@@ -675,16 +838,10 @@ bool sampleCubicSegment(const Vec3d& p0,
                         f64 angleDeg,
                         std::vector<SampledCubicPoint>& out) {
     out.clear();
-    if (!isFiniteVec(p0) || !isFiniteVec(p3) || !isFiniteVec(ha) || !isFiniteVec(hb)) return false;
     const Vec3d cp[4] = {p0, p0 + ha, p3 + hb, p3};
-    if (isStraightCubic(p0, p3, ha, hb)) {
-        out.resize(2);
-        out[0] = {0.0, p0, cubicUnitTangent(cp, 0.0), kBreakFlagHasPrecisionLimited};
-        out[1] = {1.0, p3, cubicUnitTangent(cp, 1.0), kBreakFlagHasPrecisionLimited};
-        return true;
-    }
-    std::vector<AdaptiveBreak> breaks;
-    if (!adaptiveCubicBreaks(cp, angleDeg, breaks)) return false;
+    std::vector<AdaptiveBreak> scratch;
+    const auto breaks = segmentKnots(cp, ha, hb, angleDeg, scratch);
+    if (breaks.empty()) return false;
     out.resize(breaks.size());
     for (size_t i = 0; i < breaks.size(); ++i) {
         const f64 t = breaks[i].t;
@@ -809,7 +966,7 @@ bool packOrganicEdgeDensities(const f32* verts,
         const f64 bz = static_cast<f64>(edges[k + 6u]);
         const f64 h2 = std::max(ax * ax + ay * ay + az * az, bx * bx + by * by + bz * bz);
         if (h2 <= 1e-12 * (dx * dx + dy * dy + dz * dz)) {
-            edges[offset] = 0.0f;
+            std::fill_n(edges + offset, kOrganicDensitySteps, 0.0f);
             continue;
         }
         computeOrganicEdgeDensity(dx, dy, dz, ax, ay, az, bx, by, bz, tmp);

@@ -8,7 +8,6 @@ import {authoringStampFixture} from "./plugins-core-cpu.mjs";
 import {html} from "./scene-data-runtime.mjs";
 import {extractBetween, extractFunction, extractStatement, hasCode, replaceCode, countCode} from "./source-extract.mjs";
 import {performance as _imp1_performance} from "node:perf_hooks";
-import {loadFrameWasm} from "../native/wasm/frame_wasm_loader.mjs";
 
 // Animation transaction
 const {animationTransactionFixture, animationTransactionChecks} = await (async () => {
@@ -70,49 +69,16 @@ async function animationTransactionChecks(){
  await check('Failure capturing preexisting polygon values occurs before mutation or busy ownership',()=>{const e=animationTransactionFixture();e.seed('pla:0');const before=e.state();let ran=false;e.window.frameEngine.animationVertex=()=>{throw Error('read failure');};assert.throws(()=>e.frameAnimationTransaction([],()=>ran=true),/read failure/);assert.equal(ran,false);assert.deepEqual(e.state(),before);assert.equal(e.frameUITransaction,0);assert.equal(e.frameAnimationRevision,0);});
  await check('Snapshot restores object/tag/material selections and timeline, not ephemeral Curves selection',()=>{const e=animationTransactionFixture();e.selected=new Set(['a']);e.focusId='a';e.selectedTag='tag';e.selectedTags=new Set(['a|tag']);e.activeMaterial=1;e.selectedMaterials=new Set([1]);e.frameCurves.selection=[{id:'a|position|0',f:20}];e.frameCurves.context=[{h:'a',path:'position'}];const before=e.state();assert.throws(()=>e.frameAnimationTransaction([],()=>{e.selected.clear();e.focusId=null;e.selectedTag=null;e.selectedTags.clear();e.activeMaterial=0;e.selectedMaterials.clear();e.timelineFrame=13;throw Error('selection abort');}),/selection abort/);assert.deepEqual(e.state(),before);assert.equal(e.frameCurves.selection.length,0);assert.equal(e.frameCurves.context.length,0);});
  await check('Deferred continuation negative control is explicitly outside synchronous rollback',async()=>{const e=animationTransactionFixture(),before=e.state();let done;assert.throws(()=>e.frameAnimationTransaction([],()=>{done=Promise.resolve().then(()=>{e.nodes[0].params['size x']=456;});throw Error('deferred abort');}),/deferred abort/);assert.deepEqual(e.state(),before);assert.equal(e.frameUITransaction,0);await done;assert.equal(e.nodes[0].params['size x'],456);assert.equal(e.undoDepth(),0);});
- await check('Actual Morph restore defers completion and its existing identity guard rejects a superseded restore',async()=>{let release;const gate=new Promise(r=>release=r),c={selectionVersion:0,frameCurves:{},$:()=>({}),frameShowCurves:()=>{},node:()=>({}),tagOf:()=>({poses:[{id:'pose'}]}),queue:Promise.resolve(),reference:()=>gate,poseEntries:()=>[],fieldKey:x=>x,framePackTrack:()=>{},apply:async()=>c.applied++,selectionChanged:()=>c.selectionChanges++,frameRefreshAnimationUI:()=>{},fileOperationError:error=>{throw error;},applied:0,selectionChanges:0};vm.createContext(c);vm.runInContext(part(html,'function restoreEditor(','  function sceneChannels('),c);const value=c.restoreEditor({owner:'a',pose:'pose',saved:{channels:[]}});assert.equal(value,undefined);assert.equal(c.frameCurves.morphPose.restoring,true);await Promise.resolve();c.restoreEditor(null);release({});await c.queue;assert.equal(c.applied,0);assert.equal(c.selectionChanges,0);assert.equal(c.frameCurves.morphPose,null);});
+ await check('Actual Morph restore defers completion and its existing identity guard rejects a superseded restore',async()=>{let release;const gate=new Promise(r=>release=r),loops=[],c={selectionVersion:0,frameCurves:{},$:()=>({}),publishTimelineLoop:value=>loops.push(value),frameShowCurves:()=>{},node:()=>({}),tagOf:()=>({poses:[{id:'pose'}]}),queue:Promise.resolve(),reference:()=>gate,poseEntries:()=>[],fieldKey:x=>x,framePackTrack:()=>{},apply:async()=>c.applied++,selectionChanged:()=>c.selectionChanges++,frameRefreshAnimationUI:()=>{},fileOperationError:error=>{throw error;},applied:0,selectionChanges:0};vm.createContext(c);vm.runInContext(part(html,'function restoreEditor(','  function sceneChannels('),c);const value=c.restoreEditor({owner:'a',pose:'pose',loop:false,saved:{channels:[],loop:true}});assert.equal(value,undefined);assert.equal(c.frameCurves.morphPose.restoring,true);await Promise.resolve();c.restoreEditor(null);assert.deepEqual(loops,[false,true]);release({});await c.queue;assert.equal(c.applied,0);assert.equal(c.selectionChanges,0);assert.equal(c.frameCurves.morphPose,null);});
  await check('Save binding metadata and generic commit are untouched by animation transaction and native restore',()=>{const body=transaction(html)+part(html,'function restore(value','// UI metadata and GPU edits');assert.ok(!/sceneFileName|sceneFileHandle|lastSavedFormat|frameSaveBoundFile|saveHash/.test(body));assert.ok(hasCode(part(html,'function commit(action, refresh=true)'),'catch(error){FrameAuthorData.changed();throw error;}'));});
  await check('Snapshot failure never starts mutation and never leaks a busy barrier',()=>{const e=animationTransactionFixture();let ran=false;const err=Error('snapshot');e.snapshot=()=>{throw err;};assert.throws(()=>e.frameAnimationTransaction([],()=>ran=true),x=>x===err);assert.equal(ran,false);assert.equal(e.frameUITransaction,0);assert.equal(e.frameAnimationRevision,0);});
  await check('Normal attribute Set key remains functional and has one exact Undo/Redo',async()=>{const e=animationTransactionFixture();e.timelineFrame=7;const before=e.tracks();await e.frameAddAttributeKeys([{h:'a',path:'position',axes:[1]}]);const after=e.tracks();assert.ok(e.frameGetTrack('a','position').keys.has(7));assert.equal(e.undoDepth(),1);await e.frameReplayUiOnly(true);assert.equal(e.tracks(),before);await e.frameReplayUiOnly(false);assert.equal(e.tracks(),after);});
  await check('Delete key and Remove animation share atomic history without a second scene model',async()=>{for(const remove of [false,true]){const e=animationTransactionFixture(),before=e.tracks();e.timelineFrame=20;(remove?e.frameRemoveAttributeAnimation:e.frameDeleteAttributeKeys)([{h:'a',path:'position'}]);assert.equal(e.undoDepth(),1);assert.ok(remove?!e.frameGetTrack('a','position'):!e.frameGetTrack('a','position').keys.has(20));const after=e.tracks();await e.frameReplayUiOnly(true);assert.equal(e.tracks(),before);await e.frameReplayUiOnly(false);assert.equal(e.tracks(),after);}});
- await check('Unified WASM Boolean kernel visits contiguous face ranges and matches exhaustive votes across BVH leaves',async()=>{
-  const wasm=await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm',import.meta.url)));
-  function exhaustive(M,ox,oy,oz,dx,dy,dz){
-   const dl=Math.hypot(dx,dy,dz);dx/=Math.max(dl,1e-30);dy/=Math.max(dl,1e-30);dz/=Math.max(dl,1e-30);
-   let hits=0;const eps=1e-11,tv=M.triV,p=M.pos;
-   for(let t=0;t<M.triCount;t++){
-    const o=t*3,ia=tv[o]*3,ib=tv[o+1]*3,ic=tv[o+2]*3,ax=p[ia],ay=p[ia+1],az=p[ia+2];
-    const e1x=p[ib]-ax,e1y=p[ib+1]-ay,e1z=p[ib+2]-az,e2x=p[ic]-ax,e2y=p[ic+1]-ay,e2z=p[ic+2]-az;
-    const px=dy*e2z-dz*e2y,py=dz*e2x-dx*e2z,pz=dx*e2y-dy*e2x,det=e1x*px+e1y*py+e1z*pz;
-    if(Math.abs(det)<1e-14)continue;
-    const inv=1/det,sx=ox-ax,sy=oy-ay,sz=oz-az,u=(sx*px+sy*py+sz*pz)*inv;
-    if(u<-eps||u>1+eps)continue;
-    const qx=sy*e1z-sz*e1y,qy=sz*e1x-sx*e1z,qz=sx*e1y-sy*e1x,v=(dx*qx+dy*qy+dz*qz)*inv;
-    if(!(v<-eps||u+v>1+eps||(e2x*qx+e2y*qy+e2z*qz)*inv<=1e-10)){if(u<eps||v<eps||1-u-v<eps)return -1;hits++;}
-   }
-   return hits&1;
-  }
-  const rays=[[-1,0,0,1,0,0],[-1,.2,.2,1,0,0],[0,0,0,-1,-1,-1],...Array.from({length:80},(_,i)=>[-2,i%9+.125,i%15+.25,1,(i%7-3)*.1,(i%11-5)*.01])];
-  for(const count of [1,65,2047,2048,4099]){
-   const pos=new Float64Array(count*9),triV=Uint32Array.from({length:count*3},(_,i)=>i);
-   for(let i=0;i<count;i++){
-    const x=i%11,y=i%7,z=i%13;pos.set([x,y,z,x,y+.75,z,x,y,z+.875],i*9);
-   }
-   const model={triCount:count,pos,triV};
-   const res=wasm.booleanRayVoteBatch(pos,triV,rays);
-   for(let r=0;r<rays.length;r++)assert.equal(res.votes[r],exhaustive(model,...rays[r]));
-   if(count>=2048){
-    assert(res.nodeCount>1);
-    assert(res.leaves.length>0);
-    for(const leaf of res.leaves)assert(leaf.end>leaf.start&&leaf.end-leaf.start<=24);
-   }else assert.equal(res.nodeCount,0);
-  }
- });
  await check('Motion renderer already observes the shared revision and native track, no replacement helper',()=>{assert.ok(!html.includes('frameSyncMotionPath'));const draw=part(html,'function drawMotionPaths(){','function animationFinish(');assert.ok(hasCode(draw,'frameAnimationRevision'));assert.ok(hasCode(draw,'motionTrack(n)'));assert.ok(hasCode(part(html,'function animationFinish('),'draw(true)'));});
  await check('Rollback restores a preexisting nested native authoring busy depth',()=>{const e=animationTransactionFixture();e.frameUITransaction=2;assert.throws(()=>e.frameAnimationTransaction([],()=>{throw Error('nested');}),/nested/);assert.equal(e.frameUITransaction,2);});
  await check('10k polygon PLA captures and completed insertion/rollback meet CPU budgets',()=>{for(const mode of ['insert','rollback']){const e=animationTransactionFixture();for(let i=0;i<10000;i++)e.seed('pla:'+i);let reads=0,writes=0;e.window.frameEngine.animationVertex=(hash,index,value)=>{if(value)writes++;else reads++;return [index,1,2];};const start=performance.now();if(mode==='insert')e.insert(10);else assert.throws(()=>e.frameAnimationTransaction([],()=>{e.frameChannels.get('a').delete('pla:9999');throw Error('PLA budget abort');}),/PLA budget abort/);const ms=performance.now()-start,budgetMs=1500;timings.push({operation:mode+' with polygon PLA',tracks:10001,capturedPolygonTracks:reads,writtenPolygonTracks:writes,ms,budgetMs});assert.equal(reads,10000);assert.equal(writes,10000);assert.ok(ms<budgetMs,mode+': '+ms+' ms');}});
  await check('Completed insertion and rollback CPU budgets include snapshot, evaluation and history',()=>{for(const mode of ['insert','rollback']){const e=animationTransactionFixture();for(let i=0;i<100;i++)e.seed('position','extra'+i);const iterations=30,start=performance.now();for(let i=0;i<iterations;i++){if(mode==='insert')e.insert(2+i);else assert.throws(()=>e.frameAnimationTransaction([],()=>{e.frameInsertCurveKey(e.frameGetTrack('a','position'),2+i,0);throw Error('budget abort');}),/budget abort/);}const ms=performance.now()-start,budgetMs=1500;timings.push({operation:mode,iterations,tracks:101,ms,budgetMs});assert.ok(ms<budgetMs,mode+': '+ms+' ms');}});
- return {pass:checks.every(x=>x.pass),checks,timings,indexSHA256:sha(html),negativeSource:{commit:negative.commit,indexSHA256:negative.runtimeSHA256},scope:'Executed shipped CPU curve math, animation transaction, authoring barrier, snapshot/checkpoint/restore/Undo/Redo and full Boolean worker. DOM/rendering/native transform transport are inert adapters. Browser/GPU not run.'};
+ return {pass:checks.every(x=>x.pass),checks,timings,indexSHA256:sha(html),negativeSource:{commit:negative.commit,indexSHA256:negative.runtimeSHA256},scope:'Executed shipped CPU curve math, animation transaction, authoring barrier, snapshot/checkpoint/restore/Undo/Redo. DOM/rendering/native transform transport are inert adapters. Browser/GPU not run.'};
 }
   return {animationTransactionFixture, animationTransactionChecks};
 })();
@@ -128,7 +94,7 @@ let motionCore;
 function motionPathFixture(source,index=0,kind=0){
 const fn=name=>extractFunction(source,name);
 const fm=extractBetween(source,'const FM=(()=>{','const CAMERA_RELATIVE_WGSL=');
-const names=['drawMotionPaths','motionTrack','motionPoint','motionHandle','animationWorld','animationFrame','frameViewKind','frameViewVisible','frameViewElement','framePlaceOverlay','rotatePoint','inverseView','projectOrbitPoint','worldScreen','cameraFocal','restoreCamera','defaultCamera','viewCamera','createView','cameraPlacement','syncCameraView','frameCurveDimensions','frameKeyNumbers','frameHasAxis','frameKeyMode','frameHandleTime','frameSortedFrames','frameBaseNumbers','frameSampleRaw','frameSampleCurveComponent','frameSegmentControl','frameBezierTime','frameCubicNumber','frameAxisHandle'];
+const names=['drawMotionPaths','motionTrack','motionPoint','motionHandle','animationWorld','animationFrame','frameViewKind','frameViewVisible','frameViewElement','framePlaceOverlay','rotatePoint','inverseView','projectOrbitPoint','worldScreen','cameraFocal','restoreCamera','defaultCamera','viewCamera','createView','cameraPlacement','rememberCameraPose','syncCameraView','frameCurveDimensions','frameKeyNumbers','frameHasAxis','frameKeyMode','frameHandleTime','frameSortedFrames','frameBaseNumbers','frameSampleRaw','frameSampleCurveComponent','frameSegmentControl','frameAxisHandle'];
 const parts=names.map(n=>[n,fn(n)]),extracted=Object.fromEntries(parts.map(([n,s])=>[n,{sha256:sha(s),bytes:Buffer.byteLength(s),line:source.slice(0,source.indexOf(s)).split('\n').length}]));extracted.FM={sha256:sha(fm),bytes:Buffer.byteLength(fm)};
 const capture='const '+extractBetween(source,'captureCamera=()=>','function restoreCamera(');
 class Element{

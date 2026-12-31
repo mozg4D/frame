@@ -5,6 +5,8 @@
 #endif
 
 #include "geometry/spline_outline.hpp"
+#include "geometry/incident_rows.hpp"
+#include <span>
 
 #include <algorithm>
 #include <array>
@@ -363,13 +365,7 @@ void fitCubicGeneric(const Vec& p0,
     outRmsError = scale * std::sqrt(sum / (weight != 0.0 ? weight : 1.0));
 }
 
-bool flattenRec(const std::array<Vec2d, 4>& c,
-                f64 a,
-                f64 b,
-                f64 tol,
-                int depth,
-                std::vector<FlattenedPoint2D>& out,
-                std::string* outError) {
+bool flatEnough(const std::array<Vec2d, 4>& c, f64 tol) {
     const Vec2d d = sub2(c[3], c[0]);
     const f64 l2 = dot2(d, d);
     bool flat = false;
@@ -382,53 +378,81 @@ bool flattenRec(const std::array<Vec2d, 4>& c,
         const f64 mx = std::max(std::abs(cross2(d, sub2(c[1], c[0]))), std::abs(cross2(d, sub2(c[2], c[0]))));
         flat = u >= -1e-12 && v <= 1.0 + 1e-12 && u <= v + 1e-12 && mx <= tol * std::sqrt(l2);
     }
-    if (flat) {
-        out.push_back({c[3], b});
-        return true;
-    }
-    if (depth >= 24) {
-        if (outError) *outError = "Outline: cubic subdivision limit reached";
-        return false;
-    }
-    if (out.size() > 32768u) {
-        if (outError) *outError = "Outline: curve sampling budget exceeded";
-        return false;
-    }
-    const auto q = split2(c, 0.5);
-    const f64 m = (a + b) / 2.0;
-    return flattenRec(q.first, a, m, tol, depth + 1, out, outError) &&
-           flattenRec(q.second, m, b, tol, depth + 1, out, outError);
+    return flat;
 }
 
-void emitSimpleLoop(const std::vector<Vec2d>& a,
-                    const std::vector<OutlineTrace>& t,
-                    f64 eps,
-                    std::vector<OutlinePath>& outLoops) {
-    std::unordered_map<std::pair<u64, u64>, size_t, Vec2BitsHash> at;
-    for (size_t i = 0; i < a.size(); ++i) {
-        const std::pair<u64, u64> key{normF64Bits(a[i].x), normF64Bits(a[i].y)};
-        auto it = at.find(key);
-        if (it != at.end()) {
-            const size_t k = it->second;
-            std::vector<Vec2d> a1(a.begin() + static_cast<ptrdiff_t>(k), a.begin() + static_cast<ptrdiff_t>(i));
-            std::vector<OutlineTrace> t1(t.begin() + static_cast<ptrdiff_t>(k), t.begin() + static_cast<ptrdiff_t>(i));
-            emitSimpleLoop(a1, t1, eps, outLoops);
-            std::vector<Vec2d> a2;
-            a2.reserve(k + (a.size() - i));
-            a2.insert(a2.end(), a.begin(), a.begin() + static_cast<ptrdiff_t>(k));
-            a2.insert(a2.end(), a.begin() + static_cast<ptrdiff_t>(i), a.end());
-            std::vector<OutlineTrace> t2;
-            t2.reserve(k + (t.size() - i));
-            t2.insert(t2.end(), t.begin(), t.begin() + static_cast<ptrdiff_t>(k));
-            t2.insert(t2.end(), t.begin() + static_cast<ptrdiff_t>(i), t.end());
-            emitSimpleLoop(a2, t2, eps, outLoops);
-            return;
+bool flatten(const std::array<Vec2d, 4>& cp, f64 tol, std::vector<FlattenedPoint2D>& out,
+             std::string* outError, ExpansionBudget heap) {
+    out.clear();
+    if (!(tol > 0) || !std::isfinite(tol)) {
+        if (outError) *outError = "Outline: invalid cubic tolerance";
+        return false;
+    }
+    const auto memoryError = [&] {
+        if (outError) *outError = "Outline: curve samples exceed available storage";
+        return false;
+    };
+    if (!heap.reserve(out, 2)) return memoryError();
+    out.push_back({cp[0], 0.0});
+    struct Arc { std::array<Vec2d, 4> cp; f64 a, b; };
+    std::vector<Arc> pending;
+    Arc arc{cp, 0.0, 1.0};
+    for (;;) {
+        if (flatEnough(arc.cp, tol)) {
+            if (!heap.grow(out, u64(out.size()) + 1)) return memoryError();
+            out.push_back({arc.cp[3], arc.b});
+            if (pending.empty()) return true;
+            arc = pending.back();
+            pending.pop_back();
+            continue;
         }
-        at.emplace(key, i);
+        const f64 m = (arc.a + arc.b) / 2.0;
+        if (!(arc.a < m && m < arc.b)) {
+            if (outError) *outError = "Outline: cubic interval exceeds floating-point precision";
+            return false;
+        }
+        if (!heap.grow(pending, u64(pending.size()) + 1)) return memoryError();
+        const auto q = split2(arc.cp, 0.5);
+        pending.push_back({q.second, m, arc.b});
+        arc = {q.first, arc.a, m};
     }
-    if (a.size() >= 3u && std::abs(polygonArea2D(a)) > eps * eps) {
-        outLoops.push_back({a, t, true});
+}
+
+// Split at the first repeated vertex while keeping the remaining prefix in place.
+// A contour with many touching loops needs no recursive copies of its suffix.
+void emitSimpleLoops(OutlinePath path, f64 eps, std::vector<OutlinePath>& outLoops) {
+    std::unordered_map<std::pair<u64, u64>, size_t, Vec2BitsHash> at;
+    const auto key = [&](size_t i) { return std::pair{normF64Bits(path.p[i].x), normF64Bits(path.p[i].y)}; };
+    const auto emit = [&](OutlinePath q) {
+        if (q.p.size() >= 3 && std::abs(polygonArea2D(q.p)) > eps * eps) outLoops.push_back(std::move(q));
+    };
+    size_t n = 0;
+    for (size_t i = 0; i < path.p.size(); ++i) {
+        const auto k = key(i);
+        const auto it = at.find(k);
+        if (it != at.end()) {
+            const size_t begin = it->second;
+            OutlinePath loop;
+            loop.p.reserve(n - begin);
+            loop.traces.reserve(n - begin);
+            for (size_t j = begin; j < n; ++j) {
+                at.erase(key(j));
+                loop.p.push_back(path.p[j]);
+                loop.traces.push_back(std::move(path.traces[j]));
+            }
+            emit(std::move(loop));
+            n = begin;
+        }
+        at.emplace(k, n);
+        if (i != n) {
+            path.p[n] = path.p[i];
+            path.traces[n] = std::move(path.traces[i]);
+        }
+        ++n;
     }
+    path.p.resize(n);
+    path.traces.resize(n);
+    emit(std::move(path));
 }
 
 OutlinePath reversePath(const OutlinePath& q) {
@@ -521,16 +545,28 @@ OutlinePath rawOffset(const OutlinePath& loop,
     return out;
 }
 
-bool fitRunRec(const std::vector<Vec2d>& P,
-               f64 tolerance,
-               f64 tol2,
-               bool hasA,
-               Vec2d A,
-               bool hasB,
-               Vec2d B,
-               int depth,
-               std::vector<OutlinePiece>& out,
-               std::string* outError) {
+struct FitSpan {
+    std::span<const Vec2d> points;
+    Vec2d a, b;
+};
+
+bool fitSpan(FitSpan span, f64 tolerance, std::vector<FitSpan>& pending,
+             std::vector<OutlinePiece>& out, ExpansionBudget& heap, std::string* outError) {
+    const auto P = span.points;
+    const auto A = span.a, B = span.b;
+    const f64 tol2 = tolerance * tolerance;
+    const auto memoryError = [&] {
+        if (outError) *outError = "Outline: fitted curves exceed available storage";
+        return false;
+    };
+    auto emit = [&](std::array<Vec2d, 4> cp, bool straight) {
+        if (!heap.grow(out, u64(out.size()) + 1) || !heap.take(u64(P.size()) * sizeof(Vec2d))) return memoryError();
+        auto& pc = out.emplace_back();
+        pc.cp = cp;
+        pc.points.assign(P.begin(), P.end());
+        pc.straight = straight;
+        return true;
+    };
     const f64 chord = dist2(P.front(), P.back());
     bool collinear = (P.size() == 2u);
     if (!collinear && chord > 0.0) {
@@ -543,28 +579,17 @@ bool fitRunRec(const std::vector<Vec2d>& P,
             }
         }
     }
-    if (collinear) {
-        OutlinePiece pc;
-        pc.cp = line2(P.front(), P.back());
-        pc.points = P;
-        pc.straight = true;
-        out.push_back(std::move(pc));
-        return true;
-    }
+    if (collinear) return emit(line2(P.front(), P.back()), true);
 
     const size_t n = P.size();
-    std::vector<f64> lengths;
-    lengths.reserve(n);
-    lengths.push_back(0.0);
-    for (size_t i = 1; i < n; ++i) lengths.push_back(lengths.back() + dist2(P[i], P[i - 1]));
-    const f64 total = lengths.back();
-    const f64 invTotal = total != 0.0 ? total : 1.0;
+    ExpansionBudget scratch = heap;
+    if (!scratch.take(u64(n) * 2 * sizeof(f64))) return memoryError();
     std::vector<f64> U(n);
-    for (size_t i = 0; i < n; ++i) U[i] = lengths[i] / invTotal;
+    for (size_t i = 1; i < n; ++i) U[i] = U[i - 1] + dist2(P[i], P[i - 1]);
+    const f64 total = U.back();
+    if (total != 0.0) for (auto& u : U) u /= total;
     f64 error = std::numeric_limits<f64>::infinity();
     size_t splitIndex = n / 2u;
-    if (!hasA) A = unit2(sub2(P[1], P[0]));
-    if (!hasB) B = unit2(sub2(P[n - 2], P[n - 1]));
 
     for (int it = 0; it < 6; ++it) {
         f64 c00 = 0.0, c01 = 0.0, c11 = 0.0, x0 = 0.0, x1 = 0.0;
@@ -603,7 +628,7 @@ bool fitRunRec(const std::vector<Vec2d>& P,
         }
         if (E <= tol2) {
             std::vector<FlattenedPoint2D> fine;
-            if (!flattenCubic2D(cp, tolerance * 0.4, fine, outError)) return false;
+            if (!flatten(cp, tolerance * 0.4, fine, outError, scratch)) return false;
             size_t j = 0;
             for (const auto& fp : fine) {
                 f64 md = std::numeric_limits<f64>::infinity();
@@ -627,14 +652,7 @@ bool fitRunRec(const std::vector<Vec2d>& P,
             error = E;
             splitIndex = k;
         }
-        if (E <= tol2) {
-            OutlinePiece pc;
-            pc.cp = cp;
-            pc.points = P;
-            pc.straight = false;
-            out.push_back(std::move(pc));
-            return true;
-        }
+        if (E <= tol2) return emit(cp, false);
         std::vector<f64> V = U;
         bool monotone = true;
         for (size_t i = 1; i + 1 < n; ++i) {
@@ -651,16 +669,30 @@ bool fitRunRec(const std::vector<Vec2d>& P,
         if (!monotone) break;
         U = std::move(V);
     }
-    if (depth > 24) {
-        if (outError) *outError = "Outline: cubic reconstruction budget exceeded";
+    const size_t k = std::clamp<size_t>(splitIndex, 1, n - 2);
+    const Vec2d mid = unit2(sub2(P[k + 1], P[k - 1]));
+    if (!heap.grow(pending, u64(pending.size()) + 2)) return memoryError();
+    pending.push_back({P.subspan(k), mid, B});
+    pending.push_back({P.first(k + 1), A, mul2(mid, -1.0)});
+    return true;
+}
+
+bool fitRun(std::span<const Vec2d> points, f64 tolerance, bool hasA, Vec2d a, bool hasB, Vec2d b,
+            std::vector<OutlinePiece>& out, std::string* outError, ExpansionBudget heap) {
+    if (points.size() < 2) {
+        if (outError) *outError = "Outline: curve fitting requires two points";
         return false;
     }
-    const size_t k = std::max<size_t>(1, std::min(n - 2, splitIndex));
-    const Vec2d mid = unit2(sub2(P[std::min(n - 1, k + 1)], P[k > 0 ? k - 1 : 0]));
-    std::vector<Vec2d> left(P.begin(), P.begin() + static_cast<ptrdiff_t>(k + 1));
-    std::vector<Vec2d> right(P.begin() + static_cast<ptrdiff_t>(k), P.end());
-    return fitRunRec(left, tolerance, tol2, true, A, true, mul2(mid, -1.0), depth + 1, out, outError) &&
-           fitRunRec(right, tolerance, tol2, true, mid, true, B, depth + 1, out, outError);
+    if (!hasA) a = unit2(sub2(points[1], points[0]));
+    if (!hasB) b = unit2(sub2(points[points.size() - 2], points.back()));
+    std::vector<FitSpan> pending;
+    FitSpan span{points, a, b};
+    for (;;) {
+        if (!fitSpan(span, tolerance, pending, out, heap, outError)) return false;
+        if (pending.empty()) return true;
+        span = pending.back();
+        pending.pop_back();
+    }
 }
 
 bool reconstructLoop(const OutlinePath& loop,
@@ -668,7 +700,7 @@ bool reconstructLoop(const OutlinePath& loop,
                      const std::unordered_map<std::string, OutlineSourceCurve>* source,
                      bool& outValid,
                      OutlineLoop& outLoop,
-                     std::string* outError) {
+                     std::string* outError, ExpansionBudget sampleHeap) {
     outValid = false;
     outLoop = {};
     const size_t N = loop.p.size();
@@ -807,7 +839,7 @@ bool reconstructLoop(const OutlinePath& loop,
             pc.straight = straight;
             fs.push_back(std::move(pc));
         } else {
-            if (!fitRunRec(g.points, tolerance, tolerance * tolerance, hasA, a, hasB, b, 0, fs, outError)) {
+            if (!fitRun(g.points, tolerance, hasA, a, hasB, b, fs, outError, sampleHeap)) {
                 return false;
             }
         }
@@ -830,6 +862,7 @@ bool crossingPieces(const std::vector<OutlineLoop>& loops,
                     std::unordered_map<u32, bool>& outBad,
                     std::vector<std::vector<u32>>& outPieceIds,
                     std::string* outError) {
+    ExpansionBudget sampleHeap{ExpansionBudget::remainingBytes()};
     outBad.clear();
     outPieceIds.assign(loops.size(), {});
     struct Seg {
@@ -849,13 +882,17 @@ bool crossingPieces(const std::vector<OutlineLoop>& loops,
         for (size_t ci = 0; ci < pieces.size(); ++ci, ++id) {
             outPieceIds[li][ci] = id;
             std::vector<FlattenedPoint2D> p;
-            if (!flattenCubic2D(pieces[ci].cp, tolerance, p, outError)) return false;
+            if (!flatten(pieces[ci].cp, tolerance, p, outError, sampleHeap)) return false;
             for (size_t i = 0; i + 1 < p.size(); ++i) {
                 const Vec2d a = p[i].p;
                 const Vec2d b = p[i + 1].p;
                 const Vec2d d = sub2(b, a);
                 const f64 l = len2(d);
                 if (l < 1e-12) continue;
+                if (!sampleHeap.grow(E, u64(E.size()) + 1)) {
+                    if (outError) *outError = "Outline: crossing samples exceed available storage";
+                    return false;
+                }
                 E.push_back({a, b, d, l, std::min(a.x, b.x), std::max(a.x, b.x), std::min(a.y, b.y), std::max(a.y, b.y), id, i});
             }
         }
@@ -890,6 +927,7 @@ bool compactInheritedRuns(std::vector<OutlineLoop>& loops,
                           std::string* outError) {
     outRemoved = 0;
     if (!(std::isfinite(mergeTolerance) && mergeTolerance > 0.0)) return true;
+    ExpansionBudget sampleHeap{ExpansionBudget::remainingBytes()};
 
     auto sameRange = [](const std::array<f64, 2>& a, const std::array<f64, 2>& b) {
         return std::abs(a[0] - b[0]) < 1e-12 && std::abs(a[1] - b[1]) < 1e-12;
@@ -948,7 +986,7 @@ bool compactInheritedRuns(std::vector<OutlineLoop>& loops,
                 const Vec2d b = mul2(tangentCubic2D(src.cp, range[1]), -sign);
                 std::vector<OutlinePiece> fit;
                 std::string dummyErr;
-                const bool ok = fitRunRec(P, mergeTolerance, mergeTolerance * mergeTolerance, true, a, true, b, 0, fit, &dummyErr);
+                const bool ok = fitRun(P, mergeTolerance, true, a, true, b, fit, &dummyErr, sampleHeap);
                 if (ok && fit.size() == 1u && (i > 0 || j < l.pieces.size())) {
                     OutlinePiece merged = std::move(fit[0]);
                     merged.source = f.source;
@@ -985,11 +1023,12 @@ bool fitLoops(const std::vector<OutlinePath>& paths,
               f64 mergeTolerance,
               std::vector<OutlineLoop>& outLoops,
               std::string* outError) {
+    ExpansionBudget sampleHeap{ExpansionBudget::remainingBytes()};
     outLoops.clear();
     for (const auto& q : paths) {
         bool valid = false;
         OutlineLoop loop;
-        if (!reconstructLoop(q, tolerance, source, valid, loop, outError)) return false;
+        if (!reconstructLoop(q, tolerance, source, valid, loop, outError, sampleHeap)) return false;
         if (valid) outLoops.push_back(std::move(loop));
     }
 
@@ -1031,7 +1070,7 @@ bool fitLoops(const std::vector<OutlinePath>& paths,
                     const std::string ridStr = std::to_string(rid);
                     records.push_back(f);
                     std::vector<FlattenedPoint2D> ss;
-                    if (!flattenCubic2D(f.cp, std::max(1e-11, tolerance * 0.02), ss, outError)) return false;
+                    if (!flatten(f.cp, std::max(1e-11, tolerance * 0.02), ss, outError, sampleHeap)) return false;
                     for (size_t i = 0; i + 1 < ss.size(); ++i) {
                         sp.p.push_back(ss[i].p);
                         OutlineTrace tr;
@@ -1143,7 +1182,7 @@ bool fitLoops(const std::vector<OutlinePath>& paths,
                         ? std::vector<Vec2d>(f.points.begin(), f.points.begin() + static_cast<ptrdiff_t>(k + 1))
                         : std::vector<Vec2d>(f.points.begin() + static_cast<ptrdiff_t>(k), f.points.end());
                     std::vector<OutlinePiece> fitted;
-                    if (!fitRunRec(pts, subTol, subTol * subTol, false, {}, false, {}, 0, fitted, outError)) return false;
+                    if (!fitRun(pts, subTol, false, {}, false, {}, fitted, outError, sampleHeap)) return false;
                     for (auto& q : fitted) {
                         q.source = f.source;
                         q.hasSourceRange = f.hasSourceRange;
@@ -1455,9 +1494,7 @@ bool flattenCubic2D(const std::array<Vec2d, 4>& cp,
                     f64 tol,
                     std::vector<FlattenedPoint2D>& out,
                     std::string* outError) {
-    out.clear();
-    out.push_back({cp[0], 0.0});
-    return flattenRec(cp, 0.0, 1.0, tol, 0, out, outError);
+    return flatten(cp, tol, out, outError, {ExpansionBudget::remainingBytes()});
 }
 
 bool arrangement(const std::vector<OutlinePath>& paths,
@@ -1507,7 +1544,6 @@ bool arrangement(const std::vector<OutlinePath>& paths,
                 }
             }
         }
-        std::vector<size_t> groupKeys;
         std::unordered_map<size_t, size_t> keyToGroup;
         std::vector<std::vector<OutlinePath>> groups;
         for (size_t i = 0; i < paths.size(); ++i) {
@@ -1544,6 +1580,11 @@ bool arrangement(const std::vector<OutlinePath>& paths,
         std::vector<f64> cuts;
         OutlineTrace trace{};
     };
+    const auto memoryError = [&] {
+        if (outError) *outError = "Outline: planar topology exceeds available storage";
+        return false;
+    };
+    ExpansionBudget heap{ExpansionBudget::remainingBytes()};
     std::vector<Edge> edges;
     f64 low = std::numeric_limits<f64>::infinity();
     f64 high = -std::numeric_limits<f64>::infinity();
@@ -1565,19 +1606,19 @@ bool arrangement(const std::vector<OutlinePath>& paths,
             e.hiX = std::max(a.x, b.x);
             e.loY = std::min(a.y, b.y);
             e.hiY = std::max(a.y, b.y);
+            if (!heap.grow(edges, u64(edges.size()) + 1) || !heap.take(2 * sizeof(f64))) return memoryError();
             e.cuts = {0.0, 1.0};
-            if (i < path.traces.size()) e.trace = path.traces[i];
+            if (i < path.traces.size()) {
+                const auto& trace = path.traces[i];
+                if (!heap.take(u64(trace.id.size()) + trace.kind.size() + trace.source.size())) return memoryError();
+                e.trace = trace;
+            }
             edges.push_back(std::move(e));
             low = std::min({low, a.y, b.y});
             high = std::max({high, a.y, b.y});
         }
     }
     if (edges.empty()) return true;
-    if (edges.size() > 50000u) {
-        if (outError) *outError = "Outline: boundary budget exceeded";
-        return false;
-    }
-
     const f64 spanY = (high - low) != 0.0 ? (high - low) : 1.0;
     auto by = [&](f64 y) -> size_t {
         const f64 raw = std::floor((y - low) / spanY * static_cast<f64>(B));
@@ -1589,7 +1630,10 @@ bool arrangement(const std::vector<OutlinePath>& paths,
     for (size_t ei = 0; ei < edges.size(); ++ei) {
         const size_t y0 = by(edges[ei].loY);
         const size_t y1 = by(edges[ei].hiY);
-        for (size_t y = y0; y <= y1; ++y) bins[y].push_back(ei);
+        for (size_t y = y0; y <= y1; ++y) {
+            if (!heap.grow(bins[y], u64(bins[y].size()) + 1)) return memoryError();
+            bins[y].push_back(ei);
+        }
     }
 
     auto filled = [&](i32 w) -> bool {
@@ -1627,8 +1671,13 @@ bool arrangement(const std::vector<OutlinePath>& paths,
     };
 
     auto cutEdge = [&](Edge& e, f64 t) {
-        if (t > eps / e.l && t < 1.0 - eps / e.l) e.cuts.push_back(t);
+        if (t > eps / e.l && t < 1.0 - eps / e.l) {
+            if (!heap.grow(e.cuts, u64(e.cuts.size()) + 1)) return false;
+            e.cuts.push_back(t);
+        }
+        return true;
     };
+    if (!heap.take(u64(edges.size()) * sizeof(size_t))) return memoryError();
     std::vector<size_t> sorted(edges.size());
     for (size_t i = 0; i < edges.size(); ++i) sorted[i] = i;
     std::stable_sort(sorted.begin(), sorted.end(), [&](size_t a, size_t b) { return edges[a].loX < edges[b].loX; });
@@ -1640,25 +1689,21 @@ bool arrangement(const std::vector<OutlinePath>& paths,
         for (size_t jj = ii + 1; jj < sorted.size() && edges[sorted[jj]].loX <= a.hiX + eps; ++jj) {
             Edge& b = edges[sorted[jj]];
             if (b.loY > a.hiY + eps || b.hiY < a.loY - eps) continue;
-            if (++pairs > 16000000ull) {
-                if (outError) *outError = "Outline: intersection budget exceeded";
-                return false;
-            }
+            ++pairs;
             const f64 den = cross2(a.d, b.d);
             const Vec2d q = sub2(b.a, a.a);
             if (std::abs(den) > 1e-13 * a.l * b.l) {
                 const f64 t = cross2(q, b.d) / den;
                 const f64 u = cross2(q, a.d) / den;
                 if (t >= -eps / a.l && t <= 1.0 + eps / a.l && u >= -eps / b.l && u <= 1.0 + eps / b.l) {
-                    cutEdge(a, t);
-                    cutEdge(b, u);
+                    if (!cutEdge(a, t) || !cutEdge(b, u)) return memoryError();
                     if (t > eps / a.l && t < 1.0 - eps / a.l && u > eps / b.l && u < 1.0 - eps / b.l) ++hits;
                 }
             } else if (std::abs(cross2(q, a.d)) <= eps * a.l && std::abs(cross2(sub2(b.b, a.a), a.d)) <= eps * a.l) {
-                cutEdge(a, dot2(q, a.d) / a.l2);
-                cutEdge(a, dot2(sub2(b.b, a.a), a.d) / a.l2);
-                cutEdge(b, dot2(sub2(a.a, b.a), b.d) / b.l2);
-                cutEdge(b, dot2(sub2(a.b, b.a), b.d) / b.l2);
+                if (!cutEdge(a, dot2(q, a.d) / a.l2) ||
+                    !cutEdge(a, dot2(sub2(b.b, a.a), a.d) / a.l2) ||
+                    !cutEdge(b, dot2(sub2(a.a, b.a), b.d) / b.l2) ||
+                    !cutEdge(b, dot2(sub2(a.b, b.a), b.d) / b.l2)) return memoryError();
             }
         }
     }
@@ -1698,6 +1743,8 @@ bool arrangement(const std::vector<OutlinePath>& paths,
             }
         }
         if (id >= 0) return static_cast<u32>(id);
+        constexpr u64 vertexBytes = sizeof(decltype(buckets)::value_type) + 4 * sizeof(void*) + 2 * sizeof(u32);
+        if (P.size() >= UINT32_MAX || !heap.take(vertexBytes) || !heap.grow(P, u64(P.size()) + 1)) return UINT32_MAX;
         const u32 newId = static_cast<u32>(P.size());
         P.push_back(p);
         buckets[{ix, iy}].push_back(newId);
@@ -1705,12 +1752,13 @@ bool arrangement(const std::vector<OutlinePath>& paths,
     };
 
     for (auto& e : edges) {
-        std::stable_sort(e.cuts.begin(), e.cuts.end());
-        std::vector<f64> C;
-        C.reserve(e.cuts.size());
-        for (size_t i = 0; i < e.cuts.size(); ++i) {
-            if (i == 0 || e.cuts[i] - e.cuts[i - 1] > eps / e.l) C.push_back(e.cuts[i]);
+        auto& C = e.cuts;
+        std::sort(C.begin(), C.end());
+        size_t kept = 1;
+        for (size_t i = 1; i < C.size(); ++i) {
+            if (C[i] - C[i - 1] > eps / e.l) C[kept++] = C[i];
         }
+        C.resize(kept);
         for (size_t i = 0; i + 1 < C.size(); ++i) {
             const f64 a = C[i];
             const f64 b = C[i + 1];
@@ -1723,6 +1771,7 @@ bool arrangement(const std::vector<OutlinePath>& paths,
             if (L == R) continue;
             u32 u = vertex(add2(e.a, mul2(e.d, a)));
             u32 v = vertex(add2(e.a, mul2(e.d, b)));
+            if (u == UINT32_MAX || v == UINT32_MAX) return memoryError();
             if (u == v) continue;
             if (!L) std::swap(u, v);
             const std::pair<u32, u32> key{std::min(u, v), std::max(u, v)};
@@ -1734,19 +1783,24 @@ bool arrangement(const std::vector<OutlinePath>& paths,
                 }
                 continue;
             }
+            constexpr u64 outputBytes = sizeof(decltype(unique)::value_type) + 4 * sizeof(void*) +
+                                        sizeof(Vec2d) + sizeof(OutlineTrace) + sizeof(i32) + sizeof(u8);
+            if (segments.size() > INT32_MAX || !heap.grow(segments, u64(segments.size()) + 1) ||
+                !heap.take(outputBytes + 2 * (u64(e.trace.id.size()) + e.trace.kind.size() + e.trace.source.size())))
+                return memoryError();
             unique.emplace(key, static_cast<u32>(segments.size()));
             segments.push_back({u, v, edgeTrace(e.trace, L ? a : b, L ? b : a)});
         }
     }
 
-    std::vector<std::vector<u32>> outgoing(P.size());
+    std::vector<u32> offsets, outgoing;
+    if (!buildIncidentRows<1>(offsets, outgoing, static_cast<u32>(P.size()), segments.size(),
+                              [&](u32 i, u32) { return segments[i].a; }, [](u32 i, u32) { return i; }, heap))
+        return memoryError();
     std::vector<u32> incoming(P.size(), 0u);
-    for (u32 i = 0; i < segments.size(); ++i) {
-        outgoing[segments[i].a].push_back(i);
-        incoming[segments[i].b]++;
-    }
+    for (const auto& s : segments) ++incoming[s.b];
     for (size_t i = 0; i < P.size(); ++i) {
-        if (outgoing[i].size() != incoming[i]) {
+        if (offsets[i + 1] - offsets[i] != incoming[i]) {
             if (outError) *outError = "Outline: numerical gap in planar arrangement";
             return false;
         }
@@ -1759,7 +1813,9 @@ bool arrangement(const std::vector<OutlinePath>& paths,
         const f64 back = std::atan2(a.y - b.y, a.x - b.x);
         f64 best = std::numeric_limits<f64>::infinity();
         i32 jj = -1;
-        for (u32 j : outgoing[segments[i].b]) {
+        const u32 v = segments[i].b;
+        for (u32 k = offsets[v]; k < offsets[v + 1]; ++k) {
+            const u32 j = outgoing[k];
             const Vec2d c = P[segments[j].b];
             f64 turn = std::fmod(back - std::atan2(c.y - b.y, c.x - b.x) + kTau, kTau);
             if (turn < 0.0) turn += kTau;
@@ -1774,8 +1830,7 @@ bool arrangement(const std::vector<OutlinePath>& paths,
     std::vector<u8> seen(segments.size(), 0u);
     for (size_t seed = 0; seed < segments.size(); ++seed) {
         if (seen[seed]) continue;
-        std::vector<Vec2d> p;
-        std::vector<OutlineTrace> traces;
+        OutlinePath loop;
         i32 i = static_cast<i32>(seed);
         do {
             if (i < 0 || seen[static_cast<size_t>(i)]) {
@@ -1783,12 +1838,12 @@ bool arrangement(const std::vector<OutlinePath>& paths,
                 return false;
             }
             seen[static_cast<size_t>(i)] = 1u;
-            const auto& e = segments[static_cast<size_t>(i)];
-            p.push_back(P[e.a]);
-            traces.push_back(e.trace);
+            auto& e = segments[static_cast<size_t>(i)];
+            loop.p.push_back(P[e.a]);
+            loop.traces.push_back(std::move(e.trace));
             i = next[static_cast<size_t>(i)];
         } while (i != static_cast<i32>(seed));
-        emitSimpleLoop(p, traces, eps, outLoops);
+        emitSimpleLoops(std::move(loop), eps, outLoops);
     }
 
     stats.inputEdges += static_cast<u64>(edges.size());
@@ -1862,6 +1917,7 @@ bool prepareOutline(const std::vector<OutlineInputPath>& inputPaths,
     outPrepared.tol = std::max(2e-8, std::min(1e-4, effFit / scale));
     outPrepared.sampleTolerance = outPrepared.tol * 0.2;
 
+    ExpansionBudget sampleHeap{ExpansionBudget::remainingBytes()};
     std::vector<OutlinePath> closedPolys;
     outPrepared.polylines.reserve(outPrepared.paths.size());
     for (const auto& path : outPrepared.paths) {
@@ -1869,7 +1925,15 @@ bool prepareOutline(const std::vector<OutlineInputPath>& inputPaths,
         poly.closed = path.closed;
         for (const auto& c : path.curves) {
             std::vector<FlattenedPoint2D> ss;
-            if (!flattenCubic2D(c.cp, outPrepared.sampleTolerance, ss, outError)) return false;
+            if (!flatten(c.cp, outPrepared.sampleTolerance, ss, outError, sampleHeap)) return false;
+            const u64 samples = ss.size() - 1;
+            const u64 retained = c.id.size() + (path.closed ? sizeof(Vec2d) + sizeof(OutlineTrace) + c.id.size() : 0);
+            if ((retained && samples > sampleHeap.remaining / retained) || !sampleHeap.take(samples * retained) ||
+                !sampleHeap.grow(poly.p, u64(poly.p.size()) + samples + !path.closed) ||
+                !sampleHeap.grow(poly.traces, u64(poly.traces.size()) + samples)) {
+                if (outError) *outError = "Outline: polyline samples exceed available storage";
+                return false;
+            }
             for (size_t j = 0; j + 1 < ss.size(); ++j) {
                 poly.p.push_back(ss[j].p);
                 OutlineTrace tr;

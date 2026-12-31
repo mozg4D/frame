@@ -10,7 +10,19 @@
 #include <string>
 #include <vector>
 
+namespace frame::gpu { struct WindowInputState; }
+
 namespace frame::ui {
+
+// Indexed actions compare both fields on release. Their item number is
+// independent of the command id, including when the list grows or scrolls.
+struct UiAction {
+    u32 id;
+    u32 index;
+    constexpr UiAction(u32 command = 0, u32 item = 0) : id(command), index(item) {}
+    constexpr bool operator==(const UiAction&) const = default;
+    constexpr explicit operator bool() const { return id != 0; }
+};
 
 struct BoxStyle : LayoutStyle {
     u32     bgColor          = 0;
@@ -50,32 +62,26 @@ public:
     void beginLayout(UiRenderer& renderer,
                      u32 viewportWidthPx,
                      u32 viewportHeightPx,
-                     f32 effectiveScale,
-                     f32 mouseXPx,
-                     f32 mouseYPx,
-                     bool mouseClicked,
-                     bool mouseJustPressed = false,
-                     bool mouseDoubleClicked = false,
-                     bool mouseRightClicked = false);
+                     f32 effectiveScale);
 
     // Push/Pop Flexbox container; returns node index for post-layout rect/hover queries.
-    u32 beginBox(const BoxStyle& style, u32 actionId = 0);
+    u32 beginBox(const BoxStyle& style, UiAction actionId = 0);
     void endBox();
 
     // Leaf label measured via Frame glyph atlas at exact physical pixel size
     void addText(std::string text, FontKind font, f32 fontSizeDip, u32 colorRgba8);
 
     // Compact HTML Frame attribute/text button helper
-    u32 addButton(std::string label, u32 actionId, bool active = false, f32 fontSizeDip = 14.0f, f32 padXDip = 5.0f, f32 padYDip = 2.0f);
+    u32 addButton(std::string label, UiAction actionId, bool active = false, f32 fontSizeDip = 14.0f, f32 padXDip = 5.0f, f32 padYDip = 2.0f);
 
     // Exact HTML .tbtn / .tabbtn / .obj-lib-item crisp SVG icon button
-    u32 addIconButton(IconId icon, u32 actionId, bool active = false,
+    u32 addIconButton(IconId icon, UiAction actionId, bool active = false,
                       f32 widthDip = 32.0f, f32 heightDip = 32.0f,
                       f32 radiusDip = 6.0f, f32 opacity = 1.0f,
                       bool showActiveBox = true, bool cornerTriangle = false);
 
     // Solves Frame CSS Flexbox layout, performs hit-testing, and emits batched GPU quads.
-    void endLayoutAndEmit();
+    void endLayoutAndEmit(const gpu::WindowInputState& input);
     void field(std::string_view text, u32 color, FieldState* state = nullptr) {
         auto& node=nodes_[stack_.back()];
         node.field=state;
@@ -84,11 +90,13 @@ public:
         node.text=text;
     }
 
-    u32   clickedAction() const { return clickedAction_; }
-    u32   pressedAction() const { return pressedAction_; }
-    u32   doubleClickedAction() const { return doubleClickedAction_; }
-    u32   rightClickedAction() const { return rightClickedAction_; }
-    u32   hoveredAction() const { return hoveredAction_; }
+    UiAction clickedAction() const { return clickedAction_; }
+    UiAction pressedAction() const { return pressedAction_; }
+    UiAction doubleClickedAction() const { return doubleClickedAction_; }
+    UiAction rightClickedAction() const { return rightClickedAction_; }
+    UiAction hoveredAction() const { return hoveredAction_; }
+    bool  doubleClickedEmpty() const { return doubleClickedEmpty_; }
+    bool  rightClickedEmpty() const { return rightClickedEmpty_; }
     bool  wantsMouse() const { return mouseOverUi_; }
     bool  blocksViewportAt(f32 x, f32 y) const;
     f32   scale() const { return scale_; }
@@ -99,7 +107,7 @@ public:
 private:
     struct Node {
         BoxStyle  style{};
-        u32       actionId = 0;
+        UiAction actionId = 0;
         bool      isText   = false;
         bool      isField  = false;
         FieldState* field = nullptr;
@@ -125,16 +133,16 @@ private:
     f32  scale_         = 1.0f;
     f32  mouseX_        = -1.0f;
     f32  mouseY_        = -1.0f;
-    bool mouseClicked_  = false;
-    bool mousePressed_  = false;
-    bool mouseDblClick_ = false;
-    bool mouseRClick_   = false;
-
-    u32  clickedAction_       = 0;
-    u32  pressedAction_       = 0;
-    u32  doubleClickedAction_ = 0;
-    u32  rightClickedAction_  = 0;
-    u32  hoveredAction_       = 0;
+    UiAction armedAction_         = 0;
+    UiAction clickedAction_       = 0;
+    UiAction pressedAction_       = 0;
+    UiAction doubleClickedAction_ = 0;
+    UiAction rightClickedAction_  = 0;
+    UiAction hoveredAction_       = 0;
+    enum class Button { None, Left, Right };
+    Button armed_             = Button::None;
+    bool rightClickedEmpty_   = false;
+    bool doubleClickedEmpty_  = false;
     bool mouseOverUi_         = false;
 };
 

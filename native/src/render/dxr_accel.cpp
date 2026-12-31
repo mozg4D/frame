@@ -1,4 +1,5 @@
 #include "render/dxr_accel.hpp"
+#include "render/shader_source.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -50,14 +51,7 @@ void DxrAccelManager::ensurePipelines() {
     if (psoReady_.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lock(psoMutex_);
     if (psoReady_.load(std::memory_order_relaxed) || !ctx_) return;
-    auto* dev     = ctx_->device();
-    auto* rootSig = ctx_->globalRootSignature();
-    auto bytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "dxr_tlas_build.dxil");
-    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-    desc.pRootSignature = rootSig;
-    desc.CS             = {bytes.data(), bytes.size()};
-    DX_CHECK(dev->CreateComputePipelineState(&desc, IID_PPV_ARGS(&psoBuildTlasInstances_)));
-    psoBuildTlasInstances_->SetName(L"PsoBuildTlasInstances");
+    psoBuildTlasInstances_ = makeComputePso(*ctx_, shaderDir_ / "dxr_tlas_build.dxil", L"PsoBuildTlasInstances");
     psoReady_.store(true, std::memory_order_release);
 }
 

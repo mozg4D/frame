@@ -6,23 +6,23 @@
 #include "geometry/spline_patch.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
+namespace frame::surface_recognition { struct SurfaceCheck; }
+
 namespace frame::surface_builder {
 
-constexpr u32 kPatchProbeCount = 9u;
-constexpr u32 kPatchProbeWords = kPatchProbeCount * 3u;
+constexpr bool supportedSideCount(std::size_t n) { return n >= 2 && n <= 5; }
 
 struct CubicEdge {
     std::array<Vec3d, 4> cp{};
-    std::vector<std::array<Vec3d, 4>> pieces;
-    std::vector<f64> knots;
 };
 
 struct ArcMapEntry {
@@ -31,8 +31,6 @@ struct ArcMapEntry {
 };
 
 struct SurfacePatchOptions {
-    std::vector<std::vector<ArcMapEntry>> arcMaps;
-    bool interactive = false;
     bool fastPatch = false; // Match the 16-step compute ribbon tables.
 };
 
@@ -105,16 +103,12 @@ struct PentRibbonData {
 
 struct SurfacePatch {
     u32 n = 0u;
-    bool interactive = false;
     bool fastPatch = false;
-    std::vector<CubicEdge> rawEdges;
     std::vector<CubicEdge> edges;
-    std::vector<Vec2d> domain;
     bool quadTranslation = false;
     bool hasQuadRuled = false;
     u32 quadRuledBase = 0u;
     std::array<f64, 4> quadRuledW{0.0, 0.0, 1.0, 1.0};
-    bool hasArcMaps = false;
     std::vector<std::vector<ArcMapEntry>> arcMaps;
     std::vector<PatchSideData> sides;
 
@@ -142,12 +136,7 @@ struct SurfacePatch {
 
     void evaluateInto(f64 u, f64 v, f64 out3[3]) const;
     Vec3d evaluate(f64 u, f64 v) const;
-    void differential(f64 u, f64 v, Vec3d& outP, Vec3d& outDu, Vec3d& outDv) const;
-    void boundaryTransverseInto(u32 k, f64 nativeT, f64 out3[3]) const;
-    Vec3d boundaryTransverse(u32 k, f64 nativeT) const;
-    bool enclosure(Vec3d& outMin, Vec3d& outMax) const;
 
-    // Internal ribbon helpers (used by evaluateInto & enclosure)
     f64 mapArcToBez(u32 k, f64 u) const;
     void quadRibbonInto(u32 sideA, u32 sideB, bool flipAxis, f64 p, f64 rib[12]) const;
     f64 triRibbonInto(u32 k, f64 sArc, f64 rib[12]) const;
@@ -155,67 +144,28 @@ struct SurfacePatch {
     void pentRibbonInto(u32 k, f64 sArc, f64 rib[12]) const;
 };
 
-// Exact cubic helpers matching SurfacePatch static utilities.
 Vec3d cubicEdgePoint(const CubicEdge& c, f64 t);
-Vec3d cubicEdgeDeriv(const CubicEdge& c, f64 t);
-Vec3d cubicEdgeTangent(const CubicEdge& c, f64 t);
-CubicEdge normalizeCubicEdge(const CubicEdge& c);
-CubicEdge reverseCubicEdge(const CubicEdge& c);
 
-struct CellBoundarySampleInput {
+struct EdgeSamplePoint {
     f64 t = 0.0;
-    Vec3d position{};
-    bool hasTangent = false;
-    Vec3d exactTangent{};
-    bool hasKey = false;
-    std::string key;
-    u32 index = 0u;
-    bool stationary = false;
+    Vec3d p{};
     bool precisionLimited = false;
 };
 
 struct SurfaceCellBuildInput {
     std::vector<CubicEdge> edges;
-    bool hasSamples = false;
-    std::vector<std::vector<CellBoundarySampleInput>> samples;
+    std::vector<std::span<const EdgeSamplePoint>> samples;
     i32 angleMax = 8;
-    i32 probes = 64;
-    u32 maxVertices = 250000u;
-    u8 axis = 0u; // 0 = auto, 1 = u, 2 = v
-    bool fastPaths = true;
-    bool preview = false;
-};
-
-struct PreparedSideSample {
-    f64 t = 0.0;
-    f64 bezierT = 0.0;
-    Vec3d p{};
-    Vec3d exactTangent{};
-    f64 s = 0.0;
-    bool hasKey = false;
-    std::string key;
 };
 
 struct SurfaceCellBuildOutput {
-    u32 n = 0u;
     std::vector<f64> positions; // 3 * V
     std::vector<f64> uv;        // 2 * V
     std::vector<u32> indices;   // 3 * T
     u32 boundaryCount = 0u;
-    std::vector<u8> boundaryKeyPresent;
-    std::vector<std::string> boundaryKeys;
-    std::vector<std::vector<u32>> sideIndices;
-    std::vector<std::vector<PreparedSideSample>> preparedSides;
-    std::vector<Vec2d> domain;
-    f64 area = 0.0;
-    bool flat = false;
-    bool limited = false;
-    i32 angleMax = 8;
-    i32 probeBudget = 64;
     std::string algorithm;
     std::string method;
     std::string parameterization;
-    SurfacePatch patch;
 };
 
 bool buildSurfaceCell(const SurfaceCellBuildInput& input,
@@ -247,43 +197,10 @@ struct OrientSurfaceReport {
     u32 components = 0u;
 };
 
-bool orientSurfaceF64(const f64* positions,
-                      u32 vertCount,
-                      u32* indices,
-                      u32 triCount,
-                      bool closed,
-                      OrientSurfaceReport& outReport,
-                      u8* outFlips = nullptr,
-                      const i32* faceGroups = nullptr,
-                      std::string* outError = nullptr);
-
-bool orientSurfaceF32(const f32* positions,
-                      u32 vertCount,
-                      u32* indices,
-                      u32 triCount,
-                      bool closed,
-                      OrientSurfaceReport& outReport,
-                      u8* outFlips = nullptr,
-                      const i32* faceGroups = nullptr,
-                      std::string* outError = nullptr);
-
-// Edge sample overrides (indexed by segment index in cage.segments).
-struct EdgeSamplePoint {
-    f64 t = 0.0;
-    Vec3d p{};
-    Vec3d tangent{};
-    u32 index = 0u;
-    bool stationary = false;
-    bool precisionLimited = false;
-};
-
 struct BuildSplineCellOptions {
     i32 angle = 10;
-    bool preview = false;
     // Optional pre-sampled edges keyed by segment index in cage.segments.
     const std::unordered_map<u32, std::vector<EdgeSamplePoint>>* edgeSamples = nullptr;
-    // Optional set of segment indices for which 9-probe cross tangents should be evaluated.
-    const std::unordered_set<u32>* wantedCreaseEdges = nullptr;
 };
 
 struct SplineCellReport {
@@ -315,13 +232,7 @@ struct BuiltSplineCell {
     std::vector<u32> indices;   // 3 * T
     // Canonical boundary key -> local vertex index pairs (in insertion order).
     std::vector<std::pair<std::string, u32>> boundary;
-    // Per wanted crease edge (segment index) -> (sampleCount - 1) * 27 f64 values.
-    std::unordered_map<u32, std::vector<f64>> crossTangents;
     SplineCellReport report;
-    bool hasEnclosure = false;
-    Vec3d enclosureMin{};
-    Vec3d enclosureMax{};
-    bool folded = false;
 };
 
 bool buildSplineCell(const SplineCageData& cage,
@@ -347,6 +258,7 @@ bool buildSplineSurfaceFull(const SplineCageData& cage,
                             const cage_resolver::ResolveResult* preResolved,
                             const std::unordered_map<u32, std::vector<EdgeSamplePoint>>* edgeSamples,
                             BuiltSplineSurface& out,
-                            std::string* outError = nullptr);
+                            std::string* outError = nullptr,
+                            const surface_recognition::SurfaceCheck* preflight = nullptr);
 
 } // namespace frame::surface_builder

@@ -3,11 +3,173 @@
 #include "editor/replica_graph.hpp"
 #include "editor/selection.hpp"
 #include "geometry/spline_sampling.hpp"
+#include <bit>
 #include <cstring>
 
 namespace frame {
 
 using namespace store_detail;
+
+namespace {
+struct SurfaceKey {
+    f64 x, y, z;
+    bool operator==(const SurfaceKey&) const = default;
+};
+struct SurfaceKeyHash {
+    size_t operator()(SurfaceKey p) const noexcept {
+        const auto word = [](f64 x) { return std::bit_cast<u64>(x == 0.0 ? 0.0 : x); };
+        return static_cast<size_t>(detail::mixGuidBits(word(p.x)) ^
+                                   detail::mixGuidBits(word(p.y) + 0x9e3779b97f4a7c15ULL) ^
+                                   detail::mixGuidBits(word(p.z) + 0x517cc1b727220a95ULL));
+    }
+};
+
+constexpr u64 occurrenceBytes = sizeof(EvaluatedOccurrence) + sizeof(GpuInstanceData);
+constexpr u64 sampledPlacementBytes = sizeof(Mat4d) + occurrenceBytes;
+constexpr auto placementError = "Cloner placements exceed available memory or 32-bit viewport IDs";
+
+bool fitsPlacements(u64 count, u64 bytes = occurrenceBytes) {
+    return count <= UINT32_MAX && count <= ExpansionBudget::remainingBytes() / bytes;
+}
+
+// Continue the area-weighted stream while candidates fit. On a rejection,
+// search uncovered surface directly rather than guessing a number of retries.
+bool sampleSurfacePoisson(std::span<const SurfaceSampleSource> sources, std::span<const Mat4d> toGenerator,
+                          f64 radius, u32 wanted, u32 seed, ExpansionBudget& budget, auto&& emit) {
+    if (!(radius > 0.0) || !std::isfinite(radius)) return false;
+    struct Center { Vec3d at; u32 next, clippedBy = kInvalidU32; bool queued = false; };
+    std::vector<Center> points;
+    std::unordered_map<SurfaceKey, u32, SurfaceKeyHash> grid;
+    const auto key = [radius](Vec3d p) {
+        return SurfaceKey{std::floor(p.x / radius), std::floor(p.y / radius), std::floor(p.z / radius)};
+    };
+    const auto covers = [radius](Vec3d p, Vec3d q) {
+        const Vec3d d = p - q;
+        return std::abs(d.x) < radius && std::abs(d.y) < radius && std::abs(d.z) < radius &&
+               std::hypot(d.x, d.y, d.z) < radius;
+    };
+    const auto blocker = [&](Vec3d p) {
+        const SurfaceKey cell = key(p);
+        for (int z = -1; z <= 1; ++z) for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+            const auto it = grid.find({cell.x + x, cell.y + y, cell.z + z});
+            if (it == grid.end()) continue;
+            for (u32 j = it->second; j != kInvalidU32; j = points[j].next)
+                if (covers(p, points[j].at)) return j;
+        }
+        return kInvalidU32;
+    };
+    const auto accept = [&](u32 source, Vec3d local, Vec3d p, Vec3d normal) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+        const u32 id = static_cast<u32>(points.size());
+        if (!budget.grow(points, u64(id) + 1u) ||
+            !budget.take(occurrenceBytes + sizeof(std::pair<const SurfaceKey, u32>) + 4 * sizeof(void*)) ||
+            !emit(source, local, normal)) return false;
+        auto head = grid.try_emplace(key(p), kInvalidU32).first;
+        points.push_back({p, head->second});
+        head->second = id;
+        return true;
+    };
+    const auto randomFill = [&]() {
+        while (points.size() < wanted) {
+            f64 sample[6];
+            u32 source;
+            if (!sampleSurfacePointsLcgRange(sources, 0, 1, 1, seed, sample, &source)) return false;
+            const Vec3d v{sample[0], sample[1], sample[2]};
+            const Vec3d p = toGenerator[source].transformPoint(v);
+            if (blocker(p) != kInvalidU32) break;
+            if (!accept(source, v, p, {sample[3], sample[4], sample[5]})) return false;
+        }
+        return true;
+    };
+    if (!randomFill()) return false;
+
+    // Clip a triangle to the Voronoi cells of the covering points encountered
+    // on it. A convex polygon whose corners all lie in one open ball is covered.
+    // Each bisector visits a distinct blocker, queued once per triangle. Every
+    // point stays in at least its nearest queued center's cell, so exhausting
+    // the queue certifies coverage without a recursive subdivision grid.
+    std::vector<u32> queue;
+    std::vector<Vec3d> cell, clipped;
+    if (points.size() < wanted && !budget.reserve(cell, 3)) return false;
+    for (u32 source = 0; source < sources.size() && points.size() < wanted; ++source) {
+        const auto& mesh = sources[source];
+        const auto& toGen = toGenerator[source];
+        for (u32 t = 0; t < mesh.triangleCount && points.size() < wanted; ++t) {
+            const auto vertex = [&](size_t k) {
+                const auto* v = mesh.positions + size_t(mesh.indices[size_t(t) * 3 + k]) * 3;
+                return Vec3d{v[0], v[1], v[2]};
+            };
+            const Vec3d a = vertex(0), b = vertex(1), c = vertex(2);
+            const Vec3d n = cross(b - a, c - a);
+            const f64 lengthN = length(n);
+            if (!(lengthN > 0.0)) continue;
+            const Vec3d normal = n * (1.0 / lengthN);
+            const Vec3d middle = (a + b + c) * (1.0 / 3.0);
+            const auto cover = [&](Vec3d v, Vec3d p, u32& owner) {
+                owner = blocker(p);
+                if (owner == kInvalidU32) {
+                    // Prefer a point inside the face when it also covers the witness.
+                    const f64 distance = length(toGen.transformPoint(middle) - p);
+                    const auto q = v + (middle - v) * (distance > radius * 0.5 ? radius * 0.5 / distance : 1.0);
+                    const auto gp = toGen.transformPoint(q);
+                    const bool interior = covers(gp, p) && blocker(gp) == kInvalidU32;
+                    owner = static_cast<u32>(points.size());
+                    if (!accept(source, interior ? q : v, interior ? gp : p, normal) || !randomFill()) return false;
+                }
+                if (!points[owner].queued) {
+                    if (!budget.grow(queue, queue.size() + 1)) return false;
+                    queue.push_back(owner);
+                    points[owner].queued = true;
+                }
+                return true;
+            };
+            u32 first;
+            if (!cover(a, toGen.transformPoint(a), first)) return false;
+            for (size_t j = 0; j < queue.size() && points.size() < wanted; ++j) {
+                const u32 id = queue[j];
+                const Vec3d center = points[id].at;
+                cell.assign({a, b, c});
+                for (size_t i = 0; i < cell.size();) {
+                    const Vec3d v = cell[i++];
+                    const Vec3d p = toGen.transformPoint(v);
+                    if (covers(p, center)) continue;
+                    u32 other;
+                    if (!cover(v, p, other)) return false;
+                    if (points.size() == wanted) return true;
+                    if (points[other].clippedBy == id) continue; // rounded point on an existing bisector
+                    points[other].clippedBy = id;
+                    const Vec3d delta = points[other].at - center;
+                    const f64 scale = std::max({std::abs(delta.x), std::abs(delta.y), std::abs(delta.z)});
+                    const Vec3d axis{delta.x / scale, delta.y / scale, delta.z / scale};
+                    const auto side = [&](Vec3d local) {
+                        return dot(toGen.transformPoint(local) - center - delta * 0.5, axis);
+                    };
+                    clipped.clear();
+                    if (!budget.grow(clipped, cell.size() * 2)) return false;
+                    Vec3d prev = cell.back();
+                    f64 from = side(prev);
+                    for (Vec3d cur : cell) {
+                        const f64 to = side(cur);
+                        if ((from < 0 && to > 0) || (from > 0 && to < 0))
+                            clipped.push_back(prev + (cur - prev) * (from / (from - to)));
+                        if (to <= 0) clipped.push_back(cur);
+                        prev = cur;
+                        from = to;
+                    }
+                    cell.swap(clipped);
+                    i = 0;
+                }
+            }
+            for (u32 id : queue) {
+                points[id].queued = false;
+                points[id].clippedBy = kInvalidU32;
+            }
+            queue.clear();
+        }
+    }
+    return true;
+}
+} // namespace
 
 bool SceneStore::applyInstanceLocalization(const HistoryLocalizeOp& op, bool undo) {
     const auto owner = findByGuid(op.owner);
@@ -107,11 +269,15 @@ bool InstanceParams::applySource(const Guid128* object, const std::string* file)
 // LCA-Cancelling Relative Frames (PWA `objectRelativeFrame` parity)
 // =============================================================================
 
+u32 SceneStore::transformParentSlot(u32 slot) const {
+    const u32 p = parentSlots_[slot];
+    return p < count() && kinds_[p] == EntityKind::Cloner ? kInvalidU32 : p;
+}
+
 EntityId SceneStore::transformParentOf(EntityId id) const {
     if (!isAlive(id)) return EntityId::invalid();
-    const u32 ps = parentSlots_[handles_.toDense(id)];
-    if (ps == kInvalidU32 || kinds_[ps] == EntityKind::Cloner) return EntityId::invalid();
-    return entityIds_[ps];
+    const u32 p = transformParentSlot(toDense(id));
+    return p < count() ? entityIds_[p] : EntityId::invalid();
 }
 
 void SceneStore::ensureConstrainedPoseCache() const {
@@ -137,72 +303,35 @@ void SceneStore::ensureConstrainedPoseCache() const {
     constrainedPoseVisRev_    = visibilityRevision_;
 }
 
-bool SceneStore::isPoseConstrained(EntityId id) const {
-    if (!isAlive(id)) return false;
+std::optional<SceneFrame> SceneStore::objectRelativeFrame(EntityId source, EntityId target,
+                                                          std::span<const u32> profilePath) const {
+    if (!isAlive(source) || (target.isValid() && !isAlive(target))) return std::nullopt;
     ensureConstrainedPoseCache();
-    const u32 slot = handles_.toDense(id);
-    return slot < constrainedPoseCache_.size() && constrainedPoseCache_[slot] != 0u;
-}
-
-Mat4d SceneStore::objectRelativeFrame(EntityId source, EntityId target, bool inMm) const {
-    if (source == target) return Mat4d::identity();
-    ensureConstrainedPoseCache();
-    const u32 n = count();
-    // Collect only the two ancestor chains (O(depth)) into compact portable replica::SceneNodes.
-    std::vector<u32> chainSlots;
-    chainSlots.reserve(16u);
-    auto appendChain = [&](EntityId start) {
-        EntityId cur = start;
-        u32 guard = 0u;
-        while (cur.isValid() && isAlive(cur) && guard++ < n + 2u) {
-            const u32 s = handles_.toDense(cur);
-            if (std::find(chainSlots.begin(), chainSlots.end(), s) != chainSlots.end()) break;
-            chainSlots.push_back(s);
-            cur = transformParentOf(cur);
-        }
+    const auto parent = [&](u32 slot) { return transformParentSlot(slot); };
+    const auto local = [&](u32 slot, bool& constrained) {
+        constrained = constrainedPoseCache_[slot] != 0;
+        return localTransforms_[slot].millimetres();
     };
-    appendChain(source);
-    appendChain(target);
-
-    auto localIndex = [&](u32 denseSlot) noexcept -> u32 {
-        for (u32 i = 0u; i < static_cast<u32>(chainSlots.size()); ++i) {
-            if (chainSlots[i] == denseSlot) return i;
-        }
-        return editor::replica::kNone;
+    const auto relative = [&](u32 from, u32 to, Mat4d& out) {
+        const auto worlds = [&](Mat4d& a, Mat4d& b) {
+            a = worldTransforms_[from].millimetres();
+            b = to == kInvalidU32 ? Mat4d::identity() : worldTransforms_[to].millimetres();
+            return true;
+        };
+        return editor::replica::solveRelativeFrame(count(), from, to, out, parent, local, worlds);
     };
-
-    std::vector<editor::replica::SceneNode> nodes(chainSlots.size());
-    for (u32 i = 0u; i < static_cast<u32>(chainSlots.size()); ++i) {
-        const u32 s = chainSlots[i];
-        auto& rn = nodes[i];
-        const u32 ps = parentSlots_[s];
-        rn.parent = (ps < n && kinds_[ps] != EntityKind::Cloner) ? localIndex(ps) : editor::replica::kNone;
-        rn.kind   = (kinds_[s] == EntityKind::Camera) ? editor::replica::NodeKind::Camera
-                  : (kinds_[s] == EntityKind::Cloner) ? editor::replica::NodeKind::Cloner
-                                                      : editor::replica::NodeKind::Other;
-        if (s < constrainedPoseCache_.size() && constrainedPoseCache_[s] != 0u) {
-            rn.flags |= editor::replica::kConstrainedPose;
-        }
-        rn.localMm = localTransforms_[s].packedMm();
-        rn.worldMm = worldTransforms_[s].packedMm();
-    }
-    const u32 srcIdx = (source.isValid() && isAlive(source)) ? localIndex(handles_.toDense(source)) : editor::replica::kNone;
-    const u32 tgtIdx = (target.isValid() && isAlive(target)) ? localIndex(handles_.toDense(target)) : editor::replica::kNone;
-
-    Mat4d relMm = Mat4d::identity();
-    if (!editor::replica::objectRelativeFrame(nodes, srcIdx, tgtIdx, relMm)) {
-        const Mat4d srcW = (source.isValid() && isAlive(source)) ? worldTransforms_[handles_.toDense(source)].millimetres() : Mat4d::identity();
-        const Mat4d tgtW = (target.isValid() && isAlive(target)) ? worldTransforms_[handles_.toDense(target)].millimetres() : Mat4d::identity();
-        Mat4d invTgt = Mat4d::identity();
-        if (Mat4d::tryInverseAffine(tgtW, invTgt)) relMm = Mat4d::mulAffine(invTgt, srcW);
-        else relMm = srcW;
-    }
-    if (!inMm) {
-        relMm.m[12] *= 0.001;
-        relMm.m[13] *= 0.001;
-        relMm.m[14] *= 0.001;
-    }
-    return relMm;
+    const auto link = [&](size_t i, u32& ref, Mat4d& pivot) {
+        if (profilePath[i] >= count()) return false;
+        if (kinds_[profilePath[i]] != EntityKind::Instance) return true;
+        if (i + 1 == profilePath.size() || profilePath[i + 1] >= count()) return false;
+        ref = profilePath[i + 1];
+        pivot = localPivots_[ref].millimetres();
+        return true;
+    };
+    Mat4d out;
+    const u32 to = target.isValid() ? toDense(target) : kInvalidU32;
+    if (!editor::replica::solveInstanceFrames(toDense(source), to, profilePath, out, relative, link)) return std::nullopt;
+    return SceneFrame::fromMm(out);
 }
 
 // =============================================================================
@@ -241,15 +370,22 @@ void SceneStore::collectSubtreeMeshes(EntityId root,
              k == EntityKind::ParamSolid || k == EntityKind::Plant || k == EntityKind::SplinePatch ||
              k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep ||
              k == EntityKind::Boolean || k == EntityKind::Unite || k == EntityKind::Spline);
-        if (isRenderableSolid && meshIndices_[slot] != kInvalidU32) {
+        const bool leaf = isRenderableSolid && meshIndices_[slot] != kInvalidU32;
+        const bool generator = k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner;
+        std::optional<SceneFrame> placement;
+        if (relativeTo.isValid() && (leaf || generator)) {
+            placement = objectRelativeFrame(root, relativeTo);
+            if (!placement) {
+                if (path) path->fail("Invalid relative occurrence frame");
+                return;
+            }
+        }
+        if (leaf) {
             EvaluatedOccurrence occ{};
             occ.ownerId              = ownerOverride.isValid() ? ownerOverride : root;
             occ.sourceId             = root;
             occ.symmetrySourceId     = fromSymmetry ? root : EntityId::invalid();
-            const Mat4d leafFrame    = placedEntityWorld(root,
-                                           relativeTo.isValid()
-                                               ? objectRelativeFrame(root, relativeTo)
-                                               : worldTransforms_[slot].metres());
+            const Mat4d leafFrame = placedEntityWorld(root, (placement ? *placement : worldTransforms_[slot]).metres());
             occ.world                = Mat4d::mulAffine(transformPrefix, leafFrame);
             occ.sourceToOccurrence   = fromSymmetry ? symWorld : Mat4d::identity();
             occ.meshIndex            = meshIndices_[slot];
@@ -268,7 +404,7 @@ void SceneStore::collectSubtreeMeshes(EntityId root,
             if (const auto* br = booleanEvalReport(root); br && br->evaluated && br->empty) {
                 continue; // Clean empty Boolean consumes its operand children without leaking them!
             }
-        } else if (k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner) {
+        } else if (generator) {
             std::vector<EvaluatedOccurrence> nested;
             if (!path) {
                 const bool okNested = relativeTo.isValid()
@@ -286,8 +422,8 @@ void SceneStore::collectSubtreeMeshes(EntityId root,
                 }
                 if (!path->ok) return;
             }
-            const Mat4d nestedPrefix = relativeTo.isValid()
-                ? Mat4d::mulAffine(transformPrefix, objectRelativeFrame(root, relativeTo))
+            const Mat4d nestedPrefix = placement
+                ? Mat4d::mulAffine(transformPrefix, placement->metres())
                 : transformPrefix;
             for (auto& no : nested) {
                 no.world = Mat4d::mulAffine(nestedPrefix, no.world);
@@ -516,34 +652,18 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
         const auto* cp = clonerParams(genId);
         if (!cp) return;
         const auto kids = childSlotsOf(gSlot);
-        const auto fits = [&](u64 count, size_t bytes) {
-            if (count > UINT32_MAX || count > SIZE_MAX / bytes) return false;
-            return count * bytes <= ExpansionBudget::available();
-        };
-
         std::vector<Mat4d> cloneLocals;
         u32 cloneCount = 0;
         bool surfaceLocals = false;
-        bool singleMeshSurface = false;
-        bool multiMeshSurface = false;
         bool splinePathMode = false;
         ClonerPathPlan pathPlan;
-        const CanonicalMesh* surfMesh = nullptr;
-        std::vector<f64> surfCumAreas;
-        f64 surfTotalArea = 0.0;
-        Mat4d surfTargetWorld{}, surfInvTargetWorld{}, surfInvClonerWorld{};
-
-        struct MultiSurfRef {
-            const CanonicalMesh* mesh = nullptr;
-            Mat4d world{};
-            Mat4d invWorld{};
-            std::vector<f64> cumAreas;
-            f64 totalNorm = 0.0;
-            f64 largestCof = 0.0;
-            f64 cumWorldArea = 0.0;
+        Mat4d surfInvClonerWorld{};
+        struct SurfaceFrame {
+            Mat4d world, inverse;
+            std::shared_ptr<const std::vector<f64>> areas;
         };
-        std::vector<MultiSurfRef> multiRefs;
-        f64 multiTotalArea = 0.0;
+        std::vector<SurfaceFrame> surfaceFrames;
+        std::vector<SurfaceSampleSource> samples;
 
         if (cp->mode == ClonerMode::Grid || cp->mode == ClonerMode::Linear || cp->mode == ClonerMode::Radial) {
             editor::replica::ClonerSpec cSpec{};
@@ -585,6 +705,11 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
             }
             const u32 tSlot = handles_.toDense(targetId);
             const EntityKind tKind = kinds_[tSlot];
+            const auto targetFrame = objectRelativeFrame(targetId, genId);
+            if (!targetFrame) {
+                path.fail("Invalid Object Cloner target frame");
+                return;
+            }
             const auto surfMeshes = activeSurfaceClonerMeshes();
 
             if (tKind == EntityKind::Spline || tKind == EntityKind::ParamSpline) {
@@ -598,8 +723,7 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                     path.fail("Object Cloner failed to sample spline path");
                     return;
                 }
-                Mat4d toGen = objectRelativeFrame(targetId, genId);
-                for (int j = 12; j < 15; ++j) toGen.m[j] *= 1000.0;
+                const Mat4d toGen = targetFrame->millimetres();
                 const char* err = nullptr;
                 if (!pathPlan.reset(cp->splineStep * 1000.0, cp->splineOffset * 1000.0, cp->splineAlignTangent, 0.001, &err)) {
                     path.fail(err ? err : "Cloner spline Step must be finite and positive and Offset finite", true);
@@ -629,13 +753,13 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
             } else if (!surfMeshes.empty()) {
                 struct TargetMeshRef { u32 meshIdx; Mat4d world; Mat4d toGen; };
                 std::vector<TargetMeshRef> targetRefs;
+                const Mat4d targetToGen = targetFrame->metres();
                 if (meshIndices_[tSlot] < surfMeshes.size() && surfMeshes[meshIndices_[tSlot]].indices.size() >= 3) {
-                    targetRefs.push_back({meshIndices_[tSlot], worldTransforms_[tSlot].metres(), objectRelativeFrame(targetId, genId)});
+                    targetRefs.push_back({meshIndices_[tSlot], worldTransforms_[tSlot].metres(), targetToGen});
                 } else {
                     std::vector<EvaluatedOccurrence> tgtOccs;
                     collectSubtreeMeshes(targetId, Mat4d::identity(), targetId, flags_[tSlot], tgtOccs, &path, false, true, true, targetId);
                     if (!path.ok) return;
-                    const Mat4d targetToGen = objectRelativeFrame(targetId, genId);
                     const Mat4d targetWorld = worldTransforms_[tSlot].metres();
                     for (const auto& o : tgtOccs) {
                         if (o.meshIndex < surfMeshes.size() && surfMeshes[o.meshIndex].indices.size() >= 3) {
@@ -653,138 +777,89 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                 }
                 if (kids.empty()) return;
                 const u32 maxClones = std::max(cp->effectiveRadialOrObjectCount(), 1u);
-                const bool isSingleSurface = (targetRefs.size() == 1u && cp->surfaceDistribution == 0u);
-                if (cp->surfaceDistribution == 3u &&
-                    !fits(maxClones, sizeof(Mat4d) + sizeof(EvaluatedOccurrence) + sizeof(Vec3d))) {
-                    path.fail("Cloner placements exceed available memory or 32-bit viewport IDs", true);
-                    return;
-                }
-                if (cp->surfaceDistribution == 1u) {
-                    // Vertex mode: exact 64-bit integer quantized keys (no 21-bit periodic wrap at 209.7 m)
-                    struct Quant3Key {
-                        i64 x, y, z;
-                        bool operator==(const Quant3Key&) const = default;
-                    };
-                    struct Quant3KeyHash {
-                        size_t operator()(const Quant3Key& k) const noexcept {
-                            auto mix = [](u64 v) -> u64 {
-                                v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
-                                v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
-                                return v ^ (v >> 31);
-                            };
-                            const u64 h = mix(static_cast<u64>(k.x)) ^
-                                          mix(static_cast<u64>(k.y) + 0x9e3779b97f4a7c15ULL) ^
-                                          mix(static_cast<u64>(k.z) + 0x517cc1b727220a95ULL);
-                            return static_cast<size_t>(h);
-                        }
-                    };
-                    std::unordered_set<Quant3Key, Quant3KeyHash> seenV;
+                ExpansionBudget surface{ExpansionBudget::remainingBytes()};
+                if (cp->surfaceDistribution == 1u || cp->surfaceDistribution == 2u) {
+                    // Only coincident occurrences represent the same vertex or edge midpoint.
+                    std::unordered_set<SurfaceKey, SurfaceKeyHash> seen;
                     for (const auto& tr : targetRefs) {
-                        const CanonicalMesh& tm = surfMeshes[tr.meshIdx];
-                        Mat4d invTargetW = Mat4d::identity();
-                        if (!Mat4d::tryInverseAffine(tr.world, invTargetW)) continue;
-                        for (size_t vi = 0; vi < tm.positions.size() && cloneLocals.size() < maxClones; ++vi) {
-                            const Vec3d lp{tm.positions[vi].x, tm.positions[vi].y, tm.positions[vi].z};
-                            const Vec3d p = tr.toGen.transformPoint(lp);
-                            const Quant3Key vk{
-                                static_cast<i64>(std::llround(p.x * 1e4)),
-                                static_cast<i64>(std::llround(p.y * 1e4)),
-                                static_cast<i64>(std::llround(p.z * 1e4))
-                            };
-                            if (!seenV.insert(vk).second) continue;
-                            if (!fits(cloneLocals.size() + 1u, sizeof(Mat4d) + sizeof(EvaluatedOccurrence))) {
-                                path.fail("Cloner placements exceed available memory or 32-bit viewport IDs", true);
-                                return;
-                            }
-                            Vec3d ln{0.0, 1.0, 0.0};
-                            if (vi < tm.normals.size()) {
-                                ln = {tm.normals[vi].x, tm.normals[vi].y, tm.normals[vi].z};
-                                if (length(ln) > 1e-9) ln = normalize(ln);
-                                else ln = {0.0, 1.0, 0.0};
-                            }
-                            cloneLocals.push_back(surfaceSampleToClonerFrame(tr.world, invTargetW, invGenW, lp, ln));
-                        }
-                    }
-                    if (cloneLocals.empty()) {
-                        path.fail("Object Cloner needs a nondegenerate surface");
-                        return;
-                    }
-                } else if (cp->surfaceDistribution == 2u) {
-                    // Edge midpoint mode: exact 64-bit integer quantized keys (no 21-bit periodic wrap at 209.7 m)
-                    struct Quant3Key {
-                        i64 x, y, z;
-                        bool operator==(const Quant3Key&) const = default;
-                    };
-                    struct Quant3KeyHash {
-                        size_t operator()(const Quant3Key& k) const noexcept {
-                            auto mix = [](u64 v) -> u64 {
-                                v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
-                                v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
-                                return v ^ (v >> 31);
-                            };
-                            const u64 h = mix(static_cast<u64>(k.x)) ^
-                                          mix(static_cast<u64>(k.y) + 0x9e3779b97f4a7c15ULL) ^
-                                          mix(static_cast<u64>(k.z) + 0x517cc1b727220a95ULL);
-                            return static_cast<size_t>(h);
-                        }
-                    };
-                    std::unordered_set<Quant3Key, Quant3KeyHash> seenE;
-                    for (const auto& tr : targetRefs) {
-                        const CanonicalMesh& tm = surfMeshes[tr.meshIdx];
-                        Mat4d invTargetW = Mat4d::identity();
-                        if (!Mat4d::tryInverseAffine(tr.world, invTargetW)) continue;
-                        const size_t tc = tm.indices.size() / 3;
-                        for (size_t t = 0; t < tc && cloneLocals.size() < maxClones; ++t) {
-                            const u32 idx[3] = {tm.indices[t * 3 + 0], tm.indices[t * 3 + 1], tm.indices[t * 3 + 2]};
-                            const Vec3d lpts[3] = {
-                                {tm.positions[idx[0]].x, tm.positions[idx[0]].y, tm.positions[idx[0]].z},
-                                {tm.positions[idx[1]].x, tm.positions[idx[1]].y, tm.positions[idx[1]].z},
-                                {tm.positions[idx[2]].x, tm.positions[idx[2]].y, tm.positions[idx[2]].z},
-                            };
-                            Vec3d lfn = cross(lpts[1] - lpts[0], lpts[2] - lpts[0]);
-                            lfn = (length(lfn) > 1e-12) ? normalize(lfn) : Vec3d{0.0, 1.0, 0.0};
-                            for (int e = 0; e < 3 && cloneLocals.size() < maxClones; ++e) {
-                                const Vec3d lmid = (lpts[e] + lpts[(e + 1) % 3]) * 0.5;
-                                const Vec3d mid = tr.toGen.transformPoint(lmid);
-                                const Quant3Key ek{
-                                    static_cast<i64>(std::llround(mid.x * 1e4)),
-                                    static_cast<i64>(std::llround(mid.y * 1e4)),
-                                    static_cast<i64>(std::llround(mid.z * 1e4))
-                                };
-                                if (!seenE.insert(ek).second) continue;
-                                if (!fits(cloneLocals.size() + 1u, sizeof(Mat4d) + sizeof(EvaluatedOccurrence))) {
-                                    path.fail("Cloner placements exceed available memory or 32-bit viewport IDs", true);
+                        const auto& mesh = surfMeshes[tr.meshIdx];
+                        Mat4d inverse;
+                        if (!Mat4d::tryInverseAffine(tr.world, inverse)) continue;
+                        const auto place = [&](Vec3d v, Vec3d n) {
+                            const auto p = tr.toGen.transformPoint(v);
+                            const SurfaceKey key{p.x, p.y, p.z};
+                            if (seen.contains(key)) return true;
+                            if (!surface.take(occurrenceBytes + sizeof(key) + 4 * sizeof(void*)) ||
+                                !surface.grow(cloneLocals, cloneLocals.size() + 1)) return false;
+                            seen.insert(key);
+                            const f64 mag = length(n);
+                            const Vec3d normal = mag > 0.0 ? n * (1.0 / mag) : Vec3d{0.0, 1.0, 0.0};
+                            cloneLocals.push_back(surfaceSampleToClonerFrame(tr.world, inverse, invGenW, v, normal));
+                            return true;
+                        };
+                        const auto vertex = [&](size_t vi) {
+                            const auto& v = mesh.positions[vi];
+                            return Vec3d{v.x, v.y, v.z};
+                        };
+                        if (cp->surfaceDistribution == 1u) {
+                            for (size_t vi = 0; vi < mesh.positions.size() && cloneLocals.size() < maxClones; ++vi) {
+                                Vec3d normal{0.0, 1.0, 0.0};
+                                if (vi < mesh.normals.size()) {
+                                    const auto& n = mesh.normals[vi];
+                                    normal = {n.x, n.y, n.z};
+                                }
+                                if (!place(vertex(vi), normal)) {
+                                    path.fail(placementError, true);
                                     return;
                                 }
-                                cloneLocals.push_back(surfaceSampleToClonerFrame(tr.world, invTargetW, invGenW, lmid, lfn));
+                            }
+                        } else {
+                            for (size_t t = 0; t + 2 < mesh.indices.size() && cloneLocals.size() < maxClones; t += 3) {
+                                const auto* idx = mesh.indices.data() + t;
+                                if (std::max({idx[0], idx[1], idx[2]}) >= mesh.positions.size()) {
+                                    path.fail("Surface sampler index out of bounds");
+                                    return;
+                                }
+                                const Vec3d pts[] = {vertex(idx[0]), vertex(idx[1]), vertex(idx[2])};
+                                const auto normal = cross(pts[1] - pts[0], pts[2] - pts[0]);
+                                for (int e = 0; e < 3 && cloneLocals.size() < maxClones; ++e) {
+                                    if (!place((pts[e] + pts[(e + 1) % 3]) * 0.5, normal)) {
+                                        path.fail(placementError, true);
+                                        return;
+                                    }
+                                }
                             }
                         }
+                        if (cloneLocals.size() == maxClones) break;
                     }
                     if (cloneLocals.empty()) {
                         path.fail("Object Cloner needs a nondegenerate surface");
                         return;
                     }
-                } else if (isSingleSurface) {
-                    // Stream single-mesh Surface Cloner in bounded stack batches using cached cofactor CDF + LCG continuation.
-                    const auto& tr = targetRefs[0];
-                    const CanonicalMesh& tm = surfMeshes[tr.meshIdx];
-                    const u32 vCount = static_cast<u32>(tm.positions.size());
-                    const u32 tCount = static_cast<u32>(tm.indices.size() / 3u);
-                    const auto cof = editor::replica::computeSurfaceCofactorMeasure(tr.world);
-                    if (vCount == 0u || tCount == 0u || !cof.valid || !Mat4d::tryInverseAffine(tr.world, surfInvTargetWorld)) {
-                        path.fail("Object Cloner needs a nondegenerate surface");
+                } else {
+                    const bool poisson = cp->surfaceDistribution == 3u;
+                    const bool autoRadius = poisson && cp->poissonRadius == 0.0;
+                    if (poisson && (!std::isfinite(cp->poissonRadius) || cp->poissonRadius < 0.0)) {
+                        path.fail("Poisson radius must be finite and non-negative");
                         return;
                     }
-                    // Exact content fingerprint over positions + indices catches in-place vertex drags
-                    // and Morph deformations without thrashing on metadata edits (structureRevision_).
-                    auto hashMeshGeom = [](const CanonicalMesh& m) noexcept -> u64 {
+                    if (autoRadius && maxClones > surface.remaining / sampledPlacementBytes) {
+                        path.fail(placementError, true);
+                        return;
+                    }
+                    std::vector<Mat4d> poissonFrames;
+                    if (poisson && !surface.reserve(poissonFrames, targetRefs.size())) {
+                        path.fail(placementError, true);
+                        return;
+                    }
+                    // Geometry edits can change the same mesh in place without a structural revision.
+                    const auto hashMeshGeom = [](const CanonicalMesh& m) noexcept -> u64 {
                         u64 h = 14695981039346656037ULL ^ (static_cast<u64>(m.positions.size()) * 0x9e3779b97f4a7c15ULL);
                         h ^= static_cast<u64>(m.indices.size()) * 0xbf58476d1ce4e5b9ULL;
-                        const u32* pWords = reinterpret_cast<const u32*>(m.positions.data());
-                        const size_t pCount = m.positions.size() * 3u;
-                        for (size_t i = 0u; i < pCount; ++i) {
-                            h ^= pWords[i];
-                            h *= 1099511628211ULL;
+                        for (const auto& p : m.positions) {
+                            h = (h ^ std::bit_cast<u32>(p.x)) * 1099511628211ULL;
+                            h = (h ^ std::bit_cast<u32>(p.y)) * 1099511628211ULL;
+                            h = (h ^ std::bit_cast<u32>(p.z)) * 1099511628211ULL;
                         }
                         for (u32 idx : m.indices) {
                             h ^= idx;
@@ -792,53 +867,9 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                         }
                         return h;
                     };
-                    const u64 geomHash = hashMeshGeom(tm);
-                    auto matchInv = [&](const SurfaceCdfCacheEntry& e) noexcept {
-                        if (e.meshIndex != tr.meshIdx || e.vertexCount != vCount ||
-                            e.indexCount != static_cast<u32>(tm.indices.size()) ||
-                            e.provenanceId != tm.provenanceId || e.geomHash != geomHash) return false;
-                        for (int ci = 0; ci < 6; ++ci) {
-                            if (std::abs(e.invariants6[ci] - cof.invariants6[ci]) > 1e-12) return false;
-                        }
-                        return e.cumAreas.size() == tCount;
-                    };
-                    const SurfaceCdfCacheEntry* hit = nullptr;
-                    for (const auto& e : surfaceCdfCache_) {
-                        if (matchInv(e)) { hit = &e; break; }
-                    }
-                    if (hit) {
-                        surfTotalArea = hit->totalArea;
-                        surfCumAreas  = hit->cumAreas;
-                    } else {
-                        surfCumAreas.resize(tCount);
-                        if (!computeSurfaceSampleAreas(&tm.positions[0].x, vCount, tm.indices.data(), tCount, cof.cols9,
-                                                       surfTotalArea, surfCumAreas.data())) {
-                            path.fail("Object Cloner needs a nondegenerate surface");
-                            return;
-                        }
-                        if (surfaceCdfCache_.size() >= 64u) surfaceCdfCache_.erase(surfaceCdfCache_.begin());
-                        SurfaceCdfCacheEntry entry{};
-                        entry.meshIndex    = tr.meshIdx;
-                        entry.vertexCount  = vCount;
-                        entry.indexCount   = static_cast<u32>(tm.indices.size());
-                        entry.provenanceId = tm.provenanceId;
-                        entry.geomHash     = geomHash;
-                        std::memcpy(entry.invariants6, cof.invariants6, sizeof(entry.invariants6));
-                        entry.totalArea    = surfTotalArea;
-                        entry.cumAreas     = surfCumAreas;
-                        surfaceCdfCache_.push_back(std::move(entry));
-                    }
-                    singleMeshSurface = true;
-                    surfaceLocals = false;
-                    cloneCount = maxClones;
-                    surfMesh = &tm;
-                    surfTargetWorld = tr.world;
-                    surfInvClonerWorld = invGenW;
-                } else if (cp->surfaceDistribution == 0u) {
-                    // Multi-mesh Area-Weighted streaming using shared cofactor measure & 3-draw LCG (no maxClones buffer!)
                     // Pre-scale all target linear 3x3s by a single global maxAbs so area ratios remain finite at 1e±160.
                     f64 globalLinMax = 0.0;
-                    for (const auto& tr : targetRefs) {
+                    if (autoRadius || targetRefs.size() > 1u) for (const auto& tr : targetRefs) {
                         for (int c = 0; c < 3; ++c) {
                             for (int r = 0; r < 3; ++r) {
                                 const f64 v = std::abs(tr.world.m[c * 4 + r]);
@@ -853,160 +884,78 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                         const Vec3d a2{world.m[8] * invGlobalLin, world.m[9] * invGlobalLin, world.m[10] * invGlobalLin};
                         return std::max({length(cross(a1, a2)), length(cross(a2, a0)), length(cross(a0, a1))});
                     };
-                    multiRefs.reserve(targetRefs.size());
+                    if (!surface.reserve(surfaceFrames, targetRefs.size()) || !surface.reserve(samples, targetRefs.size())) {
+                        path.fail(placementError, true);
+                        return;
+                    }
+                    f64 total = 0.0;
+                    std::unordered_map<u32, u64> fingerprints;
                     for (const auto& tr : targetRefs) {
-                        const CanonicalMesh& tm = surfMeshes[tr.meshIdx];
-                        const u32 vCount = static_cast<u32>(tm.positions.size());
-                        const u32 tCount = static_cast<u32>(tm.indices.size() / 3u);
+                        const auto& tm = surfMeshes[tr.meshIdx];
+                        const auto vCount = static_cast<u32>(tm.positions.size());
+                        const auto tCount = static_cast<u32>(tm.indices.size() / 3);
                         const auto cof = editor::replica::computeSurfaceCofactorMeasure(tr.world);
-                        Mat4d invW{};
-                        if (vCount == 0u || tCount == 0u || !cof.valid || !Mat4d::tryInverseAffine(tr.world, invW)) continue;
-                        const f64 largest = scaledCofMax(tr.world);
-                        MultiSurfRef mr{};
-                        mr.mesh = &tm;
-                        mr.world = tr.world;
-                        mr.invWorld = invW;
-                        mr.largestCof = largest;
-                        mr.cumAreas.resize(tCount);
-                        if (!computeSurfaceSampleAreas(&tm.positions[0].x, vCount, tm.indices.data(), tCount, cof.cols9,
-                                                       mr.totalNorm, mr.cumAreas.data())) {
-                            continue;
-                        }
-                        const f64 wArea = mr.totalNorm * largest;
-                        if (!(wArea > 0.0) || !std::isfinite(wArea)) continue;
-                        multiTotalArea += wArea;
-                        mr.cumWorldArea = multiTotalArea;
-                        multiRefs.push_back(std::move(mr));
-                    }
-                    if (!(multiTotalArea > 0.0) || multiRefs.empty()) {
-                        path.fail("Object Cloner needs a nondegenerate surface");
-                        return;
-                    }
-                    multiMeshSurface = true;
-                    surfaceLocals = false;
-                    cloneCount = maxClones;
-                    surfInvClonerWorld = invGenW;
-                } else {
-                    // Poisson Blue-Noise Disk sampling using the same 3-draw LCG & rigid surface frame
-                    struct MultiTriRec { u32 refIdx; u32 triIdx; f64 cdf; };
-                    std::vector<MultiTriRec> tris;
-                    std::vector<Mat4d> invTargetWorlds(targetRefs.size());
-                    f64 totalArea = 0.0;
-                    for (size_t ri = 0; ri < targetRefs.size(); ++ri) {
-                        const auto& tr = targetRefs[ri];
-                        if (!Mat4d::tryInverseAffine(tr.world, invTargetWorlds[ri])) continue;
-                        const CanonicalMesh& tm = surfMeshes[tr.meshIdx];
-                        const u32 tc = static_cast<u32>(tm.indices.size() / 3u);
-                        tris.reserve(tris.size() + tc);
-                        for (u32 t = 0; t < tc; ++t) {
-                            const Vec3d a = tr.world.transformPoint({tm.positions[tm.indices[t * 3 + 0]].x, tm.positions[tm.indices[t * 3 + 0]].y, tm.positions[tm.indices[t * 3 + 0]].z});
-                            const Vec3d b = tr.world.transformPoint({tm.positions[tm.indices[t * 3 + 1]].x, tm.positions[tm.indices[t * 3 + 1]].y, tm.positions[tm.indices[t * 3 + 1]].z});
-                            const Vec3d c = tr.world.transformPoint({tm.positions[tm.indices[t * 3 + 2]].x, tm.positions[tm.indices[t * 3 + 2]].y, tm.positions[tm.indices[t * 3 + 2]].z});
-                            const f64 area = length(cross(b - a, c - a));
-                            if (!(area > 0.0) || !std::isfinite(area)) continue;
-                            totalArea += area;
-                            tris.push_back({static_cast<u32>(ri), t, totalArea});
-                        }
-                    }
-                    if (!(totalArea > 0.0) || tris.empty()) {
-                        path.fail("Object Cloner needs a nondegenerate surface");
-                        return;
-                    }
-                    const f64 minDist = cp->poissonRadius > 1e-5
-                                            ? cp->poissonRadius
-                                            : std::sqrt((0.5 * totalArea) / std::max<f64>(2.0 * maxClones, 1.0));
-                    const f64 minDistSq = minDist * minDist;
-                    const f64 invCell = 1.0 / std::max(minDist, 1e-12);
-                    const u64 maxTrials = u64(maxClones) * 12u;
-                    struct Quant3Key {
-                        i64 x, y, z;
-                        bool operator==(const Quant3Key&) const = default;
-                    };
-                    struct Quant3KeyHash {
-                        size_t operator()(const Quant3Key& k) const noexcept {
-                            auto mix = [](u64 v) -> u64 {
-                                v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
-                                v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
-                                return v ^ (v >> 31);
-                            };
-                            const u64 h = mix(static_cast<u64>(k.x)) ^
-                                          mix(static_cast<u64>(k.y) + 0x9e3779b97f4a7c15ULL) ^
-                                          mix(static_cast<u64>(k.z) + 0x517cc1b727220a95ULL);
-                            return static_cast<size_t>(h);
-                        }
-                    };
-                    std::vector<Vec3d> acceptedPts;
-                    acceptedPts.reserve(maxClones);
-                    std::vector<u32> gridNext;
-                    gridNext.reserve(maxClones);
-                    std::unordered_map<Quant3Key, u32, Quant3KeyHash> gridHead;
-                    gridHead.reserve(static_cast<size_t>(maxClones) * 2u + 16u);
-                    cloneLocals.reserve(maxClones);
-                    u32 lcgSeed = cp->seed;
-                    auto nextRand01 = [&]() -> f64 {
-                        lcgSeed = lcgSeed * 1664525u + 1013904223u;
-                        return static_cast<f64>(lcgSeed) / 4294967296.0;
-                    };
-                    for (u64 trial = 0; trial < maxTrials && cloneLocals.size() < maxClones; ++trial) {
-                        const f64 rArea = nextRand01() * totalArea;
-                        size_t lo = 0u, hi = tris.size() - 1u;
-                        while (lo < hi) {
-                            const size_t mid = lo + (hi - lo) / 2u;
-                            if (tris[mid].cdf <= rArea) lo = mid + 1u;
-                            else hi = mid;
-                        }
-                        const f64 u = std::sqrt(nextRand01());
-                        const f64 v = nextRand01();
-                        const f64 w0 = 1.0 - u, w1 = u * (1.0 - v), w2 = u * v;
-                        const auto& rec = tris[lo];
-                        const auto& tr = targetRefs[rec.refIdx];
-                        const CanonicalMesh& tm = surfMeshes[tr.meshIdx];
-                        const u32 ia = tm.indices[rec.triIdx * 3u], ib = tm.indices[rec.triIdx * 3u + 1u], ic = tm.indices[rec.triIdx * 3u + 2u];
-                        const Vec3d la{tm.positions[ia].x, tm.positions[ia].y, tm.positions[ia].z};
-                        const Vec3d lb{tm.positions[ib].x, tm.positions[ib].y, tm.positions[ib].z};
-                        const Vec3d lc{tm.positions[ic].x, tm.positions[ic].y, tm.positions[ic].z};
-                        const Vec3d lp = la * w0 + lb * w1 + lc * w2;
-                        const Vec3d gp = tr.toGen.transformPoint(lp);
-                        const i64 qx = static_cast<i64>(std::floor(gp.x * invCell));
-                        const i64 qy = static_cast<i64>(std::floor(gp.y * invCell));
-                        const i64 qz = static_cast<i64>(std::floor(gp.z * invCell));
-                        bool tooClose = false;
-                        for (i64 dz = -1; dz <= 1 && !tooClose; ++dz) {
-                            for (i64 dy = -1; dy <= 1 && !tooClose; ++dy) {
-                                for (i64 dx = -1; dx <= 1; ++dx) {
-                                    auto it = gridHead.find({qx + dx, qy + dy, qz + dz});
-                                    if (it == gridHead.end()) continue;
-                                    for (u32 idx = it->second; idx != kInvalidU32; idx = gridNext[idx]) {
-                                        const Vec3d dd = gp - acceptedPts[idx];
-                                        if (dot(dd, dd) < minDistSq) { tooClose = true; break; }
-                                    }
-                                    if (tooClose) break;
-                                }
+                        Mat4d inverse;
+                        if (!vCount || !tCount || !cof.valid || !Mat4d::tryInverseAffine(tr.world, inverse)) continue;
+                        const f64 scale = !autoRadius && targetRefs.size() == 1u ? 1.0 : scaledCofMax(tr.world);
+                        if (!(scale > 0.0)) continue;
+
+                        auto [hash, fresh] = fingerprints.try_emplace(tr.meshIdx);
+                        if (fresh) hash->second = hashMeshGeom(tm);
+                        auto& entry = surfaceCdfCache_[tr.meshIdx];
+                        if (!entry.areas || entry.geometry != hash->second || entry.areas->size() != tCount ||
+                            !std::equal(entry.invariants, entry.invariants + 6, cof.invariants6,
+                                        [](f64 a, f64 b) { return std::abs(a - b) <= 1e-12; })) {
+                            entry.areas.reset();
+                            auto areas = std::make_shared<std::vector<f64>>();
+                            if (!surface.reserve(*areas, tCount)) {
+                                path.fail(placementError, true);
+                                return;
                             }
+                            areas->resize(tCount);
+                            f64 area;
+                            if (!computeSurfaceSampleAreas(&tm.positions[0].x, vCount, tm.indices.data(), tCount,
+                                                           cof.cols9, area, areas->data())) continue;
+                            entry.geometry = hash->second;
+                            std::copy_n(cof.invariants6, 6, entry.invariants);
+                            entry.areas = std::move(areas);
                         }
-                        if (tooClose) continue;
-                        const u32 newIdx = static_cast<u32>(acceptedPts.size());
-                        acceptedPts.push_back(gp);
-                        auto [it, inserted] = gridHead.emplace(Quant3Key{qx, qy, qz}, newIdx);
-                        if (inserted) {
-                            gridNext.push_back(kInvalidU32);
-                        } else {
-                            gridNext.push_back(it->second);
-                            it->second = newIdx;
+                        entry.used = true;
+                        const f64 weight = entry.areas->back() * scale;
+                        if (!(weight > 0.0) || !std::isfinite(weight)) continue;
+                        total += weight;
+                        if (poisson) poissonFrames.push_back(tr.toGen);
+                        surfaceFrames.push_back({tr.world, inverse, entry.areas});
+                        samples.push_back({&tm.positions[0].x, vCount, tm.indices.data(), tCount,
+                                           entry.areas->data(), total, scale});
+                    }
+                    if (samples.empty() || !std::isfinite(total)) {
+                        path.fail("Object Cloner needs a nondegenerate surface");
+                        return;
+                    }
+                    if (poisson) {
+                        const f64 radius = autoRadius ? globalLinMax * std::sqrt(total / (4.0 * maxClones)) : cp->poissonRadius;
+                        const auto place = [&](u32 source, Vec3d v, Vec3d normal) {
+                            if (!surface.grow(cloneLocals, cloneLocals.size() + 1)) return false;
+                            const auto& tr = surfaceFrames[source];
+                            cloneLocals.push_back(surfaceSampleToClonerFrame(tr.world, tr.inverse, invGenW, v, normal));
+                            return true;
+                        };
+                        if (!sampleSurfacePoisson(samples, poissonFrames, radius, maxClones, cp->seed, surface, place)) {
+                            path.fail(placementError, true);
+                            return;
                         }
-                        Vec3d ln = cross(lb - la, lc - la);
-                        ln = (length(ln) > 1e-12) ? normalize(ln) : Vec3d{0.0, 1.0, 0.0};
-                        cloneLocals.push_back(surfaceSampleToClonerFrame(tr.world, invTargetWorlds[rec.refIdx], invGenW, lp, ln));
+                        samples.clear();
+                    } else {
+                        surfaceLocals = false;
+                        cloneCount = maxClones;
+                        surfInvClonerWorld = invGenW;
                     }
                 }
-            } else if (const auto* hs = hostSurfaceSamples(guids_[toDense(genId)]); hs && !hs->locals.empty()) {
-                if (kids.empty()) return;
-                cloneLocals = hs->locals;
             } else {
                 path.fail("Object Cloner requires a spline or surface");
                 return;
             }
-        } else { // Radial (already validated by checkClonerCapacity above)
         }
         if (surfaceLocals) cloneCount = static_cast<u32>(cloneLocals.size());
         if (kids.empty() || !cloneCount || !path.ok) return;
@@ -1029,47 +978,29 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
         applyGeneratorMaterialPrecedence(0u, leaves.size(), leaves);
         const auto stride = static_cast<u32>(families.size());
         const u32 activeFamilies = std::min<u32>(stride, cloneCount);
-        u64 total = outOccurrences.size();
-        u64 totalCurves = 0u;
-        u64 totalFaces = 0u;
+        editor::replica::ReplicaLayout layout{outOccurrences.size()};
         const auto allMeshes = activeSurfaceClonerMeshes();
         for (u32 i = 0; i < activeFamilies; ++i) {
-            const u32 n = 1 + (cloneCount - 1 - i) / stride;
             const auto& family = families[i];
-            const u64 addMeshes = static_cast<u64>(family.end - family.begin) * u64(n);
-            u64 addFaces = 0u;
-            if (!allMeshes.empty()) {
-                for (size_t j = family.begin; j < family.end; ++j) {
-                    const u32 mi = leaves[j].meshIndex;
-                    const u64 tc = (mi < allMeshes.size()) ? u64(allMeshes[mi].indices.size() / 3u) : 0u;
-                    if (tc > 0u && u64(n) > editor::replica::kMaxFaceId / tc) {
-                        path.fail(editor::replica::evalErrorMessage(editor::replica::EvalStatus::CapacityOverflow, 6u), true);
-                        return;
-                    }
-                    addFaces += tc * u64(n);
-                }
-            } else if (!hostMeshMeta_.empty()) {
-                for (size_t j = family.begin; j < family.end; ++j) {
+            editor::replica::ReplicaLayout input{family.end - family.begin};
+            for (size_t j = family.begin; j < family.end; ++j) {
+                const u32 mi = leaves[j].meshIndex;
+                if (mi < allMeshes.size()) input.faces += allMeshes[mi].indices.size() / 3u;
+                else if (allMeshes.empty() && !hostMeshMeta_.empty()) {
                     HostMeshMeta meta{};
-                    const u64 tc = resolveMeshMeta(leaves[j].meshIndex, meta) ? u64(meta.triCount) : 0u;
-                    if (tc > 0u && u64(n) > editor::replica::kMaxFaceId / tc) {
-                        path.fail(editor::replica::evalErrorMessage(editor::replica::EvalStatus::CapacityOverflow, 6u), true);
-                        return;
-                    }
-                    addFaces += tc * u64(n);
+                    if (resolveMeshMeta(mi, meta)) input.faces += meta.triCount;
                 }
             }
-            u32 layErr = 0u;
-            if (!editor::replica::checkReplicaLayout(total, totalCurves, totalFaces,
-                                                     addMeshes, 0u, addFaces, 0u,
-                                                     total, totalCurves, totalFaces, layErr)) {
-                path.fail(editor::replica::evalErrorMessage(editor::replica::EvalStatus::CapacityOverflow, layErr), true);
+            u32 error;
+            if (!editor::replica::planReplicaFamily(layout, input, cloneCount, i, stride, error)) {
+                path.fail(editor::replica::evalErrorMessage(editor::replica::EvalStatus::CapacityOverflow, error), true);
                 return;
             }
         }
+        const u64 total = layout.meshes;
         if (total > outOccurrences.capacity()) {
-            if (total > outOccurrences.max_size() || !fits(total, sizeof(EvaluatedOccurrence) + sizeof(GpuInstanceData))) {
-                path.fail("Cloner placements exceed available memory or 32-bit viewport IDs", true);
+            if (total > outOccurrences.max_size() || !fitsPlacements(total)) {
+                path.fail(placementError, true);
                 return;
             }
             outOccurrences.reserve(static_cast<size_t>(total));
@@ -1079,73 +1010,26 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
             for (size_t j = family.begin; j < family.end; ++j) {
                 auto occ = leaves[j];
                 ClonerPlacements placements(*cp, cloneCount, first, stride);
-                if (singleMeshSurface) {
-                    constexpr u32 kSurfaceBatch = 256u;
-                    f64 batchSamples[kSurfaceBatch * 6u];
-                    u32 surfSeed = lcg32Advance(cp->seed, 3ull * static_cast<u64>(first));
-                    const u32 vCount = static_cast<u32>(surfMesh->positions.size());
-                    const u32 tCount = static_cast<u32>(surfCumAreas.size());
-                    for (u64 i = first; i < cloneCount; ) {
-                        const u32 batchCount = static_cast<u32>(std::min<u64>(kSurfaceBatch, 1ull + (cloneCount - 1ull - i) / stride));
-                        if (!sampleSurfacePointsLcgContinue(&surfMesh->positions[0].x, vCount, surfMesh->indices.data(),
-                                                            surfCumAreas.data(), tCount, surfTotalArea,
-                                                            stride, batchCount, surfSeed, batchSamples)) {
+                if (!samples.empty()) {
+                    constexpr u32 batch = 256;
+                    f64 points[batch * 6];
+                    u32 targets[batch];
+                    u32 seed = cp->seed;
+                    for (u64 i = first; i < cloneCount;) {
+                        const u32 n = static_cast<u32>(std::min<u64>(batch, 1u + (cloneCount - 1u - i) / stride));
+                        if (!sampleSurfacePointsLcgRange(samples, i == first ? first : 0u, stride, n, seed, points, targets)) {
                             path.fail("Object Cloner needs a nondegenerate surface");
                             return;
                         }
-                        for (u32 bi = 0; bi < batchCount; ++bi) {
-                            const size_t o = static_cast<size_t>(bi) * 6u;
-                            const Mat4d sampleFrame = surfaceSampleToClonerFrame(
-                                surfTargetWorld, surfInvTargetWorld, surfInvClonerWorld,
-                                {batchSamples[o + 0], batchSamples[o + 1], batchSamples[o + 2]},
-                                {batchSamples[o + 3], batchSamples[o + 4], batchSamples[o + 5]});
-                            const auto local = placements.next(&sampleFrame);
-                            occ.world = Mat4d::mulAffine(local, leaves[j].world);
+                        for (u32 sampleIndex = 0; sampleIndex < n; ++sampleIndex) {
+                            const auto& target = surfaceFrames[targets[sampleIndex]];
+                            const f64* p = points + sampleIndex * 6;
+                            const Mat4d sample = surfaceSampleToClonerFrame(target.world, target.inverse, surfInvClonerWorld,
+                                                                            {p[0], p[1], p[2]}, {p[3], p[4], p[5]});
+                            occ.world = Mat4d::mulAffine(placements.next(&sample), leaves[j].world);
                             outOccurrences.push_back(occ);
                         }
-                        i += static_cast<u64>(batchCount) * stride;
-                    }
-                } else if (multiMeshSurface) {
-                    u32 surfSeed = lcg32Advance(cp->seed, 3ull * static_cast<u64>(first));
-                    const auto [skipMul, skipAdd] = lcg32Jump(3ull * static_cast<u64>(stride - 1u));
-                    auto nextRand01 = [&]() -> f64 {
-                        surfSeed = surfSeed * 1664525u + 1013904223u;
-                        return static_cast<f64>(surfSeed) / 4294967296.0;
-                    };
-                    for (u64 i = first; i < cloneCount; i += stride) {
-                        const f64 rArea = nextRand01() * multiTotalArea;
-                        size_t rLo = 0u, rHi = multiRefs.size() - 1u;
-                        while (rLo < rHi) {
-                            const size_t mid = rLo + (rHi - rLo) / 2u;
-                            if (multiRefs[mid].cumWorldArea <= rArea) rLo = mid + 1u;
-                            else rHi = mid;
-                        }
-                        const auto& mr = multiRefs[rLo];
-                        const f64 prevArea = rLo > 0u ? multiRefs[rLo - 1u].cumWorldArea : 0.0;
-                        const f64 localR = std::max(0.0, (rArea - prevArea) / mr.largestCof);
-                        const size_t tCount = mr.cumAreas.size();
-                        size_t tLo = 0u, tHi = tCount - 1u;
-                        while (tLo < tHi) {
-                            const size_t mid = tLo + (tHi - tLo) / 2u;
-                            if (mr.cumAreas[mid] <= localR) tLo = mid + 1u;
-                            else tHi = mid;
-                        }
-                        const f64 u = std::sqrt(nextRand01());
-                        const f64 v = nextRand01();
-                        const f64 w0 = 1.0 - u, w1 = u * (1.0 - v), w2 = u * v;
-                        const CanonicalMesh& tm = *mr.mesh;
-                        const u32 ia = tm.indices[tLo * 3u], ib = tm.indices[tLo * 3u + 1u], ic = tm.indices[tLo * 3u + 2u];
-                        const Vec3d la{tm.positions[ia].x, tm.positions[ia].y, tm.positions[ia].z};
-                        const Vec3d lb{tm.positions[ib].x, tm.positions[ib].y, tm.positions[ib].z};
-                        const Vec3d lc{tm.positions[ic].x, tm.positions[ic].y, tm.positions[ic].z};
-                        const Vec3d lp = la * w0 + lb * w1 + lc * w2;
-                        Vec3d ln = cross(lb - la, lc - la);
-                        ln = (length(ln) > 1e-12) ? normalize(ln) : Vec3d{0.0, 1.0, 0.0};
-                        const Mat4d sampleFrame = surfaceSampleToClonerFrame(mr.world, mr.invWorld, surfInvClonerWorld, lp, ln);
-                        const auto local = placements.next(&sampleFrame);
-                        occ.world = Mat4d::mulAffine(local, leaves[j].world);
-                        outOccurrences.push_back(occ);
-                        surfSeed = skipMul * surfSeed + skipAdd;
+                        i += u64(n) * stride;
                     }
                 } else if (splinePathMode) {
                     for (u64 i = first; i < cloneCount; i += stride) {
@@ -1188,23 +1072,19 @@ bool SceneStore::validateGeneratorDiagnostic(EntityId genId, std::string* outErr
         if (outError) *outError = msg;
         return false;
     };
-    auto fits = [&](u64 count, size_t bytes) {
-        if (count > UINT32_MAX || count > SIZE_MAX / bytes) return false;
-        return count * bytes <= ExpansionBudget::available();
-    };
     if (cp->mode == ClonerMode::Grid) {
         const u64 xy = u64(std::max(cp->countX, 1u)) * std::max(cp->countY, 1u);
         const u32 z = std::max(cp->countZ, 1u);
-        if (xy > UINT32_MAX / z || !fits(xy * z, sizeof(EvaluatedOccurrence) + sizeof(GpuInstanceData))) {
-            return fail("Cloner placements exceed available memory or 32-bit viewport IDs");
+        if (xy > UINT32_MAX / z || !fitsPlacements(xy * z)) {
+            return fail(placementError);
         }
     } else if (cp->mode == ClonerMode::Linear) {
-        if (!fits(std::max(cp->countX, 1u), sizeof(EvaluatedOccurrence) + sizeof(GpuInstanceData))) {
-            return fail("Cloner placements exceed available memory or 32-bit viewport IDs");
+        if (!fitsPlacements(std::max(cp->countX, 1u))) {
+            return fail(placementError);
         }
     } else if (cp->mode == ClonerMode::Radial) {
-        if (!fits(std::max(cp->effectiveRadialOrObjectCount(), 1u), sizeof(EvaluatedOccurrence) + sizeof(GpuInstanceData))) {
-            return fail("Cloner placements exceed available memory or 32-bit viewport IDs");
+        if (!fitsPlacements(std::max(cp->effectiveRadialOrObjectCount(), 1u))) {
+            return fail(placementError);
         }
     } else if (cp->mode == ClonerMode::Surface) {
         const EntityId targetId = cp->targetGuid.isValid() ? findByGuid(cp->targetGuid) : EntityId::invalid();
@@ -1233,13 +1113,10 @@ bool SceneStore::validateGeneratorDiagnostic(EntityId genId, std::string* outErr
                 }
             }
             if (!hasMesh) return fail("Object Cloner requires a spline or surface");
-            if (cp->surfaceDistribution == 0u || cp->surfaceDistribution == 3u) {
+            if (cp->surfaceDistribution == 0u || (cp->surfaceDistribution == 3u && cp->poissonRadius == 0.0)) {
                 const u32 maxClones = std::max(cp->effectiveRadialOrObjectCount(), 1u);
-                const size_t bytesPer = (cp->surfaceDistribution == 3u)
-                                            ? (sizeof(Mat4d) + sizeof(EvaluatedOccurrence) + sizeof(Vec3d))
-                                            : (sizeof(EvaluatedOccurrence) + sizeof(GpuInstanceData));
-                if (!fits(maxClones, bytesPer)) {
-                    return fail("Cloner placements exceed available memory or 32-bit viewport IDs");
+                if (!fitsPlacements(maxClones, cp->surfaceDistribution == 3u ? sampledPlacementBytes : occurrenceBytes)) {
+                    return fail(placementError);
                 }
             }
         }
@@ -1283,6 +1160,7 @@ bool SceneStore::collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& o
     auto visibility = displayRows();
     if (visibility.empty()) return false;
 
+    for (auto& [_, entry] : surfaceCdfCache_) entry.used = false;
     std::vector<EvaluatedOccurrence> genOccs;
     for (u32 i = 0; i < n; ++i) {
         if (!V::shown(visibility[i].flags)) continue;
@@ -1332,6 +1210,7 @@ bool SceneStore::collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& o
             outOccurrences.push_back(occ);
         }
     }
+    std::erase_if(surfaceCdfCache_, [](const auto& kv) { return !kv.second.used; });
     return complete;
 }
 
@@ -1496,7 +1375,7 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
 
     // Scoped incremental fast path: when only independent plain leaf meshes moved and no
     // replica/generator owner depends on them (checked via portable computeDirtyReplicaClosure
-    // over compact 16-byte DirtyNode rows), repack only those plain occurrences in place without
+    // over compact DirtyNode rows), repack only those plain occurrences in place without
     // re-expanding untouched 250k Cloners or 562 Instances!
     if (!fullGpuUploadPending_ && !dirtyGpuList_.empty() && !lastEvaluatedOccurrences_.empty() &&
         outGpuInstances.size() == lastEvaluatedOccurrences_.size()) {
@@ -1712,48 +1591,18 @@ EntityId SceneStore::resolvePickedOccurrence(u32 instanceIdx,
     if (outSymOcc) *outSymOcc = {};
     if (hasActiveGenerators() && instanceIdx < lastEvaluatedOccurrences_.size()) {
         const auto& occ = lastEvaluatedOccurrences_[instanceIdx];
-        editor::replica::SceneNode mini[2]{};
-        editor::replica::EvaluatedOccurrence eOcc{};
-        u32 nodeCount = 0u;
-        if (occ.ownerId.isValid() && isAlive(occ.ownerId)) {
-            const u32 os = handles_.toDense(occ.ownerId);
-            mini[0].worldMm = worldTransforms_[os].packedMm();
-            eOcc.ownerSlot = 0u;
-            nodeCount = 1u;
-        }
-        if (occ.isSymmetryOccurrence && occ.symmetrySourceId.isValid() && isAlive(occ.symmetrySourceId)) {
-            const u32 ss = handles_.toDense(occ.symmetrySourceId);
-            mini[nodeCount].worldMm = worldTransforms_[ss].packedMm();
-            eOcc.symmetrySourceSlot = nodeCount;
-            eOcc.flags |= editor::replica::kOccFromSymmetry;
-            ++nodeCount;
-        }
-        Mat4d occWorldMm = occ.world;
-        Mat4d symToOccMm = occ.sourceToOccurrence;
-        for (int k = 12; k < 15; ++k) {
-            occWorldMm.m[k] *= 1000.0;
-            symToOccMm.m[k] *= 1000.0;
-        }
-        eOcc.worldMm = occWorldMm.packedAffine();
-        eOcc.symSourceToOccMm = symToOccMm.packedAffine();
-
-        editor::replica::PickResolution res{};
-        if (nodeCount > 0u &&
-            editor::replica::resolvePickOccurrence(eOcc, std::span<const editor::replica::SceneNode>(mini, nodeCount), res)) {
-            if (res.isSymmetryOccurrence) {
-                if (outSymOcc) {
-                    Mat4d m = Mat4d::unpackAffine(res.sourceToOccMm.data());
-                    for (int k = 12; k < 15; ++k) m.m[k] *= 0.001;
-                    outSymOcc->sourceId    = occ.symmetrySourceId;
-                    outSymOcc->ownerId     = occ.ownerId;
-                    outSymOcc->sourceToOcc = m;
-                    outSymOcc->active      = true;
-                }
-                return occ.symmetrySourceId;
+        const u32 owner = isAlive(occ.ownerId) ? handles_.toDense(occ.ownerId) : kInvalidU32;
+        const u32 source = occ.isSymmetryOccurrence && isAlive(occ.symmetrySourceId)
+                               ? handles_.toDense(occ.symmetrySourceId) : kInvalidU32;
+        editor::replica::PickResolution picked;
+        if (editor::replica::resolvePickOccurrence(owner, source, occ.sourceToOccurrence, nullptr, picked)) {
+            if (picked.isSymmetryOccurrence && outSymOcc) {
+                outSymOcc->sourceId = occ.symmetrySourceId;
+                outSymOcc->ownerId = occ.ownerId;
+                outSymOcc->sourceToOcc = picked.sourceToOccurrence;
+                outSymOcc->active = true;
             }
-            if (occ.ownerId.isValid() && isAlive(occ.ownerId)) {
-                return occ.ownerId;
-            }
+            return entityIds_[picked.selectedSlot];
         }
     }
     return fallbackEntity;

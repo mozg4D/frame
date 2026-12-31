@@ -72,9 +72,6 @@ struct SplinePickHit {
 
 SplineCageData makeCircleSpline(f64 radius = 1.0, u8 planeAxis = 2);
 SplineCageData makeSquareSpline(f64 width = 2.0, f64 height = 2.0, f64 cornerRadius = 0.0, u8 planeAxis = 2);
-SplineCageData makeNGonSpline(f64 radius = 1.0, u32 sides = 6, u8 planeAxis = 2);
-SplineCageData makeHelixSpline(f64 radius = 0.8, f64 height = 2.4, f64 turns = 2.5, u32 ptsPerTurn = 8);
-SplineCageData makeLatheProfileSpline(f64 radius = 0.75, f64 height = 2.0);
 SplineCageData makeArcSpline(f64 radius = 1.0, f64 startAngleDeg = 0.0, f64 endAngleDeg = 180.0, u8 planeAxis = 2);
 SplineCageData makeSplineWithHole(f64 outerRadius = 1.2, f64 innerRadius = 0.55, u8 planeAxis = 2);
 
@@ -83,12 +80,8 @@ SplineCageData makeSplineWithHole(f64 outerRadius = 1.2, f64 innerRadius = 0.55,
 // =============================================================================
 
 Vec3d evalCubic(Vec3d p0, Vec3d h0Rel, Vec3d h1Rel, Vec3d p1, f64 t);
-Vec3d evalCubicDeriv(Vec3d p0, Vec3d h0Rel, Vec3d h1Rel, Vec3d p1, f64 t);
 
 void sampleSegment(const SplineCageData& cage, u32 segIdx, u32 subdiv, std::vector<Vec3d>& outPts);
-
-// Extracts ordered 3D polylines (closed loops & open chains) from a SplineCageData
-void extractOrderedPolylines(const SplineCageData& cage, u32 subdivPerCurve, std::vector<SampledPolyline>& outPolylines);
 
 Aabb3f           computeCageAabb(const SplineCageData& cage);
 BoundingSphere4f computeCageSphere(const SplineCageData& cage);
@@ -225,10 +218,13 @@ bool equalizeVertexHandles(SplineCageData& cage, u32 vertIdx);
 bool setVertexHandlesHard(SplineCageData& cage, u32 vertIdx);
 bool setVertexHandlesSoft(SplineCageData& cage, u32 vertIdx);
 
-// Manual "To Spline Patch": recognizes quad/polygon topology & crease seams from a CanonicalMesh
-// and converts it into a clean editable SplineCageData with sourceCells!
-bool convertMeshToSplinePatch(const CanonicalMesh& mesh,
-                              SplineCageData& outCage,
-                              f32 creaseAngleDeg = 44.0f);
+// A patch consumes direct spline children. Closed solids and open sheets
+// are assembled separately. Unrecognized triangles remain an editable mesh.
+struct MeshToPatchPlan {
+    std::vector<std::vector<SplineCageData>> batches;
+    CanonicalMesh remainder;
+    std::vector<i32> sourceFaces;
+};
+bool convertMeshToSplinePatch(const CanonicalMesh& mesh, MeshToPatchPlan& out);
 
 } // namespace frame::spline_edit

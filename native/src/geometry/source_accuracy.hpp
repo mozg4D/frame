@@ -5,21 +5,12 @@
 #include "geometry/cage_resolver.hpp"
 #include "geometry/fast_patch_topology.hpp"
 #include "geometry/spline_patch.hpp"
-#include "geometry/surface_builder.hpp"
 
-#include <array>
 #include <cstdint>
 #include <string>
-#include <unordered_map>
-#include <utility>
 #include <vector>
 
 namespace frame::source_accuracy {
-
-enum class AccuracyMode : u8 {
-    Worker = 0,
-    FastPatch = 1,
-};
 
 struct CachedPlanarProof {
     bool valid = false;
@@ -30,23 +21,7 @@ struct CachedPlanarProof {
     bool matched = false;
 };
 
-struct WorkerCellAccuracyInput {
-    bool hasCell = false;
-    bool planar = false;
-    std::vector<f64> positions; // 3 * V
-    std::vector<u32> indices;   // 3 * T
-    std::vector<std::pair<std::string, u32>> boundary;
-    bool hasEnclosure = false;
-    Vec3d enclosureMin{};
-    Vec3d enclosureMax{};
-    bool hasNativeEnclosure = false;
-    Vec3d nativeEnclosureMin{};
-    Vec3d nativeEnclosureMax{};
-    CachedPlanarProof cachedPlanar{};
-};
-
 struct SourceAccuracyInput {
-    AccuracyMode mode = AccuracyMode::FastPatch;
     const SplineCageData* cage = nullptr;
     const std::vector<cage_resolver::ResolvedCell>* fills = nullptr;
 
@@ -58,15 +33,6 @@ struct SourceAccuracyInput {
     Vec3d localBoundsMax{};
     // Optional per-fill cached planar proof (size 0 or fills->size()).
     std::vector<CachedPlanarProof> fpCachedPlanar;
-
-    // Worker mode inputs:
-    // Per-segment parameter arrays (size == cage->segments.size()).
-    std::vector<std::vector<f64>> edgeParams;
-    // Per-fill classified quad override (size == fills->size(); hasQuad == false when null).
-    std::vector<u8> fillHasQuad;
-    std::vector<surface_builder::ClassifiedQuad> fillQuads;
-    // Per-fill built cell info (size == fills->size()).
-    std::vector<WorkerCellAccuracyInput> workerCells;
 };
 
 struct SourceAccuracyResult {

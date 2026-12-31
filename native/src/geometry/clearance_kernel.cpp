@@ -1,4 +1,5 @@
 #include "geometry/clearance_kernel.hpp"
+#include "core/expansion_budget.hpp"
 
 #include <algorithm>
 #include <array>
@@ -77,57 +78,62 @@ inline f64 distSq(const Vec3d& a, const Vec3d& b) {
 }
 
 // Exact closest point on triangle (a, b, c) to point p (Ericson, Real-Time Collision Detection).
-Vec3d closestPointOnTriangle(const Vec3d& p, const Vec3d& a, const Vec3d& b, const Vec3d& c) {
+Vec3d closestPointOnTriangle(const Vec3d& p, const Vec3d& a, const Vec3d& b, const Vec3d& c,
+                            Vec3d* weights = nullptr) {
+    const auto result = [&](Vec3d q, f64 v, f64 w) {
+        if (weights) *weights = {1. - v - w, v, w};
+        return q;
+    };
     const Vec3d ab = b - a;
     const Vec3d ac = c - a;
     const Vec3d ap = p - a;
     const f64 d1 = dot(ab, ap);
     const f64 d2 = dot(ac, ap);
-    if (d1 <= 0.0 && d2 <= 0.0) return a;
+    if (d1 <= 0.0 && d2 <= 0.0) return result(a, 0., 0.);
 
     const Vec3d bp = p - b;
     const f64 d3 = dot(ab, bp);
     const f64 d4 = dot(ac, bp);
-    if (d3 >= 0.0 && d4 <= d3) return b;
+    if (d3 >= 0.0 && d4 <= d3) return result(b, 1., 0.);
 
     const f64 vc = d1 * d4 - d3 * d2;
     if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
         const f64 denom = d1 - d3;
         const f64 v = denom > 0.0 ? (d1 / denom) : 0.0;
-        return a + ab * v;
+        return result(a + ab * v, v, 0.);
     }
 
     const Vec3d cp = p - c;
     const f64 d5 = dot(ab, cp);
     const f64 d6 = dot(ac, cp);
-    if (d6 >= 0.0 && d5 <= d6) return c;
+    if (d6 >= 0.0 && d5 <= d6) return result(c, 0., 1.);
 
     const f64 vb = d5 * d2 - d1 * d6;
     if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
         const f64 denom = d2 - d6;
         const f64 w = denom > 0.0 ? (d2 / denom) : 0.0;
-        return a + ac * w;
+        return result(a + ac * w, 0., w);
     }
 
     const f64 va = d3 * d6 - d5 * d4;
     if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
         const f64 denom = (d4 - d3) + (d5 - d6);
         const f64 w = denom > 0.0 ? ((d4 - d3) / denom) : 0.0;
-        return b + (c - b) * w;
+        return result(b + (c - b) * w, 1. - w, w);
     }
 
     const f64 denom = va + vb + vc;
-    if (!(denom > 0.0)) return a;
+    if (!(denom > 0.0)) return result(a, 0., 0.);
     const f64 invDenom = 1.0 / denom;
     const f64 v = vb * invDenom;
     const f64 w = vc * invDenom;
-    return a + ab * v + ac * w;
+    return result(a + ab * v + ac * w, v, w);
 }
 
+} // namespace
+
 // Exact closest points between segments (p1, q1) and (p2, q2) (Ericson).
-f64 closestPointsSegmentSegment(const Vec3d& p1, const Vec3d& q1,
-                                const Vec3d& p2, const Vec3d& q2,
-                                Vec3d& c1, Vec3d& c2) {
+Vec2d closestSegmentParameters(Vec3d p1, Vec3d q1, Vec3d p2, Vec3d q2) {
     const Vec3d d1 = q1 - p1;
     const Vec3d d2 = q2 - p2;
     const Vec3d r  = p1 - p2;
@@ -139,9 +145,7 @@ f64 closestPointsSegmentSegment(const Vec3d& p1, const Vec3d& q1,
     f64 t = 0.0;
     const f64 segTolSq = 1e-24;
     if (a <= segTolSq && e <= segTolSq) {
-        c1 = p1;
-        c2 = p2;
-        return distSq(c1, c2);
+        return {};
     }
     if (a <= segTolSq) {
         s = 0.0;
@@ -169,8 +173,17 @@ f64 closestPointsSegmentSegment(const Vec3d& p1, const Vec3d& q1,
             }
         }
     }
-    c1 = p1 + d1 * s;
-    c2 = p2 + d2 * t;
+    return {s, t};
+}
+
+namespace {
+
+f64 closestPointsSegmentSegment(const Vec3d& p1, const Vec3d& q1,
+                                const Vec3d& p2, const Vec3d& q2,
+                                Vec3d& c1, Vec3d& c2) {
+    const Vec2d st = closestSegmentParameters(p1, q1, p2, q2);
+    c1 = p1 + (q1 - p1) * st.x;
+    c2 = p2 + (q2 - p2) * st.y;
     return distSq(c1, c2);
 }
 
@@ -622,6 +635,86 @@ f64 bvhPairSweptMinDist(const TriBvh& a, const TriBvh& b, Vec3d dir, f64 t0, f64
 }
 
 } // namespace
+
+struct SurfaceProjector::Index {
+    std::span<const Vec3f> vertices;
+    std::span<const u32> indices;
+    TriBvh tree;
+    std::vector<u32> stack;
+    Vec3d point(size_t corner) const {
+        const auto v = vertices[indices[corner]];
+        return {v.x, v.y, v.z};
+    }
+};
+
+SurfaceProjector::SurfaceProjector() = default;
+SurfaceProjector::~SurfaceProjector() = default;
+
+bool SurfaceProjector::build(std::span<const Vec3f> vertices, std::span<const u32> indices) {
+    index_.reset();
+    if (indices.empty() || indices.size() > UINT32_MAX || indices.size() % 3) return false;
+    auto src = std::make_unique<Index>();
+    src->vertices = vertices;
+    src->indices = indices;
+    auto& tree = src->tree;
+    const u32 n = static_cast<u32>(indices.size() / 3);
+    ExpansionBudget heap{ExpansionBudget::remainingBytes()};
+    if (!heap.reserve(tree.triBoxes, n) || !heap.reserve(tree.triOrder, n) ||
+        !heap.reserve(tree.nodes, n) || !heap.take(u64(n) * sizeof(Vec3d))) return false;
+    for (u32 f = 0; f < n; ++f) {
+        auto& box = tree.triBoxes.emplace_back();
+        for (size_t k = 0; k < 3; ++k) {
+            const size_t c = size_t(f) * 3 + k;
+            if (indices[c] >= vertices.size()) return false;
+            const auto p = src->point(c);
+            if (!isFiniteVec3(p)) return false;
+            box.expand(p);
+        }
+        tree.triOrder.push_back(f);
+    }
+    tree.partition();
+    index_ = std::move(src);
+    return true;
+}
+
+u32 SurfaceProjector::nearest(Vec3d p, Vec3d& weights) {
+    if (!index_ || !isFiniteVec3(p)) return kInvalidU32;
+    auto& src = *index_;
+    auto& queue = src.stack;
+    const auto& tree = src.tree;
+    const auto distance = [&](const Box3d& b) {
+        return distSq(p, {std::clamp(p.x, b.mn.x, b.mx.x), std::clamp(p.y, b.mn.y, b.mx.y),
+                          std::clamp(p.z, b.mn.z, b.mx.z)});
+    };
+    u32 face = kInvalidU32;
+    f64 best = kInf;
+    queue.push_back(0);
+    while (!queue.empty()) {
+        const auto& node = tree.nodes[queue.back()];
+        queue.pop_back();
+        if (distance(node.box) > best) continue;
+        if (node.count == 0) {
+            const f64 dl = distance(tree.nodes[node.left].box), dr = distance(tree.nodes[node.right].box);
+            if (std::max(dl, dr) <= best) queue.push_back(dl <= dr ? node.right : node.left);
+            if (std::min(dl, dr) <= best) queue.push_back(dl <= dr ? node.left : node.right);
+            continue;
+        }
+        for (u32 j = 0; j < node.count; ++j) {
+            const auto f = tree.triOrder[node.left + j];
+            if (distance(tree.triBoxes[f]) > best) continue;
+            const size_t c = size_t(f) * 3;
+            Vec3d bary;
+            const auto q = closestPointOnTriangle(p, src.point(c), src.point(c + 1), src.point(c + 2), &bary);
+            const auto d = distSq(p, q);
+            if (d < best || (d == best && f < face)) {
+                best = d;
+                face = f;
+                weights = bary;
+            }
+        }
+    }
+    return face;
+}
 
 bool groupParts(std::span<PartRow> rows) {
     if (rows.size() >= kInvalidU32) return false;

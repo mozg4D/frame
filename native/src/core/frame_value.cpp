@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <list>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -228,7 +229,7 @@ void normalizeNumericKindsToDouble(FrameValue& root) {
 }
 
 bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* outError) {
-    ExpansionBudget budget{ExpansionBudget::available()};
+    ExpansionBudget budget;
     return decodeFrameValue(bytes, out, budget, outError);
 }
 
@@ -399,25 +400,59 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, ExpansionBudge
     return true;
 }
 
+struct RowEncoder {
+    const FrameValueRows& source;
+    FrameValue slot;
+    std::list<std::string> interned;
+    bool visited = false;
+};
+
 // Drop command-only key ordering when linking the document codec alone.
-template<bool CommandKey>
+template<bool CommandKey, bool Projected = false>
 static bool encodeValues(const FrameValue* value, std::span<const FrameValue* const> fields,
-                         std::vector<u8>& outBytes, std::string* outError) {
+                         std::vector<u8>& outBytes, std::string* outError, RowEncoder* source = nullptr) {
+    RowEncoder* const rows = Projected ? source : nullptr;
     outBytes.clear();
     std::unordered_map<std::string_view, u64> strings;
 
     struct Writer {
         std::vector<u8>& bytes;
-        void byte(u64 v) { bytes.push_back(static_cast<u8>(v)); }
-    } writer{outBytes};
+        ExpansionBudget heap;
+        bool ok = true;
+        bool room(u64 n) {
+            if constexpr (!Projected) return true;
+            if (n <= bytes.capacity() - bytes.size()) return true;
+            if (heap.grow(bytes, u64(bytes.size()) + n)) return true;
+            ok = false;
+            return false;
+        }
+        void byte(u64 v) {
+            if constexpr (Projected) {
+                if (bytes.size() == bytes.capacity() && !room(1)) return;
+            }
+            bytes.push_back(static_cast<u8>(v));
+        }
+    } writer{outBytes, {rows ? ExpansionBudget::remainingBytes() : UINT64_MAX}};
     auto writeText = [&](const std::string& s) {
         const auto [it, inserted] = strings.try_emplace(s, strings.size());
         if (!inserted) {
             wire::writeString(writer, static_cast<i64>(it->second), false, 0);
             return;
         }
+        if constexpr (Projected) {
+            // Unlike a document, a projected row can overwrite any prior string.
+            // Own exactly one copy per distinct string, keeping the same wire IDs.
+            if (!writer.heap.take(sizeof(std::string) + 2 * sizeof(void*) + s.size())) {
+                writer.ok = false;
+                return;
+            }
+            auto node = strings.extract(it);
+            node.key() = rows->interned.emplace_back(s);
+            strings.insert(std::move(node));
+        }
         if (fvIsStrictUtf8(s)) {
             wire::writeString(writer, -1, false, s.size());
+            if (!writer.room(s.size())) return;
             outBytes.insert(outBytes.end(), reinterpret_cast<const u8*>(s.data()),
                             reinterpret_cast<const u8*>(s.data()) + s.size());
         } else {
@@ -425,6 +460,7 @@ static bool encodeValues(const FrameValue* value, std::span<const FrameValue* co
             // instead of emitting invalid UTF-8 under tag 7 (which PWA fatal TextDecoder rejects).
             const auto units = utf16Units(s);
             wire::writeString(writer, -1, true, units.size());
+            if (!writer.room(u64(units.size()) * 2)) return;
             for (u16 u : units) {
                 outBytes.push_back(static_cast<u8>(u & 0xFFu));
                 outBytes.push_back(static_cast<u8>((u >> 8) & 0xFFu));
@@ -440,10 +476,11 @@ static bool encodeValues(const FrameValue* value, std::span<const FrameValue* co
     };
     std::vector<Container> stack;
     auto writeValue = [&](const FrameValue& v) -> bool {
+        if constexpr (Projected) if (!writer.ok) return false;
         switch (v.kind) {
-            case FrameValue::Kind::Null:      outBytes.push_back(0); return true;
-            case FrameValue::Kind::Undefined: outBytes.push_back(1); return true;
-            case FrameValue::Kind::Bool:      outBytes.push_back(v.boolVal ? 3 : 2); return true;
+            case FrameValue::Kind::Null:      writer.byte(0); return true;
+            case FrameValue::Kind::Undefined: writer.byte(1); return true;
+            case FrameValue::Kind::Bool:      writer.byte(v.boolVal ? 3 : 2); return true;
             case FrameValue::Kind::Int: {
                 const u64 mag = (v.intVal >= 0) ? static_cast<u64>(v.intVal) : static_cast<u64>(-(v.intVal + 1));
                 if (mag > kMaxSafeInt) return false;
@@ -451,6 +488,7 @@ static bool encodeValues(const FrameValue* value, std::span<const FrameValue* co
                 return true;
             }
             case FrameValue::Kind::Double:
+                if (!writer.room(9)) return false;
                 outBytes.push_back(6);
                 fvWriteF64LE(outBytes, v.dblVal);
                 return true;
@@ -462,11 +500,18 @@ static bool encodeValues(const FrameValue* value, std::span<const FrameValue* co
                     if (outError) *outError = "Invalid HASH typed array kind or byte alignment";
                     return false;
                 }
+                if (!writer.room(v.typedVal.bytes.size())) return false;
                 outBytes.insert(outBytes.end(), v.typedVal.bytes.begin(), v.typedVal.bytes.end());
                 return true;
             case FrameValue::Kind::Array: {
                 // Use the Web vector tags only when packing preserves every
                 // element's kind. Float64 vectors keep their exact bits, including -0.
+                if (rows && &v == rows->source.target) {
+                    rows->visited = true;
+                    wire::writeCollection(writer, rows->source.count, 9);
+                    if (rows->source.count) stack.push_back({&v, 0, {}});
+                    return true;
+                }
                 const auto& items = v.arrayVal;
                 const int tag = wire::vectorTag([&](size_t i) {
                     const auto& item = items[i];
@@ -478,6 +523,7 @@ static bool encodeValues(const FrameValue* value, std::span<const FrameValue* co
                     if (!items.empty()) stack.push_back({&v, 0, {}});
                     return true;
                 }
+                if (tag == 13 && !writer.room(u64(items.size()) * 8)) return false;
                 for (const auto& item : items) {
                     if (tag == 13) fvWriteF64LE(outBytes, item.dblVal);
                     else wire::writeWord(writer, item.intVal);
@@ -503,12 +549,16 @@ static bool encodeValues(const FrameValue* value, std::span<const FrameValue* co
         while (!stack.empty()) {
             auto& [parent, next, order] = stack.back();
             const bool array = parent->isArray();
-            if (next == (array ? parent->arrayVal.size() : parent->objectVal.size())) {
+            const bool projected = rows && parent == rows->source.target;
+            if (next == (projected ? rows->source.count : array ? parent->arrayVal.size() : parent->objectVal.size())) {
                 stack.pop_back();
                 continue;
             }
             const size_t i = next++;
-            if (array) {
+            if (projected) {
+                rows->source.read(i, rows->slot);
+                if (!rows->slot.isObject() || !writeValue(rows->slot)) return false;
+            } else if (array) {
                 if (!writeValue(parent->arrayVal[i])) return false;
             } else {
                 const auto& field = order.empty() ? parent->objectVal[i] : *order[i];
@@ -520,7 +570,7 @@ static bool encodeValues(const FrameValue* value, std::span<const FrameValue* co
     };
 
     if (value != nullptr) {
-        if (!visit(*value)) {
+        if (!visit(*value) || (Projected && (!writer.ok || !rows->visited))) {
             outBytes.clear();
             if (outError) *outError = "Failed to encode FrameValue binary tree";
             return false;
@@ -540,6 +590,14 @@ static bool encodeValues(const FrameValue* value, std::span<const FrameValue* co
 
 bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::string* outError) {
     return encodeValues<false>(&value, {}, outBytes, outError);
+}
+
+bool encodeFrameValueRows(const FrameValue& root, const FrameValueRows& rows,
+                          std::vector<u8>& outBytes, std::string* outError) {
+    if (!rows.target || !rows.target->isArray() || !rows.target->arrayVal.empty() || rows.key ||
+        (rows.count && !rows.read)) return false;
+    RowEncoder encoder{rows, {}, {}};
+    return encodeValues<false, true>(&root, {}, outBytes, outError, &encoder);
 }
 
 bool encodeFrameValueWithFlags(const FrameValue& value, ValueEncodeFlags flags,
@@ -908,7 +966,7 @@ bool flattenFrameValueToTape(const FrameValue& root, std::vector<u8>& outTape) {
 bool extractFrameValueStrings(std::span<const u8> wireBytes, std::vector<std::string>& outStrings,
                               std::string* outError) {
     outStrings.clear();
-    ExpansionBudget budget{ExpansionBudget::available()};
+    ExpansionBudget budget;
     ValueReader reader(wireBytes, budget);
     FrameValue decoded;
     if (!reader.read(decoded)) {

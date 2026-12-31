@@ -10,7 +10,7 @@ namespace frame::ui {
 // Records borrow one UTF-8 pool per submission. Coordinates are logical pixels
 // on input. All rounded clip and raster edges are in physical pixels on output.
 struct Widget {
-    enum Kind : u32 { Box, Label, Icon, BrowserRow, Tag, Field, Button, Menu, Clip, Property };
+    enum Kind : u32 { Box, Label, Icon, BrowserRow, Tag, Field, Button, Menu, Clip, Property, TagRange };
     u32 kind, flags, color, accent;
     f32 x, y, width, height;
     u32 offset, length, arg0, arg1;
@@ -23,7 +23,6 @@ struct Surface {
     std::vector<GpuUiQuad> quads;
     f32 scale=1;
     Vec4f bounds{};
-    BrowserColumns last{};
     Vec4f tagClip{};
     f32 tagX=0;
     f32 rowY=0;
@@ -53,12 +52,27 @@ struct Surface {
         const f32 y=(r.y+r.w-GlyphAtlas::lineHeightPx(pxSize))*.5f;
         atlas.text([this](const GpuUiQuad& q){quads.push_back(q);},s,x,y,crop(r,clip),FontKind::Mono,pxSize,color);
     }
+    BrowserColumns columns(const Widget& item, std::string_view name) {
+        const f32 need=atlas.measureUtf8(name,FontKind::Mono,px(14)).x/scale+4;
+        return browserColumns(item.width,item.arg0,need,item.arg1,item.shift,item.pan);
+    }
+    // One command per tagged row in display order, including unmounted rows.
+    // The first command carries the endpoint chip indices in color and accent.
+    static void selectTags(std::span<Widget> rows) {
+        const auto& first=rows.front();
+        const auto a=double(first.x)+17.*first.color,b=double(rows.back().x)+17.*first.accent;
+        const auto left=std::min(a,b)-1./64,right=std::max(a,b)+1./64;
+        for (auto& w:rows) {
+            const double count=w.arg1;
+            w.arg0=u32(std::clamp(std::ceil((left-w.x)/17.),0.,count));
+            w.arg1=u32(std::clamp(std::floor((right-w.x)/17.)+1,0.,count));
+        }
+    }
     void row(Widget& item, std::string_view name) {
         const auto flags=item.flags;
         const auto y=rowY=item.y;
         const auto width=item.width;
-        const f32 need=atlas.measureUtf8(name,FontKind::Mono,px(14)).x/scale+4;
-        last=browserColumns(width,item.arg0,need,item.arg1,item.shift,item.pan);
+        const auto last=columns(item,name);
         if (flags&0x303) box(rect(0,y,width,17),bounds,(flags&256)?palette::kBgDropChild:(flags&513)?palette::kBgRowSel:palette::kBgRowHover,0,
                               flags&512?0xff9d7e65:0,flags&512?1.f:0.f);
         const auto button=[&](f32 x,u32 id,u32 bit) {
@@ -66,16 +80,15 @@ struct Surface {
             if (flags&bit) box(r,bounds,0xff444444);
             icon(r,bounds,id);
         };
-        if (flags&4) button(last.indent,flags&16?7:flags&8?1:2,1024);
+        if (flags&4) button(last.indent,flags&8?1:2,1024);
         button(width-32,flags&32?3:4,2048);
         if (flags&64) button(width-16,flags&128?5:6,4096);
         if (!(flags&8192)) label(name,rect(last.indent+16,y,last.nameWidth,17),bounds,item.color,px(14),false,px(2+last.namePan));
-        tagX=width-32-last.tagWidth;
-        tagClip=crop(bounds,rect(tagX,y,last.tagWidth,17));
-        tagX+=last.tagPan+1;
+        tagClip=crop(bounds,rect(width-32-last.tagWidth,y,last.tagWidth,17));
+        tagX=last.firstTag(width);
         // Return the actual hit extents, including the clamped offsets.
         item.x=last.indent+16; item.width=last.nameWidth; item.height=last.tagWidth;
-        item.shift=last.namePan; item.pan=last.tagPan; item.extra=need;
+        item.shift=last.namePan; item.pan=last.tagPan; item.extra=last.nameNeed;
     }
     void button(const Widget& w,Vec4f r,std::string_view text,f32 size) {
         const bool on=w.flags&1,hover=w.flags&2,tab=w.flags&4;
@@ -185,6 +198,7 @@ struct Surface {
                 }
                 case Widget::Icon: icon(r,bounds,w.arg0,w.shift);break;
                 case Widget::BrowserRow: row(w,text);break;
+                case Widget::TagRange: w.x=columns(w,text).firstTag(w.width);break;
                 case Widget::Tag: {
                     const auto chip=rect(tagX+17*f32(w.arg0),rowY,16,16);
                     if (chip.z<=tagClip.x || chip.x>=tagClip.z) break;
@@ -200,6 +214,7 @@ struct Surface {
                 default: break;
             }
         }
+        if (!widgets.empty() && widgets.front().kind==Widget::TagRange) selectTags(widgets);
     }
     void field(Widget& w,Vec4f r,std::string_view text,f32 size) {
         FieldState f;

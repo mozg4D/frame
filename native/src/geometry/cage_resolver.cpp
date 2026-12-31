@@ -111,29 +111,6 @@ bool fitBestPlane(std::span<const Vec3d> pts, BestPlane& out) {
     return true;
 }
 
-// Matches index.html SurfacePatch.tangentVector(cp, t) L1088-1119
-Vec3d cubicEndTangent(const std::array<Vec3d, 4>& c, f64 t) {
-    const f64 u = 1.0 - t;
-    const f64 b0 = 3.0 * u * u, b1 = 6.0 * u * t, b2 = 3.0 * t * t;
-    Vec3d d = (c[1] - c[0]) * b0 + (c[2] - c[1]) * b1 + (c[3] - c[2]) * b2;
-    if (dot(d, d) > 1e-24) return d;
-    if (t <= 1e-12) {
-        for (int i = 1; i < 4; ++i) {
-            const Vec3d dv = c[i] - c[0];
-            if (dot(dv, dv) > 1e-24) return dv;
-        }
-    } else if (t >= 1.0 - 1e-12) {
-        for (int i = 2; i >= 0; --i) {
-            const Vec3d dv = c[3] - c[i];
-            if (dot(dv, dv) > 1e-24) return dv;
-        }
-    } else {
-        const Vec3d dd = ((c[2] - c[1] * 2.0 + c[0]) * u + (c[3] - c[2] * 2.0 + c[1]) * t) * 6.0;
-        if (dot(dd, dd) > 1e-24) return dd;
-    }
-    return c[3] - c[0];
-}
-
 struct NestItem {
     const std::vector<Vec2d>* poly = nullptr;
     f64 area = 0.0;
@@ -276,7 +253,7 @@ struct Hash128 {
 };
 
 // ============================================================================
-// Span key for coincident parallel-span deduplication (index.html L9870-9874)
+// Span key for coincident parallel-span deduplication
 // ============================================================================
 struct SpanKey {
     u32 a = 0;
@@ -325,7 +302,7 @@ SpanKey makeSpanKey(const SplineCageData& cage, const SplineSegment& seg) {
 }
 
 // ============================================================================
-// Core graph / extractCells port (index.html L2906-4224)
+// Core graph / extractCells port
 // ============================================================================
 struct ExNode {
     u32 origKey = 0; // Original vertex index, or >= cageVertCount for virtual pinched-fan splits
@@ -374,7 +351,7 @@ struct ExGraph {
     std::vector<std::vector<u32>> adj;
     f64 eps = 1e-7;
     f64 scale = 1.0;
-    u32 curveSamples = 16;
+    static constexpr u32 curveSamples = 16;
 
     u32 from(u32 he) const { return (he & 1u) ? edges[he >> 1u].b : edges[he >> 1u].a; }
     u32 to(u32 he) const { return (he & 1u) ? edges[he >> 1u].a : edges[he >> 1u].b; }
@@ -476,13 +453,12 @@ struct ShellCheck {
 
 struct SearchStats {
     u32 searchNodes = 0;
-    bool selectionSearchComplete = true;
+    bool storageError = false;
     u32 improvingSolutions = 0;
     bool hasScore = false;
     f64 score = 0.0;
     bool ambiguousSelection = false;
     bool forcedSelection = false;
-    bool searchLimited = false;
     u32 ignoredAmbiguousCells = 0;
     u32 independentSearches = 0;
 };
@@ -490,7 +466,6 @@ struct SearchStats {
 bool buildExGraph(const std::vector<ExNode>& inNodes,
                   const std::vector<ExEdgeInput>& inEdges,
                   f64 tolerance,
-                  u32 curveSamples,
                   ExGraph& G,
                   std::string* outError) {
     if (inNodes.empty()) {
@@ -498,7 +473,6 @@ bool buildExGraph(const std::vector<ExNode>& inNodes,
         return false;
     }
     G = ExGraph{};
-    G.curveSamples = curveSamples;
     std::unordered_map<u32, u32> keyToIdx;
     keyToIdx.reserve(inNodes.size() * 2u);
     G.nodeKeys.reserve(inNodes.size());
@@ -863,12 +837,17 @@ bool splitComponents(const ExGraph& G, const std::vector<ExCandidate>& S, std::v
 
     out.clear();
     out.reserve(groupOrder.size());
+    // Assign each candidate once. Scanning the full list per component is
+    // quadratic for imported drawings with many disconnected contours.
+    std::unordered_map<u32, std::vector<u32>> byRoot;
+    byRoot.reserve(groupOrder.size());
+    for (u32 ci = 0; ci < S.size(); ++ci)
+        if (!S[ci].edgeIds.empty()) byRoot[findRoot(S[ci].edgeIds.front())].push_back(ci);
     for (u32 root : groupOrder) {
         const auto& edgeList = groups[root];
         SubComponent sc{};
         sc.G.eps = G.eps;
         sc.G.scale = G.scale;
-        sc.G.curveSamples = G.curveSamples;
         std::unordered_map<u32, u32> emap;
         std::unordered_map<u32, u32> vmap;
         std::vector<u32> verts;
@@ -899,15 +878,14 @@ bool splitComponents(const ExGraph& G, const std::vector<ExCandidate>& S, std::v
             sc.G.adj[e.a].push_back(2u * static_cast<u32>(idx));
             sc.G.adj[e.b].push_back(2u * static_cast<u32>(idx) + 1u);
         }
-        for (u32 ci = 0; ci < static_cast<u32>(S.size()); ++ci) {
-            if (!S[ci].edgeIds.empty() && emap.contains(S[ci].edgeIds[0])) {
-                sc.candMap.push_back(ci);
-                ExCandidate c = S[ci];
-                for (u32& eid : c.edgeIds) eid = emap[eid];
-                for (auto& lp : c.loops) {
-                    for (u32& he : lp) he = 2u * emap[he >> 1u] + (he & 1u);
-                }
-                sc.S.push_back(std::move(c));
+        if (auto it = byRoot.find(root); it != byRoot.end()) {
+            sc.candMap = std::move(it->second);
+            sc.S.reserve(sc.candMap.size());
+            for (u32 ci : sc.candMap) {
+                auto& c = sc.S.emplace_back(S[ci]);
+                for (u32& eid : c.edgeIds) eid = emap.at(eid);
+                for (auto& lp : c.loops)
+                    for (u32& he : lp) he = 2u * emap.at(he >> 1u) + (he & 1u);
             }
         }
         out.push_back(std::move(sc));
@@ -915,49 +893,32 @@ bool splitComponents(const ExGraph& G, const std::vector<ExCandidate>& S, std::v
     return true;
 }
 
-bool solveClosedShell(const ExGraph& G,
-                      const std::vector<ExCandidate>& S,
-                      u32 maxSearchNodes,
-                      bool partitioned,
-                      std::vector<u32>& outChosen,
-                      SearchStats& stats);
-
-u32 searchShare(u32 budget, size_t parts) {
-    return budget ? std::max<u32>(1u, budget / static_cast<u32>(parts)) : 0u;
-}
-
 // Both shell searches visit ordered alternatives and exclude earlier siblings.
 // Keep that order on an explicit stack, charging only live branches.
-bool searchShell(u32& nodes, u32 budget, auto choices, auto take, auto undo, auto lock, auto unlock) {
+bool searchShell(u32& nodes, auto choices, auto take, auto undo, auto lock, auto unlock) {
     struct Level {
         std::vector<u32> ids;
         size_t next = 0;
         u64 bytes() const { return 2 * sizeof(Level) + ids.capacity() * sizeof(u32); }
     };
-    ExpansionBudget memory{ExpansionBudget::available()};
+    ExpansionBudget memory{};
     std::vector<Level> stack;
-    bool limited = false;
     for (;;) {
         if (nodes != kInvalidU32) ++nodes;
-        limited = budget && nodes > budget;
-        if (!limited) {
-            Level level;
-            choices(level.ids);
-            if (!level.ids.empty()) {
-                if (memory.take(level.bytes())) {
-                    take(level.ids.front());
-                    stack.push_back(std::move(level));
-                    continue;
-                }
-                limited = true;
-            }
+        Level next;
+        choices(next.ids);
+        if (!next.ids.empty()) {
+            if (!memory.take(next.bytes())) return false;
+            take(next.ids.front());
+            stack.push_back(std::move(next));
+            continue;
         }
         for (;;) {
-            if (stack.empty()) return limited;
+            if (stack.empty()) return true;
             auto& level = stack.back();
             const auto id = level.ids[level.next];
             undo(id);
-            if (!limited && level.next + 1 < level.ids.size() && lock(id)) {
+            if (level.next + 1 < level.ids.size() && lock(id)) {
                 take(level.ids[++level.next]);
                 break;
             }
@@ -970,7 +931,6 @@ bool searchShell(u32& nodes, u32 budget, auto choices, auto take, auto undo, aut
 
 std::vector<u32> solveOpenComponent(const ExGraph& G,
                                     const std::vector<ExCandidate>& S,
-                                    u32 budget,
                                     SearchStats& stats) {
     if (S.empty()) return {};
     const size_t m = G.edges.size();
@@ -1117,12 +1077,9 @@ std::vector<u32> solveOpenComponent(const ExGraph& G,
         if (!clusterMap.contains(root)) clusterOrder.push_back(root);
         clusterMap[root].push_back(active[ai]);
     }
-    const u32 clusterBudget = searchShare(budget, clusterOrder.size());
     std::vector<u32> kept = fixed;
     u32 totalNodes = 0;
     bool anyAmbiguous = false;
-    bool allComplete = true;
-    bool anyLimited = false;
     u32 totalIgnored = 0;
 
     for (u32 root : clusterOrder) {
@@ -1389,55 +1346,12 @@ std::vector<u32> solveOpenComponent(const ExGraph& G,
             });
             opts.resize(opts.size() - needDrop + 1u);
         };
-        const bool limited = searchShell(nodes, clusterBudget, choices, dropCand, undropCand, lockCand, unlockCand);
-
-        if (limited && !hasBestSet) {
-            std::fill(alive.begin(), alive.end(), u8{1});
-            unused = 0; dropped = 0; keptCost = 0.0;
-            for (size_t ci = 0; ci < r; ++ci) keptCost += candCost[ci];
-            for (size_t le = 0; le < elen; ++le) deg[le] = static_cast<u32>(baseDeg[le] + edgeActive[le].size());
-            for (;;) {
-                i32 bestCi = -1;
-                u32 bestNu = std::numeric_limits<u32>::max();
-                u32 bestOh = 0;
-                f64 bestC = -1.0;
-                for (u32 ci = 0; ci < static_cast<u32>(r); ++ci) {
-                    if (!alive[ci]) continue;
-                    const u32 oh = overHits(ci);
-                    if (!oh) continue;
-                    const u32 nu = newUnused(ci);
-                    const f64 c = candCost[ci];
-                    if (bestCi < 0 || nu < bestNu || (nu == bestNu && (oh > bestOh || (oh == bestOh && (c > bestC || (c == bestC && ci < static_cast<u32>(bestCi))))))) {
-                        bestCi = static_cast<i32>(ci); bestNu = nu; bestOh = oh; bestC = c;
-                    }
-                }
-                if (bestCi < 0) break;
-                dropCand(static_cast<u32>(bestCi));
-            }
-            std::vector<u32> odd;
-            while (clusterOrientConflict(odd)) {
-                std::vector<u32> opts;
-                for (u32 ci : odd) if (alive[ci]) opts.push_back(ci);
-                if (opts.empty()) break;
-                std::sort(opts.begin(), opts.end(), [&](u32 a, u32 b) {
-                    const u32 ua = newUnused(a), ub = newUnused(b);
-                    if (ua != ub) return ua < ub;
-                    if (candCost[a] != candCost[b]) return candCost[a] > candCost[b];
-                    return a < b;
-                });
-                dropCand(opts[0]);
-            }
-            bestSet.clear();
-            for (u32 ci = 0; ci < static_cast<u32>(r); ++ci) if (alive[ci]) bestSet.push_back(ci);
-            hasBestSet = true;
+        if (!searchShell(nodes, choices, dropCand, undropCand, lockCand, unlockCand)) {
+            stats.storageError = true;
+            return {};
         }
         totalNodes += nodes;
-        if (limited) {
-            anyLimited = true;
-            anyAmbiguous = true;
-            allComplete = false;
-            if (hasBestSet) for (u32 ci : bestSet) kept.push_back(clusterCands[ci]);
-        } else if (hasBestSet) {
+        if (hasBestSet) {
             if (ambiguous) {
                 anyAmbiguous = true;
                 totalIgnored += static_cast<u32>(bestSet.size() - common.size());
@@ -1482,100 +1396,14 @@ std::vector<u32> solveOpenComponent(const ExGraph& G,
     }
     stats.searchNodes += totalNodes;
     stats.ambiguousSelection = stats.ambiguousSelection || anyAmbiguous;
-    stats.selectionSearchComplete = stats.selectionSearchComplete && allComplete;
-    if (anyLimited) stats.searchLimited = true;
     stats.ignoredAmbiguousCells += totalIgnored;
     return kept;
 }
 
-std::vector<u32> solveOpenFallback(const ExGraph& G,
-                                   const std::vector<ExCandidate>& S,
-                                   u32 maxSearchNodes,
-                                   bool partitioned,
-                                   SearchStats& stats) {
-    if (S.empty()) return {};
-    const u32 budget = maxSearchNodes;
-    if (!partitioned) {
-        std::vector<SubComponent> parts;
-        if (splitComponents(G, S, parts)) {
-            std::vector<u32> out;
-            const u32 subBudget = searchShare(budget, parts.size());
-            u32 nodes = 0, ignored = 0;
-            bool ambiguous = false, complete = true, limited = false;
-            for (const auto& part : parts) {
-                if (part.S.empty()) continue;
-                SearchStats cd{};
-                std::vector<u32> closed;
-                if (solveClosedShell(part.G, part.S, subBudget, true, closed, cd) && !cd.searchLimited) {
-                    for (u32 idx : closed) out.push_back(part.candMap[idx]);
-                    nodes += cd.searchNodes;
-                    ambiguous = ambiguous || cd.ambiguousSelection;
-                    complete = complete && cd.selectionSearchComplete;
-                    ignored += cd.ignoredAmbiguousCells;
-                } else {
-                    SearchStats od{};
-                    auto open = solveOpenComponent(part.G, part.S, subBudget, od);
-                    for (u32 idx : open) out.push_back(part.candMap[idx]);
-                    nodes += cd.searchNodes + od.searchNodes;
-                    ambiguous = ambiguous || od.ambiguousSelection;
-                    complete = complete && od.selectionSearchComplete;
-                    limited = limited || od.searchLimited;
-                    ignored += od.ignoredAmbiguousCells;
-                }
-            }
-            stats.searchNodes += nodes;
-            stats.ambiguousSelection = stats.ambiguousSelection || ambiguous;
-            stats.selectionSearchComplete = stats.selectionSearchComplete && complete;
-            if (limited) stats.searchLimited = true;
-            stats.ignoredAmbiguousCells += ignored;
-            return out;
-        }
-    }
-    return solveOpenComponent(G, S, budget, stats);
-}
-
-bool solveClosedShell(const ExGraph& G,
-                      const std::vector<ExCandidate>& S,
-                      u32 maxSearchNodes,
-                      bool partitioned,
-                      std::vector<u32>& outChosen,
-                      SearchStats& stats) {
-    outChosen.clear();
-    if (!partitioned) {
-        std::vector<SubComponent> parts;
-        if (splitComponents(G, S, parts)) {
-            std::vector<u32> combined;
-            bool failed = false;
-            u32 nodes = 0;
-            bool ambiguous = false, complete = true;
-            f64 score = 0.0;
-            const u32 subBudget = searchShare(maxSearchNodes, parts.size());
-            for (const auto& part : parts) {
-                SearchStats sub{};
-                std::vector<u32> subChosen;
-                if (solveClosedShell(part.G, part.S, subBudget, true, subChosen, sub)) {
-                    for (u32 idx : subChosen) combined.push_back(part.candMap[idx]);
-                } else {
-                    failed = true;
-                }
-                nodes += sub.searchNodes;
-                ambiguous = ambiguous || sub.ambiguousSelection;
-                complete = complete && sub.selectionSearchComplete;
-                if (sub.hasScore) score += sub.score;
-            }
-            stats.searchNodes = nodes;
-            stats.selectionSearchComplete = complete;
-            stats.ambiguousSelection = ambiguous;
-            stats.independentSearches = static_cast<u32>(parts.size());
-            stats.hasScore = true;
-            stats.score = score;
-            stats.improvingSolutions = failed ? 0u : 1u;
-            if (failed) return false;
-            outChosen = std::move(combined);
-            return true;
-        }
-    }
-
+bool solveClosedComponent(const ExGraph& G,
+                          const std::vector<ExCandidate>& S,
+                          std::vector<u32>& outChosen,
+                          SearchStats& stats) {
     const size_t m = G.edges.size();
     std::vector<std::vector<u32>> eToCands(m);
     for (u32 ci = 0; ci < static_cast<u32>(S.size()); ++ci) {
@@ -1591,7 +1419,6 @@ bool solveClosedShell(const ExGraph& G,
             f64 totalCost = 0.0;
             for (const auto& c : S) totalCost += c.cost;
             stats.searchNodes = 0;
-            stats.selectionSearchComplete = true;
             stats.improvingSolutions = 1;
             stats.hasScore = true;
             stats.score = totalCost;
@@ -1689,19 +1516,14 @@ bool solveClosedShell(const ExGraph& G,
         chosen.pop_back();
         usedCand[ci] = 0u;
     };
-    const bool limitHit = searchShell(nodes, maxSearchNodes, choices, take, undo,
-        [&](u32 ci) { excluded[ci] = 1u; return true; }, [&](u32 ci) { excluded[ci] = 0u; });
-
+    if (!searchShell(nodes, choices, take, undo,
+            [&](u32 ci) { excluded[ci] = 1u; return true; }, [&](u32 ci) { excluded[ci] = 0u; })) {
+        stats.storageError = true;
+        return false;
+    }
     stats.searchNodes = nodes;
-    stats.selectionSearchComplete = !limitHit;
     stats.improvingSolutions = solutions;
     if (std::isfinite(bestScore)) { stats.hasScore = true; stats.score = bestScore; }
-    if (limitHit) {
-        stats.ambiguousSelection = true;
-        stats.searchLimited = true;
-        outChosen = solveOpenFallback(G, S, maxSearchNodes, false, stats);
-        return true;
-    }
     stats.ambiguousSelection = ambiguous;
     if (!hasBest) return false;
     if (ambiguous) {
@@ -1712,6 +1534,42 @@ bool solveClosedShell(const ExGraph& G,
         outChosen = std::move(best);
     }
     return true;
+}
+
+// Select each connected component once. An open component cannot invalidate
+// a separate closed one. A storage failure must never publish a partial shell.
+bool solveShell(const ExGraph& graph, const std::vector<ExCandidate>& candidates,
+                bool closedOnly, std::vector<u32>& chosen, SearchStats& stats) {
+    std::vector<SubComponent> parts;
+    if (!splitComponents(graph, candidates, parts)) {
+        if (solveClosedComponent(graph, candidates, chosen, stats)) return true;
+        if (!closedOnly && !stats.storageError) chosen = solveOpenComponent(graph, candidates, stats);
+        return false;
+    }
+    bool allClosed = true;
+    stats.independentSearches = static_cast<u32>(parts.size());
+    stats.hasScore = true;
+    for (const auto& part : parts) {
+        SearchStats sub{};
+        std::vector<u32> selected;
+        const bool closed = solveClosedComponent(part.G, part.S, selected, sub);
+        if (!closed && closedOnly && !sub.storageError) return false;
+        if (!closed && !sub.storageError) {
+            allClosed = false;
+            selected = solveOpenComponent(part.G, part.S, sub);
+        }
+        if (sub.storageError) {
+            stats.storageError = true;
+            return false;
+        }
+        for (auto index : selected) chosen.push_back(part.candMap[index]);
+        stats.searchNodes += sub.searchNodes;
+        stats.ambiguousSelection |= sub.ambiguousSelection;
+        stats.ignoredAmbiguousCells += sub.ignoredAmbiguousCells;
+        if (sub.hasScore) stats.score += sub.score;
+    }
+    stats.improvingSolutions = allClosed ? 1u : 0u;
+    return allClosed;
 }
 
 bool extractCells(const std::vector<ExNode>& rawNodes,
@@ -1725,14 +1583,8 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
         if (outError) *outError = "Invalid tolerance";
         return false;
     }
-    if (opts.curveSamples < 1u) {
-        if (outError) *outError = "Invalid option curveSamples";
-        return false;
-    }
-    const u32 maxSearchNodes = opts.maxSearchNodes;
-
     ExGraph G;
-    if (!buildExGraph(rawNodes, rawEdges, opts.tolerance, opts.curveSamples, G, outError)) return false;
+    if (!buildExGraph(rawNodes, rawEdges, opts.tolerance, G, outError)) return false;
 
     auto& diag = out.diagnostics;
     diag.geometricIntersectionCheck = false;
@@ -1747,7 +1599,7 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
         return true;
     }
 
-    // 2-core dangling tree pruning (index.html L3826-3853)
+    // 2-core dangling tree pruning
     std::vector<u32> peeledSegs;
     {
         std::vector<u32> deg(G.adj.size());
@@ -1797,7 +1649,7 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
                 diag.reason = "no-cycles";
                 return true;
             }
-            if (!buildExGraph(keptNodes, keptEdges, opts.tolerance, opts.curveSamples, G, outError)) return false;
+            if (!buildExGraph(keptNodes, keptEdges, opts.tolerance, G, outError)) return false;
         } else {
             bool anyZero = false;
             for (u32 d : deg) if (d == 0u) { anyZero = true; break; }
@@ -1818,16 +1670,15 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
                     ke.b = vmap[ke.b];
                     keptEdges.push_back(ke);
                 }
-                if (!buildExGraph(keptNodes, keptEdges, opts.tolerance, opts.curveSamples, G, outError)) return false;
+                if (!buildExGraph(keptNodes, keptEdges, opts.tolerance, G, outError)) return false;
             }
         }
     }
 
     std::vector<ExCandidate> S;
     std::unordered_set<std::string> seenKeys;
-    bool candidateCapReached = false;
 
-    ExpansionBudget candidateBytes{ExpansionBudget::available()};
+    ExpansionBudget candidateBytes{};
     auto addCandidate = [&](std::vector<std::vector<u32>> loops, bool planar, bool hasArea, f64 area) {
         if (loops.empty()) return true;
         for (const auto& lp : loops) if (lp.size() < 2u) return true;
@@ -1840,7 +1691,6 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
         if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) return true;
         std::string key(reinterpret_cast<const char*>(sorted.data()), sorted.size() * sizeof(u32));
         if (seenKeys.contains(key)) return true;
-        if (opts.maxCandidates && S.size() >= opts.maxCandidates) { candidateCapReached = true; return true; }
         // Account for candidate vector growth, loop storage and the deduplication key.
         u64 bytes = 2 * sizeof(ExCandidate) + sizeof(key) + key.capacity() +
             loops.capacity() * sizeof(loops[0]) + flatIds.capacity() * sizeof(u32);
@@ -1865,7 +1715,7 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
             poly.push_back(pl.project(pts[(he & 1u) ? pts.size() - 1u - k : k]));
     };
 
-    // Stage 1: Planar clustering & CCW half-edge face walk (index.html L3901-4039)
+    // Stage 1: Planar clustering & CCW half-edge face walk
     {
         std::vector<ExPlane> planes;
         struct BinKey {
@@ -2137,7 +1987,7 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
         diag.planarRule = "even-odd";
     }
 
-    // Planar shell shortcut (index.html L4040-4042)
+    // Planar shell shortcut
     bool allGraphPlanar = false;
     {
         std::vector<Vec3d> allCp;
@@ -2149,16 +1999,17 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
     bool hasShortcut = false;
     std::vector<u32> shortcutN;
     SearchStats shortcutK{};
+    auto storageFailure = [&] {
+        if (outError) *outError = "Insufficient storage for spline shell selection";
+        return false;
+    };
     if (!allGraphPlanar && !S.empty()) {
-        if (solveClosedShell(G, S, maxSearchNodes, false, shortcutN, shortcutK)) {
-            hasShortcut = true;
-        }
+        hasShortcut = solveShell(G, S, true, shortcutN, shortcutK);
+        if (shortcutK.storageError) return storageFailure();
     }
     if (allGraphPlanar || hasShortcut) {
         diag.hasCycleVisits = true;
         diag.cycleVisits = 0;
-        diag.hasCycleSearchComplete = true;
-        diag.cycleSearchComplete = true;
         diag.planarCycleShortcut = true;
     } else {
         // A cycle through a degree-two chain must include the whole chain.
@@ -2191,8 +2042,7 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
         std::vector<Step> stack;
         std::vector<u32> pathHes;
         u32 visits = 0;
-        bool aborted = false;
-        for (u32 m = 0; m < n && !aborted; ++m) {
+        for (u32 m = 0; m < n; ++m) {
             if (skip[m]) continue;
             for (auto he : G.adj[m]) adjacent[G.to(he)] = 1u;
             stack.push_back({m, 0u, 0u});
@@ -2200,10 +2050,7 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
             while (!stack.empty()) {
                 auto& frame = stack.back();
                 const u32 curV = frame.vertex;
-                if (!frame.next) {
-                    if (visits != kInvalidU32) ++visits;
-                    if (opts.maxCycleVisits && visits > opts.maxCycleVisits) { aborted = true; break; }
-                }
+                if (!frame.next && visits != kInvalidU32) ++visits;
                 if (frame.next == G.adj[curV].size()) {
                     inPath[curV] = 0u;
                     stack.pop_back();
@@ -2267,11 +2114,9 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
         }
         diag.hasCycleVisits = true;
         diag.cycleVisits = visits;
-        diag.hasCycleSearchComplete = true;
-        diag.cycleSearchComplete = !aborted;
     }
 
-    // Stage 3: Internal planar partition filtering (index.html L4095-4135)
+    // Stage 3: Internal planar partition filtering
     u32 skippedPartitions = 0;
     {
         std::vector<std::vector<u32>> eToCands(G.edges.size());
@@ -2360,10 +2205,8 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
     diag.internalPlanarPartitionsSkipped = skippedPartitions;
     diag.hasCandidates = true;
     diag.candidates = static_cast<u32>(S.size());
-    diag.hasCandidateCapReached = true;
-    diag.candidateCapReached = candidateCapReached;
 
-    // Deterministic selection-cache key (index.html L4136-4144)
+    // Deterministic selection-cache key
     {
         Hash128 h;
         h.mixU32(static_cast<u32>(G.edges.size()));
@@ -2394,7 +2237,7 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
         }
     }
 
-    // Stage 4: Closed shell or open fallback selection (index.html L4145-4148)
+    // Stage 4: Closed and open shell selection
     std::vector<u32> chosen;
     bool hasClosed = false;
     SearchStats sStats{};
@@ -2403,9 +2246,8 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
         chosen = std::move(shortcutN);
         hasClosed = true;
     } else {
-        if (solveClosedShell(G, S, maxSearchNodes, false, chosen, sStats)) {
-            hasClosed = true;
-        }
+        hasClosed = solveShell(G, S, false, chosen, sStats);
+        if (sStats.storageError) return storageFailure();
     }
     const bool sourceClosed = hasClosed && !sStats.ambiguousSelection;
     ShellCheck orient{};
@@ -2413,15 +2255,12 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
         orient = checkClosedShell(G, S, chosen);
         if (!orient.valid) orient = checkOpenShell(G, S, chosen);
     } else {
-        chosen = solveOpenFallback(G, S, maxSearchNodes, false, sStats);
         orient = checkOpenShell(G, S, chosen);
         diag.partial = true;
     }
 
     diag.hasSearchNodes = true;
     diag.searchNodes = sStats.searchNodes;
-    diag.hasSelectionSearchComplete = true;
-    diag.selectionSearchComplete = sStats.selectionSearchComplete;
     diag.hasImprovingSolutions = true;
     diag.improvingSolutions = sStats.improvingSolutions;
     diag.hasScore = sStats.hasScore;
@@ -2429,11 +2268,10 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
     diag.hasAmbiguousSelection = true;
     diag.ambiguousSelection = sStats.ambiguousSelection;
     diag.forcedSelection = sStats.forcedSelection;
-    diag.searchLimited = sStats.searchLimited;
     diag.ignoredAmbiguousCells = sStats.ignoredAmbiguousCells;
     diag.independentSearches = sStats.independentSearches;
 
-    // Stage 5: Shell, boundary-edge region filtering, and diagnostics (index.html L4149-4224)
+    // Stage 5: Shell, boundary-edge region filtering, and diagnostics
     out.shell.reserve(chosen.size());
     std::vector<std::vector<u32>> cellEdgeIds(chosen.size());
     std::vector<std::vector<u32>> eToCell(G.edges.size());
@@ -2560,7 +2398,7 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
 }
 
 // ============================================================================
-// resolvePinchedFans port (index.html L4783-4865)
+// resolvePinchedFans port
 // ============================================================================
 void tryResolvePinchedFans(const SplineCageData& cage,
                            const std::vector<ExNode>& nodes,
@@ -2569,7 +2407,6 @@ void tryResolvePinchedFans(const SplineCageData& cage,
                            ResolveResult& result) {
     const auto& d = result.diagnostics;
     if (result.sourceClosed || result.boundaryEdges.empty() ||
-        !d.cycleSearchComplete || !d.selectionSearchComplete || d.candidateCapReached ||
         !d.hasPlanes || d.planes <= 1u) {
         return;
     }
@@ -2712,18 +2549,8 @@ void tryResolvePinchedFans(const SplineCageData& cage,
     }
 
     ResolveResult recovered;
-    ResolveOptions recOpts{};
-    recOpts.tolerance = opts.tolerance;
-    recOpts.curveSamples = opts.curveSamples;
-    recOpts.maxCycleVisits = opts.maxCycleVisits;
-    recOpts.maxCandidates = opts.maxCandidates;
-    recOpts.maxSearchNodes = opts.maxSearchNodes;
-    if (!extractCells(splitNodes, splitEdges, recOpts, false, recovered, nullptr)) return;
-    if (!recovered.diagnostics.vertexManifold || recovered.diagnostics.ambiguousSelection ||
-        !recovered.diagnostics.selectionSearchComplete || !recovered.diagnostics.cycleSearchComplete ||
-        recovered.diagnostics.candidateCapReached) {
-        return;
-    }
+    if (!extractCells(splitNodes, splitEdges, ResolveOptions{.tolerance = opts.tolerance}, false, recovered, nullptr) ||
+        !recovered.diagnostics.vertexManifold || recovered.diagnostics.ambiguousSelection) return;
     if (!recovered.sourceClosed) {
         std::unordered_map<u32, std::array<u32, 2>> uses;
         for (const auto& face : recovered.shell) {
@@ -2779,7 +2606,7 @@ void tryResolvePinchedFans(const SplineCageData& cage,
 } // namespace
 
 // ============================================================================
-// Public: resolveTranslatedRingCells (index.html L9496-9598)
+// Public: resolveTranslatedRingCells
 // ============================================================================
 bool resolveTranslatedRingCells(const SplineCageData& cage, ResolveResult& outResult) {
     if (!translatedRingCandidate(cage.sequences.size())) return false;
@@ -2914,8 +2741,8 @@ bool resolveTranslatedRingCells(const SplineCageData& cage, ResolveResult& outRe
                 const auto& prev = cage.segments[prevId];
                 const Vec3d& pp0 = cage.vertices[prev.a].pos;
                 const Vec3d& pp3 = cage.vertices[prev.b].pos;
-                const Vec3d before = unitVec3(cubicEndTangent({pp0, pp0 + prev.ha, pp3 + prev.hb, pp3}, 1.0));
-                const Vec3d after = unitVec3(cubicEndTangent({p0, p0 + e.ha, p3 + e.hb, p3}, 0.0));
+                const Vec3d before = unitVec3(spline_sampling::cubicTangent({pp0, pp0 + prev.ha, pp3 + prev.hb, pp3}, 1.0));
+                const Vec3d after = unitVec3(spline_sampling::cubicTangent({p0, p0 + e.ha, p3 + e.hb, p3}, 0.0));
                 if (dot(before, after) <= 0.0 || hypot3(cross(before, after)) > 1e-4) hardEdges.push_back(railA);
             }
 
@@ -3013,12 +2840,6 @@ bool resolveTranslatedRingCells(const SplineCageData& cage, ResolveResult& outRe
     d.eulerCharacteristic = static_cast<i32>(2 * (components - genus));
     d.hasVertexManifold = true;
     d.vertexManifold = true;
-    d.hasCycleSearchComplete = true;
-    d.cycleSearchComplete = true;
-    d.hasSelectionSearchComplete = true;
-    d.selectionSearchComplete = true;
-    d.hasCandidateCapReached = true;
-    d.candidateCapReached = false;
     d.hasAmbiguousSelection = true;
     d.ambiguousSelection = false;
     d.hasUnresolvedBoundary = true;
@@ -3030,7 +2851,7 @@ bool resolveTranslatedRingCells(const SplineCageData& cage, ResolveResult& outRe
 }
 
 // ============================================================================
-// Public: resolveCage (index.html L4866-4905)
+// Public: resolveCage
 // ============================================================================
 bool resolveCage(const SplineCageData& cage,
                  const ResolveOptions& options,

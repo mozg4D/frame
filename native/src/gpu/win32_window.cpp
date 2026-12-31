@@ -149,6 +149,9 @@ bool Win32Window::pumpMessages() {
         if (msg.message == WM_QUIT) return false;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+        // Present one completed gesture before a later move or a second press
+        // can overwrite its hit point. A down/up pair may share this frame.
+        if (msg.message == WM_LBUTTONUP || msg.message == WM_POINTERUP || msg.message == WM_RBUTTONUP) break;
     }
     return true;
 }
@@ -377,7 +380,8 @@ bool Win32Window::setFullscreen(bool enabled) {
 }
 
 void Win32Window::syncMouseHoverState() {
-    if (!hwnd_ || closed_ || pointerLocked_ || input_.leftDown || input_.rightDown || input_.middleDown || input_.touchActive) {
+    if (!hwnd_ || closed_ || pointerLocked_ || input_.leftDown || input_.rightDown || input_.middleDown ||
+        input_.touchActive || input_.leftJustReleased || input_.rightJustReleased || input_.middleJustReleased) {
         return;
     }
     POINT pt{};
@@ -679,6 +683,9 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         msg == WM_SIZE || msg == WM_DPICHANGED || msg == WM_SHOWWINDOW || msg == WM_CLOSE) {
         redrawRequested_ = true;
     }
+    const auto inClient = [&](f32 x, f32 y) {
+        return x >= 0.0f && y >= 0.0f && x < static_cast<f32>(width_) && y < static_cast<f32>(height_);
+    };
     switch (msg) {
     case WM_SETTINGCHANGE:
     case WM_DISPLAYCHANGE:
@@ -765,6 +772,18 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_POINTERCAPTURECHANGED: {
         const UINT32 pid = GET_POINTERID_WPARAM(wp);
         POINTER_INPUT_TYPE ptType = PT_POINTER;
+        if (msg == WM_POINTERCAPTURECHANGED || IS_POINTER_CANCELED_WPARAM(wp)) {
+            // Capture loss can arrive after the pointer has left the system.
+            for (auto& contact : touchContacts_) {
+                if (!contact.active || contact.id != pid) continue;
+                touchContacts_[0].active = touchContacts_[1].active = false;
+                input_.cancelLeft();
+                input_.touchActive = input_.touchPanning = false;
+                input_.focusLost = redrawRequested_ = true;
+                return 0;
+            }
+            break;
+        }
         if (!GetPointerType(pid, &ptType) || ptType != PT_TOUCH) break;
         redrawRequested_ = true;
 
@@ -792,25 +811,13 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
             }
             const int cnt = activeCount();
             if (cnt == 1) {
-                input_.mouseInside     = true;
+                input_.pressLeft(cx, cy);
                 input_.touchActive     = true;
                 input_.touchPanning    = false;
-                input_.leftDown        = true;
-                input_.leftJustPressed = true;
-                input_.dragged         = false;
-                input_.pressStartX     = cx;
-                input_.pressStartY     = cy;
-                input_.mouseX          = cx;
-                input_.mouseY          = cy;
-                input_.mouseDeltaX     = 0.0f;
-                input_.mouseDeltaY     = 0.0f;
             } else if (cnt == 2) {
                 // Transition smoothly from 1-finger touch to 2-finger pinch + pan (suppress spurious leftClick)
-                if (input_.leftDown) {
-                    input_.leftDown         = false;
-                    input_.leftJustReleased = true;
-                    input_.dragged          = true;
-                }
+                input_.cancelLeft();
+                input_.dragged = true;
                 input_.touchActive  = true;
                 input_.touchPanning = true;
                 prevPinchMidX_ = 0.5f * (touchContacts_[0].x + touchContacts_[1].x);
@@ -836,9 +843,7 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 input_.mouseDeltaY += (cy - input_.mouseY);
                 input_.mouseX = cx;
                 input_.mouseY = cy;
-                const f32 dx = cx - input_.pressStartX;
-                const f32 dy = cy - input_.pressStartY;
-                if (dx * dx + dy * dy > 36.0f) input_.dragged = true;
+                input_.trackPressDistance(cx, cy);
             } else if (cnt == 2) {
                 input_.touchPanning = true;
                 const f32 midX = 0.5f * (touchContacts_[0].x + touchContacts_[1].x);
@@ -871,11 +876,7 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
             const int cnt = activeCount();
             if (cnt < 2) input_.touchPanning = false;
             if (cnt == 0) {
-                if (input_.leftDown) {
-                    input_.leftJustReleased = true;
-                    if (!input_.dragged) input_.leftClicked = true;
-                    input_.leftDown = false;
-                }
+                input_.releaseLeft(cx, cy, inClient(cx, cy), false);
                 input_.touchActive = false;
             }
             return 0;
@@ -891,10 +892,8 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
             else
                 hoverRequested_ = true;
         }
-        const bool inClient = (nx >= 0.0f && ny >= 0.0f &&
-                               nx < static_cast<f32>(width_) && ny < static_cast<f32>(height_));
-        input_.mouseInside = inClient;
-        if (!inClient) trackingMouseLeave_ = false;
+        input_.mouseInside = inClient(nx, ny);
+        if (!input_.mouseInside) trackingMouseLeave_ = false;
         if (!pointerLocked_) {
             input_.mouseDeltaX += (nx - input_.mouseX);
             input_.mouseDeltaY += (ny - input_.mouseY);
@@ -902,12 +901,10 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.mouseX = nx;
         input_.mouseY = ny;
         if (input_.leftDown || input_.rightDown || input_.middleDown) {
-            const f32 dx = nx - input_.pressStartX;
-            const f32 dy = ny - input_.pressStartY;
+            input_.trackPressDistance(nx, ny);
             if (input_.middleDown && !pointerLocked_) {
-                middleMaxDistPx_ = std::max(middleMaxDistPx_, std::hypot(dx, dy));
+                middleMaxDistPx_ = std::max(middleMaxDistPx_, std::hypot(nx - input_.pressStartX, ny - input_.pressStartY));
             }
-            if (dx * dx + dy * dy > 16.0f) input_.dragged = true;
         }
         return 0;
     }
@@ -922,18 +919,12 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.mouseInside  = false;
         break;
 
-    case WM_LBUTTONDOWN: {
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK: {
         const bool otherHeld = input_.rightDown || input_.middleDown;
         SetCapture(hwnd_);
-        input_.mouseInside     = true;
-        input_.leftDown        = true;
-        input_.leftJustPressed = true;
-        if (!otherHeld) {
-            input_.dragged     = false;
-            chorded_           = false;
-            input_.mouseDeltaX = 0.0f;
-            input_.mouseDeltaY = 0.0f;
-        }
+        input_.pressLeft(static_cast<f32>(GET_X_LPARAM(lp)), static_cast<f32>(GET_Y_LPARAM(lp)), msg == WM_LBUTTONDBLCLK);
+        if (!otherHeld) chorded_ = false;
         if (input_.leftDown && input_.rightDown) {
             chorded_       = true;
             input_.dragged = true;
@@ -941,27 +932,14 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.altDown         = (GetKeyState(VK_MENU) & 0x8000) != 0;
         input_.ctrlDown        = (wp & MK_CONTROL) != 0;
         input_.shiftDown       = (wp & MK_SHIFT) != 0;
-        input_.pressStartX     = static_cast<f32>(GET_X_LPARAM(lp));
-        input_.pressStartY     = static_cast<f32>(GET_Y_LPARAM(lp));
-        input_.mouseX          = input_.pressStartX;
-        input_.mouseY          = input_.pressStartY;
         return 0;
     }
 
-    case WM_LBUTTONDBLCLK:
-        input_.mouseInside       = true;
-        input_.leftDoubleClicked = true;
-        input_.altDown           = (GetKeyState(VK_MENU) & 0x8000) != 0;
-        input_.ctrlDown          = (wp & MK_CONTROL) != 0;
-        input_.shiftDown         = (wp & MK_SHIFT) != 0;
-        input_.mouseX            = static_cast<f32>(GET_X_LPARAM(lp));
-        input_.mouseY            = static_cast<f32>(GET_Y_LPARAM(lp));
-        return 0;
-
     case WM_LBUTTONUP: {
-        const bool wasLeftDown = input_.leftDown;
-        input_.leftDown    = false;
-        input_.touchActive = false;
+        if (!input_.leftDown) return 0;
+        const f32 x = static_cast<f32>(GET_X_LPARAM(lp)), y = static_cast<f32>(GET_Y_LPARAM(lp));
+        input_.releaseLeft(x, y, inClient(x, y), chorded_);
+        if (!input_.mouseInside) trackingMouseLeave_ = false;
         const bool anyStillDown = input_.rightDown || input_.middleDown;
         if (!anyStillDown) {
             releasingCapture_ = true;
@@ -969,17 +947,9 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
             releasingCapture_ = false;
             releasePointerLock();
         }
-        const f32 rx = static_cast<f32>(GET_X_LPARAM(lp));
-        const f32 ry = static_cast<f32>(GET_Y_LPARAM(lp));
-        const bool inClient = (rx >= 0.0f && ry >= 0.0f &&
-                               rx < static_cast<f32>(width_) && ry < static_cast<f32>(height_));
-        input_.mouseInside      = inClient;
-        if (!inClient) trackingMouseLeave_ = false;
-        input_.leftJustReleased = true;
         input_.altDown          = (GetKeyState(VK_MENU) & 0x8000) != 0;
         input_.ctrlDown         = (wp & MK_CONTROL) != 0;
         input_.shiftDown        = (wp & MK_SHIFT) != 0;
-        if (wasLeftDown && !input_.dragged && !chorded_) input_.leftClicked = true;
         if (!anyStillDown) chorded_ = false;
         return 0;
     }
@@ -1022,12 +992,13 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         }
         const f32 rx = static_cast<f32>(GET_X_LPARAM(lp));
         const f32 ry = static_cast<f32>(GET_Y_LPARAM(lp));
-        const bool inClient = (rx >= 0.0f && ry >= 0.0f &&
-                               rx < static_cast<f32>(width_) && ry < static_cast<f32>(height_));
-        input_.mouseInside       = inClient;
-        if (!inClient) trackingMouseLeave_ = false;
-        input_.rightJustReleased = true;
-        if (wasRightDown && !input_.dragged && !chorded_) input_.rightClicked = true;
+        input_.mouseX = rx;
+        input_.mouseY = ry;
+        input_.mouseInside = inClient(rx, ry);
+        if (!input_.mouseInside) trackingMouseLeave_ = false;
+        if (wasRightDown) input_.trackPressDistance(rx, ry);
+        input_.rightJustReleased = wasRightDown;
+        if (wasRightDown && input_.mouseInside && !input_.dragged && !chorded_) input_.rightClicked = true;
         if (!anyStillDown) chorded_ = false;
         return 0;
     }
@@ -1070,10 +1041,10 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         }
         const f32 rx = static_cast<f32>(GET_X_LPARAM(lp));
         const f32 ry = static_cast<f32>(GET_Y_LPARAM(lp));
-        const bool inClient = (rx >= 0.0f && ry >= 0.0f &&
-                               rx < static_cast<f32>(width_) && ry < static_cast<f32>(height_));
-        input_.mouseInside        = inClient;
-        if (!inClient) trackingMouseLeave_ = false;
+        input_.mouseX = rx;
+        input_.mouseY = ry;
+        input_.mouseInside = inClient(rx, ry);
+        if (!input_.mouseInside) trackingMouseLeave_ = false;
         input_.middleJustReleased = true;
         const f64 elapsedMs = Clock::nowMs() - middlePressTimeMs_;
         const f32 finalDistPx = std::max(
@@ -1189,13 +1160,16 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.focusGained = true;
         break;
 
+    case WM_CANCELMODE:
     case WM_KILLFOCUS:
+        redrawRequested_ = true;
         releasePointerLock();
         trackingMouseLeave_ = false;
         zHeldWithMod_       = false;
         chorded_            = false;
         input_.mouseInside  = false;
-        input_.leftDown = input_.rightDown = input_.middleDown = false;
+        input_.cancelLeft();
+        input_.rightDown = input_.middleDown = false;
         input_.altDown = input_.ctrlDown = input_.shiftDown = false;
         input_.touchActive = input_.touchPanning = false;
         touchContacts_[0].active = touchContacts_[1].active = false;
@@ -1207,7 +1181,8 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
             releasePointerLock();
             chorded_ = false;
             if (input_.leftDown || input_.rightDown || input_.middleDown) {
-                input_.leftDown = input_.rightDown = input_.middleDown = false;
+                input_.cancelLeft();
+                input_.rightDown = input_.middleDown = false;
                 input_.focusLost = true;
             }
         }

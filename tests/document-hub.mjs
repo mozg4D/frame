@@ -93,7 +93,7 @@ try{
   if(trace){
     const wasm=await readFile(join(release,'../wasm/frame_core_io_wasm.wasm'));
     const shell=instrumentShell(await readFile(join(repoRoot,'index.html')),wasm);
-    session=await documentBrowser({port,shell,wasm});
+    session=await documentBrowser({port,shell});
   }else session=await documentBrowser({port});
   const {page}=session;
   await ready(page);

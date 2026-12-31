@@ -792,7 +792,7 @@ void testSplines(Suite& s) {
             psCheckPlanarity(s,c);double worst=0,handle=0;
             for(const auto& v:c.vertices)worst=std::max(worst,std::abs(length(v.pos)-size/2));
             for(const auto& e:c.segments)handle=std::max({handle,length(e.ha),length(e.hb)});
-            s.near("analytic polygon endpoint radius",worst,0,size*1e-12,0,"native/src/geometry/frame_parametric.cpp:1245 generateParamSpline Polyhedron; native/src/geometry/spline_edit.cpp:229 makeNGonSpline");
+            s.near("analytic polygon endpoint radius",worst,0,size*1e-12,0,"native/src/geometry/frame_parametric.cpp generateParamSpline Polyhedron");
             s.near("straight polygon handles",handle,0,0);
             s.near("analytic regular polygon perimeter",psSequenceLength(c,c.sequences[0]),faces*size*std::sin(pi/faces),size*1e-11);
             s.check(c.vertices.size()==faces&&c.segments.size()==faces&&c.sequences.size()==1,"polygon topology counts",std::to_string(c.vertices.size())+" vertices",std::to_string(faces)+" vertices/segments,1 sequence");

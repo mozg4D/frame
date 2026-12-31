@@ -12,7 +12,8 @@ static void setFixtureRefs(AuthorRecord& record, const std::vector<std::string>&
             CHECK(false, "Malformed reference fixture");
             return;
         }
-        values.arrayVal.push_back(authorValue(item));
+        normalizeAuthorNumbers(item);
+        values.arrayVal.push_back(std::move(item));
     }
     if (!hash::encodeFrameValue(values, record.rawRefsValue)) CHECK(false, "Encode reference fixture");
 }

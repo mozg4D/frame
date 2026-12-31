@@ -41,9 +41,6 @@ constexpr const char* statusErrorCode(Status st) noexcept {
     }
 }
 
-// Portable SHA-256 hex digest (64 lowercase hex characters) shared across Desktop & WASM.
-std::string sha256Hex(const u8* data, size_t len);
-
 // Canonical UI numeric range & scrubbing metadata for the 20 material parameters.
 struct NumericOptions {
     f64  min          = 0.0;
@@ -293,27 +290,5 @@ Status buildAppearanceReport(u32 meshCornerCount,
                              std::span<const AppearanceTagInput> tags,
                              AppearanceReport& out,
                              std::string& outError);
-
-// Compact immutable binary MaterialBatch codec ("MTB\x01") for cross-host material/surface deltas.
-enum class BatchKind : u8 {
-    Rename  = 1,
-    Surface = 2,
-};
-
-struct MaterialBatchRecord {
-    BatchKind                kind = BatchKind::Rename;
-    Guid128                  targetGuid{};
-    std::string              beforeName;
-    std::string              afterName;
-    bool                     hadBefore = false;
-    bool                     hasAfter  = false;
-    std::vector<u32>         beforeCells;
-    std::vector<u32>         afterCells;
-    std::vector<std::string> beforeCellKeys;
-    std::vector<std::string> afterCellKeys;
-};
-
-bool encodeMaterialBatch(const MaterialBatchRecord& rec, std::vector<u8>& outBytes);
-bool decodeMaterialBatch(std::span<const u8> bytes, MaterialBatchRecord& outRec);
 
 } // namespace frame::editor::material

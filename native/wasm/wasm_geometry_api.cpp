@@ -1,34 +1,26 @@
 #include "frame_wasm_abi.hpp"
 #include "frame_core_id.hpp"
 
-#include "core/math.hpp"
 #include "core/types.hpp"
-#include "geometry/cad_generators.hpp"
-#include "geometry/canonical_mesh.hpp"
-#include "geometry/mesh_boolean.hpp"
+#include "core/sha256.hpp"
+#include <cstring>
+#include <type_traits>
 #include "geometry/procedural_plants.hpp"
 #include "geometry/unite_kernel.hpp"
 #include "io/web_io.hpp"
 
 #include <cstdlib>
 #include <cmath>
-#include <cstring>
-#include <limits>
 #include <memory>
 #include <unordered_map>
 #include <vector>
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
-#include <emscripten/heap.h>
 #define FRAME_WASM_EXPORT extern "C" EMSCRIPTEN_KEEPALIVE
 #else
 #define FRAME_WASM_EXPORT extern "C"
 #endif
-
-static_assert(sizeof(frame::Vec2f) == 8, "Vec2f must be tightly packed 2xf32");
-static_assert(sizeof(frame::Vec3f) == 12, "Vec3f must be tightly packed 3xf32");
-static_assert(sizeof(frame::Vec4f) == 16, "Vec4f must be tightly packed 4xf32");
 
 namespace frame::wasm_abi {
 
@@ -42,122 +34,16 @@ struct BytesSlot {
     std::unique_ptr<io::GltfDocument> gltf;
 };
 
-struct MeshSlot {
-    CanonicalMesh  mesh;
-    WasmMeshHeader header{};
-};
-
 struct WebPlantSlot {
     plants::WebPlantResult plant;
     WasmWebPlantHeader     header{};
 };
 
-std::unordered_map<uint32_t, std::unique_ptr<MeshSlot>>             gMeshes;
 std::unordered_map<uint32_t, BytesSlot>                             gBytes;
 std::unordered_map<uint32_t, std::unique_ptr<WebPlantSlot>>         gWebPlants;
 
 inline uint32_t ptrToU32(const void* p) {
     return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
-}
-
-bool readableInputRange(const void* ptr, size_t count, size_t width, size_t alignment = 1u) {
-    if (!ptr) return count == 0u;
-    if (count > std::numeric_limits<size_t>::max() / width) return false;
-    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
-    const size_t bytes = count * width;
-    if (start % alignment != 0u) return false;
-#ifdef __EMSCRIPTEN__
-    const size_t heapSize = emscripten_get_heap_size();
-    return start <= heapSize && bytes <= heapSize - start;
-#else
-    return bytes <= UINTPTR_MAX - start;
-#endif
-}
-
-bool readMat4d(const double* m16, Mat4d& mat) {
-    mat = Mat4d::identity();
-    if (!m16) return true;
-    if (!readableInputRange(m16, 16u, sizeof(double), alignof(double))) {
-        setLastError("Transform buffer exceeds addressable memory");
-        return false;
-    }
-    std::memcpy(mat.m, m16, sizeof(mat.m));
-    for (double value : mat.m) if (!std::isfinite(value)) {
-        setLastError("Transform contains non-finite values");
-        return false;
-    }
-    return true;
-}
-
-bool buildInputMesh(const float* pos, uint32_t nv,
-                    const uint32_t* idx, uint32_t ni,
-                    float creaseAngleDeg,
-                    CanonicalMesh& out) {
-    if (!pos || !idx || nv == 0 || ni < 3 || (ni % 3u) != 0u) {
-        setLastError("Invalid input mesh buffers");
-        return false;
-    }
-    if (!readableInputRange(pos, nv, sizeof(Vec3f), alignof(float)) ||
-        !readableInputRange(idx, ni, sizeof(u32), alignof(u32))) {
-        setLastError("Input mesh buffers exceed addressable memory");
-        return false;
-    }
-    for (size_t i = 0; i < static_cast<size_t>(nv) * 3u; ++i) {
-        if (!std::isfinite(pos[i])) {
-            setLastError("Input mesh contains non-finite coordinates");
-            return false;
-        }
-    }
-    for (size_t i = 0; i < ni; ++i) {
-        if (idx[i] >= nv) {
-            setLastError("Input mesh index is out of bounds");
-            return false;
-        }
-    }
-    out = CanonicalMesh{};
-    out.creaseAngleDeg = creaseAngleDeg > 0.0f ? creaseAngleDeg : 44.0f;
-    out.positions.resize(nv);
-    std::memcpy(out.positions.data(), pos, sizeof(Vec3f) * nv);
-    out.indices.resize(ni);
-    std::memcpy(out.indices.data(), idx, sizeof(u32) * ni);
-    out.recomputeBounds();
-    return true;
-}
-
-void fillMeshHeader(MeshSlot& slot) {
-    CanonicalMesh& m = slot.mesh;
-    if (m.normals.size() != m.positions.size()) {
-        m.computeCreaseNormals();
-    }
-    m.recomputeBounds();
-    WasmMeshHeader& h = slot.header;
-    h = WasmMeshHeader{};
-    h.vertexCount = static_cast<uint32_t>(m.positions.size());
-    h.triCount    = static_cast<uint32_t>(m.indices.size() / 3u);
-    h.posPtr      = m.positions.empty() ? 0u : ptrToU32(m.positions.data());
-    h.normPtr     = m.normals.empty() ? 0u : ptrToU32(m.normals.data());
-    h.uvPtr       = (m.uvs.size() == m.positions.size() && !m.uvs.empty()) ? ptrToU32(m.uvs.data()) : 0u;
-    h.idxPtr      = m.indices.empty() ? 0u : ptrToU32(m.indices.data());
-    h.triEdgeFlagsPtr = (m.triEdgeFlags.size() == h.triCount && !m.triEdgeFlags.empty()) ? ptrToU32(m.triEdgeFlags.data()) : 0u;
-    h.triCellIdsPtr   = (m.triCellIds.size() == h.triCount && !m.triCellIds.empty()) ? ptrToU32(m.triCellIds.data()) : 0u;
-    h.triMatIdsPtr    = (m.triMaterialIds.size() == h.triCount && !m.triMaterialIds.empty()) ? ptrToU32(m.triMaterialIds.data()) : 0u;
-    h.flags = (m.hasAuthoredUv ? 1u : 0u)
-            | (h.triEdgeFlagsPtr ? 2u : 0u)
-            | (h.triCellIdsPtr ? 4u : 0u)
-            | (h.triMatIdsPtr ? 8u : 0u)
-            | (m.triMaterialIds.wide() ? 16u : 0u);
-    h.boundsMin[0] = m.bounds.min.x; h.boundsMin[1] = m.bounds.min.y; h.boundsMin[2] = m.bounds.min.z;
-    h.boundsMax[0] = m.bounds.max.x; h.boundsMax[1] = m.bounds.max.y; h.boundsMax[2] = m.bounds.max.z;
-    h.signedVolume = cad::computeSignedMeshVolume(m);
-}
-
-uint32_t storeMeshResult(CanonicalMesh&& mesh) {
-    auto slot = std::make_unique<MeshSlot>();
-    slot->mesh = std::move(mesh);
-    fillMeshHeader(*slot);
-    const uint32_t h = gNextHandle++;
-    gMeshes.emplace(h, std::move(slot));
-    return h;
 }
 
 } // namespace
@@ -190,6 +76,28 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_abi_version() {
     return kAbiVersion;
 }
 
+// Keep the fixed-size stream state with its caller. Interrupted exports
+// leave no digest handles or retained buffers in the module.
+FRAME_WASM_EXPORT uint32_t frame_wasm_sha256_update(
+    const u8* state, u32 stateLen, const u8* bytes, u32 len, u32 finish) {
+    static_assert(std::is_trivially_copyable_v<Sha256>);
+    if ((stateLen && (stateLen != sizeof(Sha256) || !readableRange(state, stateLen, 1u))) ||
+        (len && !readableRange(bytes, len, 1u)) || finish > 1u) {
+        setLastError("Invalid SHA-256 buffer");
+        return 0;
+    }
+    Sha256 hash;
+    if (stateLen) std::memcpy(&hash, state, stateLen);
+    hash.update({bytes, len});
+    if (finish) {
+        const auto text = hash.hex();
+        return storeBytesResult({text.begin(), text.end()});
+    }
+    std::vector<u8> out(sizeof(hash));
+    std::memcpy(out.data(), &hash, out.size());
+    return storeBytesResult(std::move(out));
+}
+
 FRAME_WASM_EXPORT const char* frame_wasm_core_source_id() {
     return frame::coreSourceId;
 }
@@ -210,15 +118,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_last_error_len() {
     return static_cast<uint32_t>(gLastError.size());
 }
 
-FRAME_WASM_EXPORT const WasmMeshHeader* frame_wasm_mesh_header(uint32_t handle) {
-    auto it = gMeshes.find(handle);
-    return it != gMeshes.end() ? &it->second->header : nullptr;
-}
-
-FRAME_WASM_EXPORT void frame_wasm_mesh_free(uint32_t handle) {
-    gMeshes.erase(handle);
-}
-
 FRAME_WASM_EXPORT const uint8_t* frame_wasm_bytes_ptr(uint32_t handle) {
     auto it = gBytes.find(handle);
     return (it != gBytes.end() && !it->second.bytes.empty()) ? it->second.bytes.data() : nullptr;
@@ -236,30 +135,6 @@ FRAME_WASM_EXPORT void frame_wasm_bytes_free(uint32_t handle) {
 // =============================================================================
 // Geometry Kernels
 // =============================================================================
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_boolean(
-    const float* posA, uint32_t nvA, const uint32_t* idxA, uint32_t niA, const double* xformA16,
-    const float* posB, uint32_t nvB, const uint32_t* idxB, uint32_t niB, const double* xformB16,
-    uint32_t opCode, float creaseAngleDeg) {
-    gLastError.clear();
-    cad::BooleanInput input{};
-    if (!readMat4d(xformA16, input.xformA) || !readMat4d(xformB16, input.xformB)) return 0u;
-    CanonicalMesh meshA{}, meshB{};
-    if (!buildInputMesh(posA, nvA, idxA, niA, creaseAngleDeg, meshA)) return 0u;
-    if (!buildInputMesh(posB, nvB, idxB, niB, creaseAngleDeg, meshB)) return 0u;
-
-    input.meshA  = &meshA;
-    input.meshB  = &meshB;
-    input.op     = (opCode <= 2u) ? static_cast<cad::BooleanOp>(opCode) : cad::BooleanOp::Subtract;
-
-    CanonicalMesh out{};
-    out.creaseAngleDeg = meshA.creaseAngleDeg;
-    if (!cad::computeMeshBoolean(input, out)) {
-        setLastError("Boolean evaluation failed");
-        return 0u;
-    }
-    return storeMeshResult(std::move(out));
-}
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_plant_admit_v1(
     uint32_t preset, double heightMm, double trunks, double branching, double coniferShape,
@@ -348,7 +223,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_plant_bark_pixels() {
 }
 
 // =============================================================================
-// Shared Unite Kernel ABI (replaces legacy embedded frame-unite-wasm)
+// Shared Unite kernel ABI
 // =============================================================================
 
 FRAME_WASM_EXPORT int frame_wasm_unite_prepare(
@@ -392,8 +267,8 @@ FRAME_WASM_EXPORT uint32_t* frame_wasm_unite_surface_indices(unite_kernel::Surfa
     return unite_kernel::surface_indices_mut(s);
 }
 
-FRAME_WASM_EXPORT void frame_wasm_unite_resize_surface(unite_kernel::Surface* s, uint32_t points, uint32_t indices) {
-    unite_kernel::resize_surface(s, points, indices);
+FRAME_WASM_EXPORT uint32_t frame_wasm_unite_resize_surface(unite_kernel::Surface* s, uint32_t points, uint32_t indices) {
+    return unite_kernel::resize_surface(s, points, indices);
 }
 
 FRAME_WASM_EXPORT void frame_wasm_unite_finish_surface(unite_kernel::Surface* s, double pitch, uint32_t* stats) {
@@ -459,10 +334,6 @@ FRAME_WASM_EXPORT void frame_wasm_unite_volume_ingest_hermite(
     unite_kernel::volume_ingest_hermite(v, words, wordCount, overflow);
 }
 
-FRAME_WASM_EXPORT void frame_wasm_unite_volume_clear_hermite(unite_kernel::Volume* v) {
-    unite_kernel::volume_clear_hermite(v);
-}
-
 FRAME_WASM_EXPORT int frame_wasm_unite_volume_hermite_overflow(const unite_kernel::Volume* v) {
     return unite_kernel::volume_hermite_overflow(v);
 }
@@ -478,11 +349,6 @@ FRAME_WASM_EXPORT const float* frame_wasm_unite_hermite_qef_data(const unite_ker
 
 FRAME_WASM_EXPORT const uint32_t* frame_wasm_unite_hermite_qef_meta(const unite_kernel::Volume* v) {
     return unite_kernel::hermite_qef_meta(v);
-}
-
-FRAME_WASM_EXPORT void frame_wasm_unite_solve_qef_batch(
-    const float* qefData, const uint32_t* qefMeta, uint32_t count, float* outSolved) {
-    unite_kernel::solve_qef_batch(qefData, qefMeta, count, outSolved);
 }
 
 FRAME_WASM_EXPORT int frame_wasm_unite_finish_hermite(
@@ -521,9 +387,32 @@ FRAME_WASM_EXPORT void frame_wasm_unite_volume_finish_restore(unite_kernel::Volu
     unite_kernel::volume_finish_restore(v);
 }
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_unite_relax_input(
+    u32 n, const u32* indices, u32 count, const u8* classes, const u8* locks,
+    const u32* edges, const u32* flags, u32 edgeCount, const float* stepCaps) {
+    if (!readableRange(indices, count, sizeof(u32), alignof(u32)) ||
+        (classes && !readableRange(classes, n, 1)) || (locks && !readableRange(locks, n, 1)) ||
+        !readableRange(edges, edgeCount, 2 * sizeof(u32), alignof(u32)) ||
+        !readableRange(flags, edgeCount, sizeof(u32), alignof(u32)) ||
+        (stepCaps && !readableRange(stepCaps, n, sizeof(float), alignof(float)))) {
+        setLastError("Invalid relaxation buffers");
+        return 0;
+    }
+    unite_kernel::RelaxInput input;
+    if (const char* error = unite_kernel::build_relax_input(input, n, {indices, count}, classes, locks,
+            true, {edges, size_t(edgeCount) * 2}, {flags, edgeCount}, stepCaps)) {
+        setLastError(error);
+        return 0;
+    }
+    return storeBytesResult(std::move(input.bytes));
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_unite_prepare_relax(
     unite_kernel::Volume* v, const float* vertices, uint32_t nv, const uint32_t* indices, uint32_t ni,
     const uint8_t* vertexClass, double smoothing, double pitch) {
+    if (!readableRange(vertices, nv, 3 * sizeof(float), alignof(float)) ||
+        !readableRange(indices, ni, sizeof(u32), alignof(u32)) ||
+        (vertexClass && !readableRange(vertexClass, nv, 1))) return 0;
     return unite_kernel::prepare_relax(v, vertices, nv, indices, ni, vertexClass, smoothing, pitch);
 }
 

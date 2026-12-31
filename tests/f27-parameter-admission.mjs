@@ -43,7 +43,7 @@ function* matrix() {
 async function checkNumbers(frameWasm, authorRuntime, FrameParameters) {
   const {loadFrameWasm} = await import('../native/wasm/frame_wasm_loader.mjs');
   const {readFile} = await import('node:fs/promises');
-  const loader = await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm', import.meta.url)));
+  const loader = await loadFrameWasm();
   const scalar = loader.exports.frame_wasm_field_validate_number_v1;
   const safe = Number.MAX_SAFE_INTEGER;
   const values = [
@@ -233,7 +233,7 @@ async function cpu() {
     fragment('const approximation =','const generatorTypes =') + ';return definitions;')();
   const opts = frameWasm.nativeFieldOptions();
   for (const [type,options] of Object.entries(opts)) defs[type][3] = options;
-  const defaults = Function('definitions',fragment('const defaults = fields =>')+';return defaults;')(defs);
+  const defaults = Function('definitions',fragment('const defaults = (type,')+';return defaults;')(defs);
   const owner = 'a'.repeat(32), nodes = [];
   let commits = 0;
   const plugins = {owner:()=>null,referenceField:()=>false,parameterPatch:(_,p)=>p};
@@ -244,16 +244,28 @@ async function cpu() {
   let root = null;
   FrameAuthorData.attach(()=>root,v=>root=v);
   FrameAuthorData.installed();
-  const {parameters:validate, commandParameterPatch} = Function('definitions','defaults','FramePlugins','FrameParameters','fail',
-    fragment('function parameters(',"register('scene.catalogue'")+';return {parameters,commandParameterPatch};')(
-      defs,defaults,plugins,FrameParameters,(code,message)=>{throw Object.assign(Error(message),{code});});
+  const {freshBrowserCore} = await import('./wasm-browser-core.mjs');
+  const {sceneCommandPlan,projectView} = await import('./scene-command-plan.mjs');
+  const plan = sceneCommandPlan(await freshBrowserCore());
+  const targetId = 'f1'.repeat(16), fileChecks = [];
+  const admissionError = (code,message)=>{throw Object.assign(new Error(message),{code});};
+  const {pluginParameters,checkOwnerStorage} = Function('FrameFileSources','FrameParameters','FramePlugins','defaults','fail',
+    fragment('function pluginParameters(', 'function checkTarget(')+';return {pluginParameters,checkOwnerStorage};')(
+      {validate:path=>fileChecks.push(path)},FrameParameters,plugins,defaults,admissionError);
+  function validate(type,params,base) {
+    const existing = base !== undefined || type==='mesh';
+    const n = existing ? {type,name:'Original',params:base||defaults(type)} : null;
+    if (n) plan.sync([{...n,guid:targetId}]);
+    const result = n ? plan.update({id:targetId,params},n) : plan.create({type,params});
+    checkOwnerStorage(type,result.params,n);
+    return result.params;
+  }
   await checkNumbers(frameWasm,authorRuntime,FrameParameters);
   checkQuadPatch(frameWasm);
   checkSkeleton(frameWasm);
   for (const distance of [1e-20,1e-8,2e8,1e25]) {
-    const zoom=1/distance, rect=[0,0,100,100], origin=[0,0,0];
-    const project = ortho => frameWasm.projectPoint(null,[distance/2,0,distance],ortho,
-      origin,[1,0,0],[0,1,0],[0,0,1],ortho?distance:1,rect);
+    const zoom=1/distance, rect=[0,0,100,100];
+    const project=ortho=>projectView(frameWasm,[distance/2,0,distance],{kind:ortho?2:0,zoom,fov:90,rect});
     for(const ortho of [true,false]) {
       const hit=project(ortho);
       assert.equal(hit.visible,true);
@@ -294,7 +306,7 @@ async function cpu() {
   let count = 0;
   for (const [type,key,pass,fail] of matrix()) {
     covered.add(type+'.'+key);
-    const n = nodes[0] = {id:'test',type,nativeHash:owner,name:'Original',visible:true,params:defaults(defs[type][2])};
+    const n = nodes[0] = {id:'test',type,nativeHash:owner,name:'Original',visible:true,params:defaults(type)};
     // Test the full authored count on a dormant tree. Activation checks the generated workload separately.
     if (key === 'trunks') n.params.growth = 0;
     const field = 'param:'+key;
@@ -328,15 +340,12 @@ async function cpu() {
   assert.throws(()=>validate('cube',{diameter:2}),{code:'INVALID_ARGUMENT'});
   console.log('PASS PWA parameter admission and WASM fields.write',covered.size,'writable fields,',count,'values');
 
-  const refRows = [{id:'local',name:'Source',nativeHash:owner}];
-  const {createRef,updateRef} = Function('nodes','fail',
-    fragment('function createFrameNodeLookup(readNodes)', 'let frameLoadNodeIndex=null;')+
-    fragment('function objectReference(value, owner = null)', 'function frameSetObjectReference(')+
-    'return {createRef(a){const checked=a.params,inputs=a.inputs??[];'+
-    fragment("const hasSource = a.type !== 'target' && a.params?.object", "setViewerMode('element', 'object');")+
-    'return params;},updateRef(n,a){const checked=a.params;'+
-    fragment("let source = null;\n          if (n.type === 'instance' && a.params?.object)", 'let change = a.parent !== undefined')+
-    'return params;}}')(refRows,(code,message)=>{throw Object.assign(Error(message),{code});});
+  const refRows = [{id:'local',type:'cube',name:'Source',nativeHash:owner}];
+  const normalize = Function('deps',fragment('const normRef = v =>', 'const normalizeBatchCommands =')+
+    ';return normalizeArgs;')({nodeByRef:key=>refRows.find(n=>n.id===key||n.nativeHash===key)});
+  const createRef = args=>plan.create(normalize('scene.create',args)).params;
+  const updateRef = (n,a)=>plan.update(normalize('scene.update',{id:n.id,...a}),n).params;
+  plan.sync([{type:'cube',guid:owner,name:'Source'}]);
   for (const type of ['cloner','instance']) {
     for (const object of [owner,'Source','local','Drop object','']) {
       const args = {type,name:'Source',params:{object}};
@@ -348,13 +357,15 @@ async function cpu() {
       assert.throws(()=>createRef({type,name:object,params:{object}}),{code:'INVALID_ARGUMENT'});
   }
   const replica = {id:'new',name:'Other',type:'cloner',params:{type:'matrix',object:'Source'}};
+  replica.nativeHash = targetId;
   refRows.unshift(replica);
+  plan.sync([{type:'cloner',name:'Other',guid:targetId,sourceGuid:owner}]);
   for (const params of [{type:'object'},{object:'Source'},{object:'local'}])
     assert.equal(updateRef(replica,{name:'Source',params}).object,owner);
   assert.equal(updateRef(replica,{params:{object:''}}).object,'');
   assert.throws(()=>updateRef(replica,{params:{object:'Missing'}}),{code:'NOT_FOUND'});
   // Exercise command admission and publication together. Ordinary built-in
-  // numbers cross the ABI once, live editor and preset hooks still run.
+  // numbers never re-enter JS field checks. Only external plugin hooks run here.
   const originalPatch = plugins.parameterPatch, originalOwner = plugins.owner;
   let checks = 0, hooks = 0;
   try {
@@ -363,10 +374,10 @@ async function cpu() {
       return frameWasm.validateFieldNumber(...args);
     }};
     plugins.parameterPatch = (n,p) => { ++hooks; return {...p, derived:n.params.seed}; };
-    const cube = {type:'cube',params:defaults(defs.cube[2])};
-    const patch = v=>commandParameterPatch(cube,validate(cube.type,{'size x':v},cube.params,cube));
+    const cube = {type:'cube',params:defaults('cube')};
+    const patch = v=>validate(cube.type,{'size x':v},cube.params);
     assert.deepEqual(patch(17),{'size x':17});
-    assert.equal(checks,1);
+    assert.equal(checks,0);
     assert.equal(hooks,0);
     for (const v of [NaN,Infinity,'17',false])
       assert.throws(()=>patch(v),{code:'INVALID_ARGUMENT'});
@@ -375,25 +386,22 @@ async function cpu() {
     assert.throws(()=>validate('cloner',{type:'bad'}),{code:'INVALID_ARGUMENT'});
     assert.throws(()=>validate('cube',{constructor:1}),{code:'INVALID_ARGUMENT'});
     plugins.owner = n => n.type==='custom' ? {} : null;
-    for (const type of ['tree','custom'])
-      assert.deepEqual(commandParameterPatch({type,params:{seed:19}},{x:1}),{x:1,derived:19});
-    assert.equal(hooks,2);
+    assert.deepEqual(pluginParameters('custom',{x:1},{type:'custom',params:{seed:19,x:0}}),{x:1,derived:19});
+    assert.equal(hooks,1);
   } finally {
     plugins.parameterPatch = originalPatch;
     plugins.owner = originalOwner;
     globalThis.frameWasm = frameWasm;
   }
 
-  const fileChecks = [];
-  plugins.parameterPatch = Function('FrameParameters','owner','FrameFileSources',
-    fragment('function parameterPatch(n, changes = {}) {','function attributes(n) {')+';return parameterPatch;')(
-      FrameParameters,plugins.owner,{validate:path=>fileChecks.push(path)});
+  const selectedSource = 'c3'.repeat(16);
+  plan.sync([{type:'cube',name:'Selected source',guid:selectedSource}]);
   const file = 'missing.hash', object = 'Selected source';
   for (const base of [{},{file},{object}])
     assert.throws(()=>validate('instance',{file,object},base),{code:'INVALID_ARGUMENT',message:'Choose either Object or File'});
   assert.deepEqual(fileChecks,[]);
   for (const patch of [{object},{file:'',object}])
-    assert.deepEqual(validate('instance',patch,{file}),{file:'',object});
+    assert.deepEqual(validate('instance',patch,{file}),{file:'',object:selectedSource});
   for (const patch of [{file},{object:'',file}])
     assert.deepEqual(validate('instance',patch,{object}),{file,object:''});
   assert.deepEqual(fileChecks,[file,file]);
@@ -406,23 +414,32 @@ async function cpu() {
     ';return createFrameNodeLookup;')()(()=>sceneRows);
   const shapes = Function('objectReference','nodes','frameLookupNode',
     'const '+fragment("solids = new Set(['cube',", 'const special=new Set(') +
-    fragment("supported.add('unite')","const source=()=>document.getElementById('frame-spline-kernel')") +
-    fragment('function acceptsInput(n)', 'function profileNode(n)') +
+    fragment("supported.add('unite')","const K=()=>kernel||") +
     fragment('function dependencyValid(', 'function addGenerator(') +
-    ';return {generators,acceptsInput,dependencyValid};')(resolve,sceneRows,lookup);
+    ';return {generators,dependencyValid};')(resolve,sceneRows,lookup);
   const constraints = Function('nodes','node','objectReference',
     fragment('function frameTargetRows(', 'function frameTargetValid(') +
     ';return frameConstraintHierarchyValid;')(sceneRows,resolve,resolve);
-  const inspectInputs = Function('FrameParameters','FrameSpline','resolve','refs','descendants','frameConstraintHierarchyValid','fail',
-    'return (a,checked={})=>{'+fragment('const parent = a.parent ? resolve(a.parent) : null, inputs = refs(',
+  const checkGraph = Function('FrameSpline','resolve','refs','frameConstraintHierarchyValid','fail',
+    'return (a,params)=>{'+fragment('const parent = a.parent ? resolve(a.parent) : null, inputs = refs(',
+      'checkOwnerStorage(a.type, params, null, inputs, parent);')+fragment('const pending = {\n          id: Symbol(\'new object\')',
       "const placement = a.type === 'infinite'")+
-    'return inputs;}')(FrameParameters,shapes,resolve,ids=>ids.map(resolve),()=>[],constraints,(code,message)=>{throw Object.assign(Error(message),{code});});
+    'return inputs;}')(shapes,resolve,ids=>ids.map(resolve),constraints,admissionError);
+  const graph = sceneCommandPlan(await freshBrowserCore());
+  const guid = id=>id&&resolve(id)?.nativeHash || '';
+  function inspectInputs(a, params = {}) {
+    graph.sync([...objects.values()].map(n=>({type:n.type,guid:n.nativeHash,name:n.id,
+      parentGuid:guid(n.parent),sourceGuid:guid(n.params.object),clonerSurface:n.params.type==='object'})));
+    const req = graph.create({...a,params,...a.parent && {parent:guid(a.parent)},
+      ...a.inputs && {inputs:a.inputs.map(guid)}});
+    return checkGraph(a,req.params.object ? {...req.params,object:params.object} : req.params);
+  }
   for (const [id,type,object] of [
     ['box','cube'], ['group','group'], ['empty','instance'], ['alias','instance','box'],
     ['nested','instance','alias'], ['cycle','instance','cycle'], ['camera','render'],
     ['other','cloner','alias'], ['aim','target','box']
-  ]) objects.set(id,{id,type,params:{object}});
-  // A deliberately broken alias is exercised separately by acceptsInput.
+  ]) objects.set(id,{id,type,params:{object},nativeHash:(objects.size+32).toString(16).repeat(16)});
+  // A deliberately broken alias is checked by the C++ command before the graph projection.
   sceneRows.push(...[...objects.values()].filter(n=>n.id!=='cycle'));
   assert.deepEqual(inspectInputs({type:'boolean'}),[]);
   assert.deepEqual(inspectInputs({type:'boolean',inputs:[]}),[]);

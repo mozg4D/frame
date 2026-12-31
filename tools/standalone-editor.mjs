@@ -8,9 +8,9 @@ const root = new URL('../', import.meta.url);
 const read = name => readFile(new URL(name, root));
 const mime = {
   html:'text/html', js:'text/javascript', json:'application/json',
-  svg:'image/svg+xml', hash:'application/x-frame-hash', webp:'image/webp'
+  fgp:'application/octet-stream', svg:'image/svg+xml', hash:'application/x-frame-hash', webp:'image/webp'
 };
-const files = ['index.html', 'frame-icon.svg', 'plugins/index.json', 'plugins/icons.json'];
+const files = ['index.html', 'fonts/cjk.fgp', 'frame-icon.svg', 'plugins/index.json', 'plugins/icons.json'];
 for (const manifest of JSON.parse(await read('plugins/index.json'))) {
   const dir = 'plugins/' + manifest.slice(0, manifest.lastIndexOf('/') + 1);
   files.push('plugins/' + manifest, dir + 'plugin.js', dir + 'icon.svg');
@@ -25,19 +25,34 @@ for (const [dir, suffix] of [['models','.hash'], ['textures','.webp']]) {
 // document's lifetime, including dynamic imports and Save as HTML.
 async function openEditor(archive) {
   const base = new URL('.', location.href);
-  const urls = new Map();
+  const urls = new Map(), deferred = new Map();
+  function decode(chunks) {
+    const data = chunks.join('');
+    return Uint8Array.fromBase64 ? Uint8Array.fromBase64(data) :
+      Uint8Array.from(atob(data), c => c.charCodeAt(0));
+  }
   let source;
   await Promise.all(archive.map(async ([path, type, chunks]) => {
-    const data = chunks.join('');
-    const bytes = Uint8Array.fromBase64 ? Uint8Array.fromBase64(data) :
-      Uint8Array.from(atob(data), c => c.charCodeAt(0));
-    const body = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    const href = new URL(path, base).href;
+    // Font pages are already compressed. Decode the optional pack only
+    // when the first glyph requiring it reaches the editor.
+    if (path.endsWith('.fgp')) {
+      deferred.set(href, {type, chunks});
+      return;
+    }
+    const body = new Blob([decode(chunks)]).stream().pipeThrough(new DecompressionStream('gzip'));
     const response = new Response(body, {headers:{'Content-Type':type}});
     if (path === 'index.html') source = await response.text();
-    else urls.set(new URL(path, base).href, URL.createObjectURL(await response.blob()));
+    else urls.set(href, URL.createObjectURL(await response.blob()));
   }));
   const resource = path => {
-    const url = urls.get(new URL(path, base).href);
+    const href = new URL(path, base).href;
+    if (deferred.has(href)) {
+      const {type, chunks} = deferred.get(href);
+      urls.set(href, URL.createObjectURL(new Blob([decode(chunks)], {type})));
+      deferred.delete(href);
+    }
+    const url = urls.get(href);
     if (!url) throw Error('Resource missing from Frame.html: ' + path);
     return url;
   };
@@ -55,7 +70,8 @@ for (const path of files) {
   const type = mime[path.split('.').pop()];
   if (!type) throw Error('Unknown resource type ' + path);
   if (path === 'index.html') embeddedCore(data);
-  archive.push([path, type, gzipSync(data, {level:9}).toString('base64').match(/.{1,8192}/g)]);
+  const bytes = path.endsWith('.fgp') ? data : gzipSync(data, {level:9});
+  archive.push([path, type, bytes.toString('base64').match(/.{1,8192}/g)]);
 }
 const html = '<!doctype html>\n<html lang="en"><meta charset="utf-8"><title>Frame</title><body>\n<script>\n(' +
   openEditor.toString() + ')([' + archive.map(row => JSON.stringify(row).replaceAll('<', '\\u003c')).join(',\n') +

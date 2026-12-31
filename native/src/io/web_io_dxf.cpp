@@ -1,4 +1,6 @@
+#include "io/field_reader.hpp"
 #include "io/web_io.hpp"
+#include "core/text_encoding.hpp"
 #include "geometry/position_index.hpp"
 
 #include "io/dxf_codepages.hpp"
@@ -25,16 +27,6 @@ namespace {
 
 constexpr f64 kF32MaxD = 3.402823466e38;
 
-inline u16 readU16LE(const u8* p) { u16 v = 0; std::memcpy(&v, p, 2); return v; }
-inline i16 readI16LE(const u8* p) { i16 v = 0; std::memcpy(&v, p, 2); return v; }
-inline i32 readI32LE(const u8* p) { i32 v = 0; std::memcpy(&v, p, 4); return v; }
-inline i64 readI64LE(const u8* p) { i64 v = 0; std::memcpy(&v, p, 8); return v; }
-inline f64 readF64LE(const u8* p) { f64 v = 0; std::memcpy(&v, p, 8); return v; }
-
-inline bool isAsciiSpace(char c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
-}
-
 inline char toUpperAscii(char c) {
     return (c >= 'a' && c <= 'z') ? static_cast<char>(c - ('a' - 'A')) : c;
 }
@@ -45,72 +37,16 @@ std::string toUpperCopy(std::string_view s) {
     return out;
 }
 
-std::string_view trimAscii(std::string_view s) {
-    size_t a = 0;
-    while (a < s.size() && isAsciiSpace(s[a])) ++a;
-    size_t b = s.size();
-    while (b > a && isAsciiSpace(s[b - 1])) --b;
-    return s.substr(a, b - a);
-}
-
-void appendUtf8(std::string& out, u32 cp) {
-    if (cp <= 0x7Fu) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp <= 0x7FFu) {
-        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else if (cp <= 0xFFFFu) {
-        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else if (cp <= 0x10FFFFu) {
-        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else {
-        appendUtf8(out, 0xFFFDu);
-    }
-}
-
 std::string decodeUtf8Lossy(std::span<const u8> bytes) {
+    std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     std::string out;
     out.reserve(bytes.size());
-    size_t i = 0;
-    const size_t n = bytes.size();
-    while (i < n) {
-        const u8 b0 = bytes[i];
-        if (b0 < 0x80u) { out.push_back(static_cast<char>(b0)); ++i; continue; }
-        if (b0 >= 0xC2u && b0 <= 0xDFu && i + 1 < n && (bytes[i + 1] & 0xC0u) == 0x80u) {
-            out.push_back(static_cast<char>(b0));
-            out.push_back(static_cast<char>(bytes[i + 1]));
-            i += 2;
-            continue;
-        }
-        if (b0 >= 0xE0u && b0 <= 0xEFu && i + 2 < n &&
-            (bytes[i + 1] & 0xC0u) == 0x80u && (bytes[i + 2] & 0xC0u) == 0x80u &&
-            !(b0 == 0xE0u && bytes[i + 1] < 0xA0u) &&
-            !(b0 == 0xEDu && bytes[i + 1] >= 0xA0u)) {
-            out.push_back(static_cast<char>(b0));
-            out.push_back(static_cast<char>(bytes[i + 1]));
-            out.push_back(static_cast<char>(bytes[i + 2]));
-            i += 3;
-            continue;
-        }
-        if (b0 >= 0xF0u && b0 <= 0xF4u && i + 3 < n &&
-            (bytes[i + 1] & 0xC0u) == 0x80u && (bytes[i + 2] & 0xC0u) == 0x80u &&
-            (bytes[i + 3] & 0xC0u) == 0x80u &&
-            !(b0 == 0xF0u && bytes[i + 1] < 0x90u) &&
-            !(b0 == 0xF4u && bytes[i + 1] > 0x8Fu)) {
-            out.push_back(static_cast<char>(b0));
-            out.push_back(static_cast<char>(bytes[i + 1]));
-            out.push_back(static_cast<char>(bytes[i + 2]));
-            out.push_back(static_cast<char>(bytes[i + 3]));
-            i += 4;
-            continue;
-        }
-        appendUtf8(out, 0xFFFDu);
-        ++i;
+    while (!text.empty()) {
+        const auto n = unicode::validUtf8Prefix(text);
+        out.append(text.substr(0, n));
+        if (n == text.size()) break;
+        unicode::appendCodePoint(out, 0xfffd);
+        text.remove_prefix(n + 1);
     }
     return out;
 }
@@ -133,17 +69,17 @@ std::string decodeUtf16(std::span<const u8> bytes, bool bigEndian) {
             if (w2 >= 0xDC00u && w2 <= 0xDFFFu) {
                 i += 2;
                 const u32 cp = 0x10000u + ((static_cast<u32>(w1 - 0xD800u) << 10) | (w2 - 0xDC00u));
-                appendUtf8(out, cp);
+                unicode::appendCodePoint(out, cp);
                 continue;
             }
-            appendUtf8(out, 0xFFFDu);
+            unicode::appendCodePoint(out, 0xFFFDu);
             continue;
         }
         if (w1 >= 0xDC00u && w1 <= 0xDFFFu) {
-            appendUtf8(out, 0xFFFDu);
+            unicode::appendCodePoint(out, 0xFFFDu);
             continue;
         }
-        appendUtf8(out, w1);
+        unicode::appendCodePoint(out, w1);
     }
     return out;
 }
@@ -153,7 +89,7 @@ std::string decodeSingleByte(std::span<const u8> bytes, const uint16_t* table) {
     out.reserve(bytes.size());
     for (u8 b : bytes) {
         if (b < 0x80u) out.push_back(static_cast<char>(b));
-        else appendUtf8(out, table[b - 128u]);
+        else unicode::appendCodePoint(out, table[b - 128u]);
     }
     return out;
 }
@@ -161,19 +97,13 @@ std::string decodeSingleByte(std::span<const u8> bytes, const uint16_t* table) {
 std::string decodeDxfUnicodeEscapes(std::string_view s) {
     std::string out;
     out.reserve(s.size());
-    auto hv = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-        return -1;
-    };
     size_t i = 0;
     while (i < s.size()) {
         if (i + 6 < s.size() && s[i] == '\\' && (s[i + 1] == 'U' || s[i + 1] == 'u') && s[i + 2] == '+') {
-            const int d0 = hv(s[i + 3]), d1 = hv(s[i + 4]), d2 = hv(s[i + 5]), d3 = hv(s[i + 6]);
+            const int d0 = unicode::hexDigit(s[i + 3]), d1 = unicode::hexDigit(s[i + 4]), d2 = unicode::hexDigit(s[i + 5]), d3 = unicode::hexDigit(s[i + 6]);
             if (d0 >= 0 && d1 >= 0 && d2 >= 0 && d3 >= 0) {
                 const u32 cp = static_cast<u32>((d0 << 12) | (d1 << 8) | (d2 << 4) | d3);
-                appendUtf8(out, cp);
+                unicode::appendCodePoint(out, cp);
                 i += 7;
                 continue;
             }
@@ -198,39 +128,7 @@ DxfTagKind dxfTagKind(int c) {
 }
 
 bool parseDxfAsciiNumber(std::string_view v, DxfTagKind kind, f64& out) {
-    if (v.empty()) return false;
-    size_t i = 0;
-    const size_t n = v.size();
-    if (v[i] == '+' || v[i] == '-') ++i;
-    const size_t d1 = i;
-    while (i < n && v[i] >= '0' && v[i] <= '9') ++i;
-    const bool hasInt = (i > d1);
-    bool hasFrac = false;
-    if (i < n && v[i] == '.') {
-        ++i;
-        const size_t d2 = i;
-        while (i < n && v[i] >= '0' && v[i] <= '9') ++i;
-        hasFrac = (i > d2);
-    }
-    if (!hasInt && !hasFrac) return false;
-    if (i < n && (v[i] == 'e' || v[i] == 'E' || v[i] == 'd' || v[i] == 'D')) {
-        ++i;
-        if (i < n && (v[i] == '+' || v[i] == '-')) ++i;
-        const size_t ed = i;
-        while (i < n && v[i] >= '0' && v[i] <= '9') ++i;
-        if (i == ed) return false;
-    }
-    if (i != n) return false;
-
-    std::string buf(v);
-    for (char& c : buf) {
-        if (c == 'd' || c == 'D') c = 'e';
-    }
-    char* end = nullptr;
-    out = std::strtod(buf.c_str(), &end);
-    if (end != buf.c_str() + buf.size() || !std::isfinite(out)) return false;
-    if (kind != DxfTagKind::Double && out != std::trunc(out)) return false;
-    return true;
+    return parseScientificField(v, out) && (kind == DxfTagKind::Double || out == std::trunc(out));
 }
 
 // Finds header variable in raw ASCII/Latin-1 DXF text (`$KEY \n code \n value`)
@@ -338,11 +236,11 @@ bool parseDxfWeb(std::span<const u8> bytes,
         while (at < bytes.size()) {
             const size_t codeWidth = wide ? 2u : 1u;
             if (at + codeWidth > bytes.size()) return bad("truncated binary tag at " + std::to_string(at));
-            u32 code = wide ? static_cast<u32>(readU16LE(bytes.data() + at)) : static_cast<u32>(bytes[at]);
+            u32 code = wide ? static_cast<u32>(loadField<u16>(bytes.data() + at)) : static_cast<u32>(bytes[at]);
             at += codeWidth;
             if (!wide && code == 255u) {
                 if (at + 2 > bytes.size()) return bad("truncated binary tag at " + std::to_string(at));
-                code = static_cast<u32>(readU16LE(bytes.data() + at));
+                code = static_cast<u32>(loadField<u16>(bytes.data() + at));
                 at += 2;
             }
             if (code > 1071u) return bad("invalid binary group code");
@@ -371,10 +269,10 @@ bool parseDxfWeb(std::span<const u8> bytes,
                                : (tk == DxfTagKind::Short) ? 2u : 1u;
                 if (at + n > bytes.size()) return bad("truncated binary tag at " + std::to_string(at));
                 f64 val = 0.0;
-                if (tk == DxfTagKind::Double) val = readF64LE(bytes.data() + at);
-                else if (tk == DxfTagKind::Short) val = static_cast<f64>(readI16LE(bytes.data() + at));
-                else if (tk == DxfTagKind::Int) val = static_cast<f64>(readI32LE(bytes.data() + at));
-                else if (tk == DxfTagKind::Long) val = static_cast<f64>(readI64LE(bytes.data() + at));
+                if (tk == DxfTagKind::Double) val = loadField<f64>(bytes.data() + at);
+                else if (tk == DxfTagKind::Short) val = static_cast<f64>(loadField<i16>(bytes.data() + at));
+                else if (tk == DxfTagKind::Int) val = static_cast<f64>(loadField<i32>(bytes.data() + at));
+                else if (tk == DxfTagKind::Long) val = static_cast<f64>(loadField<i64>(bytes.data() + at));
                 else val = static_cast<f64>(bytes[at]);
                 at += n;
                 if (!std::isfinite(val)) return bad("nonfinite numeric tag");
@@ -953,16 +851,17 @@ bool parseDxfWeb(std::span<const u8> bytes,
         // Compatibility with minimal control-only Bezier records (no explicit basis codes 71/72/73/74/40/41/11).
         const bool hasExplicitBasis = hasCode(a, 71) || hasCode(a, 72) || hasCode(a, 73) ||
                                       hasCode(a, 74) || !knots.empty() || !weights.empty() || hasCode(a, 11);
-        if (!hasExplicitBasis && p.size() >= 2 && p.size() <= 26) {
+        if (!hasExplicitBasis && p.size() >= 2) {
             degF = static_cast<f64>(p.size() - 1);
-            const size_t d = p.size() - 1;
-            knots.assign(d + 1, 0.0);
-            knots.insert(knots.end(), d + 1, 1.0);
+            if (p.size() > knots.max_size() / 2) return DxfStatus::EntityError;
+            knots.assign(p.size(), 0.0);
+            knots.resize(p.size() * 2, 1.0);
         }
 
-        if (degF != std::trunc(degF) || degF < 1.0 || degF > 25.0) return DxfStatus::EntityError;
+        if (!(degF >= 1.0 && degF < static_cast<f64>(p.size())) || degF != std::trunc(degF))
+            return DxfStatus::EntityError;
         const size_t degree = static_cast<size_t>(degF);
-        if (p.size() <= degree || knots.size() != p.size() + degree + 1) return DxfStatus::EntityError;
+        if (knots.size() != p.size() + degree + 1) return DxfStatus::EntityError;
         if (!weights.empty() && weights.size() != p.size()) return DxfStatus::EntityError;
         for (size_t i = 1; i < knots.size(); ++i) {
             if (knots[i] < knots[i - 1]) return DxfStatus::EntityError;

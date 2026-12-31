@@ -1,5 +1,6 @@
 #include "frame_wasm_abi.hpp"
 #include "geometry/boolean_kernel.hpp"
+#include "core/expansion_budget.hpp"
 
 #include <algorithm>
 #include <array>
@@ -232,12 +233,11 @@ FRAME_WASM_EXPORT void frame_wasm_boolean_session_free(uint32_t handle) {
     gSessions.erase(handle);
 }
 
-uint32_t finishBooleanWasmImpl(
+FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_finish_f64(
     uint32_t sessionHandle,
     const uint32_t* maskA, uint32_t maskAWords,
     const uint32_t* maskB, uint32_t maskBWords,
     uint32_t readbackBytes, double filterMs,
-    const float* cagePointsF32, uint32_t cagePointFloats,
     const double* cagePointsF64, uint32_t cagePointDoubles,
     const uint32_t* cageLines, uint32_t cageLineUints) {
     setLastError("");
@@ -255,10 +255,6 @@ uint32_t finishBooleanWasmImpl(
     }
     if (maskBWords > 0u && (!maskB || !readableRange(maskB, maskBWords, sizeof(u32), alignof(u32)))) {
         setLastError("GPU filter mask B out of bounds");
-        return 0u;
-    }
-    if (cagePointFloats > 0u && (!cagePointsF32 || !readableRange(cagePointsF32, cagePointFloats, sizeof(f32), alignof(f32)))) {
-        setLastError("Cage points out of bounds");
         return 0u;
     }
     if (cagePointDoubles > 0u && (!cagePointsF64 || !readableRange(cagePointsF64, cagePointDoubles, sizeof(f64), alignof(f64)))) {
@@ -289,7 +285,7 @@ uint32_t finishBooleanWasmImpl(
     resSlot->result = finishBooleanSession(
         sessionSlot->session,
         filterPtr,
-        std::span<const f32>(cagePointsF32, cagePointFloats),
+        {},
         std::span<const u32>(cageLines, cageLineUints),
         std::span<const f64>(cagePointsF64, cagePointDoubles));
     if (!resSlot->result.ok) {
@@ -319,34 +315,6 @@ uint32_t finishBooleanWasmImpl(
     const uint32_t handle = gNextBoolHandle++;
     gResults.emplace(handle, std::move(resSlot));
     return handle;
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_finish(
-    uint32_t sessionHandle,
-    const uint32_t* maskA, uint32_t maskAWords,
-    const uint32_t* maskB, uint32_t maskBWords,
-    uint32_t readbackBytes, double filterMs,
-    const float* cagePoints, uint32_t cagePointFloats,
-    const uint32_t* cageLines, uint32_t cageLineUints) {
-    return finishBooleanWasmImpl(sessionHandle, maskA, maskAWords, maskB, maskBWords,
-                                 readbackBytes, filterMs,
-                                 cagePoints, cagePointFloats,
-                                 nullptr, 0u,
-                                 cageLines, cageLineUints);
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_finish_f64(
-    uint32_t sessionHandle,
-    const uint32_t* maskA, uint32_t maskAWords,
-    const uint32_t* maskB, uint32_t maskBWords,
-    uint32_t readbackBytes, double filterMs,
-    const double* cagePoints, uint32_t cagePointDoubles,
-    const uint32_t* cageLines, uint32_t cageLineUints) {
-    return finishBooleanWasmImpl(sessionHandle, maskA, maskAWords, maskB, maskBWords,
-                                 readbackBytes, filterMs,
-                                 nullptr, 0u,
-                                 cagePoints, cagePointDoubles,
-                                 cageLines, cageLineUints);
 }
 
 FRAME_WASM_EXPORT const WasmBooleanResultHeader* frame_wasm_boolean_result_header(uint32_t handle) {
@@ -382,13 +350,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_planar(const uint8_t* payload, uin
         return 0u;
     }
 
+    ExpansionBudget heap{ExpansionBudget::remainingBytes()};
     auto readContours = [&](u32 nLoops, std::vector<std::vector<std::array<f64, 2>>>& loops) -> bool {
-        if (nLoops > (payloadLen - pos) / 4u) return false;
+        if (nLoops > (payloadLen - pos) / 4u || !heap.reserve(loops, nLoops)) return false;
         loops.resize(nLoops);
         for (u32 i = 0; i < nLoops; ++i) {
             u32 len = 0;
             if (!readPod(payload, payloadLen, pos, len)) return false;
-            if (len > 200001u || len > (payloadLen - pos) / (2u * sizeof(f64))) return false;
+            if (len > (payloadLen - pos) / (2u * sizeof(f64)) || !heap.reserve(loops[i], len)) return false;
             loops[i].resize(len);
             if (len > 0u) {
                 const size_t bytes = static_cast<size_t>(len) * 2u * sizeof(f64);
@@ -410,7 +379,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_planar(const uint8_t* payload, uin
     if (hasCurve) {
         u32 nCurves = 0;
         if (!readPod(payload, payloadLen, pos, nCurves) ||
-            nCurves > (payloadLen - pos) / (8u * sizeof(f64) + 20u)) {
+            nCurves > (payloadLen - pos) / (8u * sizeof(f64) + 20u) || !heap.reserve(src.curves, nCurves)) {
             setLastError("Truncated planar curve source");
             return 0u;
         }
@@ -432,12 +401,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_planar(const uint8_t* payload, uin
         }
         for (int opIdx = 0; opIdx < 2; ++opIdx) {
             u32 nLoops = 0;
-            if (!readPod(payload, payloadLen, pos, nLoops) || nLoops > (payloadLen - pos) / 4u) { setLastError("Truncated curve edges"); return 0u; }
+            if (!readPod(payload, payloadLen, pos, nLoops) || nLoops > (payloadLen - pos) / 4u ||
+                !heap.reserve(src.edges[opIdx], nLoops)) { setLastError("Invalid curve edges"); return 0u; }
             src.edges[opIdx].resize(nLoops);
             for (u32 li = 0; li < nLoops; ++li) {
                 u32 nSpans = 0;
                 if (!readPod(payload, payloadLen, pos, nSpans) ||
-                    nSpans > (payloadLen - pos) / (sizeof(u32) + 2u * sizeof(f64))) { setLastError("Truncated curve spans"); return 0u; }
+                    nSpans > (payloadLen - pos) / (sizeof(u32) + 2u * sizeof(f64)) ||
+                    !heap.reserve(src.edges[opIdx][li], nSpans)) { setLastError("Invalid curve spans"); return 0u; }
                 src.edges[opIdx][li].resize(nSpans);
                 for (u32 si = 0; si < nSpans; ++si) {
                     auto& sp = src.edges[opIdx][li][si];
@@ -462,7 +433,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_planar(const uint8_t* payload, uin
 
     // Encode binary output
     std::vector<uint8_t> out;
-    out.reserve(4096);
+    u64 encodedBytes = 14 * sizeof(u32) + 4 * sizeof(f64);
+    for (const auto& loop : res.contours) encodedBytes += sizeof(u32) + u64(loop.size()) * 2 * sizeof(f64);
+    for (const auto& loop : res.curveContours) encodedBytes += sizeof(u32) + u64(loop.size()) * (11 * sizeof(f64) + 2 * sizeof(u32));
+    if (!ExpansionBudget{ExpansionBudget::remainingBytes()}.reserve(out, encodedBytes)) {
+        setLastError("Planar Boolean result does not fit in memory");
+        return 0;
+    }
     const u32 outContoursCount = static_cast<u32>(res.contours.size());
     const u32 outHasCurves = res.hasCurveSource ? 1u : 0u;
     const u32 outCurveContoursCount = static_cast<u32>(res.curveContours.size());
@@ -510,239 +487,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_planar(const uint8_t* payload, uin
                 appendPod(out, frag.angle);
             }
         }
-    }
-    return storeBytesResult(std::move(out));
-}
-
-// =============================================================================
-// Direct Kernel Exports for CPU/Browser Unit Tests
-// =============================================================================
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_float_check(
-    const float* pos, uint32_t posFloats,
-    const uint32_t* idx, uint32_t idxCount,
-    uint32_t expectsClosed) {
-    setLastError("");
-    if (!readableRange(pos, posFloats, sizeof(f32), alignof(f32)) ||
-        !readableRange(idx, idxCount, sizeof(u32), alignof(u32))) {
-        setLastError("Invalid buffers for boolean_float_check");
-        return 0u;
-    }
-    FloatCheckResult chk{};
-    const bool ok = booleanFloatMeshCheck(std::span<const f32>(pos, posFloats),
-                                          std::span<const u32>(idx, idxCount),
-                                          expectsClosed != 0u, chk);
-    std::vector<uint8_t> out;
-    out.reserve(32 + chk.repeatCorners.size() * 4);
-    appendPod(out, u32{ok ? 1u : 0u});
-    appendPod(out, chk.boundaryEdges);
-    appendPod(out, chk.nonManifoldEdges);
-    appendPod(out, u32{chk.fastPath ? 1u : 0u});
-    appendPod(out, u32{chk.topologyValid ? 1u : 0u});
-    const u32 repLen = static_cast<u32>(chk.repeatCorners.size());
-    appendPod(out, repLen);
-    if (repLen > 0u) {
-        const size_t off = out.size();
-        out.resize(off + repLen * sizeof(u32));
-        std::memcpy(out.data() + off, chk.repeatCorners.data(), repLen * sizeof(u32));
-    }
-    return storeBytesResult(std::move(out));
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_display_edges(
-    const float* pos, uint32_t posFloats,
-    const uint32_t* idx, uint32_t idxCount,
-    const float* cagePts, uint32_t cagePtFloats,
-    const uint32_t* cageLines, uint32_t cageLineUints,
-    const float* seamPos, uint32_t seamPosFloats,
-    const uint32_t* seamIdx, uint32_t seamIdxCount,
-    const uint32_t* repeatCorners, uint32_t repeatWords) {
-    setLastError("");
-    if (!readableRange(pos, posFloats, sizeof(f32), alignof(f32)) ||
-        !readableRange(idx, idxCount, sizeof(u32), alignof(u32)) ||
-        !readableRange(cagePts, cagePtFloats, sizeof(f32), alignof(f32)) ||
-        !readableRange(cageLines, cageLineUints, sizeof(u32), alignof(u32)) ||
-        !readableRange(seamPos, seamPosFloats, sizeof(f32), alignof(f32)) ||
-        !readableRange(seamIdx, seamIdxCount, sizeof(u32), alignof(u32)) ||
-        !readableRange(repeatCorners, repeatWords, sizeof(u32), alignof(u32))) {
-        setLastError("Invalid buffers for boolean_display_edges");
-        return 0u;
-    }
-    std::vector<u32> repeatVec;
-    if (repeatCorners && repeatWords > 0u) repeatVec.assign(repeatCorners, repeatCorners + repeatWords);
-    const std::vector<u32> edges = booleanDisplayEdges(
-        std::span<const f32>(pos, posFloats),
-        std::span<const u32>(idx, idxCount),
-        std::span<const f32>(cagePts, cagePtFloats),
-        std::span<const u32>(cageLines, cageLineUints),
-        std::span<const f32>(seamPos, seamPosFloats),
-        std::span<const u32>(seamIdx, seamIdxCount),
-        repeatVec.empty() ? nullptr : &repeatVec);
-    std::vector<uint8_t> out(edges.size() * sizeof(u32));
-    if (!edges.empty()) std::memcpy(out.data(), edges.data(), out.size());
-    return storeBytesResult(std::move(out));
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_triangulate_pslg(
-    const double* xy, uint32_t pointCount,
-    const uint32_t* outer, uint32_t outerLen,
-    const uint32_t* segs, uint32_t segCount) {
-    setLastError("");
-    if (!readableStrideRange(xy, static_cast<uint64_t>(pointCount), 2u, sizeof(f64), alignof(f64)) ||
-        !readableRange(outer, outerLen, sizeof(u32), alignof(u32)) ||
-        !readableStrideRange(segs, static_cast<uint64_t>(segCount), 2u, sizeof(u32), alignof(u32))) {
-        setLastError("Invalid buffers for triangulate_pslg");
-        return 0u;
-    }
-    const PslgResult r = triangulatePSLGCore(
-        std::span<const f64>(xy, static_cast<size_t>(pointCount) * 2u),
-        std::span<const u32>(outer, outerLen),
-        std::span<const u32>(segs, static_cast<size_t>(segCount) * 2u));
-    std::vector<uint8_t> out;
-    out.reserve(8 + r.tris.size() * 12);
-    appendPod(out, u32{r.ok ? 1u : 0u});
-    const u32 tc = static_cast<u32>(r.tris.size());
-    appendPod(out, tc);
-    for (const auto& t : r.tris) {
-        appendPod(out, t[0]);
-        appendPod(out, t[1]);
-        appendPod(out, t[2]);
-    }
-    return storeBytesResult(std::move(out));
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_ray_vote_batch(
-    const double* pos, uint32_t vertexCount,
-    const uint32_t* idx, uint32_t indexCount,
-    const double* rays6, uint32_t rayCount) {
-    setLastError("");
-    if (!readableStrideRange(pos, static_cast<uint64_t>(vertexCount), 3u, sizeof(f64), alignof(f64)) ||
-        !readableRange(idx, indexCount, sizeof(u32), alignof(u32)) ||
-        !readableStrideRange(rays6, static_cast<uint64_t>(rayCount), 6u, sizeof(f64), alignof(f64))) {
-        setLastError("Invalid buffers for ray_vote_batch");
-        return 0u;
-    }
-    PreparedMesh m{};
-    m.pos.assign(pos, pos + static_cast<size_t>(vertexCount) * 3u);
-    m.triV.assign(idx, idx + indexCount);
-    m.faceCount = indexCount / 3u;
-
-    std::vector<i32> votes(rayCount, 0);
-    for (u32 r = 0; r < rayCount; ++r) {
-        const size_t o = static_cast<size_t>(r) * 6u;
-        votes[r] = rayVote(m, rays6[o], rays6[o + 1], rays6[o + 2], rays6[o + 3], rays6[o + 4], rays6[o + 5]);
-    }
-    const u32 nodeCount = m.hasRayTree ? static_cast<u32>(m.rayTree.nodes.size()) : 0u;
-
-    std::vector<std::pair<u32, u32>> sampleLeaves;
-    if (m.hasRayTree) {
-        sampleLeaves = queryRayLeaves(m, -1.0, 0.2, 0.2, 1.0, 0.001, 0.001);
-    }
-
-    std::vector<uint8_t> out;
-    out.reserve(16 + votes.size() * 4 + sampleLeaves.size() * 8);
-    appendPod(out, nodeCount);
-    appendPod(out, m.faceCount);
-    appendPod(out, rayCount);
-    appendPod(out, static_cast<u32>(sampleLeaves.size()));
-    if (!votes.empty()) {
-        const size_t off = out.size();
-        out.resize(off + votes.size() * sizeof(i32));
-        std::memcpy(out.data() + off, votes.data(), votes.size() * sizeof(i32));
-    }
-    for (const auto& [s, e] : sampleLeaves) {
-        appendPod(out, s);
-        appendPod(out, e);
-    }
-    return storeBytesResult(std::move(out));
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_ray_leaves_check(
-    const double* pos, uint32_t vertexCount,
-    const uint32_t* idx, uint32_t indexCount,
-    const double* rays6, uint32_t rayCount) {
-    setLastError("");
-    if (!readableStrideRange(pos, static_cast<uint64_t>(vertexCount), 3u, sizeof(f64), alignof(f64)) ||
-        !readableRange(idx, indexCount, sizeof(u32), alignof(u32)) ||
-        !readableStrideRange(rays6, static_cast<uint64_t>(rayCount), 6u, sizeof(f64), alignof(f64))) {
-        setLastError("Invalid buffers for ray_leaves_check");
-        return 0u;
-    }
-    PreparedMesh m{};
-    m.pos.assign(pos, pos + static_cast<size_t>(vertexCount) * 3u);
-    m.triV.assign(idx, idx + indexCount);
-    m.faceCount = indexCount / 3u;
-    const RayTree& tree = ensureRayTree(m);
-
-    std::vector<uint8_t> out;
-    out.reserve(64 + rayCount * 32);
-    appendPod(out, static_cast<u32>(tree.nodes.size()));
-    appendPod(out, rayCount);
-    for (u32 r = 0; r < rayCount; ++r) {
-        const size_t o = static_cast<size_t>(r) * 6u;
-        const auto leaves = queryRayLeaves(m, rays6[o], rays6[o + 1], rays6[o + 2],
-                                           rays6[o + 3], rays6[o + 4], rays6[o + 5]);
-        appendPod(out, static_cast<u32>(m.rayTree.nodes.size()));
-        appendPod(out, static_cast<u32>(leaves.size()));
-        for (const auto& [s, e] : leaves) {
-            appendPod(out, s);
-            appendPod(out, e);
-        }
-    }
-    return storeBytesResult(std::move(out));
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_boolean_topo_check(
-    const float* pos, uint32_t vertexCount,
-    const uint32_t* idx, uint32_t indexCount,
-    uint32_t off,
-    const uint32_t* queries3, uint32_t queryCount) {
-    setLastError("");
-    if (!readableStrideRange(pos, static_cast<uint64_t>(vertexCount), 3u, sizeof(f32), alignof(f32)) ||
-        !readableRange(idx, indexCount, sizeof(u32), alignof(u32)) ||
-        !readableStrideRange(queries3, static_cast<uint64_t>(queryCount), 3u, sizeof(u32), alignof(u32))) {
-        setLastError("Invalid buffers for topo_check");
-        return 0u;
-    }
-    PreparedMesh m{};
-    if (!prepareMeshFlat(pos, vertexCount, idx, indexCount, nullptr, m, false)) {
-        setLastError("prepareMeshFlat failed in topo_check");
-        return 0u;
-    }
-    const FaceTopo T = buildFaceTopo(m, off);
-    std::vector<i32> answers(queryCount, -1);
-    for (u32 q = 0; q < queryCount; ++q) {
-        const size_t o = static_cast<size_t>(q) * 3u;
-        answers[q] = edgeNeighbor(T, queries3[o], queries3[o + 1], queries3[o + 2]);
-    }
-    std::vector<uint8_t> out;
-    out.reserve(32 + m.triV.size() * 8 + T.adj.size() * 4 + answers.size() * 4);
-    appendPod(out, m.faceCount);
-    appendPod(out, m.edgeCount);
-    appendPod(out, m.stats.windingRepairs);
-    appendPod(out, m.stats.nonManifoldEdges);
-    appendPod(out, static_cast<u32>(m.triV.size()));
-    appendPod(out, static_cast<u32>(T.adj.size()));
-    appendPod(out, queryCount);
-    if (!m.triV.empty()) {
-        const size_t base = out.size();
-        out.resize(base + m.triV.size() * sizeof(u32));
-        std::memcpy(out.data() + base, m.triV.data(), m.triV.size() * sizeof(u32));
-    }
-    if (!m.triE.empty()) {
-        const size_t base = out.size();
-        out.resize(base + m.triE.size() * sizeof(u32));
-        std::memcpy(out.data() + base, m.triE.data(), m.triE.size() * sizeof(u32));
-    }
-    if (!T.adj.empty()) {
-        const size_t base = out.size();
-        out.resize(base + T.adj.size() * sizeof(i32));
-        std::memcpy(out.data() + base, T.adj.data(), T.adj.size() * sizeof(i32));
-    }
-    if (!answers.empty()) {
-        const size_t base = out.size();
-        out.resize(base + answers.size() * sizeof(i32));
-        std::memcpy(out.data() + base, answers.data(), answers.size() * sizeof(i32));
     }
     return storeBytesResult(std::move(out));
 }

@@ -38,8 +38,12 @@ inline constexpr std::array<f64, 12> kEmptyPerspective{
     441.18477472195775, 400.22586011784745, -441.1847747219578, 987.2689603142601
 };
 
+inline constexpr bool validCameraRecordSize(size_t fields) {
+    return fields == 12 || fields == 23 || fields == 27;
+}
+
 inline bool validCameraRecord(std::span<const f64> v) {
-    if (v.size() != 12 && v.size() != 23 && v.size() != 27) return false;
+    if (!validCameraRecordSize(v.size())) return false;
     for (const f64 n : v) if (!std::isfinite(n)) return false;
     if (v[2] <= 0 || v[11] <= 0) return false;
     const auto index = [](f64 n, f64 max) { return n >= 0 && n <= max && n == std::trunc(n); };
@@ -112,7 +116,10 @@ public:
                       u32 viewH,
                       const Vec3d* anchorWorld = nullptr,
                       bool rememberAnchorSurface = true);
-    void frameBounds(Vec3d center, f64 radius);
+    void frameBounds(Vec3d minMeters, Vec3d maxMeters);
+    void frameBounds(const Aabb3f& box) {
+        frameBounds({box.min.x, box.min.y, box.min.z}, {box.max.x, box.max.y, box.max.z});
+    }
 
     // Remembered surface point & depth for cursor-anchored orbit, pan & zoom on background misses
     // (Frame contract: prefer mesh/spline hit -> else camera-normal plane through remembered surface -> else finite XZ guide!)
@@ -136,18 +143,10 @@ public:
     void               restorePose(const CameraPoseSnapshot& snap);
 
     // HASH K::camera persistence:
-    // - `toWebHashCameraArray` emits canonical index.html 27-Float64 layout (accepted by validNativeCamera).
-    // - `toHashCameraArray` kept for legacy callers; `fromHashCameraArray` decodes BOTH web 12/23/27 and legacy 6/8!
-    std::array<f64, 8>  toHashCameraArray(f64 sceneToMmScale = 1000.0) const;
-    std::array<f64, 27> toWebHashCameraArray(f64 sceneToMmScale = 1000.0,
-                                             u8 webShading0 = 4u,
-                                             u8 activeView = 0u,
-                                             bool singleView = true) const;
+    // Write the shared HASH layout. The reader also accepts stored 6/8-value cameras.
+    std::array<f64, 27> toWebHashCameraArray(f64 sceneToMmScale = 1000.0) const;
     bool                fromHashCameraArray(std::span<const f64> vals,
                                             f64 mmToSceneScale = 0.001,
-                                            u8* outWebShading0 = nullptr,
-                                            u8* outActiveView = nullptr,
-                                            bool* outSingleView = nullptr,
                                             bool fileDefaults = true);
 
     void updateMatrices(f32 aspect, Vec3d gpuOrigin);

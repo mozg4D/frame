@@ -2,7 +2,8 @@
 #include "scene/scene_data.hpp"
 
 #include "core/base64.hpp"
-#include "editor/material_edit.hpp"
+#include "core/expansion_budget.hpp"
+#include "core/sha256.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
 
@@ -98,7 +99,7 @@ struct ShareParsed {
 };
 
 bool parseShareFragment(std::string_view input, u8 mode, ShareParsed& parsed) noexcept {
-    if (input.empty()) return false;
+    if (input.empty() || mode > 2u) return false;
     if (mode == 1u) {
         parsed.payload = input;
         parsed.versioned = false;
@@ -134,6 +135,17 @@ bool parseShareFragment(std::string_view input, u8 mode, ShareParsed& parsed) no
     return !parsed.payload.empty();
 }
 
+Status decodeShareToken(std::string_view input, u8 mode, std::vector<u8>& bytes, bool& requireGzip) {
+    bytes.clear();
+    ShareParsed parsed{};
+    if (!parseShareFragment(input, mode, parsed)) return Status::InvalidShareLink;
+    requireGzip = parsed.versioned;
+    const auto kind = (requireGzip || mode == 1u) ? Base64Kind::ShareV1 : Base64Kind::LegacyShare;
+    const size_t reserve = parsed.payload.size() / 4 * 3 + 2;
+    if (reserve > bytes.max_size() || reserve > ExpansionBudget::remainingBytes()) return Status::StorageUnavailable;
+    return decodeBase64Any(parsed.payload, bytes, kind) ? Status::Ok : Status::InvalidShareLink;
+}
+
 } // namespace
 
 const char* statusErrorCode(Status st) noexcept {
@@ -147,7 +159,7 @@ const char* statusErrorCode(Status st) noexcept {
     case Status::HierarchyCycle:       return "INVALID_ARGUMENT";
     case Status::PluginAddressOverlap: return "INVALID_ARGUMENT";
     case Status::InvalidShareLink:     return "INVALID_ARGUMENT";
-    case Status::PayloadLimitExceeded: return "LIMIT";
+    case Status::StorageUnavailable:   return "LIMIT";
     case Status::NotFound:             return "NOT_FOUND";
     }
     return "INVALID_ARGUMENT";
@@ -159,6 +171,12 @@ std::string_view ownerDiffFieldName(u32 bitIndex) noexcept {
 
 std::string_view globalKeyFieldName(u8 globalIdx) noexcept {
     return globalIdx < kAllCanonicalKeys.size() ? kAllCanonicalKeys[globalIdx].name : std::string_view{"asset or property"};
+}
+
+bool validLightRecord(std::span<const f64> light, bool pointRadius) {
+    return light.size() == 3 && light[0] >= 0 && light[0] <= maxLightPercent &&
+           light[1] >= 1000 && light[1] <= 40000 &&
+           light[2] >= 0 && light[2] <= LightParams::maxRadius(pointRadius ? LightKind::Point : LightKind::Directional);
 }
 
 Status validateHashDocumentPlan(const GlobalMeta& global,
@@ -221,15 +239,8 @@ Status validateHashDocumentPlan(const GlobalMeta& global,
             ((o.bits & kObjHasProjection) != 0u && !validInvertibleAffine(o.projectionMm))) {
             return failObj(Status::InvalidMetadata, "Invalid HASH projection or light");
         }
-        if ((o.bits & kObjHasLight) != 0u) {
-            if (o.lightCount != 3u ||
-                !std::isfinite(o.light[0]) || !std::isfinite(o.light[1]) || !std::isfinite(o.light[2]) ||
-                o.light[0] < 0.0 || o.light[0] > global.maxLightIntensity ||
-                o.light[1] < 1000.0 || o.light[1] > 40000.0 ||
-                o.light[2] < 0.0 || o.light[2] > 180.0) {
-                return failObj(Status::InvalidMetadata, "Invalid HASH projection or light");
-            }
-        }
+        if ((o.bits & kObjHasLight) && (o.lightCount != 3 || !validLightRecord(o.light, o.pointRadius)))
+            return failObj(Status::InvalidMetadata, "Invalid HASH projection or light");
 
         const bool hasPos = (o.bits & kObjHasPositions) != 0u;
         const bool hasIdx = (o.bits & kObjHasIndices) != 0u;
@@ -413,9 +424,9 @@ std::string computeIndexVersion(std::span<const RecordSignatureRow> records) {
             chunk.push_back('=');
             chunk.append(sorted[j].sig);
         }
-        groups.append(editor::material::sha256Hex(reinterpret_cast<const u8*>(chunk.data()), chunk.size()));
+        groups.append(sha256Hex(reinterpret_cast<const u8*>(chunk.data()), chunk.size()));
     }
-    return editor::material::sha256Hex(reinterpret_cast<const u8*>(groups.data()), groups.size());
+    return sha256Hex(reinterpret_cast<const u8*>(groups.data()), groups.size());
 }
 
 void diffFileIndexes(std::span<const RecordSignatureRow> beforeRecs,
@@ -605,15 +616,15 @@ Status encodeShareUrl(std::span<const u8> rawHashBytes,
         if (outError) *outError = "Failed to compress scene for share link";
         return Status::InvalidArgument;
     }
-    if (packed.size() > kSharePackedLimitBytes) {
-        if (outError) *outError = "Scene exceeds the 16 MiB share-link payload limit; save the HASH file instead.";
-        return Status::PayloadLimitExceeded;
+    constexpr std::string_view fragment = "#scene=v1.";
+    if (baseUrl.size() <= outUrl.max_size() - fragment.size()) {
+        outUrl.append(baseUrl);
+        outUrl.append(fragment);
+        outUrl = encodeBase64Url(packed, outUrl);
+        if (!outUrl.empty()) return Status::Ok;
     }
-    outUrl.reserve(baseUrl.size() + 12u + ((packed.size() + 2u) / 3u) * 4u);
-    outUrl.append(baseUrl);
-    outUrl.append("#scene=v1.");
-    outUrl.append(encodeBase64Url(packed));
-    return Status::Ok;
+    if (outError) *outError = "Insufficient storage for scene link";
+    return Status::StorageUnavailable;
 }
 
 Status decodeShareUrl(std::string_view input,
@@ -621,56 +632,21 @@ Status decodeShareUrl(std::string_view input,
                       std::vector<u8>& outRawHashBytes,
                       std::string* outError) {
     outRawHashBytes.clear();
-    ShareParsed parsed{};
-    if (!parseShareFragment(input, mode, parsed)) {
-        if (outError) *outError = "Invalid or unsupported scene link";
-        return Status::InvalidShareLink;
-    }
-    // Check base64 text size before allocating decoded buffer.
-    constexpr size_t maxEncodedChars = ((kSharePackedLimitBytes + 2u) / 3u) * 4u;
-    if (parsed.payload.size() > maxEncodedChars) {
-        if (outError) *outError = "Scene link exceeds the 16 MiB packed payload limit";
-        return Status::PayloadLimitExceeded;
-    }
-    if (mode == 1u) {
-        // Strict web legacy #hash= token: canonical base64url alphabet only (no whitespace/padding).
-        for (const unsigned char c : parsed.payload) {
-            const bool okChar = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                                (c >= '0' && c <= '9') || c == '-' || c == '_';
-            if (!okChar) {
-                if (outError) *outError = "Invalid or unsupported scene link";
-                return Status::InvalidShareLink;
-            }
-        }
-    }
     std::vector<u8> bytes;
-    const Base64Kind kind = (parsed.versioned || mode == 1u) ? Base64Kind::ShareV1 : Base64Kind::LegacyShare;
-    if (!decodeBase64Any(parsed.payload, bytes, kind)) {
-        if (outError) *outError = "Invalid or unsupported scene link";
-        return Status::InvalidShareLink;
+    bool requireGzip = false;
+    const auto status = decodeShareToken(input, mode, bytes, requireGzip);
+    if (status != Status::Ok) {
+        if (outError) *outError = status == Status::StorageUnavailable
+            ? "Insufficient storage for scene link" : "Invalid or unsupported scene link";
+        return status;
     }
-    if (bytes.size() > kSharePackedLimitBytes) {
-        if (outError) *outError = "Scene link exceeds the 16 MiB packed payload limit";
-        return Status::PayloadLimitExceeded;
-    }
-    const bool isGzip = bytes.size() >= 2u && bytes[0] == 0x1Fu && bytes[1] == 0x8Bu;
-    if (parsed.versioned && !isGzip) {
-        if (outError) *outError = "Invalid or unsupported scene link";
-        return Status::InvalidShareLink;
-    }
-    if (isGzip) {
-        if (bytes.size() < 18u || (bytes[3] & 0xE0u) != 0u) {
-            if (outError) *outError = "Invalid or unsupported scene link";
-            return Status::InvalidShareLink;
+    if (requireGzip || (bytes.size() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B)) {
+        const auto available = std::min<u64>(outRawHashBytes.max_size(), ExpansionBudget::remainingBytes());
+        if (!available) {
+            if (outError) *outError = "Insufficient storage for unpacked scene";
+            return Status::StorageUnavailable;
         }
-        std::string gzErr;
-        if (!io::gzipDecompress(bytes, outRawHashBytes, kShareUnpackedLimitBytes, &gzErr)) {
-            const bool isLimit = gzErr.find("limit") != std::string::npos ||
-                                 gzErr.find("exceed") != std::string::npos ||
-                                 gzErr.find("too large") != std::string::npos;
-            if (outError) *outError = gzErr.empty() ? (isLimit ? "Unpacked scene link exceeds 512 MiB" : "Invalid or corrupt compressed scene link") : gzErr;
-            return isLimit ? Status::PayloadLimitExceeded : Status::InvalidShareLink;
-        }
+        if (!io::gzipDecompress(bytes, outRawHashBytes, available, outError)) return Status::InvalidShareLink;
     } else {
         outRawHashBytes = std::move(bytes);
     }
@@ -678,3 +654,8 @@ Status decodeShareUrl(std::string_view input,
 }
 
 } // namespace frame::hash::plan
+
+bool frame::hash::decodeBase64Url(std::string_view input, std::vector<u8>& outBytes) {
+    bool versioned = false;
+    return plan::decodeShareToken(input, 0u, outBytes, versioned) == plan::Status::Ok;
+}

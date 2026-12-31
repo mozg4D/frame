@@ -18,8 +18,8 @@ const range=(html,a,b)=>extractBetween(html,a,b);
 function textureHistoryFixture(html){
  const no=()=>{};
  const wasm=globalThis.frameWasm;
- const sess=wasm?wasm.editorSessionCreate():0;
- if(wasm)wasm.editorSessionHistory(sess,0,{totalLimit:1024*1024*1024,uiLimit:256*1024*1024,uiSlot:192,hysteresisDenom:0,exactHostLeaseBytes:true});
+ const sess=wasm?wasm.editorSession():0;
+ if(wasm)wasm.editorSessionHistory(sess,8);if(wasm)wasm.editorSessionHistory(sess,0,{totalLimit:1024*1024*1024,uiLimit:256*1024*1024,uiSlot:192,hysteresisDenom:0,exactHostLeaseBytes:true});
  const frameHostLeases=new Map();
  const frameSessionHistory=(op,opts)=>{
   if(!wasm)return {ok:true,evicted:[],undoDepth:0,redoDepth:0,rows:[]};
@@ -112,7 +112,6 @@ function fixture(html){
  Object.assign(c,{FrameUI:{queue:noop},frameDrawBrowser:noop,frameViewSections:new Map(),materialClipboard:[],materialGesture:null,suppressMaterialClick:false,frameMaterialUV:()=>c.uv,uv:true,frameHasAlpha:()=>c.alpha,alpha:false,frameTextureRefresh:noop,frameViewportAt:()=>null,refreshMaterialSelection:noop,fileOperationError:e=>{c.error=e;},chooseTexture:()=>{c.picker++;},picker:0,clearMaterialDrop:noop,FrameSpline:{isEditing:()=>false},gizmoSession:null,frameHistoryPins:new Set(),stagedGpuRecord:null,activeGpuLeaseId:0,appearanceRestorePin:null,renderer:{},materialFields:{},matPreview:element('preview'),textureInput:element('input'),numericSession:null});
  for(const id of ['matList','texGrid','texScroll','frame-engine-canvas','tlCur','tlTotal'])elements.set(id,element(id));elements.get('frame-engine-canvas').dataset.elementMode='object';
  c.run(line(html,'function frameResourceURL(')+'\n'+line(html,'const frameModelExtensions=')+'\n'+line(html,'function frameIsModelFile('));
- c.run(range(html,'function materialNumericOptions(',"$('tabAddMaterial').onclick="));
  c.FrameWasmCore=frameWasm;c.frameWasm=frameWasm;c.run(extractFunction(html,'frameUIMaterialSlots'));
  c.run(['const frameMapFields=','const frameMaterialDefaults=','const frameTextureSlots=','const frameMaterialKeys='].map(start=>line(html,start)).join('\n'));
  c.run(`this.frameMapFields=frameMapFields;this.frameMaterialDefaults=frameMaterialDefaults;this.frameTextureSlots=frameTextureSlots;this.materialKeys=frameMaterialKeys;`);c.materialNumber=(m,k)=>m[k]??c.frameMaterialDefaults[k]??0;
@@ -127,7 +126,7 @@ function fixture(html){
  // Register the real public command with inert completion/draw, never a second mutation model.
  const {catalog}=extractCommandCatalog(html);
  c.commands=new Map();c.register=(name,run)=>{const [,description,schema]=catalog[name];c.commands.set(name,{description,schema,run});};
- c.fail=(code,message)=>{throw Object.assign(Error(message),{code});};c.settle=async()=>{};c.materialLibraryGPU=()=>({assetsReady:Promise.resolve()});c.draw=async()=>{};c.run(range(html,"      register('material.texture',","      register('material.assign',"));
+ c.fail=(code,message)=>{throw Object.assign(Error(message),{code});};c.settle=async()=>{};c.materialLibraryGPU=()=>({assetsReady:Promise.resolve()});c.draw=async()=>{};c.run(line(html,'const runMaterialTexture =')+";register('material.texture',runMaterialTexture);");
  return c;
 }
 async function textureSlotDragChecks(){

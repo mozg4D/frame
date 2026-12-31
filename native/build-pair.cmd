@@ -16,4 +16,4 @@ node tests\command-contract.mjs --binary="%BDIR%\frame_native.exe" || exit /b 1
 node tools\standalone-editor.mjs || exit /b 1
 node tests\standalone-editor.mjs --binary="%BDIR%\frame_native.exe" || exit /b 1
 copy /Y "%BDIR%\frame_native.exe" Frame.exe >nul || exit /b 1
-echo [OK] Frame.exe and wasm/frame-core.wasm verified together
+echo [OK] Frame.exe and the embedded index.html core verified together

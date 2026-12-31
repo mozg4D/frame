@@ -13,7 +13,7 @@
 
 namespace frame::editor::view {
 
-// Canonical 9 HASH shading modes (`command_catalog.cpp` viewSetShadingTokens order).
+// Canonical HASH and view.set shading modes.
 // Saved/SceneStore codes use kSavedToHash / kHashToSaved bijectively.
 enum class ShadingHashCode : u8 {
     Solid          = 0,
@@ -29,9 +29,13 @@ enum class ShadingHashCode : u8 {
 
 inline constexpr u8 kShadingCount = 9u;
 // Maps saved/SceneStore code [0..8] -> HASH ordinal [0..8]
-inline constexpr std::array<u8, 9> kSavedToHash{0u, 2u, 4u, 1u, 3u, 5u, 6u, 7u, 8u};
+inline constexpr std::array<u8, kShadingCount> kSavedToHash{0u, 2u, 4u, 1u, 3u, 5u, 6u, 7u, 8u};
 // Maps HASH ordinal [0..8] -> saved/SceneStore code [0..8]
-inline constexpr std::array<u8, 9> kHashToSaved{0u, 3u, 1u, 4u, 2u, 5u, 6u, 7u, 8u};
+inline constexpr auto kHashToSaved = [] {
+    std::array<u8, kShadingCount> inverse{};
+    for (u8 i = 0; i < kShadingCount; ++i) inverse[kSavedToHash[i]] = i;
+    return inverse;
+}();
 
 constexpr u8 shadingSavedToHash(u8 saved) noexcept {
     return kSavedToHash[saved < kShadingCount ? saved : 2u];
@@ -39,7 +43,7 @@ constexpr u8 shadingSavedToHash(u8 saved) noexcept {
 constexpr u8 shadingHashToSaved(u8 hashOrd) noexcept {
     return kHashToSaved[hashOrd < kShadingCount ? hashOrd : 4u];
 }
-inline constexpr std::array<std::string_view, 9> kShadingTokens{
+inline constexpr std::array<std::string_view, kShadingCount> kShadingTokens{
     "solid",
     "wireframe",
     "solid-wire",
@@ -58,7 +62,7 @@ constexpr std::string_view shadingToken(ShadingHashCode code) noexcept {
 constexpr std::string_view shadingTokenFromSaved(u8 savedCode) noexcept {
     return kShadingTokens[shadingSavedToHash(savedCode)];
 }
-bool parseShadingMode(std::string_view raw, bool allowLegacyAliases,
+bool parseShadingMode(std::string_view raw,
                       ShadingHashCode& outHash, u8& outSaved) noexcept;
 
 constexpr bool isRenderShading(ShadingHashCode code) noexcept {
@@ -111,22 +115,16 @@ constexpr ShadingHashCode toSolidShading(ShadingHashCode code) noexcept {
     default:                              return code;
     }
 }
-constexpr ShadingHashCode defaultViewShading(u8 webViewKind) noexcept {
-    return (webViewKind & 3u) == 0u ? ShadingHashCode::SolidIsoparms : ShadingHashCode::Isoparms;
-}
-u32 packShadingInfo(ShadingHashCode code, u8 webViewKind) noexcept;
+inline constexpr std::array<u8, 4> kDefaultShading{4u, 3u, 3u, 3u};
+inline constexpr auto kDefaultSavedShading = [] {
+    auto modes = kDefaultShading;
+    for (auto& mode : modes) mode = shadingHashToSaved(mode);
+    return modes;
+}();
+u32 packShadingInfo(ShadingHashCode code) noexcept;
 
 // Canonical web pane kind: 0=Persp, 1=Top, 2=Right, 3=Front.
 // Reconciles scene::ViewKind where Front=2 and Right=3.
-constexpr u8 webKindToSceneViewKindOrd(u8 webKind) noexcept {
-    switch (webKind & 3u) {
-    case 0u: return 0u; // Perspective
-    case 1u: return 1u; // Top
-    case 2u: return 3u; // Right -> ViewKind::Right (3)
-    case 3u: return 2u; // Front -> ViewKind::Front (2)
-    default: return 0u;
-    }
-}
 constexpr u8 sceneViewKindOrdToWebKind(u8 sceneKindOrd) noexcept {
     switch (sceneKindOrd & 3u) {
     case 0u: return 0u; // Perspective
@@ -189,7 +187,8 @@ bool computeClipPlanes(u8 webKind,
 
 // Floating Origin 128 m (128,000 mm) state machine shared across Desktop DX12 and WebGPU/PathTracer.
 inline constexpr f64 kRebaseRadiusMm = 128000.0;
-inline constexpr f64 kRebaseRadiusM  = 128.0;
+inline constexpr f64 kRebaseRadiusM  = kRebaseRadiusMm * 0.001;
+bool needsRebase(Vec3d originMm, Vec3d anchorMm, bool interactionActive = false) noexcept;
 
 struct FloatingOriginState {
     Vec3d originMm{0.0, 0.0, 0.0};
@@ -243,31 +242,25 @@ struct ViewSetRequest {
     bool             quantize       = false;
     bool             pivot          = false;
     bool             uv             = false;
-    bool             focusSelection = false;
-    bool             allowLegacyShadingAliases = false;
     std::string_view shading;
     std::string_view mode;
     std::string_view coordinates;
-    std::string_view focus;
     std::span<const f64> camera;
 };
 
 struct ViewSetContext {
     u32  currentIndex             = 0u;
-    bool currentDetached          = false;
+    bool requestedDetachedOpen    = false;
     bool mainNavOwnedByAnimation  = false;
-    bool gestureActive            = false;
     bool currentSnap              = false;
     bool currentQuantize          = false;
     bool currentPivot             = false;
     bool currentUv                = false;
-    std::span<const u32> openDetachedIndices;
 };
 
 struct ViewSetPlan {
     u32             applyMask       = 0u;
     u32             targetIndex     = 0u;
-    bool            targetDetached  = false;
     bool            single          = false;
     ShadingHashCode shadingHash     = ShadingHashCode::SolidIsoparms;
     u8              shadingSaved    = 2u;
@@ -277,11 +270,17 @@ struct ViewSetPlan {
     bool            finalQuantize   = false;
     bool            finalPivot      = false;
     bool            finalUv         = false;
-    bool            applyCamToMain  = false;
-    u8              camActiveIndex  = 0u;
-    bool            camSingle       = true;
-    std::array<u8, 4> camHashShadings{4u, 3u, 3u, 3u};
 };
+
+// A live toggle and a command use the same exclusivity rules. The low
+// four bits follow the snap, quantize, pivot, UV order of kViewHas*.
+constexpr u32 resolveViewTools(u32 before, u32 mask, u32 values) noexcept {
+    u32 next = (before & ~mask) | (values & mask);
+    if (mask & values & 1u) next &= ~2u;
+    else if (mask & values & 2u) next &= ~1u;
+    if (next & 8u) next &= ~4u;
+    return next;
+}
 
 // Validates all view.set inputs atomically before any state mutation.
 ViewStatus planViewSet(const ViewSetRequest& req,
@@ -289,50 +288,25 @@ ViewStatus planViewSet(const ViewSetRequest& req,
                        ViewSetPlan& outPlan,
                        std::string& outError);
 
-// Shared detached view window registry (IDs 4+, slot allocation, gesture lock, close fallback).
-struct ViewWindowEntry {
-    u32  index    = 0u;
-    u8   kind     = 0u; // 0=Persp, 1=Top, 2=Right, 3=Front
-    u32  slot     = 0u;
-    bool single   = true;
-    bool ready    = true;
-    bool closing  = false;
-    bool detached = false;
+// A window owns four consecutive view IDs. Its initial pane always has
+// the root ID, including windows opened from orthographic panes.
+struct WindowViews {
+    u32 root = 0;
+    u32 placement = 0;
+    std::array<u32, 4> pane{};
+
+    u32 kind(u32 id) const noexcept {
+        return static_cast<u32>(std::find(pane.begin(), pane.end(), id) - pane.begin());
+    }
 };
 
 class ViewWindowRegistry {
 public:
-    ViewWindowRegistry() { reset(); }
-    void reset();
-
-    ViewStatus open(u8 sourceKind, bool gestureBusy, u32& outIndex, u32& outSlot, std::string& outError);
-    ViewStatus focus(u32 index, std::string& outError);
-    ViewStatus close(u32 index, bool gestureBusy, u32& outFallbackIndex, std::string& outError);
-    ViewStatus setLayout(u32 index, bool single, std::string& outError);
-    ViewStatus setLifecycle(u32 index, bool ready, bool closing, std::string& outError);
-
-    u32 activeIndex() const noexcept { return activeIndex_; }
-    bool available(u32 index) const noexcept;
-    const std::vector<ViewWindowEntry>& entries() const noexcept { return entries_; }
-    void syncDetached(std::span<const std::pair<u32, u8>> detached, u32 activeIdx) {
-        entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
-            [](const ViewWindowEntry& e) { return e.detached; }), entries_.end());
-        u32 maxIdx = 3u;
-        for (size_t i = 0u; i < detached.size(); ++i) {
-            const u32 idx = detached[i].first;
-            if (idx < 4u) continue;
-            entries_.push_back(ViewWindowEntry{idx, static_cast<u8>(detached[i].second & 3u),
-                static_cast<u32>(i + 1u), true, true, false, true});
-            if (idx > maxIdx) maxIdx = idx;
-        }
-        nextDetachedIndex_ = std::max(nextDetachedIndex_, maxIdx + 1u);
-        activeIndex_ = activeIdx;
-    }
+    ViewStatus open(u32 source, WindowViews& views);
+    bool close(u32 root) noexcept;
 
 private:
-    std::vector<ViewWindowEntry> entries_;
-    u32 activeIndex_ = 0u;
-    u32 nextDetachedIndex_ = 4u;
+    std::array<std::vector<bool>, 4> occupied_;
 };
 
 } // namespace frame::editor::view

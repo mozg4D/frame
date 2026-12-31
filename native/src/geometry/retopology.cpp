@@ -1,6 +1,6 @@
 #include "geometry/retopology.hpp"
 
-#include "geometry/cad_generators.hpp"
+#include "geometry/planar_triangulation.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "geometry/triangle_rings.hpp"
 
@@ -1648,7 +1648,8 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
 
         // Chain cut segments into closed 3D loops keeping the exact clipped Vec3f endpoints
         std::vector<u8> used(cutSegments.size(), 0u);
-        std::vector<std::vector<Vec2d>> loops2D;
+        std::vector<Vec2d> capV;
+        std::vector<u32> ends;
         std::vector<Vec3f> allCap3D;
         std::vector<std::pair<i32, u32>> allCapMeta;
         for (size_t i = 0; i < cutSegments.size(); ++i) {
@@ -1685,7 +1686,7 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
                     const Vec3f rel = p - planePoint;
                     lp.push_back({dot(rel, uAx), dot(rel, vAx)});
                 }
-                // Ensure outer loop is CCW in (uAx, vAx) for ear-clipping while keeping 1:1 correspondence with chain
+                // Keep the same contour order for both the planar vertices and their source faces.
                 f64 area2 = 0.0;
                 for (size_t k = 0; k < lp.size(); ++k) {
                     const auto& a = lp[k];
@@ -1697,36 +1698,32 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
                     std::reverse(chain.begin(), chain.end());
                     std::reverse(chainMeta.begin(), chainMeta.end());
                 }
-                for (const Vec3f& p : chain) allCap3D.push_back(p);
-                for (const auto& md : chainMeta) allCapMeta.push_back(md);
-                loops2D.push_back(std::move(lp));
+                const size_t start = capV.size();
+                const auto same = [](Vec2d a, Vec2d b) { return a.x == b.x && a.y == b.y; };
+                for (size_t j = 0; j < lp.size(); ++j) {
+                    if (capV.size() != start && same(lp[j], capV.back())) continue;
+                    capV.push_back(lp[j]);
+                    allCap3D.push_back(chain[j]);
+                    allCapMeta.push_back(chainMeta[j]);
+                }
+                if (capV.size() > start + 1 && same(capV[start], capV.back())) {
+                    capV.pop_back();
+                    allCap3D.pop_back();
+                    allCapMeta.pop_back();
+                }
+                if (capV.size() > UINT32_MAX) return PlaneSliceResult::Failed;
+                ends.push_back(static_cast<u32>(capV.size()));
             }
         }
 
-        std::vector<Vec2d> capV;
-        std::vector<u32>   capT;
-        std::vector<u32>   capOrigIdx;
-        if (triangulatePolygons2D(loops2D, capV, capT, nullptr, &capOrigIdx)) {
-            auto mapOrig = [&](u32 idx) -> u32 {
-                return (idx < capOrigIdx.size()) ? capOrigIdx[idx] : idx;
-            };
-            auto mapCapPt = [&](u32 idx) -> Vec3f {
-                const u32 orig = mapOrig(idx);
-                if (orig < allCap3D.size()) return allCap3D[orig];
-                const Vec2d q = capV[idx];
-                return planePoint + uAx * static_cast<f32>(q.x) + vAx * static_cast<f32>(q.y);
-            };
-            // Cap normal faces -n (outward from the positive half!)
-            for (size_t t = 0; t + 2 < capT.size(); t += 3) {
-                const u32 ia = capT[t + 0], ib = capT[t + 2], ic = capT[t + 1];
-                const u32 oa = mapOrig(ia), ob = mapOrig(ib), oc = mapOrig(ic);
-                std::pair<i32, u32> triMeta{-1, u32{0u}};
-                if (oa < allCapMeta.size()) triMeta = allCapMeta[oa];
-                else if (ob < allCapMeta.size()) triMeta = allCapMeta[ob];
-                else if (oc < allCapMeta.size()) triMeta = allCapMeta[oc];
-                else if (!allCapMeta.empty()) triMeta = allCapMeta.front();
-                emitTri(mapCapPt(ia), mapCapPt(ib), mapCapPt(ic),
-                        capV[ia].toFloat(), capV[ib].toFloat(), capV[ic].toFloat(), triMeta.second, triMeta.first);
+        std::vector<u32> capT;
+        if (planar::triangulate(capV, ends, capT)) {
+            // The cap faces -n, outward from the retained positive half.
+            for (size_t t = 0; t < capT.size(); t += 3) {
+                const u32 ia = capT[t], ib = capT[t + 2], ic = capT[t + 1];
+                const auto [source, material] = allCapMeta[ia];
+                emitTri(allCap3D[ia], allCap3D[ib], allCap3D[ic],
+                        capV[ia].toFloat(), capV[ib].toFloat(), capV[ic].toFloat(), material, source);
             }
         }
     }

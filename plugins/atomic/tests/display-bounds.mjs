@@ -946,6 +946,8 @@ export async function atomicDisplayBoundsChecks({
     g.release();
   });
 
+  const {loadActualBrowserFrameWasmCore} = await import('../../../tests/wasm-browser-core.mjs');
+  const FrameWasmCore = await loadActualBrowserFrameWasmCore();
   function clipRuntime({
     box, matrix = I(), hidden = false, disabled = false,
     kind = 'atomic', otherHook = null, sourceHTML = html, view = 0,
@@ -973,7 +975,7 @@ export async function atomicDisplayBoundsChecks({
       canvas: { clientWidth: 100, getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }) },
       cameraFocal: () => 1, inverseView: p => p,
       renderer: { boxSelection: null },
-      elementMode: 'object', shadingMode: 'solid', elementIds: { object: 0 }, shadingIds: { solid: 0 },
+      elementMode: 'object', shadingMode: 'solid', elementIds: { object: 0 }, FrameWasmCore, shadingInfo: () => FrameWasmCore.viewShading(0),
     };
     vm.createContext(env);
     for (const [a, b] of [

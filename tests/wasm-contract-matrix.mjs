@@ -6,9 +6,11 @@ import {createHash} from 'node:crypto';
 import {gzipSync, gunzipSync} from 'node:zlib';
 import {fileURLToPath} from 'node:url';
 import {loadFrameWasm, WasmBooleanOp} from '../native/wasm/frame_wasm_loader.mjs';
+import {sceneCommandPlan,projectView} from './scene-command-plan.mjs';
 import {H, codecSource} from './hash-codec-fixture.mjs';
 import {printSuiteResult} from './test-policy.mjs';
-import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
+import {loadActualBrowserFrameWasmCore, freshBrowserCore, decodeWorkerGltf, validatedBooleanVolume} from './wasm-browser-core.mjs';
+import {embeddedCore} from '../tools/embedded-core.mjs';
 import {extractCommandCatalog} from './source-extract.mjs';
 
 const root = new URL('../', import.meta.url);
@@ -24,24 +26,6 @@ function box(scale = 1, x = 0, y = 0, z = 0) {
   };
 }
 
-function validateMesh(mesh, {empty = false} = {}) {
-  assert.equal(mesh.positions.length % 3, 0);
-  assert.equal(mesh.indices.length % 3, 0);
-  assert(mesh.positions.every(Number.isFinite), 'All output coordinates are finite');
-  assert(mesh.indices.every(i => i < mesh.positions.length / 3), 'Every index addresses an output vertex');
-  if (!empty) assert(mesh.indices.length > 0, 'Expected a nonempty surface');
-  // Independent oriented-tetrahedra volume, not the native signedVolume field.
-  let volume6 = 0;
-  for (let t = 0; t < mesh.indices.length; t += 3) {
-    const [ia, ib, ic] = Array.from(mesh.indices.subarray(t, t + 3), i => i * 3);
-    const p = mesh.positions;
-    volume6 += p[ia] * (p[ib+1]*p[ic+2] - p[ib+2]*p[ic+1])
-      + p[ia+1] * (p[ib+2]*p[ic] - p[ib]*p[ic+2])
-      + p[ia+2] * (p[ib]*p[ic+1] - p[ib+1]*p[ic]);
-  }
-  return volume6 / 6;
-}
-
 function record(type, raw, flags = 0) {
   const head = new Uint8Array(26), dv = new DataView(head.buffer);
   dv.setUint16(0, type | flags, true);
@@ -50,8 +34,20 @@ function record(type, raw, flags = 0) {
   return new Blob([head, raw]);
 }
 
+function runDocumentCommand(core, h, name, args, codec) {
+    const step = core.editorSessionExec(h, 0, {name, args}, codec);
+    if (step.status === 0) return step;
+    assert.equal(name, 'authorData.replace');
+    assert.equal(step.requests.length, 1);
+    const [{kind, slot, params}] = step.requests;
+    assert.equal(kind, 35);
+    assert.ok(!Object.hasOwn(params, 'op'));
+    assert.equal(params.owner, args.owner);
+    return core.editorSessionExec(h, 1, {execId:step.execId, replies:[{kind,slot,ok:true}]}, codec);
+}
+
 export async function wasmContractMatrix() {
-  const wasmBytes = await readFile(new URL('wasm/frame-core.wasm', root));
+  const wasmBytes = embeddedCore(await readFile(new URL('index.html', root), 'utf8'));
   const wasmModule = await WebAssembly.compile(wasmBytes);
   const api = await loadFrameWasm(wasmModule);
   const accelerated = Function(codecSource + ';return createFrameHashCodec();')();
@@ -64,14 +60,78 @@ export async function wasmContractMatrix() {
     catch (error) { checks.push({name, pass: false, ms: performance.now() - at, budgetMs, error: error.stack || error.message}); }
   };
 
-  await check('Frame WASM exports match browser, worker and standalone loader references', async () => {
-    const hosts = await Promise.all(['index.html', 'native/wasm/frame_wasm_loader.mjs']
-      .map(path => readFile(new URL(path, root), 'utf8')));
-    const references = new Set(hosts.flatMap(source =>
-      Array.from(source.matchAll(/\.(frame_wasm_\w+)\b/g), match => match[1])));
+  await check('Every Frame WASM export has a production browser or worker binding', async () => {
+    const host = await readFile(new URL('index.html', root), 'utf8');
+    const references = new Set(Array.from(host.matchAll(/\.(frame_wasm_\w+)\b/g), match => match[1]));
     const exports = WebAssembly.Module.exports(wasmModule)
       .map(item => item.name).filter(name => name.startsWith('frame_wasm_'));
     assert.deepEqual(exports.sort(), [...references].sort());
+  });
+
+  await check('DXF Bezier and explicit B-spline retain high degrees', async () => {
+    const core = await loadActualBrowserFrameWasmCore(), degree = 64;
+    for (const explicit of [false, true]) {
+      const fields = ['0', 'SECTION', '2', 'ENTITIES', '0', 'SPLINE', '70', '0'];
+      if (explicit) {
+        fields.push('71', String(degree));
+        for (const knot of ['0', '1']) {
+          for (let i = 0; i <= degree; ++i) fields.push('40', knot);
+        }
+      }
+      for (let i = 0; i <= degree; ++i) fields.push('10', String(i), '20', String(2 * i), '30', '0');
+      fields.push('0', 'ENDSEC', '0', 'EOF');
+      const drawing = core.parseDxf(Buffer.from(fields.join('\n') + '\n'));
+      assert.equal(drawing.report.curves, 1);
+      const cubic = drawing.items[0].paths[0].curves[0];
+      assert.deepEqual(cubic[3], [64, 0, -128]);
+      assert.ok(Math.abs(cubic[1][0] - degree / 3) < 1e-10);
+    }
+  });
+
+  await check('3MF streaming preserves hierarchy, masks, winding and alpha', async () => {
+    const core = await loadActualBrowserFrameWasmCore();
+    const materials = [{name:'Alpha&', params:[13,93,57,0,0,0,50]}, {name:'B', params:[211,50,55]}];
+    const nodes = new Map([
+      ['a', {index:0, name:'A "<&>', parent:'root'}],
+      ['b', {index:1, name:'B', parent:'root'}],
+      ['root', {index:2, name:'Parent'}]
+    ]);
+    const world = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], mirrored = world.slice();
+    mirrored[0] = -1;
+    mirrored[12] = 10;
+    const part = {owner:'a', vertices:4, triangles:2, material:0, surface:true, world};
+    const parts = [part, {...part, owner:'b', material:1, world:mirrored}];
+    const vertices = Float32Array.of(0,0,0, 1,0,0, 1,1,0, 0,1,0), triangles = Uint32Array.of(0,1,2, 0,2,3);
+    const writer = core.create3mfWriter(materials, nodes, parts);
+    const file = Buffer.concat([
+      writer.vertices(vertices.subarray(0, 3)), writer.vertices(vertices.subarray(3)),
+      writer.triangles(triangles, Uint32Array.of(1, 0)),
+      writer.vertices(vertices), writer.triangles(triangles), writer.finish()
+    ]);
+    writer.close();
+    const model = core.decode3mf(file);
+    assert.equal(model.meshes.length, 2);
+    assert.deepEqual(model.objects.map(o => o.name), ['Parent', 'A "<&>', 'B']);
+    assert.deepEqual([...model.meshes[1].indices], [0,2,1, 0,3,2]);
+    assert.equal(model.meshes[1].vertices[0], 10);
+    assert.deepEqual(model.meshes[0].ranges.map(r => r.material), [1, 0]);
+    assert.equal(model.materials[0].name, 'Alpha&');
+    assert.ok(Math.abs(model.materials[0].opac - 50) < 1);
+    assert.equal(model.meshes[1].ranges[0].material, 1);
+    const cycle = new Map(nodes);
+    cycle.set('root', {index:2, name:'Parent', parent:'a'});
+    assert.throws(() => core.create3mfWriter(materials, cycle, parts), /cyclic/);
+    const invalid = core.create3mfWriter(materials, nodes, parts);
+    assert.throws(() => invalid.triangles(triangles), /Invalid/);
+    invalid.close();
+    assert.throws(() => invalid.vertices(vertices), /Closed/);
+    const outOfBounds = core.create3mfWriter(materials, nodes, parts);
+    outOfBounds.vertices(vertices);
+    assert.throws(() => outOfBounds.triangles(Uint32Array.of(0,1,5)), /Invalid/);
+    outOfBounds.close();
+    const incomplete = core.create3mfWriter(materials, nodes, parts);
+    assert.throws(() => incomplete.finish(), /incomplete/);
+    incomplete.close();
   });
 
   await check('STL reflected, odd-length and out-of-range blocks', async () => {
@@ -120,18 +180,19 @@ export async function wasmContractMatrix() {
     const browser = await loadActualBrowserFrameWasmCore();
     for (const core of [api, browser]) {
       for (const input of [json,glb]) {
-        const out = core.decodeGltf(input,resources,{units:1});
+        const out = await decodeWorkerGltf(core,input,resources,{units:1});
         assert.deepEqual(out.objects.map(o => [o.name,o.parentIndex]),[['C',-1],['Root',-1],['B',1],['A',1]]);
         assert.deepEqual([...out.meshes[0].vertices],[0,0,0,1,0,0,0,1,0]);
         assert.deepEqual([...out.meshes[0].indices],[0,1,2]);
         assert.deepEqual(out.images[0],png);
-        assert.notEqual(out.meshes[0].vertices.buffer,out.meshes[0].indices.buffer);
+        assert.equal(out.meshes[0].vertices.buffer,out.meshes[0].indices.buffer);
+        assert.notEqual(out.images[0].buffer,out.meshes[0].vertices.buffer);
       }
       const short = Buffer.from(glb);
       short.writeUInt32LE(short.length - 4,8);
-      assert.throws(() => core.decodeGltf(short,resources),/GLB/);
+      await assert.rejects(() => decodeWorkerGltf(core,short,resources),/GLB/);
       const bad = {...doc,accessors:[{type:'VEC3',componentType:5121,count:3,bufferView:0,byteOffset:2**32}]};
-      assert.throws(() => core.decodeGltf(Buffer.from(JSON.stringify(bad)),resources),/geometry|accessor/i);
+      await assert.rejects(() => decodeWorkerGltf(core,Buffer.from(JSON.stringify(bad)),resources),/geometry|accessor/i);
     }
 
     // Worker requests are single-use. Abandoning one or failing GLTE validation
@@ -475,33 +536,20 @@ export async function wasmContractMatrix() {
     } finally {api.exports.frame_wasm_free(raw);}
   });
 
-  await check('Point projection ABI validates pointers, alignment, finiteness and exact Float64 mm',async()=>{
-    const call=api.exports.frame_wasm_project_point_v1;
-    const pParams=api.exports.frame_wasm_alloc(21*8+16),pOut=api.exports.frame_wasm_alloc(6*8+16),pWorld=api.exports.frame_wasm_alloc(12*8+16);
-    try{
-      const aParams=(pParams+7)&~7,aOut=(pOut+7)&~7,aWorld=(pWorld+7)&~7;
-      const end=api.memory.buffer.byteLength;
-      const outBytes=new Uint8Array(api.memory.buffer,aOut,48);
-      outBytes.fill(0xa5);
-      // Null, unaligned, and OOB pointers must fail closed without touching out6.
-      for(const [w,p,o] of [[0,0,aOut],[0,aParams,0],[0,aParams+4,aOut],[0,aParams,aOut+4],[aWorld+4,aParams,aOut],[0,end-8,aOut],[0,aParams,end-8]])
-        assert.equal(call(w,p,o),0);
-      assert.ok(outBytes.every(v=>v===0xa5));
-      const f64=new Float64Array(api.memory.buffer);
-      f64.set([36,12.3456,-3.91, 0, 0,0,100, 1,0,0, 0,1,0, 0,0,-1, Math.tan(Math.PI/8), 0,0,1280,720],aParams>>>3);
-      assert.equal(call(0,aParams,aOut),1);
-      const res=Array.from(new Float64Array(api.memory.buffer,aOut,6));
-      assert.deepEqual(res.slice(0,3),[36,12.3456,-3.91]);
-      assert.equal(res[5],1);
-      // Non-finite input fails closed and leaves previous output intact.
-      f64[aParams>>>3]=NaN;
-      assert.equal(call(0,aParams,aOut),0);
-      assert.deepEqual(Array.from(new Float64Array(api.memory.buffer,aOut,3)),[36,12.3456,-3.91]);
-    }finally{
-      api.exports.frame_wasm_free(pWorld);
-      api.exports.frame_wasm_free(pOut);
-      api.exports.frame_wasm_free(pParams);
-    }
+  await check('Point projection uses the live command and rejects stale or malformed host views',async()=>{
+    const core=await loadActualBrowserFrameWasmCore();
+    assert.equal(api.exports.frame_wasm_project_point_v1,undefined);
+    const point=[36,12.3456,-3.91],eye=[0,0,-100];
+    for(const bytes of [0,1,183,185,312])
+      assert.throws(()=>projectView(core,point,{raw:new Uint8Array(bytes)}),{code:'INVALID_ARGUMENT'});
+    for(const kind of [-1,1.5,4,NaN])
+      assert.throws(()=>projectView(core,point,{kind}),{code:'INVALID_ARGUMENT'});
+    const r=projectView(core,point,{eye});
+    assert.deepEqual(r.point,point);
+    assert.equal(r.visible,true);
+    assert.deepEqual(r.viewport,[1280,720]);
+    for(const [kind,p] of [[1,[3,0,5]],[2,[3,5,0]],[3,[0,5,3]]])
+      assert.deepEqual(projectView(core,p,{kind,rect:[10,20,20,20],zoom:.1}).screen,[23,25]);
   });
 
   await check('HASH omits only exact identity locals and retains every explicit pivot',async()=>{
@@ -559,6 +607,8 @@ export async function wasmContractMatrix() {
     const before=core.diagnostics().stats.hashRecordBatches;
     equalBytes(write(rows),bytes,'batch agrees with independent JS headers');
     assert.equal(core.diagnostics().stats.hashRecordBatches,before+1);
+    const combined=write([...rows,...rows,...rows,...rows]);
+    for(let i=0;i<4;i++)equalBytes(combined.subarray(i*bytes.length,(i+1)*bytes.length),bytes,'single large metadata transfer');
     const call=api.exports.frame_wasm_hash_records_v1,end=api.memory.buffer.byteLength;
     for(const [ptr,len] of [[0,36],[end-36,0],[end-35,36],[end-36,0xffffffff]])
       assert.equal(call(ptr,len),0);
@@ -569,10 +619,10 @@ export async function wasmContractMatrix() {
   });
 
   await check('History byte pressure preserves complete transaction suffixes',async()=>{
-    const core=await loadActualBrowserFrameWasmCore();
+    const core=await freshBrowserCore();
     assert.equal(api.exports.frame_wasm_history_cut_v2,undefined,'legacy history_cut_v2 retired');
-    const h=core.editorSessionCreate();
-    try{
+    const h=core.editorSession();
+    {
       const hist=(op,opts)=>core.editorSessionHistory(h,op,opts);
       hist(0,{totalLimit:1024,uiLimit:1024,uiSlot:192,hysteresisDenom:0,exactHostLeaseBytes:true});
       const id1=hist(3,{kind:1,approxBytes:512,uiBytes:512,flags:2,label:'UI'}).leaseId;
@@ -611,15 +661,15 @@ export async function wasmContractMatrix() {
       assert.equal(hist(2).undoDepth,1);
       assert.deepEqual(hist(10,{keepUndo:0,keepRedo:0,externalBytes:0,reservedBytes:1}).evicted,[big]);
       assert.equal(hist(2).undoDepth,0);
-    }finally{core.editorSessionDestroy(h);}
+    }
   });
 
   await check('One journal owns staging, order, byte budgets, transfer identity and cancellation across all resource layouts', async () => {
-    const core=await loadActualBrowserFrameWasmCore();
+    const core=await freshBrowserCore();
     assert.equal(api.exports.frame_wasm_journal_v1,undefined,'legacy journal v1 retired');
     assert.equal(api.exports.frame_wasm_journal_v2,undefined,'legacy journal v2 retired');
     const raw=api.exports.frame_wasm_doc_session_history_v1;
-    const h=core.editorSessionCreate();
+    const h=core.editorSession();
     const hist=(op,opts)=>core.editorSessionHistory(h,op,opts);
     const kindOf=label=>label==='UI'?1:label==='Geometry'?5:label==='Copy'?4:label==='Position'?3:2;
     const status=()=>{const s=hist(2);return [s.undoDepth,s.redoDepth,s.lastUndo,s.lastRedo];};
@@ -786,7 +836,7 @@ export async function wasmContractMatrix() {
     assert.equal(hist(2).historyBytes,300);
     assert.ok(b2>b1);
     hist(8);
-    }finally{JSON.parse=origParse;JSON.stringify=origStringify;core.editorSessionDestroy(h);}
+    }finally{JSON.parse=origParse;JSON.stringify=origStringify;}
   });
 
   await check('Group inspection, geometry propagation, indirect inputs, cycles and scratch bounds', async () => {
@@ -827,20 +877,20 @@ export async function wasmContractMatrix() {
   });
 
   await check('Scene documentation ranges preserve UTF-16 units and exact reference lines', async () => {
-    const core=await loadActualBrowserFrameWasmCore(),id='A2'.repeat(16);
+    const core=await freshBrowserCore(),id='A2'.repeat(16);
     const source='\ud800\n  OBJECT:\t'+id+'\r\nObject: '+'\u0141'.repeat(32)+'\nobject: bad\n\udfff';
     const rows=core.documentation(2,source);
     assert.equal(api.exports.frame_wasm_doc_status_v1,undefined);
     assert.equal(api.exports.frame_wasm_place_spline_v1,undefined);
     assert.equal(api.exports.frame_wasm_author_plan_replace_v1,undefined);
-    const dh=core.editorSessionCreate();
-    try{
+    const dh=core.editorSession();
+    {
       core.editorSessionHost(dh,2,{text:source},H.values);
       core.editorSessionHost(dh,1,{owners:[{hash:id,parentHash:''}]},H.values);
-      const ins=core.editorSessionDispatch(dh,'docs.inspect',{},H.values);
+      const ins=runDocumentCommand(core, dh,'docs.inspect',{},H.values);
       assert.equal(ins.ok,true);
       assert.deepEqual(ins.data.references.map(r=>r.status),['present','invalid','invalid']);
-    }finally{core.editorSessionDestroy(dh);}
+    }
     assert.deepEqual([...rows].filter((_,i)=>i%4===3),[1,0,0]);
     assert.equal(source.slice(rows[1],rows[2]),id);
     assert.deepEqual([...core.documentation(1,source,'\udfff')],[0,source.length-1]);
@@ -916,6 +966,49 @@ export async function wasmContractMatrix() {
       assert.equal(check(id,offset,n,mode),0);
   });
 
+  await check('OBJ bridged holes preserve signed area, library names and continuations', async () => {
+    const core = await loadActualBrowserFrameWasmCore();
+    const corners = [[0,0],[10,0],[10,10],[0,10],[3,3],[3,7],[7,7],[7,3]];
+    const face = [1,5,6,7,8,5,1,2,3,4];
+    const parse = ids => core.parseMeshFormat('obj', Buffer.from([
+      'mtllib "mat files/colours.mtl" # path with spaces',
+      ...corners.map(([x,y]) => 'v ' + x + ' ' + y + ' 0'),
+      'usemtl joined\\', 'name', 'f ' + ids.join(' ')
+    ].join('\r\n')));
+    for (const sign of [1, -1]) {
+      const mesh = parse(sign === 1 ? face : [...face].reverse());
+      assert.deepEqual(mesh.mtllibs, ['mat files/colours.mtl']);
+      assert.equal(mesh.ranges[0].materialName, 'joined name');
+      const {vertices:v, indices:t} = mesh;
+      assert.equal(t.length, 24);
+      let area = 0;
+      for (let i=0; i<t.length; i+=3) {
+        const a=t[i]*3, b=t[i+1]*3, c=t[i+2]*3;
+        const cross=(v[b]-v[a])*(v[c+1]-v[a+1])-(v[c]-v[a])*(v[b+1]-v[a+1]);
+        assert(cross*sign > 0);
+        area += cross/2;
+      }
+      assert.equal(area, sign*84);
+    }
+    assert.throws(() => parse([1,3,2,4]), /polygon/i);
+  });
+
+  await check('glTF indexed zero rows and complete hierarchy validation', async () => {
+    const core = await loadActualBrowserFrameWasmCore();
+    const uri = 'indices.bin', bytes = Uint8Array.of(0,1,2,0);
+    const parse = nodes => decodeWorkerGltf(core, Buffer.from(JSON.stringify({
+      asset:{version:'2.0'}, buffers:[{uri,byteLength:4}], bufferViews:[{buffer:0,byteLength:3}],
+      accessors:[{type:'VEC3',componentType:5126,count:100000002,min:[0,0,0],max:[0,0,0]},
+        {type:'SCALAR',componentType:5121,bufferView:0,count:3}],
+      meshes:[{primitives:[{attributes:{POSITION:0},indices:1}]}], nodes, scenes:[{nodes:[0]}]
+    })), [{uri,bytes}], {units:1});
+    for (const extra of [[{children:[1]}], [{children:[2]},{children:[1]}], [{children:[2]}], [{children:[2,2]},{}]])
+      await assert.rejects(() => parse([{mesh:0},...extra]), /cyclic|child/i);
+    const {meshes} = await parse([{mesh:0}]);
+    assert.deepEqual([...meshes[0].vertices], Array(9).fill(0));
+    assert.deepEqual([...meshes[0].indices], [0,1,2]);
+  });
+
   await check('Typed catalogue, OBJ and Boolean projections require no JSON transport', async () => {
     const core=await loadActualBrowserFrameWasmCore(), name='\ufeffМ6 ⚙';
     const obj=Buffer.from('mtllib '+name+'.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl '+name+'\nf 1 2 3\n');
@@ -924,18 +1017,18 @@ export async function wasmContractMatrix() {
     try {
       JSON.parse=JSON.stringify=()=>{throw Error('Unexpected JSON conversion');};
       views=[api,core].map(host=>({
-        hardware:host.hardwareCatalogue(), options:host.nativeFieldOptions(), presets:host.normalMapPresets(),
+        hardware:host.hardwareCatalogue(), options:host.nativeFieldOptions(), presets:Array.from({length:32}, (_,i) => host.normalMapSettings('textures/tex-'+String(i+1).padStart(2,'0')+'.webp')),
         mesh:host.parseMeshFormat('obj',obj), nut:host.hardwareSelection(6,'unknown','',0),
         bolt:host.hardwareSelection(8,'DIN 912','M6',21)
       }));
-      result=api.booleanRun(0,box(),box(1,0.5));
+      result=await api.booleanRun(0,box(),box(1,0.5));
     } finally { JSON.parse=parse; JSON.stringify=stringify; }
     assert.deepEqual(views[1],views[0]);
     const {hardware,options,presets,mesh,nut,bolt}=views[0];
     assert.equal(nut.size,'M6');
     assert.equal(bolt.dimensions.d,6);
     assert.equal(bolt.length,20,'tie uses the first listed length');
-    assert.equal(Object.keys(presets).length,32);
+    assert.deepEqual(presets.map(p=>p.presetIndex),Array.from({length:32},(_,i)=>i+1));
     assert(options.mesh && hardware.nutTypes.length && hardware.washerTypes.length);
     assert.equal(mesh.ranges[0].materialName,name);
     assert.deepEqual(mesh.mtllibs,[name+'.mtl']);
@@ -943,8 +1036,8 @@ export async function wasmContractMatrix() {
     assert.equal(result.report.watertight,true);
     assert.equal(result.report.splitFailure,null);
     assert.equal(Object.hasOwn(result.report,'gpuFilter'),false);
-    hardware.nutTypes.pop();
-    assert.deepEqual(api.hardwareCatalogue(),views[1].hardware,'standalone reads return independent values');
+    assert.notEqual(hardware.nutTypes,views[1].hardware.nutTypes,'independent editors do not share catalogue arrays');
+    assert.equal(api.hardwareCatalogue(),hardware,'a single editor reuses its catalogue');
     const choose=api.exports.frame_wasm_hardware_choice_v1,end=api.memory.buffer.byteLength;
     for(const args of [[0,0,0,0,0],[6,end-1,2,0,0],[8,0,0,1,0xffffffff]])assert.equal(choose(...args,0),0);
   });
@@ -991,19 +1084,23 @@ export async function wasmContractMatrix() {
   });
 
   await check('Batch symbol span validation, compiled paths, commitFailed and FHB1 compact history', async () => {
-    const core=await loadActualBrowserFrameWasmCore();
+    const core=await freshBrowserCore();
     for(const retired of ['frame_wasm_batch_plan_v3','frame_wasm_batch_plan_v4','frame_wasm_command_commit_failed_v1',
       'frame_wasm_history_pack_v1','frame_wasm_history_replay_v1'])
       assert.equal(api.exports[retired],undefined,retired+' retired');
     const {FrameValue}=await import('./hash-codec-fixture.mjs');
-    const h=core.editorSessionCreate();
-    const checkBatch=(commands,atomic)=>core.editorSessionBatch(h,4,{commands,atomic},FrameValue);
-    try{
+    const h=core.editorSession();
+    const accepted=(commands,atomic)=>{
+      const step=core.editorSessionBatch(h,0,{commands,atomic},FrameValue);
+      if(step.kind===4)core.editorSessionBatch(h,3,{},FrameValue);
+      return step.kind!==0;
+    };
+    {
       const mk=(name,args={},as)=>({name,args,...(as!==undefined?{as}:{})});
       const create=mk('scene.create',{type:'group'},'parent');
       // Valid compiled nested path & array index reference
-      assert.equal(checkBatch([create,mk('scene.update',{id:{$ref:'parent.objects.0.hash'},name:'X'})],true).valid,true);
-      assert.equal(checkBatch([create,mk('scene.update',{id:{$ref:'0.hash'},name:'Y'})],true).valid,true);
+      assert.equal(accepted([create,mk('scene.update',{id:{$ref:'parent.objects.0.hash'},name:'X'})],true),true);
+      assert.equal(accepted([create,mk('scene.update',{id:{$ref:'0.hash'},name:'Y'})],true),true);
       // Duplicate alias, forward ref, malformed refs, ineligible atomic commands rejected
       for(const bad of [
         [create,mk('scene.create',{type:'group'},'parent')],
@@ -1015,21 +1112,40 @@ export async function wasmContractMatrix() {
         [mk('scene.file.wait',{})],
         [mk('scene.new',{})],
         ...['.name','0x0','+0','-0','00','4294967296','0.','nope.hash'].map(r=>[create,mk('scene.update',{id:{$ref:r}})])
-      ])assert.equal(checkBatch(bad,true).valid,false);
-      assert.equal(checkBatch([mk('scene.new',{})],false).valid,true);
+      ])assert.equal(accepted(bad,true),false);
+      assert.equal(accepted([mk('scene.new',{})],false),true);
       // Live stepped BatchSession: $ref resolution + atomic budget commit-failure rollback receipt
       core.editorSessionHistory(h,0,{totalLimit:1000,uiLimit:1000,uiSlot:192,hysteresisDenom:0,exactHostLeaseBytes:true});
       let bs=core.editorSessionBatch(h,0,{commands:[
-        mk('scene.create',{type:'group',name:'A'},'g'),
-        mk('scene.update',{id:{$ref:'g.hash'},name:'B'})
-      ],stopOnError:true,atomic:true,hostExecutesSteps:true},FrameValue);
-      assert.equal(bs.kind,1);assert.equal(bs.index,0);assert.equal(bs.name,'scene.create');
+        mk('scene.create',{type:'camera',name:'A'},'g'),
+        mk('scene.update',{id:{$ref:'g.hash'},name:'B',params:{samples:129}})
+      ],stopOnError:true,atomic:true},FrameValue);
+      assert.equal(bs.kind,4);assert.equal(bs.index,0);assert.equal(bs.name,'scene.create');
+      assert.equal(bs.requests[0].kind,4);
+      assert.equal(bs.requests[0].access,1);
+      const answer=(step,data)=>step.requests.map(({slot,kind})=>({slot,kind,ok:true,data}));
+      const resume=replies=>core.editorSessionBatch(h,5,{replies},FrameValue);
+      const guid='a'.repeat(32);
+      const first=answer(bs,{hash:guid});
+      for(const replies of [[],[...first,...first],[{...first[0],slot:27}],[{...first[0],kind:33}],[{...first[0],kind:first[0].kind+256}]])
+        assert.throws(()=>resume(replies),/pending effects/);
       const l1=core.editorSessionHistory(h,3,{kind:1,approxBytes:200,uiBytes:200,flags:2,label:'UI'}).leaseId;
-      bs=core.editorSessionBatch(h,1,{ok:true,result:{hash:'a'.repeat(32)}},FrameValue);
-      assert.equal(bs.kind,1);assert.equal(bs.index,1);assert.equal(bs.resolvedArgs.id,'a'.repeat(32));
-      // Trigger atomic budget overflow -> stepHostReply forces rollback -> NeedRollback -> Done receipt
+      const cameraKind=core.creationCatalog().sessionKinds.get('camera');
+      core.editorSessionHost(h,10,{sectionMask:4,entities:[{guid,name:'A',kind:cameraKind}]},FrameValue);
+      bs=resume(first);
+      assert.equal(bs.kind,4);assert.equal(bs.index,1);
+      const [read]=bs.requests;
+      assert.equal(read.params,guid);assert.equal(read.access,3);
+      // The resolved owner is read after creation. This never publishes or charges history.
+      bs=resume(answer(bs,{type:'camera',params:{samples:64}}));
+      const [publish]=bs.requests;
+      assert.equal(bs.index,1);assert.equal(publish.access,1);
+      assert.notEqual(publish.slot,read.slot);
+      assert.equal(publish.params.id,guid);assert.equal(publish.params.params.samples,129);
+      assert.equal(publish.kind,5);
+      // Overflow the atomic history budget after the update and replay both host leases.
       const l2=core.editorSessionHistory(h,3,{kind:1,approxBytes:900,uiBytes:900,flags:2,label:'UI'}).leaseId;
-      bs=core.editorSessionBatch(h,1,{ok:true,result:{ok:true}},FrameValue);
+      bs=resume(answer(bs,{ok:true}));
       assert.equal(bs.kind,2,'overflow triggers NeedRollback');
       assert.deepEqual(bs.rollbackStep.groupLeases.map(l=>l.leaseId),[l2,l1]);
       bs=core.editorSessionBatch(h,2,{hostOk:true},FrameValue);
@@ -1070,7 +1186,7 @@ export async function wasmContractMatrix() {
         assert.equal(redoActs[2].name,'New');assert.equal(redoActs[3].name,'MatB');
         assert.throws(()=>core.replayHistoryBatch(blob,()=>({exists:true,type:1,name:'Wrong'}),true),{code:'HISTORY_CONFLICT'});
       }finally{JSON.parse=origParse;JSON.stringify=origStringify;}
-    }finally{core.editorSessionDestroy(h);}
+    }
   });
 
   await check('Mesh incidence keeps authored winding warnings and uses physical folds',async()=>{
@@ -1112,11 +1228,11 @@ export async function wasmContractMatrix() {
     assert.equal(rows.at(-1).depth,selected.id);
     assert.equal(rows.at(-1).n,selected);
     const project=flag=>core.visibility(nodes,id=>id,n=>n===nodes[0]?flag:3);
-    assert.equal(project(11).at(-1),26);
+    assert.equal(project(11).at(-1),30);
     assert.equal(project(10).at(-1),10);
     assert.equal(project(9).at(-1),8);
-    assert.equal(project(13).at(-1),24);
-    assert.equal(project(13)[0],8);
+    assert.equal(project(13).at(-1),28);
+    assert.equal(project(13)[0],12,'Disabled Patch passes its own cage and descendants');
     assert.throws(()=>core.visibility([{parent:1},{parent:0}],id=>id,()=>11),/hierarchy/);
     assert.equal(core.revealRow(10,100,40,16),10);
     assert.equal(core.revealRow(400,100,40,16),40);
@@ -1948,10 +2064,11 @@ export async function wasmContractMatrix() {
         const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
         const words = [0, 0x80000000, 0xffffffff, 1, 0x7f7fffff, 0x7f800000, 0x7fc01234, 0xff800000, 0x12345678];
         for (let i = 0; i < length; i++) view.setUint32(i * 4, words[i % words.length], true);
-        const before = raw.slice(), js = H.prepare(raw, type), native = invoke('hashPreparePredict', raw, type);
-        equalBytes(native, js, 'Prediction must preserve exact word bits across engines');
-        equalBytes(invoke('hashRestorePredict', js, type), raw, 'JS -> native prediction');
-        equalBytes(H.restore(native, type), raw, 'Native -> JS prediction');
+        const before = raw.slice(), encoded = invoke('hashEncodeBlock', raw, type);
+        const packed = new Uint8Array(encoded.bytes.length + offset);
+        packed.set(encoded.bytes, offset);
+        equalBytes(invoke('hashDecodeBlock', packed.subarray(offset), type, encoded.flags, raw.length), raw,
+          'HASH block preserves exact word bits at unaligned inputs');
         equalBytes(raw, before, 'Inputs are not mutated');
       });
     }
@@ -1969,12 +2086,11 @@ export async function wasmContractMatrix() {
   ];
   for (const [label, type, value] of values) {
     const raw = type === H.T.text ? new TextEncoder().encode(value) : type === H.T.ids ? Buffer.concat(value.map(id => Buffer.from(id, 'hex'))) : type === H.T.value ? H.values.encode(value) : bytesOf(value);
-    for (const compression of ['raw', 'gzip', 'native-choice', 'js-choice']) {
+    for (const compression of ['raw', 'gzip', 'core-choice']) {
       await check(`HASH ${label} encoding=${compression} both readers`, async () => {
         let packed = raw, flags = 0;
         if (compression === 'gzip') {packed = gzipSync(raw); flags = H.ZIP;}
-        if (compression === 'native-choice') ({bytes: packed, flags} = invoke('hashEncodeBlock', raw, type));
-        if (compression === 'js-choice') {const result = await H.encodeBlock(raw, type); flags = result.flags; packed = result.bytes instanceof Blob ? new Uint8Array(await result.bytes.arrayBuffer()) : result.bytes;}
+        if (compression === 'core-choice') ({bytes: packed, flags} = invoke('hashEncodeBlock', raw, type));
         equalBytes(invoke('hashDecodeBlock', packed, type, flags, raw.length), raw, 'Native decoded bytes equal original input');
         const file = record(type, packed, flags);
         for (const codec of [H, accelerated]) {
@@ -1992,51 +2108,51 @@ export async function wasmContractMatrix() {
     for (const pattern of ['zero', 'seeded']) await check(`gzip length=${length} pattern=${pattern}`, () => {
       let state = 0x5eed1234;
       const raw = Uint8Array.from({length}, () => {state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return pattern === 'zero' ? 0 : state >>> 24;});
-      equalBytes(gunzipSync(invoke('gzipCompress', raw)), raw, 'Independent zlib decoder reads native gzip');
-      for (const level of [0, 1, 9]) equalBytes(invoke('gzipDecompress', gzipSync(raw, {level})), raw, 'Native reads stored/fixed/dynamic zlib streams');
+      const encoded = invoke('hashEncodeBlock', raw, H.T.bytes);
+      equalBytes(encoded.flags & H.ZIP ? gunzipSync(encoded.bytes) : encoded.bytes, raw,
+        'Independent decoder reads native HASH compression');
+      for (const level of [0, 1, 9])
+        equalBytes(invoke('hashDecodeBlock', gzipSync(raw, {level}), H.T.bytes, H.ZIP, length), raw,
+          'Native HASH reads stored, fixed and dynamic streams');
     });
   }
 
   await check('gzip corruption, truncation and decoded-size limit reject, then recover', () => {
     const raw = Uint8Array.from({length: 4096}, (_, i) => i & 255), valid = gzipSync(raw);
-    for (const length of [0, 1, 9, valid.length - 1]) assert.throws(() => invoke('gzipDecompress', valid.subarray(0, length)));
+    for (const length of [0, 1, 9, valid.length - 1]) assert.throws(() => invoke('hashDecodeBlock', valid.subarray(0, length), H.T.bytes, H.ZIP, raw.length));
     const corrupt = Uint8Array.from(valid); corrupt[corrupt.length - 8] ^= 0x40;
-    assert.throws(() => invoke('gzipDecompress', corrupt), 'CRC corruption is rejected');
-    assert.throws(() => invoke('gzipDecompress', valid, raw.length - 1), 'Decoded-size cap is enforced');
-    equalBytes(invoke('gzipDecompress', valid, raw.length), raw, 'A rejected request does not poison the next call');
+    assert.throws(() => invoke('hashDecodeBlock', corrupt, H.T.bytes, H.ZIP, raw.length), 'CRC corruption is rejected');
+    assert.throws(() => invoke('hashDecodeBlock', valid, H.T.bytes, H.ZIP, raw.length - 1), 'Decoded-size cap is enforced');
+    equalBytes(invoke('hashDecodeBlock', valid, H.T.bytes, H.ZIP, raw.length), raw, 'A rejected request does not poison the next call');
   });
-  for (const type of [H.T.uint32, H.T.float32]) await check(`HASH malformed prediction type=${type} is rejected`, () => {
-    const good = H.prepare(bytesOf(new Uint32Array([0, 1, 2, 0xffffffff])), type);
-    for (const malformed of [good.subarray(0, 3), good.subarray(0, good.length - 1), Uint8Array.from([...good, 0])]) {
-      assert.throws(() => H.restore(malformed, type));
-      assert.throws(() => invoke('hashRestorePredict', malformed, type));
-    }
-    equalBytes(invoke('hashRestorePredict', good, type), bytesOf(new Uint32Array([0,1,2,0xffffffff])));
-  });
+  // Golden v1 prediction packets are independent of the current encoder's compression decision.
+  const predicted = (hex, type, options) => invoke('hashDecodeBlock', gzipSync(Buffer.from(hex, 'hex')), type, H.ZIP | H.PREDICT, 16, options);
+  for (const [type, hex] of [[H.T.uint32, '0400000000020401'], [H.T.float32, '04000000000102ff000000ff000000ff000000ff']]) {
+    await check('HASH predicted wire bytes and malformed variants, type=' + type, () => {
+      for (const bad of [hex.slice(0, 6), hex.slice(0, -2), hex + '00']) assert.throws(() => predicted(bad, type));
+      equalBytes(predicted(hex, type), bytesOf(new Uint32Array([0, 1, 2, 0xffffffff])));
+    });
+  }
   await check('HASH fused validation checks finite geometry and maximum vertex index', () => {
-    for (const value of [Infinity, -Infinity, NaN]) {
-      const predicted = H.prepare(bytesOf(new Float32Array([1, 2, value])), H.T.float32);
-      assert.throws(() => H.restore(predicted, H.T.float32, {checkFinite: true}));
-      assert.throws(() => invoke('hashRestorePredict', predicted, H.T.float32, {checkFinite: true}));
+    for (const hex of ['030000000000000000008000803f407f', '030000000000000000008000803f40ff', '030000000000000000008000c03f407f']) {
+      assert.throws(() => predicted(hex, H.T.float32, {checkFinite: true}), /Invalid HASH geometry/);
     }
-    const predicted = H.prepare(bytesOf(new Uint32Array([0, 7, 2])), H.T.uint32);
-    for (const codec of ['js', 'native']) {
-      const options = {trackMax: true, maxExclusive: 8};
-      if (codec === 'js') H.restore(predicted, H.T.uint32, options); else invoke('hashRestorePredict', predicted, H.T.uint32, options);
-      assert.equal(options.max, 7);
-      assert.throws(() => codec === 'js' ? H.restore(predicted, H.T.uint32, {maxExclusive: 7}) : invoke('hashRestorePredict', predicted, H.T.uint32, {maxExclusive: 7}));
-    }
+    const options = {trackMax: true, maxExclusive: 8};
+    predicted('03000000000e04', H.T.uint32, options);
+    assert.equal(options.max, 7);
+    assert.throws(() => predicted('03000000000e04', H.T.uint32, {maxExclusive: 7}), /Invalid HASH geometry/);
   });
 
   // Analytic CSG matrix: every operation, input order, scale and overlap class.
   for (const scale of [0.001, 1, 1000]) for (const shift of [0, 0.5, 1, 2, -0.5]) {
     for (const [name, op] of Object.entries(WasmBooleanOp)) for (const reversed of [false, true]) {
-      await check(`Boolean ${name} scale=${scale} shift=${shift} reversed=${reversed}`, () => {
+      await check(`Boolean ${name} scale=${scale} shift=${shift} reversed=${reversed}`, async () => {
         const a = box(scale), b = box(scale, shift * scale), beforeA = digest(a.positions), beforeB = digest(b.positions);
         const intersection = Math.max(0, 1 - Math.abs(shift)) * scale ** 3;
         const expected = name === 'UNION' ? 2 * scale ** 3 - intersection : name === 'SUBTRACT' ? scale ** 3 - intersection : intersection;
-        const output = invoke('boolean', reversed ? b : a, reversed ? a : b, op);
-        const volume = validateMesh(output, {empty: expected === 0});
+        const output = await invoke('booleanRun', op, reversed ? b : a, reversed ? a : b);
+        assert.equal(output.report.trusted, true);
+        const volume = validatedBooleanVolume(output, {empty: expected === 0});
         if (expected === 0) assert.equal(output.indices.length, 0, 'An empty solid must contain no triangles, including cancelling or degenerate faces');
         assert(Math.abs(volume - expected) <= Math.max(scale ** 3 * 2e-5, 1e-14), `Independent volume ${volume}, expected ${expected}`);
         assert.equal(digest(a.positions), beforeA); assert.equal(digest(b.positions), beforeB);
@@ -2060,7 +2176,7 @@ export async function wasmContractMatrix() {
       }
   });
   await check('Portable authorData WASM contract validates, transforms and plans CAS', async () => {
-    const core = await loadActualBrowserFrameWasmCore();
+    const core = await freshBrowserCore();
     const fvEnc = v => H.values.encode(v);
     const fvDec = b => H.values.decode(b);
     const a = 'a'.repeat(32), b = 'b'.repeat(32), r1 = '1'.repeat(32), r2 = '2'.repeat(32), r3 = '3'.repeat(32), r4 = '4'.repeat(32);
@@ -2081,6 +2197,14 @@ export async function wasmContractMatrix() {
     assert.equal(remapped.value.records[0].refs[0].id, r4);
     assert.equal(remapped.value.records[0].refs[1].unresolved, true);
     assert.equal(remapped.value.records[0].refs[2].owner, b);
+    const sourceText='я'.repeat(16*1024*1024);
+    const largeSource=fvDec(invoke('authorTransform',0,fvEnc({
+      input:{version:1,revision:1,records:[{...rec1,refs:[refObj],payload:{language:'text',text:sourceText}}]},
+      ownerMap:[[a,b]],rootMap:[],hasRootMap:false
+    })));
+    assert.equal(largeSource.ok,true);
+    assert.equal(largeSource.value.records[0].payload.text,sourceText);
+    assert.equal(largeSource.value.records[0].refs[0].owner,b);
     const merged = fvDec(invoke('authorTransform', 1, fvEnc({
       current:{version:1, revision:2, records:[rec2]},
       incoming:{version:1, revision:1, records:[{...rec1, refs:[]}]},
@@ -2098,29 +2222,33 @@ export async function wasmContractMatrix() {
     assert.deepEqual(closed.value.records.map(r => r.id).sort(), [r1, r2]);
     // U14b: frame_wasm_author_plan_replace_v1 retired; verify live WasmDocumentSession authorData.replace.
     assert.equal(api.exports.frame_wasm_author_plan_replace_v1, undefined);
-    const ah = core.editorSessionCreate();
-    try {
+    const ah = core.editorSession();
+    {
       core.editorSessionHost(ah, 0, {document:{id:'doc1', epoch:'ep1', revision:1, ready:true}, nowMs:1}, H.values);
       core.editorSessionHost(ah, 3, {present:[], absent:[], ambiguous:[], envelopes:[['scene', env]], allocations:[['scene', [r1, r2]]]}, H.values);
-      const noopPlan = core.editorSessionDispatch(ah, 'authorData.replace', {owner:'scene', expected:{epoch:'ep1', revision:1}, records:[rec1, rec2]}, H.values);
+      for(const [revision,records] of [[0,[rec1,rec2]], [1,[rec1,rec2,{...rec2,id:r3,revision:1}]], [1,[{...rec1,name:'Updated',revision:2},rec2]]]) {
+        const conflict=runDocumentCommand(core, ah,'authorData.replace',{owner:'scene',expected:{epoch:'ep1',revision},records},H.values);
+        assert.equal(conflict.ok,false);
+      }
+      const noopPlan = runDocumentCommand(core, ah, 'authorData.replace', {owner:'scene', expected:{epoch:'ep1', revision:1}, records:[rec1, rec2]}, H.values);
       assert.equal(noopPlan.ok, true);
       assert.equal(noopPlan.data.data.revision, 1);
-      const addPlan = core.editorSessionDispatch(ah, 'authorData.replace', {owner:'scene', expected:{epoch:'ep1', revision:1}, records:[rec1, rec2, {...rec2, id:r3}]}, H.values);
+      const addPlan = runDocumentCommand(core, ah, 'authorData.replace', {owner:'scene', expected:{epoch:'ep1', revision:1}, records:[rec1, rec2, {...rec2, id:r3}]}, H.values);
       assert.equal(addPlan.ok, true);
       assert.equal(addPlan.data.data.revision, 2);
-      const conflictEp = core.editorSessionDispatch(ah, 'authorData.replace', {owner:'scene', expected:{epoch:'ep0', revision:2}, records:[]}, H.values);
+      const conflictEp = runDocumentCommand(core, ah, 'authorData.replace', {owner:'scene', expected:{epoch:'ep0', revision:2}, records:[]}, H.values);
       assert.equal(conflictEp.ok, false);
       assert.equal(conflictEp.code, 'CONFLICT');
       core.editorSessionHost(ah, 3, {present:[], absent:[], ambiguous:[], envelopes:[['scene', {version:1, revision:2, records:[], retired:[r3]}]], allocations:[['scene', [r3]]]}, H.values);
-      const retiredRe = core.editorSessionDispatch(ah, 'authorData.replace', {owner:'scene', expected:{epoch:'ep1', revision:2}, records:[{...rec2, id:r3}]}, H.values);
+      const retiredRe = runDocumentCommand(core, ah, 'authorData.replace', {owner:'scene', expected:{epoch:'ep1', revision:2}, records:[{...rec2, id:r3}]}, H.values);
       assert.equal(retiredRe.ok, false);
       assert.equal(retiredRe.code, 'CONFLICT');
       // G5-04: authorData.replace strictly rejects invalid expected.revision without silent coercion.
       for (const badRev of [-1, Number.NaN, 1.5, 'bad', null, false]) {
-        const r = core.editorSessionDispatch(ah, 'authorData.replace', {owner:'scene', expected:{epoch:'ep1', revision:badRev}, records:[]}, H.values);
+        const r = runDocumentCommand(core, ah, 'authorData.replace', {owner:'scene', expected:{epoch:'ep1', revision:badRev}, records:[]}, H.values);
         assert.equal(r.ok, false, 'Expected rejection for expectedRevision=' + String(badRev));
       }
-    } finally { core.editorSessionDestroy(ah); }
+    }
     // G5-03 rejects NaN and prototype keys and keeps deep opaque values.
     const badOpaqueNan = {id:r1, revision:0, name:'Nan', kind:'opaque', refs:[], payload:{format:'test.fmt', version:1, data:Number.NaN}};
     assert.notEqual(invoke('authorValidate', 2, fvEnc(badOpaqueNan)), '');
@@ -2132,7 +2260,7 @@ export async function wasmContractMatrix() {
   });
 
   await check('U4g portable transform math, coordPose, delta, liveBatch, autoPivot and FTB\\x01 history WASM ABI', async () => {
-    const core = await loadActualBrowserFrameWasmCore();
+    const core = await freshBrowserCore();
     // 1. rigidFrame extreme anisotropic (1, 1e-200, 1e-200) & reflection sign fix.
     const aniso = new Float64Array([1,0,0,0, 0,1e-200,0,0, 0,0,1e-200,0, 42.5,-7,3.25,1]);
     const rf = core.rigidFrame(aniso);
@@ -2200,9 +2328,10 @@ export async function wasmContractMatrix() {
     const tiny12 = [tinyAngle[0],tinyAngle[1],tinyAngle[2], tinyAngle[4],tinyAngle[5],tinyAngle[6],
                     tinyAngle[8],tinyAngle[9],tinyAngle[10], tinyAngle[12],tinyAngle[13],tinyAngle[14]];
     const id12Lb = [1,0,0, 0,1,0, 0,0,1, 0,0,0];
-    const runLiveBatchViaSession = (orderItems) => {
-      const sh = core.editorSessionCreate();
-      try {
+    const runLiveBatchViaSession = async (orderItems) => {
+      const core = await freshBrowserCore();
+      const sh = core.editorSession();
+      {
         const gp = '01010101010101010101010101010101', gc = '02020202020202020202020202020202';
         const sync = core.editorSessionHost(sh, 10, {
           sectionMask: 4, flags: 0, deletedGuids: [],
@@ -2223,10 +2352,10 @@ export async function wasmContractMatrix() {
         const cRow = proj.slots.find(s => s.guid === gc);
         assert.ok(cRow);
         return Array.from(cRow.local);
-      } finally { core.editorSessionDestroy(sh); }
+      }
     };
-    const lbA = runLiveBatchViaSession((gp, gc) => [{ id: gp, position: [100, 0, 0] }, { id: gc, scale: [2, 1, 1] }]);
-    const lbB = runLiveBatchViaSession((gp, gc) => [{ id: gc, scale: [2, 1, 1] }, { id: gp, position: [100, 0, 0] }]);
+    const lbA = await runLiveBatchViaSession((gp, gc) => [{ id: gp, position: [100, 0, 0] }, { id: gc, scale: [2, 1, 1] }]);
+    const lbB = await runLiveBatchViaSession((gp, gc) => [{ id: gc, scale: [2, 1, 1] }, { id: gp, position: [100, 0, 0] }]);
     assert.deepEqual(lbA, lbB);
     assert.ok(Math.abs(lbA[1] - 1e-12) < 1e-18);
 
@@ -2347,41 +2476,63 @@ export async function wasmContractMatrix() {
     const cat = core.creationCatalog();
     assert.equal(cat.list.length, 33);
     assert.equal(cat.primitivePivotSet.size, 20);
+    const keys = ('group mesh cube cylinder tube sphere capsule nut washer bolt spline square circle polyhedron ' +
+      'text helix gear pulley spline_patch extrude lathe sweep unite boolean symmetry cloner instance car tree human render target infinite').split(' ');
+    const kinds = [0,1,15,15,15,15,15,15,15,15,7,16,16,16,16,16,16,16,12,8,9,10,14,11,3,4,2,18,17,18,6,13,5];
+    for (const [id,key] of keys.entries()) {
+      const row = cat.list[id];
+      assert.equal(row.key,key);
+      assert.equal(row.typeId,id,key + ' preserves its creation ID');
+      assert.equal(row.kind,kinds[id],key + ' preserves its entity kind');
+      assert.equal(cat.sessionKinds.get(key),kinds[id],key + ' uses the same session kind');
+      if (row.kind === 15 || row.kind === 16) {
+        const n = {id:'n1',type:key,enabled:true};
+        const plan = core.planConvert([n],n);
+        assert.equal(plan.status,0,key);
+        assert.equal(plan.action,row.kind === 16 ? 4 : 5,key + ' uses the corresponding conversion');
+      }
+    }
+    const aliases = {plane:1,beveledbox:1,point:5,cone:15,torus:15,pyramid:15,prism:15,bearing:15,
+      line:16,rectangle:16,arc:16,ngon:16,star:16};
+    assert.equal(cat.sessionKinds.size,keys.length + Object.keys(aliases).length);
+    for (const [name,kind] of Object.entries(aliases)) {
+      assert.equal(cat.sessionKinds.get(name),kind,name);
+      assert.equal(cat.byKey.has(name),false,name + ' is a session alias only');
+    }
     assert.equal(cat.byKey.get('cloner').defaults.type, 'matrix');
     assert.equal(cat.byKey.get('sweep').defaults.movement, 'tangent');
     assert.equal(cat.byKey.get('render').defaults.environment, 'default');
+    for (const {key,defaults,hashDefaults} of cat.list) {
+      assert.deepEqual(hashDefaults, key === 'render' ? {...defaults,environment:'off'} : defaults,
+        key + ' preserves omitted SPL1 fields');
+    }
+    const session = await freshBrowserCore(), handle = session.editorSession();
+    for (const kind of [19,255]) {
+      assert.throws(() => session.editorSessionHost(handle,10,{sectionMask:4,
+        entities:[{guid:'a1'.repeat(16),kind,name:'Invalid type'}]},H.values), /invalid entity kind/);
+    }
     assert.equal(cat.byKey.get('cylinder').defaults['angle approximation'], 10);
 
-    const tubeBad = core.validateParams('tube', { 'outer diameter': 50, 'inner diameter': 80 }, null, 0);
-    assert.equal(tubeBad.ok, false);
-    assert.equal(tubeBad.errorCode, 'INVALID_ARGUMENT');
-
-    const boltClamp = core.validateParams('bolt', { type: 'ISO 7380-1' }, { type: 'DIN 912', size: 'M20', length: 30 }, 1);
-    assert.equal(boltClamp.ok, true);
-    assert.equal(boltClamp.hardware.type, 'ISO 7380-1');
-    assert.notEqual(boltClamp.normalizedPatch.size, 'M20');
-
-    const boltBad = core.validateParams('bolt', { type: 'ISO 7380-1', size: 'M20' }, null, 0);
-    assert.equal(boltBad.ok, false);
-
-    const instConflict = core.validateParams('instance', { object: 'Cube', file: 'part.hash' }, null, 0);
-    assert.equal(instConflict.ok, false);
-    assert.equal(instConflict.errorMessage, 'Choose either Object or File');
-
-    const treeCreate = core.validateParams('tree', { type: 'birch' }, null, 0);
-    assert.equal(treeCreate.ok, true);
-    assert.equal(treeCreate.effectiveParams.seed, 75);
-    assert.equal(treeCreate.effectiveParams.height, 13000);
-
-    const treeUpdate = core.validateParams('tree', { type: 'birch' }, { type: 'oak', seed: 999 }, 1);
-    assert.equal(treeUpdate.ok, true);
-    assert.equal(treeUpdate.effectiveParams.seed, 999);
-    assert.equal(treeUpdate.effectiveParams.height, 13000);
-
-    const camStrip = core.validateParams('render', { 'rays per pixel': 8, samples: 32 }, null, 1);
-    assert.equal(camStrip.ok, true);
-    assert.equal('rays per pixel' in camStrip.normalizedPatch, false);
-    assert.equal(camStrip.normalizedPatch.samples, 32);
+    const {sync,create,update} = sceneCommandPlan(session);
+    const bolt = 'aa'.repeat(16), tree = 'bb'.repeat(16), render = 'cc'.repeat(16);
+    sync([{type:'bolt',guid:bolt,name:'Bolt'},{type:'tree',guid:tree,name:'Tree'},{type:'render',guid:render,name:'Camera'}]);
+    const invalid = {code:'INVALID_ARGUMENT'};
+    assert.throws(()=>create({type:'tube',params:{'outer diameter':50,'inner diameter':80}}),invalid);
+    const hw = update({id:bolt,params:{type:'ISO 7380-1'}},{type:'bolt',params:{type:'DIN 912',size:'M20',length:30}});
+    assert.equal(hw.params.type,'ISO 7380-1');
+    assert.notEqual(hw.params.size,'M20');
+    assert.throws(()=>create({type:'bolt',params:{type:'ISO 7380-1',size:'M20'}}),invalid);
+    assert.throws(()=>create({type:'instance',params:{object:'Cube',file:'part.hash'}}),
+      {...invalid,message:'Choose either Object or File'});
+    const planted = create({type:'tree',params:{type:'birch'}});
+    assert.equal(planted.params.seed,75);
+    assert.equal(planted.params.height,13000);
+    const edited = update({id:tree,params:{type:'birch'}},{type:'tree',params:{type:'oak',seed:999}});
+    assert.equal(({seed:999,...edited.params}).seed,999);
+    assert.equal(edited.params.height,13000);
+    const cam = update({id:render,params:{'rays per pixel':8,samples:32}},{type:'render',params:{}});
+    assert.deepEqual(cam.params,{samples:32});
+    assert.throws(()=>update({id:render,params:{samples:32}},{type:'bolt',params:{}}),{code:'NOT_READY'});
 
     const instPlaced = core.planCreationPlacement({
       type: 'instance', hasBoundSource: true,
@@ -2407,13 +2558,27 @@ export async function wasmContractMatrix() {
     const l1 = core.planCreationPlacement({ type: 'infinite', existingDirLights: 1 });
     assert.ok(l0 && l1 && l0.local[0] !== l1.local[0]);
 
-    assert.equal(core.validateCreateInputs('boolean', [{ slot: 0, alive: true, acceptsShape: false }, { slot: 0, alive: true, acceptsShape: false }]), 19);
-    assert.equal(core.validateCreateInputs('cube', [{ slot: 0, alive: true, acceptsShape: true }]), 20);
-    assert.equal(core.validateCreateInputs('spline_patch', [{ slot: 0, alive: true, acceptsShape: false }]), 21);
-    assert.equal(core.validateCreateInputs('unite', [{ slot: 0, alive: true, acceptsShape: false }]), 0);
-    assert.equal(ex.frame_wasm_validate_params_v1(0, 0), 0);
+    assert.throws(()=>create({type:'boolean',inputs:[bolt,bolt]}),invalid);
+    assert.throws(()=>create({type:'cube',inputs:[bolt]}),invalid);
+    assert.throws(()=>create({type:'spline_patch',inputs:[render]}),invalid);
+    assert.deepEqual(create({type:'unite',inputs:[render]}).inputs,[render]);
+    const source = 'dd'.repeat(16), alias = 'ee'.repeat(16);
+    sync([{type:'instance',guid:alias,name:'Copy',sourceGuid:source},
+          {type:'mesh',guid:source,name:'Source',siblingOrder:8}]);
+    assert.throws(()=>create({type:'lathe',inputs:[alias]}),invalid);
+    sync([{type:'square',guid:source,name:'Source',siblingOrder:8}]);
+    assert.deepEqual(create({type:'lathe',inputs:[alias]}).inputs,[alias]);
+    sync([{type:'instance',guid:alias,name:'Copy',sourceGuid:render}]);
+    assert.throws(()=>create({type:'lathe',inputs:[alias]}),invalid);
+    sync([{type:'cube',guid:bolt,name:'Source',siblingOrder:5}]);
+    const instance = () => create({type:'instance',params:{object:'Source'}});
+    assert.equal(instance().params.object,bolt);
+    assert.equal(instance().name,'Source');
+    sync([{type:'cube',guid:bolt,name:'Source',siblingOrder:9}]);
+    assert.equal(instance().params.object,source);
     assert.equal(ex.frame_wasm_plan_creation_placement_v1(0, 0, 0, 0), 0);
-    assert.equal(ex.frame_wasm_validate_create_inputs_v1(999, 0, 0) >>> 0, 0xffffffff);
+    assert.equal('frame_wasm_validate_params_v1' in ex,false);
+    assert.equal('frame_wasm_validate_create_inputs_v1' in ex,false);
     return { types: cat.list.length, primitivePivots: cat.primitivePivotSet.size };
   });
 
@@ -2490,8 +2655,36 @@ export async function wasmContractMatrix() {
     }
   });
 
+  await check('Unite relaxation shares ordered topology and constrained vertex state', async () => {
+    const core = await loadActualBrowserFrameWasmCore();
+    const tris = Uint32Array.of(0,1,2, 2,1,3, 2,4,3, 2,2,0);
+    const edge = { indices:[0,1, 1,2, 2,0, 3,4], flags:[1,1,1,8] };
+    const caps = Float32Array.of(.125,.25,.5,1,2);
+    let uploads = 0;
+    const classes = core.uniteRelaxInput(5,tris,null,[0,0,1,0,0],edge,caps,(state,reference,adj) => {
+      ++uploads;
+      assert.deepEqual([...state], [33,33,32,16,16]);
+      assert.deepEqual([...reference], [...caps].flatMap(x => [0,0,0,x]));
+      assert.deepEqual([...adj], [16,18,21,25,28,30, 1,2,0,2,1,0,4,0xffffffff,3,0xffffffff,
+                                  1,2, 0,2,3, 0,1,3,4, 1,2,4, 2,3]);
+    });
+    assert.equal(uploads,1);
+    assert.deepEqual([...classes], [1,1,0,0,0]);
+    assert.throws(() => core.uniteRelaxInput(4,tris), /index outside/);
+    assert.throws(() => core.uniteRelaxInput(5,tris,[2,2,3,2,2]), /constraint class/);
+    assert.throws(() => core.uniteRelaxInput(5,tris,null,null,{indices:[3,5],flags:[1]}), /constrained edge/);
+    return { uploads };
+  });
+
   await check('U4m component selection, mode switch, set ops and viewport/gizmo policy ABI', async () => {
     const core = await loadActualBrowserFrameWasmCore(), ex = api.exports;
+    assert.deepEqual(Array.from(core.selectionIndices(new Uint32Array([0x80000001, 3, 0xffffffff]), 65)),
+      [0, 31, 32, 33, 64], 'The shared selection bitset ignores tail padding');
+    const dense = core.selectionIndices(new Uint32Array(13109).fill(0xffffffff), 419467);
+    assert.equal(dense.length, 419467);
+    assert.ok(dense.every((v,i)=>v===i), 'Dense selection above the old capture cutoff retains exact IDs');
+    assert.throws(()=>core.selectionIndices(new Uint32Array(1), 33), /Invalid selection mask/);
+    assert.equal(ex.frame_wasm_selection_indices_v1(0, 1, 1)>>>0, 0xffffffff);
     // 1. validateComponentSelect (mesh + spline + colon IDs + empty components:[] + negative guards)
     const spData = {
       vertices: { v0: [0, 0, 0], 'v:c': [1, 0, 0], v2: [2, 0, 0], v3: [1, 1, 0], v4: [1, -1, 0] },
@@ -2529,7 +2722,7 @@ export async function wasmContractMatrix() {
     assert.equal(sw.flashObjectBounds, false);
     assert.deepEqual(sw.vertices, ['v0', 'v:c', 'v2']);
 
-    // 3. mergeSelectionKeys, invertSelectionIndices, splineConnected, splineLoop, softSelectionConfig
+    // 3. mergeSelectionKeys, invertSelectionIndices, splineConnected, splineLoop
     assert.deepEqual([...core.mergeSelectionKeys(['a', 'b', 'c'], ['b', 'd'], 'toggle')], ['a', 'c', 'd']);
     assert.deepEqual([...core.mergeSelectionKeys(['a', 'b'], ['b', 'b'], 'toggle')], ['a', 'b']);
     assert.equal(core.invertSelectionIndices('object', 4, [0]).applied, false);
@@ -2541,12 +2734,6 @@ export async function wasmContractMatrix() {
     const loop = core.splineLoop(spData, 'seg:0');
     assert.deepEqual(loop.edges, ['seg:0', 'seg:1']);
     assert.deepEqual(loop.vertices, ['v0', 'v:c', 'v2']);
-    assert.equal(core.softSelectionConfig(false, 100, true, 0).status, 9);
-    const scfg = core.softSelectionConfig(false, 100, true, 175);
-    assert.equal(scfg.status, 0);
-    assert.equal(scfg.enabled, true);
-    assert.equal(scfg.radius, 175);
-
     // 4. viewportSelPolicy (gizmoEligibility, pointerPriority, clickStackAndMiss, validateSelectionRect)
     const gHard = core.gizmoEligibility({ mode: 'vertex', scope: 'components', hasBounds: true, boundsDegenerate: true, isSpline: true, selectedControlCount: 1, loneSplineHasTangents: false, lastGizmoOp: 2 });
     assert.equal(gHard.visible, true);
@@ -2568,6 +2755,21 @@ export async function wasmContractMatrix() {
     assert.equal(ex.frame_wasm_comp_validate_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_comp_mode_switch_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_comp_set_op_v1(0, 99, 0, 0), 0);
+    const ids = new Uint32Array([0xffffffff, 1, 0, 0, 1, 0xfffffffe, 3, 0xfffffffe]);
+    const p = ex.frame_wasm_alloc(ids.byteLength);
+    try {
+      new Uint32Array(api.memory.buffer, p, ids.length).set(ids);
+      const h = ex.frame_wasm_comp_set_op_v1(1, 2, p, ids.byteLength);
+      assert.ok(h, 'sparse connected selection accepts the full ID range');
+      try {
+        assert.equal(ex.frame_wasm_bytes_len(h), 16);
+        assert.deepEqual([...new Uint32Array(api.memory.buffer, ex.frame_wasm_bytes_ptr(h), 4)], [1, 2, 3, 0xfffffffe]);
+      } finally { ex.frame_wasm_bytes_free(h); }
+      assert.equal(ex.frame_wasm_comp_set_op_v1(1, 2, p, ids.byteLength - 4), 0, 'truncated adjacency');
+      new Uint32Array(api.memory.buffer, p, 2).set([0xffffffff, 0]);
+      assert.equal(ex.frame_wasm_comp_set_op_v1(1, 1, p, 8), 0, 'inversion exceeding the WASM address space');
+      assert.equal(ex.frame_wasm_comp_set_op_v1(0, 3, p, 8), 0, 'truncated loop positions');
+    } finally { ex.frame_wasm_free(p); }
     assert.equal(ex.frame_wasm_viewport_sel_policy_v1(99, 0, 0) >>> 0, 0xffffffff);
     return { loopEdges: loop.edges.length, resolvedVerts: sv.resolved.length };
   });
@@ -2709,6 +2911,22 @@ export async function wasmContractMatrix() {
     const nmRamp = core.normalMapSettings('custom/ramp.png', ramp, 128, 128);
     assert.ok(nmRamp.range[0] > 0 && nmRamp.range[0] < 0.05 && nmRamp.range[1] > 0.95 && nmRamp.range[1] <= 1);
 
+    assert.equal(core.appearanceReport(0xffffffff, 1, null, [0xfffffffe], [0], []).status, 0);
+    const materialPacket = ex.frame_wasm_alloc(64);
+    try {
+      const packet = new Uint32Array(api.memory.buffer, materialPacket, 16);
+      packet.set([0x80000000, 0, 1, 0, 0, 0]);
+      assert.equal(ex.frame_wasm_appearance_report_v1(materialPacket, 24), 0);
+      packet.set([0, 0, 0, 0xffffffff, 1, 0]);
+      assert.equal(ex.frame_wasm_appearance_report_v1(materialPacket, 24), 0);
+      packet.set([0, 0, 0x10000000, 0, 0, 0]);
+      assert.equal(ex.frame_wasm_uv_plan_v1(3, materialPacket, 24), 0);
+      packet.set([0xffffffff, 0]);
+      assert.equal(ex.frame_wasm_material_shelf_plan_v1(2, materialPacket, 8), 0);
+      assert.equal(ex.frame_wasm_material_tags_plan_v1(4, materialPacket, 8), 0);
+      assert.equal(ex.frame_wasm_normal_map_settings_v1(0, 0, materialPacket, 0xffffffff, 0xffffffff, materialPacket), -1);
+    } finally { ex.frame_wasm_free(materialPacket); }
+
     // 6. Malformed/null guards on all 6 U5a exports
     assert.equal(ex.frame_wasm_material_validate_v1(99, 0, 0), 0);
     assert.equal(ex.frame_wasm_material_tags_plan_v1(99, 0, 0), 0);
@@ -2725,8 +2943,9 @@ export async function wasmContractMatrix() {
       'frame_wasm_relative_frame_v1',
       'frame_wasm_surface_cofactor_v1',
       'frame_wasm_replica_dirty_v1',
-      'frame_wasm_replica_eval_v1',
-      'frame_wasm_replica_materialize_v1',
+      'frame_wasm_replica_plan_v1',
+      'frame_wasm_symmetry_placements',
+      'frame_wasm_pack_object_frames_v1',
       'frame_wasm_replica_pick_v1'
     ]) assert.equal(typeof ex[name], 'function', 'Missing U4n WASM export ' + name);
 
@@ -2744,6 +2963,24 @@ export async function wasmContractMatrix() {
     assert.ok(Math.abs(rels[0][12] - tiny) < 1e-12, '10 km LCA cancellation failed: ' + rels[0][12]);
     assert.deepEqual([rels[1][12], rels[1][13], rels[1][14]], [7, 8, 9]);
 
+    const pending = [{kind:13}, {parent:0,local:T(10+tiny,0,0)}, {parent:0,local:T(10,0,0)},
+      {parent:0,flags:32,sourceSlot:4}, {pivot:T(5,0,0)}, {kind:13,parent:4}];
+    const reads = [], world = i => {
+      reads.push(i);
+      core.surfaceCofactor(T(7,8,9)); // World evaluation can reuse the host scratch.
+      return T(i*10,0,0);
+    };
+    const constrained = core.relativeFrames(pending, [[1,2],[5,2,[3]]], true, world);
+    assert.equal(constrained[0][12], tiny);
+    assert.equal(constrained[1][12], (30-20)-5+(50-40));
+    assert.deepEqual(reads.sort(), [2,3,4,5]);
+    assert.ok(pending.every(row=>!row.world), 'Deferred evaluation leaves authoritative host rows untouched');
+    const chain = Array.from({length:321}, (_,i)=>({sourceSlot:i+1,local:T(1,0,0),pivot:T(.25,0,0)}));
+    const nested = core.relativeFrames(chain, [[320,null,Array.from({length:320},(_,i)=>i)]], true);
+    assert.equal(nested[0][12], 1-320*.25, 'Remove all 320 nested source pivots once');
+    assert.throws(()=>core.relativeFrames([{parent:1},{parent:0}], [[1,null]]), /Invalid affine parent/);
+    assert.throws(()=>core.relativeFrames([{parent:1}], [[0,null]]), /Invalid affine parent/);
+
     // 2. surfaceCofactor at 1e160, 1e-160 and singular rejection
     const cHuge = core.surfaceCofactor(Float64Array.of(1e160,0,0,0, 0,2e160,0,0, 0,0,1e160,0, 0,0,0,1));
     assert.equal(cHuge.valid, true);
@@ -2754,67 +2991,103 @@ export async function wasmContractMatrix() {
     assert.equal(core.surfaceCofactor(Float64Array.of(1,0,0,0, 0,0,0,0, 0,0,1,0, 0,0,0,1)).valid, true);
     assert.equal(core.surfaceCofactor(Float64Array.of(1,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1)).valid, false);
 
-    // 3. replicaDirtyOwners on 5,000-Instance fan-out
-    const fan = [{ parent: 0xffffffff, sourceSlot: 0xffffffff, flags: 3, kind: 1 }, { parent: 0, sourceSlot: 0xffffffff, flags: 3, kind: 2 }];
-    for (let i = 0; i < 5000; i++) fan.push({ parent: 0xffffffff, sourceSlot: 0, flags: 3, kind: 10 });
-    assert.equal(core.replicaDirtyOwners(fan, { changedTransform: [0] }).length, 5000);
-    assert.equal(core.replicaDirtyOwners(fan, { changedVisibility: [0] }).length, 0);
-    assert.equal(core.replicaDirtyOwners(fan, { changedVisibility: [1] }).length, 5000);
+    // 3. Production visibility transport, source independence and nested Cloner families.
+    const fan = [{id:0,type:'group'},{id:1,type:'mesh',parent:0}];
+    for (let id=2;id<5002;id++) fan.push({id,type:'instance',params:{object:0}});
+    const affected = (rows,ids) => core.replicaDirtyOwners(rows,ids.map(id=>rows[id]),id=>id,id=>rows[id]);
+    const groupScope=affected(fan,[0]), leafScope=affected(fan,[1]);
+    assert.deepEqual(Array.from(groupScope.slice(0,2)), [1,1]);
+    assert.equal(groupScope.slice(2).every(v=>v===0),true);
+    assert.deepEqual(Array.from(leafScope.slice(0,2)), [2,1]);
+    assert.equal(leafScope.slice(2).every(v=>v===4),true);
+    const tree = [
+      {id:0,type:'cloner'}, {id:1,type:'group',parent:0}, {id:2,type:'mesh',parent:1}, {id:3,type:'mesh',parent:0},
+      {id:4,type:'cloner',params:{type:'object',object:2}},
+      {id:5,type:'cloner',params:{type:'object',object:1}}
+    ];
+    assert.deepEqual(Array.from(affected(tree,[1])), [2,1,1,0,4,4]);
+    assert.deepEqual(Array.from(affected(tree,[2])), [6,2,1,0,4,4]);
+    assert.deepEqual(Array.from(affected(tree,[1,2])), [6,3,1,0,4,4]);
+    assert.deepEqual(Array.from(affected(tree,[3])), [2,0,0,1,0,0]);
 
-    // 4. replicaEval + replicaMaterialize on Symmetry X+Y and 250,500-placement Grid slice
-    const ev = core.replicaEval({
-      nodes: [
-        { parent: 0xffffffff, kind: 12, clonerSpecIdx: 0, flags: 3 },
-        { parent: 0, kind: 2, flags: 3 | 64, triangleCount: 12, world: T(0, 0, 0), pivot: T(0, 0, 0) }
-      ],
-      cloners: [{ mode: 0, countX: 501, countY: 1, countZ: 500, spacingMm: [3, 0, 4] }],
-      requestedOwners: [0]
-    });
-    assert.equal(ev.outcomes[0].status, 0);
-    assert.equal(ev.runs.length, 1);
-    assert.equal(ev.runs[0].copyCount, 250500);
-    const tail = core.replicaMaterialize({
-      ownerKind: 12, sliceOffset: 250496, sliceCount: 4, copyCount: 250500,
-      firstPlacement: 0, stride: 1, writeMatrices: true, writeObjectFrames: true,
-      origin: [0, 0, 0], ownerWorld: T(0, 0, 0), sourceRelative: ev.runs[0].sourceRelative,
-      cloner: { mode: 0, countX: 501, countY: 1, countZ: 500, spacingMm: [3, 0, 4] }
-    });
-    assert.equal(tail.count, 4);
-    assert.ok(Math.abs(tail.matrices[3 * 32 + 12] - 750) < 1e-9 && Math.abs(tail.matrices[3 * 32 + 14] - 998) < 1e-9);
-    assert.equal(tail.objectFrames.length, 4 * 32);
+    // 4. Production Symmetry expansion and a 250,500-placement Grid tail.
+    const gridParams = { type:'matrix', 'spacing x':3, 'spacing y':0, 'spacing z':4 };
+    const distribution = { grid:[501,1,500] };
+    const family = { meshes:1, curves:0, faces:12, world:T(90000,40,-20), pivot:T(7,-9,2) };
+    const empty = { meshes:0, curves:0, faces:0 };
+    const layout = core.replicaPlan(empty, [family], distribution, gridParams);
+    assert.equal(distribution.length, 250500);
+    assert.deepEqual(layout, { meshes:250500, curves:0, faces:3006000 });
+    assert.deepEqual(Array.from(family.basis.slice(12,15)), [-7,9,-2]);
+    const other = { meshes:0, curves:1, faces:0, world:T(-1,2,3), pivot:T(-1,2,3) };
+    other.world[0] = -2;
+    const existing = { meshes:1, curves:3, faces:5 };
+    assert.deepEqual(core.replicaPlan(existing,[family,other],{length:7},{type:'object'}),
+        { meshes:5, curves:6, faces:53 });
+    assert.deepEqual(Array.from(other.basis.slice(12,15)), [-2,-2,-3]);
+    assert.throws(() => core.replicaPlan(empty,[family],{grid:[0xffffffff,2,1]},gridParams), /array length/);
+    assert.throws(() => core.replicaPlan(empty,[family],{grid:[0xffffffff,1,1]},gridParams), /32-bit viewport IDs/);
+    assert.throws(() => core.replicaPlan(empty,[family],{grid:[501,1,500]},
+        {...gridParams,'spacing x':1e308}), /not finite/);
+    assert.throws(() => core.replicaPlan(empty,[family],{length:11},{type:'radial', angle:1e308}), /not finite/);
+    const next = core.clonerPlacements(gridParams, distribution, 250496, 1);
+    const tail = Array.from({length:4}, () => next());
+    assert.deepEqual(tail.map(m => m[12]), [741,744,747,750]);
+    assert.ok(tail.every(m => m[14] === 998));
+    const symmetry = core.symmetryPlacements(3);
+    assert.deepEqual(Array.from(symmetry, m => [m[0],m[5],m[10]]), [[1,1,1],[1,-1,1],[-1,1,1],[-1,-1,1]]);
+    assert.equal(core.symmetryPlacements(0).length, 1);
+    assert.equal(core.symmetryPlacements(7).length, 8);
 
-    // 5. Batch ObjectFrame packing + replicaPick balanced conjugation
-    const packed = core.replicaPackObjectFrames([1e7, -5e6, 2.5e6], [T(1e7 + 0.25, -5e6 - 0.5, 2.5e6 + 0.75)], true);
-    const pf = new Float32Array(packed.frames.buffer);
-    assert.ok(Math.abs(pf[12] - 0.25) < 1e-6 && Math.abs(pf[13] + 0.5) < 1e-6 && Math.abs(pf[14] - 0.75) < 1e-6);
-    assert.equal(packed.frames[28], 3);
+    // 5. Actual ObjectFrame path, including identity, reflection, shear, display flags and reuse.
+    const center = [1e7,-5e6,2.5e6], moved = T(1e7+0.25,-5e6-0.5,2.5e6+0.75);
+    const first = {splineGenerated:true}, second = {splineHighlightActive:true}, reflected = T(0,0,0);
+    reflected[0]=-2;
+    reflected[4]=0.375;
+    core.replicaPackObjectFrames(center, [[first,moved,0xffa34411],[second,reflected,0xff010203]]);
+    assert.deepEqual(Array.from(first.frameFloats.slice(12,15)), [0.25,-0.5,0.75]);
+    assert.deepEqual(Array.from(first.frameWords.slice(28)), [3,1,0,0]);
+    assert.deepEqual(Array.from(second.frameWords.slice(28)), [3,0,0,1]);
+    assert.equal(first.frameWords[19], 0xffa34411);
+    assert.equal(second.frameWords[19], 0xff010203);
+    assert.equal(second.frameInverse[4], 0.1875);
+    assert.equal(second.frameFloats[16], 0.5);
+    assert.equal(second.frameFloats[17], -0.1875);
+    const previous = first.frameWorld, words = first.frameWords;
+    core.replicaPackObjectFrames([0,0,0], [[first,T(0,0,0),0]]);
+    assert.equal(first.posed, false);
+    assert.equal(first.frameWords[28], 2);
+    assert.equal(first.frameWords, words);
+    assert.notEqual(first.frameWorld, previous);
+    assert.equal(previous[12], moved[12]);
     const occW = Float64Array.of(-1,0,0,0, 0,1,0,0, 0,0,1,0, -20,30,0,1);
     const srcW = T(20, 30, 0);
-    const pk = core.replicaPick({ ownerSlot: 1, symmetrySourceSlot: 2, fromSymmetry: true, hasSourceMeshWorld: true, occWorld: occW, sourceMeshWorld: srcW });
+    const pk = core.replicaPick(1, 2, occW, srcW);
+    assert.equal(core.replicaPick(1, 2, occW, new Float64Array(16)), null);
+    assert.equal(core.replicaPick(7, 0xffffffff, occW, srcW).selectedSlot, 7);
     assert.equal(pk.isSymmetry, true);
     assert.equal(pk.selectedSlot, 2);
     assert.equal(pk.matrix[0], -1);
     assert.ok(Math.abs(pk.matrix[12]) < 1e-12);
 
-    // 6. Malformed/null guards on all 6 U4n exports
+    // 6. Malformed/null guards on the replica ABI
     assert.equal(ex.frame_wasm_relative_frame_v1(0, 0, 0, 0) >>> 0, 0xffffffff);
     assert.equal(ex.frame_wasm_surface_cofactor_v1(0, 0), 0);
-    assert.equal(ex.frame_wasm_replica_dirty_v1(0, 0), 0);
-    assert.equal(ex.frame_wasm_replica_eval_v1(0, 0), 0);
-    // 176-byte ClonerSpec truncation guard (168 bytes must be rejected without OOB read)
-    const truncBuf = new Uint8Array(64 + 168);
-    const truncDv = new DataView(truncBuf.buffer);
-    truncDv.setUint32(0, 0x314c5052, true);
-    truncDv.setUint32(12, 1, true); // clonerCount = 1, missing 8 bytes of ClonerSpec
-    const tp = ex.frame_wasm_alloc(truncBuf.byteLength) >>> 0;
-    try {
-      new Uint8Array(api.memory.buffer, tp, truncBuf.byteLength).set(truncBuf);
-      assert.equal(ex.frame_wasm_replica_eval_v1(tp, truncBuf.byteLength), 0, 'truncated 168-byte ClonerSpec rejected');
-    } finally { ex.frame_wasm_free(tp); }
-    assert.equal(ex.frame_wasm_replica_materialize_v1(0, 0, 0, 0, 0) >>> 0, 0xffffffff);
-    assert.equal(ex.frame_wasm_replica_pick_v1(0, 0, 0, 0), 0);
-    assert.throws(() => core.replicaPackObjectFrames([0, 0, 0], [Float64Array.of(1,0,0,0, 0,0,0,0, 0,0,1,0, 0,0,0,1)], true), /Singular|non-finite/i);
-    return { clonerCopies: ev.runs[0].copyCount, lastX: tail.matrices[3 * 32 + 12], lastZ: tail.matrices[3 * 32 + 14] };
+    assert.equal(ex.frame_wasm_replica_dirty_v1(0, 1, 1), 0);
+    assert.equal(ex.frame_wasm_replica_dirty_v1(8, 0xffffffff, 1), 0);
+    assert.equal(ex.frame_wasm_replica_plan_v1(0, 0, 0), 0);
+    assert.equal(ex.frame_wasm_replica_plan_v1(8, 0xffffffff, 0), 0);
+    assert.equal(ex.frame_wasm_replica_plan_v1(api.memory.buffer.byteLength - 12*8, 1, 2), 0);
+    assert.equal(ex.frame_wasm_replica_pick_v1(api.memory.buffer.byteLength - 31*8, 1, 2), 0);
+    assert.equal(ex.frame_wasm_symmetry_placements(3, 0), 0);
+    assert.equal(ex.frame_wasm_pack_object_frames_v1(0, 1), 0);
+    assert.equal(ex.frame_wasm_pack_object_frames_v1(8, 0xffffffff), 0);
+    assert.equal(ex.frame_wasm_replica_pick_v1(0, 0, 0), 0);
+    const unpublished={};
+    assert.throws(() => core.replicaPackObjectFrames([0,0,0], [[unpublished,moved,0],[{},new Float64Array(16),0]]), /Singular|non-finite/i);
+    assert.equal(unpublished.frameWorld, undefined);
+    assert.throws(() => core.replicaPackObjectFrames([NaN,0,0], [[{},moved,0]]), /non-finite/i);
+    return { clonerCopies:distribution.length, lastX:tail[3][12], lastZ:tail[3][14] };
   });
 
   await check('U4o portable spline ops, extrude, patch remap, mesh ops, clearance plan, stock batch & SOX1 inner ABI', async () => {
@@ -2863,14 +3136,16 @@ export async function wasmContractMatrix() {
     assert.equal(delPlan.segments.length, 4);
     assert.equal(delPlan.zeroHandles.length, 1);
 
-    // 2. SOX1 inner=true & inner=false on version=4 cage both clear sourceCells and set version=2
-    const outlined = core.splineOutlineApply(sq, ['s0','s1','s2','s3'], { distance: -10, inner: true });
+    // 2. Reuse the same prepared handle for inner=true & inner=false on version=4 cage both clear sourceCells and set version=2
+    const outlineHandle=core.splineOutlinePrepare(sq,Object.keys(sq.segments));
+    const outlined = core.splineOutlineApply(outlineHandle, { distance: -10, inner: true });
     assert.equal(Object.keys(outlined.data.segments).length, 12);
     assert.equal(outlined.data.version, 2);
     assert.equal(outlined.data.sourceCells, undefined);
-    const outlinedOuter = core.splineOutlineApply(sq, ['s0','s1','s2','s3'], { distance: -10, inner: false });
+    const outlinedOuter = core.splineOutlineApply(outlineHandle, { distance: -10, inner: false });
     assert.equal(outlinedOuter.data.version, 2);
     assert.equal(outlinedOuter.data.sourceCells, undefined);
+    assert.ok(core.splineOutlineFree(outlineHandle));
 
     // 3. splineExtrude (version=4 AND version=2 without sourceCells both resolve cells, build 4 rails, clear sourceCells)
     const ext = core.splineExtrude(sq, { extrude: true, selCells: [0], shift: [0, 50, 0] });
@@ -2898,11 +3173,10 @@ export async function wasmContractMatrix() {
     );
     assert.deepEqual([...remap], [0, 10, 0, 0, 10, 4, 6, 3]);
 
-    // 5. meshEditPlan, meshValidateReplace, meshRemapMasks
+    // 5. meshEditPlan and meshRemapMasks
     assert.equal(core.meshEditPlan({ op: 'lineCut', vertexCount: 4, triangleCount: 2, faces: [0], edges: ['0:1'] }).status, 2);
     assert.equal(core.meshEditPlan({ op: 'addPoint', vertexCount: 4, triangleCount: 2, edge: '1:0', t: 0.25, elemMode: 'object', ownerSelected: true }).selectCreatedVertex, false);
     assert.equal(core.meshEditPlan({ op: 'addPoint', vertexCount: 4, triangleCount: 2, edge: '1:0', t: 0.25, elemMode: 'vertex', ownerSelected: true }).selectCreatedVertex, true);
-    assert.equal(core.meshValidateReplace({ isMesh: true, hasSourceMesh: true, hasMaskedMaterialTag: true, hasSourceFaces: false, oldTriangleCount: 2, newVertexFloatCount: 9, newIndexCount: 3, allPositionsFinite: true, allIndicesInRange: true }).status, 2);
     const remapped = core.meshRemapMasks(Int32Array.of(64, 32, 31, 0, 1), [Uint32Array.of((1 << 0) | (1 << 31), (1 << 0), (1 << 0))]);
     assert.equal(remapped.length, 1);
     assert.equal(remapped[0][0], 0b01111);
@@ -2949,11 +3223,10 @@ export async function wasmContractMatrix() {
     return { outlinedSegs: Object.keys(outlined.data.segments).length, extrudeRails: ext.railCount, remapLen: remap.length };
   });
 
-  await check('U6a portable animation, timeline, curves, morph & physics WASM ABI (11 exports + fuzz)', async () => {
+  await check('U6a portable animation, timeline, curves, morph & physics WASM ABI', async () => {
     const core = await loadActualBrowserFrameWasmCore(), ex = api.exports;
     const u6Exports = [
       'frame_wasm_anim_plan_key_v1',
-      'frame_wasm_anim_batch_v1',
       'frame_wasm_anim_timeline_v1',
       'frame_wasm_anim_apply_psr_v1',
       'frame_wasm_anim_timed_graph_v1',
@@ -2976,15 +3249,31 @@ export async function wasmContractMatrix() {
     assert.equal(s0.status, 0);
     assert.equal(s0.physicsAction, 1); // ResetAtZero
     assert.equal(core.animTimeline(0, clk, 10, 5, 1).status, 4); // StaleFrame
-    const clkM = Float64Array.of(60, 0, 240, 45, 0, 2, 0, 0, 240, 0, 0, 0);
+    assert.equal(core.animTimeline(0, clk, 45.5, 0, 2).status, 0);
+    assert.equal(clk[3], 46);
+    assert.equal(core.animTimeline(0, clk, 999, 0, 2).status, 0);
+    assert.equal(clk[3], 120);
+    assert.equal(clk[2], 120);
+    assert.equal(core.animTimeline(0, clk, -7, 0, 2).physicsAction, 1);
+    assert.equal(clk[3], 0);
+    assert.equal(core.animTimeline(0, clk, NaN, 0, 2).status, 2);
+    assert.equal(core.animTimeline(7, clk, 0, 0, 1).physicsAction, 1);
+    assert.equal(core.animTimeline(7, clk, 8.25, 0, 0).physicsAction, 0);
+    assert.equal(core.animTimeline(7, clk, 8, 0, 1).physicsAction, 2);
+    assert.equal(clk[3], 0);
+    const clkM = Float64Array.of(60, 0, 240, 45, 0, 3, 0, 0, 240, 0, 0, 0);
     const me = core.animTimeline(5, clkM, 0, 0, 0);
     assert.equal(me.status, 0);
     assert.equal(clkM[2], 100);
+    assert.equal(clkM[5], 4);
+    assert.equal(core.animTimeline(7, clkM, 0, 0, 1).physicsAction, 0);
+    assert.equal(core.animTimeline(7, clkM, 8, 0, 1).physicsAction, 0);
     assert.equal(core.animTimeline(0, clkM, 101, 0, 0).status, 2); // InvalidArgument (>100)
     const exm = core.animTimeline(6, clkM, 0, 0, 0);
     assert.equal(exm.status, 0);
     assert.equal(clkM[3], 45);
     assert.equal(clkM[2], 240);
+    assert.equal(clkM[5], 2);
     const clkPlay = Float64Array.of(60, 0, 120, 119, 0, 3, 0, 0, 120, 0, 0, 0);
     const playStep = core.animTimeline(1, clkPlay, 1 / 60, 0, 0);
     assert.equal(playStep.status, 0);
@@ -2997,7 +3286,27 @@ export async function wasmContractMatrix() {
     assert.ok(moved && Math.abs(moved[0] - 2) < 1e-12 && Math.abs(moved[4] - 0.5) < 1e-12 && Math.abs(moved[12] - 100) < 1e-12);
     assert.equal(core.animApplyPsr(sheared, 448, [0, 0, 0, 0, 0, 0, 0, 1, 1]), null);
 
-    // 3. animPlanKey: put, no-op, de Casteljau insert, spatial tangent ratio, FAB\x01 batch round-trip
+    const origin = 2**52, editorTimes = [origin,origin+4,origin+8];
+    const editorTrack = {keys:new Map(editorTimes.map((f,i)=>[f,{
+      v:i,interp:'soft',tin:.25,tout:.5,hin:[-2],hout:[4]
+    }]))};
+    const handle = (...a) => core.animCurveHandles(editorTrack,editorTimes,1,0,...a);
+    assert.deepEqual(handle().in,[-.25,-2]);
+    assert.deepEqual(handle().out,[.5,4]);
+    const independent = handle('drag','out',[.025,4],true,{fx:2,fy:3});
+    assert.deepEqual(independent.in,[-.25,-2]);
+    assert.equal(independent.out[0],.025);
+    const coupled = handle('drag','out',[1,8],false,{fx:2,fy:3});
+    assert.ok(Math.abs(coupled.in[0]+.5)<1e-12 && Math.abs(coupled.in[1]+4)<1e-12);
+    const clipped = handle('drag','out',[6,4],true,{fx:2,fy:3});
+    assert.equal(clipped.out[0],3.75);
+    assert.ok(Math.abs(Math.hypot(2*clipped.out[0],3*clipped.out[1])-Math.hypot(12,12))<1e-10);
+    const equal = handle('equal');
+    assert.deepEqual(equal.in,equal.out.map(v=>-v));
+    assert.equal(handle('hard').mode,'hard');
+    assert.equal(handle('soft').auto,true);
+
+    // 3. animPlanKey: put, no-op, de Casteljau insert, spatial tangent ratio
     const put1 = core.animPlanKey({ op: 'put', dims: 3, isPsr: true, psrGroup: 'position', axisMask: 7, frame: 0, endFrame: 120, values: [10, 20, 30], axes: [[], [], []] });
     assert.equal(put1.status, 0);
     assert.equal(put1.changedMask, 7);
@@ -3010,17 +3319,8 @@ export async function wasmContractMatrix() {
     assert.equal(ins.axes[0].length, 3);
     const tan = core.animPlanKey({ op: 'editSpatialTangent', dims: 3, frame: 15, side: 'out', independent: false, values: [25, 0, 0], axes: [ins.axes[0], put2.axes[1], put2.axes[2]] });
     assert.equal(tan.status, 0);
-    const encBatch = core.animBatchEncode({
-      beforeEndFrame: 120, afterEndFrame: 180,
-      tracks: [{ owner: 'a'.repeat(32), domain: 0, dims: 3, trackKind: 0, path: 'position', beforeKeys: put1.axes, afterKeys: put2.axes }]
-    });
-    assert.equal(encBatch.status, 0);
-    assert.ok(encBatch.blob instanceof Uint8Array && encBatch.blob.byteLength > 24);
-    const decBatch = core.animBatchReplay(encBatch.blob, false);
-    assert.equal(decBatch.status, 0);
-    assert.equal(decBatch.endFrame, 180);
-    assert.equal(decBatch.tracks.length, 1);
-    assert.equal(decBatch.tracks[0].axes[0].length, 2);
+    assert.equal(put1.axes[0].length, 1);
+    assert.equal(put2.axes[0].length, 2);
 
     // 4. animTimedGraph: CameraLock + SampleTransforms + MorphEdit BUSY + Trajectory
     const I16 = Float64Array.of(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1);
@@ -3109,13 +3409,18 @@ export async function wasmContractMatrix() {
 
     // 8. Malformed / null / OOB / bad-opcode fuzz guards on all 11 U6a exports
     assert.equal(ex.frame_wasm_anim_plan_key_v1(0, 0), 0);
-    assert.equal(ex.frame_wasm_anim_batch_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_anim_timeline_v1(99, 0, 0, 0, 0), 2);
     assert.equal(ex.frame_wasm_anim_apply_psr_v1(0, 7, 0, 0), 0);
     assert.equal(ex.frame_wasm_anim_timed_graph_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_curves_view_v1(0, 0, 0, 0, 0), 2);
     assert.equal(ex.frame_wasm_physics_plan_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_physics_topology_v1(0, 1, 0, 0), 0);
+    assert.equal(ex.frame_wasm_physics_topology_v1(8, 0x20000000, 0, 0), 0, 'Float64 position layout overflows wasm32');
+    assert.equal(ex.frame_wasm_physics_topology_v1(0, 0, 8, 0x20000000), 0, 'endpoint layout overflows wasm32');
+    const repeated = core.physicsTopology(Float64Array.of(0,0,0, 1,0,0, 2,0,0), Int32Array.of(1,2, 1,1, 1,0, 1,2));
+    assert.deepEqual([...repeated.adjOffsets], [0,1,4,6]);
+    assert.deepEqual([...repeated.adjData], [1,2,0,2,1,1]);
+    assert.deepEqual([...repeated.bendPairs], [0,2]);
     assert.equal(ex.frame_wasm_morph_plan_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_morph_sync_tracks_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_morph_skeleton_plan_v1(0, 0), 0);
@@ -3149,6 +3454,12 @@ export async function wasmContractMatrix() {
     assert.equal(vOk.status, 0);
     assert.deepEqual([...vOk.resolvedTypes], [1, 0]);
     assert.equal(vOk.ignoredFeatures.length, 1);
+    const lightStatus = (intensity, kelvin = 6500, angle = 30) => core.hashValidatePlan({
+      objects: [{id: g1, rawType: 2, bits: 1 | 64, lightCount: 3, light: [intensity, kelvin, angle]}]
+    }).status;
+    assert.equal(lightStatus(100000000000003.125), 0);
+    for (const invalid of [[Number.MAX_VALUE], [NaN], [-1], [100, 999], [100, 6500, 181]])
+      assert.equal(lightStatus(...invalid), 4);
     assert.equal(core.hashValidatePlan({ global: { hasSchemaVersion: true, schemaVersion: 2 }, objects: [] }).status, 2);
     assert.equal(core.hashValidatePlan({
       global: { hasSchemaVersion: true, schemaVersion: 1 },
@@ -3217,14 +3528,25 @@ export async function wasmContractMatrix() {
     assert.equal(core.filePolicy('normalizePath', { rel: 'a\\./b/../c.hash', allowUp: false }).normalized, 'a/c.hash');
     assert.equal(core.filePolicy('normalizePath', { rel: '../escape.hash', allowUp: false }).status, 2);
     assert.equal(core.filePolicy('normalizePath', { rel: 'sub/CON.hash', allowUp: true }).status, 3);
-    assert.equal(core.filePolicy('isModelExt', { filename: 'part.3MF?q=1' }).status, 0);
+    const suffixes = core.filePolicy('modelExtensions').extensions;
+    assert.deepEqual(suffixes, ['.hash','.stl','.obj','.gltf','.glb','.ply','.vtk','.3mf','.svg','.step','.stp','.dxf']);
+    for (const ext of suffixes) {
+      const filename = 'folder/part' + ext.toUpperCase() + '?q=1#top';
+      const parsed = core.filePolicy('isModelExt', {filename});
+      assert.equal(parsed.status, 0);
+      assert.equal(parsed.parser, ({'.glb':'gltf','.stp':'step'})[ext] ?? ext.slice(1));
+    }
     assert.equal(core.filePolicy('isModelExt', { filename: 'bad.exe' }).status, 5);
     const d1 = core.filePolicy('dependencyDigest', { pairs: [['b.hash', '2'], ['a.hash', '1']] }).digest;
     const d2 = core.filePolicy('dependencyDigest', { pairs: [['a.hash', '1'], ['b.hash', '2']] }).digest;
     assert.ok(d1 === d2 && d1.startsWith('dependencies:'));
     assert.equal(core.filePolicy('checkCycles', { nodeCount: 3, edges: [[0, 1], [1, 2], [2, 0]] }).status, 6);
     assert.equal(core.filePolicy('checkCycles', { nodeCount: 0x10000000, edges: [] }).status, 0);
-    assert.equal(core.filePolicy('checkCycles', { nodeCount: 0x10000000, edges: [[0, 1]] }).status, 1);
+    assert.equal(core.filePolicy('checkCycles', { nodeCount: 0x10000000, edges: [[0, 1]] }).status, 0);
+    const sparseEdges = [[0, 0xfffffffd], [0xfffffffd, 0xfffffffe]];
+    assert.equal(core.filePolicy('checkCycles', { nodeCount: 0xffffffff, edges: sparseEdges }).status, 0);
+    assert.equal(core.filePolicy('checkCycles', { nodeCount: 0xffffffff, edges: [...sparseEdges, [0xfffffffe, 0]] }).status, 6);
+    assert.equal(core.filePolicy('checkCycles', { nodeCount: 0xffffffff, edges: [[0, 0xffffffff]] }).status, 1);
     assert.equal(core.filePolicy('validateExport', { format: 'glb', hasIds: true, allowNonHashPartExport: false }).status, 1);
     assert.equal(core.filePolicy('validateExport', { format: 'hash', strictMaterials: true, materialWarningCount: 1 }).status, 11);
     const rd = core.filePolicy('validateExportRead', { totalBytes: 100, offset: 90, length: 50 });
@@ -3320,6 +3642,25 @@ export async function wasmContractMatrix() {
     const tp = core.pluginContract(4, { decl: tagMeta.meta, kind: 'force', targetCount: 1, enabled: true, add: true, changes: { Force: 50 }, existing: [] });
     assert.equal(tp.status, 0);
     assert.equal(tp.plan[0].action, 1);
+    {
+      const label='Температура 🔧', alternate='Δ̈';
+      const decl=core.pluginContract(1,{tag:{fields:{Force:10,Label:[label,alternate]}}}).meta;
+      const common={Force:10,Label:label}, special={Force:-0,Label:alternate};
+      const existing=[{targetIndex:1,kind:'force',params:special},{targetIndex:1,kind:'force',params:common},
+        {targetIndex:2,kind:'force',params:{}},{targetIndex:3,kind:'force'}];
+      const request={decl,kind:'force',targetCount:5,enabled:true,existing};
+      const rows=[common,special,common,common,common].map((params,targetIndex)=>({
+        targetIndex,action:[1,0,2,2,1][targetIndex],matchedTag:[-1,0,2,3,-1][targetIndex],params
+      }));
+      const output=core.pluginContract(4,H.values.encode(request));
+      equalBytes(output,H.values.encode({status:0,error:'',plan:rows}),'projected tag rows preserve exact bytes');
+      const removed=core.pluginContract(4,{...request,enabled:false});
+      assert.deepEqual(removed.plan.map(r=>r.action),[0,3,3,3,0]);
+      assert.ok(removed.plan.every(r=>r.params===null));
+      assert.equal(core.pluginContract(4,{...request,targetCount:1000001,uid:'a'.repeat(32)}).status,8);
+      for(const targetCount of [1.5,0xffffffff,0x100000000])
+        assert.equal(core.pluginContract(4,{...request,targetCount}).status,6);
+    }
     assert.equal(core.pluginContract(6, ['demo-kit/plugin.json']).status, 0);
     assert.notEqual(core.pluginContract(6, ['../bad/plugin.json']).status, 0);
     assert.equal(core.pluginContract(7, [{ id: 'demo-kit', name: 'Demo', icon: 'demo-kit/icon.svg' }]).status, 0);
@@ -3332,10 +3673,23 @@ export async function wasmContractMatrix() {
     assert.equal(rem.authoring.plugin.params.Target, 'b'.repeat(32));
     assert.equal(rem.authoring.instanceCloud[0].source, 'b'.repeat(32));
 
-    // 3. sceneControl: command validation, surface options, overlay rect, descriptor, 8 MiB job trim
-    assert.equal(core.sceneControl(0, { op: 'panel', action: 'inspect', hasId: false }).status, 0);
-    assert.notEqual(core.sceneControl(0, { op: 'surfaces', action: 'update', hasId: false }).status, 0);
-    assert.notEqual(core.sceneControl(0, { op: 'bogus', action: 'inspect', hasId: false }).status, 0);
+    // Commands validate before a panel or surface operation can reach the UI.
+    const control = await freshBrowserCore(), handle = control.editorSession();
+    for (const [name,action] of [['programs.panel','invalid'],['programs.surfaces','update'],['programs.surfaces','invalid']]) {
+      const rejected = control.editorSessionExec(handle,0,{name,args:{action}},H.values);
+      assert.equal(rejected.status,0);
+      assert.equal(rejected.code,'INVALID_ARGUMENT');
+      assert.equal(rejected.requests,undefined);
+    }
+    for (const op of ['panel','surfaces']) {
+      const cmd = control.editorSessionExec(handle,0,{name:'programs.'+op,args:{}},H.values);
+      assert.equal(cmd.status,1);
+      assert.equal(cmd.requests.length,1);
+      assert.equal(cmd.requests[0].kind,op==='panel'?25:26);
+      assert.ok(!Object.hasOwn(cmd.requests[0].params,'op'));
+      control.editorSessionExec(handle,2,{execId:cmd.execId},H.values);
+    }
+    // Surface layout and descriptor data are checked by the same contract as WebView2.
     const optsOk = core.sceneControl(1, { opts: { id: 'hud-1', anchor: 'center', width: 200, height: 100, background: '#202020' }, isPatch: false });
     assert.equal(optsOk.status, 0);
     assert.notEqual(core.sceneControl(1, { opts: { background: '#000;evil{}' }, isPatch: false }).status, 0);
@@ -3343,7 +3697,6 @@ export async function wasmContractMatrix() {
     assert.deepEqual(rect, { x: 311, y: 246, width: 200, height: 100 });
     assert.equal(core.sceneControl(3, { source: 0, context: 'main', start: 'ready' }).status, 0);
     assert.notEqual(core.sceneControl(3, { source: -1, context: 'main' }).status, 0);
-    assert.equal(core.sceneControl(4, { budget: 8 * 1024 * 1024, sizes: [4 * 1024 * 1024, 4 * 1024 * 1024, 3 * 1024 * 1024] }), 1);
     assert.notEqual(core.pluginContract(0, { manifest: { id: 'demo-kit' }, canonical: true }).status, 0);
     assert.notEqual(core.pluginContract(3, { key: 'a'.repeat(32), type: 1e30, value: [1] }).status, 0);
     assert.notEqual(core.pluginContract(4, { decl: tagMeta.meta, kind: 'force', targetCount: 1, enabled: true, existing: [{ targetIndex: -1, kind: 'force' }] }).status, 0);
@@ -3364,13 +3717,13 @@ export async function wasmContractMatrix() {
 
     // 5. Loader parity + malformed/null fuzz guards on all 4 U9a exports
     assert.equal(api.docSession(0, '   \u3000'), true);
-    assert.equal(api.sceneControl(4, { budget: 100, sizes: [60, 60] }), 1);
+    assert.equal(api.sceneControl(3, {source:0, context:'worker:a'}).status, 0);
     assert.equal(api.fieldDescriptorBatch(0, [{ minVal: 0, maxVal: 0, flags: 1, valueKind: 0 }])[0].availability, 'missing-owner');
     assert.equal(ex.frame_wasm_doc_session_v1(0, 0, 0), 0);
     assert.equal(ex.frame_wasm_doc_session_v1(99, 0, 0), 0);
     assert.equal(ex.frame_wasm_plugin_contract_v1(0, 0, 0), 0);
     assert.equal(ex.frame_wasm_plugin_contract_v1(99, 0, 0), 0);
-    assert.equal(ex.frame_wasm_scene_control_v1(0, 0, 0), 0);
+    assert.equal(ex.frame_wasm_scene_control_v1(3, 0, 0), 0);
     assert.equal(ex.frame_wasm_scene_control_v1(99, 0, 0), 0);
     assert.equal(ex.frame_wasm_field_descriptor_batch_v1(0, 0, 0), 0);
     assert.equal(ex.frame_wasm_field_descriptor_batch_v1(99, 0, 0), 0);
@@ -3380,26 +3733,24 @@ export async function wasmContractMatrix() {
   await check('U8a portable view shading, camera basis/framing/clips, Floating Origin, view.set, render & diagnostics ABI', async () => {
     const core = await loadActualBrowserFrameWasmCore(), ex = api.exports;
     const u8Exports = [
-      'frame_wasm_view_shading_v1',
+      'frame_wasm_shading_flags',
       'frame_wasm_view_camera_math_v1',
-      'frame_wasm_floating_origin_v1',
-      'frame_wasm_plan_view_set_v1',
+      'frame_wasm_needs_rebase',
+      'frame_wasm_view_tools','frame_wasm_open_view','frame_wasm_close_view',
       'frame_wasm_render_settings_v1',
       'frame_wasm_diagnostics_view_v1'
     ];
     for (const name of u8Exports) assert.equal(typeof ex[name], 'function', 'Missing U8a export ' + name);
 
-    // 1. Shading round-trips & flags
-    for (let h = 0; h < 9; h++) {
-      const saved = core.viewShading(2, h);
-      assert.equal(core.viewShading(3, saved), h);
+    // One metadata row per HASH ordinal, including renderer pipeline and transitions.
+    const pipelines=[1,0,2,0,3,0,1,2,3];
+    for(let h=0;h<pipelines.length;h++){
+      const info=core.viewShading(h);
+      assert.equal((info>>4)&3,pipelines[h]);
+      assert.equal((info>>8)&15,[6,1,7,3,8,5,6,7,8][h]);
+      assert.equal((info>>12)&15,[0,1,2,3,4,5,0,2,4][h]);
     }
-    assert.equal(core.viewShading(0, 0, 'solid-isoparms'), 4);
-    assert.equal(core.viewShading(0, 0, 'solid_isoparms'), 0xffffffff);
-    assert.equal(core.viewShading(1, 0, 'solid_isoparms'), 4);
-    const info = core.viewShading(4, 4);
-    assert.equal(info & 1, 1);
-    assert.equal((info >> 8) & 15, 8);
+    assert.equal(core.viewShading(9),0xffffffff);
 
     // 2. Basis, framing & clip planes
     const topBasis = core.viewCameraMath(0, [1, 0, Math.PI / 2, 0, 45]);
@@ -3409,44 +3760,94 @@ export async function wasmContractMatrix() {
     const clips = core.viewCameraMath(2, [0, 0, 0, 0, 0, 0, 3.19, 0, 0, 0, 0.001, 1, -1, -1, -1, 1, 1, 1, 0]);
     assert.ok(clips && clips[0] < 0.02 && clips[1] > 1.0);
 
-    // 3. Floating Origin 128 m rebase & reset
-    core.floatingOrigin(0);
-    assert.equal(core.floatingOrigin(1, [0, 0, 0, 100000, 0, 0, 0]).rebased, false);
-    assert.equal(core.floatingOrigin(1, [0, 0, 0, 200000, 0, 0, 1]).rebased, false);
-    const rb = core.floatingOrigin(1, [0, 0, 0, 12000000, 0, 0, 0]);
-    assert.equal(rb.rebased, true);
-    assert.equal(rb.origin[0], 12000000);
-    assert.equal(core.floatingOrigin(2, [0, 0, 0, 300000, 0, 0]).rebased, true);
-    const foState = core.floatingOrigin(3);
-    assert.equal(foState.radiusMm, 128000);
-    assert.equal(foState.rebases, 1);
-    assert.equal(foState.pathTracerRebases, 1);
-    core.floatingOrigin(0);
+    // The same decision is evaluated against independent host-owned origins.
+    const anchor=[12000000,0,0];
+    assert.equal(core.needsRebase([0,0,0],[128000,0,0]),false);
+    assert.equal(core.needsRebase([0,0,0],anchor,true),false);
+    assert.equal(core.needsRebase([0,0,0],anchor),true);
+    assert.equal(core.needsRebase(anchor,anchor),false);
+    assert.equal(core.needsRebase([0,0,0],[NaN,0,0]),false);
 
-    // 4. Atomic planViewSet
-    const vpOk = core.planViewSet({
-      presentMask: 64 | 128 | 256 | 512, ctxFlags: 0, currentIndex: 0, index: 0,
-      boolFlags: 2 | 4 | 8 | 16, openDetachedIndices: [], camera: []
-    });
-    assert.equal(vpOk.status, 0);
-    assert.equal(vpOk.finalSnap, true);
-    assert.equal(vpOk.finalQuantize, false);
-    assert.equal(vpOk.finalPivot, false);
-    const vpLock = core.planViewSet({
-      presentMask: 2048, ctxFlags: 2, currentIndex: 0, index: 0,
-      boolFlags: 32, openDetachedIndices: [], camera: []
-    });
-    assert.equal(vpLock.status, 4);
+    // A single live state read supplies both admission and publication.
+    // No model of the complete set of detached windows crosses this boundary.
+    {
+      const session=await freshBrowserCore(),h=session.editorSession(),values=H.values;
+      const guid='ef'.repeat(16),camera=[0,0,1,0,0,0,0,0,0,0,-5,5];
+      session.editorSessionHost(h,10,{sectionMask:4,entities:[{guid,name:'Target'}]},values);
+      const begin=args=>session.editorSessionExec(h,0,{name:'view.set',args},values);
+      const resume=(step,data)=>session.editorSessionExec(h,1,{
+        execId:step.execId,replies:step.requests.map(({slot,kind})=>({slot,kind,ok:true,data}))
+      },values);
+      const plan=(args,state={})=>{
+        const step=begin(args);
+        if(step.status!==1)return step;
+        assert.equal(step.requests.length,1);
+        const [read]=step.requests;
+        assert.equal(read.access,4);
+        assert.equal(read.params,args.index??-1);
+        return resume(step,{index:0,...state});
+      };
+      const apply=(args,state={})=>{
+        const step=plan(args,state);
+        assert.equal(step.status,1,step.message);
+        assert.equal(step.requests.length,1);
+        const [{params,access}]=step.requests;
+        assert.equal(access,0);
+        assert.equal(resume(step,{index:params.index??0}).ok,true);
+        return params;
+      };
+      assert.deepEqual(apply({snap:true,quantize:true,pivot:true,uv:true}),
+                       {snap:true,quantize:false,pivot:false,uv:true});
+      assert.deepEqual(apply({quantize:true},{snap:true}),{snap:false,quantize:true});
+      assert.deepEqual(apply({focus:'Target',mode:'edge',shading:'render-wire'}),
+                       {focus:guid,mode:'edge',shading:'render-wire'});
+      assert.equal(plan({focusSelection:true},{locked:true}).code,'INVALID_ARGUMENT');
+      assert.equal(plan({focusSelection:true,focus:guid}).code,'INVALID_ARGUMENT');
+      assert.equal(plan({focus:'not-found'}).code,'NOT_FOUND');
+      assert.equal(plan({camera},{locked:true}).code,'INVALID_ARGUMENT');
+      assert.equal(plan({index:4100}).code,'INVALID_ARGUMENT');
+      assert.deepEqual(apply({index:4100,camera},{open:true,locked:true}),
+                       {index:4100,camera,detached:4100});
+      assert.equal(plan({camera:Array(65).fill(1)}).ok,false);
+      assert.equal(plan({camera:[0,0,0,...camera.slice(3)]}).code,'INVALID_ARGUMENT');
+      assert.equal(apply({index:1,focusSelection:true},{locked:true}).index,1);
+      const tools=core.viewTools(0,15,15);
+      assert.equal(tools,9);
+      assert.equal(core.viewTools(tools,2,2),10);
+
+      const count=1025,phaseInput=new Float64Array(15+6*count);
+      phaseInput.set([1,0,0,0,0,0,64,1,0,0,0,0,0,count-1,count]);
+      for(let i=0;i<count;i++)phaseInput.set([i,1,32,0,0,0],15+i*6);
+      const phases=core.renderSettings(1,phaseInput,9+count);
+      assert.equal(phases.status,0);
+      assert.equal(phases.values.at(-1),3);
+      assert.notEqual(core.renderSettings(1,phaseInput,9+count-1).status,0);
+      phaseInput[14]=0xffffffff;
+      assert.notEqual(core.renderSettings(1,phaseInput,9+count).status,0);
+
+      const partCount=65537,part={cornerStart:0,cornerCount:1,normalCount:1,
+        renderIndices:Uint32Array.of(0),normalRecords:Uint32Array.of(0,0)};
+      const parts=Array.from({length:partCount},(_,cornerStart)=>({...part,cornerStart}));
+      const end=core.diagnosticsView('DNRM',{totalNormals:partCount,indices:new Uint32Array(partCount),
+        corners:[partCount-1],parts});
+      assert.equal(end.status,0);
+      assert.equal(end.samples[0].corner,partCount-1);
+      assert.equal(end.logicalVertexMismatches,0);
+    }
 
     // 5. Render settings, phase & export preflight
-    assert.equal(core.renderSettings(0, [1, NaN, 0, 1, 1, 1920, 1080, 45], 8).values[1], 64);
+    assert.equal(core.renderSettings(0, [NaN], 1).values[0], 64);
+    for (const n of [1, 0x80000001, 0xffffffff]) assert.equal(core.renderSettings(0, [n], 1).values[0], n);
     const phase = core.renderSettings(1, [1, 0, 0, 0, 0, 0, 64, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 32, 0, 0, 0], 10).values;
     assert.equal(phase[0], 3);
     assert.equal(phase[2], 0.5);
-    assert.equal(core.renderSettings(2, [1, 0, 0, 0, 5, 60, 1920, 1080, 4096, 64], 4).status, 1);
-    assert.equal(core.renderSettings(2, [1, 1, 0, 0, 5, 60, 1920, 1080, 4096, 64], 4).values[2], 6);
+    assert.equal(core.renderSettings(2, [1, 0, 0, 0, 5, 60, 1920, 1080, 4096], 3).status, 1);
+    assert.equal(core.renderSettings(2, [1, 1, 0, 0, 5, 60, 1920, 1080, 4096], 3).values[2], 6);
+    const large = core.renderSettings(2, [1, 1, 0, 1, 2 ** 32 + 10, 2 ** 32 + 11, 1920, 1080, 4096], 3);
+    assert.deepEqual(Array.from(large.values), [1, 2 ** 32 + 10, 2 ** 32 + 10]);
+    assert.match(core.renderSettings(2, [1, 1, 0, 0, 1, 1, 4097, 1080, 4096], 3).error, /resolution/);
 
-    // 6. Diagnostics (DNRM, DPIX) & ViewWindowRegistry (VWIN) + fuzz guards
+    // 6. Diagnostics (DNRM, DPIX) & window reservations + fuzz guards
     const nrm = core.diagnosticsView('DNRM', {
       totalNormals: 1, indices: new Uint32Array([0, 0, 0]), corners: [0],
       parts: [{ cornerStart: 0, cornerCount: 3, normalCount: 1,
@@ -3457,34 +3858,97 @@ export async function wasmContractMatrix() {
     assert.equal(nrm.samples.length, 1);
     const pix = core.diagnosticsView('DPIX', { rendered: false, linear: false, rgba: [[16, 16, 16, 255], [200, 10, 10, 255]] });
     assert.equal(pix.nonBackgroundPixels, 1);
-    core.diagnosticsView('VWIN', { action: 0, index: 0, flags: 0 });
-    const vwOpen = core.diagnosticsView('VWIN', { action: 1, index: 1, flags: 0 });
-    assert.equal(vwOpen.status, 0);
-    assert.equal(vwOpen.primary, 4);
-    assert.equal(vwOpen.slot, 1);
-    assert.equal(core.diagnosticsView('VWIN', { action: 3, index: 4, flags: 0 }).primary, 0);
+    const a=core.reserveView(1),b=core.reserveView(1),p=core.reserveView(0);
+    assert.equal(a.index,a.panes[1]);
+    assert.equal(p.index,p.panes[0]);
+    assert.deepEqual([a.slot,b.slot,p.slot],[0,1,0]);
+    assert.equal(new Set([...a.panes,...b.panes,...p.panes]).size,12);
+    assert.equal(core.releaseView(a.panes[2]),false);
+    assert.equal(core.releaseView(a.index),true);
+    assert.equal(core.releaseView(a.index),false);
+    assert.throws(()=>core.reserveView(4),/Invalid viewport reservation/);
+    const again=core.reserveView(1);
+    assert.deepEqual(again,a);
+    for(const v of [again,b,p])assert.equal(core.releaseView(v.index),true);
 
     // Loader parity + malformed/null bounds guards
-    assert.equal(api.viewShading(0, 0, 'render-isoparms'), 8);
+    assert.equal(api.viewShading(8) & 3, 3);
     assert.equal(ex.frame_wasm_view_camera_math_v1(0, 0, 0), 0);
-    assert.equal(ex.frame_wasm_floating_origin_v1(1, 0, 0) >>> 0, 0xffffffff);
-    assert.equal(ex.frame_wasm_plan_view_set_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_needs_rebase(0, 0, 0, Infinity, 1, 1, 0), 0);
+    assert.equal(typeof ex.frame_wasm_plan_view_set_v1,'undefined');
     assert.equal(ex.frame_wasm_render_settings_v1(0, 0, 0, 0, 0), 1);
     assert.equal(ex.frame_wasm_diagnostics_view_v1(0, 0), 0);
-    return { u8Exports: u8Exports.length, rebaseCount: foState.rebases };
+    return { u8Exports: u8Exports.length, pipelines, clips };
+  });
+
+  await check('Numeric transform commands validate before touching selection or GPU state', async () => {
+    const core = await freshBrowserCore(), h = core.editorSession(), values = H.values;
+    const guid = 'af'.repeat(16);
+    core.editorSessionHost(h, 10, {sectionMask:4, entities:[{guid,name:'Target'}]}, values);
+    const begin = args => core.editorSessionExec(h, 0, {
+      name: args.channel ? 'transform.set' : 'transform.apply', args
+    }, values);
+    const single = {channel:'position',axis:1,value:4};
+    for (const args of [{position:[1,2,3]}, single]) {
+      assert.equal(begin(args).code, 'NO_SELECTION');
+      assert.equal(begin({...args,ids:[guid,guid]}).code, 'INVALID_ARGUMENT');
+      for (const coordinates of [undefined, 'object']) {
+        const step = begin({...args,ids:[guid],...(coordinates ? {coordinates} : {})});
+        assert.equal(step.status, 1);
+        assert.equal(step.requests.length, 1);
+        const [{kind,params,access:publish}] = step.requests;
+        assert.equal(kind, args.channel ? 7 : 109);
+        assert.equal(publish, 1);
+        assert.equal(params.coordinates, coordinates || 'world');
+        assert.deepEqual(params.ids, [guid]);
+        core.editorSessionExec(h, 2, {execId:step.execId}, values);
+      }
+    }
+    assert.equal(begin({ids:[guid]}).code, 'INVALID_ARGUMENT');
+    assert.equal(begin({ids:[guid],size:[0,-1,3]}).code, 'INVALID_ARGUMENT');
+  });
+
+  await check('Suspended commands keep their own pending host requests, tickets and dirty slots', async () => {
+    const core = await freshBrowserCore(), h = core.editorSession(), values = H.values;
+    const begin = (name, args = {}) => core.editorSessionExec(h, 0, {name, args}, values);
+    const resume = (step, data) => core.editorSessionExec(h, 1, {
+      execId: step.execId, replies: step.requests.map(({slot, kind}) => ({slot, kind, ok: true, data})),
+    }, values);
+    core.editorSessionHost(h, 0, {document:{id:'d',epoch:'e',revision:0,ready:true},nowMs:1}, values);
+    const active = begin('scene.new');
+    assert.equal(active.status, 1);
+    assert.equal(active.requests.length, 1);
+    assert.equal(begin('docs.get').data.text, '');
+    const join = begin('collab.join', {name:'Author'});
+    assert.equal(join.data.participant.name, 'Author');
+    assert.equal(join.diff, null);
+    assert.equal(begin('scene.new').code, 'BUSY');
+    const busy = core.editorSessionBatch(h, 0, {commands:[{name:'scene.new',args:{}}]}, values);
+    assert.equal(busy.code, 'BUSY');
+    assert.deepEqual(busy.evicted, []);
+    const done = resume(active, {created:true});
+    assert.equal(done.ok, true);
+    assert.equal(done.data.created, true);
+    assert.ok(done.diff);
+    assert.throws(() => resume(active, {}), /no matching suspended execution/);
+    const cancel = begin('scene.new');
+    assert.equal(cancel.status, 1);
+    assert.notEqual(cancel.execId, active.execId);
+    assert.equal(core.editorSessionExec(h, 2, {execId: cancel.execId}, values).status, 2);
+    assert.equal(begin('app.describe').ok, true);
   });
 
   await check('U13a live WasmDocumentSession collab, app.describe, docs and authorData (U10a stateless ABI retired)', async () => {
-    const core = await loadActualBrowserFrameWasmCore(), ex = api.exports, values = H.values;
+    const core = await freshBrowserCore(), ex = api.exports, values = H.values;
     assert.equal(ex.frame_wasm_collab_v1, undefined, 'frame_wasm_collab_v1 must be retired');
     assert.equal(ex.frame_wasm_app_describe_v1, undefined, 'frame_wasm_app_describe_v1 must be retired');
     assert.equal(typeof ex.frame_wasm_doc_session_host_v1, 'function', 'Missing frame_wasm_doc_session_host_v1');
 
-    const h = core.editorSessionCreate();
+    const h = core.editorSession();
     assert.ok(h > 0);
-    try {
+    {
       // 1. Canonical app.describe via live WasmDocumentSession
-      const descRes = core.editorSessionDispatch(h, 'app.describe', {}, values);
+      const descRes = runDocumentCommand(core, h, 'app.describe', {}, values);
       assert.equal(descRes.ok, true);
       assert.equal(descRes.data.version, '1.3.0');
       assert.equal(descRes.data.units, 'millimetres; rotation degrees; screen CSS pixels');
@@ -3494,9 +3958,9 @@ export async function wasmContractMatrix() {
       const doc1 = { id: 'doc-1', epoch: 'ep-1', revision: 0, ready: true };
       const sync = (nowMs) => core.editorSessionHost(h, 0, { document: doc1, nowMs }, values);
       assert.equal(sync(1000).ok, true);
-      assert.equal(core.editorSessionDispatch(h, 'collab.join', { name: '\u3000', task: '', ttlSeconds: 1800 }, values).ok, false);
-      const jA = core.editorSessionDispatch(h, 'collab.join', { name: 'Alice', task: 'cad', ttlSeconds: 60 }, values);
-      const jB = core.editorSessionDispatch(h, 'collab.join', { name: 'Bob', task: 'uv', ttlSeconds: 60 }, values);
+      assert.equal(runDocumentCommand(core, h, 'collab.join', { name: '\u3000', task: '', ttlSeconds: 1800 }, values).ok, false);
+      const jA = runDocumentCommand(core, h, 'collab.join', { name: 'Alice', task: 'cad', ttlSeconds: 60 }, values);
+      const jB = runDocumentCommand(core, h, 'collab.join', { name: 'Bob', task: 'uv', ttlSeconds: 60 }, values);
       assert.equal(jA.ok, true);
       assert.equal(jB.ok, true);
       const sA = jA.data.participant.id, sB = jB.data.participant.id;
@@ -3504,17 +3968,17 @@ export async function wasmContractMatrix() {
       const rootGuid = '11111111111111111111111111111111', childGuid = '22222222222222222222222222222222';
       assert.equal(core.editorSessionHost(h, 1, { owners: [{ hash: rootGuid, parentHash: '' }, { hash: childGuid, parentHash: rootGuid }] }, values).ok, true);
       assert.equal(sync(1100).ok, true);
-      assert.equal(core.editorSessionDispatch(h, 'collab.claim', { session: sA, ids: ['missing', 'missing'] }, values).code, 'INVALID_ARGUMENT');
-      assert.equal(core.editorSessionDispatch(h, 'collab.claim', { session: sA, ids: ['missing'] }, values).code, 'NOT_FOUND');
-      const cA = core.editorSessionDispatch(h, 'collab.claim', { session: sA, ids: [rootGuid] }, values);
+      assert.equal(runDocumentCommand(core, h, 'collab.claim', { session: sA, ids: ['missing', 'missing'] }, values).code, 'INVALID_ARGUMENT');
+      assert.equal(runDocumentCommand(core, h, 'collab.claim', { session: sA, ids: ['missing'] }, values).code, 'NOT_FOUND');
+      const cA = runDocumentCommand(core, h, 'collab.claim', { session: sA, ids: [rootGuid] }, values);
       assert.equal(cA.ok, true);
       assert.equal(sync(1200).ok, true);
-      const cB = core.editorSessionDispatch(h, 'collab.claim', { session: sB, ids: [childGuid] }, values);
+      const cB = runDocumentCommand(core, h, 'collab.claim', { session: sB, ids: [childGuid] }, values);
       assert.equal(cB.ok, true);
       assert.equal(cB.data.overlaps.length, 1);
       assert.equal(cB.data.overlaps[0].id, cA.data.claim.id);
       assert.equal(sync(1300).ok, true);
-      assert.equal(core.editorSessionDispatch(h, 'collab.release', { session: sB, claim: cA.data.claim.id }, values).code, 'NOT_OWNER');
+      assert.equal(runDocumentCommand(core, h, 'collab.release', { session: sB, claim: cA.data.claim.id }, values).code, 'NOT_OWNER');
 
       const key1 = new Uint8Array([1, 2, 3, 4]);
       const key2 = new Uint8Array([5, 6, 7, 8]);
@@ -3523,7 +3987,7 @@ export async function wasmContractMatrix() {
       assert.equal(b1.ok, true);
       assert.equal(b1.kind, 0);
       // Verify fixed Pending receipt state while in flight!
-      const pend = core.editorSessionDispatch(h, 'collab.request', { session: sA, requestId: 'req1' }, values);
+      const pend = runDocumentCommand(core, h, 'collab.request', { session: sA, requestId: 'req1' }, values);
       assert.equal(pend.ok, true);
       assert.equal(pend.data.state, 'pending');
       assert.equal(sync(1500).ok, true);
@@ -3531,58 +3995,88 @@ export async function wasmContractMatrix() {
       assert.equal(reuse.ok, false);
       assert.equal(reuse.code, 'REQUEST_ID_REUSED');
       assert.equal(sync(1600).ok, true);
-      const f1 = core.editorSessionHost(h, 6, { sessionId: sA, requestId: 'req1', ok: true, payloadBytes: 3000000, hasPayload: true, payload: { a: 1 } }, values);
+      const f1 = core.editorSessionHost(h, 6, { sessionId: sA, requestId: 'req1', ok: true, hasPayload: true, payload: { a: "a".repeat(3000000) } }, values);
       assert.equal(f1.ok, true);
       assert.equal(f1.receipt.state, 'complete');
-      assert.deepEqual(f1.receipt.result, { a: 1 });
+      assert.equal(f1.receipt.result.a,"a".repeat(3000000));
       assert.equal(sync(1700).ok, true);
       core.editorSessionHost(h, 4, { sessionId: sA, requestId: 'req2', name: 'scene.create', keyBytes: key2 }, values);
       assert.equal(sync(1800).ok, true);
-      const f2 = core.editorSessionHost(h, 6, { sessionId: sA, requestId: 'req2', ok: true, payloadBytes: 2000000, hasPayload: true, payload: { b: 2 } }, values);
+      const f2 = core.editorSessionHost(h, 6, { sessionId: sA, requestId: 'req2', ok: true, hasPayload: true, payload: { b: "b".repeat(2000000) } }, values);
       assert.equal(f2.ok, true);
       assert.equal(sync(1900).ok, true);
-      const r1 = core.editorSessionDispatch(h, 'collab.request', { session: sA, requestId: 'req1' }, values);
+      const r1 = runDocumentCommand(core, h, 'collab.request', { session: sA, requestId: 'req1' }, values);
       assert.equal(r1.ok, true);
       assert.equal(r1.data.resultAvailable, false);
 
       // 3. Docs SyncDocLoad + surrogate split rejection
       const dl = core.editorSessionHost(h, 2, { text: 'Hello 😀\nWorld' }, values);
       assert.equal(dl.ok, true);
-      const splitRes = core.editorSessionDispatch(h, 'docs.replace', { start: 7, end: 8, expected: 'Hello 😀\nWorld'.slice(7, 8), text: 'x', version: dl.data.version }, values);
+      const splitRes = runDocumentCommand(core, h, 'docs.replace', { start: 7, end: 8, expected: 'Hello 😀\nWorld'.slice(7, 8), text: 'x', version: dl.data.version }, values);
       assert.equal(splitRes.ok, false);
       assert.match(splitRes.message, /surrogate/);
 
       // 4. Loader parity & malformed/null guards
-      const lh = api.editorSessionCreate();
+      const lh = api.editorSession();
       assert.ok(lh > 0);
-      assert.equal(api.editorSessionDispatch(lh, 'app.describe', {}, values).data.version, '1.3.0');
-      assert.equal(api.editorSessionDestroy(lh), true);
-      assert.equal(ex.frame_wasm_doc_session_host_v1(0, 0, 0, 0), 0);
+      assert.equal(runDocumentCommand(api, lh, 'app.describe', {}, values).data.version, '1.3.0');
+        assert.equal(ex.frame_wasm_doc_session_host_v1(0, 0, 0, 0), 0);
       assert.equal(ex.frame_wasm_doc_session_host_v1(h, 99, 0, 0), 0);
-    } finally {
-      core.editorSessionDestroy(h);
     }
     return { retiredExports: 2, liveSessionOps: 8 };
   });
 
   await check('U11 portable mesh.create, diagnostics.mesh DMSH, timeline transport and physics counts ABI', async () => {
     const core = await loadActualBrowserFrameWasmCore();
-    // 1. meshValidateCreate (reuses frame_wasm_mesh_edit_plan_v1 subOp=3)
-    const okCreate = core.meshValidateCreate({
-      vertices: [0, 0, 0, 10, 0, 0, 0, 10, 0],
-      indices: [0, 1, 2],
-      storage: 'texture',
-      creaseAngle: 30,
-      positionScale: 1
-    });
-    assert.equal(okCreate.status, 0);
-    assert.equal(okCreate.storage, 'texture');
-    assert.equal(okCreate.vertexCount, 3);
-    assert.equal(okCreate.triangleCount, 1);
-    assert.equal(okCreate.creaseAngle, 30);
-    assert.equal(core.meshValidateCreate({ vertices: [0, 0, 0, 1, 0, 0, 0, 1, 0], indices: [0, 1, 9] }).status, 2);
-    assert.equal(core.meshValidateCreate({ vertices: [0, 0, 0, 1, 0, 0, 0, 1, 0], indices: [0, 1, 2], storage: 'bogus' }).status, 2);
-    assert.equal(core.meshValidateCreate({ vertices: [0, 0, 0, 1, 0, 0, 0, 1, 0], indices: [0, 1, 2], creaseAngle: 200 }).status, 2);
+    // Exercise the same validated upload requests that reach WebGPU.
+    {
+      const host = await freshBrowserCore(), h = host.editorSession(), values = H.values;
+      const begin = (name, args) => host.editorSessionExec(h, 0, {name,args}, values);
+      const abort = step => host.editorSessionExec(h, 2, {execId:step.execId}, values);
+      const geometry = {vertices:[0,0,0,10,0,0,0,10,0],indices:[0,1,2]};
+      const checkUpload = (step, kind, expected) => {
+        assert.equal(step.status, 1, step.message);
+        const [{kind:actual,params,blob,access:publish}] = step.requests;
+        assert.equal(actual,kind);
+        assert.equal(publish,1);
+        assert.equal(params.vertexCount,3);
+        assert.equal(params.indexCount,3);
+        assert.deepEqual([...new Float32Array(blob.buffer,blob.byteOffset,9)],geometry.vertices);
+        assert.deepEqual([...new Uint32Array(blob.buffer,blob.byteOffset+36,3)],geometry.indices);
+        assert.equal(blob.byteLength,expected);
+        abort(step);
+        return params;
+      };
+      const ok = checkUpload(begin('mesh.create',{...geometry,storage:'texture',creaseAngle:30}),140,48);
+      assert.equal(ok.storage,'texture');
+      assert.equal(ok.creaseAngle,30);
+      for (const bad of [{indices:[0,1,9]},{storage:'bogus'},{creaseAngle:200}])
+        assert.equal(begin('mesh.create',{...geometry,...bad}).code,'INVALID_ARGUMENT');
+      const id = 'c7'.repeat(16), kind = host.creationCatalog().sessionKinds.get('mesh');
+      const target = flags => {
+        host.editorSessionMeshMeta(h,0,[{meshIndex:0,vertexCount:3,triCount:1,flags}]);
+        host.editorSessionHost(h,10,{sectionMask:4,entities:[{guid:id,kind,name:'Target',meshIndex:0}]},values);
+      };
+      const replace = extra => begin('mesh.replace',{...geometry,id,...extra});
+      target(1<<11);
+      assert.equal(replace().code,'UNSUPPORTED');
+      target(1<<12);
+      assert.match(replace().message,/sourceFaces/);
+      target(2);
+      assert.match(replace().message,/UVs/);
+      const req = {sourceFaces:[0],uv:[0,0,1,0,0,1]};
+      const packed = checkUpload(replace(req),92,76);
+      assert.equal(packed.sourceFaceCount,1);
+      assert.equal(packed.uvFloatCount,6);
+
+      for(const frames of [undefined,1025]){
+        const step=begin('diagnostics.frame',frames?{frames}:{});
+        assert.equal(step.status,1);
+        assert.equal(step.requests[0].params.frames,frames??3);
+        assert.equal(step.requests[0].access,0);
+        abort(step);
+      }
+    }
 
     // 2. diagnosticsView('DMSH') (reuses frame_wasm_diagnostics_view_v1)
     const cubeVerts = new Float32Array([
@@ -3620,7 +4114,9 @@ export async function wasmContractMatrix() {
     assert.equal((st12[5] & 2), 2);
 
     // 4. physicsPlan('counts') (reuses frame_wasm_physics_plan_v1 op=4)
+    const inverseMass = new Float64Array(4);
     const pc = core.physicsPlan('counts', {
+      inverseMass,
       config: { version: 1, enabled: true, defaultMass: 0, gravity: [0, -9810, 0], damping: 0.04, stiffness: 0.9, bendStiffness: 0.25, followStiffness: 0, substeps: 4, groundY: null, colliders: [], masses: { v1: 1.5, v2: 0.25 } },
       cageVertIds: ['v0', 'v1', 'v2', 'v3']
     });
@@ -3628,87 +4124,83 @@ export async function wasmContractMatrix() {
     assert.equal(pc.vertexCount, 4);
     assert.equal(pc.dynamicVertices, 2);
     assert.equal(pc.pinnedVertices, 2);
+    assert.deepEqual(Array.from(inverseMass), [0, 1/1.5, 4, 0]);
+    core.physicsPlan('counts', {inverseMass,cageVertIds:['v1','v2','v3','v0']});
+    assert.deepEqual(Array.from(inverseMass), [0,0,0,0]);
     return { signedVolume: dm.signedVolume, dynamicVertices: pc.dynamicVertices };
   });
 
   await check('U12a live WASM FrameWasmDocument (SceneStore + CommandBus + zero-JSON FrameValue dispatch)', async () => {
-    const core = await loadActualBrowserFrameWasmCore();
+    const core = await freshBrowserCore();
     const values = H.values;
 
     const defH = core.editorSession();
     assert.ok(defH > 0);
     assert.equal(core.editorSession(), defH);
-    assert.equal(core.editorSessionDestroy(defH), true);
-    assert.ok(core.editorSession() > 0);
-    assert.equal(core.editorSessionDestroy(core.editorSession()), true);
+    for (const retired of ['create','reset','destroy','dispatch'])
+      assert.equal(api.exports['frame_wasm_doc_session_'+retired+'_v1'], undefined);
 
-    const h = core.editorSessionCreate();
+    const h = core.editorSession();
     assert.ok(h > 0);
-    try {
-      const desc = core.editorSessionDispatch(h, 'app.describe', {}, values);
+    {
+      const desc = runDocumentCommand(core, h, 'app.describe', {}, values);
       assert.equal(desc.ok, true);
       assert.ok(desc.data.toolCount >= 35);
       assert.equal(desc.data.units, 'millimetres; rotation degrees; screen CSS pixels');
 
       // scene.catalogue (strict FrameValue decode catches duplicate keys!)
-      const boltCat = core.editorSessionDispatch(h, 'scene.catalogue', { type: 'bolt', params: { type: 'DIN 912', size: 'M3' } }, values);
+      const boltCat = runDocumentCommand(core, h, 'scene.catalogue', { type: 'bolt', params: { type: 'DIN 912', size: 'M3' } }, values);
       assert.equal(boltCat.ok, true);
       assert.equal(boltCat.data.type, 'bolt');
       assert.equal(boltCat.data.size, 'M3');
       assert.ok(Array.isArray(boltCat.data.choices.size) && boltCat.data.choices.size.includes('M3'));
       assert.ok(Array.isArray(boltCat.data.choices.length) && boltCat.data.choices.length.length > 0);
-      const badCat = core.editorSessionDispatch(h, 'scene.catalogue', { type: 'unknown_u12a_type' }, values);
+      const badCat = runDocumentCommand(core, h, 'scene.catalogue', { type: 'unknown_u12a_type' }, values);
       assert.equal(badCat.ok, false);
 
       // docs.* lifecycle on live WASM SceneStore::documentation()
-      const d0 = core.editorSessionDispatch(h, 'docs.get', {}, values);
+      const d0 = runDocumentCommand(core, h, 'docs.get', {}, values);
       assert.equal(d0.ok, true);
       assert.equal(d0.data.text, '');
-      const d1 = core.editorSessionDispatch(h, 'docs.create', { text: 'Live WASM SceneStore doc', version: d0.data.version }, values);
+      const d1 = runDocumentCommand(core, h, 'docs.create', { text: 'Live WASM SceneStore doc', version: d0.data.version }, values);
       assert.equal(d1.ok, true);
       assert.equal(d1.data.text, 'Live WASM SceneStore doc');
-      const dSearch = core.editorSessionDispatch(h, 'docs.search', { query: 'SceneStore' }, values);
+      const dSearch = runDocumentCommand(core, h, 'docs.search', { query: 'SceneStore' }, values);
       assert.equal(dSearch.ok, true);
       assert.equal(dSearch.data.matches.length, 1);
       assert.equal(dSearch.data.matches[0].start, 10);
-      const dStale = core.editorSessionDispatch(h, 'docs.update', { text: 'stale', version: d0.data.version }, values);
+      const dStale = runDocumentCommand(core, h, 'docs.update', { text: 'stale', version: d0.data.version }, values);
       assert.equal(dStale.ok, false);
       assert.equal(dStale.code, 'CONFLICT');
 
       // collab.* on live WASM FrameAiSessionState
-      const cj = core.editorSessionDispatch(h, 'collab.join', { name: 'U12aWasm', task: 'verify' }, values);
+      const cj = runDocumentCommand(core, h, 'collab.join', { name: 'U12aWasm', task: 'verify' }, values);
       assert.equal(cj.ok, true);
       const sid = cj.data.participant.id;
-      const cm = core.editorSessionDispatch(h, 'collab.message', { session: sid, text: 'hello live bus' }, values);
+      const cm = runDocumentCommand(core, h, 'collab.message', { session: sid, text: 'hello live bus' }, values);
       assert.equal(cm.ok, true);
-      const ce = core.editorSessionDispatch(h, 'collab.events', { session: sid, after: 0 }, values);
+      const ce = runDocumentCommand(core, h, 'collab.events', { session: sid, after: 0 }, values);
       assert.equal(ce.ok, true);
       assert.ok(ce.data.events.some(e => e.type === 'message' && e.text === 'hello live bus'));
 
       // authorData.* on live WASM SceneStore::authorData()
-      const a0 = core.editorSessionDispatch(h, 'authorData.get', { owner: 'scene' }, values);
+      const a0 = runDocumentCommand(core, h, 'authorData.get', { owner: 'scene' }, values);
       assert.equal(a0.ok, true);
       assert.equal(a0.data.data.revision, 0);
 
       // api.batch on live WASM CommandBus
-      const bat = core.editorSessionDispatch(h, 'api.batch', {
-        commands: [
-          { name: 'docs.get', args: {} },
-          { name: 'scene.catalogue', args: { type: 'cube' } }
-        ]
-      }, values);
+      const bat = core.editorSessionBatch(h, 0, {commands:[
+        { name: 'docs.get', args: {} },
+        { name: 'scene.catalogue', args: { type: 'cube' } }
+      ]}, values);
       assert.equal(bat.ok, true);
-      assert.equal(bat.data.results.length, 2);
-      assert.equal(bat.data.results[1].result.type, 'cube');
-
-      // reset clears live WASM SceneStore
-      assert.equal(core.editorSessionReset(h), true);
-      const dAfterReset = core.editorSessionDispatch(h, 'docs.get', {}, values);
-      assert.equal(dAfterReset.ok, true);
-      assert.equal(dAfterReset.data.text, '');
-    } finally {
-      assert.equal(core.editorSessionDestroy(h), true);
-      assert.equal(core.editorSessionDestroy(h), false);
+      assert.equal(bat.receipt.results.length, 2);
+      assert.equal(bat.receipt.results[1].result.type, 'cube');
+      const next = await freshBrowserCore();
+      const pristine = runDocumentCommand(next, next.editorSession(), 'docs.get', {}, values);
+      assert.equal(pristine.ok, true);
+      assert.equal(pristine.data.text, '');
+      assert.notEqual(runDocumentCommand(core, h, 'docs.get', {}, values).data.text, '');
     }
     return { liveCommandBusVerified: true };
   });

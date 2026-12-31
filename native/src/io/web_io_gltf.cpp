@@ -1,4 +1,6 @@
+#include "io/field_reader.hpp"
 #include "io/web_io.hpp"
+#include "io/uri.hpp"
 #include "geometry/position_index.hpp"
 #include "core/base64.hpp"
 #include "core/protocol_json.hpp"
@@ -20,32 +22,6 @@
 namespace frame::io {
 
 namespace {
-
-inline u32 readU32LE(const u8* p) {
-    u32 v = 0;
-    std::memcpy(&v, p, 4);
-    return v;
-}
-inline i8 readI8(const u8* p) {
-    i8 v = 0;
-    std::memcpy(&v, p, 1);
-    return v;
-}
-inline i16 readI16LE(const u8* p) {
-    i16 v = 0;
-    std::memcpy(&v, p, 2);
-    return v;
-}
-inline u16 readU16LE(const u8* p) {
-    u16 v = 0;
-    std::memcpy(&v, p, 2);
-    return v;
-}
-inline f32 readF32LE(const u8* p) {
-    f32 v = 0.0f;
-    std::memcpy(&v, p, 4);
-    return v;
-}
 
 inline f64 clamp01(f64 v) {
     if (!std::isfinite(v)) return 0.0;
@@ -103,26 +79,7 @@ bool decodeDataUri(std::string_view uri, std::vector<u8>& out) {
         if (tail == ";base64") isBase64 = true;
     }
     if (isBase64) return decodeBase64Any(body, out);
-    // Percent-encoded data URI
-    auto hex = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
-    };
-    out.reserve(body.size());
-    for (size_t i = 0; i < body.size(); ++i) {
-        if (body[i] == '%' && i + 2 < body.size()) {
-            const int hi = hex(body[i + 1]), lo = hex(body[i + 2]);
-            if (hi >= 0 && lo >= 0) {
-                out.push_back(static_cast<u8>((hi << 4) | lo));
-                i += 2;
-                continue;
-            }
-        }
-        out.push_back(static_cast<u8>(body[i]));
-    }
-    return true;
+    return decodeUriComponent(body, out);
 }
 
 bool isSupportedImageMime(std::string_view mime) {
@@ -189,12 +146,12 @@ u32 typeDims(std::string_view t) {
 f64 readCompVal(const u8* p, const CompSpec& c, bool normalized) {
     f64 x = 0.0;
     switch (c.code) {
-    case 5120: x = static_cast<f64>(readI8(p)); break;
+    case 5120: x = static_cast<f64>(loadField<i8>(p)); break;
     case 5121: x = static_cast<f64>(p[0]); break;
-    case 5122: x = static_cast<f64>(readI16LE(p)); break;
-    case 5123: x = static_cast<f64>(readU16LE(p)); break;
-    case 5125: x = static_cast<f64>(readU32LE(p)); break;
-    case 5126: x = static_cast<f64>(readF32LE(p)); break;
+    case 5122: x = static_cast<f64>(loadField<i16>(p)); break;
+    case 5123: x = static_cast<f64>(loadField<u16>(p)); break;
+    case 5125: x = static_cast<f64>(loadField<u32>(p)); break;
+    case 5126: x = static_cast<f64>(loadField<f32>(p)); break;
     default: break;
     }
     return normalized ? std::max(-1.0, x / c.normDiv) : x;
@@ -301,7 +258,7 @@ bool readFiniteArray(const FrameValue* v, size_t n, f64* dst) {
 
 } // namespace
 
-bool GltfDocument::read(std::span<const u8> primaryBytes, bool strict, std::string* error) {
+bool GltfDocument::read(std::span<const u8> primaryBytes, std::string* error) {
     *this = {};
     if (error) error->clear();
     auto fail = [&](const char* msg) {
@@ -318,38 +275,35 @@ bool GltfDocument::read(std::span<const u8> primaryBytes, bool strict, std::stri
 
     std::string_view jsonText;
 
-    if (primaryBytes.size() >= 12 && readU32LE(primaryBytes.data()) == 0x46546C67u) {
-        const u32 version = readU32LE(primaryBytes.data() + 4);
-        const u32 total = readU32LE(primaryBytes.data() + 8);
+    if (primaryBytes.size() >= 12 && loadField<u32>(primaryBytes.data()) == 0x46546C67u) {
+        const u32 version = loadField<u32>(primaryBytes.data() + 4);
+        const u32 total = loadField<u32>(primaryBytes.data() + 8);
         const size_t limit = total;
-        if (version != 2u || total < 12u || total > primaryBytes.size()) return fail("Invalid GLB header");
-        if (strict && (total != primaryBytes.size() || total < 20u)) return fail("Invalid GLB header");
+        if (version != 2u || total != primaryBytes.size() || total < 20u) return fail("Invalid GLB header");
         size_t at = 12;
         while (limit - at >= 8u) {
-            const u32 n = readU32LE(primaryBytes.data() + at);
-            const u32 kind = readU32LE(primaryBytes.data() + at + 4);
+            const u32 n = loadField<u32>(primaryBytes.data() + at);
+            const u32 kind = loadField<u32>(primaryBytes.data() + at + 4);
             at += 8;
             if (n > limit - at) return fail("Invalid GLB chunk");
-            if (strict && (n & 3u) != 0u) return fail("Truncated GLB chunk");
+            if ((n & 3u) != 0u) return fail("Truncated GLB chunk");
             if (kind == 0x4E4F534Au) {
-                if (strict && (!jsonText.empty() || at != 20u)) return fail("Invalid GLB JSON chunk");
-                if (jsonText.empty()) jsonText = stripJsonSpan(primaryBytes.subspan(at, n));
+                if (!jsonText.empty() || at != 20u) return fail("Invalid GLB JSON chunk");
+                jsonText = stripJsonSpan(primaryBytes.subspan(at, n));
             } else if (kind == 0x004E4942u) {
-                if (strict && (hasBin || jsonText.empty())) return fail("Invalid GLB BIN chunk order");
-                if (!hasBin) {
-                    binChunk = primaryBytes.subspan(at, n);
-                    hasBin = true;
-                }
+                if (hasBin || jsonText.empty()) return fail("Invalid GLB BIN chunk order");
+                binChunk = primaryBytes.subspan(at, n);
+                hasBin = true;
             }
             at += n;
         }
-        if (strict && at != limit) return fail("Truncated GLB chunk header");
+        if (at != limit) return fail("Truncated GLB chunk header");
         if (jsonText.empty()) return fail("GLB missing JSON chunk");
     } else {
         jsonText = stripJsonSpan(primaryBytes);
     }
 
-    if (!protocol::JsonParser(jsonText, !strict).parse(doc, nullptr, !strict) || !doc.isObject()) return fail("Failed to parse glTF JSON");
+    if (!protocol::JsonParser(jsonText, true).parse(doc, nullptr, true) || !doc.isObject()) return fail("Failed to parse glTF JSON");
     return true;
 }
 
@@ -377,7 +331,7 @@ bool decodeGltfWeb(std::span<const u8> primaryBytes,
                    std::string* outError,
                    const GltfDecodeOptions& options) {
     GltfDocument input;
-    if (!input.read(primaryBytes, options.strictValidation, outError)) {
+    if (!input.read(primaryBytes, outError)) {
         out = {};
         return false;
     }
@@ -400,12 +354,9 @@ bool GltfDocument::decode(std::span<const GltfExternalResource> externalResource
         return fail("Expected glTF 2.0");
     }
 
-    if (options.strictValidation) {
-        for (const char* key : {"buffers", "bufferViews", "accessors", "nodes", "meshes", "materials", "textures", "images", "skins", "animations", "scenes", "extensionsRequired"}) {
-            if (const FrameValue* v = doc.findKey(key); v && !v->isArray()) {
-                return fail(std::string("glTF ") + key + " must be an array");
-            }
-        }
+    for (const char* key : {"buffers", "bufferViews", "accessors", "nodes", "meshes", "materials", "textures", "images", "skins", "animations", "scenes", "extensionsRequired"}) {
+        if (const FrameValue* v = doc.findKey(key); v && !v->isArray())
+            return fail(std::string("glTF ") + key + " must be an array");
     }
 
     // Required extensions check
@@ -413,7 +364,6 @@ bool GltfDocument::decode(std::span<const GltfExternalResource> externalResource
         for (const auto& e : req->arrayVal) {
             if (e.isString() && !isSupportedExtension(e.strVal)) {
                 out.report.unsupportedExtensions.push_back(e.strVal);
-                if (options.strictExtensions) return fail("Unsupported required glTF extension: " + e.strVal);
             }
         }
     }
@@ -437,7 +387,7 @@ bool GltfDocument::decode(std::span<const GltfExternalResource> externalResource
         return options.externalResource && options.externalResource(uri, outSpan);
     };
 
-    ExpansionBudget storage{ExpansionBudget::available(UINT64_MAX)};
+    ExpansionBudget storage;
 
     // Buffers
     struct ResolvedBuffer {
@@ -464,18 +414,17 @@ bool GltfDocument::decode(std::span<const GltfExternalResource> externalResource
                 ok = true;
             }
             if (!ok || !hasValidLen) {
-                if (options.strictValidation) return fail("Invalid or missing glTF buffer");
                 const std::string label = (uriVal && uriVal->isString()) ? uriVal->strVal : ("buffer:" + std::to_string(i));
                 out.report.missingBuffers.push_back(label);
                 continue;
             }
-            if (options.strictValidation && static_cast<u64>(byteLen) > data.size()) {
+            if (static_cast<u64>(byteLen) > data.size()) {
                 return fail("Invalid or truncated glTF buffer");
             }
             buffers[i].valid = true;
-            buffers[i].view = static_cast<u64>(byteLen) < data.size() ? data.first(static_cast<size_t>(byteLen)) : data;
+            buffers[i].view = data.first(static_cast<size_t>(byteLen));
         }
-    } else if (options.strictValidation && hasBin && !binChunk.empty()) {
+    } else if (hasBin && !binChunk.empty()) {
         return fail("GLB BIN chunk has no buffer declaration");
     }
 
@@ -599,27 +548,14 @@ bool GltfDocument::decode(std::span<const GltfExternalResource> externalResource
                 return false;
             }
             dst.sparse.reserve(static_cast<size_t>(sCount));
-            bool ordered = true;
             for (size_t i = 0; i < static_cast<size_t>(sCount); ++i) {
                 const auto* ip = iSlice.data.data() + static_cast<size_t>(ioff) + i * ic.bytes;
                 const u32 index = static_cast<u32>(readCompVal(ip, ic, false));
-                if (index >= dst.count) {
-                    if (options.strictValidation) { err = "Invalid sparse glTF index"; return false; }
-                    continue;
+                if (index >= dst.count || (!dst.sparse.empty() && index <= dst.sparse.back().index)) {
+                    err = "Invalid sparse glTF index";
+                    return false;
                 }
-                if (!dst.sparse.empty() && index <= dst.sparse.back().index) ordered = false;
                 dst.sparse.push_back({index, vSlice.data.data() + static_cast<size_t>(voff) + i * size * c.bytes});
-            }
-            if (!ordered) {
-                if (options.strictValidation) { err = "Unordered sparse glTF indices"; return false; }
-                // Tolerant imports keep the last supplied value of each repeated index.
-                auto& rows = dst.sparse;
-                std::sort(rows.begin(), rows.end(), [](auto a, auto b) {
-                    return a.index != b.index ? a.index < b.index : a.data > b.data;
-                });
-                rows.erase(std::unique(rows.begin(), rows.end(), [](auto a, auto b) {
-                    return a.index == b.index;
-                }), rows.end());
             }
         }
 
@@ -1030,12 +966,36 @@ bool GltfDocument::decode(std::span<const GltfExternalResource> externalResource
                                                    material->aoImage >= 0);
             if (hasTex && (matHasAnyTex || frameExport)) hasUV = true;
 
-            // All missing POSITION rows weld to the same zero vertex. Insert it at
-            // its first source index so first-wins skin and morph data keep their order.
+            // A POSITION accessor may intentionally leave its base uninitialized.
+            // Keep just the rows referenced by explicit topology. Such vertices
+            // can carry different morph deltas or skin weights at the same origin.
+            std::vector<u32> logical;
+            if (!p.base && p.sparse.empty() && idxArr.base) {
+                if (idxArr.count > logical.max_size() || idxArr.count > storage.remaining / sizeof(u32)) {
+                    meshOverflow = true;
+                    return -1;
+                }
+                logical.reserve(idxArr.count);
+                for (size_t i = 0; i < idxArr.count; ++i) {
+                    const double index = idxArr.index(i);
+                    if (index >= 0 && index < count && std::trunc(index) == index)
+                        logical.push_back(static_cast<u32>(index));
+                }
+                std::sort(logical.begin(), logical.end());
+                logical.erase(std::unique(logical.begin(), logical.end()), logical.end());
+                if (logical.size() > (gm.positions.max_size() - gm.positions.size()) / 3 ||
+                    logical.size() > UINT32_MAX - gm.positions.size() / 3 ||
+                    !storage.take(u64(logical.size()) * 3 * sizeof(f32))) {
+                    meshOverflow = true;
+                    return -1;
+                }
+            }
+            // Missing rows of a sparse POSITION share the first zero vertex.
             size_t zero = 0;
             while (!p.base && zero < p.sparse.size() && p.sparse[zero].index == zero) ++zero;
-            const size_t rows = p.base ? count : p.sparse.size() + (p.sparse.size() < count);
+            const size_t rows = !logical.empty() ? logical.size() : p.base ? count : p.sparse.size() + (p.sparse.size() < count);
             auto sourceIndex = [&](size_t slot) -> size_t {
+                if (!logical.empty()) return logical[slot];
                 if (p.base || slot <= zero) return slot;
                 return p.sparse[slot - 1].index;
             };
@@ -1046,6 +1006,7 @@ bool GltfDocument::decode(std::span<const GltfExternalResource> externalResource
             }
             remap.assign(rows, UINT32_MAX);
             auto vertex = [&](size_t index) {
+                if (!logical.empty()) return remap[std::lower_bound(logical.begin(), logical.end(), index) - logical.begin()];
                 if (p.base || index <= zero) return remap[index];
                 const auto i = p.lower(index);
                 return remap[i < p.sparse.size() && p.sparse[i].index == index ? i + 1 : zero];
@@ -1059,7 +1020,8 @@ bool GltfDocument::decode(std::span<const GltfExternalResource> externalResource
                 const f32 z = static_cast<f32>(xyz[2] * options.units);
                 if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) continue;
                 const size_t oldCount = gm.positions.size() / 3u;
-                const u32 row = weld.insert({x, y, z}, gm.positions);
+                const u32 row = logical.empty() ? weld.insert({x, y, z}, gm.positions) : static_cast<u32>(oldCount);
+                if (!logical.empty()) gm.positions.insert(gm.positions.end(), {x, y, z});
                 if (row == kInvalidU32) { meshOverflow = true; return -1; }
                 if (row == oldCount) {
                     if (primSkin) {
@@ -1204,49 +1166,67 @@ bool GltfDocument::decode(std::span<const GltfExternalResource> externalResource
         i64 id = -1;
         return safeInt(&v, id) && id >= 0 && static_cast<u64>(id) < nodeCount ? static_cast<i32>(id) : -1;
     };
+    std::vector<i32> nodeParents;
+    std::vector<u8> state;
+    if (!storage.reserve(nodeParents, nodeCount) || !storage.reserve(state, nodeCount))
+        return fail("Insufficient storage for glTF hierarchy");
+    nodeParents.assign(nodeCount, -1);
+    state.assign(nodeCount, 0);
+    for (size_t i = 0; i < nodeCount; ++i) {
+        const auto& node = nodesVal->arrayVal[i];
+        if (!node.isObject()) return fail("Invalid glTF node");
+        const auto* list = node.findKey("children");
+        if (!list) continue;
+        if (!list->isArray()) return fail("Invalid glTF children");
+        for (const auto& child : list->arrayVal) {
+            const i32 id = nodeRef(child);
+            if (id < 0 || nodeParents[id] >= 0) return fail("Invalid glTF child reference");
+            nodeParents[id] = static_cast<i32>(i);
+        }
+    }
+    // glTF nodes form a forest. Check all components, including disconnected
+    // cycles, using the same parent list needed by the skeleton importer.
+    for (i32 i = 0; i < static_cast<i32>(nodeCount); ++i) {
+        if (state[i]) continue;
+        i32 node = i;
+        for (; node >= 0 && !state[node]; node = nodeParents[node]) state[node] = 1;
+        if (node >= 0 && state[node] == 1) return fail("Cyclic glTF node hierarchy");
+        for (node = i; node >= 0 && state[node] == 1; node = nodeParents[node]) state[node] = 2;
+    }
     struct NodeTask { i32 id; i32 parentObjIdx; };
     std::vector<NodeTask> stack;
     auto pushNodes = [&](const FrameValue* list, i32 parent) {
-        if (!list || !list->isArray()) return false;
+        if (!list) return true;
+        if (!list->isArray()) return false;
         for (size_t i = list->arrayVal.size(); i-- > 0;) {
-            if (const i32 id = nodeRef(list->arrayVal[i]); id >= 0) stack.push_back({id, parent});
+            const i32 id = nodeRef(list->arrayVal[i]);
+            if (id < 0) return false;
+            stack.push_back({id, parent});
         }
         return true;
     };
-    bool hasSceneRoots = false;
-    if (const auto* scenes = doc.findKey("scenes"); scenes && scenes->isArray()) {
+    const auto* scenes = doc.findKey("scenes");
+    if (scenes && !scenes->arrayVal.empty()) {
         i64 id = 0;
-        safeInt(doc.findKey("scene"), id);
-        if (id >= 0 && static_cast<u64>(id) < scenes->arrayVal.size())
-            hasSceneRoots = pushNodes(scenes->arrayVal[static_cast<size_t>(id)].findKey("nodes"), -1);
+        if ((doc.findKey("scene") && !safeInt(doc.findKey("scene"), id)) ||
+            id < 0 || static_cast<u64>(id) >= scenes->arrayVal.size())
+            return fail("Invalid glTF scene index");
+        const auto& scene = scenes->arrayVal[static_cast<size_t>(id)];
+        if (!scene.isObject() || !pushNodes(scene.findKey("nodes"), -1)) return fail("Invalid glTF scene roots");
+    } else {
+        for (size_t i = nodeCount; i-- > 0;)
+            if (nodeParents[i] < 0) stack.push_back({static_cast<i32>(i), -1});
     }
-    std::vector<i32> nodeParents;
-    if (!hasSceneRoots || hasSkins || hasAnims) {
-        nodeParents.assign(nodeCount, -1);
-        for (size_t i = 0; i < nodeCount; ++i) {
-            const auto* list = nodesVal->arrayVal[i].findKey("children");
-            if (list && list->isArray()) {
-                for (const auto& v : list->arrayVal)
-                    if (const i32 id = nodeRef(v); id >= 0) nodeParents[static_cast<size_t>(id)] = static_cast<i32>(i);
-            }
-        }
-        if (!hasSceneRoots) {
-            for (size_t i = nodeCount; i-- > 0;)
-                if (nodeParents[i] < 0) stack.push_back({static_cast<i32>(i), -1});
-        }
-    }
-    std::vector<u8> seenNode(nodeCount, 0u);
     while (!stack.empty()) {
         const NodeTask task = stack.back();
         stack.pop_back();
         const i32 id = task.id;
         const i32 parentObjIdx = task.parentObjIdx;
-        if (seenNode[static_cast<size_t>(id)]) continue;
+        if (!state[id]) continue;
         if (out.objects.size() >= INT32_MAX || !storage.take(sizeof(GltfWebObject)))
             return fail("Insufficient storage for glTF objects");
-        seenNode[static_cast<size_t>(id)] = 1u;
+        state[id] = 0;
         const FrameValue& n = nodesVal->arrayVal[static_cast<size_t>(id)];
-        if (!n.isObject()) continue;
         if (n.findKey("skin") && std::find(out.report.ignoredFeatures.begin(), out.report.ignoredFeatures.end(), "skin") == out.report.ignoredFeatures.end()) {
             out.report.ignoredFeatures.push_back("skin");
         }
@@ -1348,7 +1328,7 @@ bool GltfDocument::decode(std::span<const GltfExternalResource> externalResource
             out.objects.push_back({parentObjIdx, objName, packMat12(matrix), rawMeshIdx, id});
         }
 
-        pushNodes(n.findKey("children"), thisObjIdx);
+        if (!pushNodes(n.findKey("children"), thisObjIdx)) return fail("Invalid glTF children");
     }
 
     auto anyObjHasMesh = [&]() {

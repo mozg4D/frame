@@ -1,4 +1,5 @@
 #include "editor/frame_ai_bridge.hpp"
+#include "scene/viewport_camera.hpp"
 
 #include "core/job_system.hpp"
 #include "core/text_encoding.hpp"
@@ -158,31 +159,11 @@ const char* argTypeName(ArgType t) {
     case ArgType::Bool:           return "bool";
     case ArgType::Int:            return "int";
     case ArgType::Double:         return "number";
-    case ArgType::UInt32:         return "u32";
     case ArgType::String:         return "string";
     case ArgType::Vec3d:          return "vec3";
-    case ArgType::Mat4d:          return "mat4";
     case ArgType::EntityId:       return "entity";
     case ArgType::EntityList:     return "entity[]";
-    case ArgType::TransformDelta: return "transformDelta";
-    case ArgType::Material:       return "material";
     default:                      return "any";
-    }
-}
-
-const char* jsonSchemaTypeName(ArgType t) {
-    switch (t) {
-    case ArgType::Bool:           return "boolean";
-    case ArgType::Int:
-    case ArgType::UInt32:         return "integer";
-    case ArgType::Double:         return "number";
-    case ArgType::String:
-    case ArgType::EntityId:       return "string";
-    case ArgType::Vec3d:
-    case ArgType::Mat4d:
-    case ArgType::EntityList:     return "array";
-    case ArgType::Material:       return "object";
-    default:                      return nullptr;
     }
 }
 
@@ -269,16 +250,6 @@ bool bindArgument(const FrameValue& jv, ArgType expected, const SceneStore& scen
         out = d;
         return true;
     }
-    case ArgType::UInt32:
-        if (jv.kind == FrameValue::Kind::Int) {
-            if (jv.intVal < 0 || jv.intVal > 4294967295ll) return false;
-            out = static_cast<u32>(jv.intVal);
-            return true;
-        }
-        if (jv.kind != FrameValue::Kind::Double || !std::isfinite(jv.dblVal) || jv.dblVal < 0.0 ||
-            jv.dblVal > 4294967295.0 || std::trunc(jv.dblVal) != jv.dblVal) return false;
-        out = static_cast<u32>(jv.dblVal);
-        return true;
     case ArgType::String:
         if (jv.kind == FrameValue::Kind::String) { out = jv.strVal; return true; }
         return false;
@@ -287,15 +258,6 @@ bool bindArgument(const FrameValue& jv, ArgType expected, const SceneStore& scen
         f64 x = 0.0, y = 0.0, z = 0.0;
         if (!readFiniteNumber(jv.arrayVal[0], x) || !readFiniteNumber(jv.arrayVal[1], y) || !readFiniteNumber(jv.arrayVal[2], z)) return false;
         out = Vec3d{x, y, z};
-        return true;
-    }
-    case ArgType::Mat4d: {
-        if (jv.kind != FrameValue::Kind::Array || jv.arrayVal.size() != 16) return false;
-        Mat4d m{};
-        for (int i = 0; i < 16; ++i) {
-            if (!readFiniteNumber(jv.arrayVal[i], m.m[i])) return false;
-        }
-        out = m;
         return true;
     }
     case ArgType::EntityId: {
@@ -314,25 +276,6 @@ bool bindArgument(const FrameValue& jv, ArgType expected, const SceneStore& scen
             list.push_back(id);
         }
         out = std::move(list);
-        return true;
-    }
-    case ArgType::Material: {
-        if (jv.kind != FrameValue::Kind::Object) return false;
-        MaterialRecord m{};
-        for (const auto& [k, v] : jv.objectVal) {
-            if (k == "name") {
-                if (v.kind != FrameValue::Kind::String) return false;
-                m.name = v.strVal;
-            } else if (k == "uid") {
-                if (v.kind != FrameValue::Kind::String) return false;
-                if (auto g = Guid128::fromHex(v.strVal)) m.uid = *g;
-                else return false;
-            } else {
-                f64 num = 0.0;
-                if (!readFiniteNumber(v, num) || !m.setNumber(k, num)) return false;
-            }
-        }
-        out = std::move(m);
         return true;
     }
     default:
@@ -433,10 +376,9 @@ bool preflightArgumentShape(const FrameValue& value, ArgType type, const SceneSt
                entity.dblVal >= 0 && entity.dblVal <= 4294967295.0 && std::trunc(entity.dblVal) == entity.dblVal;
     };
     if (type == ArgType::EntityId) return entityShape(value, true);
-    if (type == ArgType::EntityList || type == ArgType::Vec3d || type == ArgType::Mat4d) {
+    if (type == ArgType::EntityList || type == ArgType::Vec3d) {
         if (value.kind != FrameValue::Kind::Array) return false;
         if (type == ArgType::Vec3d && value.arrayVal.size() != 3) return false;
-        if (type == ArgType::Mat4d && value.arrayVal.size() != 16) return false;
         for (const auto& item : value.arrayVal) {
             if (extractRefSpec(item, ref, legacy)) continue;
             if (type == ArgType::EntityList) {
@@ -513,27 +455,6 @@ bool decodeNativeMorph(FrameValue* args) {
     return true;
 }
 
-// Direct native calls also expose named FrameFields and single-record writes.
-// Mixed inputs must not turn an invalid canonical write into a legacy edit.
-bool nativeDataForm(const CommandSchema& command, const Rule& schema, const FrameValue* args) {
-    const auto& name = command.name;
-    if (!args) return name == "fields.list";
-    if (args->kind != FrameValue::Kind::Object) return false;
-    const auto isString = [&](std::string_view key) {
-        const auto* field = args->findKey(key);
-        return field && field->kind == FrameValue::Kind::String;
-    };
-    const bool named = (name == "fields.read" || name == "fields.write") && isString("name");
-    const bool single = name == "authorData.replace" && isString("id") && isString("payload");
-    if (name != "fields.list" && !named && !single) return false;
-    // Every member must be declared only by the native extension.
-    for (const auto& [key, value] : args->objectVal) {
-        if (schema.find(key) || std::none_of(command.params.begin(), command.params.end(),
-                [&](const auto& p) { return p.name == key; })) return false;
-    }
-    return true;
-}
-
 // Read only the requested paths while borrowed inspection rows are still
 // current. Repeated references share storage until the last consumer. A
 // missing path fails at its own command, never during an earlier mutation.
@@ -596,6 +517,9 @@ void captureFields(BatchStep& source, const reply::Data& data, bool legacy) {
                 if (value) {
                     it->second = std::make_shared<FrameValue>(*value);
                     data.expand(*value, *it->second);
+                    // Reused results enter the next command with the same numeric
+                    // representation as its literal arguments, without a wire round trip.
+                    hash::normalizeNumericKindsToDouble(*it->second);
                 }
             }
         }
@@ -651,8 +575,7 @@ bool preflightBatchCall(FrameValue& callObj,
                         const CommandBus& bus,
                         const SceneStore& scene,
                         BatchChecks& checks, BatchRefs& refs, bool atomic, bool legacy,
-                        std::string& outErr,
-                        bool allowHostCatalog = false) {
+                        std::string& outErr) {
     if (callObj.kind != FrameValue::Kind::Object) {
         outErr = "Batch item " + std::to_string(callIdx) + " must be a JSON object";
         return false;
@@ -671,8 +594,7 @@ bool preflightBatchCall(FrameValue& callObj,
         }
     }
     const auto* foundSchema = bus.schema(toolName);
-    const auto* catalogSpec = allowHostCatalog ? publicCommand(toolName) : nullptr;
-    if (!foundSchema && !catalogSpec) {
+    if (!foundSchema) {
         outErr = "unknown tool: " + toolName;
         return false;
     }
@@ -700,10 +622,6 @@ bool preflightBatchCall(FrameValue& callObj,
     if (const auto* schema = commandInputSchema(toolName, legacy)) {
         return (!argsV || validateRefsRecursive(*argsV, callIdx, checks, legacy, outErr, refs, depth)) &&
                validateArguments(*schema, argsV, outErr, true, legacy);
-    }
-    if (!foundSchema) {
-        outErr = "unknown tool: " + toolName;
-        return false;
     }
     if (argsV) {
         // The native batch accepts either form and its own reference syntax.
@@ -809,7 +727,7 @@ CommandResult invokeTool(FrameValue* argsV, const std::string& toolName,
     if (!ticket || !batch.refs.empty()) {
         const auto* schema = !ticket && toolName == "morph.edit" ? &nativeMorphInput() : commandInputSchema(toolName, legacy);
         const bool data = !ticket && schema && entry && entry->has(command::Authoring);
-        if (schema && !(data && entry->has(command::NativeFields) && nativeDataForm(*foundSchema, *schema, argsV))) {
+        if (schema) {
             std::string error;
             if (!validateArguments(*schema, argsV, error)) return {false, error, {}, "INVALID_ARGUMENT"};
         }
@@ -884,7 +802,7 @@ CommandResult invokeTool(FrameValue* argsV, const std::string& toolName,
                 // Keep the decoded numbers typed across dispatch. An invalid
                 // shape reaches the same admission check as a direct call.
                 std::vector<f64> values;
-                if (v.kind == FrameValue::Kind::Array && v.arrayVal.size() <= 27) {
+                if (v.kind == FrameValue::Kind::Array && validCameraRecordSize(v.arrayVal.size())) {
                     values.reserve(v.arrayVal.size());
                     for (const auto& value : v.arrayVal) {
                         if (value.kind == FrameValue::Kind::Int) { values.push_back(static_cast<f64>(value.intVal)); continue; }
@@ -905,7 +823,7 @@ CommandResult invokeTool(FrameValue* argsV, const std::string& toolName,
             }
             CommandArg converted{};
             if (!bindArgument(v, param->type, scene, converted, legacy)) {
-                if (parent) return {false, "Object not found: " + v.strVal, {}, "NOT_FOUND"};
+                if (parent || (toolName == "view.set" && k == "focus")) return {false, "Object not found: " + v.strVal, {}, "NOT_FOUND"};
                 return {false, "Invalid JSON argument type for '" + k + "' in tool '" + toolName + "'"};
             }
             cargs[k] = std::move(converted);
@@ -925,20 +843,23 @@ CommandResult invokeTool(FrameValue* argsV, const std::string& toolName,
     return result;
 }
 
-std::string serializeResult(const CommandResult& r, const SceneStore& scene, std::string_view data = {}) {
-    std::ostringstream oss;
-    oss << "{\"ok\":" << (r.ok ? "true" : "false")
-        << ",\"message\":" << jsonEscapeStr(r.message);
-    if (!data.empty()) oss << ",\"result\":" << data;
-    if (r.code) oss << ",\"code\":" << jsonEscapeStr(r.code);
+FrameValue pipeResult(const CommandResult& r, const SceneStore& scene, reply::Data* data = nullptr) {
+    auto row = reply::record({{"ok", r.ok}, {"message", r.message}});
+    if (data) reply::field(row, "result", data->take());
+    if (r.code) reply::field(row, "code", r.code);
     if (r.affectedEntity.isValid()) {
-        oss << ",\"entity\":" << r.affectedEntity.raw;
-        if (scene.isAlive(r.affectedEntity)) {
-            oss << ",\"guid\":" << jsonEscapeStr(scene.guids()[scene.toDense(r.affectedEntity)].toHex());
-        }
+        reply::field(row, "entity", r.affectedEntity.raw);
+        if (scene.isAlive(r.affectedEntity))
+            reply::field(row, "guid", scene.guids()[scene.toDense(r.affectedEntity)].toHex());
     }
-    oss << "}";
-    return oss.str();
+    return row;
+}
+
+std::string serializeResult(const CommandResult& r, const SceneStore& scene, reply::Data* data = nullptr) {
+    std::string out;
+    if (!author::appendFrameValueJson(pipeResult(r, scene, data), out, true))
+        return R"({"ok":false,"message":"Invalid command result","code":"COMMAND_FAILED"})";
+    return out;
 }
 
 // The parent request already owns a ticket. Validate and bind the target,
@@ -971,19 +892,14 @@ struct ai_detail::BatchSession::Impl {
     CommandBus*             bus               = nullptr;
     SceneStore*             scene             = nullptr;
     HostEffectContext*      effects           = nullptr;
-    std::function<bool(std::string_view)> forceHostStep;
     FrameValue              commands{};
     std::vector<BatchStep>  plan;
-    std::vector<u32>        admissions;
     FrameValue              rows              = reply::array();
     u32                     ticket            = 0u;
     size_t                  curIndex          = 0u;
-    u32                     suspendedRounds   = 0u;
     Decision                decision          = Decision::Next;
-    bool                    stopOnError       = true;
     bool                    atomic            = false;
     bool                    legacy            = false;
-    bool                    hostExecutesSteps = false;
     bool                    stepSuspended     = false;
     bool                    commitFailed      = false;
     bool                    inRollback        = false;
@@ -1021,9 +937,7 @@ void ai_detail::BatchSession::abort() {
 ai_detail::BatchStepResult ai_detail::BatchSession::begin(
     FrameValue commands, bool stopOnError, bool atomic,
     CommandBus& bus, SceneStore& scene,
-    bool legacy, bool hostExecutesSteps,
-    HostEffectContext* effects,
-    std::function<bool(std::string_view)> forceHostStep) {
+    bool legacy, HostEffectContext* effects) {
     abort();
     const auto reject = [&](std::string_view err, const char* code = "INVALID_ARGUMENT", bool resFail = false) {
         BatchStepResult out{};
@@ -1048,14 +962,10 @@ ai_detail::BatchStepResult ai_detail::BatchSession::begin(
     st->bus               = &bus;
     st->scene             = &scene;
     st->effects           = effects;
-    st->forceHostStep     = std::move(forceHostStep);
     st->commands          = std::move(commands);
-    st->stopOnError       = stopOnError;
     st->atomic            = atomic;
     st->legacy            = legacy;
-    st->hostExecutesSteps = hostExecutesSteps;
     st->plan.resize(st->commands.arrayVal.size());
-    st->admissions.resize(st->commands.arrayVal.size(), 0u);
     st->rows = reply::array(st->commands.arrayVal.size());
 
     size_t writes = 0u;
@@ -1063,9 +973,8 @@ ai_detail::BatchStepResult ai_detail::BatchSession::begin(
         BatchChecks checks;
         for (size_t i = 0u; i < st->commands.arrayVal.size(); ++i) {
             std::string err;
-            const bool relaxBusCheck = hostExecutesSteps || static_cast<bool>(st->forceHostStep);
             if (!preflightBatchCall(st->commands.arrayVal[i], i, bus, scene, checks, st->plan[i].refs,
-                                    atomic, legacy, err, relaxBusCheck)) {
+                                    atomic, legacy, err)) {
                 return reject(err);
             }
             if (checks.firstError) continue;
@@ -1073,18 +982,6 @@ ai_detail::BatchStepResult ai_detail::BatchSession::begin(
                 auto& source = st->plan[leaf.binding.source];
                 leaf.next = std::exchange(source.pending, &leaf);
                 source.lastUse = static_cast<uint32_t>(i);
-            }
-            if (relaxBusCheck) {
-                const auto& c = st->commands.arrayVal[i];
-                const auto* nm = c.findKey("name");
-                if (!nm) nm = c.findKey("tool");
-                if (nm) {
-                    if (const auto* spec = publicCommand(nm->strVal)) {
-                        const auto* args = c.findKey("args");
-                        const auto* act = spec->has(command::CloseView) && args ? args->findKey("action") : nullptr;
-                        st->admissions[i] = commandAdmission(*spec, act && act->kind == FrameValue::Kind::String && act->strVal == "close", false);
-                    }
-                }
             }
         }
         if (checks.firstError) return reject(checks.firstError);
@@ -1100,10 +997,10 @@ ai_detail::BatchStepResult ai_detail::BatchSession::begin(
     }
     st->active = true;
     impl_ = std::move(st);
-    return advance();
+    return advance({true, {}});
 }
 
-ai_detail::BatchStepResult ai_detail::BatchSession::advance() {
+ai_detail::BatchStepResult ai_detail::BatchSession::advance(const CommandResult& continuation) {
     auto& st = *impl_;
     auto& bus = *st.bus;
     auto& scene = *st.scene;
@@ -1116,74 +1013,25 @@ ai_detail::BatchStepResult ai_detail::BatchSession::advance() {
         if (!command) command = c.findKey("tool");
         auto& step = st.plan[i];
 
-        const bool bounceToHost = st.hostExecutesSteps ||
-            (st.forceHostStep && st.forceHostStep(command->strVal));
-        if (bounceToHost) {
-            FrameValue* argsV = c.findKeyMut("args");
-            CommandResult refCheck{true, {}};
-            if (!step.refs.empty()) {
-                refCheck = bindBatchRefs({std::span(st.plan).first(i), step.refs}, scene, false);
-                if (refCheck.ok) {
-                    for (const auto& ref : step.refs) {
-                        if (hasDocumentUnit(*ref.value) && !documentUnitTarget(command->strVal, argsV, ref.value)) {
-                            refCheck = {false, "Invalid UTF-16 in batch result", {}, "INVALID_ARGUMENT"};
-                            break;
-                        }
-                    }
-                }
-            }
-            const bool hadRefs = !step.refs.empty();
-            if (!refCheck.ok) {
-                for (auto& leaf : step.refs) {
-                    *leaf.value = {};
-                    leaf.captured.reset();
-                }
-                const auto* code = refCheck.code ? refCheck.code : "INVALID_ARGUMENT";
-                auto item = reply::record({{"index", i}, {"name", command->strVal}, {"ok", false}});
-                reply::field(item, "error", reply::record({{"code", code}, {"message", std::move(refCheck.message)}}));
-                reply::item(st.rows, std::move(item));
-                st.decision = bus.service.step(st.ticket, false);
-                step.ok = false;
-                ++st.curIndex;
-                if (st.decision != Decision::Next) break;
-                continue;
-            }
-            BatchStepResult out{};
-            out.kind          = BatchStepResult::Kind::InvokeHost;
-            out.index         = static_cast<u32>(i);
-            out.name          = command->strVal;
-            out.resolvedArgs  = argsV ? *argsV : FrameValue::makeObject();
-            out.hasRefBinding = hadRefs;
-            out.admission     = st.admissions[i];
-            out.atomic        = st.atomic;
-            for (auto& leaf : step.refs) {
-                *leaf.value = {};
-                leaf.captured.reset();
-            }
-            return out;
-        }
-
         if (st.effects) {
             if (!st.stepSuspended) st.effects->clearStepState();
-            st.effects->beginRound();
+            st.effects->beginRound(bus);
         }
-        CommandResult r = invokeTool(c.findKeyMut("args"), command->strVal, bus, scene, st.ticket, st.legacy,
-                                     st.stepSuspended ? BatchInput{} : BatchInput{std::span(st.plan).first(i), step.refs});
+        // A host round may have committed before its caller lost the session.
+        // Finish that step, then deny every later step, including local reads.
+        CommandResult r = !st.stepSuspended && !continuation.ok ? continuation :
+            invokeTool(c.findKeyMut("args"), command->strVal, bus, scene, st.ticket, st.legacy,
+                       st.stepSuspended ? BatchInput{} : BatchInput{std::span(st.plan).first(i), step.refs});
         if (!r.ok && isSuspendForHostEffects(r.code) && st.effects && st.effects->hasPendingRequests()) {
-            ++st.suspendedRounds;
-            if (st.suspendedRounds <= HostEffectContext::kMaxExecRounds) {
-                st.stepSuspended = true;
-                BatchStepResult out{};
-                out.kind   = BatchStepResult::Kind::NeedHostEffects;
-                out.index  = static_cast<u32>(i);
-                out.name   = command->strVal;
-                out.atomic = st.atomic;
-                return out;
-            }
-            r = {false, "Host effect round limit exceeded", {}, "COMMAND_FAILED"};
+            st.stepSuspended = true;
+            BatchStepResult out{};
+            out.kind   = BatchStepResult::Kind::NeedHostEffects;
+            out.index  = static_cast<u32>(i);
+            out.name   = command->strVal;
+            out.atomic = st.atomic;
+            return out;
         }
-        st.stepSuspended   = false;
-        st.suspendedRounds = 0u;
+        st.stepSuspended = false;
         for (auto& leaf : step.refs) {
             *leaf.value = {};
             leaf.captured.reset();
@@ -1201,15 +1049,23 @@ ai_detail::BatchStepResult ai_detail::BatchSession::advance() {
             }
             if (r.value) {
                 captureFields(step, *r.value, st.legacy);
+                if (st.legacy) ai_detail::projectCommandData(r);
             } else if (step.pending) {
                 captureFields(step, reply::Data(FrameValue::makeString(r.message)), true);
             }
         }
-        const auto* code = r.code ? r.code : commandSpec(command->strVal) ? "INVALID_ARGUMENT" : "COMMAND_FAILED";
-        auto item = reply::record({{"index", i}, {"name", command->strVal}, {"ok", r.ok}});
-        if (r.ok) reply::field(item, "result", r.value->take());
-        else reply::field(item, "error", reply::record({{"code", code}, {"message", std::move(r.message)}}));
-        reply::item(st.rows, std::move(item));
+        if (st.legacy) {
+            reply::item(st.rows, pipeResult(r, scene));
+            if (r.ok && step.lastUse) step.legacyMessage = std::move(r.message);
+        } else {
+            auto item = reply::record({{"index", i}, {"name", command->strVal}, {"ok", r.ok}});
+            if (r.ok) reply::field(item, "result", r.value->take());
+            else {
+                const auto* code = r.code ? r.code : commandSpec(command->strVal) ? "INVALID_ARGUMENT" : "COMMAND_FAILED";
+                reply::field(item, "error", reply::record({{"code", code}, {"message", std::move(r.message)}}));
+            }
+            reply::item(st.rows, std::move(item));
+        }
         st.decision = bus.service.step(st.ticket, r.ok);
         step.ok = r.ok;
         ++st.curIndex;
@@ -1219,7 +1075,7 @@ ai_detail::BatchStepResult ai_detail::BatchSession::advance() {
     return finalizeBatch();
 }
 
-ai_detail::BatchStepResult ai_detail::BatchSession::resumeHostEffects() {
+ai_detail::BatchStepResult ai_detail::BatchSession::resumeHostEffects(CommandResult continuation) {
     if (!impl_ || !impl_->active || impl_->inRollback || !impl_->stepSuspended ||
         impl_->curIndex >= impl_->commands.arrayVal.size()) {
         BatchStepResult out{};
@@ -1228,55 +1084,7 @@ ai_detail::BatchStepResult ai_detail::BatchSession::resumeHostEffects() {
         out.errorMessage = "No active batch step awaiting host effects";
         return out;
     }
-    return advance();
-}
-
-ai_detail::BatchStepResult ai_detail::BatchSession::stepHostReply(const BatchHostReply& replyIn) {
-    if (!impl_ || !impl_->active || impl_->inRollback || impl_->curIndex >= impl_->commands.arrayVal.size()) {
-        BatchStepResult out{};
-        out.kind = BatchStepResult::Kind::Rejected;
-        out.errorCode = "INVALID_ARGUMENT";
-        out.errorMessage = "No active batch step awaiting host reply";
-        return out;
-    }
-    auto& st = *impl_;
-    const size_t i = st.curIndex;
-    auto& c = st.commands.arrayVal[i];
-    const auto* command = c.findKey("name");
-    if (!command) command = c.findKey("tool");
-    auto& step = st.plan[i];
-
-    bool ok = replyIn.ok;
-    std::string errCode = replyIn.errorCode.empty() ? "COMMAND_FAILED" : replyIn.errorCode;
-    std::string errMsg  = replyIn.errorMessage;
-    if (ok && st.atomic && st.scene->atomicBatchFailed()) {
-        ok = false;
-        errCode = "HISTORY_BUDGET";
-        errMsg = "Atomic history budget exceeded";
-    }
-    if (ok && step.pending) {
-        reply::Data data(replyIn.result);
-        captureFields(step, data, false);
-    }
-    auto item = reply::record({{"index", i}, {"name", command->strVal}, {"ok", ok}});
-    if (ok) {
-        reply::field(item, "result", replyIn.result);
-    } else {
-        auto errObj = reply::record({{"code", errCode}, {"message", errMsg}});
-        if (replyIn.errorCompleted) {
-            reply::field(errObj, "completed", true);
-            if (replyIn.hasErrorReceipt) reply::field(errObj, "receipt", replyIn.errorReceipt);
-        }
-        reply::field(item, "error", std::move(errObj));
-    }
-    reply::item(st.rows, std::move(item));
-    st.decision = st.bus->service.step(st.ticket, ok);
-    step.ok = ok;
-    ++st.curIndex;
-    if (st.decision != Decision::Next || st.curIndex >= st.commands.arrayVal.size()) {
-        return finalizeBatch();
-    }
-    return advance();
+    return advance(continuation);
 }
 
 ai_detail::BatchStepResult ai_detail::BatchSession::finalizeBatch() {
@@ -1284,25 +1092,33 @@ ai_detail::BatchStepResult ai_detail::BatchSession::finalizeBatch() {
     auto& bus = *st.bus;
     auto& scene = *st.scene;
 
-    bool rolledBack = false;
     if (st.atomic) {
         st.commitFailed = (st.decision == Decision::Commit) && !scene.commitAtomicBatch();
         if (st.commitFailed) st.decision = bus.service.commitFailed(st.ticket);
         if (st.decision == Decision::Rollback) {
             st.inRollback = true;
-            auto rb = scene.beginAtomicRollback();
-            if (rb.kind == TransferStepResult::Kind::NeedHostLease) {
-                BatchStepResult out{};
-                out.kind         = BatchStepResult::Kind::NeedRollback;
-                out.atomic       = true;
-                out.rollbackStep = std::move(rb);
-                return out;
-            }
-            rolledBack = (rb.kind == TransferStepResult::Kind::Done);
-            JobSystem batchJobs(1);
-            scene.evaluateHierarchy(batchJobs);
+            return finishRollback(scene.beginAtomicRollback());
         }
     }
+    return finishReceipt(false);
+}
+
+ai_detail::BatchStepResult ai_detail::BatchSession::finishRollback(TransferStepResult rb) {
+    if (rb.kind == TransferStepResult::Kind::NeedHostLease) {
+        BatchStepResult out{};
+        out.kind         = BatchStepResult::Kind::NeedRollback;
+        out.atomic       = true;
+        out.rollbackStep = std::move(rb);
+        return out;
+    }
+    JobSystem batchJobs(1);
+    impl_->scene->evaluateHierarchy(batchJobs);
+    return finishReceipt(rb.kind == TransferStepResult::Kind::Done);
+}
+
+ai_detail::BatchStepResult ai_detail::BatchSession::finishReceipt(bool rolledBack) {
+    auto& st = *impl_;
+    auto& bus = *st.bus;
 
     const auto summary = bus.service.batchReceipt(st.ticket, rolledBack, st.commitFailed);
     st.releaseTicket();
@@ -1331,31 +1147,7 @@ ai_detail::BatchStepResult ai_detail::BatchSession::stepRollback(bool hostOk, st
         out.errorMessage = "No active atomic rollback";
         return out;
     }
-    auto& st = *impl_;
-    auto rb = st.scene->stepTransfer(hostOk, std::nullopt, std::move(hostError));
-    if (rb.kind == TransferStepResult::Kind::NeedHostLease) {
-        BatchStepResult out{};
-        out.kind         = BatchStepResult::Kind::NeedRollback;
-        out.atomic       = true;
-        out.rollbackStep = std::move(rb);
-        return out;
-    }
-    const bool rolledBack = (rb.kind == TransferStepResult::Kind::Done);
-    const auto summary = st.bus->service.batchReceipt(st.ticket, rolledBack, st.commitFailed);
-    st.releaseTicket();
-    auto receipt = reply::record({{"results", std::move(st.rows)}, {"ok", summary.ok}, {"completed", summary.completed}});
-    reply::field(receipt, "atomic", true);
-    reply::field(receipt, "rolledBack", rolledBack);
-    if (summary.failedIndex >= 0) reply::field(receipt, "failedIndex", summary.failedIndex);
-    if (summary.message) reply::field(receipt, "message", summary.message);
-    BatchStepResult done{};
-    done.kind    = BatchStepResult::Kind::Done;
-    done.atomic  = true;
-    done.allOk   = summary.ok;
-    done.receipt = std::move(receipt);
-    st.active = false;
-    impl_.reset();
-    return done;
+    return finishRollback(impl_->scene->stepTransfer(hostOk, std::nullopt, std::move(hostError)));
 }
 
 namespace {
@@ -1368,160 +1160,28 @@ std::string dispatchBatch(FrameValue& commands, bool stopOnError, bool atomic, C
         batchStatus.code = code;
         return rejectedInput(local, error, code, reservationFailed);
     };
-    const auto staticCode = [](std::string_view sv) -> const char* {
-        if (sv == "INVALID_ARGUMENT") return "INVALID_ARGUMENT";
-        if (sv == "BUSY")             return "BUSY";
-        if (sv == "CONFLICT")         return "CONFLICT";
-        if (sv == "NOT_FOUND")        return "NOT_FOUND";
-        if (sv == "UNKNOWN_TOOL")     return "UNKNOWN_TOOL";
-        if (sv == "UNAVAILABLE")      return "UNAVAILABLE";
-        if (sv == "NOT_READY")        return "NOT_READY";
-        if (sv == "HISTORY_CONFLICT") return "HISTORY_CONFLICT";
-        if (sv == "SESSION_EXPIRED")  return "SESSION_EXPIRED";
-        return "COMMAND_FAILED";
-    };
     const auto executeValidatedBatch = [&]() -> std::string {
-        if (local && local->capture && !legacy) {
-            ai_detail::BatchSession session;
-            auto res = session.begin(std::move(commands), stopOnError, atomic, bus, scene, false, false);
-            if (res.kind == ai_detail::BatchStepResult::Kind::Rejected) {
-                return reject(res.errorMessage, staticCode(res.errorCode), res.reservationFailed);
-            }
-            batchStatus.ok = true;
+        ai_detail::BatchSession session;
+        auto res = session.begin(std::move(commands), stopOnError, atomic, bus, scene, legacy);
+        if (res.kind == ai_detail::BatchStepResult::Kind::Rejected)
+            return reject(res.errorMessage, res.errorCode, res.reservationFailed);
+        if (res.kind != ai_detail::BatchStepResult::Kind::Done) {
+            session.abort();
+            return reject("Batch requires a host effect", "UNAVAILABLE");
+        }
+        // A failed step is part of the completed invocation, including its rollback receipt.
+        batchStatus.ok = true;
+        if (local) {
             local->completed = true;
             local->ok = res.allOk;
-            *local->capture = std::make_shared<reply::Data>(std::move(res.receipt));
-            return {};
-        }
-        std::vector<BatchStep> plan(commands.arrayVal.size());
-        size_t writes = 0;
-        {
-            BatchChecks checks;
-            for (size_t i = 0; i < commands.arrayVal.size(); ++i) {
-                std::string err;
-                if (!preflightBatchCall(commands.arrayVal[i], i, bus, scene, checks, plan[i].refs, atomic, legacy, err))
-                    return reject(err);
-                if (checks.firstError) continue;
-                // Link only after the step has collected its final leaf. The
-                // buffers no longer grow and each source lists later uses first.
-                for (auto& leaf : plan[i].refs) {
-                    auto& source = plan[leaf.binding.source];
-                    leaf.next = std::exchange(source.pending, &leaf);
-                    source.lastUse = static_cast<uint32_t>(i);
-                }
+            if (local->capture && !legacy) {
+                *local->capture = std::make_shared<reply::Data>(std::move(res.receipt));
+                return {};
             }
-            if (checks.firstError) return reject(checks.firstError);
-            writes = checks.symbols.writes;
         }
-        const auto ticket = bus.service.open(Operation::Batch, static_cast<uint32_t>(commands.arrayVal.size()),
-                                             atomic, !stopOnError, bus.busy());
-        if (!ticket) return reject(CommandService::busyMessage, "BUSY");
-        struct Release {
-            CommandService& service;
-            uint32_t ticket;
-            ~Release() { service.close(ticket); }
-        } release{bus.service, ticket};
-        Decision decision{};
-        JobSystem batchJobs(1);
-        const bool capture = local && local->capture && !legacy;
-        auto rows = reply::array(capture ? commands.arrayVal.size() : 0);
         std::string wire;
-        if (atomic && !scene.beginAtomicBatch(writes))
-            return reject("Cannot reserve atomic history", "COMMAND_FAILED", true);
-        if (!capture) wire = R"({"results":[)";
-        for (size_t i = 0; i < commands.arrayVal.size(); ++i) {
-            if (i && !capture) wire.push_back(',');
-            auto& c = commands.arrayVal[i];
-            const auto* command = c.findKey("name");
-            if (!command) command = c.findKey("tool");
-            auto& step = plan[i];
-            CommandResult r = invokeTool(c.findKeyMut("args"), command->strVal, bus, scene, ticket, legacy,
-                                                 {std::span(plan).first(i), step.refs});
-            for (auto& leaf : step.refs) {
-                *leaf.value = {};
-                leaf.captured.reset();
-                auto& source = plan[leaf.binding.source];
-                if (legacy && source.lastUse == i) std::string{}.swap(source.legacyMessage);
-            }
-            scene.evaluateHierarchy(batchJobs);
-            if (atomic && scene.atomicBatchFailed()) r = {false, "Atomic history budget exceeded", {}, "HISTORY_BUDGET"};
-            if (r.ok) {
-                step.affectedEntity = r.affectedEntity;
-                if (!r.value && !legacy)
-                    r = CommandResult::fields({{"message", std::move(r.message)}}, r.affectedEntity);
-                if (r.value) {
-                    captureFields(step, *r.value, legacy);
-                    if (legacy) ai_detail::projectCommandData(r);
-                } else if (step.pending) {
-                    captureFields(step, reply::Data(FrameValue::makeString(r.message)), true);
-                }
-            }
-            if (legacy) {
-                wire += serializeResult(r, scene);
-                if (r.ok && step.lastUse) step.legacyMessage = std::move(r.message);
-            } else {
-                const auto* code = r.code ? r.code : commandSpec(command->strVal) ? "INVALID_ARGUMENT" : "COMMAND_FAILED";
-                if (capture) {
-                    auto item = reply::record({{"index", i}, {"name", command->strVal}, {"ok", r.ok}});
-                    if (r.ok) reply::field(item, "result", r.value->take());
-                    else reply::field(item, "error", reply::record({{"code", code}, {"message", std::move(r.message)}}));
-                    reply::item(rows, std::move(item));
-                } else {
-                    wire += R"({"index":)" + std::to_string(i) + R"(,"name":)" + jsonEscapeStr(command->strVal);
-                    if (r.ok) {
-                        const auto start = wire.size();
-                        wire += R"(,"ok":true,"result":)";
-                        if (!author::appendFrameValueJson(r.value->root, wire, true, r.value.get())) {
-                            wire.resize(start);
-                            r = {false, "Invalid command result", {}, "COMMAND_FAILED"};
-                        }
-                    }
-                    if (!r.ok) {
-                        wire += R"(,"ok":false,"error":{"code":)" + jsonEscapeStr(r.code ? r.code : code) +
-                                R"(,"message":)" + jsonEscapeStr(r.message) + "}";
-                    }
-                    wire.push_back('}');
-                }
-            }
-            decision = bus.service.step(ticket, r.ok);
-            step.ok = r.ok;
-            if (decision != Decision::Next) break;
-        }
-        bool rolledBack = false;
-        const bool commitFailed = decision == Decision::Commit && !scene.commitAtomicBatch();
-        if (commitFailed) decision = bus.service.commitFailed(ticket);
-        if (decision == Decision::Rollback) {
-            rolledBack = scene.rollbackAtomicBatch();
-            scene.evaluateHierarchy(batchJobs);
-        }
-        const auto summary = bus.service.batchReceipt(ticket, rolledBack, commitFailed);
-        const bool allOk = summary.ok;
-        const auto completedCount = summary.completed;
-        const auto failedIndex = summary.failedIndex;
-        // A returned batch receipt is a completed invocation even when a
-        // step failed. Preserve the rollback and individual result details.
-        batchStatus.ok = true;
-        if (local) { local->completed = true; local->ok = allOk; }
-        const char* message = summary.message;
-        if (capture) {
-            auto out = reply::record({{"results", std::move(rows)}, {"ok", allOk}, {"completed", completedCount}});
-            if (atomic) {
-                reply::field(out, "atomic", true);
-                reply::field(out, "rolledBack", rolledBack);
-                if (failedIndex >= 0) reply::field(out, "failedIndex", failedIndex);
-                if (message) reply::field(out, "message", message);
-            }
-            *local->capture = std::make_shared<reply::Data>(std::move(out));
-            return {};
-        }
-        wire += allOk ? R"(],"ok":true,"completed":)" : R"(],"ok":false,"completed":)";
-        wire += std::to_string(completedCount);
-        if (atomic) {
-            wire += rolledBack ? R"(,"atomic":true,"rolledBack":true)" : R"(,"atomic":true,"rolledBack":false)";
-            if (failedIndex >= 0) wire += R"(,"failedIndex":)" + std::to_string(failedIndex);
-            if (message) wire += R"(,"message":)" + jsonEscapeStr(message);
-        }
-        wire.push_back('}');
+        if (!author::appendFrameValueJson(res.receipt, wire, true))
+            return reject("Invalid command result", "COMMAND_FAILED");
         return wire;
     };
     if (commands.arrayVal.empty() || commands.arrayVal.size() > UINT32_MAX) return reject("arguments.commands has invalid length");
@@ -1579,17 +1239,19 @@ std::string ai_detail::executeCommand(const std::string& tool, FrameValue* input
         *local->capture = std::move(result.value);
         return {};
     }
+    if (result.value && !local && result.ok) {
+        // Native pipe clients also consume the primary copy/paste handle and GUID.
+        if (tool == "scene.duplicate")
+            return serializeResult(duplicateStatus(scene.selectionOrder().size(), result.affectedEntity), scene, result.value.get());
+        if (tool == "edit.paste" && result.affectedEntity.isValid())
+            return serializeResult(
+                CommandResult{true, "Pasted " + std::to_string(scene.selectionOrder().size()) + " root(s)", result.affectedEntity},
+                scene, result.value.get());
+    }
     if (result.value) projectCommandData(result);
     if (local) local->completed = local->ok = result.ok;
     if (result.projection || commandSpec(tool)) {
         if (local && result.ok) return result.message;
-        // Direct pipe clients also read the primary copy/paste handle and GUID.
-        if (result.ok && tool == "scene.duplicate")
-            return serializeResult(duplicateStatus(scene.selectionOrder().size(), result.affectedEntity), scene, result.message);
-        if (result.ok && tool == "edit.paste" && result.affectedEntity.isValid())
-            return serializeResult(
-                CommandResult{true, "Pasted " + std::to_string(scene.selectionOrder().size()) + " root(s)", result.affectedEntity},
-                scene, result.message);
         if (result.ok) return R"({"ok":true,"result":)" + result.message + "}";
         if (!result.code) result.code = "INVALID_ARGUMENT";
     }
@@ -1649,80 +1311,38 @@ std::string executeFrameAiRequest(FrameValue& root, u32 isolated, CommandBus& bu
     }
     const std::string& op = opV->strVal;
 
-    if (op == "listTools") {
+    if (op == "listTools" || op == "getSchema") {
+        const bool list = op == "listTools";
+        const auto* tool = list ? nullptr : root.findKey("tool");
+        if (!list && (!tool || tool->kind != FrameValue::Kind::String))
+            return R"({"ok":false,"message":"Missing string field 'tool'"})";
         std::ostringstream oss;
-        oss << "{\"ok\":true,\"version\":\"1.3.0\",\"tools\":[";
-        const auto list = bus.schemas();
-        for (size_t i = 0; i < list.size(); ++i) {
-            if (i > 0) oss << ",";
-            const CommandSchema* s = list[i];
-            oss << "{\"name\":" << jsonEscapeStr(s->name)
-                << ",\"description\":" << jsonEscapeStr(s->description)
-                << ",\"annotations\":{\"readOnlyHint\":" << (isReadOnlyToolName(s->name) ? "true" : "false") << "}"
-                << ",\"inputSchema\":";
-            // The four native fields extensions keep their wider input form.
-            // getSchema also reports the exact common contract alongside params.
-            const auto* entry = publicCommand(s->name);
-            if (entry && !entry->has(command::NativeFields)) {
-                oss << *entry->input;
-            } else {
-                oss << "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{";
-                bool firstReq = true;
-                std::ostringstream reqOss;
-                for (size_t pi = 0; pi < s->params.size(); ++pi) {
-                    if (pi > 0) oss << ",";
-                    const auto& p = s->params[pi];
-                    oss << jsonEscapeStr(p.name) << ":{";
-                    if (const char* jst = jsonSchemaTypeName(p.type)) {
-                        oss << "\"type\":" << jsonEscapeStr(jst);
-                    }
-                    oss << "}";
-                    if (p.required) {
-                        if (!firstReq) reqOss << ",";
-                        firstReq = false;
-                        reqOss << jsonEscapeStr(p.name);
-                    }
-                }
-                oss << "}";
-                if (!firstReq) oss << ",\"required\":[" << reqOss.str() << "]";
-                oss << "}";
-            }
-            oss << ",\"params\":[";
-            for (size_t pi = 0; pi < s->params.size(); ++pi) {
-                if (pi > 0) oss << ",";
-                const auto& p = s->params[pi];
-                oss << "{\"name\":" << jsonEscapeStr(p.name)
-                    << ",\"type\":" << jsonEscapeStr(argTypeName(p.type))
-                    << ",\"required\":" << (p.required ? "true" : "false") << "}";
+        oss << (list ? R"({"ok":true,"version":"1.3.0","tools":[)" : R"({"ok":true,)");
+        bool first = true;
+        for (const CommandSchema* schema : bus.schemas()) {
+            if (tool && schema->name != tool->strVal) continue;
+            const auto* spec = publicCommand(schema->name);
+            if (!spec) continue;
+            if (!first) oss << ',';
+            first = false;
+            if (list) oss << '{';
+            oss << "\"name\":" << jsonEscapeStr(schema->name)
+                << ",\"description\":" << jsonEscapeStr(schema->description);
+            if (list) oss << ",\"annotations\":{\"readOnlyHint\":" << (spec->has(command::ReadOnly) ? "true" : "false") << '}';
+            oss << ",\"inputSchema\":" << *spec->input << ",\"params\":[";
+            for (size_t i = 0; i < schema->params.size(); ++i) {
+                if (i) oss << ',';
+                const auto& param = schema->params[i];
+                oss << "{\"name\":" << jsonEscapeStr(param.name)
+                    << ",\"type\":" << jsonEscapeStr(argTypeName(param.type))
+                    << ",\"required\":" << (param.required ? "true" : "false") << "}";
             }
             oss << "]}";
+            if (!list) return oss.str();
         }
+        if (!list) return R"({"ok":false,"message":"Unknown tool"})";
         oss << "]}";
         return oss.str();
-    }
-
-    if (op == "getSchema") {
-        const FrameValue* tV = root.findKey("tool");
-        if (!tV || tV->kind != FrameValue::Kind::String) return "{\"ok\":false,\"message\":\"Missing string field 'tool'\"}";
-        for (const CommandSchema* s : bus.schemas()) {
-            if (s->name == tV->strVal) {
-                std::ostringstream oss;
-                oss << "{\"ok\":true,\"name\":" << jsonEscapeStr(s->name)
-                    << ",\"description\":" << jsonEscapeStr(s->description);
-                if (const auto* entry = publicCommand(s->name)) oss << ",\"inputSchema\":" << *entry->input;
-                oss << ",\"params\":[";
-                for (size_t pi = 0; pi < s->params.size(); ++pi) {
-                    if (pi > 0) oss << ",";
-                    oss << "{\"name\":" << jsonEscapeStr(s->params[pi].name)
-                        << ",\"type\":" << jsonEscapeStr(argTypeName(s->params[pi].type))
-                        << ",\"required\":" << (s->params[pi].required ? "true" : "false") << "}";
-                }
-                oss << "]";
-                oss << "}";
-                return oss.str();
-            }
-        }
-        return "{\"ok\":false,\"message\":\"Unknown tool\"}";
     }
 
     if (op == "sceneSnapshot") {

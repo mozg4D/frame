@@ -5,10 +5,12 @@
 #include "editor/command_reply.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "io/extra_io.hpp"
+#include "io/file_bytes.hpp"
 #include "io/file_policy.hpp"
 #include "io/gltf_io.hpp"
 #include "io/hash_codec.hpp"
 #include "io/mesh_io.hpp"
+#include "io/player_overlay.hpp"
 #include "io/step_io.hpp"
 
 #include <algorithm>
@@ -16,7 +18,6 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
-#include <iterator>
 #include <map>
 #include <sstream>
 #ifndef __EMSCRIPTEN__
@@ -127,45 +128,6 @@ std::filesystem::path computeContainmentRoot(const std::filesystem::path& sceneB
     return topDir;
 }
 
-void collectCompanionDependencies(const std::filesystem::path& path,
-                                  const std::filesystem::path& containmentRoot,
-                                  DependencySignatures& dependencies) {
-    const auto ext = lowerExt(path);
-    if (ext == ".obj") {
-        // Match importObjText's whole-line mtllib filename (including spaces/UTF-8).
-        std::ifstream input(path);
-        std::string line;
-        while (std::getline(input, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            std::istringstream fields(line);
-            std::string token;
-            if (!(fields >> token) || token != "mtllib") continue;
-            std::string name;
-            std::getline(fields >> std::ws, name);
-            std::filesystem::path safeComp;
-            if (!name.empty() && resolveContainedRelativePath(path.parent_path(), containmentRoot, name, safeComp)) {
-                recordDependency(dependencies, safeComp);
-            }
-        }
-    } else if (ext == ".gltf") {
-        // importGltfJsonFile consumes the first buffer URI; it exposes no resource list.
-        std::ifstream input(path, std::ios::binary);
-        const std::string json{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-        const auto buffers = json.find("\"buffers\"");
-        const auto uri = buffers == std::string::npos ? std::string::npos : json.find("\"uri\"", buffers);
-        const auto start = uri == std::string::npos ? std::string::npos : json.find('"', uri + 5u);
-        const auto end = start == std::string::npos ? std::string::npos : json.find('"', start + 1u);
-        if (end != std::string::npos) {
-            const auto name = json.substr(start + 1u, end - start - 1u);
-            std::filesystem::path safeComp;
-            if (!name.empty() && name.find("base64,") == std::string::npos &&
-                resolveContainedRelativePath(path.parent_path(), containmentRoot, name, safeComp)) {
-                recordDependency(dependencies, safeComp);
-            }
-        }
-    }
-}
-
 std::vector<u32> importExternalAppearance(const SceneStore& source,
                                          SceneStore& destination,
                                          const std::filesystem::path& sourcePath,
@@ -189,12 +151,7 @@ std::vector<u32> importExternalAppearance(const SceneStore& source,
                         recordDependency(*dependencies, safePath);
                         // Snapshot path-backed images so same-size/same-mtime replacements
                         // get a new payload identity and do not depend on renderer mtime caches.
-                        std::ifstream input(safePath, std::ios::binary);
-                        if (input) {
-                            asset.encodedBytes.assign(std::istreambuf_iterator<char>(input),
-                                                      std::istreambuf_iterator<char>());
-                            if (input.bad()) asset.encodedBytes.clear();
-                        }
+                        readFileBytes(safePath, asset.encodedBytes);
                     }
                 }
             } else if (safeRel) {
@@ -259,16 +216,28 @@ void remapMeshMaterials(CanonicalMesh& mesh, const std::vector<u32>& materials) 
 }
 
 bool loadExternalScene(const std::filesystem::path& path, SceneStore& tmpScene,
-                       std::vector<CanonicalMesh>& tmpMeshes, JobSystem& jobs, std::string* outError) {
+                       std::vector<CanonicalMesh>& tmpMeshes, JobSystem& jobs, std::string* outError,
+                       DependencySignatures* dependencies = nullptr) {
     const std::string ext = lowerExt(path);
     if (ext == ".hash") {
+        if (dependencies) recordDependency(*dependencies, path);
         hash::HashDocument doc;
         hash::HashImportResult hr{};
         return hash::loadHashFile(path, doc, outError) &&
                hash::importHashToScene(doc, tmpScene, tmpMeshes, jobs, hr, 0.001, nullptr);
     }
+    FileReadObserver observe;
+    if (dependencies) {
+        // Fingerprint the same bytes that were parsed, including every actual
+        // sidecar. Remember a missing file too, so its appearance invalidates the cache.
+        observe = [&](const std::filesystem::path& source, std::span<const u8> bytes, bool loaded) {
+            const auto key = pathToUtf8(resolvedFilePath(source));
+            (*dependencies)[key] = loaded ? std::to_string(bytes.size()) + ":" + hexSignature(overlayFnv1a64(bytes))
+                                          : std::string{};
+        };
+    }
     MeshImportResult res{};
-    return loadExtraFormatFile(path, tmpScene, tmpMeshes, jobs, res, false, 0.001, outError);
+    return loadExtraFormatFile(path, tmpScene, tmpMeshes, jobs, res, false, 0.001, outError, std::nullopt, observe);
 }
 
 bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
@@ -284,12 +253,9 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
         if (outError) *outError = "File Instance include cycle detected: " + pathToUtf8(path.filename());
         return false;
     }
-    recordDependency(dependencies, path);
-    collectCompanionDependencies(path, containmentRoot, dependencies);
-
     SceneStore tmpScene;
     std::vector<CanonicalMesh> tmpMeshes;
-    if (!loadExternalScene(path, tmpScene, tmpMeshes, jobs, outError)) {
+    if (!loadExternalScene(path, tmpScene, tmpMeshes, jobs, outError, &dependencies)) {
         visitedChain.erase(key);
         return false;
     }
@@ -748,10 +714,7 @@ std::string computeFileContentSig(const std::filesystem::path& p) {
     while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
         const std::streamsize n = f.gcount();
         readSize += static_cast<std::uintmax_t>(n);
-        for (std::streamsize i = 0; i < n; ++i) {
-            h ^= static_cast<u8>(buf[i]);
-            h *= 1099511628211ull;
-        }
+        h = overlayFnv1a64({reinterpret_cast<const u8*>(buf), static_cast<size_t>(n)}, h);
     }
     // Stream every size with bounded memory. Size/mtime cannot detect an in-place
     // replacement, and an interrupted read must never become an accepted version.

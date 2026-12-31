@@ -10,7 +10,7 @@ import {loadFrameWasm} from '../native/wasm/frame_wasm_loader.mjs';
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const kernel=(source,frameWasm)=>Function('globalThis','return ('+extractScript(source,'frame-spline-kernel')+')')({frameWasm})();
 const core=await loadActualBrowserFrameWasmCore(), web=kernel(html,core);
-const loader=kernel(html,await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm',import.meta.url))));
+const loader=kernel(html,await loadFrameWasm());
 
 function chain(n) {
   const d=web.createSplineData(), q=web.addSplineSequence(d), ids=[];
@@ -27,7 +27,32 @@ for(const K of [web,loader]){
   const a=chain(1),b=chain(2);
   b.d.approximation.angle=23;
   b.d.segments[b.ids[1]].approximation={angle:7};
+  const free={in:[-1,0,0],out:[2,0,0]};
+  b.d.freeHandles[b.d.sequences[0].first]=free;
   const mixed=K.merge([a.d,b.d]);
+  assert.deepEqual(K.merge([]), K.createSplineData());
+  assert.equal(mixed.version,2);
+  assert.equal(mixed.sequences[1].id,'c1:'+b.d.sequences[0].id);
+  const first='c1:'+b.d.sequences[0].first;
+  assert.equal(mixed.sequences[1].first,first);
+  assert.deepEqual(mixed.freeHandles[first],free);
+  mixed.freeHandles[first].in[0]=17;
+  assert.equal(free.in[0],-1);
+  const triangle=chain(2).d,sequence=triangle.sequences[0];
+  const last=triangle.segments[sequence.segments.at(-1)].b;
+  triangle.vertices[last]=[12,12,0];
+  for(const edge of Object.values(triangle.segments)){edge.ha=[0,0,0];edge.hb=[0,0,0];}
+  K.addSplineSegment(triangle,sequence.id,last,sequence.first);
+  sequence.closed=true;
+  const plans=new WeakMap(), pair=K.merge([triangle,triangle],plans), plan=plans.get(pair);
+  assert.equal(plan.diagnostics.independentSources,2);
+  assert.deepEqual(plan.fills.map(f=>f.id),['source:0:0','source:1:0']);
+  const [source]=K.buildSplineSurface.resolve(triangle).fills;
+  for(const [i,fill] of plan.fills.entries()){
+    assert.deepEqual(fill,{...source,id:'source:'+i+':0',
+      loops:source.loops.map(loop=>loop.map(r=>({...r,edge:'c'+i+':'+r.edge})))});
+  }
+
   assert.equal(mixed.segments['c0:'+a.ids[0]].approximation,undefined);
   assert.equal(mixed.segments['c1:'+b.ids[0]].approximation.angle,23);
   assert.equal(mixed.segments['c1:'+b.ids[1]].approximation.angle,7);

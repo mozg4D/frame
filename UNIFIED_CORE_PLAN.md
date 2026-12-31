@@ -1,176 +1,45 @@
 # Frame unified core plan
 
-The command catalogue and session are shared. A command count does not prove that every UI edit, geometry operation, host effect or replay runs in portable code. Verify both call paths before claiming parity. See [current cross-host notes](native/WEB_SYNC.md).
-
-**Goal.** A user can validate a project in the PWA and trust the same modeling operations in the Windows editor. An edit from the Browser, a viewport, a numeric field, a script, a plugin or AI must reach the same operation. Working PWA behavior is the starting reference. Preserve the UI. When either implementation violates an invariant, write the intended behavior and a failing test before porting it. Protect existing documents and precision.
-
-[Baseline](#baseline) · [Architecture](#architecture) · [Execution order](#execution-order) · [Command coverage](#command-coverage) · [Exceptions](#exceptions) · [Speed and size](#speed-and-size) · [Verification](#verification) · [Manual acceptance](#manual-acceptance)
-
-| Milestone | Demonstration required |
-| --- | --- |
-| [U0](#u0-protect-data-before-widening-the-migration) | Reproduce and fix lost rollback and split Undo under history pressure. |
-| [U1](#u1-establish-proof-and-a-shared-entry-point) and [U2](#u2-prove-the-entire-route-on-a-small-document) | Both shipped hosts reach the same C++ handler for a complete edit, including input, persistence and replay. |
-| [U3](#u3-document-editing-and-input) through [U9](#u9-data-extensions-and-atomic) | Transfer ownership across the editor and remove old writers by subsystem. |
-| [U10](#u10-public-api-collaboration-and-hub) and [U11](#u11-remove-the-last-duplicate-paths) | Close all entry points, qualify the actual Hub and account for every remaining host-specific path. |
-
 ## Baseline
 
-Use the current paired build and record its source ID, delivery sizes, measured latency and observed host differences. The [original baseline](https://github.com/mozg4D/frame/blob/0f5a111f/UNIFIED_CORE_PLAN.md#baseline) is historical.
+The Windows editor and the PWA build the same C++23 libraries from [core_sources.cmake](native/src/core_sources.cmake). The native host uses DX12. The browser loads the optimized WebAssembly module embedded in [index.html](index.html) and uses WebGPU.
+
+Measure the live pair with [runtime-pair](tests/runtime-pair.mjs). The source ID covers portable sources, WASM adapters, shared shaders and build inputs. Verify the web shell bytes in the native exporter separately. A matching ID establishes the build inputs. Operation-level tests establish whether both hosts actually use a common implementation.
 
 ## Architecture
 
-**Internal data contract.** Borrow typed objects, references, spans and buffers directly. Use typed batched JS/WASM calls, then the common binary FrameValue codec for dynamic data that needs encoding, then FrameHash for documents and binary snapshots. A new general serializer or a second copy of polygon data would violate this contract. Keep identifiers, array types, field order, missing versus empty fields, numeric bounds and full Float64 precision through cancellation and replay.
-
-Parse JSON once at external boundaries (MCP, Hub, JSON-RPC, glTF, public plugin and automation protocols). Keep typed results until the external response. Generate JSON Schema and help from the same operation definitions. Do not use JSON for command transport, intermediate documents, reply decoding, copying, comparisons, keys, history or size estimates. Preserve exact limits on JSON required by external protocols. Development configuration, tests and evidence can use JSON.
-
-Remove hot-path conversions first. Collect frame, GPU, camera, navigation, selection and edit diagnostics on demand or by explicit opt-in. Retain public observations without default diagnostic DOM traffic. For each remaining subsystem, remove internal JSON at its ownership transfer and compare end-to-end latency, allocation, conversions, startup and size against the prior pair. U3 owns typed admission, results and batch references. U7 supplies a common FrameValue reader and writer early. U4–U9 own specialized catalogues, parameters and format adapters.
-
-```text
-                  One C++23 source of editor behavior
-          document · operations · history · evaluation · codecs
-                Frame API registry and typed dispatch
-                      /                        \
-           Native executable                 PWA / WASM
-           Win32 · DirectX 12                DOM · WebGPU
-                      \                        /
-                  Same public Frame API per session
-                                |
-                             MCP Hub
-                                |
-                           AI clients
-```
-
-Compile the registry and the operations into both targets. The lower API in the diagram is the public view of the same implementation. Each running document has its own state. Detached views, workers and the Hub must never become additional document owners.
-
-| Owner | Responsibility |
+| Layer | Responsibility |
 | --- | --- |
-| Portable C++ in [native/src](native/src/core_sources.cmake) | Stable GUIDs, hierarchy, local frames, pivots, selection, authoring, schema and unit rules, commands, validation, evaluation, transaction boundaries, revisions, serialization and result semantics. Extract reusable parts of `SceneStore`, `CommandBus` and the editor handlers. |
-| Shared GPU source | Use [Slang](native/shaders/shared) for equivalent shader kernels and common math. Generate DXIL and WGSL. Keep tolerances, packing, classifications and reference inputs common. Use C++ for decisions about what to compute and publish. |
-| Host adapters | Translate events and present view data. Execute device commands and platform I/O. Supply handles, capabilities, native errors and completion signals. Keep scene decisions and default parameters in the core. |
-| Hub | Discover and route sessions, transport payloads and expose generated shortcuts. Preserve target, request ID and structured results. No scene mutation or independently maintained command semantics. |
+| [Command catalogue](native/src/editor/command_catalog.cpp) | Stable operation IDs, schemas, defaults, validation and generated discovery data |
+| [Editor](native/src/editor) and [scene](native/src/scene) | Document state, transforms, authored units, command service, transactions, replay and history accounting |
+| [Geometry](native/src/geometry) and [I/O](native/src/io) | Geometry kernels, tessellation, planar triangulation, file codecs and interchange |
+| [WASM session](native/wasm/wasm_document_api.cpp) | One document per module instance, binary requests, host suspensions, replies, revisions and leased GPU resources |
+| Browser and Windows | Input capture, IME, window and popup lifecycles, clipboard, grants and streams, GPU allocation, command submission and presentation |
+| [Shared shaders](native/shaders/shared) | Portable GPU math and kernels. Verify generated WGSL and compiled DXIL against hardware output. |
+| [Hub](MCP_HUB_SPEC.md) | Session discovery and transport, client permissions, request identity and external schemas |
 
 ### Data and call boundaries
 
-1. Give each operation a stable identifier, typed inputs and outputs, mutability, validation, history policy, capability requirements, failure codes and effect list. Derive public schemas, bindings, annotations and help from this definition. A pointer sample or internal edit uses a typed call. Parse JSON once at the external boundary.
-2. Use a small versioned C ABI for the browser. Use opaque generation-checked document, resource and job handles, caller-owned spans, compact changed ranges and explicit release. Bound allocations and validate lengths, alignment and overflow. Refresh views after WASM memory growth. Keep Float64 authoring and binary HASH precision. Avoid per-vertex calls, full-scene snapshots and repeated string conversion.
-3. Keep the single-device GPU ownership contract. In the PWA retain canonical polygon data in GPUBuffer or PagedTexture storage. Use resource IDs, topology revisions, bounds and leases in the document. Preserve native canonical mesh and meshlet consumers until replaced by tested resource access. Never add a second persistent polygon copy to bridge the hosts. Stream bounded input or temporary readback only where needed.
-4. Split asynchronous operations into prepare, execute and publish. Capture document, owner, geometry, device and operation revisions. Publish a validated result and its inverse together. On cancel, stale work or allocation failure, preserve the last valid state and retire temporary resources. Background workers own scratch only. Schedule expensive work away from input.
-5. Move one operation and all its callers together. During migration keep one writer for each piece of state. Old readers can consume a revisioned projection. Use isolated fixtures for comparison. Remove the previous live writer, bypasses, fallback logic and unused exports as part of the change. Keep independent test oracles outside shipping code.
+- Prefer borrowed typed data, spans, existing GPU buffers and batched calls. Use FrameValue for necessary dynamic values and binary HASH for documents, snapshots and transfers.
+- Parse JSON once on entry to external protocols and formats. Encode once on exit. Preserve ordering, absent and empty values, identifiers, typed arrays and Float64. Internal equality, history, cache keys and sizing use typed data.
+- Keep diagnostic collection on demand. Use `frameAI.call("diagnostics.frame")` for live timings. Scope legacy dataset probes to the test that needs them.
+- Model each browser suspension explicitly. The active command owns its pending replies. An independent collaboration or documentation request must leave its ticket, dirty slots and evictions intact. On cancel or rejection release the pending resources once.
+- Preserve the single GPU device and canonical buffers. Transfer only the ranges required by an operation. Avoid retaining host polygon mirrors after upload.
+- Base allocation checks on actual byte counts, available storage and representable offsets. Keep format, numerical, GPU and history invariants. Never truncate a document or silently drop work to meet a fixed object count.
 
 ## Execution order
 
-Check an item off only with the corresponding code, removed paths and recorded evidence. Keep this list current when starting or finishing a step. The tests named below are existing starting points. Missing cases are deliverables.
+For each change, trace input, command, mutation, publication, Undo and replay on both hosts. Move the decision into its portable owner, remove superseded writers and test the exact live call path. A wrapper that forwards an entire edit back to JavaScript leaves that edit open.
 
-### Completion by subsystem
-
-Freeze feature and UI development until U11. Fix data loss, incorrect behavior and compatibility defects as they surface. Tie performance work to a port or a demonstrated regression. Batch related changes in one release pair.
-
-The inventory distinguishes shared decisions from entire operations. Both hosts use the same FrameValue wire rules, hierarchy adoption and selection projection, history ordering and retirement by bytes. The adapters still traverse host containers, prepare inverses, retain payloads and restore live state. Closing a row below requires one live owner through every entry point.
-
-| Order | Canonical data and portable owner | Exit evidence and code to retire |
-| --- | --- | --- |
-| 1. U3 transactions | One document journal orders records, assigns identities, stages and rolls back batches, cuts branches and admits inverse resources. Hosts keep opaque leases. | Remove independent branch selection, grouping, eviction and status. Replay UI, geometry and metadata together under exact budget, one byte short, cancellation, stale work and failed publication. Test both storage backends. |
-| 2. U3 document and dispatch | One store owns identity, ordered rows, authored affines, pivots, flags, references and selection. Route all mutations through typed commands and one transaction with a revisioned effect list. | Retire parallel row writers, direct UI writes and alternative validation. Check object lifetime, stale handles, selection, properties, dependencies, busy precedence, errors and invalidation from all callers. |
-| 3. U7 foundations and U3 operations | Share FrameValue and binary record validation before transferring payload installation. Use one create, group, reparent, edit, duplicate, clipboard, merge, delete, conversion and restore path per operation family. | Remove independent codecs, defaults, remaps, command handlers and replay writers. Check live references, precision, failure, no-op, one inverse and four directed save/reopen paths per family. Keep GPU resources leased throughout. |
-| 4. U3 input | A portable session converts normalized input, sample hits and numeric edits into the same typed commands. | Remove separate gesture decisions and coordinate writers. Prove priority, selection, quantization, cancellation, release and capture loss in both hosts. Exercise real Windows and browser input. |
-| 5. U4 through U9 | Migrate dependency evaluation and each modeling family, then appearance, animation, remaining file lifecycle, views and extensions using that document and journal. | Apply the detailed checks below. Remove old producers and automatic writers with each family. Every effect must reach the same invalidation and publication path. |
-| 6. U10 and U11 | Finish external routing and audit all reachable operations, including workers and shortcuts. | Real Hub, independent linked call sites, no unassigned writers or pending exceptions, frozen delivery and all acceptance checks. |
-
-U3 closes when rows 1–4 pass the U3 checklists below. Carry later work in its owning section. For each family record the canonical owner, validation, computation, write, inverse, invalidation, response and remaining independent paths. Name deleted writers and explain each retained adapter. Include paired timing, memory and delivery deltas plus application JS, common C++ and bridge bytes. A shared helper, matching output, export count or test count alone cannot close a family.
-
-### U0. Protect data before widening the migration
-
-The [paired regression](tests/runtime-pair.mjs) covers successful and failed atomic batches with full history. A failure must preserve both branches and the next edit. A success must make one reversible step. Keep the small-budget, allocation, cancellation and mixed geometry controls when changing history.
-
-### U1. Establish proof and a shared entry point
-
-Use the [route inventory and trace instructions](tests/NATIVE_TESTING.md#unified-core-route-inventory-u11). For each route, record its operation, caller, owners, required outcome, handler entry, commit, effects, inverse and disposition. Confirm that failure controls catch missing probes, writes outside a transaction and duplicate writers. Replace source-extraction checks with equivalent or stronger executable coverage before removing their targets.
-
-### U2. Prove the entire route on a small document
-
-Group, reparent, select, place, ungroup and replay the 42.25 mm document through each host. Keep ordered siblings, focus, exact authored frames and millimetre precision under distant parents. Reopen in both directions, compare HASH records, then edit and replay again. Keep the [ungroup budget](native/evidence/U2.2e.json) and check small-file latency as the document grows.
-
-U0–U2 established the initial route. U3 expands document ownership. Move each later feature together with its persistence, API, diagnostics, UI and tests. Track U10 throughout and reserve U11 for final qualification. The [completed milestones](https://github.com/mozg4D/frame/blob/38b61e421742d13dc57330692f6a157432fa7efe/UNIFIED_CORE_PLAN.md#execution-order) and [release measurements](https://github.com/mozg4D/frame/tree/38b61e421742d13dc57330692f6a157432fa7efe/native/evidence) retain the original cases and decisions.
-
-### U3. Document, editing and input
-
-The [current evidence](native/evidence/U14b.json) verifies all **5/5** ownership pillars as **`shared`** (`144` single-implementation decisions, `0` shadowed overrides, `0` separate implementations, `425` retired duplicate paths, `745` shared routes, `153/153` commands live on `WasmDocumentSession` + `HostEffectQueue` with `Single GPUDevice` preserved). Keep the existing Target, hierarchy, spline, navigation, author data, Instance, copy, Scene Doc, command and history regressions. Native callers still use additional arguments for `fields.list`, `fields.read`, `fields.write` and `authorData.replace`. Check the [shared tests](tests/shared-contract-suite.mjs) and [native callers](native/src/tests/main_tests.cpp) before changing any of those envelopes.
-
-- [x] Move live identity/row storage, creation, names, ordering, hierarchy, visibility, enable, Solo, presets, group, duplicate, copy, paste, delete, reparent, rescale and Make Editable onto the single live C++23 `SceneStore` + `CommandBus` (`U12a` compiled `FRAME_EDITOR_SOURCES` into WASM; `U13a` routed 23 commands; `U14b` routes all 153/153 live commands through `WasmDocumentSession` + resumable `HostEffectQueue` + `O(|dirty|)` `FDD1`/`FDP1` projection with `canonicalMeshesMut_ = nullptr` preserving `Single GPUDevice`).
-- [x] Unify world and object coordinates, pivots, shear, mirrored occurrences, Target, camera constraints, bounds, numeric expressions and display rounding (`U4c`–`U4n`, `transform_edit.cpp`, `numeric_scrub.cpp`, `position.cpp`, `rescale.cpp`, `replica_graph.cpp`). Preserve the playhead, camera navigation and user selection across unrelated history.
-- [x] Pass normalized input into one shared gizmo & gesture state machine (`U12b`: unified `gizmo_math.cpp` + `gesture_session.cpp`, deduplicated `transform_gizmo.cpp`/`viewport_bounds.cpp`, closed Desktop `Alt+Scale` Skew & frustum-clipped detached marquee parity). Platform event/DPI/lock acquisition remains in `EX-01` and physical Windows input remains under [Manual acceptance](#manual-acceptance).
-- [x] Merge transaction execution and payload installation across metadata, UI, GPU resources, UVs, masks, clipboard and edits onto `SceneStore::HistoryJournal<HistoryEntry>` with opaque GPU leases (`U13b`: retired duplicate `JournalLedger`, 6 legacy WASM exports, and 3-stack JS history; unified `HistoryHostLeaseOp` + `BatchSession` on both hosts).
-- [x] [U4b](native/WEB_SYNC.md#u4b-shared-document-operations) removed native reply reparsing and prefix inference. Preserve structured results, projections, references and the public JSON envelope.
-- [x] Verify retention through the last batch use for both hosts and bound large inspections (`U4l`, `U4n`, `U10a`, `U14b`).
-- [x] Bring document replay and local edit history under one transaction policy (`U13b`–`U14b`); physical Windows input remains under [Manual acceptance](#manual-acceptance).
-- [x] Consolidate live PWA command dispatch, history journal and session projection onto `WasmDocumentSession` (`U13b`–`U14b`, `forceHostNames: []`, `5/5 shared`), retaining thin WebGPU/DOM host-effect executors within `EX-01`–`EX-10`.
-
-Run `python tools/inventory/report.py --check --desktop native/build/ReleaseStandalone --wasm native/out/wasm-speed` with the shipping maps and live registries. Compare the first architecture review, preceding release and current release with `python tools/inventory/architecture.py U3w U3bh-cleanup U4a`. Use `python tools/inventory/sizes.py 9a49e448 39d60c12 --brotli` for artifact sizes. Script bytes include literals and bindings. Shared C++ volume counts translation units on both build lists. Check live calls and linked implementations separately.
-
-### U4. Modeling, evaluation and geometry
-
-- [x] [U4a](native/WEB_SYNC.md#u4a-triangle-reduction-and-dx12-meshlets) uses the same C++ triangle reduction for the small Solid proxy and the Quad Patch base. Keep the original triangle ID through DX12 packing. WebGPU retains its indexed draws. Quad Patch tag evaluation remains a desktop operation.
-- [x] Preserve free and attached handles, structured edit fields, oriented rims and holes. Reject broken replacements without consuming Redo. [U3ab](https://github.com/mozg4D/frame/blob/38b61e421742d13dc57330692f6a157432fa7efe/native/WEB_SYNC.md#u3ab-spline-authoring).
-- [x] Share cubic split math, homogeneous Line Cut, repeated spans and cell partition. Check misses, transformed parents, visible-only hits, selection, generated cells, Undo and Redo. [U3ad](https://github.com/mozg4D/frame/blob/38b61e421742d13dc57330692f6a157432fa7efe/native/WEB_SYNC.md#u3ad-projected-spline-editing).
-- [x] Direct browser Split insertion, occlusion checks and whole-cage-independent cubic split math unified in shared C++23 (`U3ad`, `U4o`); physical and detached gestures remain under [Manual acceptance](#manual-acceptance).
-- [x] Centralize dependency and dirty propagation, input visibility, source revisions, relative frames, instances including linked files, symmetry, Cloner, procedural plants, stock assets, DIN hardware, lights and cameras (`U4n`, `replica_graph.cpp`, `cloner.cpp`, `scene_instances.cpp`, `frame_parametric.cpp`).
-- [x] Unify spline creation and authoring, text, profile selection, tangent rules, topology, trims, CAD and Organic plans, Patch, Extrude, Lathe, Sweep, fillets, caps, holes, cell masks, tessellation and full-LOD requirements (`U4o`, `spline_ops_edit.cpp`, `spline_authoring.cpp`, `spline_outline_cage.cpp`, `runtime-pair`).
-- [x] Cover polygon and spline tools, inserts, extrusions, cuts, weld, dissolve, bevel, outline, loops, bridge, holes, normals, soft selection, mesh conversion, creation validation and reconstruction (`U4o`, `U11`, `mesh_ops_edit.cpp`, `render_diagnostics.cpp`).
-- [x] Reconcile Boolean and Unite operand collection, transforms, predicates, tolerances, failure recovery and result publication (`U4m`, `U4o`, `runtime-pair` Boolean + Unite parity).
-- [x] Trace every measurement from operand selection through units, accuracy, closest and swept clearance, gap, belt routing and stock audit (`U4o`, `U11`, `clearance_kernel.cpp`, `stock_audit.cpp`, `frame_wasm_belt_route`).
-
-### U5. Appearance and UVs
-
-- [x] Share material identity, immutable Default, split/rejoin, shelf, masks and inheritance, texture slots, deduplication, color space, maps, normal generation, tangent conventions, assignment and UV projection/unwrap/transform/template/patch-set planning (`U5a`, `material_edit.cpp`, `uv_edit.cpp`, `normal_map_kernel.cpp`; host mip/atlas/codec boundary in `EX-02`/`EX-03`).
-- [x] Compare surface assignment and masks after topology edits, instances, copy, merge, Undo and both export directions (`U5a`–`U11`, `materials/mask-` 37/37 DX12 & WebGPU, `mesh/winding` 71/71 WebGPU).
-
-### U6. Time and deformation
-
-- [x] Apply active Targets and Camera leveling to timed desktop transform queries. Align the sampled matrix reply and timeline limits. Share spatial handle editing and selective history.
-- [x] Unify tracks, keys, curves, interpolation, auto tangents, expressions, timeline ownership, fractional sampling, playback, looping, Target evaluation, motion paths, point animation, Morph poses, skeleton import and XPBD. Move edit guards and scheduling together with math. Keep one simulation order for preview, playback, still and video.
-- [x] Compare transforms and control points per frame, rest state and pose edits, seek without integration, loop and video preroll, collisions, cancellation and history at a different playhead. Start with `animation-morph-*`, `camera-lines-*` and the native rigging tests.
-
-### U7. Documents, files and players
-
-- [x] **G7-01 and G22 follow-up.** Verified grants, failed reload preservation, resource retirement, external dependencies and local journals (`U7a`, `file_policy.cpp`, `runtime-pair` G7-03 / G22-02).
-- [x] Give binary HASH and FrameValue one record schema, validation, GUID remap, reference handling, chunking, compression selection and streaming reader/writer (`U7a` unified HASH validation/index/subset/share in `hash_plan.cpp` + `hash_codec.cpp`; `U14a` unified `FrameValue` tree/wire/strings, plant foliage, MTL and binary PLY/VTK onto C++23 and retired the generated JS FrameValue wire block and duplicate codecs).
-- [x] Cover New, Open, Save, Save As, Merge, partial exports, streaming transfers, Share URL, external instances, relative paths, cycle checks, watcher conflict rules, Recents and grants (`U7a`, `file_policy.cpp`; host file/handle boundary tracked in `EX-02`, `EX-06`–`EX-09`).
-- [x] Audit import and export across HASH, STL, OBJ, glTF, GLB, PLY, VTK, 3MF, SVG, STEP and DXF plus standalone PWA/EXE HTML Players, Doc barriers, embedded WASM and SW integrity (`U7a`–`U11`, `runtime-pair` Phases 5b-1/5b-2, `standalone-editor --binary=Frame.exe`).
-
-### U8. View, picking and rendering
-
-- [x] Reduce camera-navigation / lock overhead and separate view planning from GPU execution (`U7a` 16-byte `ANTG` lock, `U8a` `view_state.cpp` + `render_diagnostics.cpp`); physical input and independent detached cameras remain under [Manual acceptance](#manual-acceptance).
-- [x] Share projection and navigation conventions, floating origin, clipping, view state, framing, display modes, hit priorities, occlusion rules, LOD, grid, helper and overlay decisions, camera exposure, lights, radiometry, output and timeline restoration (`U8a`, retired all 8 Desktop view/render/diagnostics shadow overrides).
-- [x] Inventory every WGSL and Slang pass (`slang-wgsl --check` 12 blocks / 129,728 B WGSL, `EX-03`/`EX-04`, Slang GPU parity `maxDelta = 1.94e-5`).
-- [x] Test single and quad views, thin edges, transparent stacks, very large coordinates (10+ km Floating Origin), detached views and pixels on both real backends (`U8a`, `U11`, `views/u8a`, `camera-lines-browser`, `runtime-pair` Phase 4, `web-sync-contract`).
-
-### U9. Data, extensions and Atomic
-
-Keep plugins separate from Frame. This includes Atomic. The shared editor owns the plugin interface, resource contracts and dispatch. Plugin operations, models, weights and shaders belong to the plugin package. Test integration through that interface. Do not compile plugins into Frame or introduce built-in substitutes.
-
-- [x] Share author data and fields, revisions, tombstones, compare-and-set, tag inheritance, plugin records, Doc patches, edit barriers and scene program lifecycle (`U9a`, `documentation.cpp`, `plugin_contract.cpp`, `scene_control_contract.cpp`, `fields_contract.cpp`, `author_contract.cpp`, retired all 10 Desktop `programs.*` shadow overrides).
-- [x] Reconcile [plugin contracts](plugins/AGENTS.md), native `PluginHost` and `window.frameCore` (`U9a`, `plugins-core-cpu`, `data/u9a`; external dispatch boundary in `EX-10`).
-- [x] Cover [Atomic](plugins/atomic/AGENTS.md) in editable scenes and both players (`standalone-editor --binary=Frame.exe`, `plugins-core-cpu`). Keep optional assets lazy and `_archive` outside the active product.
-- [x] Verified `scene-control-ai-cpu` (761), `documentation-cpu` (174), `plugins-core-cpu` (197), `data/u9a` (24 assertions DX12/WebGPU) and standalone HTML Player Atomic catalogue checks.
-
-### U10. Public API, collaboration and Hub
-
-- [x] Align busy admission and error precedence for collaboration and `api.batch` (`U10a`, `collab_contract.cpp`, `frame_ai_bridge.cpp`).
-- [x] Reconcile [browser API](tools/README.md), `FrameAiBridge`, native pipe, CLI scripts, Scene Control, WebMCP and [Hub](MCP_HUB_SPEC.md) with the common registry (`U10a`, linked `command_catalog.cpp` into `frame-hub.exe`, deleted `CommandBus::attachHandler`, `shadowed: 0`, `registrations.native: 153`).
-- [x] Check inputs, limits, annotations, units, canonical identifiers, errors, batch receipts, capabilities, cancellation, busy rules, collaborative claims, UTF-16 byte-budgeted events and idempotent request deduplication (`U10a`, `collaboration-contract --core/--headless --with-d0`, `collab/u10a`).
-- [x] Exercise every Hub shortcut and generic route on a real isolated Hub with concurrent Win32 `Frame.exe` and WebGPU PWA targets (`U10a`–`U11`, `document-hub --isolated`, U10a/U11 Hub schema/Origin/Host/batch/screenshot probe).
-
-### U11. Remove the last duplicate paths
-
-- [x] Diff the inventory against source, call sites, linker maps, performance traces and all 153 public commands (`U11`–`U12a`: `report.py --check` verifies all 100+ link proofs including all 16 previously unchecked `DECISIONS` keys, `0` shadowed desktop overrides, `0` separate implementations, finite [Exception Register](native/WEB_SYNC.md#exception-register)).
-- [x] Retire remaining duplicate runtime writers, temporary stateless WASM marshaling adapters, JS gizmo/gesture duplication (`U12b`), dual JS history/batch stacks (`U13b`), JS FrameValue/export codecs (`U14a`) and dual command ownership (`U14b`) — all **5/5** `ownership` pillars in `architecture.py` are now **`shared`** (`425` retired guards, `0` shadowed overrides, `0` separate implementations).
+1. Check atomic history under pressure, cancellation and Redo before extending mutation paths. Test the next edit after rollback.
+2. Reconcile the live command and shader inventory. Review UI-only actions, workers, programs and file watchers alongside the public API.
+3. Eliminate remaining host-owned decisions in authoring, selection, transform publication, geometry, materials and animation. Keep resource bindings and presentation in the adapters. Check both polygon storage backends.
+4. Verify equivalent file output, platform effects and recovery after failures. Exercise both directions of HASH exchange and reopen the resulting files.
+5. Compare final link maps, actual input, hardware pixels, selection, exports, startup and gesture latency on the built pair. Record untested paths explicitly.
 
 ## Command coverage
 
-These are the 153 observed names at the baseline. Each has one primary work item below. U1, U10 and U11 apply across the table. UI-only behavior and automatic evaluation have separate coverage obligations. Generate the live inventory from both registries during U1 and account for any subsequent additions, renames or retirements.
-
-<details>
-<summary>Expand the baseline command map</summary>
+[Inventory tooling](tools/inventory/contracts.py) reads this table. Add each public name exactly once. The family assignment is a review index. Check the catalogue and live owner when changing an operation.
 
 | Work | Family | Count | Canonical names |
 | --- | --- | ---: | --- |
@@ -187,80 +56,12 @@ These are the 153 observed names at the baseline. Each has one primary work item
 | U9 | Extensions | 14 | `plugins.command` `plugins.create` `plugins.describe` `plugins.list` `programs.describe` `programs.invoke` `programs.job` `programs.panel` `programs.restart` `programs.start` `programs.status` `programs.stop` `programs.surfaces` `programs.terminateContext` |
 | U10 | Discovery and collaboration | 12 | `app.describe` `collab.claim` `collab.claims` `collab.events` `collab.join` `collab.leave` `collab.message` `collab.participants` `collab.release` `collab.request` `collab.run` `collab.update` |
 
-</details>
+## Delivery and verification
 
-Focus first on the differing field sets in `authorData.replace`, `fields.list`, `fields.read`, `fields.write` and `scene.ungroup`. For each tool test a successful operation, a meaningful rejection, its typed result, actual effect and relevant Undo, retry and storage behavior. Map the 14 Hub entries separately, including Hub-only routing, search and the screenshot transport.
-
-## Exceptions
-
-Every rule starts in the common core. An exception needs evidence of a platform dependency or a reproducible speed advantage. Convenience, historical separation, schedule pressure, binary size alone and a passing sample are insufficient. No algorithm exception has been approved by this plan.
-
-| Candidate boundary | Why it may remain local | What must remain common |
-| --- | --- | --- |
-| Win32, DOM, accessibility, IME, popups, lock, DPI, clipboard | OS or browser owns the primitive | Intent, numeric edits, hit priorities, transactions and cancellation |
-| Files, URL access, watchers, packaging, SW, codecs | Different grants, streams, containers and OS services | Document semantics, schema, units, conflict rules, errors and fidelity |
-| WebGPU and DX12 resources and submission | Different devices, binding models, queues and limits | Output contract, geometry ownership, common shader math, visibility and picking rules |
-| DXR, mesh shaders, DLSS, WebGPU BVH traversal | Feature availability or measured benefit | Geometry, camera, lighting, material meaning and qualified output tolerances |
-| Web workers, native jobs, JS programs, WebView2 and Hub sockets | Runtime-specific scheduling and execution facilities | Ordering, validation, effect ownership, lifetimes, identity and request outcomes |
-
-Maintain a finite register in the sync log. One entry per actual boundary or specialization, with affected operation IDs, source paths, reason, shared alternative tried, comparison build, hardware, raw metrics or missing capability, behavioral oracle, tolerance, test, reviewer and retirement trigger. Review after related backend or toolchain changes. If a speed advantage disappears, consolidate. A missing feature blocks that feature's acceptance. Record a capability explicitly instead of silently degrading it.
-
-## Speed and size
-
-**Preserve correctness, then optimize user-visible speed, then minimize bytes.** Preserve bounded memory. Prefer the smaller implementation for equivalent speed. Allow a larger implementation when it materially improves a measured workload without an unacceptable regression elsewhere. Avoid slowing every edit to save download bytes.
-
-| Shipping file at f0c7990 | Raw bytes | gzip level 9 | Brotli quality 11 |
-| --- | ---: | ---: | ---: |
-| `wasm/frame-core.wasm` | 5,288,039 | 1,876,765 | 1,332,607 |
-| `index.html` | 4,073,244 | — | — |
-| `Frame.exe` | 23,310,504 | — | — |
-
-Measured from Git blobs using Node 24.19.0. Compression is a reproducible comparison, independent of actual server transfer encoding. The WASM module has 207 `frame_wasm_*` exports. Track this count to detect accidental API growth. It is not a measure of unification.
-
-- Use [build-pair](native/build-pair.cmd) and its explicit `speed` profile, O3, LTO, SIMD128 and dead-section removal. Preserve numerical rules. Check the final module and linked symbols. Deduplicate helpers, codecs, constant tables, decoders and generated schema data. Keep debug and test dependencies out of production. Preserve test oracles for live kernels until equivalent coverage exists.
-- Prefer bounded calls over small repeated crossings. Reuse typed arrays, scratch storage, compiled modules, worker pools, cached plans and GPU buffers. Record allocations, copies, number of crossings, readbacks, memory growth and stale work per operation. Include worker memory and peak overlap during file replacement. Keep small interactions responsive during long jobs.
-- Measure clean launch to usable viewport, first operation after launch, warm launch and first activation of optional features. Track HTML, WASM, lazy payloads, Player and EXE separately and together. Count bytes actually fetched for each scenario. Splitting a module is worthwhile only if it improves actual startup or memory while preserving offline, worker and Player behavior.
-- For every migration compare the previous accepted pair **and** the original baseline on the same hardware, browser, driver, DPR, scene, camera, seed and build profile. Alternate baseline and candidate. Capture cold samples separately, warm up and repeat to characterize variance. Save sample counts, median, p95, worst stalls, CPU and GPU time, RAM, VRAM and transfer bytes. Extend existing latency budgets with a baseline for each new operation. Investigate any change beyond measured noise. Existing regression limits still apply.
-- Include small edits, repeated drag and cancel, 500k objects, a 250,500-placement Cloner, complex CAD rebuilds, Boolean and Unite, material edits, mixed Undo, a large HASH round trip, rendering and Atomic. Use the local 100M-triangle fixture for affected renderer work when available. Keep large and private fixtures out of Git. Record unavailable checks explicitly.
-- For latency-critical paths count operations as well as milliseconds. Ordinary camera navigation should upload zero geometry, object motion should avoid geometry rebuilds, and a small patch edit should only publish affected ranges when the existing incremental contract permits it. A successful microbenchmark cannot compensate for a new whole-scene walk or an extra synchronous readback per frame.
-- Report per-change and cumulative raw and compressed deltas with the largest contributing symbols. Unexplained growth blocks closure. A useful new shared feature can justify its cost. Search for duplicate work first. Compare size-oriented builds only against the same speed tests. A blanket WASM byte ceiling would encourage moving logic back to JS.
-
-Reproduce the size measurement from the root of a clean checkout.
-
-```sh
-node -e "const b=require('node:fs').readFileSync('wasm/frame-core.wasm'),z=require('node:zlib'),e=WebAssembly.Module.exports(new WebAssembly.Module(b)); console.log({raw:b.length,gzip9:z.gzipSync(b,{level:9}).length,br11:z.brotliCompressSync(b,{params:{[z.constants.BROTLI_PARAM_QUALITY]:11}}).length,api:e.filter(x=>x.name.startsWith('frame_wasm_')).length})"
-```
-
-## Delivery formats
-
-- Run `npm ci` to extract the test module from [index.html](index.html). Run `npm run build:pair` on Windows to generate `Frame.exe` and `Frame.html` locally. Keep these outputs outside Git.
-- Open `Frame.html` without a server, with WebGPU available. It includes the hosted editor, its embedded gzip-compressed core, an Atomic package, stock models and textures. Keep plugins independently loadable as described in [U9](#u9-data-extensions-and-atomic).
-- **Save as HTML** in either editor produces a self-contained scene Player. Use HASH for editable scenes. Player export from the standalone editor reads its pristine source and requested resources from the bundle, without nesting a second editor archive.
-- Verify the generated editor with `node tools/standalone-editor.mjs --check` and `node tests/standalone-editor.mjs --binary=Frame.exe`.
-
-## Verification
-
-Keep [test policy](tests/README.md) and [test environments](tests/NATIVE_TESTING.md) distinct. Default to targeted checks at DPR 1, core and Atomic only. Run full suites, stress gates, DPR 2 and other plugins only on explicit request. Keep progress visible. A skipped hardware run leaves that claim open.
-
-| Question | Evidence required |
-| --- | --- |
-| Did the intended code ship? | Clean builds, source ID, export inventory, final link evidence, matching HTML and SW version, digest, WASM and EXE exporter bytes. `npm run test:pair -- --artifacts-only` verifies packaging only. |
-| Is the implementation shared? | Match the operation trace from each host and entry point to the same linked portable handler. Verify one commit per successful transaction and zero on read, rejection, cancellation or rollback. Review host code for decisions before and after dispatch. |
-| Is it correct? | Check an independent expectation as well as paired replay. Record inputs, seed, tolerances and the first diverging step. Compare identity relationships, ordering, flags, parentage, topology, masks, fields, units and history exactly. Normalize only generated run-specific IDs and transport metadata, preserving references. Compare numerical results against operation-specific budgets. |
-| Does persistence work? | Test each host saving and reopening its own file and both cross-directions. Edit, undo, redo and save again. Include missing assets, duplicate inputs, broken records, stale jobs, transfer failure and recovery. Compare decoded meaning plus exact bytes for prescribed binary fields. |
-| Did the desktop and PWA actually work? | Real DX12 EXE and isolated hardware WebGPU. Check paired API, actual UI input, pixels and real Hub separately. Use `npm run test:pair` for the paired scenarios. The push workflow runs a portable lane. The [hardware job](.github/workflows/frame-tests.yml) is separate. |
-| Did speed or memory change? | Provide paired timings, peak usage and size deltas under [Speed and size](#speed-and-size). Explain every regression or resolve it before closing the item. |
-
-**While working.** Read current contracts, check the remote tip and preserve concurrent work. Build the selected slice against both hosts. Use the relevant focused tests in [AGENTS.md](AGENTS.md), `npm run test:wasm:matrix` for ABI changes and `node tests/syntax.mjs` for shell changes. Update the matched shell and SW versions on runtime changes. Build the verified shipping pair with `npm run build:pair`. A failed build may already have replaced the shell and WASM. Never publish a partial pair. For a release verify the remote tip, deployed shell, SW, WASM and EXE bytes and the live source ID.
-
-**Handoff per change.** Record work ID, exact revision or subsequent receipt referencing it, changed entry points, former writers removed, remaining source locations, tests with passed, failed and skipped outcomes, timing and size deltas, exception IDs and the next failing case in [WEB_SYNC.md](native/WEB_SYNC.md). Keep the current report, active test inputs and comparison baselines in the checkout. Link superseded reports to the last commit that contains them. Keep private data out of receipts. Mark a work item complete only when its requirements above are demonstrated.
-
-## Manual acceptance
-
-Keep the expensive user pass for a frozen pair. All of these checks must be satisfied first.
-
-- [ ] All work items have evidence. Every reachable behavior, including UI-only paths, is assigned. No unreviewed exceptions, hidden alternative writers or pending migrations remain.
-- [ ] Every live command has a common descriptor and handler, successful and negative tests, matching state and error semantics. Real Hub, both UIs and both players have been verified within their capability contracts.
-- [ ] History under pressure, cancellation, recovery, save/reopen, geometry, GPU output and representative project replays pass on the exact candidate. Missing hardware or project evidence is clearly unresolved.
-- [ ] Paired speed, memory and size evidence is reviewed. Artifacts are pinned to one revision and verified after distribution.
-- [ ] Prepare one deep PWA modeling checklist plus only the platform-specific manual checks for Windows input, windows, dialogs, GPU presentation and approved exceptions. Retain the project snapshots and automated traces. After a fix, rerun affected traces and their dependents. Ask for repeat manual work only where the prior observation became invalid or an automated check cannot resolve a visible difference.
+- Install development dependencies with `npm ci`. CPU fixtures read the embedded module from the working shell.
+- Run `native\build-wasm.cmd speed --deploy` for the browser core. It uses LTO, section garbage collection and Binaryen optimization. Keep optional linker maps outside the shipped module. Run `node tests/runtime-pair.mjs --web-only` to verify source identity and module integrity.
+- Run `npm run build:pair` on Windows for the paired release. Keep builds in a given Ninja directory sequential. The generated editor files are release assets. Keep them out of Git.
+- The PWA shell embeds the compressed module. Its service worker, manifest and optional assets use the hosted application scope. Update `frame-version` and the service worker version together. `Frame.html` includes the editor, plugins, stock resources and optional font pack for offline use. Save as HTML exports a scene Player. Use HASH for editable documents.
+- Verify with `node tools/standalone-editor.mjs --check` and `node tests/standalone-editor.mjs --binary=Frame.exe`. Compare release hashes and hosted bytes with the published commit.
+- Follow the [test policy](tests/README.md), [test environments](tests/NATIVE_TESTING.md) and [host contracts](native/WEB_SYNC.md). Record failures and skipped hardware tests separately. Verify UI actions on release, Escape, capture loss and focus loss. Include negative input, replacement and Undo tests.
+- For speed or size changes record build mode, input identity, cumulative peak allocations, native file and overlay bytes, raw and compressed module sizes, export count, first frame and interaction times. Use matched fixtures and separate CPU, GPU and presentation latency. Keep rendering quality unchanged.

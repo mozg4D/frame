@@ -6,10 +6,6 @@
 
 namespace frame::anim {
 
-// Single-source animation curve math shared identically by Frame.exe (AnimationTrack)
-// and PWA (wasm/frame-core.wasm -> index.html frameAutoSlope / frameSegmentControl /
-// frameBezierTime / frameSampleCurveComponent / frameSampleRaw).
-
 enum class KeyMode : u8 {
     Hard = 0, // Linear segment endpoint (zero tangent)
     Soft = 1, // Cubic Bezier endpoint (auto or explicit handles)
@@ -41,6 +37,29 @@ struct AxisKey {
     u64 reserved;    // Offset 56 (total 64 bytes)
 };
 static_assert(sizeof(AxisKey) == 64, "Anim AxisKey ABI layout must be 64 bytes");
+
+// A Curves handle is a signed frame delta and a value delta. Drag coupling
+// uses display pixels, while interpolation is always stored in authored units.
+struct Handle {
+    f64 time = 0.0;
+    f64 value = 0.0;
+    bool operator==(const Handle&) const = default;
+};
+enum class CurveOp : u8 { Read, Drag, Equal, Hard, Soft };
+struct CurveChange {
+    CurveOp op = CurveOp::Read;
+    int side = 0; // -1 incoming, +1 outgoing, 0 key
+    bool independent = false;
+    Handle target{};
+    f64 pixelsPerFrame = 1.0;
+    f64 pixelsPerValue = 1.0;
+};
+struct CurveHandles {
+    Handle in{}, out{};
+    KeyMode mode = KeyMode::Hard;
+    bool automatic = false;
+};
+bool curveHandles(const AxisKey* keys, u32 count, u32 index, const CurveChange& change, CurveHandles& result);
 
 // Overflow-safe Fritsch-Butland weighted harmonic auto slope at interior key (fCur, vCur).
 f64 autoSlopeFritschButland(f64 fPrev, f64 vPrev, f64 fCur, f64 vCur, f64 fNext, f64 vNext);

@@ -25,7 +25,8 @@ npm run test:atomic        # Atomic plugin physics & WebGPU suite
 
 - `tests/results/progress.json`: active stage heartbeat while buffered suites run.
 - `tests/results/latest.json` (replaces the previous report): `index.html` SHA-256, stage assertions, load/operation latencies, CPU/GPU frame distributions, and WebGPU validation/error scopes.
-- `tests/comprehensive.mjs` reuses the report directory for its scope. Preserve any run needed for comparison before starting the next run.\n- Embedded browser runner: serve the repo root and open `/tests/index.html` to run the shared `window.frameAI` suite (`tests/suite.js`) inside an iframe.
+- `tests/comprehensive.mjs` reuses the report directory for its scope. Preserve any run needed for comparison before starting the next run.
+- Embedded browser runner: serve the repo root and open `/tests/index.html` to run the shared `window.frameAI` suite (`tests/suite.js`) inside an iframe.
 
 ## Fixtures, Corpora & Adapters
 

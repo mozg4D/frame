@@ -126,20 +126,22 @@ struct WasmDocumentSession {
     bool                                            hasSyncedStamp = false;
 
     struct ActiveExec {
-        bool                                active      = false;
+        bool                                independent = false;
+        editor::ai_detail::HostEffectContext effects;
         u32                                 execId      = 0u;
-        u32                                 rounds      = 0u;
         u32                                 heldTicket  = 0u;
         std::string                         cmdName;
         hash::FrameValue                    argsVal     = hash::FrameValue::makeObject();
         editor::ai_detail::SessionRevisions beforeRevs{};
     };
-    ActiveExec                                      exec{};
+    std::unordered_map<u32, ActiveExec>             suspended;
+    u32                                             foreground = 0u;
     u32                                             nextExecId = 1u;
     editor::ai_detail::SessionRevisions             batchBeforeRevs{};
 
     ~WasmDocumentSession() {
-        abortActiveExec();
+        for (const auto& [id, exec] : suspended)
+            if (exec.heldTicket) bus.service.close(exec.heldTicket);
         batchSession.abort();
         scene.setHostLeaseCallbacks({});
     }
@@ -187,46 +189,6 @@ struct WasmDocumentSession {
         return r;
     }
 
-    void abortActiveExec() {
-        if (!exec.active) return;
-        if (exec.heldTicket != 0u) {
-            bus.service.close(exec.heldTicket);
-            exec.heldTicket = 0u;
-        }
-        effectCtx.clearAll();
-        exec.active = false;
-        exec.execId = 0u;
-        exec.rounds = 0u;
-        exec.cmdName.clear();
-        exec.argsVal = hash::FrameValue::makeObject();
-    }
-
-    void reset() {
-        abortActiveExec();
-        batchSession.abort();
-        clipboard.clear();
-        scene.clear();
-        state->collabPayloads.clear();
-        state->hostAmbiguousGuids.clear();
-        state->hostExtraAuthorAllocated.clear();
-        state->hostDocStampOverride.reset();
-        state->hostNowMsOverride.reset();
-        state->hostImportReport.reset();
-        state->hasHostImportReport = false;
-        state->clearExportHandles();
-        state->componentSelectionRevision = 1u;
-        state->viewRevision               = 1u;
-        state->timelineRevision           = 1u;
-        lastOwnersSnapshot.clear();
-        lastOwnersEntityCount = 0u;
-        hasOwnersSnapshot = false;
-        hasSyncedStamp = false;
-        state->collabDocId = scene.allocateFreshGuid().toHex();
-        state->collabDocEpoch = state->collabDocId;
-        state->collabStore.reset(scene.allocateFreshGuid().toHex(),
-            editor::collab::DocumentStamp{state->collabDocId, state->collabDocEpoch, 0u, true});
-    }
-
     editor::collab::DocumentStamp effectiveDocStamp() const {
         if (state->hostDocStampOverride.has_value()) {
             const auto& s = *state->hostDocStampOverride;
@@ -250,22 +212,11 @@ struct WasmDocumentSession {
     }
 };
 
-constexpr u32 kMaxDocumentSessions = 1024u;
-std::unordered_map<u32, std::unique_ptr<WasmDocumentSession>> gDocSessions;
-u32 gNextDocSessionId = 1u;
-u32 gDefaultDocSessionId = 0u;
-
-WasmDocumentSession* defaultWasmDocumentSession() {
-    if (gDefaultDocSessionId != 0u) {
-        if (auto it = gDocSessions.find(gDefaultDocSessionId); it != gDocSessions.end()) return it->second.get();
-        gDefaultDocSessionId = 0u;
-    }
-    if (gDocSessions.size() >= kMaxDocumentSessions) return nullptr;
-    const u32 id = gNextDocSessionId++;
-    if (id == 0u) return nullptr;
-    auto [it, _] = gDocSessions.emplace(id, std::make_unique<WasmDocumentSession>());
-    gDefaultDocSessionId = id;
-    return it->second.get();
+// There is one editor per WebAssembly instance. Workers instantiate only the
+// operations they need and never construct a document.
+WasmDocumentSession& document() {
+    static WasmDocumentSession doc;
+    return doc;
 }
 
 void appendU16(std::vector<u8>& out, u16 v) {
@@ -331,124 +282,28 @@ void appendBytes(std::vector<u8>& out, std::span<const u8> b) {
 } // namespace
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_default_v1() {
-    auto* doc = defaultWasmDocumentSession();
-    return doc ? gDefaultDocSessionId : 0u;
+    return static_cast<u32>(reinterpret_cast<uintptr_t>(&document()));
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_create_v1() {
-    if (gDocSessions.size() >= kMaxDocumentSessions) {
-        setLastError("frame_wasm_doc_session_create_v1: session limit reached");
-        return 0u;
-    }
-    const u32 id = gNextDocSessionId++;
-    if (id == 0u) return 0u;
-    gDocSessions.emplace(id, std::make_unique<WasmDocumentSession>());
-    return id;
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_destroy_v1(uint32_t handle) {
-    if (handle == gDefaultDocSessionId) gDefaultDocSessionId = 0u;
-    return gDocSessions.erase(handle) > 0u ? 1u : 0u;
-}
-
-// Single shared CommandService per live WasmDocumentSession (no split-brain tickets
-// between direct commands, gestures, edit.history and api.batch).
 FRAME_WASM_EXPORT uint32_t frame_wasm_command_open_v1(uint32_t op, uint32_t count, uint32_t flags) {
     if (flags & ~15u) return 0u;
-    auto* doc = defaultWasmDocumentSession();
-    return doc ? doc->bus.service.open(static_cast<editor::Operation>(op), count,
-                                       flags & 1u, flags & 2u, flags & 4u, flags & 8u) : 0u;
+    auto& service = document().bus.service;
+    return service.open(static_cast<editor::Operation>(op), count,
+                                       flags & 1u, flags & 2u, flags & 4u, flags & 8u);
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_command_step_v1(uint32_t ticket, uint32_t success) {
     if (success > 1u) return 0u;
-    auto* doc = defaultWasmDocumentSession();
-    return doc ? static_cast<uint32_t>(doc->bus.service.step(ticket, success != 0u)) : 0u;
+    auto& service = document().bus.service;
+    return static_cast<uint32_t>(service.step(ticket, success != 0u));
 }
 
 FRAME_WASM_EXPORT uint64_t frame_wasm_command_close_v2(uint32_t ticket, uint32_t restored) {
-    auto* doc = defaultWasmDocumentSession();
-    if (!doc || !doc->bus.service.owns(ticket)) return 0u;
-    const auto receipt = doc->bus.service.receipt(ticket, restored == 1u);
-    doc->bus.service.close(ticket);
+    auto& service = document().bus.service;
+    if (!service.owns(ticket)) return 0u;
+    const auto receipt = service.receipt(ticket, restored == 1u);
+    service.close(ticket);
     return (static_cast<uint64_t>(receipt.failedIndex + 1) << 32) | receipt.completed;
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_reset_v1(uint32_t handle) {
-    auto it = gDocSessions.find(handle);
-    if (it == gDocSessions.end()) {
-        setLastError("frame_wasm_doc_session_reset_v1: invalid session handle");
-        return 0u;
-    }
-    it->second->reset();
-    return 1u;
-}
-
-// Zero-JSON typed binary FrameValue command dispatch directly into the live portable
-// SceneStore + CommandBus + FrameAiSessionState inside WASM.
-// Output packet: "FDS1" (4) + u8 ok + str errorCode + str message + u8 hasData + bytes FrameValue.
-FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_dispatch_v1(
-    uint32_t handle,
-    uint32_t cmdPtr, uint32_t cmdLen,
-    uint32_t argsFvPtr, uint32_t argsFvLen) {
-    auto it = gDocSessions.find(handle);
-    if (it == gDocSessions.end()) {
-        setLastError("frame_wasm_doc_session_dispatch_v1: invalid session handle");
-        return 0u;
-    }
-    const auto* cmdChars = reinterpret_cast<const char*>(static_cast<uintptr_t>(cmdPtr));
-    if (cmdLen == 0u || cmdLen > 256u || !readableRange(cmdChars, cmdLen, 1u)) {
-        setLastError("frame_wasm_doc_session_dispatch_v1: invalid command name");
-        return 0u;
-    }
-    std::string cmdName(cmdChars, cmdLen);
-    hash::FrameValue argsVal = hash::FrameValue::makeObject();
-    if (argsFvLen > 0u) {
-        const auto* fvBytes = reinterpret_cast<const u8*>(static_cast<uintptr_t>(argsFvPtr));
-        if (!readableRange(fvBytes, argsFvLen, 1u)) {
-            setLastError("frame_wasm_doc_session_dispatch_v1: unreadable FrameValue args");
-            return 0u;
-        }
-        if (!hash::decodeFrameValue(std::span<const u8>(fvBytes, argsFvLen), argsVal)) {
-            setLastError("frame_wasm_doc_session_dispatch_v1: corrupt FrameValue args");
-            return 0u;
-        }
-        hash::normalizeNumericKindsToDouble(argsVal);
-    }
-
-    auto& doc = *it->second;
-    // Synchronous single-shot dispatch_v1 cannot suspend for HostEffects; keep effects unbound during dispatch_v1.
-    struct ScopedDisableEffects {
-        editor::ai_detail::HostEffectContext*& slot;
-        editor::ai_detail::HostEffectContext*  prev;
-        explicit ScopedDisableEffects(editor::ai_detail::HostEffectContext*& s) : slot(s), prev(s) { slot = nullptr; }
-        ~ScopedDisableEffects() { slot = prev; }
-    } noEffects{doc.state->effects};
-    std::shared_ptr<editor::reply::Data> capture;
-    editor::LocalCallStatus local{};
-    local.capture = &capture;
-    local.ticket  = doc.bus.service.activeTicket();
-    (void)editor::ai_detail::executeCommand(cmdName, &argsVal, doc.bus, doc.scene, &local);
-
-    std::vector<u8> out;
-    out.reserve(128u);
-    out.push_back('F');
-    out.push_back('D');
-    out.push_back('S');
-    out.push_back('1');
-    out.push_back(local.ok ? 1u : 0u);
-    appendStr(out, local.ok ? std::string_view{} : std::string_view(local.errorCode ? local.errorCode : "COMMAND_FAILED"));
-    appendStr(out, local.errorMessage);
-    if (capture) {
-        std::vector<u8> fvOut;
-        hash::encodeFrameValue(capture->take(), fvOut);
-        out.push_back(1u);
-        appendBytes(out, fvOut);
-    } else {
-        out.push_back(0u);
-        appendU32(out, 0u);
-    }
-    return storeBytesResult(std::move(out));
 }
 
 namespace {
@@ -459,6 +314,7 @@ struct HostByteReader {
     size_t    pos = 0u;
 
     bool rem(size_t n) const noexcept { return n <= (len - pos); }
+    bool rows(size_t count, size_t stride) const noexcept { return count <= (len - pos) / stride; }
     bool u8v(u8& out) noexcept {
         if (!rem(1u)) return false;
         out = ptr[pos++];
@@ -497,16 +353,16 @@ struct HostByteReader {
         out = static_cast<i64>(v);
         return true;
     }
-    bool str(std::string& out, size_t maxBytes = 16u * 1024u * 1024u) {
+    bool str(std::string& out) {
         u32 n = 0u;
-        if (!u32v(n) || n > maxBytes || !rem(n)) return false;
+        if (!u32v(n) || !rem(n)) return false;
         out.assign(reinterpret_cast<const char*>(ptr + pos), n);
         pos += n;
         return true;
     }
-    bool bytes(std::span<const u8>& out, size_t maxBytes = 32u * 1024u * 1024u) noexcept {
+    bool bytes(std::span<const u8>& out) noexcept {
         u32 n = 0u;
-        if (!u32v(n) || n > maxBytes || !rem(n)) return false;
+        if (!u32v(n) || !rem(n)) return false;
         out = std::span<const u8>(ptr + pos, n);
         pos += n;
         return true;
@@ -536,13 +392,12 @@ std::vector<u8> makeHostHeader(bool ok, std::string_view errCode = {}, std::stri
 //   3 = SyncAuthorScope      (FrameValue {present, absent, ambiguous, envelopes, allocations})
 //   4 = CollabBeginRun       (sid, reqId, name, keyBytes, hasDoc, docPin, hasExp, expEpoch, expRev)
 //   5 = CollabCheckQueuedRun (sid, initialDocId, hasExp, started, expEpoch, expRev)
-//   6 = CollabFinishRun      (sid, reqId, ok, errCode, errMsg, errCompleted, payBytes, hasPayload, payloadFv)
+//   6 = CollabFinishRun      (sid, reqId, ok, errCode, errMsg, errCompleted, hasPayload, payloadFv)
 //   7 = CollabObserveCommand (phase, name, sid, reqId, errCode, targets[])
 FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
     uint32_t handle, uint32_t op, uint32_t ptr, uint32_t len) {
     setLastError({});
-    auto it = gDocSessions.find(handle);
-    if (it == gDocSessions.end()) {
+    if (handle != frame_wasm_doc_session_default_v1()) {
         setLastError("frame_wasm_doc_session_host_v1: invalid session handle");
         return 0u;
     }
@@ -551,7 +406,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
         setLastError("frame_wasm_doc_session_host_v1: unreadable payload");
         return 0u;
     }
-    auto& doc = *it->second;
+    auto& doc = document();
     HostByteReader r{raw, len, 0u};
 
     switch (op) {
@@ -559,7 +414,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
         std::string id, epoch;
         f64 revD = 0.0, nowD = 0.0;
         u8 ready = 1u;
-        if (!r.str(id, 4096u) || !r.str(epoch, 4096u) || !r.f64v(revD) || !r.u8v(ready) || !r.f64v(nowD) || r.pos != r.len) {
+        if (!r.str(id) || !r.str(epoch) || !r.f64v(revD) || !r.u8v(ready) || !r.f64v(nowD) || r.pos != r.len) {
             setLastError("SyncStamp: malformed payload");
             return 0u;
         }
@@ -582,7 +437,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
 
     case 1u: { // SyncOwners
         u32 count = 0u;
-        if (!r.u32v(count) || count > 2000000u) {
+        if (!r.u32v(count) || !r.rows(count, 8u)) {
             setLastError("SyncOwners: invalid owner count");
             return 0u;
         }
@@ -593,7 +448,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
         seen.reserve(count);
         for (u32 i = 0u; i < count; ++i) {
             std::string hStr, pStr;
-            if (!r.str(hStr, 256u) || !r.str(pStr, 256u)) {
+            if (!r.str(hStr) || !r.str(pStr)) {
                 setLastError("SyncOwners: malformed owner row");
                 return 0u;
             }
@@ -777,9 +632,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
         std::span<const u8> keyBytes;
         u8 hasDoc = 0u, hasExp = 0u;
         f64 expRevD = 0.0;
-        if (!r.str(sid, 256u) || !r.str(reqId, 65536u) || !r.str(name, 256u) ||
-            !r.bytes(keyBytes, 16u * 1024u * 1024u) || !r.u8v(hasDoc) || !r.str(docPin, 256u) ||
-            !r.u8v(hasExp) || !r.str(expEpoch, 256u) || !r.f64v(expRevD) || r.pos != r.len) {
+        if (!r.str(sid) || !r.str(reqId) || !r.str(name) ||
+            !r.bytes(keyBytes) || !r.u8v(hasDoc) || !r.str(docPin) ||
+            !r.u8v(hasExp) || !r.str(expEpoch) || !r.f64v(expRevD) || r.pos != r.len) {
             setLastError("CollabBeginRun: malformed payload");
             return 0u;
         }
@@ -829,8 +684,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
         std::string sid, initDoc, expEpoch;
         u8 hasExp = 0u, started = 0u;
         f64 expRevD = 0.0;
-        if (!r.str(sid, 256u) || !r.str(initDoc, 256u) || !r.u8v(hasExp) || !r.u8v(started) ||
-            !r.str(expEpoch, 256u) || !r.f64v(expRevD) || r.pos != r.len) {
+        if (!r.str(sid) || !r.str(initDoc) || !r.u8v(hasExp) || !r.u8v(started) ||
+            !r.str(expEpoch) || !r.f64v(expRevD) || r.pos != r.len) {
             setLastError("CollabCheckQueuedRun: malformed payload");
             return 0u;
         }
@@ -858,17 +713,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
     case 6u: { // CollabFinishRun
         std::string sid, reqId, errCode, errMsg;
         u8 runOk = 0u, errCompleted = 0u, hasPayload = 0u;
-        f64 payBytesD = 0.0;
         std::span<const u8> payloadFv;
-        if (!r.str(sid, 256u) || !r.str(reqId, 65536u) || !r.u8v(runOk) ||
-            !r.str(errCode, 256u) || !r.str(errMsg, 1024u * 1024u) || !r.u8v(errCompleted) ||
-            !r.f64v(payBytesD) || !r.u8v(hasPayload) || !r.bytes(payloadFv, 32u * 1024u * 1024u) ||
+        if (!r.str(sid) || !r.str(reqId) || !r.u8v(runOk) ||
+            !r.str(errCode) || !r.str(errMsg) || !r.u8v(errCompleted) ||
+            !r.u8v(hasPayload) || !r.bytes(payloadFv) ||
             r.pos != r.len) {
             setLastError("CollabFinishRun: malformed payload");
             return 0u;
         }
-        const size_t payBytes = (std::isfinite(payBytesD) && payBytesD >= 0.0 && payBytesD <= 9007199254740991.0)
-            ? static_cast<size_t>(payBytesD) : (editor::collab::kHistoryBytes + 1u);
         std::shared_ptr<editor::reply::Data> payloadPtr;
         if (hasPayload != 0u && !payloadFv.empty()) {
             hash::FrameValue decoded{};
@@ -882,7 +734,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
         bool retained = false;
         const auto rec = doc.state->collabStore.finishRun(
             doc.effectiveDocStamp(), sid, reqId, runOk != 0u, errCode, errMsg,
-            errCompleted != 0u, payBytes, doc.effectiveNowMs(), &evicted, &retained);
+            errCompleted != 0u, editor::ai_detail::collabReplyBytes(payloadPtr.get(), errCode, errMsg),
+            doc.effectiveNowMs(), &evicted, &retained);
         if (retained && payloadPtr && (runOk != 0u || errCompleted != 0u)) {
             doc.state->collabPayloads[editor::ai_detail::collabPayloadKey(sid, reqId)] = payloadPtr;
         }
@@ -900,9 +753,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
         u8 phase = 0u;
         std::string cmdName, sid, reqId, errCode;
         u32 targetCount = 0u;
-        if (!r.u8v(phase) || phase > 2u || !r.str(cmdName, 256u) || !r.str(sid, 256u) ||
-            !r.str(reqId, 65536u) || !r.str(errCode, 256u) || !r.u32v(targetCount) ||
-            targetCount > 1000000u) {
+        if (!r.u8v(phase) || phase > 2u || !r.str(cmdName) || !r.str(sid) ||
+            !r.str(reqId) || !r.str(errCode) || !r.u32v(targetCount) ||
+            !r.rows(targetCount, 4u)) {
             setLastError("CollabObserveCommand: malformed payload");
             return 0u;
         }
@@ -910,7 +763,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
         targets.reserve(targetCount);
         for (u32 i = 0u; i < targetCount; ++i) {
             std::string t;
-            if (!r.str(t, 1024u * 1024u)) {
+            if (!r.str(t)) {
                 setLastError("CollabObserveCommand: malformed target");
                 return 0u;
             }
@@ -934,7 +787,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
     case 8u: { // SyncImportReport (u8 hasReport + bytes reportFv)
         u8 hasRep = 0u;
         std::span<const u8> repFv;
-        if (!r.u8v(hasRep) || !r.bytes(repFv, 16u * 1024u * 1024u) || r.pos != r.len) {
+        if (!r.u8v(hasRep) || !r.bytes(repFv) || r.pos != r.len) {
             setLastError("SyncImportReport: malformed payload");
             return 0u;
         }
@@ -955,7 +808,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
 
     case 9u: { // ReadProjection (WASM -> Web O(|dirty|) incremental binary projection "FDP1")
         u32 domainMask = 0u, flags = 0u, slotCount = 0u;
-        if (!r.u32v(domainMask) || !r.u32v(flags) || !r.u32v(slotCount) || slotCount > 2000000u) {
+        if (!r.u32v(domainMask) || !r.u32v(flags) || !r.u32v(slotCount) || !r.rows(slotCount, 4u)) {
             setLastError("ReadProjection: malformed header");
             return 0u;
         }
@@ -1115,14 +968,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
                 setLastError("SyncWebState: truncated view header"); return 0u;
             }
             std::memcpy(viewShades, r.ptr + r.pos, 4u); r.pos += 4u;
-            if (!r.u32v(vw) || !r.u32v(vh) || !r.u8v(vfl) || !r.u8v(coords) || !r.u8v(cMode) || !r.u32v(cAxCnt) || cAxCnt > 16u) {
+            if (!r.u32v(vw) || !r.u32v(vh) || !r.u8v(vfl) || !r.u8v(coords) || !r.u8v(cMode) || !r.u32v(cAxCnt) || !r.rows(cAxCnt, 4u)) {
                 setLastError("SyncWebState: truncated view flags"); return 0u;
             }
             std::vector<u32> cAxes(cAxCnt);
             for (u32 i = 0u; i < cAxCnt; ++i) {
                 if (!r.u32v(cAxes[i])) { setLastError("SyncWebState: truncated curves axes"); return 0u; }
             }
-            if (!r.u32v(camLen) || camLen > 64u || !r.rem(static_cast<size_t>(camLen) * 8u)) {
+            if (!r.u32v(camLen) || !r.rows(camLen, 8u)) {
                 setLastError("SyncWebState: truncated camera array"); return 0u;
             }
             std::vector<f64> cam(camLen);
@@ -1161,19 +1014,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
                 static_cast<f32>(doc.state->activeViewW) / static_cast<f32>(doc.state->activeViewH),
                 doc.scene.gpuOrigin());
             doc.state->viewCams[doc.state->activeViewIndex] = doc.state->activeViewCam;
-            if ((flags & 4u) != 0u) {
-                u32 detCnt = 0u;
-                if (!r.u32v(detCnt) || detCnt > 128u) { setLastError("SyncWebState: invalid detached count"); return 0u; }
-                std::vector<std::pair<u32, u8>> detList;
-                detList.reserve(detCnt);
-                for (u32 i = 0u; i < detCnt; ++i) {
-                    u32 dIdx = 0u;
-                    u8 dKind = 0u;
-                    if (!r.u32v(dIdx) || !r.u8v(dKind)) { setLastError("SyncWebState: truncated detached view"); return 0u; }
-                    detList.emplace_back(dIdx, static_cast<u8>(dKind & 3u));
-                }
-                doc.state->windowRegistry.syncDetached(detList, idx);
-            }
         }
         if (sectionMask & 128u) { // kSyncSceneSettings
             u8 du = 0u, ru = 0u;
@@ -1187,7 +1027,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
         }
         if (sectionMask & 16u) { // kSyncMaterials
             u32 matCnt = 0u;
-            if (!r.u32v(matCnt) || matCnt > 131072u) { setLastError("SyncWebState: invalid material count"); return 0u; }
+            if (!r.u32v(matCnt) || !r.rows(matCnt, 16u + 4u + 1u + 15u * 8u + 5u * 4u)) { setLastError("SyncWebState: invalid material count"); return 0u; }
             std::vector<MaterialRecord> nextMats;
             nextMats.reserve(matCnt);
             for (u32 i = 0u; i < matCnt; ++i) {
@@ -1195,7 +1035,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
                 MaterialRecord m{};
                 m.uid = Guid128::fromWireBytes(r.ptr + r.pos); r.pos += 16u;
                 u8 mfl = 0u;
-                if (!r.str(m.name, 4096u) || !r.u8v(mfl) || !r.rem(15u * 8u + 5u * 4u)) {
+                if (!r.str(m.name) || !r.u8v(mfl) || !r.rem(15u * 8u + 5u * 4u)) {
                     setLastError("SyncWebState: truncated material fields"); return 0u;
                 }
                 m.isRuntimeExternal = (mfl & 2u) != 0u;
@@ -1219,7 +1059,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
         bool touchedEntities = false;
         if (sectionMask & (4u | 8u)) { // kSyncEntitiesDelta | kSyncEntitiesFull
             u32 delCnt = 0u, upsCnt = 0u;
-            if (!r.u32v(delCnt) || delCnt > 2000000u || !r.rem(static_cast<size_t>(delCnt) * 16u)) {
+            if (!r.u32v(delCnt) || !r.rows(delCnt, 16u)) {
                 setLastError("SyncWebState: invalid delete list"); return 0u;
             }
             for (u32 i = 0u; i < delCnt; ++i) {
@@ -1229,10 +1069,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
                     touchedEntities = true;
                 }
             }
-            if (!r.u32v(upsCnt) || upsCnt > 2000000u) {
+            if (!r.u32v(upsCnt) || !r.rows(upsCnt, 32u + 16u + 16u + 96u + 96u + 4u)) {
                 setLastError("SyncWebState: invalid upsert count"); return 0u;
             }
-            std::vector<std::pair<EntityId, Guid128>> pendingParents;
+            std::vector<SceneStore::HostParent> pendingParents;
             pendingParents.reserve(upsCnt);
             for (u32 i = 0u; i < upsCnt; ++i) {
                 if (!r.rem(32u)) { setLastError("SyncWebState: truncated entity header"); return 0u; }
@@ -1248,17 +1088,32 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
                     !r.u32v(meshIdx) || !r.u32v(matId) || !r.rem(16u + 96u + 96u)) {
                     setLastError("SyncWebState: truncated entity body"); return 0u;
                 }
+                const auto kind = static_cast<EntityKind>(kindU);
+                if (!isAuthoredKind(kind)) {
+                    setLastError("SyncWebState: invalid entity kind"); return 0u;
+                }
                 std::memcpy(sph, r.ptr + r.pos, 16u); r.pos += 16u;
                 std::memcpy(loc.data(), r.ptr + r.pos, 96u); r.pos += 96u;
                 std::memcpy(piv.data(), r.ptr + r.pos, 96u); r.pos += 96u;
-                if (!r.str(name, 4096u)) { setLastError("SyncWebState: truncated entity name"); return 0u; }
+                if (!r.str(name)) { setLastError("SyncWebState: truncated entity name"); return 0u; }
 
+                InstanceParams source{};
+                u8 clonerSurface = 0;
+                if (kind == EntityKind::Instance || kind == EntityKind::Cloner || kind == EntityKind::Target) {
+                    if (!r.rem(16u)) { setLastError("SyncWebState: truncated reference"); return 0u; }
+                    source.sourceGuid = Guid128::fromWireBytes(r.ptr + r.pos);
+                    r.pos += 16u;
+                    if ((kind == EntityKind::Instance && !r.str(source.externalFile)) ||
+                        (kind == EntityKind::Cloner && !r.u8v(clonerSurface))) {
+                        setLastError("SyncWebState: truncated source"); return 0u;
+                    }
+                }
                 EntityId eid = g.isValid() ? doc.scene.findByGuid(g) : EntityId::invalid();
                 const BoundingSphere4f bSph{sph[0], sph[1], sph[2], sph[3]};
                 if (!eid.isValid() || !doc.scene.isAlive(eid)) {
                     EntityCreateDesc desc{};
                     desc.name            = std::move(name);
-                    desc.kind            = static_cast<EntityKind>(kindU);
+                    desc.kind            = kind;
                     desc.flags           = fl;
                     desc.guid            = g;
                     desc.local           = SceneFrame::fromMm(loc);
@@ -1274,7 +1129,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
                     doc.scene.setVisible(eid, (fl & kEntityVisible) != 0u);
                     doc.scene.setEnabled(eid, (fl & kEntityEnabled) != 0u);
                     doc.scene.setLocalTransform(eid, SceneFrame::fromMm(loc));
-                    if (hasPiv) doc.scene.setLocalPivot(eid, SceneFrame::fromMm(piv));
                     if (doc.scene.meshIndices()[doc.scene.toDense(eid)] != meshIdx) {
                         doc.scene.setMeshIndex(eid, meshIdx, bSph);
                     }
@@ -1284,28 +1138,25 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
                 }
                 if (eid.isValid()) {
                     doc.scene.setFolded(eid, folded != 0u);
-                    pendingParents.emplace_back(eid, pg);
+                    doc.scene.syncHostOwner(eid, kind, sibOrd, hasPiv != 0u,
+                                            hasPiv ? SceneFrame::fromMm(piv) : SceneFrame{},
+                                            std::move(source), clonerSurface != 0u);
+                    pendingParents.push_back({eid, pg});
                     touchedEntities = true;
                 }
             }
-            for (const auto& [eid, pg] : pendingParents) {
-                const EntityId par = pg.isValid() ? doc.scene.findByGuid(pg) : EntityId::invalid();
-                if (doc.scene.parentOf(eid) != par && par != eid) {
-                    (void)doc.scene.reparentEntity(eid, par, false, false);
-                }
+            if (!doc.scene.publishHostParents(pendingParents)) {
+                setLastError("SyncWebState: invalid parent graph"); return 0u;
             }
             if (touchedEntities || clearBefore) {
                 JobSystem jobs(1);
                 doc.scene.evaluateHierarchy(jobs);
                 doc.hasOwnersSnapshot = false;
-                std::vector<u32> tmpSlots;
-                bool tmpOv = false;
-                doc.scene.drainDirtyEntitySlots(tmpSlots, tmpOv);
             }
         }
         if (sectionMask & 2u) { // kSyncSelection
             u32 selCnt = 0u, compCnt = 0u, soloCnt = 0u;
-            if (!r.u32v(selCnt) || selCnt > 2000000u || !r.rem(static_cast<size_t>(selCnt + 1u) * 16u)) {
+            if (!r.u32v(selCnt) || !r.rem(16u) || selCnt > (r.len - r.pos - 16u) / 16u) {
                 setLastError("SyncWebState: invalid selection list"); return 0u;
             }
             std::vector<EntityId> selIds;
@@ -1320,18 +1171,18 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
             std::string mode, scope, falloff;
             u8 softEn = 0u, soloOn = 0u;
             f64 softRad = 100.0;
-            if (!r.str(mode, 64u) || !r.str(scope, 64u) || !r.u32v(compCnt) || compCnt > 2000000u) {
+            if (!r.str(mode) || !r.str(scope) || !r.u32v(compCnt) || !r.rows(compCnt, 4u)) {
                 setLastError("SyncWebState: truncated component selection"); return 0u;
             }
             std::vector<std::string> comps;
             comps.reserve(compCnt);
             for (u32 i = 0u; i < compCnt; ++i) {
                 std::string c;
-                if (!r.str(c, 256u)) { setLastError("SyncWebState: truncated component token"); return 0u; }
+                if (!r.str(c)) { setLastError("SyncWebState: truncated component token"); return 0u; }
                 comps.push_back(std::move(c));
             }
-            if (!r.u8v(softEn) || !r.f64v(softRad) || !r.str(falloff, 64u) || !r.u8v(soloOn) || !r.u32v(soloCnt) ||
-                soloCnt > 2000000u || !r.rem(static_cast<size_t>(soloCnt) * 16u)) {
+            if (!r.u8v(softEn) || !r.f64v(softRad) || !r.str(falloff) || !r.u8v(soloOn) || !r.u32v(soloCnt) ||
+                !r.rows(soloCnt, 16u)) {
                 setLastError("SyncWebState: truncated soft/solo selection"); return 0u;
             }
             std::vector<EntityId> soloIds;
@@ -1365,7 +1216,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
         }
         if (sectionMask & 64u) { // kSyncDocs
             std::string docText;
-            if (!r.str(docText, 32u * 1024u * 1024u)) { setLastError("SyncWebState: truncated doc text"); return 0u; }
+            if (!r.str(docText)) { setLastError("SyncWebState: truncated doc text"); return 0u; }
             doc.scene.documentation().loadFromHash(std::move(docText));
         }
         if (r.pos != r.len) {
@@ -1374,11 +1225,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
         }
         // Drain dirty/delta buffers when syncing non-view domains so next exec DirtyDiff has zero echo.
         if (sectionMask != 1u || clearBefore) {
-            std::vector<u32> ds;
-            std::vector<Guid128> dd;
-            bool ov = false;
-            doc.scene.drainDirtyEntitySlots(ds, ov);
-            doc.scene.drainStructureDelta(ds, dd, ov);
+            doc.scene.discardHostChanges();
         }
         auto out = makeHostHeader(true);
         appendU32(out, doc.scene.count());
@@ -1455,6 +1302,7 @@ std::vector<u8> makeBatchHeader(bool ok, std::string_view errCode = {}, std::str
     out.push_back(ok ? 1u : 0u);
     appendStr(out, ok ? std::string_view{} : errCode);
     appendStr(out, ok ? std::string_view{} : errMsg);
+    if (!ok) appendU32(out, 0u); // A rejected begin has no evictions and must leave an active edit intact.
     return out;
 }
 
@@ -1728,25 +1576,19 @@ void appendBatchStepResult(std::vector<u8>& out,
     out.push_back(static_cast<u8>(res.kind));
     appendU32(out, res.index);
     appendStr(out, res.name);
-    out.push_back(res.hasRefBinding ? 1u : 0u);
-    appendU32(out, res.admission);
     out.push_back(res.atomic ? 1u : 0u);
     out.push_back(res.allOk ? 1u : 0u);
     out.push_back(res.reservationFailed ? 1u : 0u);
     appendStr(out, res.errorCode);
     appendStr(out, res.errorMessage);
-    if (res.kind == editor::ai_detail::BatchStepResult::Kind::InvokeHost) {
-        std::vector<u8> fv;
-        hash::encodeFrameValue(res.resolvedArgs, fv);
-        appendBytes(out, fv);
-    } else if (res.kind == editor::ai_detail::BatchStepResult::Kind::Done) {
+    if (res.kind == editor::ai_detail::BatchStepResult::Kind::Done) {
         std::vector<u8> fv;
         hash::encodeFrameValue(res.receipt, fv);
         appendBytes(out, fv);
     } else if (res.kind == editor::ai_detail::BatchStepResult::Kind::NeedHostEffects && doc != nullptr) {
-        std::vector<u8> fde1Req;
-        editor::ai_detail::HostEffectContext::encodeEnvelopeListFde1(doc->effectCtx.pendingRequests(), fde1Req);
-        appendBytes(out, fde1Req);
+        std::vector<u8> fde2Req;
+        editor::ai_detail::HostEffectContext::encodeEnvelopeListFde2(doc->effectCtx.pendingRequests(), fde2Req);
+        appendBytes(out, fde2Req);
     } else {
         appendU32(out, 0u);
     }
@@ -1770,26 +1612,18 @@ void appendBatchTrailingDiff(std::vector<u8>& out, WasmDocumentSession& doc,
     }
     const auto afterRevs = doc.captureRevisions();
     editor::ai_detail::DirtyDiff diff{};
-    diff.entityCount = doc.scene.count();
-    diff.revisions   = afterRevs;
-    for (u32 bit = 0u; bit < 16u; ++bit) {
-        if (afterRevs[bit] != doc.batchBeforeRevs[bit]) diff.dirtyMask |= (1u << bit);
-    }
-    bool structOverflow = false;
-    doc.scene.drainDirtyEntitySlots(diff.dirtySlots, diff.dirtySlotOverflow);
-    doc.scene.drainStructureDelta(diff.createdSlots, diff.deletedGuids, structOverflow);
-    if (structOverflow) diff.dirtySlotOverflow = true;
+    diff.capture(doc.scene, doc.batchBeforeRevs, afterRevs);
     doc.batchBeforeRevs = afterRevs;
 
-    std::vector<u8> fde1Post;
-    editor::ai_detail::HostEffectContext::encodeEnvelopeListFde1(doc.effectCtx.postEffects(), fde1Post);
+    std::vector<u8> fde2Post;
+    editor::ai_detail::HostEffectContext::encodeEnvelopeListFde2(doc.effectCtx.postEffects(), fde2Post);
     std::vector<u8> fdd1;
     diff.encodeFdd1(fdd1);
     doc.effectCtx.clearPostEffects();
     if (res.kind == editor::ai_detail::BatchStepResult::Kind::Done) {
         doc.effectCtx.clearAll();
     }
-    appendBytes(out, fde1Post);
+    appendBytes(out, fde2Post);
     appendBytes(out, fdd1);
 }
 
@@ -1801,8 +1635,7 @@ void appendBatchTrailingDiff(std::vector<u8>& out, WasmDocumentSession& doc,
 FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_history_v1(
     uint32_t handle, uint32_t op, uint32_t ptr, uint32_t len) {
     setLastError({});
-    auto it = gDocSessions.find(handle);
-    if (it == gDocSessions.end()) {
+    if (handle != frame_wasm_doc_session_default_v1()) {
         setLastError("frame_wasm_doc_session_history_v1: invalid session handle");
         return 0u;
     }
@@ -1811,7 +1644,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_history_v1(
         setLastError("frame_wasm_doc_session_history_v1: unreadable payload");
         return 0u;
     }
-    auto& doc = *it->second;
+    auto& doc = document();
     HostByteReader r{raw, len, 0u};
 
     switch (op) {
@@ -1866,7 +1699,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_history_v1(
         u64 approxB = 0u, uiB = 0u;
         std::string label;
         if (!r.u32v(kindU) || !r.u64v(approxB) || !r.u64v(uiB) || !r.u32v(flags) ||
-            !r.str(label, 256u) || r.pos != r.len ||
+            !r.str(label) || r.pos != r.len ||
             kindU < static_cast<u32>(HostLeaseKind::UiSnapshot) ||
             kindU > static_cast<u32>(HostLeaseKind::GeometryGpu)) {
             setLastError("CommitLease: malformed payload");
@@ -1993,7 +1826,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_history_v1(
         HistoryHostLeaseOp upd{};
         std::string hostErr;
         if (!r.u8v(hostOk) || hostOk > 1u || !r.u8v(hasUpd) || hasUpd > 1u ||
-            (hasUpd && !readLeaseOp(r, upd)) || !r.str(hostErr, 65536u) || r.pos != r.len) {
+            (hasUpd && !readLeaseOp(r, upd)) || !r.str(hostErr) || r.pos != r.len) {
             setLastError("StepTransfer: malformed payload");
             return 0u;
         }
@@ -2015,7 +1848,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_history_v1(
     case 15u: { // PackHistoryBatch
         u32 kind = 0u;
         std::span<const u8> body;
-        if (!r.u32v(kind) || !r.bytes(body, 64u * 1024u * 1024u) || r.pos != r.len) {
+        if (!r.u32v(kind) || !r.bytes(body) || r.pos != r.len) {
             setLastError("PackHistoryBatch: malformed payload");
             return 0u;
         }
@@ -2034,7 +1867,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_history_v1(
     case 16u: { // ReplayHistoryBatch
         u8 inv = 0u;
         std::span<const u8> body;
-        if (!r.u8v(inv) || inv > 1u || !r.bytes(body, 64u * 1024u * 1024u) || r.pos != r.len) {
+        if (!r.u8v(inv) || inv > 1u || !r.bytes(body) || r.pos != r.len) {
             setLastError("ReplayHistoryBatch: malformed payload");
             return 0u;
         }
@@ -2145,8 +1978,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_history_v1(
 FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_batch_v1(
     uint32_t handle, uint32_t op, uint32_t ptr, uint32_t len) {
     setLastError({});
-    auto it = gDocSessions.find(handle);
-    if (it == gDocSessions.end()) {
+    if (handle != frame_wasm_doc_session_default_v1()) {
         setLastError("frame_wasm_doc_session_batch_v1: invalid session handle");
         return 0u;
     }
@@ -2155,37 +1987,18 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_batch_v1(
         setLastError("frame_wasm_doc_session_batch_v1: unreadable payload");
         return 0u;
     }
-    auto& doc = *it->second;
+    auto& doc = document();
     HostByteReader r{raw, len, 0u};
 
     switch (op) {
     case 0u: { // Begin
-        u8 stopOnError = 1u, atomic = 0u, hostSteps = 1u;
+        if (doc.foreground || doc.batchSession.active())
+            return storeBytesResult(makeBatchHeader(false, "BUSY", editor::CommandService::busyMessage));
+        u8 stopOnError = 1u, atomic = 0u;
         std::span<const u8> cmdsFv;
-        if (!r.u8v(stopOnError) || !r.u8v(atomic) || !r.u8v(hostSteps) ||
-            !r.bytes(cmdsFv, 32u * 1024u * 1024u)) {
+        if (!r.u8v(stopOnError) || !r.u8v(atomic) || stopOnError > 1u || atomic > 1u || !r.bytes(cmdsFv)) {
             setLastError("BatchBegin: malformed payload");
             return 0u;
-        }
-        std::shared_ptr<std::unordered_set<std::string>> forceHostSet;
-        if (r.pos < r.len) {
-            u32 forceCount = 0u;
-            if (!r.u32v(forceCount) || forceCount > 512u) {
-                setLastError("BatchBegin: invalid forceHost count");
-                return 0u;
-            }
-            if (forceCount > 0u) {
-                forceHostSet = std::make_shared<std::unordered_set<std::string>>();
-                forceHostSet->reserve(forceCount);
-                for (u32 i = 0u; i < forceCount; ++i) {
-                    std::string nm;
-                    if (!r.str(nm, 256u)) {
-                        setLastError("BatchBegin: malformed forceHost name");
-                        return 0u;
-                    }
-                    forceHostSet->insert(std::move(nm));
-                }
-            }
         }
         if (r.pos != r.len) {
             setLastError("BatchBegin: trailing bytes");
@@ -2201,60 +2014,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_batch_v1(
         }
         doc.effectCtx.clearAll();
         {
-            std::vector<u32> discardSlots;
-            std::vector<Guid128> discardDel;
-            bool discardOv = false;
-            doc.scene.drainDirtyEntitySlots(discardSlots, discardOv);
-            doc.scene.drainStructureDelta(discardSlots, discardDel, discardOv);
+            doc.scene.discardHostChanges();
         }
         doc.batchBeforeRevs = doc.captureRevisions();
-        std::function<bool(std::string_view)> forceFn;
-        if (forceHostSet && !forceHostSet->empty()) {
-            forceFn = [forceHostSet](std::string_view name) {
-                return forceHostSet->contains(std::string(name));
-            };
-        }
         const auto res = doc.batchSession.begin(
-            std::move(cmds), stopOnError != 0u, atomic != 0u, doc.bus, doc.scene, false,
-            hostSteps != 0u, &doc.effectCtx, std::move(forceFn));
-        auto out = makeBatchHeader(true);
-        appendBatchStepResult(out, res, &doc);
-        appendPendingEvictions(out, doc);
-        appendBatchTrailingDiff(out, doc, res);
-        return storeBytesResult(std::move(out));
-    }
-    case 1u: { // StepHostReply
-        u8 replyOk = 0u, errComp = 0u, hasErrRec = 0u;
-        std::span<const u8> resFv, errRecFv;
-        std::string errCode, errMsg;
-        if (!r.u8v(replyOk) || !r.bytes(resFv, 32u * 1024u * 1024u) ||
-            !r.str(errCode, 256u) || !r.str(errMsg, 1024u * 1024u) ||
-            !r.u8v(errComp) || !r.u8v(hasErrRec) ||
-            !r.bytes(errRecFv, 32u * 1024u * 1024u) || r.pos != r.len) {
-            setLastError("BatchStepHostReply: malformed payload");
-            return 0u;
-        }
-        editor::ai_detail::BatchHostReply rep{};
-        rep.ok             = (replyOk != 0u);
-        rep.errorCode      = std::move(errCode);
-        rep.errorMessage   = std::move(errMsg);
-        rep.errorCompleted = (errComp != 0u);
-        rep.hasErrorReceipt = (hasErrRec != 0u);
-        if (!resFv.empty()) {
-            if (!hash::decodeFrameValue(resFv, rep.result)) {
-                setLastError("BatchStepHostReply: corrupt result FrameValue");
-                return 0u;
-            }
-            hash::normalizeNumericKindsToDouble(rep.result);
-        }
-        if (rep.hasErrorReceipt && !errRecFv.empty()) {
-            if (!hash::decodeFrameValue(errRecFv, rep.errorReceipt)) {
-                setLastError("BatchStepHostReply: corrupt error receipt FrameValue");
-                return 0u;
-            }
-            hash::normalizeNumericKindsToDouble(rep.errorReceipt);
-        }
-        const auto res = doc.batchSession.stepHostReply(rep);
+            std::move(cmds), stopOnError != 0u, atomic != 0u, doc.bus, doc.scene, false, &doc.effectCtx);
         auto out = makeBatchHeader(true);
         appendBatchStepResult(out, res, &doc);
         appendPendingEvictions(out, doc);
@@ -2264,7 +2028,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_batch_v1(
     case 2u: { // StepRollback
         u8 hostOk = 1u;
         std::string hostErr;
-        if (!r.u8v(hostOk) || !r.str(hostErr, 65536u) || r.pos != r.len) {
+        if (!r.u8v(hostOk) || !r.str(hostErr) || r.pos != r.len) {
             setLastError("BatchStepRollback: malformed payload");
             return 0u;
         }
@@ -2284,44 +2048,28 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_batch_v1(
         appendPendingEvictions(out, doc);
         return storeBytesResult(std::move(out));
     }
-    case 4u: { // CheckPreflight (stateless validation on a scratch BatchSession without opening a live ticket)
-        u8 atomic = 0u;
-        std::span<const u8> cmdsFv;
-        if (!r.u8v(atomic) || !r.bytes(cmdsFv, 32u * 1024u * 1024u) || r.pos != r.len) {
-            setLastError("BatchCheckPreflight: malformed payload");
-            return 0u;
-        }
-        hash::FrameValue cmds{};
-        if (!cmdsFv.empty()) {
-            if (!hash::decodeFrameValue(cmdsFv, cmds)) {
-                setLastError("BatchCheckPreflight: corrupt FrameValue commands");
-                return 0u;
-            }
-            hash::normalizeNumericKindsToDouble(cmds);
-        }
-        // Run preflight via a temporary BatchSession on a lightweight scratch bus/scene
-        // so live session tickets and history remain untouched.
-        SceneStore scratchScene;
-        editor::CommandBus scratchBus;
-        editor::ai_detail::BatchSession scratchBatch;
-        const auto res = scratchBatch.begin(std::move(cmds), true, atomic != 0u, scratchBus, scratchScene, false, true);
-        const bool ok = (res.kind != editor::ai_detail::BatchStepResult::Kind::Rejected);
-        scratchBatch.abort();
-        auto out = makeBatchHeader(true);
-        out.push_back(ok ? 1u : 0u);
-        appendStr(out, ok ? std::string_view{} : std::string_view(res.errorMessage));
-        appendPendingEvictions(out, doc);
-        return storeBytesResult(std::move(out));
-    }
-    case 5u: { // ResumeHostEffects (FDR1 packet)
+    case 5u: { // Caller state followed by the pending FDR2 replies
+        editor::CommandResult continuation{true, {}};
+        u8 revoked = 0;
+        std::string code;
         u32 execId = 0u;
         std::vector<editor::ai_detail::HostEffectReply> replies;
-        if (!editor::ai_detail::HostEffectContext::decodeRepliesFdr1(std::span<const u8>(raw, len), execId, replies)) {
-            setLastError("BatchResumeHostEffects: malformed FDR1 payload");
+        if (!r.u8v(revoked) || revoked > 1 ||
+            (revoked && (!r.str(code) || !r.str(continuation.message))) ||
+            !editor::ai_detail::HostEffectContext::decodeRepliesFdr2(
+                std::span<const u8>(raw + r.pos, len - r.pos), execId, replies)) {
+            setLastError("BatchResumeHostEffects: malformed FDR2 payload");
             return 0u;
         }
-        for (auto& rep : replies) doc.effectCtx.storeReply(std::move(rep));
-        const auto res = doc.batchSession.resumeHostEffects();
+        if (!doc.batchSession.active() || execId != 0u || !doc.effectCtx.acceptReplies(std::move(replies))) {
+            setLastError("BatchResumeHostEffects: replies do not match pending effects");
+            return 0u;
+        }
+        if (revoked) {
+            continuation.ok = false;
+            continuation.code = editor::staticErrorCode(code);
+        }
+        const auto res = doc.batchSession.resumeHostEffects(std::move(continuation));
         auto out = makeBatchHeader(true);
         appendBatchStepResult(out, res, &doc);
         appendPendingEvictions(out, doc);
@@ -2368,33 +2116,28 @@ std::vector<u8> encodeFds2Done(WasmDocumentSession& doc,
                                std::string_view errCode,
                                std::string_view errMsg,
                                const std::shared_ptr<editor::reply::Data>& capture,
-                               const editor::ai_detail::SessionRevisions& beforeRevs) {
-    // Evaluate dirty hierarchy transforms once before projecting DirtyDiff.
-    if (doc.scene.hasDirtyTransforms()) {
-        JobSystem jobs(1);
-        doc.scene.evaluateHierarchy(jobs);
-    }
+                               const WasmDocumentSession::ActiveExec* request) {
+    std::vector<u8> fde2Post, fdd1;
+    if (request && !request->effects.postEffects().empty())
+        editor::ai_detail::HostEffectContext::encodeEnvelopeListFde2(request->effects.postEffects(), fde2Post);
+    // Coordination and popup reads may run during a suspended edit. Never drain
+    // the edit's dirty slots, leases, pending requests or deferred notifications.
+    const bool project = request && !request->independent;
+    if (project) {
+        const auto& beforeRevs = request->beforeRevs;
+        if (doc.scene.hasDirtyTransforms()) {
+            JobSystem jobs(1);
+            doc.scene.evaluateHierarchy(jobs);
+        }
 
-    const auto afterRevs = doc.captureRevisions();
-    editor::ai_detail::DirtyDiff diff{};
-    diff.entityCount = doc.scene.count();
-    diff.revisions   = afterRevs;
-    for (u32 bit = 0u; bit < 16u; ++bit) {
-        if (afterRevs[bit] != beforeRevs[bit]) diff.dirtyMask |= (1u << bit);
+        const auto afterRevs = doc.captureRevisions();
+        editor::ai_detail::DirtyDiff diff{};
+        diff.capture(doc.scene, beforeRevs, afterRevs);
+        diff.encodeFdd1(fdd1);
     }
-    bool structOverflow = false;
-    doc.scene.drainDirtyEntitySlots(diff.dirtySlots, diff.dirtySlotOverflow);
-    doc.scene.drainStructureDelta(diff.createdSlots, diff.deletedGuids, structOverflow);
-    if (structOverflow) diff.dirtySlotOverflow = true;
-
-    std::vector<u8> fde1Post;
-    editor::ai_detail::HostEffectContext::encodeEnvelopeListFde1(doc.effectCtx.postEffects(), fde1Post);
-    std::vector<u8> fdd1;
-    diff.encodeFdd1(fdd1);
-    doc.effectCtx.clearAll();
 
     std::vector<u8> out;
-    out.reserve(256u + fde1Post.size() + fdd1.size());
+    out.reserve(256u + fde2Post.size() + fdd1.size());
     out.push_back('F');
     out.push_back('D');
     out.push_back('S');
@@ -2413,28 +2156,29 @@ std::vector<u8> encodeFds2Done(WasmDocumentSession& doc,
         out.push_back(0u);
         appendU32(out, 0u);
     }
-    appendBytes(out, fde1Post);
+    appendBytes(out, fde2Post);
     appendBytes(out, fdd1);
-    appendPendingEvictions(out, doc);
+    if (project) appendPendingEvictions(out, doc);
+    else appendU32(out, 0u);
     return out;
 }
 
-std::vector<u8> encodeFds2NeedHostEffects(WasmDocumentSession& doc, u32 execId) {
-    std::vector<u8> fde1Req;
-    editor::ai_detail::HostEffectContext::encodeEnvelopeListFde1(doc.effectCtx.pendingRequests(), fde1Req);
+std::vector<u8> encodeFds2NeedHostEffects(const WasmDocumentSession::ActiveExec& ex) {
+    std::vector<u8> fde2Req;
+    editor::ai_detail::HostEffectContext::encodeEnvelopeListFde2(ex.effects.pendingRequests(), fde2Req);
     std::vector<u8> out;
-    out.reserve(32u + fde1Req.size());
+    out.reserve(32u + fde2Req.size());
     out.push_back('F');
     out.push_back('D');
     out.push_back('S');
     out.push_back('2');
     out.push_back(1u); // StepStatus::NeedHostEffects
-    appendU32(out, execId);
-    appendBytes(out, fde1Req);
+    appendU32(out, ex.execId);
+    appendBytes(out, fde2Req);
     return out;
 }
 
-std::vector<u8> encodeFds2Aborted(WasmDocumentSession& doc) {
+std::vector<u8> encodeFds2Aborted(WasmDocumentSession& doc, bool project) {
     std::vector<u8> out;
     out.reserve(16u);
     out.push_back('F');
@@ -2443,59 +2187,94 @@ std::vector<u8> encodeFds2Aborted(WasmDocumentSession& doc) {
     out.push_back('2');
     out.push_back(2u); // StepStatus::Aborted
     appendU32(out, 0u);
-    appendPendingEvictions(out, doc);
+    if (project) appendPendingEvictions(out, doc);
+    else appendU32(out, 0u);
     return out;
 }
 
-std::vector<u8> runActiveExecRound(WasmDocumentSession& doc) {
-    auto& ex = doc.exec;
-    ++ex.rounds;
-    if (ex.rounds > editor::ai_detail::HostEffectContext::kMaxExecRounds) {
-        const auto beforeRevs = ex.beforeRevs;
-        doc.abortActiveExec();
-        return encodeFds2Done(doc, false, "COMMAND_FAILED", "Host effect round limit exceeded", nullptr, beforeRevs);
-    }
-
-    doc.effectCtx.beginRound();
+std::vector<u8> runActiveExecRound(WasmDocumentSession& doc, WasmDocumentSession::ActiveExec& ex) {
+    ex.effects.beginRound(doc.bus);
+    doc.state->effects = &ex.effects;
     std::shared_ptr<editor::reply::Data> capture;
     editor::LocalCallStatus local{};
     local.capture = &capture;
     local.ticket  = ex.heldTicket != 0u ? ex.heldTicket : doc.bus.service.activeTicket();
     (void)editor::ai_detail::executeCommand(ex.cmdName, &ex.argsVal, doc.bus, doc.scene, &local);
 
-    if (!local.ok && editor::isSuspendForHostEffects(local.errorCode) && doc.effectCtx.hasPendingRequests()) {
-        return encodeFds2NeedHostEffects(doc, ex.execId);
+    doc.state->effects = &doc.effectCtx;
+    if (!local.ok && editor::isSuspendForHostEffects(local.errorCode) && ex.effects.hasPendingRequests()) {
+        if (!ex.execId) {
+            do { ex.execId = doc.nextExecId++; } while (!ex.execId || doc.suspended.contains(ex.execId));
+            if (!ex.independent) doc.foreground = ex.execId;
+            const auto id = ex.execId;
+            return encodeFds2NeedHostEffects(doc.suspended.emplace(id, std::move(ex)).first->second);
+        }
+        return encodeFds2NeedHostEffects(ex);
     }
 
     const bool ok = local.ok;
     const std::string errCode = ok ? std::string{} : std::string(local.errorCode ? local.errorCode : "COMMAND_FAILED");
     const std::string errMsg  = ok ? std::string{} : local.errorMessage;
-    const auto beforeRevs = ex.beforeRevs;
     if (ex.heldTicket != 0u) {
         doc.bus.service.step(ex.heldTicket, ok);
         doc.bus.service.close(ex.heldTicket);
         ex.heldTicket = 0u;
     }
-    ex.active = false;
-    ex.execId = 0u;
-    ex.rounds = 0u;
-    ex.cmdName.clear();
-    ex.argsVal = hash::FrameValue::makeObject();
-    return encodeFds2Done(doc, ok, errCode, errMsg, capture, beforeRevs);
+    auto out = encodeFds2Done(doc, ok, errCode, errMsg, capture, &ex);
+    if (ex.execId) {
+        if (doc.foreground == ex.execId) doc.foreground = 0;
+        doc.suspended.erase(ex.execId);
+    }
+    return out;
 }
 
 } // namespace
 
+// Consume the live GPU publication while diagnostics.replicas is suspended.
+// The borrowed page may be reused as soon as this synchronous call returns.
+struct ReplicaObservation {
+    u8 source[16];
+    u32 vertices, faces, flags, reserved;
+    Mat4d local, worldOrOwner;
+};
+static_assert(sizeof(ReplicaObservation) == 288);
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_doc_replica_rows_v1(
+    uint32_t execId, uint32_t slot, const ReplicaObservation* rows, uint32_t count, uint32_t last) {
+    auto& doc = document();
+    if (execId != doc.foreground || (!execId && !doc.batchSession.active())) return 0;
+    auto* host = &doc.effectCtx;
+    if (execId) {
+        auto it = doc.suspended.find(execId);
+        if (it == doc.suspended.end()) return 0;
+        host = &it->second.effects;
+    }
+    const auto& pending = host->pendingRequests();
+    auto* report = host->replicaReport.get();
+    if (!report || report->complete || pending.size() != 1 || pending[0].slot != slot ||
+        pending[0].kind != static_cast<u32>(editor::Operation::DiagnosticsReplicas) || last > 1 ||
+        (count && (!rows || !readableRange(rows, count, sizeof(*rows), alignof(ReplicaObservation))))) return 0;
+    for (u32 i = 0; i < count; ++i) {
+        const auto& row = rows[i];
+        if (row.flags & ~(editor::replica::kOccCurve | editor::replica::kOccVisible)) return 0;
+        const Mat4d world = row.flags & editor::replica::kOccCurve
+            ? Mat4d::mulAffine(row.worldOrOwner, row.local) : row.worldOrOwner;
+        report->append(true, row.flags, Guid128::fromWireBytes(row.source),
+                       row.vertices, row.faces, world, row.local, false);
+    }
+    report->complete = last != 0;
+    return 1;
+}
+
 // Resumable -fno-exceptions stepped command execution ABI with HostEffectQueue & DirtyDiff.
 // Ops:
 //   0 = Begin  (str cmdName + bytes argsFrameValue -> FDS2)
-//   1 = Resume (FDR1 packet: execId + replies[] -> FDS2)
+//   1 = Resume (FDR2 packet: execId + replies[] -> FDS2)
 //   2 = Abort  (u32 execId -> FDS2 Aborted)
 FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_exec_v1(
     uint32_t handle, uint32_t op, uint32_t ptr, uint32_t len) {
     setLastError({});
-    auto it = gDocSessions.find(handle);
-    if (it == gDocSessions.end()) {
+    if (handle != frame_wasm_doc_session_default_v1()) {
         setLastError("frame_wasm_doc_session_exec_v1: invalid session handle");
         return 0u;
     }
@@ -2504,14 +2283,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_exec_v1(
         setLastError("frame_wasm_doc_session_exec_v1: unreadable payload");
         return 0u;
     }
-    auto& doc = *it->second;
+    auto& doc = document();
     HostByteReader r{raw, len, 0u};
 
     switch (op) {
     case 0u: { // Begin
         std::string cmdName;
         std::span<const u8> argsFv;
-        if (!r.str(cmdName, 256u) || cmdName.empty() || !r.bytes(argsFv, 32u * 1024u * 1024u) || r.pos != r.len) {
+        if (!r.str(cmdName) || cmdName.empty() || !r.bytes(argsFv) || r.pos != r.len) {
             setLastError("ExecBegin: malformed payload");
             return 0u;
         }
@@ -2523,23 +2302,17 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_exec_v1(
             }
             hash::normalizeNumericKindsToDouble(argsVal);
         }
-        if (doc.exec.active) {
-            const auto revs = doc.captureRevisions();
-            return storeBytesResult(encodeFds2Done(doc, false, "BUSY", editor::CommandService::busyMessage, nullptr, revs));
-        }
-        doc.effectCtx.clearAll();
-        {
-            std::vector<u32> discardSlots;
-            std::vector<Guid128> discardDel;
-            bool discardOv = false;
-            doc.scene.drainDirtyEntitySlots(discardSlots, discardOv);
-            doc.scene.drainStructureDelta(discardSlots, discardDel, discardOv);
-        }
-
-        // Open a held CommandService ticket once for managed commands when not already inside a batch ticket.
-        u32 heldTicket = 0u;
         const auto* spec = editor::publicCommand(cmdName);
-        const bool managed = spec && !spec->has(editor::command::Coordination) && spec->operation != editor::Operation::Batch;
+        const bool coordination = spec && spec->has(editor::command::Coordination);
+        const bool independent = coordination || cmdName.starts_with("docs.") ||
+            (spec && spec->has(editor::command::DataOnly));
+        if (!independent && (doc.foreground || doc.batchSession.active()))
+            return storeBytesResult(encodeFds2Done(doc, false, "BUSY", editor::CommandService::busyMessage, nullptr, nullptr));
+        if (!independent) {
+            doc.scene.discardHostChanges();
+        }
+        u32 heldTicket = 0u;
+        const bool managed = spec && !coordination && spec->operation != editor::Operation::Batch;
         if (managed && doc.bus.service.activeTicket() == 0u) {
             bool closeView = false;
             if (spec->has(editor::command::CloseView) && argsVal.kind == hash::FrameValue::Kind::Object) {
@@ -2549,49 +2322,52 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_exec_v1(
             }
             heldTicket = doc.bus.service.open(spec->operation, 1u, false, false, doc.bus.busy(), closeView);
             if (heldTicket == 0u) {
-                const auto revs = doc.captureRevisions();
-                return storeBytesResult(encodeFds2Done(doc, false, "BUSY", editor::CommandService::busyMessage, nullptr, revs));
+                return storeBytesResult(encodeFds2Done(doc, false, "BUSY", editor::CommandService::busyMessage, nullptr, nullptr));
             }
         }
 
-        doc.exec.active      = true;
-        doc.exec.execId      = doc.nextExecId++;
-        if (doc.exec.execId == 0u) doc.exec.execId = doc.nextExecId++;
-        doc.exec.rounds      = 0u;
-        doc.exec.heldTicket  = heldTicket;
-        doc.exec.cmdName     = std::move(cmdName);
-        doc.exec.argsVal     = std::move(argsVal);
-        doc.exec.beforeRevs  = doc.captureRevisions();
-        return storeBytesResult(runActiveExecRound(doc));
+        WasmDocumentSession::ActiveExec request;
+        request.heldTicket = heldTicket;
+        request.independent = independent;
+        request.cmdName = std::move(cmdName);
+        request.argsVal = std::move(argsVal);
+        if (!independent) request.beforeRevs = doc.captureRevisions();
+        return storeBytesResult(runActiveExecRound(doc, request));
     }
 
     case 1u: { // Resume
         u32 execId = 0u;
         std::vector<editor::ai_detail::HostEffectReply> replies;
-        if (!editor::ai_detail::HostEffectContext::decodeRepliesFdr1(std::span<const u8>(raw, len), execId, replies)) {
-            setLastError("ExecResume: malformed FDR1 payload");
+        if (!editor::ai_detail::HostEffectContext::decodeRepliesFdr2(std::span<const u8>(raw, len), execId, replies)) {
+            setLastError("ExecResume: malformed FDR2 payload");
             return 0u;
         }
-        if (!doc.exec.active || doc.exec.execId != execId) {
+        const auto it = doc.suspended.find(execId);
+        if (it == doc.suspended.end()) {
             setLastError("ExecResume: no matching suspended execution");
             return 0u;
         }
-        for (auto& rep : replies) doc.effectCtx.storeReply(std::move(rep));
-        return storeBytesResult(runActiveExecRound(doc));
+        if (!it->second.effects.acceptReplies(std::move(replies))) {
+            setLastError("ExecResume: replies do not match pending effects");
+            return 0u;
+        }
+        return storeBytesResult(runActiveExecRound(doc, it->second));
     }
 
     case 2u: { // Abort
         u32 execId = 0u;
-        if (len >= 4u) {
-            if (!r.u32v(execId) || r.pos != r.len) {
-                setLastError("ExecAbort: malformed payload");
-                return 0u;
-            }
+        if (!r.u32v(execId) || !execId || r.pos != r.len) {
+            setLastError("ExecAbort: malformed execution id");
+            return 0u;
         }
-        if (doc.exec.active && (execId == 0u || doc.exec.execId == execId)) {
-            doc.abortActiveExec();
+        const auto it = doc.suspended.find(execId);
+        const bool project = execId == doc.foreground;
+        if (it != doc.suspended.end()) {
+            if (it->second.heldTicket) doc.bus.service.close(it->second.heldTicket);
+            if (project) doc.foreground = 0;
+            doc.suspended.erase(it);
         }
-        return storeBytesResult(encodeFds2Aborted(doc));
+        return storeBytesResult(encodeFds2Aborted(doc, project));
     }
 
     default:
@@ -2608,8 +2384,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_exec_v1(
 FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_mesh_meta_v1(
     uint32_t handle, uint32_t op, uint32_t ptr, uint32_t len) {
     setLastError({});
-    auto it = gDocSessions.find(handle);
-    if (it == gDocSessions.end()) {
+    if (handle != frame_wasm_doc_session_default_v1()) {
         setLastError("frame_wasm_doc_session_mesh_meta_v1: invalid session handle");
         return 0u;
     }
@@ -2618,12 +2393,12 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_mesh_meta_v1(
         setLastError("frame_wasm_doc_session_mesh_meta_v1: unreadable payload");
         return 0u;
     }
-    auto& doc = *it->second;
+    auto& doc = document();
     HostByteReader r{raw, len, 0u};
 
     if (op == 0u) {
         u32 count = 0u;
-        if (!r.u32v(count) || count > 262144u) {
+        if (!r.u32v(count) || !r.rows(count, sizeof(HostMeshMeta) + 9u)) {
             setLastError("MeshMetaUpsert: invalid count");
             return 0u;
         }
@@ -2651,7 +2426,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_mesh_meta_v1(
                 }
             }
             u32 palCount = 0u;
-            if (!r.u32v(palCount) || palCount > 65536u || !r.rem(static_cast<size_t>(palCount) * 4u)) {
+            if (!r.u32v(palCount) || !r.rows(palCount, 4u)) {
                 setLastError("MeshMetaUpsert: invalid palette");
                 return 0u;
             }
@@ -2682,7 +2457,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_mesh_meta_v1(
 
     if (op == 1u) {
         u32 count = 0u;
-        if (!r.u32v(count) || count > 262144u || !r.rem(static_cast<size_t>(count) * 4u) ||
+        if (!r.u32v(count) || !r.rows(count, 4u) ||
             r.pos + static_cast<size_t>(count) * 4u != r.len) {
             setLastError("MeshMetaRelease: invalid payload");
             return 0u;
@@ -2703,8 +2478,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_mesh_meta_v1(
 // Writes 80-byte zero-copy linear-memory typed-array view header into caller memory.
 FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_views_v1(uint32_t handle, uint32_t outHeaderPtr) {
     setLastError({});
-    auto it = gDocSessions.find(handle);
-    if (it == gDocSessions.end()) {
+    if (handle != frame_wasm_doc_session_default_v1()) {
         setLastError("frame_wasm_doc_session_views_v1: invalid session handle");
         return 0u;
     }
@@ -2713,7 +2487,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_views_v1(uint32_t handle, uint
         setLastError("frame_wasm_doc_session_views_v1: invalid outHeaderPtr");
         return 0u;
     }
-    const auto& s = it->second->scene;
+    const auto& s = document().scene;
     WasmSceneViewsHeader hdr{};
     hdr.entityCount           = s.count();
     hdr.selectedCount         = static_cast<u32>(s.selectionOrder().size());

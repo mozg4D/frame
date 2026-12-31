@@ -20,11 +20,9 @@ import {compareGeneratorCages} from './generator-cage-parity.mjs';
 const executable = resolve(repoRoot, option('binary','Frame.exe'));
 const digest = bytes => createHash('sha256').update(bytes).digest('base64');
 const html = await readFile(join(repoRoot,'index.html'));
-const wasm = await readFile(join(repoRoot,'wasm/frame-core.wasm'));
-assert.ok(html.includes('<meta name="frame-wasm" content="sha256-'+digest(wasm)+'">'), 'Shell requires a different WASM file');
-
+const wasm = embeddedCore(html);
 const payload=html.toString().match(/<script id="frame-core" type="text\/plain">([^<]+)</)[1];
-assert.ok(embeddedCore(html).equals(wasm));
+assert.ok(WebAssembly.validate(wasm), 'Invalid embedded WASM');
 
 function sourceId() {
   const local = join(repoRoot,'native/.toolchain/cmake/bin/cmake.exe');
@@ -141,6 +139,104 @@ async function largeCloner(call) {
   assert.ok(Math.abs(copies[0].matrix[12]+751)<1e-6);
   assert.ok(Math.abs(copies.at(-1).matrix[12]-749)<1e-6);
   return copies;
+}
+
+async function viewportWindowPair(web,native) {
+  async function exercise(call,host) {
+    await call('scene.new');
+    await call('view.set',{index:0,single:true,shading:'solid-isoparms'});
+    const get=async()=> (await call('view.windows')).views;
+    const rows=async()=> (await get()).filter(r=>!r.separate).map(({index,camera,visible,shading})=>({index,camera,visible,shading}));
+    const baseline=await rows();
+    assert.equal(baseline.length,4);
+    const command=(action,index)=>call('view.window',{action,index});
+    const open=async index=>{
+      const r=await command('open',index);
+      assert.ok(r.sharedScene && r.sharedDevice && r.opened>=4,host+' failed to create a live window');
+      return r.opened;
+    };
+    const invalid={code:'INVALID_ARGUMENT'};
+    await assert.rejects(command('open',4),invalid);
+    await assert.rejects(command('close',0),invalid);
+    const a=await open(1),b=await open(1);
+    const byWindow=async id=>(await get()).filter(row=>row.window===id);
+    const shape=async id=>(await byWindow(id)).map(({index,projection,placementSlot,single})=>
+      [index,projection,placementSlot,single]).sort((x,y)=>x[0]-y[0]);
+    assert.deepEqual(await shape(a),[[a,1,0,true]]);
+    assert.deepEqual(await shape(b),[[b,1,1,true]]);
+    await call('view.set',{index:a,single:false});
+    const quad=await shape(a);
+    assert.equal(new Set(quad.map(q=>q[0])).size,4);
+    assert.deepEqual(quad.map(q=>q[1]).sort(),[0,1,2,3]);
+    assert.ok(quad.every(q=>q[2]===0 && !q[3]));
+    const perspective=quad.find(q=>q[1]===0)[0];
+    const changed=await call('view.set',{index:perspective,shading:'wireframe'});
+    assert.equal(changed.index,perspective);
+    assert.equal(changed.shading,'wireframe');
+    const live=(await byWindow(a)).find(r=>r.active);
+    assert.equal(live.index,perspective);
+    assert.equal(live.shading,'wireframe');
+    assert.deepEqual(await rows(),baseline,host+' detached shading or layout changed a main pane');
+    await command('close',perspective);
+    assert.deepEqual(await shape(a),[]);
+    assert.deepEqual(await shape(b),[[b,1,1,true]]);
+    await assert.rejects(command('focus',perspective),invalid);
+    await assert.rejects(call('view.set',{index:a}),invalid);
+    const replacement=await open(1);
+    assert.equal(replacement,a,'Retired placement was not reusable');
+    await command('focus',b);
+    assert.equal((await get()).find(r=>r.active).index,b);
+    await command('close',replacement);
+    await command('close',b);
+    assert.equal((await get()).length,4);
+    assert.deepEqual(await rows(),baseline);
+    return {a,b,quad};
+  }
+  const dx=await exercise(native,'DX12');
+  assert.deepEqual(await exercise(web,'WebGPU'),dx);
+  console.log('PASS detached host windows, quad panes, shading, sibling close and slot reuse',dx);
+}
+
+async function replicaReportPair(web,native) {
+  async function probe(call,label){
+    await call('scene.new');
+    const mesh=await call('mesh.create',{vertices:[0,0,0,1,0,0,0,1,0],indices:[0,1,2]});
+    const {hash:id}=await call('scene.create',{type:'cloner',inputs:[mesh.hash],params:{
+      type:'matrix','count x':257,'count y':5,'count z':1,
+      'spacing x':0.125,'spacing y':2,'spacing z':1
+    }});
+    const ask=(offset,limit)=>({name:'diagnostics.replicas',args:{id,offset,limit}});
+    const start=performance.now();
+    const direct=await call('diagnostics.replicas',{id});
+    const elapsed=performance.now()-start;
+    assert.equal(direct.count,1285,label);
+    assert.ok(direct.hasActiveGenerators);
+    assert.equal(direct.triangles,1285);
+    assert.equal(direct.visible,direct.count);
+    assert.equal(direct.copies.length,direct.count);
+    assert.ok(direct.copies.every(c=>c.source===mesh.hash && !c.curve && c.visible &&
+      c.vertices===3 && c.triangles===1 && c.matrix.length===16 && c.worldMatrix.length===16));
+    const commands=[ask(0,0),ask(54,67),ask(1283,99),ask(2000,3),ask(0,1)];
+    const batch=await call('api.batch',{atomic:true,commands});
+    assert.equal(batch.completed,commands.length,label+' replica stream');
+    const fields=['count','visible','mirrored','occurrences','triangles','hasActiveGenerators'];
+    for(const [i,{args:{offset,limit}}] of commands.entries()){
+      const item=batch.results[i];
+      assert.ok(item.ok,JSON.stringify({label,offset,error:item.message}));
+      for(const key of fields)assert.equal(item.result[key],direct[key],label+' '+key);
+      assert.deepEqual(item.result.copies,direct.copies.slice(offset,offset+limit),label+' offset '+offset);
+    }
+    const after=await call('diagnostics.replicas',{id,limit:0});
+    assert.deepEqual(after.copies,[]);
+    assert.equal(after.count,direct.count);
+    console.log('PASS replica diagnostics',label,'direct and batched',direct.count,elapsed.toFixed(2)+' ms');
+    return {counts:[direct.count,direct.visible,direct.triangles,direct.mirrored],
+      positions:direct.copies.map(c=>c.worldMatrix.slice(12,15))};
+  }
+  const a=await probe(web,'WebGPU'), b=await probe(native,'DX12');
+  assert.deepEqual(a.counts,b.counts);
+  for(const [i,xyz] of a.positions.entries())for(let j=0;j<3;j++)
+    assert.ok(Math.abs(xyz[j]-b.positions[i][j])<1e-10,'Diverging replica row '+i+' axis '+j);
 }
 
 async function surfaceClonerPair(web, native) {
@@ -747,9 +843,23 @@ async function playerCheck(session,web,id) {
     await writeFile(path,Buffer.from(output.base64,'base64'));
     const requests=[];
     await player.route(/^https?:/,route=>{requests.push(route.request().url());return route.abort();});
+    // Exercise the cold path deterministically. The file can finish decoding
+    // before the module compiles, even after the browser has cached the bytes.
+    await player.addInitScript(()=>{
+      const compile=WebAssembly.compile;
+      const gate=new Promise(resolve=>globalThis.releaseCoreCompile=resolve);
+      WebAssembly.compile=async bytes=>{
+        WebAssembly.compile=compile;
+        await gate;
+        return compile.call(WebAssembly,bytes);
+      };
+    });
     await player.goto(pathToFileURL(path).href);
     await player.waitForFunction(()=>globalThis.frameHTMLPlayer&&globalThis.frameEngine?.ready!=null);
     const state=await player.evaluate(async()=>{
+      await Promise.all([frameHTMLPlayer.ready,frameHTMLPlayer.scene]);
+      if(frameWasm.isReady())throw Error('Core unexpectedly ready before cold-start release');
+      releaseCoreCompile();
       await frameEngine.ready;
       const stats=frameWasm.diagnostics().stats;
       return {id:frameWasm.coreSourceId,placements:stats.clonerPlacements,splineSamples:stats.splineSamples};
@@ -1083,10 +1193,10 @@ async function atomicInterruptions(session) {
     const page=await context.newPage();
     // Exercise a real RAM reservation and a failed allocation after
     // the preceding asynchronous edit has settled.
-    const source=html.toString().replace('              if (hasCollabObs) collaboration.observeStep(step.name, stepReadOnly, stepArgs, context, 0);\n              try {',
-        '$&\n                if(index===1 && globalThis.failAllocation) throw new RangeError("allocation fixture");')
-      .replace('if (atomic) {\n                  context.sessionGuard?.();\n                  syncHostReservations();',
-        '$&\n                  if(globalThis.failBudget)frameSessionHistory(21);')
+    const source=html.toString().replace(/collaboration\.observeStep\(step\.name, stepReadOnly, stepArgs, context, 0\);\s*try \{/,
+        '$&\n              if(index===1 && globalThis.failAllocation) throw new RangeError("allocation fixture");')
+      .replace(/if \(atomic\) \{\s*context\.sessionGuard\?\.\(\);\s*syncHostReservations\(\);/,
+        '$&\n                if(globalThis.failBudget)frameSessionHistory(21);')
       .replace('    function syncHistoryBudget(', `
         globalThis.reserveHistoryFixture=pressure=>{
           const rows=frameSessionHistory(22,{branchKind:1})?.rows||[];
@@ -1273,7 +1383,12 @@ try {
   assert.ok(dx12 && !/warp|software/i.test(dx12), 'Expected a hardware DX12 adapter');
   const cameraOnly=process.argv.includes('--camera-only');
   const historyOnly=process.argv.includes('--history-only');
-  const full=!inventory && !authorOnly && !historyOnly && !cameraOnly;
+  const viewsOnly=process.argv.includes('--views-only');
+  const replicasOnly=process.argv.includes('--replicas-only');
+  const operationsOnly=process.argv.includes('--operations-only');
+  const full=!operationsOnly && !inventory && !authorOnly && !historyOnly && !cameraOnly && !viewsOnly && !replicasOnly;
+  if(full || replicasOnly) await replicaReportPair(web,native);
+  if(full || viewsOnly) await viewportWindowPair(web,native);
   if(cameraOnly || full) {
     const {cameraHDRExchange}=await import('./html-player-browser.mjs');
     const result=await cameraHDRExchange(session.page,web,native);
@@ -1297,14 +1412,14 @@ try {
     console.log('Captured live registries',registries.web.length,'WebGPU,',registries.native.length,'DX12');
     console.log('Explicit ungroup with unrelated selection',registries.ungroup);
     assert.deepEqual(registries.ungroup.native,registries.ungroup.web);
-  } else if(!authorOnly && !cameraOnly) {
+  } else if(full || historyOnly) {
     await atomicHistoryPair(web,api);
     await atomicInterruptions(session);
     const interchange=await documentHash(web,documentCall,session.page);
     const resultDir=join(repoRoot,'tests/results/unified-core');
     await writeFile(join(resultDir,'document-interchange.json'),JSON.stringify({coreSourceId:id,adapter,dx12,interchange},null,2));
   }
-  if(!inventory && !historyOnly && !cameraOnly) {
+  if(full || authorOnly) {
     const {authorInterchange}=await import('./document-author-interchange.mjs');
     const filter=authorOnly?option('only',''):'';
     const results=await authorInterchange(web,documentCall,filter,session.page);
@@ -1313,7 +1428,7 @@ try {
     await writeFile(join(dir,filter?'author-focused.json':'author-interchange.json'),
       JSON.stringify({coreSourceId:id,adapter,dx12,...results},null,2));
   }
-  if(full) {
+  if(full || operationsOnly) {
   assert.deepEqual(await explicitUngroup(native),await explicitUngroup(web));
   console.log('PASS explicit and implicit ungroup, nested targets, selection, Undo and Redo');
   await native('scene.new');

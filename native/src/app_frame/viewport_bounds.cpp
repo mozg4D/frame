@@ -1,6 +1,5 @@
 #include "viewport_tools.hpp"
 #include "editor/inspection.hpp"
-#include "editor/view_state.hpp"
 #include <cstring>
 #include <limits>
 
@@ -397,49 +396,22 @@ bool computeSelectionOrSceneBounds(const SceneStore& scene, Aabb3f& outBox) {
     return true;
 }
 
+static void framePane(ViewportCamera& cam, bool hasBounds, Vec3d lo, Vec3d hi) {
+    if (hasBounds) cam.frameBounds(lo, hi);
+    else if (cam.isOrtho()) cam.setOrthoCenterAndHalfHeight({0.0, 1.0, 0.0}, 8.0);
+    else cam.setTargetAndAngles({0.0, 2.0, 0.0}, 0.65, 0.36, 12.0);
+}
+
 void frameSelectionOrScene(const SceneStore& scene, ViewportCamera& cam) {
     Vec3d lo{}, hi{};
-    if (computeSelectionOrSceneBoundsD(scene, lo, hi)) {
-        const u8 webKind = editor::view::sceneViewKindOrdToWebKind(static_cast<u8>(cam.viewKind()));
-        const auto plan = editor::view::planCameraFraming(
-            webKind, lo * 1000.0, hi * 1000.0,
-            cam.yawRad(), cam.pitchRad(), 0.0, cam.fovYRad() * (180.0 / 3.14159265358979323846),
-            1.0, {0.0, 0.0, 0.0});
-        if (plan.valid) {
-            cam.frameBounds(plan.targetMm * 0.001, plan.radiusMm * 0.001 * 1.45);
-        } else {
-            const Vec3d c = (lo + hi) * 0.5;
-            cam.frameBounds(c, length(hi - lo) * 0.5 * 1.45);
-        }
-    } else if (cam.isOrtho()) {
-        cam.setOrthoCenterAndHalfHeight({0.0, 1.0, 0.0}, 8.0);
-    } else {
-        cam.setTargetAndAngles({0.0, 2.0, 0.0}, 0.65, 0.36, 12.0);
-    }
+    const bool any = computeSelectionOrSceneBoundsD(scene, lo, hi);
+    framePane(cam, any, lo, hi);
 }
 
 void frameAllPanes(const SceneStore& scene, std::array<ViewportPane, 4>& panes) {
     Vec3d lo{}, hi{};
     const bool any = computeSelectionOrSceneBoundsD(scene, lo, hi);
-    for (auto& p : panes) {
-        if (any) {
-            const u8 webKind = editor::view::sceneViewKindOrdToWebKind(static_cast<u8>(p.cam.viewKind()));
-            const auto plan = editor::view::planCameraFraming(
-                webKind, lo * 1000.0, hi * 1000.0,
-                p.cam.yawRad(), p.cam.pitchRad(), 0.0, p.cam.fovYRad() * (180.0 / 3.14159265358979323846),
-                1.0, {0.0, 0.0, 0.0});
-            if (plan.valid) {
-                p.cam.frameBounds(plan.targetMm * 0.001, plan.radiusMm * 0.001 * 1.45);
-            } else {
-                const Vec3d c = (lo + hi) * 0.5;
-                p.cam.frameBounds(c, length(hi - lo) * 0.5 * 1.45);
-            }
-        } else if (p.cam.isOrtho()) {
-            p.cam.setOrthoCenterAndHalfHeight({0.0, 1.0, 0.0}, 8.0);
-        } else {
-            p.cam.setTargetAndAngles({0.0, 2.0, 0.0}, 0.65, 0.36, 12.0);
-        }
-    }
+    for (auto& p : panes) framePane(p.cam, any, lo, hi);
 }
 
 } // namespace frame::app

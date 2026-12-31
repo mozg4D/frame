@@ -578,7 +578,6 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
             } else if (HostMeshMeta meta{}; scene.resolveMeshMeta(snap.meshIndex, meta)) {
                 const u32 frozenKey = static_cast<u32>(frozenHostMeshes_.size());
                 FrozenHostMesh fm{};
-                fm.srcMeshIndex   = snap.meshIndex;
                 fm.meta           = meta;
                 const auto pal    = scene.meshMaterialPalette(snap.meshIndex);
                 fm.palette.assign(pal.begin(), pal.end());
@@ -630,7 +629,6 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
 
 std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, AuthorTransferError* error) const {
     if (error) *error = {};
-    lastPastedHostCopies_.clear();
     std::vector<EntityId> newRoots;
     if (entries_.empty()) return newRoots;
 
@@ -951,7 +949,6 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
                 const u32 newMi = scene.allocHostMeshSlot(fm.meta, remappedPal,
                     fm.hasLocalOrigin ? &fm.localOrigin : nullptr);
                 copy.meshIndex = newMi;
-                lastPastedHostCopies_.push_back({fm.srcMeshIndex, fm.meta.hostHandle, newMi, copy.guid});
             } else {
                 const u32 clonedIdx = scene.cloneMeshIndex(copy.meshIndex);
                 if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
@@ -1116,7 +1113,7 @@ void SceneStore::clear() {
     fields_.clear();
     programs_.clear();
     unknownHashRecords_.clear();
-    savedViewShadings_ = {2u, 4u, 4u, 4u};
+    resetViewShading();
     savedDisplayUnit_ = kMillimeters;
     savedActiveViewIndex_ = 0u;
     savedSingleView_ = true;
@@ -1145,12 +1142,10 @@ void SceneStore::clear() {
     dirtyGpuList_.clear();
     deltaCreatedGuids_.clear();
     deltaDeletedGuids_.clear();
-    deltaStructureOverflow_ = false;
     surfaceCdfCache_.clear();
     hostMeshMeta_.clear();
     hostMeshPalettes_.clear();
     hostMeshLocalOrigins_.clear();
-    hostSurfaceSamples_.clear();
     ++hostMeshMetaRevision_;
     guidMap_.clear();
     clearMaterials();
@@ -2947,72 +2942,123 @@ u32 SceneStore::findMaterialByGuid(Guid128 guid) const {
     return it != materialGuidMap_.end() ? it->second : kInvalidU32;
 }
 
-EntityId SceneStore::createEntity(const EntityCreateDesc& desc, Insert insert) {
-    const u32 slot = static_cast<u32>(entityIds_.size());
-    const EntityId id = handles_.allocate(slot);
-    const Guid128 guid = (desc.guid.isValid() && !guidMap_.contains(desc.guid)) ? desc.guid : allocateFreshGuid();
-
-    u32 parentSlot = kInvalidU32;
-    u32 depth = 0;
-    auto initWorld = desc.local;
-    if (desc.parent.isValid() && handles_.isAlive(desc.parent)) {
-        parentSlot = handles_.toDense(desc.parent);
-        depth      = depths_[parentSlot] + 1u;
-        // Frame contract: direct children of a Cloner are input links whose authored world frames do not inherit Cloner transform!
-        initWorld  = (kinds_[parentSlot] == EntityKind::Cloner)
-                         ? desc.local
-                         : SceneFrame::compose(worldTransforms_[parentSlot], desc.local);
+void SceneStore::syncHostOwner(EntityId id, EntityKind kind, i32 order, bool explicitPivot,
+                               const SceneFrame& pivot, InstanceParams source, bool clonerSurface) {
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32) return;
+    bool structural = kinds_[slot] != kind;
+    if (structural) {
+        bool camera = false, light = false, cad = false;
+        dropOwnerData(id, camera, light, cad);
+        if (light) ++lightRevision_;
+        if (cad) ++cadGeneratorRevision_;
+        EntityCreateDesc desc{};
+        desc.kind = kinds_[slot] = kind;
+        attachOwnerData(id, desc);
+        allTransformsDirty_ = true;
     }
-
-    EntityKind resolvedKind = desc.kind;
-    if (resolvedKind == EntityKind::Mesh && desc.meshIndex == kInvalidU32 &&
-        desc.kind == EntityKind::Mesh) {
-        // Keep explicit Mesh if requested, or callers pass Group/Light/Instance/Symmetry/Cloner
-    }
-
-    entityIds_.push_back(id);
-    guids_.push_back(guid);
-    kinds_.push_back(resolvedKind);
-    parentSlots_.push_back(parentSlot);
-    depths_.push_back(depth);
-    localTransforms_.push_back(desc.local);
-    localPivots_.push_back(desc.pivot);
-    worldTransforms_.push_back(initWorld);
-    localSpheres_.push_back(desc.localSphere);
-    meshIndices_.push_back(desc.meshIndex);
-    adjustLiveMeshRef(desc.meshIndex, +1);
-    if (canonicalMeshesMut_ && desc.meshIndex < canonicalMeshesMut_->size() &&
-        (*canonicalMeshesMut_)[desc.meshIndex].hasLocalOrigin()) {
-        entityMeshLocalOrigin_[id.raw] = (*canonicalMeshesMut_)[desc.meshIndex].localOrigin;
-    }
-    materialIds_.push_back(desc.materialId);
-    colorRgba8_.push_back(desc.colorRgba8);
-    roughness8_.push_back(desc.roughness8);
-    metallic8_.push_back(desc.metallic8);
-    matTypes_.push_back(desc.matType);
-    flags_.push_back(desc.flags);
-    folded_.push_back(desc.folded);
-    explicitPivots_.push_back(desc.hasExplicitPivot || desc.pivot != SceneFrame{});
-    dirtyTransform_.push_back(1);
-    dirtyGpu_.push_back(1);
-    names_.push_back(desc.name);
-    i32 assignedOrder = desc.siblingOrder;
-    // Authoring commands insert new owners above the existing rows. File
-    // readers, procedural children and snapshot replay retain explicit order.
-    if (insert == Insert::Front && assignedOrder == kInvalidSiblingOrder) {
-        if (firstSiblingOrder_ > kInvalidSiblingOrder + 16) assignedOrder = firstSiblingOrder_ - 16;
-        else if (firstSiblingOrder_ > kInvalidSiblingOrder + 1) assignedOrder = firstSiblingOrder_ - 1;
+    if (order != kInvalidSiblingOrder && siblingOrders_[slot] != order) {
+        siblingOrders_[slot] = order;
+        noteSiblingOrder(order);
         hasCustomSiblingOrder_ = true;
+        structural = true;
     }
-    if (assignedOrder == kInvalidSiblingOrder) {
-        assignedOrder = nextSiblingOrder_;
-        nextSiblingOrder_ += 16;
-    } else if (assignedOrder >= nextSiblingOrder_) {
-        nextSiblingOrder_ = assignedOrder + 16;
+    if (kind == EntityKind::Instance) {
+        auto& ip = instanceParams_[id.raw];
+        structural |= ip.sourceGuid != source.sourceGuid || ip.externalFile != source.externalFile;
+        ip = std::move(source);
+    } else if (kind == EntityKind::Cloner) {
+        auto& cp = clonerParams_[id.raw];
+        const auto mode = clonerSurface ? ClonerMode::Surface : ClonerMode::Grid;
+        structural |= cp.targetGuid != source.sourceGuid || cp.mode != mode;
+        cp.targetGuid = source.sourceGuid;
+        cp.mode = mode;
+    } else if (kind == EntityKind::Target) {
+        auto& ref = targetParams_[id.raw].targetGuid;
+        if (ref != source.sourceGuid) {
+            ref = source.sourceGuid;
+            allTransformsDirty_ = structural = true;
+        }
     }
-    noteSiblingOrder(assignedOrder);
-    siblingOrders_.push_back(assignedOrder);
+    if (explicitPivots_[slot] != explicitPivot || localPivots_[slot] != pivot) {
+        explicitPivots_[slot] = explicitPivot;
+        setLocalPivot(id, pivot);
+    }
+    if (structural) {
+        ++structureRevision_;
+        ++cadStructureRevision_;
+        fullGpuUploadPending_ = true;
+    }
+}
 
+bool SceneStore::publishHostParents(std::span<const HostParent> rows) {
+    // A delta may reverse existing links. Validate the final graph as a unit,
+    // then publish without observing an intermediate loop or recomputing poses.
+    struct Link { u32 slot, parent; };
+    std::vector<Link> changed;
+    for (const auto& row : rows) {
+        const u32 child = handles_.toDense(row.owner);
+        const u32 parent = row.parent.isValid() ? handles_.toDense(findByGuid(row.parent)) : kInvalidU32;
+        if (child == kInvalidU32 || (parent == kInvalidU32 && row.parent.isValid())) return false;
+        if (parentSlots_[child] != parent) changed.push_back({child, parent});
+    }
+    if (changed.empty()) return true;
+    auto projected = parentSlots_;
+    for (const auto& link : changed) projected[link.slot] = link.parent;
+    std::vector<u8> mark(projected.size());
+    for (const auto& link : changed) {
+        u32 cur = link.slot;
+        while (cur != kInvalidU32 && !mark[cur]) {
+            mark[cur] = 1;
+            cur = projected[cur];
+        }
+        if (cur != kInvalidU32 && mark[cur] == 1) return false;
+        for (cur = link.slot; cur != kInvalidU32 && mark[cur] == 1; cur = projected[cur]) mark[cur] = 2;
+    }
+    for (const auto& link : changed)
+        publishParentFrame(link.slot, link.parent, localTransforms_[link.slot], true);
+    return true;
+}
+
+void SceneStore::dropOwnerData(EntityId id, bool& camera, bool& light, bool& cad) {
+    const auto erase = [&](auto& table) { return !table.empty() && table.erase(id.raw) != 0; };
+    erase(instanceParams_);
+    erase(symmetryParams_);
+    erase(clonerParams_);
+    camera |= erase(cameraParams_);
+    erase(targetParams_);
+    erase(stockAssetParams_);
+    erase(plantMatBindings_);
+    erase(morphTags_);
+    erase(physicsTags_);
+    erase(curvatureTags_);
+    erase(quadPatchTags_);
+    erase(materialTags_);
+    erase(namedSurfaces_);
+    erase(entityErrors_);
+    erase(entityMeshLocalOrigin_);
+    erase(lastGeneratorErrors_);
+    erase(resolvedSplineSummaries_);
+    erase(booleanEvalReports_);
+    erase(opaqueObjectParams_);
+    erase(lastCsgEvalCache_);
+    erase(lastParamSolidCache_);
+    light |= erase(lightParams_);
+    // A Patch can own both its cage and generator parameters. Erase every component.
+    cad |= erase(splineData_);
+    cad |= erase(splinePatchParams_);
+    cad |= erase(extrudeParams_);
+    cad |= erase(latheParams_);
+    cad |= erase(sweepParams_);
+    cad |= erase(booleanParams_);
+    cad |= erase(uniteParams_);
+    cad |= erase(paramSolidDescs_);
+    cad |= erase(paramSplineDescs_);
+    cad |= erase(plantParams_);
+}
+
+void SceneStore::attachOwnerData(EntityId id, const EntityCreateDesc& desc) {
+    const auto resolvedKind = desc.kind;
     if (resolvedKind == EntityKind::Instance) {
         instanceParams_[id.raw] = desc.instanceParams;
     } else if (resolvedKind == EntityKind::Symmetry) {
@@ -3060,6 +3106,71 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc, Insert insert) {
     } else if (resolvedKind == EntityKind::StockAsset) {
         stockAssetParams_[id.raw] = desc.stockAssetParams;
     }
+}
+
+EntityId SceneStore::createEntity(const EntityCreateDesc& desc, Insert insert) {
+    if (!isAuthoredKind(desc.kind)) return EntityId::invalid();
+    const u32 slot = static_cast<u32>(entityIds_.size());
+    const EntityId id = handles_.allocate(slot);
+    const Guid128 guid = (desc.guid.isValid() && !guidMap_.contains(desc.guid)) ? desc.guid : allocateFreshGuid();
+
+    u32 parentSlot = kInvalidU32;
+    u32 depth = 0;
+    auto initWorld = desc.local;
+    if (desc.parent.isValid() && handles_.isAlive(desc.parent)) {
+        parentSlot = handles_.toDense(desc.parent);
+        depth      = depths_[parentSlot] + 1u;
+        // Frame contract: direct children of a Cloner are input links whose authored world frames do not inherit Cloner transform!
+        initWorld  = (kinds_[parentSlot] == EntityKind::Cloner)
+                         ? desc.local
+                         : SceneFrame::compose(worldTransforms_[parentSlot], desc.local);
+    }
+
+    const EntityKind resolvedKind = desc.kind;
+    entityIds_.push_back(id);
+    guids_.push_back(guid);
+    kinds_.push_back(resolvedKind);
+    parentSlots_.push_back(parentSlot);
+    depths_.push_back(depth);
+    localTransforms_.push_back(desc.local);
+    localPivots_.push_back(desc.pivot);
+    worldTransforms_.push_back(initWorld);
+    localSpheres_.push_back(desc.localSphere);
+    meshIndices_.push_back(desc.meshIndex);
+    adjustLiveMeshRef(desc.meshIndex, +1);
+    if (canonicalMeshesMut_ && desc.meshIndex < canonicalMeshesMut_->size() &&
+        (*canonicalMeshesMut_)[desc.meshIndex].hasLocalOrigin()) {
+        entityMeshLocalOrigin_[id.raw] = (*canonicalMeshesMut_)[desc.meshIndex].localOrigin;
+    }
+    materialIds_.push_back(desc.materialId);
+    colorRgba8_.push_back(desc.colorRgba8);
+    roughness8_.push_back(desc.roughness8);
+    metallic8_.push_back(desc.metallic8);
+    matTypes_.push_back(desc.matType);
+    flags_.push_back(desc.flags);
+    folded_.push_back(desc.folded);
+    explicitPivots_.push_back(desc.hasExplicitPivot || desc.pivot != SceneFrame{});
+    dirtyTransform_.push_back(1);
+    dirtyGpu_.push_back(1);
+    names_.push_back(desc.name);
+    i32 assignedOrder = desc.siblingOrder;
+    // Authoring commands insert new owners above the existing rows. File
+    // readers, procedural children and snapshot replay retain explicit order.
+    if (insert == Insert::Front && assignedOrder == kInvalidSiblingOrder) {
+        if (firstSiblingOrder_ > kInvalidSiblingOrder + 16) assignedOrder = firstSiblingOrder_ - 16;
+        else if (firstSiblingOrder_ > kInvalidSiblingOrder + 1) assignedOrder = firstSiblingOrder_ - 1;
+        hasCustomSiblingOrder_ = true;
+    }
+    if (assignedOrder == kInvalidSiblingOrder) {
+        assignedOrder = nextSiblingOrder_;
+        nextSiblingOrder_ += 16;
+    } else if (assignedOrder >= nextSiblingOrder_) {
+        nextSiblingOrder_ = assignedOrder + 16;
+    }
+    noteSiblingOrder(assignedOrder);
+    siblingOrders_.push_back(assignedOrder);
+
+    attachOwnerData(id, desc);
 
     if (desc.flags & kEntitySelected) {
         ++selectedCount_;
@@ -3069,10 +3180,7 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc, Insert insert) {
     }
 
     guidMap_.emplace(guid, id);
-    if (deltaTrackEnabled_) {
-        if (deltaCreatedGuids_.size() < 4096u) deltaCreatedGuids_.push_back(guid);
-        else deltaStructureOverflow_ = true;
-    }
+    if (deltaTrackEnabled_) deltaCreatedGuids_.push_back(guid);
     depthOrderDirty_      = true;
     allTransformsDirty_   = true;
     fullGpuUploadPending_ = true;
@@ -3180,47 +3288,14 @@ void SceneStore::destroyEntity(EntityId id, bool freezeTargetOwner) {
     }
 
     const Guid128 doomedGuid = guids_[slot];
-    if (deltaTrackEnabled_) {
-        if (deltaDeletedGuids_.size() < 4096u) deltaDeletedGuids_.push_back(doomedGuid);
-        else deltaStructureOverflow_ = true;
-    }
+    if (deltaTrackEnabled_) deltaDeletedGuids_.push_back(doomedGuid);
     guidMap_.erase(doomedGuid);
     authorData_.eraseOwner(doomedGuid);
     fields_.eraseOwner(doomedGuid);
-    if (!instanceParams_.empty())        instanceParams_.erase(id.raw);
-    if (!symmetryParams_.empty())        symmetryParams_.erase(id.raw);
-    if (!clonerParams_.empty())          clonerParams_.erase(id.raw);
-    const bool removedCamera = !cameraParams_.empty() && (cameraParams_.erase(id.raw) != 0u);
-    if (!targetParams_.empty())          targetParams_.erase(id.raw);
-    if (!stockAssetParams_.empty())      stockAssetParams_.erase(id.raw);
-    if (!plantMatBindings_.empty())      plantMatBindings_.erase(id.raw);
-    if (!morphTags_.empty())             morphTags_.erase(id.raw);
-    if (!physicsTags_.empty())           physicsTags_.erase(id.raw);
-    if (!curvatureTags_.empty())         curvatureTags_.erase(id.raw);
-    if (!quadPatchTags_.empty())         quadPatchTags_.erase(id.raw);
-    if (!materialTags_.empty())          materialTags_.erase(id.raw);
-    if (!namedSurfaces_.empty())         namedSurfaces_.erase(id.raw);
-    if (!entityErrors_.empty())          entityErrors_.erase(id.raw);
-    if (!entityMeshLocalOrigin_.empty()) entityMeshLocalOrigin_.erase(id.raw);
-    if (!lastGeneratorErrors_.empty())   lastGeneratorErrors_.erase(id.raw);
-    if (!resolvedSplineSummaries_.empty()) resolvedSplineSummaries_.erase(id.raw);
-    if (!booleanEvalReports_.empty())    booleanEvalReports_.erase(id.raw);
-    if (!opaqueObjectParams_.empty())    opaqueObjectParams_.erase(id.raw);
-    if (!lastCsgEvalCache_.empty())      lastCsgEvalCache_.erase(id.raw);
-    if (!lastParamSolidCache_.empty())   lastParamSolidCache_.erase(id.raw);
-    if (!lightParams_.empty() && lightParams_.erase(id.raw) > 0) ++lightRevision_;
-    if ((!splineData_.empty() && splineData_.erase(id.raw) > 0) ||
-        (!splinePatchParams_.empty() && splinePatchParams_.erase(id.raw) > 0) ||
-        (!extrudeParams_.empty() && extrudeParams_.erase(id.raw) > 0) ||
-        (!latheParams_.empty() && latheParams_.erase(id.raw) > 0) ||
-        (!sweepParams_.empty() && sweepParams_.erase(id.raw) > 0) ||
-        (!booleanParams_.empty() && booleanParams_.erase(id.raw) > 0) ||
-        (!uniteParams_.empty() && uniteParams_.erase(id.raw) > 0) ||
-        (!paramSolidDescs_.empty() && paramSolidDescs_.erase(id.raw) > 0) ||
-        (!paramSplineDescs_.empty() && paramSplineDescs_.erase(id.raw) > 0) ||
-        (!plantParams_.empty() && plantParams_.erase(id.raw) > 0)) {
-        ++cadGeneratorRevision_;
-    }
+    bool removedCamera = false, removedLight = false, removedCad = false;
+    dropOwnerData(id, removedCamera, removedLight, removedCad);
+    if (removedLight) ++lightRevision_;
+    if (removedCad) ++cadGeneratorRevision_;
 
     if (flags_[slot] & kEntitySelected) {
         if (selectedCount_ > 0) --selectedCount_;
@@ -3339,6 +3414,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids, bool freeze
         const u32 slot = handles_.toDense(id);
         if (slot < n && !doomed[slot]) {
             doomed[slot] = 1u;
+            if (deltaTrackEnabled_) deltaDeletedGuids_.push_back(guids_[slot]);
             ++doomedCount;
         }
     }
@@ -3421,6 +3497,9 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids, bool freeze
     namedSurfaces_.clear();
         entityErrors_.clear();
         lastGeneratorErrors_.clear();
+        resolvedSplineSummaries_.clear();
+        entityMeshLocalOrigin_.clear();
+        booleanEvalReports_.clear();
         opaqueObjectParams_.clear();
         lightParams_.clear();
         splineData_.clear();
@@ -3434,12 +3513,13 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids, bool freeze
         paramSplineDescs_.clear();
         plantParams_.clear();
         lastCsgEvalCache_.clear();
-    lastParamSolidCache_.clear();
-    meshSlotRev_.clear();
-    cadStructureRevision_ = 1;
-    profileUsers_.clear();
-    pendingCadOwners_.clear();
-    profileGraphRevision_ = scopedCadRevision_ = 0;
+        lastParamSolidCache_.clear();
+        meshSlotRev_.clear();
+        surfaceCdfCache_.clear();
+        cadStructureRevision_ = 1;
+        profileUsers_.clear();
+        pendingCadOwners_.clear();
+        profileGraphRevision_ = scopedCadRevision_ = 0;
 
         selectedList_.clear();
         selectedCount_   = 0u;
@@ -3491,35 +3571,6 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids, bool freeze
     bool removedLight  = false;
     bool removedCad    = false;
     bool removedSel    = false;
-    const bool hasInst   = !instanceParams_.empty();
-    const bool hasSym    = !symmetryParams_.empty();
-    const bool hasCloner = !clonerParams_.empty();
-    const bool hasCam    = !cameraParams_.empty();
-    const bool hasTgt    = !targetParams_.empty();
-    const bool hasStock  = !stockAssetParams_.empty();
-    const bool hasPMB    = !plantMatBindings_.empty();
-    const bool hasMorph  = !morphTags_.empty();
-    const bool hasPhys   = !physicsTags_.empty();
-    const bool hasCurv   = !curvatureTags_.empty();
-    const bool hasQP     = !quadPatchTags_.empty();
-    const bool hasMatTag = !materialTags_.empty();
-    const bool hasNamedS = !namedSurfaces_.empty();
-    const bool hasErr    = !entityErrors_.empty();
-    const bool hasGenErr = !lastGeneratorErrors_.empty();
-    const bool hasOpaque = !opaqueObjectParams_.empty();
-    const bool hasLight  = !lightParams_.empty();
-    const bool hasSpline = !splineData_.empty();
-    const bool hasSP     = !splinePatchParams_.empty();
-    const bool hasExt    = !extrudeParams_.empty();
-    const bool hasLathe  = !latheParams_.empty();
-    const bool hasSweep  = !sweepParams_.empty();
-    const bool hasBool   = !booleanParams_.empty();
-    const bool hasUnite  = !uniteParams_.empty();
-    const bool hasPSol   = !paramSolidDescs_.empty();
-    const bool hasPSpl   = !paramSplineDescs_.empty();
-    const bool hasPlant  = !plantParams_.empty();
-    const bool hasCsgCache = !lastCsgEvalCache_.empty();
-
     for (u32 i = 0u; i < n; ++i) {
         if (!doomed[i]) continue;
         const EntityId id = entityIds_[i];
@@ -3527,37 +3578,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids, bool freeze
         guidMap_.erase(dg);
         authorData_.eraseOwner(dg);
         fields_.eraseOwner(dg);
-        if (hasInst)   instanceParams_.erase(id.raw);
-        if (hasSym)    symmetryParams_.erase(id.raw);
-        if (hasCloner) clonerParams_.erase(id.raw);
-        if (hasCam    && cameraParams_.erase(id.raw) > 0u) removedCamera = true;
-        if (hasTgt)    targetParams_.erase(id.raw);
-        if (hasStock)  stockAssetParams_.erase(id.raw);
-        if (hasPMB)    plantMatBindings_.erase(id.raw);
-        if (hasMorph)  morphTags_.erase(id.raw);
-        if (hasPhys)   physicsTags_.erase(id.raw);
-        if (hasCurv)   curvatureTags_.erase(id.raw);
-        if (hasQP)     quadPatchTags_.erase(id.raw);
-        if (hasMatTag) materialTags_.erase(id.raw);
-        if (hasNamedS) namedSurfaces_.erase(id.raw);
-        if (hasErr)    entityErrors_.erase(id.raw);
-        if (hasGenErr) lastGeneratorErrors_.erase(id.raw);
-        if (hasOpaque) opaqueObjectParams_.erase(id.raw);
-        if (hasCsgCache) lastCsgEvalCache_.erase(id.raw);
-        if (!lastParamSolidCache_.empty()) lastParamSolidCache_.erase(id.raw);
-        if (hasLight  && lightParams_.erase(id.raw) > 0u) removedLight = true;
-        if ((hasSpline && splineData_.erase(id.raw) > 0u) ||
-            (hasSP     && splinePatchParams_.erase(id.raw) > 0u) ||
-            (hasExt    && extrudeParams_.erase(id.raw) > 0u) ||
-            (hasLathe  && latheParams_.erase(id.raw) > 0u) ||
-            (hasSweep  && sweepParams_.erase(id.raw) > 0u) ||
-            (hasBool   && booleanParams_.erase(id.raw) > 0u) ||
-            (hasUnite  && uniteParams_.erase(id.raw) > 0u) ||
-            (hasPSol   && paramSolidDescs_.erase(id.raw) > 0u) ||
-            (hasPSpl   && paramSplineDescs_.erase(id.raw) > 0u) ||
-            (hasPlant  && plantParams_.erase(id.raw) > 0u)) {
-            removedCad = true;
-        }
+        dropOwnerData(id, removedCamera, removedLight, removedCad);
         if (flags_[i] & kEntitySelected) removedSel = true;
         if (primarySelected_ == id) primarySelected_ = EntityId::invalid();
         if (hovered_ == id) hovered_ = EntityId::invalid();
@@ -3777,6 +3798,7 @@ void SceneStore::adjustLiveMeshRef(u32 mi, i32 delta) {
         const u32 dec = static_cast<u32>(-delta);
         if (mi < liveMeshRefCounts_.size()) {
             liveMeshRefCounts_[mi] = (liveMeshRefCounts_[mi] > dec) ? (liveMeshRefCounts_[mi] - dec) : 0u;
+            if (!liveMeshRefCounts_[mi] && !surfaceCdfCache_.empty()) surfaceCdfCache_.erase(mi);
         }
     }
 }
@@ -3804,7 +3826,10 @@ void SceneStore::setMeshIndex(EntityId id, u32 meshIndex, BoundingSphere4f local
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
     assignMeshIndexSlot(slot, meshIndex);
-    if (meshIndex != kInvalidU32) ++meshSlotRev_[meshIndex];
+    if (meshIndex != kInvalidU32) {
+        ++meshSlotRev_[meshIndex];
+        if (!surfaceCdfCache_.empty()) surfaceCdfCache_.erase(meshIndex);
+    }
     localSpheres_[slot] = localSphere;
     markDirtySlot(slot);
     if (hasActiveGenerators()) fullGpuUploadPending_ = true;

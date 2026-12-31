@@ -1,11 +1,9 @@
 #include "gpu/dx12_context.hpp"
-#include "gpu/embedded_bundle.hpp"
 #include "gpu/streamline_bridge.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 
 namespace frame::gpu {
 
@@ -1333,29 +1331,6 @@ u64 Dx12Context::flushStagedUploads() {
     slot.uniqueTargets.clear();
     slot.uniqueGpuSources.clear();
     return slot.fenceValue;
-}
-
-std::vector<u8> Dx12Context::loadShaderBinary(const std::filesystem::path& path) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (f.is_open()) {
-        const auto sz = f.tellg();
-        if (sz > 0) {
-            std::vector<u8> bytes(static_cast<size_t>(sz));
-            f.seekg(0, std::ios::beg);
-            f.read(reinterpret_cast<char*>(bytes.data()), sz);
-            return bytes;
-        }
-    }
-    // Fallback to embedded FRMB shader bundle inside standalone Frame.exe
-    std::vector<u8> embedded;
-    const std::string key = "shaders/" + path.filename().string();
-    if (readEmbeddedFile(key, embedded) && !embedded.empty()) {
-        return embedded;
-    }
-    const auto u8p = path.u8string();
-    std::fprintf(stderr, "[DX12] Failed to open shader binary (disk & embedded): %.*s\n",
-                 static_cast<int>(u8p.size()), reinterpret_cast<const char*>(u8p.data()));
-    std::abort();
 }
 
 ID3D12GraphicsCommandList7* Dx12Context::beginFrameCommands(u32 frameIdx) {

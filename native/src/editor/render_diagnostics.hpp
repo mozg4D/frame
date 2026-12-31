@@ -12,12 +12,6 @@
 
 namespace frame::editor::render_cfg {
 
-enum class EnvMode : u8 {
-    Default = 0,
-    Off     = 1,
-    Image   = 2,
-};
-
 enum class RenderPhase : u8 {
     Idle        = 0,
     Preparing   = 1,
@@ -37,37 +31,10 @@ enum class RenderExportKind : u8 {
 };
 
 inline constexpr u32 kDefaultRenderSamples = 64u;
-inline constexpr u32 kMaxWebRenderSamples  = 0x7fffffffu;
 
 std::string_view renderPhaseName(RenderPhase p) noexcept;
 bool parseRenderExportKind(std::string_view raw, bool allowDesktopAliases, RenderExportKind& out) noexcept;
-u32 clampRenderSamples(f64 raw, u32 fallback = kDefaultRenderSamples, u32 maxSamples = kMaxWebRenderSamples) noexcept;
-
-struct NormalizedRenderSettings {
-    bool    usePathTracer     = true;
-    u32     samples           = kDefaultRenderSamples;
-    EnvMode envMode           = EnvMode::Default;
-    bool    realtimeDuringNav = true;
-    bool    realtime          = true;
-    u32     resX              = 1920u;
-    u32     resY              = 1080u;
-    f64     fovDeg            = 45.0;
-};
-
-NormalizedRenderSettings normalizeRenderSettings(bool usePathTracer,
-                                                 f64 rawSamples,
-                                                 u8 rawEnvMode,
-                                                 bool realtimeDuringNav,
-                                                 bool realtime,
-                                                 f64 rawResX,
-                                                 f64 rawResY,
-                                                 f64 rawFovDeg,
-                                                 u32 maxSamples = kMaxWebRenderSamples) noexcept;
-
-bool isPathTracedView(u32 viewIdx,
-                      view::ShadingHashCode shading,
-                      bool hasEnabledPtCamera,
-                      bool previewActive) noexcept;
+u32 clampRenderSamples(f64 raw, u32 fallback = kDefaultRenderSamples) noexcept;
 
 struct RenderViewPhaseRow {
     u32  viewIndex     = 0u;
@@ -112,13 +79,9 @@ struct RenderPhaseSummary {
 RenderPhaseSummary computeRenderPhase(const RenderPhaseInput& in);
 
 struct RenderExportPlan {
-    RenderExportKind kind       = RenderExportKind::Image;
-    i64              firstFrame = 0;
-    i64              lastFrame  = 0;
-    u32              frameCount = 1u;
-    u32              resX       = 1920u;
-    u32              resY       = 1080u;
-    u32              batchSpp   = 1u;
+    i64 firstFrame = 0;
+    i64 lastFrame = 0;
+    u64 frameCount = 1u;
 };
 
 view::ViewStatus preflightRenderExport(RenderExportKind kind,
@@ -130,7 +93,6 @@ view::ViewStatus preflightRenderExport(RenderExportKind kind,
                                        u32 resX,
                                        u32 resY,
                                        u32 maxTexDim,
-                                       u32 targetSamples,
                                        RenderExportPlan& outPlan,
                                        std::string& outError);
 

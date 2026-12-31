@@ -14,6 +14,8 @@
 #include <string_view>
 #include <vector>
 
+namespace frame { struct TimelineState; }
+
 namespace frame::editor::anim_edit {
 
 // =============================================================================
@@ -21,9 +23,6 @@ namespace frame::editor::anim_edit {
 // Shared identically across Desktop (Frame.exe) and WASM/PWA (frame-core.wasm).
 // Zero JSON, zero exceptions, exact Float64 millimetre authoring semantics.
 // =============================================================================
-
-inline constexpr f64 kMaxExactFrame = 9007199254740991.0; // 2^53 - 1
-inline constexpr u32 kAnimBatchMagic = 0x01424146u;       // "FAB\x01"
 
 enum class Status : u32 {
     Ok              = 0,
@@ -117,6 +116,18 @@ Status applyPsrToLocalMm(const Mat4d& localMm,
                          std::string* outError = nullptr) noexcept;
 
 // Timeline state machine (Seek, Playback, Play, Pause, Loop, Morph Edit isolation).
+TimelineClock makeTimelineClock(const TimelineState& timeline, bool morphEdit, f64 accumSec = 0.0) noexcept;
+void writeTimelineClock(TimelineState& timeline, const TimelineClock& clock) noexcept;
+
+constexpr PhysicsClockAction physicsAtFrame(f64 frame, bool advancing, bool morphEdit) noexcept {
+    if (morphEdit) return PhysicsClockAction::None;
+    if (frame <= 0.0) return PhysicsClockAction::ResetAtZero;
+    return advancing ? PhysicsClockAction::StepOne : PhysicsClockAction::None;
+}
+
+// UI scrubs stay inside the visible span. Exact key jumps can be fractional.
+// API seeks address integer frames and can extend the timeline.
+Status planScrub(TimelineClock& clock, f64 targetFrame, bool snapToInteger, PhysicsClockAction& outPhys) noexcept;
 Status planSeek(TimelineClock& clock,
                 f64 targetFrame,
                 std::optional<f64> fromFrame,
@@ -291,30 +302,5 @@ struct TimedGraphResult {
 Status evaluateTimedGraph(const TimedGraphRequest& req,
                           TimedGraphResult& out,
                           std::string* outError = nullptr);
-
-// =============================================================================
-// Compact Binary Animation Journal Batch (`FAB\x01`)
-// =============================================================================
-
-struct AnimationTrackDelta {
-    Guid128                    owner{};
-    u8                         domain    = 0u; // 0=object, 1=material
-    u8                         dims      = 1u; // 1..3
-    u8                         trackKind = 0u; // anim::TrackKind
-    std::string                path;
-    std::vector<anim::AxisKey> beforeKeys[3];
-    std::vector<anim::AxisKey> afterKeys[3];
-};
-
-struct AnimationBatch {
-    f64                              beforeEndFrame = 120.0;
-    f64                              afterEndFrame  = 120.0;
-    std::vector<AnimationTrackDelta> tracks;
-
-    u64 heapBytes() const noexcept;
-};
-
-bool encodeAnimationBatch(const AnimationBatch& batch, std::vector<u8>& out);
-bool decodeAnimationBatch(std::span<const u8> bytes, AnimationBatch& out, std::string* outError = nullptr);
 
 } // namespace frame::editor::anim_edit

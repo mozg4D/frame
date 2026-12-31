@@ -6,18 +6,15 @@ exclude callees and may alias. Source bytes do not measure linked contribution.
 Identical artifact blobs can indicate a source-only revision. No build or freshness check.
 """
 import argparse
-import base64
-import gzip
-import re
 import json
 import subprocess
 import sys
 from typing import NamedTuple
 
-from links import pe_layout, wasm_layout
+from links import embedded_core, pe_layout, wasm_layout
 
 
-HOSTED = ['index.html', 'frame-sw.js', 'wasm/frame-core.wasm']
+HOSTED = ['index.html', 'frame-sw.js']
 ARTIFACTS = HOSTED + ['Frame.exe', 'Frame.html']
 SECTION = ['custom', 'type', 'import', 'function', 'table', 'memory', 'global', 'export',
            'start', 'element', 'code', 'data', 'dataCount', 'tag']
@@ -71,9 +68,8 @@ def measure(ref, brotli):
         sizes[name] = len(data)
         for codec, count in packed.items():
             sizes[name + '.' + codec] = count
-        if name == 'index.html' and 'wasm/frame-core.wasm' not in blobs:
-            payload = re.search(rb'<script id="frame-core" type="text/plain">([^<]+)</script>', data)
-            wasm = wasm_layout(gzip.decompress(base64.b64decode(payload[1])))
+        if name == 'index.html':
+            wasm = wasm_layout(embedded_core(data))
             for key, length in wasm['sections'].items():
                 sizes['WASM ' + (SECTION[key] if key < len(SECTION) else str(key))] = length
         if name == 'Frame.exe':
@@ -82,10 +78,6 @@ def measure(ref, brotli):
                 raise ValueError(f'Truncated PE at {commit}')
             sizes.update({'PE ' + key.decode(): length for key, (_, length) in sections.items()})
             sizes['PE overlay'] = len(data) - end
-        elif name.endswith('.wasm'):
-            wasm = wasm_layout(data)
-            for key, length in wasm['sections'].items():
-                sizes['WASM ' + (SECTION[key] if key < len(SECTION) else str(key))] = length
     api = {name: wasm['bodies'].get(index, 0) for name, index in wasm['exports'].items()
            if name.startswith('frame_wasm_')}
     counts = dict(exports=wasm['exportCount'], functionExports=len(wasm['exports']),

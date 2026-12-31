@@ -3,6 +3,7 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 
+#include <bit>
 #include <optional>
 #include <span>
 #include <string>
@@ -10,6 +11,21 @@
 #include <vector>
 
 namespace frame::editor::comp_sel {
+
+// DX12 and WebGPU selection words share least-significant-bit-first ordering.
+// A truncated final word may contain padding bits and never contributes extra IDs.
+template<bool Invert = false, class Emit>
+void visitMaskIndices(std::span<const u32> words, u32 count, Emit emit) {
+    for (size_t i = 0; i < words.size() && u64(i) * 32u < count; ++i) {
+        u32 bits = Invert ? ~words[i] : words[i];
+        const u32 base = static_cast<u32>(i) * 32u;
+        if (count - base < 32u) bits &= (1u << (count - base)) - 1u;
+        while (bits) {
+            emit(base + static_cast<u32>(std::countr_zero(bits)));
+            bits &= bits - 1u;
+        }
+    }
+}
 
 enum class Mode : u8 {
     Object  = 0,

@@ -80,11 +80,14 @@ struct SplineSegment {
     std::optional<f64> approxAngle;
 };
 
-// Charge the cage and its staging storage (cubics or packed controls plus
-// host-side IDs). Use the same conservative footprint on wasm32 and Win64.
-inline constexpr u64 kCageSpanBytes = 256;
-static_assert(sizeof(SplineVertex) + sizeof(SplineSegment) + 3 * sizeof(u32) <= kCageSpanBytes);
-inline constexpr u32 kCageSpanCapacity = static_cast<u32>(ExpansionBudget{}.remaining / (2 * kCageSpanBytes));
+// A closed loop consumes one sequence ID and a vertex/segment ID pair
+// per span. Reserve the next ID and account for an open end or second loop.
+inline constexpr u32 kCageSpanCapacity = (kInvalidU32 - 4u) / 2u;
+inline u32 availableCageSpans() {
+    constexpr auto bytes = sizeof(SplineVertex) + sizeof(SplineSegment) + 3 * sizeof(u32);
+    // Include matching staging storage for controls and host-side IDs.
+    return static_cast<u32>(std::min<u64>(kCageSpanCapacity, ExpansionBudget::available() / (2 * bytes)));
+}
 
 struct SplineSequence {
     std::string      id;

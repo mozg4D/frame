@@ -109,6 +109,9 @@ uint32_t commandAdmission(const CommandSpec& entry, bool closingView, bool repla
     if (closing) add(Admission::Closing);
     if (batch) add(Admission::Batch);
     if (entry.has(command::CommitReceipt)) add(Admission::ReportsCommit);
+    if (!entry.has(command::NoEntities)) add(Admission::Entities);
+    if (entry.has(command::NeedsView)) add(Admission::View);
+    if (entry.has(command::NeedsTimeline)) add(Admission::Timeline);
     return flags;
 }
 

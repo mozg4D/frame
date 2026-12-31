@@ -1,5 +1,7 @@
 #include "geometry/fast_patch_topology.hpp"
+#include "core/rounding.hpp"
 #include "geometry/spline_sampling.hpp"
+#include "geometry/planar_triangulation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -24,12 +26,12 @@ inline u32 f2u(f64 x) {
 
 inline u32 jsRoundPosU32(f64 x) {
     if (!std::isfinite(x) || x <= 0.0) return 0u;
-    return static_cast<u32>(std::floor(x + 0.5));
+    return static_cast<u32>(roundTiesUp(x));
 }
 
 inline f64 jsRoundPos(f64 x) {
     if (!std::isfinite(x)) return 0.0;
-    return std::floor(x + 0.5);
+    return roundTiesUp(x);
 }
 
 inline u64 packUndirectedEdge(u32 a, u32 b) {
@@ -122,12 +124,6 @@ private:
     size_t size_ = 0u;
     bool hasEmpty_ = false;
     u64 emptyValue_ = 0u;
-};
-
-struct Vec2dLocal {
-    f64 x = 0.0;
-    f64 y = 0.0;
-    bool equals(const Vec2dLocal& o) const { return x == o.x && y == o.y; }
 };
 
 inline f64 vdot(const Vec3d& a, const Vec3d& b) {
@@ -861,561 +857,6 @@ Vec2d pentMVC(f64 x, f64 y, const std::vector<Vec2d>& corners) {
     return {u, v};
 }
 
-// =============================================================================
-// Verbatim vector-backed Earcut port matching index.html L4916-L5206
-// =============================================================================
-
-struct EarcutNode {
-    u32 i = 0u;
-    f64 x = 0.0;
-    f64 y = 0.0;
-    i32 prev = -1;
-    i32 next = -1;
-    i32 z = 0;
-    i32 prevZ = -1;
-    i32 nextZ = -1;
-    bool steiner = false;
-};
-
-class EarcutSolver {
-public:
-    std::vector<u32> triangulate(const std::vector<f64>& coords, const std::vector<u32>& holeIndices) {
-        nodes_.clear();
-        std::vector<u32> triangles;
-        const bool hasHoles = !holeIndices.empty();
-        const size_t outerLen = hasHoles ? static_cast<size_t>(holeIndices[0]) * 2u : coords.size();
-        i32 outerNode = linkedList(coords, 0u, outerLen, true);
-        if (outerNode < 0 || nodes_[outerNode].next == nodes_[outerNode].prev) return triangles;
-
-        f64 minX = 0.0, minY = 0.0, maxX = 0.0, maxY = 0.0, invSize = 0.0;
-        if (hasHoles) {
-            outerNode = eliminateHoles(coords, holeIndices, outerNode);
-        }
-        if (coords.size() > 160u) {
-            minX = maxX = coords[0];
-            minY = maxY = coords[1];
-            for (size_t e = 2u; e < outerLen; e += 2u) {
-                const f64 gx = coords[e];
-                const f64 gy = coords[e + 1u];
-                if (gx < minX) minX = gx;
-                if (gy < minY) minY = gy;
-                if (gx > maxX) maxX = gx;
-                if (gy > maxY) maxY = gy;
-            }
-            const f64 span = std::max(maxX - minX, maxY - minY);
-            invSize = span != 0.0 ? 32767.0 / span : 0.0;
-        }
-        earcutLinked(outerNode, triangles, minX, minY, invSize, 0);
-        return triangles;
-    }
-
-private:
-    std::vector<EarcutNode> nodes_;
-
-    i32 insertNode(u32 i, f64 x, f64 y, i32 last) {
-        const i32 id = static_cast<i32>(nodes_.size());
-        EarcutNode n;
-        n.i = i;
-        n.x = x;
-        n.y = y;
-        if (last < 0) {
-            n.prev = id;
-            n.next = id;
-            nodes_.push_back(n);
-        } else {
-            const i32 nxt = nodes_[last].next;
-            n.next = nxt;
-            n.prev = last;
-            nodes_.push_back(n);
-            nodes_[nxt].prev = id;
-            nodes_[last].next = id;
-        }
-        return id;
-    }
-
-    void removeNode(i32 p) {
-        const i32 prev = nodes_[p].prev;
-        const i32 next = nodes_[p].next;
-        nodes_[prev].next = next;
-        nodes_[next].prev = prev;
-        if (nodes_[p].prevZ >= 0) nodes_[nodes_[p].prevZ].nextZ = nodes_[p].nextZ;
-        if (nodes_[p].nextZ >= 0) nodes_[nodes_[p].nextZ].prevZ = nodes_[p].prevZ;
-    }
-
-    f64 signedArea(const std::vector<f64>& data, size_t start, size_t end) const {
-        f64 sum = 0.0;
-        for (size_t i = start, j = end - 2u; i < end; i += 2u) {
-            sum += (data[j] - data[i]) * (data[i + 1u] + data[j + 1u]);
-            j = i;
-        }
-        return sum;
-    }
-
-    f64 area(i32 p, i32 q, i32 r) const {
-        const auto& np = nodes_[p];
-        const auto& nq = nodes_[q];
-        const auto& nr = nodes_[r];
-        const f64 a = (nq.y - np.y) * (nr.x - nq.x);
-        const f64 b = (nq.x - np.x) * (nr.y - nq.y);
-        const f64 o = a - b;
-        return std::abs(o) <= 32.0 * std::numeric_limits<f64>::epsilon() * (std::abs(a) + std::abs(b)) ? 0.0 : o;
-    }
-
-    bool equals(i32 p1, i32 p2) const {
-        return nodes_[p1].x == nodes_[p2].x && nodes_[p1].y == nodes_[p2].y;
-    }
-
-    static i32 signVal(f64 num) {
-        return num > 0.0 ? 1 : (num < 0.0 ? -1 : 0);
-    }
-
-    bool onSegment(i32 p, i32 q, i32 r) const {
-        return nodes_[q].x <= std::max(nodes_[p].x, nodes_[r].x) &&
-               nodes_[q].x >= std::min(nodes_[p].x, nodes_[r].x) &&
-               nodes_[q].y <= std::max(nodes_[p].y, nodes_[r].y) &&
-               nodes_[q].y >= std::min(nodes_[p].y, nodes_[r].y);
-    }
-
-    bool intersects(i32 p1, i32 q1, i32 p2, i32 q2) const {
-        const i32 o1 = signVal(area(p1, q1, p2));
-        const i32 o2 = signVal(area(p1, q1, q2));
-        const i32 o3 = signVal(area(p2, q2, p1));
-        const i32 o4 = signVal(area(p2, q2, q1));
-        return (o1 != o2 && o3 != o4) ||
-               (o1 == 0 && onSegment(p1, p2, q1)) ||
-               (o2 == 0 && onSegment(p1, q2, q1)) ||
-               (o3 == 0 && onSegment(p2, p1, q2)) ||
-               (o4 == 0 && onSegment(p2, q1, q2));
-    }
-
-    static bool pointInTriangle(f64 ax, f64 ay, f64 bx, f64 by, f64 cx, f64 cy, f64 px, f64 py) {
-        return (cx - px) * (ay - py) >= (ax - px) * (cy - py) &&
-               (ax - px) * (by - py) >= (bx - px) * (ay - py) &&
-               (bx - px) * (cy - py) >= (cx - px) * (by - py);
-    }
-
-    bool locallyInside(i32 a, i32 b) const {
-        const i32 ap = nodes_[a].prev;
-        const i32 an = nodes_[a].next;
-        return area(ap, a, an) < 0.0
-                   ? area(a, b, an) >= 0.0 && area(a, ap, b) >= 0.0
-                   : area(a, b, ap) < 0.0 || area(a, an, b) < 0.0;
-    }
-
-    bool middleInside(i32 a, i32 b) const {
-        i32 p = a;
-        bool inside = false;
-        const f64 px = (nodes_[a].x + nodes_[b].x) * 0.5;
-        const f64 py = (nodes_[a].y + nodes_[b].y) * 0.5;
-        do {
-            const i32 pn = nodes_[p].next;
-            if (((nodes_[p].y > py) != (nodes_[pn].y > py)) &&
-                nodes_[pn].y != nodes_[p].y &&
-                px < (nodes_[pn].x - nodes_[p].x) * (py - nodes_[p].y) / (nodes_[pn].y - nodes_[p].y) + nodes_[p].x) {
-                inside = !inside;
-            }
-            p = pn;
-        } while (p != a);
-        return inside;
-    }
-
-    bool intersectsPolygon(i32 a, i32 b) const {
-        i32 p = a;
-        do {
-            const i32 pn = nodes_[p].next;
-            if (nodes_[p].i != nodes_[a].i && nodes_[pn].i != nodes_[a].i &&
-                nodes_[p].i != nodes_[b].i && nodes_[pn].i != nodes_[b].i &&
-                intersects(p, pn, a, b)) {
-                return true;
-            }
-            p = pn;
-        } while (p != a);
-        return false;
-    }
-
-    bool isValidDiagonal(i32 a, i32 b) const {
-        return nodes_[nodes_[a].next].i != nodes_[b].i &&
-               nodes_[nodes_[a].prev].i != nodes_[b].i &&
-               !intersectsPolygon(a, b) &&
-               ((locallyInside(a, b) && locallyInside(b, a) && middleInside(a, b) &&
-                 (area(nodes_[a].prev, a, nodes_[b].prev) != 0.0 || area(a, nodes_[b].prev, b) != 0.0)) ||
-                (equals(a, b) && area(nodes_[a].prev, a, nodes_[a].next) > 0.0 &&
-                 area(nodes_[b].prev, b, nodes_[b].next) > 0.0));
-    }
-
-    bool sectorContainsSector(i32 m, i32 p) const {
-        return area(nodes_[m].prev, m, nodes_[p].prev) < 0.0 &&
-               area(nodes_[p].next, m, nodes_[m].next) < 0.0;
-    }
-
-    static i32 jsToInt32(f64 v) {
-        if (!std::isfinite(v) || v == 0.0) return 0;
-        const f64 t = std::trunc(v);
-        const f64 m = std::fmod(t, 4294967296.0);
-        const u32 u = m < 0.0 ? static_cast<u32>(m + 4294967296.0) : static_cast<u32>(m);
-        return static_cast<i32>(u);
-    }
-
-    static i32 zOrder(f64 x, f64 y, f64 minX, f64 minY, f64 invSize) {
-        u32 xi = static_cast<u32>(jsToInt32((x - minX) * invSize));
-        u32 yi = static_cast<u32>(jsToInt32((y - minY) * invSize));
-        xi = (xi | (xi << 8)) & 0x00FF00FFu;
-        xi = (xi | (xi << 4)) & 0x0F0F0F0Fu;
-        xi = (xi | (xi << 2)) & 0x33333333u;
-        xi = (xi | (xi << 1)) & 0x55555555u;
-        yi = (yi | (yi << 8)) & 0x00FF00FFu;
-        yi = (yi | (yi << 4)) & 0x0F0F0F0Fu;
-        yi = (yi | (yi << 2)) & 0x33333333u;
-        yi = (yi | (yi << 1)) & 0x55555555u;
-        return static_cast<i32>(xi | (yi << 1));
-    }
-
-    i32 linkedList(const std::vector<f64>& data, size_t start, size_t end, bool clockwise) {
-        i32 last = -1;
-        if (clockwise == (signedArea(data, start, end) > 0.0)) {
-            for (size_t i = start; i < end; i += 2u) {
-                last = insertNode(static_cast<u32>(i), data[i], data[i + 1u], last);
-            }
-        } else {
-            for (ptrdiff_t i = static_cast<ptrdiff_t>(end) - 2; i >= static_cast<ptrdiff_t>(start); i -= 2) {
-                const size_t ui = static_cast<size_t>(i);
-                last = insertNode(static_cast<u32>(ui), data[ui], data[ui + 1u], last);
-            }
-        }
-        if (last >= 0 && equals(last, nodes_[last].next)) {
-            removeNode(last);
-            last = nodes_[last].next;
-        }
-        return last;
-    }
-
-    i32 filterPoints(i32 start, i32 end = -1) {
-        if (start < 0) return start;
-        if (end < 0) end = start;
-        i32 p = start;
-        bool again = false;
-        do {
-            again = false;
-            if (!nodes_[p].steiner && (equals(p, nodes_[p].next) || area(nodes_[p].prev, p, nodes_[p].next) == 0.0)) {
-                removeNode(p);
-                p = end = nodes_[p].prev;
-                if (p == nodes_[p].next) break;
-                again = true;
-            } else {
-                p = nodes_[p].next;
-            }
-        } while (again || p != end);
-        return end;
-    }
-
-    i32 splitPolygon(i32 a, i32 b) {
-        const i32 a2 = static_cast<i32>(nodes_.size());
-        EarcutNode na;
-        na.i = nodes_[a].i;
-        na.x = nodes_[a].x;
-        na.y = nodes_[a].y;
-        nodes_.push_back(na);
-
-        const i32 b2 = static_cast<i32>(nodes_.size());
-        EarcutNode nb;
-        nb.i = nodes_[b].i;
-        nb.x = nodes_[b].x;
-        nb.y = nodes_[b].y;
-        nodes_.push_back(nb);
-
-        const i32 an = nodes_[a].next;
-        const i32 bp = nodes_[b].prev;
-        nodes_[a].next = b;
-        nodes_[b].prev = a;
-        nodes_[a2].next = an;
-        nodes_[an].prev = a2;
-        nodes_[b2].next = a2;
-        nodes_[a2].prev = b2;
-        nodes_[bp].next = b2;
-        nodes_[b2].prev = bp;
-        return b2;
-    }
-
-    void indexCurve(i32 start, f64 minX, f64 minY, f64 invSize) {
-        i32 p = start;
-        do {
-            if (nodes_[p].z == 0) nodes_[p].z = zOrder(nodes_[p].x, nodes_[p].y, minX, minY, invSize);
-            nodes_[p].prevZ = nodes_[p].prev;
-            nodes_[p].nextZ = nodes_[p].next;
-            p = nodes_[p].next;
-        } while (p != start);
-        nodes_[nodes_[p].prevZ].nextZ = -1;
-        nodes_[p].prevZ = -1;
-        sortLinked(p);
-    }
-
-    i32 sortLinked(i32 list) {
-        i32 inSize = 1;
-        i32 numMerges = 0;
-        do {
-            i32 p = list;
-            list = -1;
-            i32 tail = -1;
-            numMerges = 0;
-            while (p >= 0) {
-                ++numMerges;
-                i32 q = p;
-                i32 pSize = 0;
-                for (i32 i = 0; i < inSize; ++i) {
-                    ++pSize;
-                    q = nodes_[q].nextZ;
-                    if (q < 0) break;
-                }
-                i32 qSize = inSize;
-                while (pSize > 0 || (qSize > 0 && q >= 0)) {
-                    i32 e = -1;
-                    if (pSize != 0 && (qSize == 0 || q < 0 || nodes_[p].z <= nodes_[q].z)) {
-                        e = p;
-                        p = nodes_[p].nextZ;
-                        --pSize;
-                    } else {
-                        e = q;
-                        q = nodes_[q].nextZ;
-                        --qSize;
-                    }
-                    if (tail >= 0) nodes_[tail].nextZ = e;
-                    else list = e;
-                    nodes_[e].prevZ = tail;
-                    tail = e;
-                }
-                p = q;
-            }
-            if (tail >= 0) nodes_[tail].nextZ = -1;
-            inSize *= 2;
-        } while (numMerges > 1);
-        return list;
-    }
-
-    bool isEar(i32 ear) const {
-        const i32 a = nodes_[ear].prev;
-        const i32 b = ear;
-        const i32 c = nodes_[ear].next;
-        if (area(a, b, c) >= 0.0) return false;
-        const f64 ax = nodes_[a].x, bx = nodes_[b].x, cx = nodes_[c].x;
-        const f64 ay = nodes_[a].y, by = nodes_[b].y, cy = nodes_[c].y;
-        const f64 x0 = std::min({ax, bx, cx});
-        const f64 y0 = std::min({ay, by, cy});
-        const f64 x1 = std::max({ax, bx, cx});
-        const f64 y1 = std::max({ay, by, cy});
-        i32 p = nodes_[c].next;
-        while (p != a) {
-            const auto& np = nodes_[p];
-            if (np.x >= x0 && np.x <= x1 && np.y >= y0 && np.y <= y1 &&
-                pointInTriangle(ax, ay, bx, by, cx, cy, np.x, np.y) &&
-                area(np.prev, p, np.next) >= 0.0) {
-                return false;
-            }
-            p = np.next;
-        }
-        return true;
-    }
-
-    bool isEarHashed(i32 ear, f64 minX, f64 minY, f64 invSize) const {
-        const i32 a = nodes_[ear].prev;
-        const i32 b = ear;
-        const i32 c = nodes_[ear].next;
-        if (area(a, b, c) >= 0.0) return false;
-        const f64 ax = nodes_[a].x, bx = nodes_[b].x, cx = nodes_[c].x;
-        const f64 ay = nodes_[a].y, by = nodes_[b].y, cy = nodes_[c].y;
-        const f64 x0 = std::min({ax, bx, cx});
-        const f64 y0 = std::min({ay, by, cy});
-        const f64 x1 = std::max({ax, bx, cx});
-        const f64 y1 = std::max({ay, by, cy});
-        const i32 minZ = zOrder(x0, y0, minX, minY, invSize);
-        const i32 maxZ = zOrder(x1, y1, minX, minY, invSize);
-        i32 p = nodes_[ear].prevZ;
-        i32 n = nodes_[ear].nextZ;
-        while (p >= 0 && nodes_[p].z >= minZ && n >= 0 && nodes_[n].z <= maxZ) {
-            const auto& np = nodes_[p];
-            if (np.x >= x0 && np.x <= x1 && np.y >= y0 && np.y <= y1 && p != a && p != c &&
-                pointInTriangle(ax, ay, bx, by, cx, cy, np.x, np.y) &&
-                area(np.prev, p, np.next) >= 0.0) {
-                return false;
-            }
-            p = np.prevZ;
-            const auto& nn = nodes_[n];
-            if (nn.x >= x0 && nn.x <= x1 && nn.y >= y0 && nn.y <= y1 && n != a && n != c &&
-                pointInTriangle(ax, ay, bx, by, cx, cy, nn.x, nn.y) &&
-                area(nn.prev, n, nn.next) >= 0.0) {
-                return false;
-            }
-            n = nn.nextZ;
-        }
-        while (p >= 0 && nodes_[p].z >= minZ) {
-            const auto& np = nodes_[p];
-            if (np.x >= x0 && np.x <= x1 && np.y >= y0 && np.y <= y1 && p != a && p != c &&
-                pointInTriangle(ax, ay, bx, by, cx, cy, np.x, np.y) &&
-                area(np.prev, p, np.next) >= 0.0) {
-                return false;
-            }
-            p = np.prevZ;
-        }
-        while (n >= 0 && nodes_[n].z <= maxZ) {
-            const auto& nn = nodes_[n];
-            if (nn.x >= x0 && nn.x <= x1 && nn.y >= y0 && nn.y <= y1 && n != a && n != c &&
-                pointInTriangle(ax, ay, bx, by, cx, cy, nn.x, nn.y) &&
-                area(nn.prev, n, nn.next) >= 0.0) {
-                return false;
-            }
-            n = nn.nextZ;
-        }
-        return true;
-    }
-
-    i32 cureLocalIntersections(i32 start, std::vector<u32>& triangles) {
-        i32 p = start;
-        do {
-            const i32 a = nodes_[p].prev;
-            const i32 b = nodes_[nodes_[p].next].next;
-            if (!equals(a, b) && intersects(a, p, nodes_[p].next, b) && locallyInside(a, b) && locallyInside(b, a)) {
-                triangles.push_back(nodes_[a].i / 2u);
-                triangles.push_back(nodes_[p].i / 2u);
-                triangles.push_back(nodes_[b].i / 2u);
-                removeNode(p);
-                removeNode(nodes_[p].next);
-                p = start = b;
-            }
-            p = nodes_[p].next;
-        } while (p != start);
-        return filterPoints(p);
-    }
-
-    void splitEarcut(i32 start, std::vector<u32>& triangles, f64 minX, f64 minY, f64 invSize) {
-        i32 a = start;
-        do {
-            i32 b = nodes_[nodes_[a].next].next;
-            while (b != nodes_[a].prev) {
-                if (nodes_[a].i != nodes_[b].i && isValidDiagonal(a, b)) {
-                    i32 c = splitPolygon(a, b);
-                    a = filterPoints(a, nodes_[a].next);
-                    c = filterPoints(c, nodes_[c].next);
-                    earcutLinked(a, triangles, minX, minY, invSize, 0);
-                    earcutLinked(c, triangles, minX, minY, invSize, 0);
-                    return;
-                }
-                b = nodes_[b].next;
-            }
-            a = nodes_[a].next;
-        } while (a != start);
-    }
-
-    void earcutLinked(i32 ear, std::vector<u32>& triangles, f64 minX, f64 minY, f64 invSize, i32 pass) {
-        if (ear < 0) return;
-        if (pass == 0 && invSize != 0.0) {
-            indexCurve(ear, minX, minY, invSize);
-        }
-        i32 stop = ear;
-        while (nodes_[ear].prev != nodes_[ear].next) {
-            const i32 prev = nodes_[ear].prev;
-            const i32 next = nodes_[ear].next;
-            if (invSize != 0.0 ? isEarHashed(ear, minX, minY, invSize) : isEar(ear)) {
-                triangles.push_back(nodes_[prev].i / 2u);
-                triangles.push_back(nodes_[ear].i / 2u);
-                triangles.push_back(nodes_[next].i / 2u);
-                removeNode(ear);
-                ear = nodes_[next].next;
-                stop = nodes_[next].next;
-            } else if ((ear = next) == stop) {
-                if (pass == 0) {
-                    earcutLinked(filterPoints(ear), triangles, minX, minY, invSize, 1);
-                } else if (pass == 1) {
-                    ear = cureLocalIntersections(filterPoints(ear), triangles);
-                    earcutLinked(ear, triangles, minX, minY, invSize, 2);
-                } else if (pass == 2) {
-                    splitEarcut(ear, triangles, minX, minY, invSize);
-                }
-                break;
-            }
-        }
-    }
-
-    i32 getLeftmost(i32 start) const {
-        i32 p = start;
-        i32 leftmost = start;
-        do {
-            if (nodes_[p].x < nodes_[leftmost].x ||
-                (nodes_[p].x == nodes_[leftmost].x && nodes_[p].y < nodes_[leftmost].y)) {
-                leftmost = p;
-            }
-            p = nodes_[p].next;
-        } while (p != start);
-        return leftmost;
-    }
-
-    i32 findHoleBridge(i32 hole, i32 outerNode) const {
-        i32 p = outerNode;
-        const f64 hx = nodes_[hole].x;
-        const f64 hy = nodes_[hole].y;
-        f64 qx = -std::numeric_limits<f64>::infinity();
-        i32 m = -1;
-        do {
-            const i32 pn = nodes_[p].next;
-            if (hy <= nodes_[p].y && hy >= nodes_[pn].y && nodes_[pn].y != nodes_[p].y) {
-                const f64 x = nodes_[p].x + (hy - nodes_[p].y) * (nodes_[pn].x - nodes_[p].x) / (nodes_[pn].y - nodes_[p].y);
-                if (x <= hx && x > qx) {
-                    qx = x;
-                    m = nodes_[p].x < nodes_[pn].x ? p : pn;
-                    if (x == hx) return m;
-                }
-            }
-            p = pn;
-        } while (p != outerNode);
-        if (m < 0) return -1;
-        const i32 stop = m;
-        const f64 mx = nodes_[m].x;
-        const f64 my = nodes_[m].y;
-        f64 tanMin = std::numeric_limits<f64>::infinity();
-        p = m;
-        do {
-            if (hx >= nodes_[p].x && nodes_[p].x >= mx && hx != nodes_[p].x &&
-                pointInTriangle(hy < my ? hx : qx, hy, mx, my, hy < my ? qx : hx, hy, nodes_[p].x, nodes_[p].y)) {
-                const f64 tanVal = std::abs(hy - nodes_[p].y) / (hx - nodes_[p].x);
-                if (locallyInside(p, hole) &&
-                    (tanVal < tanMin || (tanVal == tanMin && (nodes_[p].x > nodes_[m].x || (nodes_[p].x == nodes_[m].x && sectorContainsSector(m, p)))))) {
-                    m = p;
-                    tanMin = tanVal;
-                }
-            }
-            p = nodes_[p].next;
-        } while (p != stop);
-        return m;
-    }
-
-    i32 eliminateHole(i32 hole, i32 outerNode) {
-        const i32 bridge = findHoleBridge(hole, outerNode);
-        if (bridge < 0) return outerNode;
-        const i32 bridgeReverse = splitPolygon(bridge, hole);
-        filterPoints(bridgeReverse, nodes_[bridgeReverse].next);
-        return filterPoints(bridge, nodes_[bridge].next);
-    }
-
-    i32 eliminateHoles(const std::vector<f64>& data, const std::vector<u32>& holeIndices, i32 outerNode) {
-        std::vector<i32> queue;
-        queue.reserve(holeIndices.size());
-        for (size_t i = 0; i < holeIndices.size(); ++i) {
-            const size_t start = static_cast<size_t>(holeIndices[i]) * 2u;
-            const size_t end = (i + 1u < holeIndices.size()) ? static_cast<size_t>(holeIndices[i + 1u]) * 2u : data.size();
-            const i32 list = linkedList(data, start, end, false);
-            if (list >= 0) {
-                if (list == nodes_[list].next) nodes_[list].steiner = true;
-                queue.push_back(getLeftmost(list));
-            }
-        }
-        std::sort(queue.begin(), queue.end(), [&](i32 a, i32 b) {
-            return nodes_[a].x < nodes_[b].x;
-        });
-        for (i32 h : queue) {
-            outerNode = eliminateHole(h, outerNode);
-        }
-        return outerNode;
-    }
-};
-
 struct PlanarCapLoopData {
     std::vector<Vec3d> positions;
     std::vector<u32> verts;
@@ -1463,73 +904,17 @@ bool isClassifySurfaceCellFlat(const FastPatchCageInput& cage, const FastPatchCe
     return true;
 }
 
-bool isOuterLoopFolded(const PlanarCapLoopData& loop) {
-    const size_t m = loop.positions.size();
-    if (m < 4) return false;
-    const Vec3d& n0 = loop.positions[0];
-    Vec3d r{};
-    for (size_t i = 1; i + 1 < m; ++i) {
-        const Vec3d s = vcross(vsub(loop.positions[i], n0), vsub(loop.positions[i + 1], n0));
-        if (vlen(s) > vlen(r)) r = s;
-    }
-    int axis = 0;
-    for (int i = 1; i < 3; ++i) {
-        const f64 ri = i == 1 ? r.y : r.z;
-        const f64 ra = axis == 0 ? r.x : (axis == 1 ? r.y : r.z);
-        if (std::abs(ri) > std::abs(ra)) axis = i;
-    }
-    const int a = (axis + 1) % 3;
-    const int b = (axis + 2) % 3;
-    auto comp = [](const Vec3d& p, int idx) { return idx == 0 ? p.x : (idx == 1 ? p.y : p.z); };
-    f64 u = 1e-30;
-    for (const auto& p : loop.positions) u = std::max(u, vlen(vsub(p, n0)));
-    std::vector<Vec2dLocal> f(m);
-    for (size_t i = 0; i < m; ++i) {
-        f[i] = {(comp(loop.positions[i], a) - comp(n0, a)) / u, (comp(loop.positions[i], b) - comp(n0, b)) / u};
-    }
-    auto cross2 = [](const Vec2dLocal& p, const Vec2dLocal& q, const Vec2dLocal& s) {
-        return (q.x - p.x) * (s.y - p.y) - (q.y - p.y) * (s.x - p.x);
-    };
-    constexpr f64 h = 1e-10;
-    for (size_t e = 0; e < m; ++e) {
-        for (size_t t = e + 2; t < m; ++t) {
-            if (e == 0 && t == m - 1) continue;
-            const auto& p0 = f[e];
-            const auto& p1 = f[(e + 1) % m];
-            const auto& q0 = f[t];
-            const auto& q1 = f[(t + 1) % m];
-            if (std::max(p0.x, p1.x) + h < std::min(q0.x, q1.x) ||
-                std::max(q0.x, q1.x) + h < std::min(p0.x, p1.x) ||
-                std::max(p0.y, p1.y) + h < std::min(q0.y, q1.y) ||
-                std::max(q0.y, q1.y) + h < std::min(p0.y, p1.y)) {
-                continue;
-            }
-            const f64 c1 = cross2(p0, p1, q0);
-            const f64 c2 = cross2(p0, p1, q1);
-            const f64 c3 = cross2(q0, q1, p0);
-            const f64 c4 = cross2(q0, q1, p1);
-            if (((c1 > h && c2 < -h) || (c1 < -h && c2 > h)) &&
-                ((c3 > h && c4 < -h) || (c3 < -h && c4 > h))) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 bool triangulatePlanarLoopsCore(const std::vector<std::vector<Vec3d>>& loopPositions,
                                 const std::vector<std::vector<u32>>& loopVerts,
                                 std::vector<u32>& outFlatVerts,
-                                std::vector<Vec3d>& outFlatPos,
+                                std::vector<Vec3d>* outFlatPos,
                                 std::vector<u32>& outLocalIndices,
                                 std::string* outError,
-                                PlanarTriangulationStats* outStats = nullptr,
-                                std::vector<Vec2d>* outFlatUv = nullptr) {
+                                PlanarTriangulationStats* outStats = nullptr) {
     outFlatVerts.clear();
-    outFlatPos.clear();
+    if (outFlatPos) outFlatPos->clear();
     outLocalIndices.clear();
     if (outStats) *outStats = {};
-    if (outFlatUv) outFlatUv->clear();
     if (loopPositions.empty() || loopPositions.size() != loopVerts.size() || loopPositions[0].size() < 3 ||
         loopPositions[0].size() != loopVerts[0].size()) {
         if (outError) *outError = "SurfaceBuilder: planar contour has zero area";
@@ -1537,319 +922,71 @@ bool triangulatePlanarLoopsCore(const std::vector<std::vector<Vec3d>>& loopPosit
     }
 
     const auto& outerPos = loopPositions[0];
-    const Vec3d& f0 = outerPos[0];
-    Vec3d d{};
-    for (size_t i = 0; i < outerPos.size(); ++i) {
-        const Vec3d c = vcross(vsub(outerPos[i], f0), vsub(outerPos[(i + 1) % outerPos.size()], f0));
-        d = vadd(d, c);
-    }
-    if (!(vlen(d) > 0.0) || !vunit(d, d)) {
+    const auto project = planar::projection(outerPos.size(), [&](size_t i) { return outerPos[i]; });
+    if (!project) {
         if (outError) *outError = "SurfaceBuilder: planar contour has zero area";
         return false;
     }
-
-    auto comp = [](const Vec3d& p, int idx) { return idx == 0 ? p.x : (idx == 1 ? p.y : p.z); };
-    int pAxis = 0;
-    for (int e = 1; e < 3; ++e) {
-        if (std::abs(comp(d, e)) > std::abs(comp(d, pAxis))) pAxis = e;
-    }
-    const int mAxis = (pAxis + 1) % 3;
-    const int gAxis = (pAxis + 2) % 3;
-    const f64 M = comp(d, pAxis) < 0.0 ? -1.0 : 1.0;
-
-    f64 vScale = 1e-30;
-    size_t totalPts = 0;
-    for (size_t li = 0; li < loopPositions.size(); ++li) {
-        const auto& lp = loopPositions[li];
-        if (lp.size() != loopVerts[li].size()) {
+    size_t total = 0;
+    for (size_t i = 0; i < loopPositions.size(); ++i) {
+        const size_t n = loopPositions[i].size();
+        if (n < 3 || n != loopVerts[i].size() || n > UINT32_MAX - total) {
             if (outError) *outError = "SurfaceBuilder: invalid planar loop mapping";
             return false;
         }
-        totalPts += lp.size();
-        for (const auto& pt : lp) {
-            vScale = std::max(vScale, vlen(vsub(pt, f0)));
-        }
+        total += n;
     }
 
-    std::vector<std::vector<Vec2dLocal>> yLoops(loopPositions.size());
-    std::vector<Vec2dLocal> xFlat;
-    std::vector<u32> wFlat;
-    std::vector<Vec3d> pFlat;
-    xFlat.reserve(totalPts);
-    wFlat.reserve(totalPts);
-    pFlat.reserve(totalPts);
-    for (size_t li = 0; li < loopPositions.size(); ++li) {
-        const auto& lp = loopPositions[li];
-        const auto& lv = loopVerts[li];
-        auto& yl = yLoops[li];
-        yl.reserve(lp.size());
-        for (size_t i = 0; i < lp.size(); ++i) {
-            const Vec2dLocal pt{
-                (comp(lp[i], mAxis) - comp(f0, mAxis)) / vScale,
-                M * (comp(lp[i], gAxis) - comp(f0, gAxis)) / vScale,
-            };
-            yl.push_back(pt);
-            xFlat.push_back(pt);
-            wFlat.push_back(lv[i]);
-            pFlat.push_back(lp[i]);
-        }
+    std::vector<Vec2d> points;
+    std::vector<u32> ends;
+    points.reserve(total);
+    ends.reserve(loopPositions.size());
+    for (const auto& ring : loopPositions) {
+        for (const auto& v : ring) points.push_back((*project)(v));
+        ends.push_back(u32(points.size()));
     }
 
-    auto signedTri = [&](u32 i0, u32 i1, u32 i2) -> f64 {
-        return (xFlat[i1].x - xFlat[i0].x) * (xFlat[i2].y - xFlat[i0].y) -
-               (xFlat[i1].y - xFlat[i0].y) * (xFlat[i2].x - xFlat[i0].x);
-    };
-
-    std::vector<u32> zMap;
-    std::vector<f64> earCoords;
-    std::vector<u32> holeIndices;
-    u32 offset = 0u;
-    u32 earVertOffset = 0u;
-    for (size_t li = 0; li < yLoops.size(); ++li) {
-        const auto& lp = yLoops[li];
-        std::vector<u32> kept(lp.size());
-        for (size_t i = 0; i < lp.size(); ++i) kept[i] = static_cast<u32>(i);
-        bool again = true;
-        while (again && kept.size() > 3) {
-            again = false;
-            for (size_t r = 0; r < kept.size(); ++r) {
-                const auto& s = lp[kept[(r + kept.size() - 1) % kept.size()]];
-                const auto& o = lp[kept[r]];
-                const auto& a = lp[kept[(r + 1) % kept.size()]];
-                const f64 dx = a.x - s.x;
-                const f64 dy = a.y - s.y;
-                const f64 c2 = dx * dx + dy * dy;
-                const f64 u = c2 != 0.0 ? ((o.x - s.x) * dx + (o.y - s.y) * dy) / c2 : -1.0;
-                if (u > 0.0 && u < 1.0 && std::abs(dx * (o.y - s.y) - dy * (o.x - s.x)) <= 1e-13 * std::sqrt(c2)) {
-                    kept.erase(kept.begin() + static_cast<ptrdiff_t>(r));
-                    again = true;
+    // A cap has exactly one outer boundary (ring zero, projected CCW).
+    // Euler's relation excludes additional islands. The first oriented edge
+    // distinguishes this outer ring from a hole enclosing the wrong side.
+    auto& t = outLocalIndices;
+    bool valid = planar::triangulate(points, ends, t);
+    if (valid && ends.size() > 1) {
+        valid = false;
+        if (t.size() / 3 == total - 2 + 2 * (ends.size() - 1)) {
+            for (size_t i = 0; i < t.size(); i += 3) {
+                if ((t[i] == 0 && t[i + 1] == 1) || (t[i + 1] == 0 && t[i + 2] == 1) ||
+                    (t[i + 2] == 0 && t[i] == 1)) {
+                    valid = true;
                     break;
                 }
-            }
-        }
-        if (kept.size() > 2 && lp[kept.back()].equals(lp[kept.front()])) {
-            kept.pop_back();
-        }
-        if (li > 0) holeIndices.push_back(earVertOffset);
-        for (u32 idx : kept) {
-            zMap.push_back(offset + idx);
-            earCoords.push_back(lp[idx].x);
-            earCoords.push_back(lp[idx].y);
-        }
-        earVertOffset += static_cast<u32>(kept.size());
-        offset += static_cast<u32>(lp.size());
-    }
-
-    EarcutSolver solver;
-    std::vector<u32> rawTris = solver.triangulate(earCoords, holeIndices);
-    std::vector<std::array<u32, 3>> E;
-    E.reserve(rawTris.size() / 3);
-    for (size_t i = 0; i + 2 < rawTris.size(); i += 3) {
-        const u32 i0 = zMap[rawTris[i]];
-        const u32 i1 = zMap[rawTris[i + 1]];
-        const u32 i2 = zMap[rawTris[i + 2]];
-        const auto& a = xFlat[i0];
-        const auto& b = xFlat[i1];
-        const auto& c = xFlat[i2];
-        const f64 l = std::max({
-            (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y),
-            (c.x - b.x) * (c.x - b.x) + (c.y - b.y) * (c.y - b.y),
-            (a.x - c.x) * (a.x - c.x) + (a.y - c.y) * (a.y - c.y),
-        });
-        if (std::abs(signedTri(i0, i1, i2)) > 1e-12 * l) {
-            E.push_back({i0, i1, i2});
-        }
-    }
-
-    std::vector<u8> usedBeforeSplits(xFlat.size(), 0u);
-    u32 usedBeforeSplitsCount = 0u;
-    for (const auto& tri : E) {
-        for (u32 idx : tri) {
-            if (idx < usedBeforeSplits.size() && !usedBeforeSplits[idx]) {
-                usedBeforeSplits[idx] = 1u;
-                ++usedBeforeSplitsCount;
-            }
-        }
-    }
-
-    FlatMapU64ToU64 boundaryEdgeSet(totalPts);
-    u32 bOff = 0u;
-    for (const auto& lp : yLoops) {
-        const u32 m = static_cast<u32>(lp.size());
-        for (u32 t = 0; t < m; ++t) {
-            boundaryEdgeSet.insert(packUndirectedEdge(bOff + t, bOff + ((t + 1u) % m)), 1u, true);
-        }
-        bOff += m;
-    }
-
-    struct EdgeUse {
-        u32 a = 0u;
-        u32 b = 0u;
-        u32 count = 0u;
-    };
-    std::vector<EdgeUse> edgeUses;
-    FlatMapU64ToU64 edgeUseMap(E.size() * 2 + 16);
-    for (const auto& tri : E) {
-        for (int s = 0; s < 3; ++s) {
-            const u32 a = tri[s];
-            const u32 b = tri[(s + 1) % 3];
-            const u64 k = packUndirectedEdge(a, b);
-            u64 idx = 0;
-            if (edgeUseMap.find(k, &idx)) {
-                edgeUses[static_cast<size_t>(idx)].count++;
-            } else {
-                edgeUseMap.insert(k, static_cast<u64>(edgeUses.size()), false);
-                edgeUses.push_back({a, b, 1u});
-            }
-        }
-    }
-
-    std::vector<std::vector<u32>> splits;
-    for (const auto& eu : edgeUses) {
-        if (eu.count != 1u || boundaryEdgeSet.find(packUndirectedEdge(eu.a, eu.b))) continue;
-        const auto& sPt = xFlat[eu.a];
-        const auto& rPt = xFlat[eu.b];
-        const f64 dx = rPt.x - sPt.x;
-        const f64 dy = rPt.y - sPt.y;
-        const f64 l2 = dx * dx + dy * dy;
-        if (l2 == 0.0) continue;
-        const f64 len = std::sqrt(l2);
-        std::vector<std::pair<f64, u32>> inside;
-        for (u32 e = 0; e < xFlat.size(); ++e) {
-            if (e == eu.a || e == eu.b) continue;
-            const auto& pt = xFlat[e];
-            const f64 o = ((pt.x - sPt.x) * dx + (pt.y - sPt.y) * dy) / l2;
-            if (o > 1e-13 && o < 1.0 - 1e-13 && std::abs(signedTri(eu.a, eu.b, e)) <= 1e-13 * len) {
-                inside.push_back({o, e});
-            }
-        }
-        if (!inside.empty()) {
-            std::sort(inside.begin(), inside.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-            std::vector<u32> chain;
-            chain.reserve(inside.size() + 2);
-            chain.push_back(eu.a);
-            for (const auto& p : inside) chain.push_back(p.second);
-            chain.push_back(eu.b);
-            splits.push_back(std::move(chain));
-        }
-    }
-
-    for (const auto& chain : splits) {
-        const u32 t = chain.front();
-        const u32 n = chain.back();
-        size_t found = E.size();
-        for (size_t i = 0; i < E.size(); ++i) {
-            const auto& tri = E[i];
-            const bool hasT = tri[0] == t || tri[1] == t || tri[2] == t;
-            const bool hasN = tri[0] == n || tri[1] == n || tri[2] == n;
-            if (hasT && hasN) {
-                found = i;
-                break;
-            }
-        }
-        if (found == E.size()) {
-            if (outError) *outError = "SurfaceBuilder: missing planar boundary chord";
-            return false;
-        }
-        const auto sTri = E[found];
-        const u32 opp = (sTri[0] != t && sTri[0] != n) ? sTri[0] : ((sTri[1] != t && sTri[1] != n) ? sTri[1] : sTri[2]);
-        const f64 origA = signedTri(sTri[0], sTri[1], sTri[2]);
-        for (size_t k = 0; k + 1 < chain.size(); ++k) {
-            std::array<u32, 3> nt = {chain[k], chain[k + 1], opp};
-            if (signedTri(nt[0], nt[1], nt[2]) * origA < 0.0) std::swap(nt[0], nt[1]);
-            if (k == 0) E[found] = nt;
-            else E.push_back(nt);
-        }
-    }
-
-    f64 expectedArea = 0.0;
-    for (size_t li = 0; li < yLoops.size(); ++li) {
-        const auto& lp = yLoops[li];
-        f64 a = 0.0;
-        const size_t m = lp.size();
-        for (size_t i = 0; i < m; ++i) {
-            const auto& r = lp[i];
-            const auto& s = lp[(i + 1) % m];
-            a += r.x * s.y - r.y * s.x;
-        }
-        expectedArea += (li ? -1.0 : 1.0) * std::abs(a) * 0.5;
-    }
-
-    f64 triArea = 0.0;
-    std::vector<std::pair<u64, u32>> counts;
-    FlatMapU64ToU64 countMap(E.size() * 2 + 16);
-    for (const auto& tri : E) {
-        const f64 s = signedTri(tri[0], tri[1], tri[2]);
-        if (!std::isfinite(s) || s == 0.0) {
-            if (outError) *outError = "SurfaceBuilder: degenerate planar triangle";
-            return false;
-        }
-        triArea += std::abs(s) * 0.5;
-        for (int k = 0; k < 3; ++k) {
-            const u64 key = packUndirectedEdge(tri[k], tri[(k + 1) % 3]);
-            u64 idx = 0;
-            if (countMap.find(key, &idx)) {
-                counts[static_cast<size_t>(idx)].second++;
-            } else {
-                countMap.insert(key, static_cast<u64>(counts.size()), false);
-                counts.push_back({key, 1u});
-            }
-        }
-    }
-
-    bool valid = expectedArea > 0.0 && std::abs(triArea - expectedArea) <= std::max(1e-12, 1e-9 * expectedArea);
-    if (valid) {
-        u32 off = 0u;
-        for (const auto& lp : yLoops) {
-            const u32 m = static_cast<u32>(lp.size());
-            for (u32 i = 0; i < m; ++i) {
-                const u64 key = packUndirectedEdge(off + i, off + ((i + 1u) % m));
-                u64 idx = 0;
-                if (!countMap.find(key, &idx) || counts[static_cast<size_t>(idx)].second != 1u) {
-                    valid = false;
-                    break;
-                }
-            }
-            if (!valid) break;
-            off += m;
-        }
-    }
-    if (valid) {
-        for (const auto& [key, cnt] : counts) {
-            const u32 want = boundaryEdgeSet.find(key) ? 1u : 2u;
-            if (cnt != want) {
-                valid = false;
-                break;
             }
         }
     }
     if (!valid) {
+        t.clear();
         if (outError) *outError = "SurfaceBuilder: invalid or intersecting planar contours";
         return false;
     }
-
-    outFlatVerts = std::move(wFlat);
-    outFlatPos = std::move(pFlat);
-    outLocalIndices.reserve(E.size() * 3);
-    for (auto tri : E) {
-        if (signedTri(tri[0], tri[1], tri[2]) < 0.0) std::swap(tri[1], tri[2]);
-        outLocalIndices.push_back(tri[0]);
-        outLocalIndices.push_back(tri[1]);
-        outLocalIndices.push_back(tri[2]);
-    }
     if (outStats) {
-        outStats->preservedCollinearSamples = static_cast<u32>(xFlat.size() - usedBeforeSplitsCount);
-        u32 splitCount = 0u;
-        for (const auto& chain : splits) {
-            if (chain.size() >= 2u) splitCount += static_cast<u32>(chain.size() - 2u);
+        u32 start = 0;
+        for (u32 end : ends) {
+            for (u32 i = start; i < end; ++i) {
+                const Vec2d a = points[i == start ? end - 1 : i - 1] - points[i];
+                const Vec2d b = points[i + 1 == end ? start : i + 1] - points[i];
+                if (dot(a, b) < 0 && std::abs(cross2(a, b)) <= 1e-13 * std::abs(dot(a, b)))
+                    ++outStats->preservedCollinearSamples;
+            }
+            start = end;
         }
-        outStats->boundaryChordSplits = splitCount;
     }
-    if (outFlatUv) {
-        outFlatUv->reserve(xFlat.size());
-        for (const auto& pt : xFlat) {
-            outFlatUv->push_back({pt.x * vScale, pt.y * vScale});
-        }
+    outFlatVerts.reserve(total);
+    for (const auto& ring : loopVerts)
+        outFlatVerts.insert(outFlatVerts.end(), ring.begin(), ring.end());
+    if (outFlatPos) {
+        outFlatPos->reserve(total);
+        for (const auto& ring : loopPositions)
+            outFlatPos->insert(outFlatPos->end(), ring.begin(), ring.end());
     }
     return true;
 }
@@ -1873,11 +1010,6 @@ bool buildPlanarCapTriangulation(const std::vector<PlanarCapLoopData>& loops,
         return true;
     }
 
-    if (loops.size() == 1 && !fill.loops.empty() && fill.loops[0].size() <= 5 && isOuterLoopFolded(loops[0])) {
-        outTryCurvedFallback = (fill.loops[0].size() >= 2);
-        return false;
-    }
-
     std::vector<std::vector<Vec3d>> loopPositions;
     std::vector<std::vector<u32>> loopVerts;
     loopPositions.reserve(loops.size());
@@ -1886,7 +1018,7 @@ bool buildPlanarCapTriangulation(const std::vector<PlanarCapLoopData>& loops,
         loopPositions.push_back(lp.positions);
         loopVerts.push_back(lp.verts);
     }
-    if (!triangulatePlanarLoopsCore(loopPositions, loopVerts, out.verts, out.positions, out.indices, nullptr)) {
+    if (!triangulatePlanarLoopsCore(loopPositions, loopVerts, out.verts, &out.positions, out.indices, nullptr)) {
         outTryCurvedFallback = (loops.size() == 1 && !fill.loops.empty() && fill.loops[0].size() >= 2 && fill.loops[0].size() <= 5);
         return false;
     }
@@ -2535,30 +1667,17 @@ bool computeFastPatchSubdivKeyData(const FastPatchCageInput& cage,
         endpoints.data(), prior->oldEdgeVertOffset.data(), nullptr, outData.patchHardEdges, outError, parameters);
 }
 
-std::vector<u32> earcut2D(const std::vector<f64>& coords, const std::vector<u32>& holeIndices) {
-    EarcutSolver solver;
-    return solver.triangulate(coords, holeIndices);
-}
-
 bool triangulatePlanarLoops3D(const std::vector<std::vector<Vec3d>>& loopPositions,
                               const std::vector<std::vector<u32>>& loopVertexIds,
                               std::vector<u32>& outTriangleIndices,
                               std::string* outError,
-                              PlanarTriangulationStats* outStats,
-                              std::vector<Vec2d>* outFlatUv) {
+                              PlanarTriangulationStats* outStats) {
     outTriangleIndices.clear();
     if (outStats) *outStats = {};
-    if (outFlatUv) outFlatUv->clear();
     std::vector<u32> flatVerts;
-    std::vector<Vec3d> flatPos;
-    std::vector<u32> localIdx;
-    if (!triangulatePlanarLoopsCore(loopPositions, loopVertexIds, flatVerts, flatPos, localIdx, outError, outStats, outFlatUv)) {
-        return false;
-    }
-    outTriangleIndices.reserve(localIdx.size());
-    for (u32 idx : localIdx) {
-        outTriangleIndices.push_back(flatVerts[idx]);
-    }
+    if (!triangulatePlanarLoopsCore(loopPositions, loopVertexIds, flatVerts, nullptr, outTriangleIndices,
+                                    outError, outStats)) return false;
+    for (auto& i : outTriangleIndices) i = flatVerts[i];
     return true;
 }
 

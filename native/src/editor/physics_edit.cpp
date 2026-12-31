@@ -1,4 +1,5 @@
 #include "editor/physics_edit.hpp"
+#include "geometry/incident_rows.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -225,19 +226,9 @@ Status planPhysicsSetMasses(const std::optional<PhysicsConfigMm>& before,
 
     if (const Status vs = validatePhysicsConfig(next, outError); vs != Status::Ok) return vs;
 
-    // Compute dynamic vs pinned vertex counts across live cage vertices
-    std::unordered_map<std::string_view, f64> ov;
-    ov.reserve(next.masses.size() * 2u + 1u);
-    for (const auto& [k, m] : next.masses) ov[k] = m;
-    u32 dyn = 0u, pin = 0u;
-    for (std::string_view vid : cageVertIds) {
-        auto it = ov.find(vid);
-        const f64 m = (it != ov.end()) ? it->second : next.defaultMass;
-        if (m > 0.0) ++dyn;
-        else ++pin;
-    }
-    out.dynamicCount = dyn;
-    out.pinnedCount  = pin;
+    const auto counts = summarizePhysicsCounts(next, cageVertIds);
+    out.dynamicCount = counts.dynamicVertices;
+    out.pinnedCount  = counts.pinnedVertices;
     out.next         = std::move(next);
 
     if (before.has_value() && configsEqual(*before, out.next)) {
@@ -255,77 +246,64 @@ bool buildPhysicsTopology(std::span<const Vec3d> restPos,
     for (const auto& p : restPos) {
         if (!finiteVec3(p)) return false;
     }
-    out.restEdgeLen.resize(ne, 0.0);
-    std::vector<std::vector<u32>> adj(nv);
-    for (size_t i = 0; i < ne; ++i) {
-        const u32 a = edges[i][0];
-        const u32 b = edges[i][1];
+    // Signed endpoint IDs share the -1 sentinel with the solver's star pairs.
+    ExpansionBudget budget{ExpansionBudget::remainingBytes()};
+    if (nv > u64(INT32_MAX) + 1 || ne > UINT32_MAX / 2 ||
+        !budget.reserve(out.restEdgeLen, ne) || !budget.reserve(out.starPairs, nv)) return false;
+    for (const auto& edge : edges) {
+        const auto [a, b] = edge;
         if (a >= nv || b >= nv) return false;
-        out.restEdgeLen[i] = length(restPos[b] - restPos[a]);
-        if (a != b) {
-            adj[a].push_back(b);
-            adj[b].push_back(a);
-        }
+        out.restEdgeLen.push_back(length(restPos[b] - restPos[a]));
     }
+    auto endpoint = [&](u32 i, u32 c) { return edges[i][0] == edges[i][1] ? UINT32_MAX : edges[i][c]; };
+    auto neighbor = [&](u32 i, u32 c) { return edges[i][1 - c]; };
+    if (!buildIncidentRows<2>(out.adjOffsets, out.adjData, static_cast<u32>(nv), ne,
+                              endpoint, neighbor, budget)) return false;
 
-    // 2-ring bend constraints between opposite neighbors of every vertex (dot < -0.25)
+    // Visit each pair once for bend lengths and planar polar completion.
+    out.starPairs.assign(nv, {-1, -1});
     std::unordered_set<u64> seenBend;
     for (size_t v = 0; v < nv; ++v) {
-        const auto& nbs = adj[v];
-        for (size_t i = 0; i < nbs.size(); ++i) {
-            const Vec3d da = restPos[nbs[i]] - restPos[v];
+        const u32 start = out.adjOffsets[v], end = out.adjOffsets[v + 1];
+        if (end - start < 2) continue;
+        f64 bestArea = 1e-12;
+        for (u32 i = start; i < end; ++i) {
+            const u32 a = out.adjData[i];
+            const Vec3d da = restPos[a] - restPos[v];
             const f64 la = length(da);
-            if (!(la > 1e-8)) continue;
-            for (size_t j = i + 1u; j < nbs.size(); ++j) {
-                const Vec3d db = restPos[nbs[j]] - restPos[v];
-                const f64 lb = length(db);
-                if (!(lb > 1e-8)) continue;
-                if (!(dot(da, db) / (la * lb) < -0.25)) continue;
-                const u32 lo = std::min(nbs[i], nbs[j]);
-                const u32 hi = std::max(nbs[i], nbs[j]);
-                const u64 key = (static_cast<u64>(lo) << 32) | static_cast<u64>(hi);
-                if (seenBend.insert(key).second) {
-                    const f64 l = length(restPos[hi] - restPos[lo]);
-                    out.bendPairs.push_back({static_cast<i32>(lo), static_cast<i32>(hi)});
-                    out.bendRestLen.push_back(l);
-                }
-            }
-        }
-    }
-
-    // CSR adjacency
-    out.adjOffsets.resize(nv + 1u, 0u);
-    u32 totalAdj = 0u;
-    for (size_t v = 0; v < nv; ++v) {
-        out.adjOffsets[v] = totalAdj;
-        totalAdj += static_cast<u32>(adj[v].size());
-    }
-    out.adjOffsets[nv] = totalAdj;
-    out.adjData.reserve(totalAdj);
-    for (size_t v = 0; v < nv; ++v) {
-        for (u32 nb : adj[v]) out.adjData.push_back(nb);
-    }
-
-    // Best non-collinear neighbor pair per vertex for planar rank-2 polar completion
-    out.starPairs.assign(nv, {-1, -1});
-    for (size_t v = 0; v < nv; ++v) {
-        const auto& nb = adj[v];
-        if (nb.size() < 2u) continue;
-        u32 bestA = 0u, bestB = 1u;
-        f64 bestArea = 0.0;
-        for (size_t a = 0; a < nb.size(); ++a) {
-            for (size_t b = a + 1u; b < nb.size(); ++b) {
-                const Vec3d cr = cross(restPos[nb[a]] - restPos[v], restPos[nb[b]] - restPos[v]);
+            for (u32 j = i + 1; j < end; ++j) {
+                const u32 b = out.adjData[j];
+                const Vec3d db = restPos[b] - restPos[v];
+                const auto cr = cross(da, db);
                 const f64 area = dot(cr, cr);
                 if (area > bestArea) {
                     bestArea = area;
-                    bestA    = nb[a];
-                    bestB    = nb[b];
+                    out.starPairs[v] = {static_cast<i32>(a), static_cast<i32>(b)};
                 }
+                const f64 lb = length(db);
+                if (!(la > 1e-8 && lb > 1e-8 && dot(da, db) / (la * lb) < -0.25)) continue;
+                const u32 lo = std::min(a, b), hi = std::max(a, b);
+                const u64 key = (u64(lo) << 32) | hi;
+                // Charge the actual unique bends, not all possible neighbor pairs.
+                if (out.bendPairs.size() == out.bendPairs.capacity()) {
+                    if (seenBend.contains(key)) continue;
+                    const u64 size = out.bendPairs.size();
+                    constexpr u64 rowBytes = sizeof(out.bendPairs.front()) + sizeof(f64);
+                    constexpr u64 nodeBytes = sizeof(u64) + sizeof(size_t) + 2 * sizeof(void*);
+                    constexpr u64 bufferBytes = rowBytes + 2 * sizeof(void*);
+                    // Old contiguous storage stays live during reallocation. Hash nodes are reused.
+                    const u64 free = budget.remaining - size * bufferBytes;
+                    const u64 target = std::min<u64>({size * 2 + 1, UINT32_MAX, out.bendPairs.max_size(),
+                        out.bendRestLen.max_size(), seenBend.max_size(), free / (bufferBytes + nodeBytes)});
+                    if (target <= size) return false;
+                    out.bendPairs.reserve(static_cast<size_t>(target));
+                    out.bendRestLen.reserve(static_cast<size_t>(target));
+                    seenBend.reserve(static_cast<size_t>(target));
+                }
+                if (!seenBend.insert(key).second) continue;
+                out.bendPairs.push_back({static_cast<i32>(lo), static_cast<i32>(hi)});
+                out.bendRestLen.push_back(length(restPos[hi] - restPos[lo]));
             }
-        }
-        if (bestArea > 1e-12) {
-            out.starPairs[v] = {static_cast<i32>(bestA), static_cast<i32>(bestB)};
         }
     }
     return true;
@@ -357,22 +335,18 @@ Status planPhysicsStep(u64 currentSimStep,
     return Status::Ok;
 }
 
-PhysicsMassSummary summarizePhysicsCounts(const std::optional<PhysicsConfigMm>& cfg,
-                                          std::span<const std::string_view> cageVertIds) noexcept {
+PhysicsMassSummary summarizePhysicsCounts(const PhysicsConfigMm& cfg,
+                                          std::span<const std::string_view> cageVertIds,
+                                          std::vector<f64>* inverse) {
     PhysicsMassSummary out{};
-    out.vertexCount = static_cast<u32>(cageVertIds.size());
-    if (!cfg.has_value()) {
-        out.pinnedVertices = out.vertexCount;
-        return out;
-    }
     std::unordered_map<std::string_view, f64> overrides;
-    overrides.reserve(cfg->masses.size() * 2u + 1u);
-    for (const auto& [k, v] : cfg->masses) overrides[k] = v;
+    overrides.reserve(cfg.masses.size());
+    for (const auto& [k, v] : cfg.masses) overrides[k] = v;
+    if (inverse) inverse->resize(cageVertIds.size());
     for (std::string_view vid : cageVertIds) {
         const auto it = overrides.find(vid);
-        const f64 mass = (it != overrides.end()) ? it->second : cfg->defaultMass;
-        if (mass > 0.0) ++out.dynamicVertices;
-        else ++out.pinnedVertices;
+        const f64 inv = out.addMass(it != overrides.end() ? it->second : cfg.defaultMass);
+        if (inverse) (*inverse)[out.vertexCount - 1] = inv;
     }
     return out;
 }

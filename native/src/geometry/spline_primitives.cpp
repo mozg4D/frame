@@ -1,4 +1,5 @@
 #include "geometry/spline_primitives.hpp"
+#include "core/rounding.hpp"
 
 #include "core/math.hpp"
 #include "geometry/frame_font_data.hpp"
@@ -25,14 +26,6 @@ namespace {
 constexpr f64 kTwoPi = 2.0 * kPiD;
 constexpr f64 kCircleKappa = 0.5522847498307936; // 4/3 * tan(pi/8)
 
-inline f64 cleanZero(f64 v) {
-    return v == 0.0 ? 0.0 : v; // preserve overflow for isValidSplineCageGeometry
-}
-
-inline f64 jsRound(f64 v) {
-    return std::floor(v + 0.5);
-}
-
 inline std::string base36Id(char prefix, u32 n) {
     static constexpr char kDigits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
     char buf[16];
@@ -52,10 +45,11 @@ inline std::string base36Id(char prefix, u32 n) {
 struct CageBuilder {
     BuiltPrimitive out;
 
-    explicit CageBuilder(f64 approxAngle) {
+    const u32 capacity;
+    CageBuilder(f64 approxAngle, u32 spans) : capacity(spans) {
         out.cage.version = 2;
         out.cage.nextId = 1u;
-        const f64 a = (std::isfinite(approxAngle) && approxAngle != 0.0) ? jsRound(approxAngle) : 10.0;
+        const f64 a = (std::isfinite(approxAngle) && approxAngle != 0.0) ? roundTiesUp(approxAngle) : 10.0;
         const f64 clamped = std::max(1.0, (a != 0.0) ? a : 10.0);
         out.cage.approxAngle = clamped;
     }
@@ -83,7 +77,7 @@ struct CageBuilder {
     u32 addVertex(const Vec3d& p) {
         const u32 num = out.cage.nextId++;
         const u32 idx = static_cast<u32>(out.cage.vertices.size());
-        out.cage.vertices.push_back({base36Id('v', num), {cleanZero(p.x), cleanZero(p.y), cleanZero(p.z)}});
+        out.cage.vertices.push_back({base36Id('v', num), {canonicalZero(p.x), canonicalZero(p.y), canonicalZero(p.z)}});
         out.vertexIdNums.push_back(num);
         return idx;
     }
@@ -96,8 +90,8 @@ struct CageBuilder {
         seg.id = base36Id('s', num);
         seg.a = a;
         seg.b = b;
-        seg.ha = {cleanZero(ha.x), cleanZero(ha.y), cleanZero(ha.z)};
-        seg.hb = {cleanZero(hb.x), cleanZero(hb.y), cleanZero(hb.z)};
+        seg.ha = {canonicalZero(ha.x), canonicalZero(ha.y), canonicalZero(ha.z)};
+        seg.hb = {canonicalZero(hb.x), canonicalZero(hb.y), canonicalZero(hb.z)};
         seg.sequence = seq.id;
         if (markSoft) {
             seg.hasSoft = true;
@@ -130,7 +124,7 @@ struct CageBuilder {
     // Fit each tooth once. Emit rotated controls directly into the cage so
     // memory and fitting work never include a second copy of the outline.
     bool addClosedCubics(const std::vector<Cubic>& cubics, u32 repeats = 1) {
-        if (cubics.size() > (kCageSpanCapacity - 4u) / repeats) return false;
+        if (cubics.size() > (capacity - 4u) / repeats) return false;
         const size_t spans = repeats * cubics.size();
         if (out.cage.vertices.empty()) reserve(spans + 4, spans + 4); // room for the bore
         const u32 seq = addSeq(true, spans);
@@ -180,7 +174,7 @@ void addBoreLoop(CageBuilder& cb, f64 boreDiameter) {
     cb.addClosedCubics(arcs);
 }
 
-// Matches index.html X.jet(cp, t) in 2D
+// Position and first two derivatives of a planar cubic.
 struct Jet2D {
     Vec2d p{};
     Vec2d d{};
@@ -615,10 +609,12 @@ bool buildProfilePrimitive(ProfileKind kind,
         if (outError) *outError = "Spline controls exceed available expansion storage";
         return false;
     };
-    if ((kind == ProfileKind::Polyhedron && params.faces > kCageSpanCapacity) ||
-        (kind == ProfileKind::Helix && params.turns > kMaxTurns) ||
-        (kind == ProfileKind::Gear && params.teeth > kMaxGearTeeth) ||
-        (kind == ProfileKind::Pulley && params.teeth > kMaxPulleyTeeth)) return tooLarge();
+    const u32 capacity = (kind == ProfileKind::Circle || kind == ProfileKind::Square)
+        ? kCageSpanCapacity : availableCageSpans();
+    if (capacity < 4u || (kind == ProfileKind::Polyhedron && params.faces > capacity) ||
+        (kind == ProfileKind::Helix && params.turns > (capacity - 1u) / 4.0) ||
+        (kind == ProfileKind::Gear && params.teeth > (capacity - 4u) / 6u) ||
+        (kind == ProfileKind::Pulley && params.teeth > (capacity - 4u) / 5u)) return tooLarge();
     switch (kind) {
     case ProfileKind::Square:
         if (!std::isfinite(params.w) || !std::isfinite(params.h) || params.w < 0.0 || params.h < 0.0) {
@@ -672,8 +668,8 @@ bool buildProfilePrimitive(ProfileKind kind,
         break;
     }
 
-    const f64 approxClamped = std::clamp(jsRound(params.approximation), 1.0, 180.0);
-    CageBuilder cb(approxClamped);
+    const f64 approxClamped = std::clamp(roundTiesUp(params.approximation), 1.0, 180.0);
+    CageBuilder cb(approxClamped, capacity);
 
     switch (kind) {
     case ProfileKind::Square: {
@@ -684,8 +680,8 @@ bool buildProfilePrimitive(ProfileKind kind,
         cb.addClosedPolygon({{-hw, -hh, 0.0}, {hw, -hh, 0.0}, {hw, hh, 0.0}, {-hw, hh, 0.0}}, nullptr);
         if (params.applyAuthoredOriginOffset) {
             for (auto& v : cb.out.cage.vertices) {
-                v.pos.x = cleanZero(v.pos.x + hw);
-                v.pos.y = cleanZero(v.pos.y + hh);
+                v.pos.x = canonicalZero(v.pos.x + hw);
+                v.pos.y = canonicalZero(v.pos.y + hh);
             }
         }
         break;
@@ -705,7 +701,7 @@ bool buildProfilePrimitive(ProfileKind kind,
     }
 
     case ProfileKind::Polyhedron: {
-        const u32 n = static_cast<u32>(std::max(3.0, jsRound(params.faces)));
+        const u32 n = static_cast<u32>(std::max(3.0, roundTiesUp(params.faces)));
         const f64 r = 0.5 * params.diameter;
         cb.reserve(n, n);
         const u32 seq = cb.addSeq(true, n);
@@ -754,7 +750,7 @@ bool buildProfilePrimitive(ProfileKind kind,
 
     case ProfileKind::Gear: {
         const f64 rawTeeth = params.teeth;
-        const u32 z = static_cast<u32>(std::max(4.0, jsRound(rawTeeth != 0.0 ? rawTeeth : 20.0)));
+        const u32 z = static_cast<u32>(std::max(4.0, roundTiesUp(rawTeeth != 0.0 ? rawTeeth : 20.0)));
         const f64 m = params.moduleMm > 0.0 ? params.moduleMm : 2.0;
         const f64 alpha = 20.0 * kPiD / 180.0;
         const f64 pitchAng = kTwoPi / static_cast<f64>(z);
@@ -802,7 +798,7 @@ bool buildProfilePrimitive(ProfileKind kind,
                 if (std::hypot(q.x, q.y) > m * 0.008 && mid > ta && mid < tb)
                     return self(self, ta, mid) && self(self, mid, tb);
             }
-            if ((tooth.size() + 2) * 2 > (kCageSpanCapacity - 4u) / z) return false;
+            if ((tooth.size() + 2) * 2 > (capacity - 4u) / z) return false;
             tooth.push_back({{cp[0], cp[1], cp[2], cp[3]}, true});
             return true;
         };
@@ -829,7 +825,7 @@ bool buildProfilePrimitive(ProfileKind kind,
     case ProfileKind::Pulley: {
         const PulleySpec spec = lookupPulley(params.pulleyProfile);
         const f64 rawTeeth = params.teeth;
-        const u32 z = static_cast<u32>(std::max(8.0, jsRound(rawTeeth != 0.0 ? rawTeeth : 20.0)));
+        const u32 z = static_cast<u32>(std::max(8.0, roundTiesUp(rawTeeth != 0.0 ? rawTeeth : 20.0)));
         const f64 pitchAng = kTwoPi / static_cast<f64>(z);
         const f64 pitchDiam = static_cast<f64>(z) * spec.pitch / kPiD;
         const f64 rOuter = 0.5 * std::max(0.2, pitchDiam - 2.0 * spec.pld);
@@ -971,7 +967,8 @@ bool buildProfilePrimitive(ProfileKind kind,
                 const f64 dx = x + advance * 0.5;
                 for (const auto& ctr : g->contours) {
                     if (ctr.empty()) continue;
-                    if (ctr.size() > kCageSpanCapacity - cb.out.cage.vertices.size()) return tooLarge();
+                    if (ctr.size() > capacity - cb.out.cage.vertices.size() ||
+                        ctr.size() > (kInvalidU32 - 1u - cb.out.cage.nextId) / 2u) return tooLarge();
                     const u32 seq = cb.addSeq(true, ctr.size());
                     std::vector<u32> ids(ctr.size(), kInvalidU32);
                     for (size_t i = 0; i < ctr.size(); ++i) {
@@ -1032,18 +1029,18 @@ bool buildProfilePrimitive(ProfileKind kind,
         }
         if (std::isfinite(minX) && std::isfinite(minY)) {
             for (auto& v : cb.out.cage.vertices) {
-                v.pos.x = cleanZero(v.pos.x - minX);
-                v.pos.y = cleanZero(v.pos.y - minY);
+                v.pos.x = canonicalZero(v.pos.x - minX);
+                v.pos.y = canonicalZero(v.pos.y - minY);
             }
         }
         if (std::isfinite(params.textHeight) && params.textHeight > 0.0 && params.textHeight != 100.0) {
             const f64 ts = params.textHeight / 100.0;
             for (auto& v : cb.out.cage.vertices) {
-                v.pos = {cleanZero(v.pos.x * ts), cleanZero(v.pos.y * ts), cleanZero(v.pos.z * ts)};
+                v.pos = {canonicalZero(v.pos.x * ts), canonicalZero(v.pos.y * ts), canonicalZero(v.pos.z * ts)};
             }
             for (auto& s : cb.out.cage.segments) {
-                s.ha = {cleanZero(s.ha.x * ts), cleanZero(s.ha.y * ts), cleanZero(s.ha.z * ts)};
-                s.hb = {cleanZero(s.hb.x * ts), cleanZero(s.hb.y * ts), cleanZero(s.hb.z * ts)};
+                s.ha = {canonicalZero(s.ha.x * ts), canonicalZero(s.ha.y * ts), canonicalZero(s.ha.z * ts)};
+                s.hb = {canonicalZero(s.hb.x * ts), canonicalZero(s.hb.y * ts), canonicalZero(s.hb.z * ts)};
             }
         }
         break;
@@ -1063,7 +1060,7 @@ bool buildProfilePrimitive(ProfileKind kind,
                 if (outError) *outError = "Scaled spline vertex overflow";
                 return false;
             }
-            v.pos = {cleanZero(x), cleanZero(y), cleanZero(z)};
+            v.pos = {canonicalZero(x), canonicalZero(y), canonicalZero(z)};
         }
         for (auto& s : cb.out.cage.segments) {
             const f64 ax = s.ha.x * sc, ay = s.ha.y * sc, az = s.ha.z * sc;
@@ -1074,8 +1071,8 @@ bool buildProfilePrimitive(ProfileKind kind,
                 if (outError) *outError = "Scaled spline handle overflow";
                 return false;
             }
-            s.ha = {cleanZero(ax), cleanZero(ay), cleanZero(az)};
-            s.hb = {cleanZero(bx), cleanZero(by), cleanZero(bz)};
+            s.ha = {canonicalZero(ax), canonicalZero(ay), canonicalZero(az)};
+            s.hb = {canonicalZero(bx), canonicalZero(by), canonicalZero(bz)};
         }
     }
     if (!isValidSplineCageGeometry(cb.out.cage)) {

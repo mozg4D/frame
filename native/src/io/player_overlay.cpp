@@ -1,10 +1,17 @@
+#include "io/field_reader.hpp"
 #include "io/player_overlay.hpp"
 #include "io/file_policy.hpp"
+#include "io/file_bytes.hpp"
 
+#include "core/expansion_budget.hpp"
 #include "core/job_system.hpp"
 #include "core/utf8_path.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
+#include "core/protocol_json.hpp"
+#include "io/polygon_import.hpp"
+#include "io/uri.hpp"
+#include "io/web_io.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,28 +32,12 @@ namespace {
 constexpr char kFooterMagic[8] = {'F', 'R', 'M', 'P', '0', '0', '0', '1'};
 constexpr char kDirMagic[4]    = {'F', 'R', 'M', 'D'};
 constexpr size_t kCopyChunkBytes = 64u * 1024u;
-constexpr u32 kMaxOverlayBlocks  = 64u;
-constexpr u32 kMaxOverlayEntries = 16384u;
-constexpr u64 kMaxDirBytes            = 16ull * 1024ull * 1024ull;
-constexpr u64 kMaxOverlayEntryRawBytes = 512ull * 1024ull * 1024ull;
+constexpr u64 kFnvOffset = 14695981039346656037ull;
 
 std::mutex            gHostOverlayMutex;
 std::filesystem::path gHostOverlayExePath;
 EmbeddedAssetLookupFn gEmbeddedAssetLookup;
 
-u16 rdU16LE(const u8* p) {
-    return static_cast<u16>(static_cast<u16>(p[0]) | (static_cast<u16>(p[1]) << 8u));
-}
-u32 rdU32LE(const u8* p) {
-    u32 v = 0u;
-    std::memcpy(&v, p, 4u);
-    return v;
-}
-u64 rdU64LE(const u8* p) {
-    u64 v = 0u;
-    std::memcpy(&v, p, 8u);
-    return v;
-}
 void wrU32LE(std::vector<u8>& out, u32 v) {
     const size_t off = out.size();
     out.resize(off + 4u);
@@ -72,29 +63,6 @@ std::string normalizeForwardSlashes(std::string s) {
     return s;
 }
 
-bool readAllFileBytes(const std::filesystem::path& path, std::vector<u8>& out, std::string* outError = nullptr) {
-    out.clear();
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f.is_open()) {
-        if (outError) *outError = "Cannot open file: " + pathToUtf8(path);
-        return false;
-    }
-    const auto sz = f.tellg();
-    if (sz < 0) {
-        if (outError) *outError = "Cannot measure file: " + pathToUtf8(path);
-        return false;
-    }
-    out.resize(static_cast<size_t>(sz));
-    f.seekg(0, std::ios::beg);
-    if (sz > 0) f.read(reinterpret_cast<char*>(out.data()), sz);
-    if (!f.good()) {
-        out.clear();
-        if (outError) *outError = "Read failed: " + pathToUtf8(path);
-        return false;
-    }
-    return true;
-}
-
 std::string sanitizeFilenameSegment(std::string s) {
     std::string out;
     out.reserve(s.size());
@@ -112,111 +80,23 @@ std::string sanitizeFilenameSegment(std::string s) {
 
 bool normalizeSafeRelativePath(std::string_view raw, std::string& outNorm) {
     outNorm.clear();
-    if (raw.empty() || raw.find_first_of(":#") != std::string_view::npos) return false;
-    std::string s(raw);
-    for (char& c : s) {
-        if (static_cast<unsigned char>(c) < 32u) return false;
-        if (c == '\\') c = '/';
-    }
-    if (s.front() == '/') return false;
-    const auto rel = pathFromUtf8(s).lexically_normal();
-    if (rel.empty() || rel.is_absolute()) return false;
-    for (const auto& part : rel) {
-        const std::string seg = pathToUtf8(part);
-        if (seg.empty() || seg == "." || seg == "..") return false;
-    }
-    outNorm = normalizeForwardSlashes(pathToUtf8(rel));
-    return !outNorm.empty();
-}
-
-std::string jsonEscape(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 2u);
-    out.push_back('"');
-    constexpr char hex[] = "0123456789abcdef";
-    for (unsigned char ch : s) {
-        if (ch == '"' || ch == '\\') {
-            out.push_back('\\');
-            out.push_back(static_cast<char>(ch));
-        } else if (ch == '\n') {
-            out += "\\n";
-        } else if (ch == '\r') {
-            out += "\\r";
-        } else if (ch == '\t') {
-            out += "\\t";
-        } else if (ch < 32u) {
-            out += "\\u00";
-            out.push_back(hex[ch >> 4u]);
-            out.push_back(hex[ch & 15u]);
-        } else {
-            out.push_back(static_cast<char>(ch));
-        }
-    }
-    out.push_back('"');
-    return out;
+    if (raw.find('#') != raw.npos || raw.ends_with('/') || raw.ends_with('\\')) return false;
+    return policy::normalizeContainedRelativePath(raw, false, outNorm) == policy::FileError::Ok;
 }
 
 std::string buildManifestJson(const PlayerManifest& m) {
     std::ostringstream oss;
     oss << "{\"version\":" << m.version
-        << ",\"title\":" << jsonEscape(m.title)
-        << ",\"sceneFile\":" << jsonEscape(m.sceneFile)
+        << ",\"title\":" << unicode::jsonEscape(m.title)
+        << ",\"sceneFile\":" << unicode::jsonEscape(m.sceneFile)
         << ",\"hasAtomic\":" << (m.hasAtomic ? "true" : "false")
         << ",\"playerAssets\":[";
     for (size_t i = 0; i < m.playerAssets.size(); ++i) {
         if (i) oss << ',';
-        oss << jsonEscape(m.playerAssets[i]);
+        oss << unicode::jsonEscape(m.playerAssets[i]);
     }
     oss << "]}";
     return oss.str();
-}
-
-bool parseJsonStringAt(std::string_view text, size_t& pos, std::string& out) {
-    out.clear();
-    if (pos >= text.size() || text[pos] != '"') return false;
-    ++pos;
-    while (pos < text.size()) {
-        const char ch = text[pos++];
-        if (ch == '"') return true;
-        if (ch == '\\') {
-            if (pos >= text.size()) return false;
-            const char e = text[pos++];
-            switch (e) {
-            case '"':  out.push_back('"'); break;
-            case '\\': out.push_back('\\'); break;
-            case '/':  out.push_back('/'); break;
-            case 'n':  out.push_back('\n'); break;
-            case 'r':  out.push_back('\r'); break;
-            case 't':  out.push_back('\t'); break;
-            case 'u': {
-                if (pos + 4u > text.size()) return false;
-                u32 cp = 0u;
-                for (int k = 0; k < 4; ++k) {
-                    const char h = text[pos++];
-                    const int v = (h >= '0' && h <= '9') ? (h - '0')
-                                : (h >= 'a' && h <= 'f') ? (h - 'a' + 10)
-                                : (h >= 'A' && h <= 'F') ? (h - 'A' + 10) : -1;
-                    if (v < 0) return false;
-                    cp = (cp << 4u) | static_cast<u32>(v);
-                }
-                if (cp < 0x80u) out.push_back(static_cast<char>(cp));
-                else if (cp < 0x800u) {
-                    out.push_back(static_cast<char>(0xC0u | (cp >> 6u)));
-                    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                } else {
-                    out.push_back(static_cast<char>(0xE0u | (cp >> 12u)));
-                    out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
-                    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                }
-                break;
-            }
-            default: out.push_back(e); break;
-            }
-        } else {
-            out.push_back(ch);
-        }
-    }
-    return false;
 }
 
 const hash::FrameValue* unwrapOpaqueVal(const hash::FrameValue& v) {
@@ -230,153 +110,107 @@ const hash::FrameValue* unwrapOpaqueVal(const hash::FrameValue& v) {
     return &v;
 }
 
-// Reads obj mtllib references and referenced texture paths inside .mtl files.
-void collectObjCompanions(const std::filesystem::path& objPath,
-                          std::vector<std::pair<std::filesystem::path, std::string>>& outCompanions) {
-    std::ifstream in(objPath);
-    if (!in.is_open()) return;
+// Read the already-loaded document once, retaining only safe local files.
+// As in the importers, absent optional maps and embedded data need no file.
+bool collectCompanions(std::span<const u8> bytes, const std::filesystem::path& directory,
+                       std::string_view ext, std::vector<OverlayWriteEntry>& out, std::string* error) {
     std::unordered_set<std::string> seen;
-    std::vector<std::filesystem::path> mtlPaths;
-    std::string line;
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        std::istringstream ls(line);
-        std::string tok;
-        if (!(ls >> tok) || tok != "mtllib") continue;
-        std::string rel;
-        std::getline(ls >> std::ws, rel);
-        if (rel.empty()) continue;
-        std::string norm;
-        if (!normalizeSafeRelativePath(rel, norm)) continue;
-        std::filesystem::path full;
-        if (!resolveSafeRelativePath(objPath.parent_path(), norm, full)) continue;
+    auto add = [&](const std::filesystem::path& base, std::string_view prefix, std::string_view name,
+                   std::filesystem::path* source = nullptr) {
+        std::string relative;
+        std::filesystem::path path;
+        if (!normalizeSafeRelativePath(name, relative) || !resolveSafeRelativePath(base, name, path)) return true;
+        if (!prefix.empty()) relative.insert(0, prefix);
         std::error_code ec;
-        if (std::filesystem::is_regular_file(full, ec) && !ec && seen.insert(norm).second) {
-            outCompanions.emplace_back(full, norm);
-            mtlPaths.push_back(full);
-        }
-    }
-    for (const auto& mtlPath : mtlPaths) {
-        std::ifstream mf(mtlPath);
-        if (!mf.is_open()) continue;
-        while (std::getline(mf, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            std::istringstream ls(line);
-            std::string key;
-            if (!(ls >> key)) continue;
-            const std::string low = toLowerAscii(key);
-            if (!(low.starts_with("map_") || low == "bump" || low == "norm" ||
-                  low == "disp" || low == "decal" || low == "refl")) continue;
-            std::string rest;
-            std::getline(ls >> std::ws, rest);
-            if (rest.empty()) continue;
-            // Strip optional MTL map flags (-bm 1.0, -s 1 1 1, -o 0 0 0, -clamp on, etc.)
-            std::istringstream rs(rest);
-            std::string token, filePart;
-            while (rs >> token) {
-                if (token.starts_with("-")) {
-                    // Skip known numeric/enum option arguments
-                    const std::string opt = toLowerAscii(token);
-                    std::string skip;
-                    if (opt == "-bm" || opt == "-boost" || opt == "-texres" || opt == "-clamp" || opt == "-imfchan" || opt == "-type") {
-                        rs >> skip;
-                    } else if (opt == "-mm") {
-                        rs >> skip >> skip;
-                    } else if (opt == "-o" || opt == "-s" || opt == "-t") {
-                        // 1..3 numbers
-                        for (int k = 0; k < 3; ++k) {
-                            const auto saved = rs.tellg();
-                            std::string maybeNum;
-                            if (!(rs >> maybeNum)) break;
-                            char* endp = nullptr;
-                            (void)std::strtod(maybeNum.c_str(), &endp);
-                            if (endp == maybeNum.c_str() || *endp != '\0') {
-                                rs.clear();
-                                rs.seekg(saved);
-                                break;
-                            }
-                        }
-                    }
-                    continue;
-                }
-                filePart = token;
-                std::string tail;
-                std::getline(rs, tail);
-                if (!tail.empty()) filePart += tail;
-                break;
-            }
-            while (!filePart.empty() && std::isspace(static_cast<unsigned char>(filePart.back()))) filePart.pop_back();
-            if (filePart.empty()) continue;
-            std::string norm;
-            if (!normalizeSafeRelativePath(filePart, norm)) continue;
-            // Relative to mtl directory, and must stay contained inside obj directory (blocks symlinks & traversal).
-            std::filesystem::path full;
-            if (!resolveSafeRelativePath(mtlPath.parent_path(), norm, full)) continue;
-            std::error_code ec;
-            if (!std::filesystem::is_regular_file(full, ec) || ec) continue;
-            const auto objBase = std::filesystem::weakly_canonical(objPath.parent_path(), ec);
-            if (ec || objBase.empty()) continue;
-            const auto relToObj = full.lexically_relative(objBase);
-            if (relToObj.empty() || relToObj == "." || relToObj.is_absolute()) continue;
-            bool escapesObj = false;
-            for (const auto& part : relToObj) {
-                if (part == "..") { escapesObj = true; break; }
-            }
-            if (escapesObj) continue;
-            std::string relKey;
-            if (!normalizeSafeRelativePath(pathToUtf8(relToObj), relKey)) continue;
-            if (seen.insert(relKey).second) {
-                outCompanions.emplace_back(full, relKey);
+        if (!seen.insert(relative).second || !std::filesystem::is_regular_file(path, ec) || ec) return true;
+        std::vector<u8> data;
+        if (!readFileBytes(path, data, error)) return false;
+        if (source) *source = std::move(path);
+        out.push_back({std::move(relative), std::move(data)});
+        return true;
+    };
+    if (ext == ".obj") {
+        WavefrontReader obj({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+        while (obj.next()) {
+            const auto name = obj.library();
+            if (name.empty()) continue;
+            std::filesystem::path source;
+            if (!add(directory, {}, name, &source)) return false;
+            if (source.empty()) continue;
+            const auto& library = out.back();
+            const auto prefix = library.path.substr(0, library.path.rfind('/') + 1);
+            WavefrontReader mtl({reinterpret_cast<const char*>(library.rawBytes.data()), library.rawBytes.size()});
+            const auto folder = source.parent_path();
+            while (mtl.next()) {
+                const auto key = toLowerAscii(std::string(mtl.key));
+                if ((key.starts_with("map_") || key == "bump" || key == "norm" || key == "disp" ||
+                     key == "decal" || key == "refl") && !add(folder, prefix, mtl.mapPath())) return false;
             }
         }
-    }
-}
-
-// Collects external buffer/image URIs referenced by a .gltf JSON file.
-void collectGltfCompanions(const std::filesystem::path& gltfPath,
-                           std::vector<std::pair<std::filesystem::path, std::string>>& outCompanions) {
-    std::vector<u8> raw;
-    if (!readAllFileBytes(gltfPath, raw)) return;
-    const std::string_view sv(reinterpret_cast<const char*>(raw.data()), raw.size());
-    std::unordered_set<std::string> seen;
-    size_t pos = 0u;
-    while (pos < sv.size()) {
-        const size_t keyPos = sv.find("\"uri\"", pos);
-        if (keyPos == std::string_view::npos) break;
-        pos = keyPos + 5u;
-        while (pos < sv.size() && (sv[pos] == ' ' || sv[pos] == '\t' || sv[pos] == '\r' || sv[pos] == '\n')) ++pos;
-        if (pos >= sv.size() || sv[pos] != ':') continue;
-        ++pos;
-        while (pos < sv.size() && (sv[pos] == ' ' || sv[pos] == '\t' || sv[pos] == '\r' || sv[pos] == '\n')) ++pos;
-        std::string uri;
-        if (!parseJsonStringAt(sv, pos, uri)) continue;
-        if (uri.empty() || uri.starts_with("data:") || uri.starts_with("http://") || uri.starts_with("https://")) continue;
-        std::string norm;
-        if (!normalizeSafeRelativePath(uri, norm)) continue;
-        std::filesystem::path full;
-        if (!resolveSafeRelativePath(gltfPath.parent_path(), norm, full)) continue;
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(full, ec) && !ec && seen.insert(norm).second) {
-            outCompanions.emplace_back(full, norm);
-        }
-    }
-}
-
-bool streamCopyRange(std::ifstream& src, std::ofstream& dst, u64 offset, u64 count, u64* ioChecksum = nullptr) {
-    src.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-    if (!src.good()) return false;
-    std::array<u8, kCopyChunkBytes> buf{};
-    u64 rem = count;
-    while (rem > 0u) {
-        const size_t chunk = static_cast<size_t>(std::min<u64>(rem, buf.size()));
-        src.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(chunk));
-        if (!src.good()) return false;
-        if (ioChecksum) *ioChecksum = overlayFnv1a64(std::span<const u8>(buf.data(), chunk), *ioChecksum);
-        dst.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(chunk));
-        if (!dst.good()) return false;
-        rem -= chunk;
+    } else if (ext == ".gltf" || ext == ".glb") {
+        GltfDocument document;
+        if (!document.read(bytes, error)) return false;
+        std::string decoded;
+        for (const auto uri : document.externalUris())
+            if (decodeUriComponent(uri, decoded) && !add(directory, {}, decoded)) return false;
     }
     return true;
+}
+
+bool visitFileRange(std::ifstream& src, u64 offset, u64 count, const GzipConsumer& consume) {
+    src.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    if (!src.good()) return false;
+    std::array<u8, kCopyChunkBytes> buf;
+    while (count) {
+        const size_t chunk = static_cast<size_t>(std::min<u64>(count, buf.size()));
+        src.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(chunk));
+        if (!src.good() || !consume({buf.data(), chunk})) return false;
+        count -= chunk;
+    }
+    return true;
+}
+
+bool copyBase(std::ifstream& src, std::ofstream& dst, u64 bytes) {
+    return visitFileRange(src, 0, bytes, [&](auto part) { return writeFileBytes(dst, part); });
+}
+
+bool verifyRange(std::ifstream& src, u64 offset, u64 bytes, u64 expected) {
+    u64 hash = kFnvOffset;
+    return visitFileRange(src, offset, bytes, [&](auto part) {
+        hash = overlayFnv1a64(part, hash);
+        return true;
+    }) && hash == expected;
+}
+
+// The consumer may see provisional output. Publish it only after verifying
+// both the length and the checksum of the entire decoded entry.
+bool visitEntry(std::ifstream& src, u64 blockOffset, const OverlayEntryDesc& ent,
+                const GzipConsumer& consume, std::string* outError) {
+    u64 hash = kFnvOffset, remaining = ent.rawSize;
+    auto deliver = [&](std::span<const u8> part) {
+        if (part.size() > remaining || !consume(part)) return false;
+        remaining -= part.size();
+        hash = overlayFnv1a64(part, hash);
+        return true;
+    };
+    const u64 offset = blockOffset + ent.dataOffset;
+    bool ok = false;
+    if (ent.entryFlags & kEntryFlagGzip) {
+        std::vector<u8> stored;
+        if (ent.storedSize > stored.max_size() || ent.storedSize > ExpansionBudget::remainingBytes()) {
+            if (outError) *outError = "Insufficient storage for packed entry: " + ent.path;
+            return false;
+        }
+        stored.resize(static_cast<size_t>(ent.storedSize));
+        src.seekg(static_cast<std::streamoff>(offset));
+        if (!stored.empty()) src.read(reinterpret_cast<char*>(stored.data()), static_cast<std::streamsize>(stored.size()));
+        ok = src.good() && visitGzip(stored, ent.rawSize, deliver);
+    } else {
+        ok = visitFileRange(src, offset, ent.storedSize, deliver);
+    }
+    if (ok && !remaining && hash == ent.contentHash) return true;
+    if (outError) *outError = "Failed reading or verifying overlay entry: " + ent.path;
+    return false;
 }
 
 } // namespace
@@ -470,54 +304,59 @@ const OverlayEntryDesc* OverlayInfo::findEntryInBlock(std::string_view blockName
 
 bool detectPeSectionsEnd(const std::filesystem::path& filePath, u64& outPeEnd) {
     outPeEnd = 0u;
-    std::ifstream f(filePath, std::ios::binary);
-    if (!f.is_open()) return false;
+    std::ifstream f(filePath, std::ios::binary | std::ios::ate);
+    const auto end = f.tellg();
+    if (end < 64) return false;
+    const u64 bytes = static_cast<u64>(end);
+    f.seekg(0);
     u8 dos[64]{};
     f.read(reinterpret_cast<char*>(dos), 64);
     if (!f.good() || dos[0] != 'M' || dos[1] != 'Z') return false;
-    const u32 peOff = rdU32LE(dos + 60);
-    if (peOff < 64u || peOff > 16u * 1024u * 1024u) return false;
+    const u32 peOff = loadField<u32>(dos + 60);
+    if (peOff < 64u || peOff > bytes - 24u) return false;
 
     f.seekg(static_cast<std::streamoff>(peOff), std::ios::beg);
     u8 peHdr[24]{};
     f.read(reinterpret_cast<char*>(peHdr), 24);
     if (!f.good() || peHdr[0] != 'P' || peHdr[1] != 'E' || peHdr[2] != 0 || peHdr[3] != 0) return false;
 
-    const u16 numSections = rdU16LE(peHdr + 6);
-    const u16 optHdrSize  = rdU16LE(peHdr + 20);
-    if (numSections == 0u || numSections > 256u) return false;
+    const u16 numSections = loadField<u16>(peHdr + 6);
+    const u16 optHdrSize  = loadField<u16>(peHdr + 20);
+    if (numSections == 0u) return false;
 
     u64 maxEnd = static_cast<u64>(peOff) + 24u + static_cast<u64>(optHdrSize) + static_cast<u64>(numSections) * 40u;
 
+    if (maxEnd > bytes) return false;
     // Inspect optional header Security Data Directory (certificate table, if signed)
-    if (optHdrSize >= 144u) {
+    if (optHdrSize >= 96u + 5u * 8u) {
         std::vector<u8> opt(optHdrSize);
         f.read(reinterpret_cast<char*>(opt.data()), static_cast<std::streamsize>(optHdrSize));
         if (!f.good()) return false;
-        const u16 optMagic = rdU16LE(opt.data());
+        const u16 optMagic = loadField<u16>(opt.data());
         const size_t ddOff = (optMagic == 0x20Bu) ? 112u : ((optMagic == 0x10Bu) ? 96u : 0u);
         if (ddOff != 0u && ddOff + 5u * 8u <= opt.size()) {
             // Security directory is index 4; VirtualAddress is actually a raw file offset for certificates.
-            const u32 secOff = rdU32LE(opt.data() + ddOff + 4u * 8u);
-            const u32 secSz  = rdU32LE(opt.data() + ddOff + 4u * 8u + 4u);
+            const u32 secOff = loadField<u32>(opt.data() + ddOff + 4u * 8u);
+            const u32 secSz  = loadField<u32>(opt.data() + ddOff + 4u * 8u + 4u);
             if (secOff > 0u && secSz > 0u) {
                 maxEnd = std::max(maxEnd, static_cast<u64>(secOff) + static_cast<u64>(secSz));
             }
         }
     } else {
-        f.seekg(static_cast<std::streamoff>(peOff + 24u + optHdrSize), std::ios::beg);
+        f.seekg(static_cast<std::streamoff>(peOff) + 24u + optHdrSize, std::ios::beg);
     }
 
     for (u16 i = 0; i < numSections; ++i) {
         u8 sh[40]{};
         f.read(reinterpret_cast<char*>(sh), 40);
         if (!f.good()) return false;
-        const u32 rawSize = rdU32LE(sh + 16);
-        const u32 rawPtr  = rdU32LE(sh + 20);
+        const u32 rawSize = loadField<u32>(sh + 16);
+        const u32 rawPtr  = loadField<u32>(sh + 20);
         if (rawSize > 0u) {
             maxEnd = std::max(maxEnd, static_cast<u64>(rawPtr) + static_cast<u64>(rawSize));
         }
     }
+    if (maxEnd > bytes) return false;
     outPeEnd = maxEnd;
     return true;
 }
@@ -548,27 +387,24 @@ bool inspectPlayerOverlay(const std::filesystem::path& exePath,
         return false; // No FRMP overlay present (not an error)
     }
 
-    const u64 basePeSize      = rdU64LE(footer + 8u);
-    const u64 overlaySize     = rdU64LE(footer + 16u);
-    const u64 dirOffset       = rdU64LE(footer + 24u);
-    const u64 dirSize         = rdU64LE(footer + 32u);
-    const u32 overlayFlags    = rdU32LE(footer + 40u);
-    const u32 footerVersion   = rdU32LE(footer + 44u);
-    const u64 payloadChecksum = rdU64LE(footer + 48u);
-    const u64 dirChecksum     = rdU64LE(footer + 56u);
+    const u64 basePeSize      = loadField<u64>(footer + 8u);
+    const u64 overlaySize     = loadField<u64>(footer + 16u);
+    const u64 dirOffset       = loadField<u64>(footer + 24u);
+    const u64 dirSize         = loadField<u64>(footer + 32u);
+    const u32 overlayFlags    = loadField<u32>(footer + 40u);
+    const u32 footerVersion   = loadField<u32>(footer + 44u);
+    const u64 payloadChecksum = loadField<u64>(footer + 48u);
+    const u64 dirChecksum     = loadField<u64>(footer + 56u);
 
     if (footerVersion != kOverlayVersion) return fail("Unsupported FRMP overlay version");
-    if (basePeSize > fileSize || overlaySize > fileSize || basePeSize + overlaySize != fileSize) {
+    if (!basePeSize || basePeSize > fileSize || overlaySize != fileSize - basePeSize) {
         return fail("Corrupt FRMP overlay size");
     }
-    if (overlaySize < kOverlayFooterSize || dirSize < 24u || dirSize > kMaxDirBytes) {
+    if (overlaySize < kOverlayFooterSize || dirSize < 24u) {
         return fail("Corrupt FRMP directory bounds");
     }
-    if (dirOffset > overlaySize - kOverlayFooterSize || dirSize > (overlaySize - kOverlayFooterSize) - dirOffset) {
+    if (dirOffset > overlaySize - kOverlayFooterSize || dirSize != overlaySize - kOverlayFooterSize - dirOffset) {
         return fail("Corrupt FRMP directory offset");
-    }
-    if (dirOffset + dirSize + kOverlayFooterSize != overlaySize) {
-        return fail("Misaligned FRMP directory");
     }
 
     u64 peEnd = 0u;
@@ -576,103 +412,74 @@ bool inspectPlayerOverlay(const std::filesystem::path& exePath,
         return fail("FRMP basePeSize points inside PE sections");
     }
 
-    std::vector<u8> dirBytes(static_cast<size_t>(dirSize));
-    f.seekg(static_cast<std::streamoff>(basePeSize + dirOffset), std::ios::beg);
-    f.read(reinterpret_cast<char*>(dirBytes.data()), static_cast<std::streamsize>(dirSize));
-    if (!f.good()) return fail("Failed reading FRMP directory");
+    f.seekg(static_cast<std::streamoff>(basePeSize + dirOffset));
+    u64 unread = dirSize, hash = kFnvOffset;
+    ExpansionBudget memory{ExpansionBudget::remainingBytes()};
+    auto readDir = [&](void* dst, size_t count) {
+        if (count > unread || !f.read(static_cast<char*>(dst), static_cast<std::streamsize>(count))) return false;
+        hash = overlayFnv1a64({static_cast<const u8*>(dst), count}, hash);
+        unread -= count;
+        return true;
+    };
+    auto readName = [&](std::string& name, u32 length) {
+        if (!length || length > unread || length > name.max_size() || !memory.take(length)) return false;
+        name.resize(length);
+        return readDir(name.data(), length);
+    };
 
-    if (overlayFnv1a64(dirBytes) != dirChecksum) {
-        return fail("FRMP directory checksum mismatch");
-    }
-    if (std::memcmp(dirBytes.data(), kDirMagic, 4u) != 0) {
-        return fail("Invalid FRMD directory magic");
-    }
+    u8 row[40];
+    if (!readDir(row, 24) || std::memcmp(row, kDirMagic, 4u) != 0 ||
+        loadField<u32>(row + 4) != kOverlayVersion || loadField<u32>(row + 8) != overlayFlags)
+        return fail("Invalid FRMD directory header");
 
-    const u32 dirVer     = rdU32LE(dirBytes.data() + 4u);
-    const u32 dirFlags   = rdU32LE(dirBytes.data() + 8u);
-    const u32 blockCount = rdU32LE(dirBytes.data() + 12u);
-    const u32 entryCount = rdU32LE(dirBytes.data() + 16u);
-    if (dirVer != kOverlayVersion || dirFlags != overlayFlags ||
-        blockCount > kMaxOverlayBlocks || entryCount > kMaxOverlayEntries) {
-        return fail("Invalid FRMD header counts/flags");
-    }
-
-    size_t pos = 24u;
+    const u32 blockCount = loadField<u32>(row + 12), entryCount = loadField<u32>(row + 16);
     std::vector<OverlayBlockDesc> blocks;
+    std::vector<OverlayEntryDesc> entries;
+    // Each row includes a nonempty name or path in addition to the fixed fields.
+    if (u64(blockCount) * 33u + u64(entryCount) * 41u > unread ||
+        blockCount > blocks.max_size() || entryCount > entries.max_size() ||
+        !memory.take(u64(blockCount) * sizeof(OverlayBlockDesc) + u64(entryCount) * sizeof(OverlayEntryDesc)))
+        return fail("Invalid or unaddressable FRMD table");
+
     blocks.reserve(blockCount);
     for (u32 bi = 0; bi < blockCount; ++bi) {
-        if (pos + 32u > dirBytes.size()) return fail("Truncated FRMD block table");
-        OverlayBlockDesc blk{};
-        const u32 nameLen = rdU32LE(dirBytes.data() + pos + 0u);
-        blk.blockFlags    = rdU32LE(dirBytes.data() + pos + 4u);
-        blk.dataOffset    = rdU64LE(dirBytes.data() + pos + 8u);
-        blk.dataSize      = rdU64LE(dirBytes.data() + pos + 16u);
-        blk.firstEntry    = rdU32LE(dirBytes.data() + pos + 24u);
-        blk.entryCount    = rdU32LE(dirBytes.data() + pos + 28u);
-        pos += 32u;
-        if (nameLen == 0u || nameLen > 256u || pos + nameLen > dirBytes.size()) {
-            return fail("Corrupt FRMD block name");
-        }
-        blk.name.assign(reinterpret_cast<const char*>(dirBytes.data() + pos), nameLen);
-        pos += nameLen;
+        if (!readDir(row, 32)) return fail("Truncated FRMD block table");
+        auto& blk = blocks.emplace_back();
+        blk.blockFlags = loadField<u32>(row + 4);
+        blk.dataOffset = loadField<u64>(row + 8);
+        blk.dataSize   = loadField<u64>(row + 16);
+        blk.firstEntry = loadField<u32>(row + 24);
+        blk.entryCount = loadField<u32>(row + 28);
         if (blk.dataOffset > dirOffset || blk.dataSize > dirOffset - blk.dataOffset ||
-            blk.firstEntry > entryCount || blk.entryCount > entryCount - blk.firstEntry) {
+            blk.firstEntry > entryCount || blk.entryCount > entryCount - blk.firstEntry)
             return fail("FRMD block bounds exceed overlay");
-        }
-        blocks.push_back(std::move(blk));
+        if (!readName(blk.name, loadField<u32>(row))) return fail("Corrupt FRMD block name");
     }
 
-    std::vector<OverlayEntryDesc> entries;
     entries.reserve(entryCount);
     for (u32 ei = 0; ei < entryCount; ++ei) {
-        if (pos + 40u > dirBytes.size()) return fail("Truncated FRMD entry table");
-        OverlayEntryDesc ent{};
-        const u32 pathLen = rdU32LE(dirBytes.data() + pos + 0u);
-        ent.entryFlags    = rdU32LE(dirBytes.data() + pos + 4u);
-        ent.dataOffset    = rdU64LE(dirBytes.data() + pos + 8u);
-        ent.storedSize    = rdU64LE(dirBytes.data() + pos + 16u);
-        ent.rawSize       = rdU64LE(dirBytes.data() + pos + 24u);
-        ent.contentHash   = rdU64LE(dirBytes.data() + pos + 32u);
-        pos += 40u;
-        if (pathLen == 0u || pathLen > 4096u || pos + pathLen > dirBytes.size()) {
-            return fail("Corrupt FRMD entry path");
-        }
-        if (ent.rawSize > kMaxOverlayEntryRawBytes) {
-            return fail("FRMD entry rawSize exceeds safety limit");
-        }
-        if ((ent.entryFlags & kEntryFlagGzip) == 0u && ent.rawSize != ent.storedSize) {
+        if (!readDir(row, 40)) return fail("Truncated FRMD entry table");
+        auto& ent = entries.emplace_back();
+        ent.entryFlags  = loadField<u32>(row + 4);
+        ent.dataOffset  = loadField<u64>(row + 8);
+        ent.storedSize  = loadField<u64>(row + 16);
+        ent.rawSize     = loadField<u64>(row + 24);
+        ent.contentHash = loadField<u64>(row + 32);
+        if (!(ent.entryFlags & kEntryFlagGzip) && ent.rawSize != ent.storedSize)
             return fail("FRMD uncompressed entry size mismatch");
-        }
-        ent.path.assign(reinterpret_cast<const char*>(dirBytes.data() + pos), pathLen);
-        pos += pathLen;
-        entries.push_back(std::move(ent));
+        if (!readName(ent.path, loadField<u32>(row))) return fail("Corrupt FRMD entry path");
     }
-    if (pos != dirBytes.size()) return fail("Trailing garbage in FRMD directory");
+    if (unread || hash != dirChecksum) return fail("FRMP directory length or checksum mismatch");
 
     for (const auto& b : blocks) {
         for (u32 i = 0; i < b.entryCount; ++i) {
             const auto& e = entries[b.firstEntry + i];
-            if (e.dataOffset > b.dataSize || e.storedSize > b.dataSize - e.dataOffset) {
+            if (e.dataOffset > b.dataSize || e.storedSize > b.dataSize - e.dataOffset)
                 return fail("FRMD entry exceeds owning block slice");
-            }
         }
     }
-
-    if (verifyFullChecksum) {
-        u64 h = 14695981039346656037ull;
-        const u64 checkBytes = overlaySize - 16u; // [basePeSize .. fileSize - 16)
-        f.seekg(static_cast<std::streamoff>(basePeSize), std::ios::beg);
-        std::array<u8, kCopyChunkBytes> buf{};
-        u64 rem = checkBytes;
-        while (rem > 0u) {
-            const size_t chunk = static_cast<size_t>(std::min<u64>(rem, buf.size()));
-            f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(chunk));
-            if (!f.good()) return fail("Read error while verifying FRMP checksum");
-            h = overlayFnv1a64(std::span<const u8>(buf.data(), chunk), h);
-            rem -= chunk;
-        }
-        if (h != payloadChecksum) return fail("FRMP payload checksum mismatch");
-    }
+    if (verifyFullChecksum && !verifyRange(f, basePeSize, overlaySize - 16u, payloadChecksum))
+        return fail("FRMP payload checksum mismatch");
 
     outInfo.valid           = true;
     outInfo.fileSize        = fileSize;
@@ -730,7 +537,7 @@ bool copyCleanBasePeFile(const std::filesystem::path& srcExe,
         if (outError) *outError = "Cannot create output file: " + pathToUtf8(dstExe);
         return false;
     }
-    if (!streamCopyRange(in, out, 0u, basePeSize)) {
+    if (!copyBase(in, out, basePeSize)) {
         if (outError) *outError = "Failed copying clean base PE bytes";
         return false;
     }
@@ -763,33 +570,21 @@ bool readOverlayEntry(const std::filesystem::path& exePath,
         if (outError) *outError = "Cannot open overlay file: " + pathToUtf8(exePath);
         return false;
     }
-    std::vector<u8> stored(static_cast<size_t>(ent->storedSize));
-    f.seekg(static_cast<std::streamoff>(info.basePeSize + blk->dataOffset + ent->dataOffset), std::ios::beg);
-    if (!stored.empty()) f.read(reinterpret_cast<char*>(stored.data()), static_cast<std::streamsize>(stored.size()));
-    if (!f.good()) {
-        if (outError) *outError = "Failed reading overlay entry: " + ent->path;
+    ExpansionBudget memory{ExpansionBudget::remainingBytes()};
+    const bool compressed = (ent->entryFlags & kEntryFlagGzip) != 0;
+    if (ent->rawSize > outBytes.max_size() || (compressed && !memory.take(ent->storedSize)) ||
+        (ent->rawSize > outBytes.capacity() && !memory.take(ent->rawSize))) {
+        if (outError) *outError = "Insufficient storage for overlay entry: " + ent->path;
         return false;
     }
-    if ((ent->entryFlags & kEntryFlagGzip) != 0u) {
-        if (ent->rawSize > kMaxOverlayEntryRawBytes) {
-            if (outError) *outError = "Overlay entry exceeds maximum decoded size: " + ent->path;
-            return false;
-        }
-        const u64 maxDecoded = (ent->rawSize == 0u) ? 1024u : ent->rawSize;
-        std::string gErr;
-        if (!gzipDecompress(stored, outBytes, maxDecoded, &gErr)) {
-            if (outError) *outError = "Failed decompressing overlay entry " + ent->path + ": " + gErr;
-            return false;
-        }
-    } else {
-        outBytes = std::move(stored);
-    }
-    if (outBytes.size() != ent->rawSize || overlayFnv1a64(outBytes) != ent->contentHash) {
-        outBytes.clear();
-        if (outError) *outError = "Overlay entry integrity check failed: " + ent->path;
-        return false;
-    }
-    return true;
+    // Never allocate an untrusted decoded length up front.
+    if (!compressed) outBytes.reserve(static_cast<size_t>(ent->rawSize));
+    const bool ok = visitEntry(f, info.basePeSize + blk->dataOffset, *ent, [&](auto part) {
+        outBytes.insert(outBytes.end(), part.begin(), part.end());
+        return true;
+    }, outError);
+    if (!ok) outBytes.clear();
+    return ok;
 }
 
 bool readOverlayVerbatimBlock(const std::filesystem::path& exePath,
@@ -807,6 +602,12 @@ bool readOverlayVerbatimBlock(const std::filesystem::path& exePath,
         if (outError) *outError = "Cannot open overlay file: " + pathToUtf8(exePath);
         return false;
     }
+    ExpansionBudget memory{ExpansionBudget::remainingBytes()};
+    if (blk->dataSize > outBlock.payloadSlice.max_size() || !memory.take(blk->dataSize) ||
+        !memory.take(u64(blk->entryCount) * sizeof(OverlayEntryDesc))) {
+        if (outError) *outError = "Insufficient storage for overlay block: " + blk->name;
+        return false;
+    }
     outBlock.name       = blk->name;
     outBlock.blockFlags = blk->blockFlags;
     outBlock.payloadSlice.resize(static_cast<size_t>(blk->dataSize));
@@ -821,7 +622,7 @@ bool readOverlayVerbatimBlock(const std::filesystem::path& exePath,
     }
     outBlock.entries.reserve(blk->entryCount);
     for (u32 i = 0; i < blk->entryCount; ++i) {
-        outBlock.entries.push_back(info.entries[blk->firstEntry + i]);
+        outBlock.entries.push_back(std::move(info.entries[blk->firstEntry + i]));
     }
     return true;
 }
@@ -857,110 +658,52 @@ bool extractOverlayEntries(const std::filesystem::path& exePath,
             const auto existSz = std::filesystem::file_size(dstPath, ec);
             if (!ec && existSz == static_cast<uintmax_t>(ent.rawSize)) {
                 std::ifstream ef(dstPath, std::ios::binary);
-                if (ef.is_open()) {
-                    u64 existHash = 14695981039346656037ull;
-                    std::array<u8, kCopyChunkBytes> hbuf{};
-                    bool hashOk = true;
-                    while (ef) {
-                        ef.read(reinterpret_cast<char*>(hbuf.data()), static_cast<std::streamsize>(hbuf.size()));
-                        const std::streamsize got = ef.gcount();
-                        if (got > 0) {
-                            existHash = overlayFnv1a64(std::span<const u8>(hbuf.data(), static_cast<size_t>(got)), existHash);
-                        }
-                        if (ef.bad()) { hashOk = false; break; }
-                    }
-                    if (hashOk && existHash == ent.contentHash) {
-                        continue;
-                    }
-                }
+                if (ef.is_open() && verifyRange(ef, 0, ent.rawSize, ent.contentHash)) continue;
             }
-        }
-
-        std::vector<u8> stored(static_cast<size_t>(ent.storedSize));
-        f.seekg(static_cast<std::streamoff>(info.basePeSize + blk->dataOffset + ent.dataOffset), std::ios::beg);
-        if (!stored.empty()) f.read(reinterpret_cast<char*>(stored.data()), static_cast<std::streamsize>(stored.size()));
-        if (!f.good()) {
-            if (outError) *outError = "Failed reading packed file: " + ent.path;
-            return false;
-        }
-        std::vector<u8> raw;
-        if ((ent.entryFlags & kEntryFlagGzip) != 0u) {
-            if (ent.rawSize > kMaxOverlayEntryRawBytes) {
-                if (outError) *outError = "Overlay entry exceeds maximum decoded size: " + ent.path;
-                return false;
-            }
-            const u64 maxDecoded = (ent.rawSize == 0u) ? 1024u : ent.rawSize;
-            std::string gErr;
-            if (!gzipDecompress(stored, raw, maxDecoded, &gErr)) {
-                if (outError) *outError = "Failed decompressing packed file " + ent.path + ": " + gErr;
-                return false;
-            }
-        } else {
-            raw = std::move(stored);
-        }
-        if (raw.size() != ent.rawSize || overlayFnv1a64(raw) != ent.contentHash) {
-            if (outError) *outError = "Integrity failure extracting packed file: " + ent.path;
-            return false;
         }
 
         std::filesystem::create_directories(dstPath.parent_path(), ec);
         std::filesystem::path tmpPath = dstPath;
         tmpPath += ".tmp";
-        {
-            std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
-            if (!out.is_open()) {
-                if (outError) *outError = "Cannot create extracted file: " + pathToUtf8(dstPath);
-                return false;
-            }
-            if (!raw.empty()) out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
-            if (!out.good()) {
-                if (outError) *outError = "Failed writing extracted file: " + pathToUtf8(dstPath);
-                return false;
-            }
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            if (outError) *outError = "Cannot create extracted file: " + pathToUtf8(dstPath);
+            return false;
         }
-        std::filesystem::rename(tmpPath, dstPath, ec);
-        if (ec) {
-            std::filesystem::copy_file(tmpPath, dstPath, std::filesystem::copy_options::overwrite_existing, ec);
-            std::filesystem::remove(tmpPath, ec);
+        const bool ok = visitEntry(f, info.basePeSize + blk->dataOffset, ent,
+                                   [&](auto part) { return writeFileBytes(out, part); }, outError);
+        out.close();
+        if (ok && out.good()) {
+            std::filesystem::rename(tmpPath, dstPath, ec);
+            if (!ec) continue;
         }
+        std::filesystem::remove(tmpPath, ec);
+        if (ok && outError) *outError = "Failed placing extracted file: " + pathToUtf8(dstPath);
+        return false;
     }
     return true;
 }
 
 bool parsePlayerManifestJson(std::string_view jsonText, PlayerManifest& outManifest) {
-    outManifest = PlayerManifest{};
-    auto findStr = [&](std::string_view key, std::string& dst) {
-        const std::string needle = "\"" + std::string(key) + "\"";
-        size_t pos = jsonText.find(needle);
-        if (pos == std::string_view::npos) return false;
-        pos += needle.size();
-        while (pos < jsonText.size() && std::isspace(static_cast<unsigned char>(jsonText[pos]))) ++pos;
-        if (pos >= jsonText.size() || jsonText[pos] != ':') return false;
-        ++pos;
-        while (pos < jsonText.size() && std::isspace(static_cast<unsigned char>(jsonText[pos]))) ++pos;
-        return parseJsonStringAt(jsonText, pos, dst);
-    };
-    findStr("title", outManifest.title);
-    findStr("sceneFile", outManifest.sceneFile);
-    if (const size_t p = jsonText.find("\"hasAtomic\""); p != std::string_view::npos) {
-        const size_t t = jsonText.find("true", p);
-        const size_t c = jsonText.find(',', p);
-        outManifest.hasAtomic = (t != std::string_view::npos && (c == std::string_view::npos || t < c));
-    }
-    if (const size_t p = jsonText.find("\"playerAssets\""); p != std::string_view::npos) {
-        size_t lb = jsonText.find('[', p);
-        if (lb != std::string_view::npos) {
-            size_t pos = lb + 1u;
-            while (pos < jsonText.size()) {
-                while (pos < jsonText.size() && (std::isspace(static_cast<unsigned char>(jsonText[pos])) || jsonText[pos] == ',')) ++pos;
-                if (pos >= jsonText.size() || jsonText[pos] == ']') break;
-                std::string item;
-                if (!parseJsonStringAt(jsonText, pos, item)) break;
-                outManifest.playerAssets.push_back(std::move(item));
-            }
+    outManifest = {};
+    hash::FrameValue root;
+    if (!protocol::JsonParser(jsonText).parse(root) || !root.isObject()) return false;
+    const auto version = root.getNumber("version", 1);
+    if (version < 1 || version > UINT32_MAX || std::trunc(version) != version) return false;
+    PlayerManifest manifest;
+    manifest.version = static_cast<u32>(version);
+    manifest.title = root.getString("title", manifest.title);
+    manifest.hasAtomic = root.getBool("hasAtomic");
+    if (!normalizeSafeRelativePath(root.getString("sceneFile"), manifest.sceneFile)) return false;
+    if (auto* assets = root.findKeyMut("playerAssets")) {
+        if (!assets->isArray()) return false;
+        for (auto& item : assets->arrayVal) {
+            if (!item.isString()) return false;
+            manifest.playerAssets.push_back(std::move(item.strVal));
         }
     }
-    return !outManifest.sceneFile.empty();
+    outManifest = std::move(manifest);
+    return true;
 }
 
 bool writeExecutableWithOverlay(const std::filesystem::path& srcBaseExePath,
@@ -973,6 +716,32 @@ bool writeExecutableWithOverlay(const std::filesystem::path& srcBaseExePath,
         if (outError) *outError = msg;
         return false;
     };
+
+    if (blocks.size() > UINT32_MAX || verbatimBlocks.size() > UINT32_MAX - blocks.size())
+        return fail("FRMD block count exceeds its 32-bit field");
+    const size_t blockCount = blocks.size() + verbatimBlocks.size();
+    size_t entryCount = 0;
+    std::vector<OverlayBlockDesc> outBlocks;
+    std::vector<OverlayEntryDesc> outEntries;
+    ExpansionBudget memory{ExpansionBudget::remainingBytes()};
+    auto validBlock = [&](const auto& block) {
+        if (block.name.empty() || block.name.size() > UINT32_MAX || !memory.take(block.name.size()) ||
+            block.entries.size() > UINT32_MAX - entryCount) return false;
+        entryCount += block.entries.size();
+        for (const auto& ent : block.entries) {
+            if (ent.path.empty() || ent.path.size() > UINT32_MAX || !memory.take(ent.path.size())) return false;
+            if constexpr (requires { block.payloadSlice; }) {
+                if (ent.dataOffset > block.payloadSlice.size() || ent.storedSize > block.payloadSlice.size() - ent.dataOffset ||
+                    (!(ent.entryFlags & kEntryFlagGzip) && ent.rawSize != ent.storedSize)) return false;
+            } else if (ent.path.find_first_not_of("./\\") == std::string::npos) return false;
+        }
+        return true;
+    };
+    if (!std::all_of(blocks.begin(), blocks.end(), validBlock) ||
+        !std::all_of(verbatimBlocks.begin(), verbatimBlocks.end(), validBlock) ||
+        blockCount > outBlocks.max_size() || entryCount > outEntries.max_size() ||
+        !memory.take(u64(blockCount) * sizeof(OverlayBlockDesc) + u64(entryCount) * sizeof(OverlayEntryDesc)))
+        return fail("Invalid or unaddressable FRMD directory");
 
     u64 basePeSize = 0u;
     if (!detectCleanBasePeSize(srcBaseExePath, basePeSize, outError)) return false;
@@ -994,17 +763,17 @@ bool writeExecutableWithOverlay(const std::filesystem::path& srcBaseExePath,
     if (!out.is_open()) return fail("Cannot create output executable: " + pathToUtf8(dstExePath));
 
     // 1. Copy ONLY the clean base PE [0 .. basePeSize)
-    if (!streamCopyRange(in, out, 0u, basePeSize)) {
+    if (!copyBase(in, out, basePeSize)) {
         out.close();
         std::filesystem::remove(tmpDst, ec);
         return fail("Failed copying clean base PE image");
     }
 
     // 2. Stream block payload slices after basePeSize while accumulating FNV-1a payloadChecksum
-    u64 payloadHash = 14695981039346656037ull;
-    u64 relCursor   = 0u;
-    std::vector<OverlayBlockDesc> outBlocks;
-    std::vector<OverlayEntryDesc> outEntries;
+    u64 payloadHash = kFnvOffset;
+    u64 relCursor = 0;
+    outBlocks.reserve(blockCount);
+    outEntries.reserve(entryCount);
 
     for (const auto& wb : blocks) {
         OverlayBlockDesc bd{};
@@ -1023,28 +792,17 @@ bool writeExecutableWithOverlay(const std::filesystem::path& srcBaseExePath,
             ed.contentHash = overlayFnv1a64(we.rawBytes);
 
             std::vector<u8> gz;
-            const std::span<const u8>* toWrite = nullptr;
-            std::span<const u8> rawSpan(we.rawBytes);
-            std::span<const u8> gzSpan;
-            if (we.compress && !we.rawBytes.empty() && gzipCompress(we.rawBytes, gz) && gz.size() < we.rawBytes.size()) {
+            std::span<const u8> stored = we.rawBytes;
+            if (we.compress && !stored.empty() && gzipCompress(stored, gz) && gz.size() < stored.size()) {
                 ed.entryFlags = kEntryFlagGzip;
-                ed.storedSize = gz.size();
-                gzSpan        = gz;
-                toWrite       = &gzSpan;
-            } else {
-                ed.entryFlags = 0u;
-                ed.storedSize = we.rawBytes.size();
-                toWrite       = &rawSpan;
+                stored = gz;
             }
-
-            if (!toWrite->empty()) {
-                payloadHash = overlayFnv1a64(*toWrite, payloadHash);
-                out.write(reinterpret_cast<const char*>(toWrite->data()), static_cast<std::streamsize>(toWrite->size()));
-                if (!out.good()) {
-                    out.close();
-                    std::filesystem::remove(tmpDst, ec);
-                    return fail("Failed writing overlay entry: " + ed.path);
-                }
+            ed.storedSize = stored.size();
+            payloadHash = overlayFnv1a64(stored, payloadHash);
+            if (!writeFileBytes(out, stored)) {
+                out.close();
+                std::filesystem::remove(tmpDst, ec);
+                return fail("Failed writing overlay entry: " + ed.path);
             }
             blkRel += ed.storedSize;
             outEntries.push_back(std::move(ed));
@@ -1062,15 +820,11 @@ bool writeExecutableWithOverlay(const std::filesystem::path& srcBaseExePath,
         bd.dataSize   = vb.payloadSlice.size();
         bd.firstEntry = static_cast<u32>(outEntries.size());
         bd.entryCount = static_cast<u32>(vb.entries.size());
-        if (!vb.payloadSlice.empty()) {
-            payloadHash = overlayFnv1a64(vb.payloadSlice, payloadHash);
-            out.write(reinterpret_cast<const char*>(vb.payloadSlice.data()),
-                      static_cast<std::streamsize>(vb.payloadSlice.size()));
-            if (!out.good()) {
-                out.close();
-                std::filesystem::remove(tmpDst, ec);
-                return fail("Failed writing verbatim overlay block: " + vb.name);
-            }
+        payloadHash = overlayFnv1a64(vb.payloadSlice, payloadHash);
+        if (!writeFileBytes(out, vb.payloadSlice)) {
+            out.close();
+            std::filesystem::remove(tmpDst, ec);
+            return fail("Failed writing verbatim overlay block: " + vb.name);
         }
         for (const auto& e : vb.entries) outEntries.push_back(e);
         relCursor += bd.dataSize;
@@ -1080,12 +834,26 @@ bool writeExecutableWithOverlay(const std::filesystem::path& srcBaseExePath,
     // 3. Serialize FRMD directory table
     const u64 dirOffset = relCursor;
     std::vector<u8> dirBuf;
+    dirBuf.reserve(kOverlayFooterSize);
+    u64 dirChecksum = kFnvOffset, dirSize = 0;
+    auto writeDir = [&](std::span<const u8> part) {
+        dirChecksum = overlayFnv1a64(part, dirChecksum);
+        payloadHash = overlayFnv1a64(part, payloadHash);
+        dirSize += part.size();
+        writeFileBytes(out, part);
+    };
+    auto finishRow = [&](std::string_view name = {}) {
+        writeDir(dirBuf);
+        dirBuf.clear();
+        if (!name.empty()) writeDir({reinterpret_cast<const u8*>(name.data()), name.size()});
+    };
     dirBuf.insert(dirBuf.end(), kDirMagic, kDirMagic + 4u);
     wrU32LE(dirBuf, kOverlayVersion);
     wrU32LE(dirBuf, overlayFlags);
     wrU32LE(dirBuf, static_cast<u32>(outBlocks.size()));
     wrU32LE(dirBuf, static_cast<u32>(outEntries.size()));
     wrU32LE(dirBuf, 0u);
+    finishRow();
 
     for (const auto& b : outBlocks) {
         wrU32LE(dirBuf, static_cast<u32>(b.name.size()));
@@ -1094,7 +862,7 @@ bool writeExecutableWithOverlay(const std::filesystem::path& srcBaseExePath,
         wrU64LE(dirBuf, b.dataSize);
         wrU32LE(dirBuf, b.firstEntry);
         wrU32LE(dirBuf, b.entryCount);
-        dirBuf.insert(dirBuf.end(), b.name.begin(), b.name.end());
+        finishRow(b.name);
     }
     for (const auto& e : outEntries) {
         wrU32LE(dirBuf, static_cast<u32>(e.path.size()));
@@ -1103,32 +871,23 @@ bool writeExecutableWithOverlay(const std::filesystem::path& srcBaseExePath,
         wrU64LE(dirBuf, e.storedSize);
         wrU64LE(dirBuf, e.rawSize);
         wrU64LE(dirBuf, e.contentHash);
-        dirBuf.insert(dirBuf.end(), e.path.begin(), e.path.end());
+        finishRow(e.path);
     }
 
-    const u64 dirChecksum = overlayFnv1a64(dirBuf);
-    payloadHash = overlayFnv1a64(dirBuf, payloadHash);
-    out.write(reinterpret_cast<const char*>(dirBuf.data()), static_cast<std::streamsize>(dirBuf.size()));
-
     // 4. Write 64-byte FRMP0001 footer
-    const u64 dirSize     = dirBuf.size();
     const u64 overlaySize = dirOffset + dirSize + kOverlayFooterSize;
-    std::vector<u8> footerPrefix;
-    footerPrefix.reserve(48u);
-    footerPrefix.insert(footerPrefix.end(), kFooterMagic, kFooterMagic + 8u);
-    wrU64LE(footerPrefix, basePeSize);
-    wrU64LE(footerPrefix, overlaySize);
-    wrU64LE(footerPrefix, dirOffset);
-    wrU64LE(footerPrefix, dirSize);
-    wrU32LE(footerPrefix, overlayFlags);
-    wrU32LE(footerPrefix, kOverlayVersion);
-    payloadHash = overlayFnv1a64(footerPrefix, payloadHash);
-
-    std::vector<u8> fullFooter = footerPrefix;
-    wrU64LE(fullFooter, payloadHash);
-    wrU64LE(fullFooter, dirChecksum);
-
-    out.write(reinterpret_cast<const char*>(fullFooter.data()), static_cast<std::streamsize>(fullFooter.size()));
+    auto& footer = dirBuf;
+    footer.insert(footer.end(), kFooterMagic, kFooterMagic + 8u);
+    wrU64LE(footer, basePeSize);
+    wrU64LE(footer, overlaySize);
+    wrU64LE(footer, dirOffset);
+    wrU64LE(footer, dirSize);
+    wrU32LE(footer, overlayFlags);
+    wrU32LE(footer, kOverlayVersion);
+    payloadHash = overlayFnv1a64(footer, payloadHash);
+    wrU64LE(footer, payloadHash);
+    wrU64LE(footer, dirChecksum);
+    writeFileBytes(out, footer);
     out.flush();
     const bool good = out.good();
     out.close();
@@ -1137,13 +896,10 @@ bool writeExecutableWithOverlay(const std::filesystem::path& srcBaseExePath,
         return fail("Failed finalizing output executable");
     }
 
-    std::filesystem::remove(dstExePath, ec);
-    ec.clear();
     std::filesystem::rename(tmpDst, dstExePath, ec);
     if (ec) {
-        std::filesystem::copy_file(tmpDst, dstExePath, std::filesystem::copy_options::overwrite_existing, ec);
         std::filesystem::remove(tmpDst, ec);
-        if (ec) return fail("Failed placing output executable: " + pathToUtf8(dstExePath));
+        return fail("Failed placing output executable: " + pathToUtf8(dstExePath));
     }
     return true;
 }
@@ -1275,7 +1031,7 @@ struct ExePackState {
             return true;
         }
         std::vector<u8> bytes;
-        if (!readAllFileBytes(resolvedPath, bytes, outError)) return false;
+        if (!readFileBytes(resolvedPath, bytes, outError)) return false;
         const std::string fname = sanitizeFilenameSegment(pathToUtf8(resolvedPath.filename()));
         outRelUnderFiles = std::string(category) + "/" + std::to_string(counter++) + "_" + fname;
         packedByCanonicalSource.emplace(key, outRelUnderFiles);
@@ -1340,27 +1096,19 @@ struct ExePackState {
 
         // Non-HASH external asset (.obj, .gltf, .glb, .stl, .ply, .vtk, .3mf, .step, .svg, .dxf)
         std::vector<u8> mainBytes;
-        if (!readAllFileBytes(resolvedPath, mainBytes, outError)) {
+        if (!readFileBytes(resolvedPath, mainBytes, outError)) {
+            activeHashStack.erase(key);
+            return false;
+        }
+        std::vector<OverlayWriteEntry> companions;
+        if (!collectCompanions(mainBytes, resolvedPath.parent_path(), ext, companions, outError)) {
             activeHashStack.erase(key);
             return false;
         }
         packedByCanonicalSource.emplace(key, mainRel);
         addPlayerEntry("files/" + mainRel, std::move(mainBytes), true);
-
-        std::vector<std::pair<std::filesystem::path, std::string>> companions;
-        if (ext == ".obj") {
-            collectObjCompanions(resolvedPath, companions);
-        } else if (ext == ".gltf") {
-            collectGltfCompanions(resolvedPath, companions);
-        }
-        for (const auto& [compFull, compRel] : companions) {
-            std::vector<u8> compBytes;
-            if (!readAllFileBytes(compFull, compBytes, outError)) {
-                activeHashStack.erase(key);
-                return false;
-            }
-            addPlayerEntry("files/" + groupPrefix + "/" + compRel, std::move(compBytes), true);
-        }
+        for (auto& file : companions)
+            addPlayerEntry("files/" + groupPrefix + "/" + file.path, std::move(file.rawBytes));
 
         activeHashStack.erase(key);
         outRelUnderFiles = mainRel;
@@ -1499,7 +1247,7 @@ bool buildAtomicBlockFromDisk(const std::filesystem::path& appRootDir,
 
     for (const char* fn : {"plugin.json", "icon.svg", "plugin.js"}) {
         std::vector<u8> bytes;
-        if (!readAllFileBytes(atomicDir / fn, bytes, outError)) return false;
+        if (!readFileBytes(atomicDir / fn, bytes, outError)) return false;
         outBlock.entries.push_back({std::string("plugins/atomic/") + fn, std::move(bytes), true});
     }
     return true;
@@ -1548,7 +1296,7 @@ bool exportSceneToExePlayerFile(const SceneStore& scene,
         std::vector<u8> bytes;
         std::filesystem::path resolved;
         if (pack.resolveDiskFile(safeRel, opts.sceneBaseDir, resolved)) {
-            if (!readAllFileBytes(resolved, bytes, outError)) return false;
+            if (!readFileBytes(resolved, bytes, outError)) return false;
         } else if (!lookupEmbeddedAsset(safeRel, bytes) || bytes.empty()) {
             return fail("Missing frame.player-assets resource for EXE Player: " + rawRes);
         }
@@ -1623,7 +1371,7 @@ bool exportSceneToExePlayerBytes(const SceneStore& scene,
     } guard{tmpPath};
 
     if (!exportSceneToExePlayerFile(scene, meshes, tmpPath, opts, outError)) return false;
-    return readAllFileBytes(tmpPath, outBytes, outError);
+    return readFileBytes(tmpPath, outBytes, outError);
 }
 
 } // namespace frame::io

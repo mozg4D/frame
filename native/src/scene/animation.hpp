@@ -94,6 +94,8 @@ struct AnimationTrack {
 
     void rebindTag(std::string_view from, std::string_view to);
     void recomputeAutoTangents();
+    bool curveHandles(size_t index, const anim::CurveChange& change, anim::CurveHandles& out) const;
+    bool setCurveHandles(size_t index, const anim::CurveHandles& handles);
     f64  evaluate(f64 frame) const;
     void extendValueBounds(f64& lo, f64& hi) const;
     bool hasKeyNear(f64 frame, f64 tol = 0.25) const;
@@ -177,9 +179,10 @@ public:
     // Evaluates keyframed point deformation tracks onto CanonicalMesh / SplineCageData at `frame`
     bool evaluatePointDeforms(SceneStore& scene, std::vector<CanonicalMesh>& meshes, f64 frame, std::vector<u32>* outRebuiltMeshes = nullptr);
 
+    void scrub(SceneStore& scene, f64 targetFrame, bool snapToInteger = true);
     // Advances fixed-60fps playback by `dtSec` and evaluates active tracks into SceneStore
     bool advancePlayback(SceneStore& scene, f64 dtSec);
-    void stopPlayback() { timeline_.playing = false; playbackAccumSec_ = 0.0; lastAdvanceWrappedLoop_ = false; lastAdvanceSteppedFrame_ = false; lastAdvancePhysicsAction_ = 0u; }
+    void stopPlayback() { timeline_.playing = false; resetPlaybackClock(); }
     void resetPlaybackClock() { playbackAccumSec_ = 0.0; lastAdvanceWrappedLoop_ = false; lastAdvanceSteppedFrame_ = false; lastAdvancePhysicsAction_ = 0u; }
     bool lastAdvanceWrappedLoop() const { return lastAdvanceWrappedLoop_; }
     bool lastAdvanceSteppedFrame() const { return lastAdvanceSteppedFrame_; }

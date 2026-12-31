@@ -1,6 +1,8 @@
 """Collect lexical owners and input routes, including writes outside registered commands."""
 import ast
 from collections import defaultdict
+from functools import cache
+from pathlib import Path
 from hashlib import sha256
 import re
 
@@ -26,7 +28,6 @@ MUTATOR = re.compile(r'(?:^|\.|->|::)(?:set|add|apply|insert|push|pop|commit|era
 ENTRY = re.compile(r'(?:^|\.|->)(?:addEventListener|requestAnimationFrame|requestIdleCallback|'
                    r'setTimeout|setInterval|Worker|register\w*|dispatch|dispatchEvent|postMessage)$')
 SHORTCUT = re.compile(r'\b(?:key|code|keyPressed|keyDown|shortcutCtrl|shortcutShift|VK_\w+)\b')
-REGISTRARS = {'register', 'dataTool', 'programTool', 'coordination'}
 COMMAND = re.compile(r'[a-zA-Z]\w*(?:\.[a-zA-Z]\w*)+')
 SPACE = re.compile(r'\s+')
 
@@ -67,18 +68,28 @@ def owner(node):
     return 'callback'
 
 
+@cache
+def operation_names():
+    from contracts import read_catalog
+    source = Path(__file__).resolve().parents[2] / 'native/src/editor/command_catalog.cpp'
+    return {op: name for op, name, *_ in read_catalog(source.read_text(encoding='utf8'))}
+
+
 def registration(callee, args, plugin):
     if not args:
         return
     first = args[0]
     if callee.endswith(('.registerCommand', '.attachHandler')):
+        if match := re.fullmatch(r'Operation::(\w+)', short(first)):
+            name = operation_names().get(match[1])
+            if not name:
+                raise ValueError('Unknown catalogue operation ' + short(first))
+            return 'native', name
         if first.type == 'initializer_list':
             first = first.named_child(0)
         if not literal(first):
             raise ValueError('Resolve dynamic registerCommand ' + short(first))
         return 'native', literal(first)
-    if callee in REGISTRARS and COMMAND.fullmatch(literal(first)):
-        return 'web', literal(first)
     if plugin and callee == 'op' and literal(first):
         return 'plugin', literal(first)
 
@@ -111,6 +122,8 @@ class Scan:
             self.scopes.append(scope)
             return scope
 
+        catalogue, bindings = [], []
+
         def walk(n, scope, trigger=''):
             kind = n.type
             # Missing type on a braced default parameter is a grammar artifact.
@@ -130,10 +143,20 @@ class Scan:
                 condition = short(field(n, 'condition'), 180)
                 if SHORTCUT.search(condition):
                     trigger = trigger + ' / ' + condition if trigger else condition
+            if kind == 'pair' and not plugin:
+                key, value = field(n, 'key'), field(n, 'value')
+                if COMMAND.fullmatch(literal(key)) and value and value.type == 'array':
+                    root = n.parent
+                    while root and root.type != 'variable_declarator':
+                        root = root.parent
+                    if root and short(field(root, 'name')) == 'commandCatalog':
+                        catalogue.append((literal(key), n))
             if kind in CALLS:
                 fn = short(field(n, 'function') or field(n, 'constructor'))
                 args = field(n, 'arguments')
                 args = [a for a in args.named_children if a.type != 'comment'] if args else []
+                if fn == 'bindFrameCommands' and args and short(args[0]) == 'commandCatalog':
+                    bindings.append(n)
                 reg = registration(fn, args, plugin)
                 if reg:
                     self.registrations[reg].append(dict(file=path, line=line(n),
@@ -171,6 +194,11 @@ class Scan:
                     walk(child, scope, trigger)
 
         walk(tree.root_node, make_scope(tree.root_node, block))
+        for binding in bindings:
+            for name, entry in catalogue:
+                self.registrations['web', name].append(dict(
+                    file=path, line=line(entry), end=start + entry.end_point.row,
+                    via='bindFrameCommands', bindingLine=line(binding)))
 
     @staticmethod
     def site(scope, node, line, kind, target, trigger):

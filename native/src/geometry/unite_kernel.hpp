@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace frame::unite_kernel {
@@ -55,7 +56,7 @@ const U* surface_indices(const Surface* s);
 U* surface_indices_mut(Surface* s);
 void surface_counts(const Surface* s, U* stats);
 void perimeter_counts(const Surface* s, U* p);
-void resize_surface(Surface* s, U points, U indices);
+bool resize_surface(Surface* s, U points, U indices);
 void finish_surface(Surface* s, double pitch, U* stats);
 
 int contour_slab(Surface* s, const int16_t* field, int nx, int ny, int nz, int firstZ,
@@ -76,7 +77,6 @@ unsigned refine_contour(Surface* s, const Volume* volume, double ox, double oy, 
                         double pitch, unsigned percent, U* regionCounts);
 
 void volume_ingest_hermite(Volume* v, const U* words, U wordCount, int overflow);
-void volume_clear_hermite(Volume* v);
 int volume_hermite_overflow(const Volume* v);
 
 U prepare_hermite(Volume* v, double ox, double oy, double oz, double pitch);
@@ -95,6 +95,20 @@ U volume_restore_smooth_len(const Volume* v);
 int volume_restore_tile(Volume* v, int x, int y, int z, int w, int h, int d, int16_t* dst);
 void volume_finish_restore(Volume* v);
 
+// Contiguous upload data for both GPU backends. The CPU solver uses the
+// same adjacency and state, without the reference-normal upload.
+struct RelaxInput {
+    std::vector<uint8_t> bytes;
+    std::span<U> vertexState;
+    std::span<float> reference;
+    std::span<U> adjacency;
+};
+const char* build_relax_input(RelaxInput& out, U vertexCount, std::span<const U> indices,
+                              const uint8_t* classes, const uint8_t* locks, bool gpu,
+                              std::span<const U> edgeIndices = {}, std::span<const U> edgeFlags = {},
+                              const float* stepCaps = nullptr);
+
+// Returns the number of free vertices or UINT32_MAX if scratch storage cannot be allocated.
 U prepare_relax(Volume* v, const float* vertices, U nv, const U* indices, U ni,
                 const uint8_t* vertexClass, double smoothing, double pitch);
 const uint8_t* relax_vertex_class(const Volume* v);

@@ -1,4 +1,5 @@
 #include "core/pure_math.hpp"
+#include "core/rounding.hpp"
 #include "core/decimal.hpp"
 
 #include <algorithm>
@@ -10,14 +11,6 @@
 namespace frame {
 
 namespace {
-
-// JS-compatible Math.round (half toward +infinity, preserving -0.0 in [-0.5, 0)).
-f64 jsRound(f64 x) {
-    if (!std::isfinite(x)) return x;
-    if (x >= -0.5 && x < 0.0) return -0.0;
-    const f64 fl = std::floor(x);
-    return (x - fl >= 0.5) ? (fl + 1.0) : fl;
-}
 
 // Overflow-safe N-argument hypot.
 f64 safeHypot(std::span<const f64> args) {
@@ -70,7 +63,7 @@ bool evalFunction(std::string_view name, std::span<const f64> args, f64& out, bo
     else if (name == "log2"  && check1()) { if (args[0] <= 0.0) return false; r = std::log2(args[0]); }
     else if (name == "floor" && check1()) r = std::floor(args[0]);
     else if (name == "ceil"  && check1()) r = std::ceil(args[0]);
-    else if (name == "round" && check1()) r = jsRound(args[0]);
+    else if (name == "round" && check1()) r = roundTiesUp(args[0]);
     else if (name == "trunc" && check1()) r = std::trunc(args[0]);
     else if (name == "sign"  && check1()) r = (args[0] > 0.0) ? 1.0 : (args[0] < 0.0 ? -1.0 : args[0]);
     else if (name == "pow"   && check2()) r = std::pow(args[0], args[1]);
@@ -640,15 +633,6 @@ bool isValidObjectName(std::string_view name) {
         if (c != ' ' && c != '\t') nonSpace = true;
     }
     return nonSpace;
-}
-
-CasStatus validateCasEnvelope(u64 currentEpoch,
-                              u64 expectedEpoch,
-                              u64 currentEnvRev,
-                              u64 expectedEnvRev) {
-    if (expectedEpoch != 0 && expectedEpoch != currentEpoch) return CasStatus::EpochConflict;
-    if (expectedEnvRev != currentEnvRev) return CasStatus::EnvelopeRevConflict;
-    return CasStatus::Ok;
 }
 
 CasStatus validateCasRecordStep(bool isNew,

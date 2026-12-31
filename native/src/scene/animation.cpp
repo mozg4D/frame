@@ -335,24 +335,52 @@ f64 AnimationTrack::evaluate(f64 frame) const {
         k1.frame, k1.value, toAnimMode(k1.interp), k1.inTangent.x,  k1.inTangent.y, frame);
 }
 
+// The native track stores the evaluated automatic handles alongside each key.
+static anim::AxisKey packedKey(const Keyframe& k) {
+    anim::AxisKey a{};
+    a.frame = k.frame;
+    a.value = k.value;
+    a.mode = static_cast<u8>(toAnimMode(k.interp));
+    a.tout = k.outTangent.x; a.hout = k.outTangent.y;
+    a.tin = -k.inTangent.x; a.hin = k.inTangent.y;
+    a.hasTout = a.hasHout = a.hasTin = a.hasHin = 1;
+    return a;
+}
+
+bool AnimationTrack::curveHandles(size_t i, const anim::CurveChange& change, anim::CurveHandles& out) const {
+    if (i >= keys.size()) return false;
+    anim::AxisKey neighborhood[3];
+    const size_t first = i ? i - 1 : i;
+    const size_t last = std::min(i + 1, keys.size() - 1);
+    for (size_t j = first; j <= last; ++j) neighborhood[j - first] = packedKey(keys[j]);
+    return anim::curveHandles(neighborhood, static_cast<u32>(last - first + 1), static_cast<u32>(i - first), change, out);
+}
+
+bool AnimationTrack::setCurveHandles(size_t i, const anim::CurveHandles& h) {
+    if (i >= keys.size()) return false;
+    auto& k = keys[i];
+    const auto mode = h.mode == anim::KeyMode::Hard ? InterpMode::Linear : InterpMode::CubicBezier;
+    if (h.automatic && k.autoTangent && mode == k.interp) return false;
+    const bool explicitSides = !h.automatic && mode == InterpMode::CubicBezier;
+    if (mode == k.interp && h.automatic == k.autoTangent &&
+        k.hasInTangent == explicitSides && k.hasOutTangent == explicitSides &&
+        k.inTangent.x == h.in.time && k.inTangent.y == h.in.value &&
+        k.outTangent.x == h.out.time && k.outTangent.y == h.out.value) return false;
+    k.autoTangent = h.automatic;
+    k.interp = mode;
+    k.inTangent = {h.in.time, h.in.value};
+    k.outTangent = {h.out.time, h.out.value};
+    k.hasInTangent = k.hasOutTangent = explicitSides;
+    if (h.automatic) recomputeAutoTangents();
+    return true;
+}
+
 void AnimationTrack::extendValueBounds(f64& lo, f64& hi) const {
     if (keys.empty()) return;
-    // Native keys already contain the evaluated automatic handles. Pack only
-    // a sliding pair, with the incoming time expressed as a positive length.
-    const auto packed = [](const Keyframe& k) {
-        anim::AxisKey a{};
-        a.frame = k.frame;
-        a.value = k.value;
-        a.mode = static_cast<u8>(toAnimMode(k.interp));
-        a.tout = k.outTangent.x; a.hout = k.outTangent.y;
-        a.tin = -k.inTangent.x; a.hin = k.inTangent.y;
-        a.hasTout = a.hasHout = a.hasTin = a.hasHin = 1;
-        return a;
-    };
-    anim::AxisKey pair[2]{packed(keys.front()), {}};
+    anim::AxisKey pair[2]{packedKey(keys.front()), {}};
     if (keys.size() == 1) anim::extendAxisValueBounds(pair, 1, true, lo, hi);
     for (size_t i = 1; i < keys.size(); ++i) {
-        pair[1] = packed(keys[i]);
+        pair[1] = packedKey(keys[i]);
         anim::extendAxisValueBounds(pair, 2, false, lo, hi);
         pair[0] = pair[1];
     }
@@ -1373,6 +1401,17 @@ bool AnimationSystem::evaluatePointDeforms(SceneStore& scene,
     return anyChanged;
 }
 
+void AnimationSystem::scrub(SceneStore& scene, f64 targetFrame, bool snapToInteger) {
+    using namespace editor::anim_edit;
+    auto clock = makeTimelineClock(timeline_, scene.hasActiveMorphEditSession());
+    PhysicsClockAction action;
+    if (planScrub(clock, targetFrame, snapToInteger, action) != Status::Ok) return;
+    resetPlaybackClock();
+    writeTimelineClock(timeline_, clock);
+    if (action == PhysicsClockAction::ResetAtZero) scene.restoreAllSplinePhysicsToRest();
+    evaluateIntoScene(scene, clock.currentFrame);
+}
+
 bool AnimationSystem::advancePlayback(SceneStore& scene, f64 dtSec) {
     lastAdvanceWrappedLoop_ = false;
     lastAdvanceSteppedFrame_ = false;
@@ -1380,20 +1419,11 @@ bool AnimationSystem::advancePlayback(SceneStore& scene, f64 dtSec) {
     if (!timeline_.playing || !std::isfinite(dtSec) || !std::isfinite(timeline_.fps) || timeline_.fps <= 0.0 ||
         !std::isfinite(timeline_.startFrame) || !std::isfinite(timeline_.endFrame) ||
         !std::isfinite(timeline_.currentFrame) || timeline_.endFrame < timeline_.startFrame) return false;
-    editor::anim_edit::TimelineClock clock{};
-    clock.fps = timeline_.fps;
-    clock.startFrame = timeline_.startFrame;
-    clock.endFrame = timeline_.endFrame;
-    clock.currentFrame = timeline_.currentFrame;
-    clock.accumSec = playbackAccumSec_;
-    clock.flags = editor::anim_edit::kClockPlaying
-                | (timeline_.loop ? editor::anim_edit::kClockLoop : 0u)
-                | (scene.hasActiveMorphEditSession() ? editor::anim_edit::kClockMorphEdit : 0u);
+    auto clock = editor::anim_edit::makeTimelineClock(timeline_, scene.hasActiveMorphEditSession(), playbackAccumSec_);
     editor::anim_edit::PhysicsClockAction physAction = editor::anim_edit::PhysicsClockAction::None;
     const bool stepped = editor::anim_edit::advancePlaybackStep(clock, dtSec, physAction);
     playbackAccumSec_ = clock.accumSec;
-    timeline_.playing = (clock.flags & editor::anim_edit::kClockPlaying) != 0u;
-    timeline_.currentFrame = clock.currentFrame;
+    editor::anim_edit::writeTimelineClock(timeline_, clock);
     lastAdvanceWrappedLoop_ = (clock.flags & editor::anim_edit::kClockWrappedLoop) != 0u;
     lastAdvanceSteppedFrame_ = (clock.flags & editor::anim_edit::kClockSteppedFrame) != 0u;
     lastAdvancePhysicsAction_ = static_cast<u8>(physAction);

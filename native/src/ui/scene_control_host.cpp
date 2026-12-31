@@ -14,6 +14,8 @@
 #if defined(FRAME_HAS_WEBVIEW2) && FRAME_HAS_WEBVIEW2
 #include <WebView2.h>
 #include <wrl/client.h>
+#include <wrl/event.h>
+#include <oleauto.h>
 #endif
 
 #include <algorithm>
@@ -60,145 +62,142 @@ std::string wideToUtf8(std::wstring_view w) {
 using hash::FrameValue;
 using unicode::jsonEscape;
 
-bool recordIsReadySceneControl(const AuthorRecord& r, bool& outIsAnyProgram) {
-    if (r.kind != "opaque" || r.format != "frame.scene-control") return false;
-    outIsAnyProgram = true;
-    if (!r.rawDataValue.empty()) {
-        hash::FrameValue val{};
-        if (hash::decodeFrameValue(r.rawDataValue, val) && val.kind == hash::FrameValue::Kind::Object) {
-            std::string descErr;
-            if (editor::scene_control::validateSceneControlDescriptor(val, descErr) !=
-                editor::scene_control::ControlStatus::Ok) {
-                return false;
-            }
-            if (const auto* st = val.findKey("start"); st && st->kind == hash::FrameValue::Kind::String) {
-                return st->strVal == "ready";
-            }
-            return false;
-        }
-    }
-    if (r.payload.find("\"ready\"") != std::string::npos && r.payload.find("\"start\"") != std::string::npos) {
-        return true;
-    }
-    return false;
+bool isSceneControl(const AuthorRecord& record) {
+    return record.kind == "opaque" && record.format == "frame.scene-control";
+}
+
+bool recordIsReadySceneControl(const AuthorRecord& record) {
+    if (!isSceneControl(record) || record.rawDataValue.empty()) return false;
+    FrameValue data;
+    if (!hash::decodeFrameValue(record.rawDataValue, data)) return false;
+    const auto* start = data.findKey("start");
+    if (!start || !start->isString() || start->strVal != "ready") return false;
+    std::string error;
+    return editor::scene_control::validateSceneControlDescriptor(data, error) ==
+           editor::scene_control::ControlStatus::Ok;
 }
 
 #if defined(FRAME_HAS_WEBVIEW2) && FRAME_HAS_WEBVIEW2
 
-// Concrete COM callback types for the exact WebView2 interfaces we use.
-template <typename Fn>
-class EnvCompletedHandler final : public ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler {
-public:
-    explicit EnvCompletedHandler(Fn fn) : fn_(std::move(fn)) {}
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler) {
-            *ppv = this; AddRef(); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(ref_.fetch_add(1u) + 1u); }
-    ULONG STDMETHODCALLTYPE Release() override {
-        const u32 n = ref_.fetch_sub(1u) - 1u; if (n == 0u) delete this; return n;
-    }
-    HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, ICoreWebView2Environment* env) override {
-        return fn_(result, env);
-    }
-private:
-    std::atomic<u32> ref_{1u};
-    Fn fn_;
-};
+constexpr wchar_t kControlShellUrl[] = L"https://frame-control.local/index.html";
+constexpr wchar_t kSurfaceHostName[] = L"frameSurfaces";
 
-template <typename Fn>
-class ControllerCompletedHandler final : public ICoreWebView2CreateCoreWebView2ControllerCompletedHandler {
-public:
-    explicit ControllerCompletedHandler(Fn fn) : fn_(std::move(fn)) {}
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler) {
-            *ppv = this; AddRef(); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(ref_.fetch_add(1u) + 1u); }
-    ULONG STDMETHODCALLTYPE Release() override {
-        const u32 n = ref_.fetch_sub(1u) - 1u; if (n == 0u) delete this; return n;
-    }
-    HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, ICoreWebView2Controller* ctrl) override {
-        return fn_(result, ctrl);
-    }
-private:
-    std::atomic<u32> ref_{1u};
-    Fn fn_;
-};
+// Synchronous WebView2 calls for JS register(), handle.update() and snapshot().
+// The object holds no editor, HWND or WebView references. Only scalar arguments cross COM.
+class SurfaceDispatch final : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IDispatch> {
+    enum Method : DISPID { Validate = 1, Layout = 2 };
+    bool active_ = true;
 
-template <typename Fn>
-class WebMessageHandler final : public ICoreWebView2WebMessageReceivedEventHandler {
-public:
-    explicit WebMessageHandler(Fn fn) : fn_(std::move(fn)) {}
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2WebMessageReceivedEventHandler) {
-            *ppv = this; AddRef(); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
+    static HRESULT stringResult(std::string_view s, VARIANT& out) {
+        const auto w = utf8ToWide(s);
+        out.vt = VT_BSTR;
+        out.bstrVal = SysAllocStringLen(w.data(), static_cast<UINT>(w.size()));
+        return out.bstrVal ? S_OK : E_OUTOFMEMORY;
     }
-    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(ref_.fetch_add(1u) + 1u); }
-    ULONG STDMETHODCALLTYPE Release() override {
-        const u32 n = ref_.fetch_sub(1u) - 1u; if (n == 0u) delete this; return n;
-    }
-    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender, ICoreWebView2WebMessageReceivedEventArgs* args) override {
-        return fn_(sender, args);
-    }
-private:
-    std::atomic<u32> ref_{1u};
-    Fn fn_;
-};
 
-template <typename Fn>
-class WebResourceHandler final : public ICoreWebView2WebResourceRequestedEventHandler {
-public:
-    explicit WebResourceHandler(Fn fn) : fn_(std::move(fn)) {}
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2WebResourceRequestedEventHandler) {
-            *ppv = this; AddRef(); return S_OK;
+    static bool number(const VARIANT& item, double& x) {
+        switch (item.vt) {
+        case VT_I4: x = item.lVal; return true;
+        case VT_UI4: x = item.ulVal; return true;
+        case VT_R8: x = item.dblVal; return true;
+        default: return false;
         }
-        *ppv = nullptr; return E_NOINTERFACE;
     }
-    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(ref_.fetch_add(1u) + 1u); }
-    ULONG STDMETHODCALLTYPE Release() override {
-        const u32 n = ref_.fetch_sub(1u) - 1u; if (n == 0u) delete this; return n;
-    }
-    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender, ICoreWebView2WebResourceRequestedEventArgs* args) override {
-        return fn_(sender, args);
-    }
-private:
-    std::atomic<u32> ref_{1u};
-    Fn fn_;
-};
 
-template <typename Fn>
-class NewWindowRequestedHandler final : public ICoreWebView2NewWindowRequestedEventHandler {
-public:
-    explicit NewWindowRequestedHandler(Fn fn) : fn_(std::move(fn)) {}
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2NewWindowRequestedEventHandler) {
-            *ppv = this; AddRef(); return S_OK;
+    static HRESULT apply(DISPID id, const DISPPARAMS& args, VARIANT& out) {
+        using namespace editor::scene_control;
+        const UINT prefix = id == Layout ? 4u : 1u;
+        if (args.cArgs < prefix || (args.cArgs - prefix) % 2u || !args.rgvarg)
+            return DISP_E_BADPARAMCOUNT;
+        const auto arg = [&](UINT i) -> const VARIANT& { return args.rgvarg[args.cArgs - i - 1u]; };
+        if (id == Validate && arg(0).vt != VT_BOOL) return DISP_E_TYPEMISMATCH;
+        auto options = FrameValue::makeObject();
+        options.objectVal.reserve((args.cArgs - prefix) / 2u);
+        for (UINT i = prefix; i < args.cArgs; i += 2) {
+            const auto& key = arg(i);
+            const auto& item = arg(i + 1);
+            if (key.vt != VT_BSTR || !key.bstrVal) return DISP_E_TYPEMISMATCH;
+            FrameValue v;
+            if (item.vt == VT_BSTR && item.bstrVal)
+                v = FrameValue::makeString(wideToUtf8({item.bstrVal, SysStringLen(item.bstrVal)}));
+            else if (item.vt == VT_BOOL)
+                v = FrameValue::makeBool(item.boolVal != VARIANT_FALSE);
+            else if (item.vt != VT_EMPTY && item.vt != VT_NULL) {
+                double x;
+                if (!number(item, x)) return DISP_E_TYPEMISMATCH;
+                v = FrameValue::makeNumber(x);
+            }
+            options.objectVal.emplace_back(wideToUtf8({key.bstrVal, SysStringLen(key.bstrVal)}), std::move(v));
         }
-        *ppv = nullptr; return E_NOINTERFACE;
+        SurfaceConfig cfg;
+        FrameValue normalized;
+        std::string error;
+        const bool patch = id == Validate && arg(0).boolVal != VARIANT_FALSE;
+        if (validateSurfaceOptions(options, patch, cfg, normalized, error) != ControlStatus::Ok)
+            return stringResult(error, out);
+        const ULONG count = id == Layout ? 4u : static_cast<ULONG>(normalized.objectVal.size() * 2u);
+        out.parray = SafeArrayCreateVector(VT_VARIANT, 0, count);
+        if (!out.parray) return E_OUTOFMEMORY;
+        out.vt = VT_ARRAY | VT_VARIANT;
+        LONG index = 0;
+        auto put = [&](const FrameValue& item) -> HRESULT {
+            VARIANT v{};
+            using K = FrameValue::Kind;
+            switch (item.kind) {
+            case K::String:
+                if (FAILED(stringResult(item.strVal, v))) return E_OUTOFMEMORY;
+                break;
+            case K::Bool: v.vt = VT_BOOL; v.boolVal = item.boolVal ? VARIANT_TRUE : VARIANT_FALSE; break;
+            case K::Int: case K::Double: v.vt = VT_R8; v.dblVal = item.asNumber(); break;
+            case K::Null: v.vt = VT_NULL; break;
+            default: return DISP_E_TYPEMISMATCH;
+            }
+            const HRESULT hr = SafeArrayPutElement(out.parray, &index, &v);
+            VariantClear(&v);
+            ++index;
+            return hr;
+        };
+        if (id == Layout) {
+            double vp[4];
+            for (UINT i = 0; i < 4; ++i) if (!number(arg(i), vp[i])) return DISP_E_TYPEMISMATCH;
+            const auto r = computeOverlayRect(cfg, vp[0], vp[1], vp[2], vp[3]);
+            for (auto n : {r.x, r.y, r.width, r.height})
+                if (FAILED(put(FrameValue::makeInt(n)))) return E_OUTOFMEMORY;
+        } else {
+            for (const auto& [key, item] : normalized.objectVal) {
+                if (FAILED(put(FrameValue::makeString(key))) || FAILED(put(item))) return E_OUTOFMEMORY;
+            }
+        }
+        return S_OK;
     }
-    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(ref_.fetch_add(1u) + 1u); }
-    ULONG STDMETHODCALLTYPE Release() override {
-        const u32 n = ref_.fetch_sub(1u) - 1u; if (n == 0u) delete this; return n;
+
+public:
+    void disconnect() noexcept { active_ = false; }
+    HRESULT STDMETHODCALLTYPE GetTypeInfoCount(UINT* count) override {
+        if (!count) return E_POINTER;
+        *count = 0;
+        return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender, ICoreWebView2NewWindowRequestedEventArgs* args) override {
-        return fn_(sender, args);
+    HRESULT STDMETHODCALLTYPE GetTypeInfo(UINT, LCID, ITypeInfo**) override { return DISP_E_BADINDEX; }
+    HRESULT STDMETHODCALLTYPE GetIDsOfNames(REFIID, LPOLESTR* names, UINT n, LCID, DISPID* ids) override {
+        if (n != 1 || !names || !*names || !ids) return DISP_E_UNKNOWNNAME;
+        const std::wstring_view method = *names;
+        *ids = method == L"validate" ? Validate : method == L"layout" ? Layout : DISPID_UNKNOWN;
+        return *ids == DISPID_UNKNOWN ? DISP_E_UNKNOWNNAME : S_OK;
     }
-private:
-    std::atomic<u32> ref_{1u};
-    Fn fn_;
+    HRESULT STDMETHODCALLTYPE Invoke(DISPID id, REFIID, LCID, WORD flags, DISPPARAMS* args, VARIANT* out,
+                                     EXCEPINFO*, UINT*) override {
+        if (!active_) return RPC_E_DISCONNECTED;
+        if ((id != Validate && id != Layout) || !(flags & DISPATCH_METHOD)) return DISP_E_MEMBERNOTFOUND;
+        if (!args || !out) return E_POINTER;
+        VariantInit(out);
+        HRESULT hr;
+        try { hr = apply(id, *args, *out); }
+        catch (...) { hr = E_OUTOFMEMORY; }
+        if (FAILED(hr)) VariantClear(out);
+        return hr;
+    }
 };
 
 // Chromeless surface document served at https://frame-control.local/surface.html.
@@ -350,7 +349,22 @@ let hostMetrics = { width: 1280, height: 720, fullscreen: false, defaultWindowVi
 const pendingFullscreenReqs = new Map();
 
 const FrameSceneControl = (() => {
+  const host = window.chrome.webview.hostObjects.sync.frameSurfaces;
+  const layoutKeys = ['anchor','x','y','right','bottom','width','height','minWidth','minHeight','maxWidth','maxHeight'];
   const {entries,makeDefaultConfig,validateOpts,computeOverlayRect,surfaceSnapshot,register,list}=createControlSurfaces({
+    validateSurface(opts,isPatch) {
+      const entries = host.validate(isPatch,...Object.entries(opts).flat());
+      if (typeof entries === 'string') throw TypeError(entries);
+      const out = {};
+      for (let i = 0; i < entries.length; i += 2) out[entries[i]] = entries[i+1] ?? null;
+      return out;
+    },
+    computeOverlayRect(cfg,vpW,vpH,autoW,autoH) {
+      const rect = host.layout(vpW,vpH,autoW,autoH,...layoutKeys.flatMap(k=>[k,cfg[k]??null]));
+      if (typeof rect === 'string') throw TypeError(rect);
+      const [x,y,width,height] = rect;
+      return {x,y,width,height};
+    },
     open,focus,close,update,remove,snapshotOf,attach(entry) {
       if (entry.mode === 'auto') {
         if (effectiveDefaultOverlay()) defaultOverlayOpen = true;
@@ -902,6 +916,7 @@ R"FRAME_SC_3(
 const getDocument = () => docState;
 const plans = createSceneProgramPlans({
   getDocument, root: () => docState.rootAuthorData,
+  descriptorError: record => record.controlDescriptorError,
   owners() {
     const groups = new Map();
     for (const o of docState.objects) {
@@ -1021,14 +1036,6 @@ window.chrome?.webview?.addEventListener('message', ev => {
     return;
   }
 
-  if (msg.type === 'diagEval') {
-    const { id, expr } = msg;
-    Promise.resolve().then(() => (0, eval)('(' + expr + ')')).then(result => {
-      post({ type: 'cmdReply', id, ok: true, result: result === undefined ? null : result });
-    }, err => {
-      post({ type: 'cmdReply', id, ok: false, error: err?.message || String(err) });
-    });
-  }
 });
 
 post({ type: 'shellReady' });
@@ -1111,6 +1118,40 @@ struct StaWindowState {
     std::function<void()>                            onHide;
     std::function<void()>                            repositionOverlays;
     std::function<void(const std::string&)>          notifySurfaceClosed;
+    Microsoft::WRL::ComPtr<SurfaceDispatch> surfaceCalls;
+    EventRegistrationToken navigationToken{};
+
+    HRESULT installSurfaceCalls() {
+        using namespace Microsoft::WRL;
+        surfaceCalls = Make<SurfaceDispatch>();
+        auto guard = Callback<ICoreWebView2NavigationStartingEventHandler>(
+            [](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+                LPWSTR url = nullptr;
+                const bool local = SUCCEEDED(args->get_Uri(&url)) && url &&
+                                   std::wstring_view(url) == kControlShellUrl;
+                CoTaskMemFree(url);
+                return local ? S_OK : args->put_Cancel(TRUE);
+            });
+        if (!surfaceCalls || !guard) return E_OUTOFMEMORY;
+        HRESULT hr = webview->add_NavigationStarting(guard.Get(), &navigationToken);
+        if (FAILED(hr)) return hr;
+        VARIANT automation{};
+        automation.vt = VT_DISPATCH;
+        automation.pdispVal = surfaceCalls.Get();
+        return webview->AddHostObjectToScript(kSurfaceHostName, &automation);
+    }
+    void closeShell() {
+        if (surfaceCalls) {
+            surfaceCalls->disconnect();
+            webview->RemoveHostObjectFromScript(kSurfaceHostName);
+            webview->remove_NavigationStarting(navigationToken);
+            surfaceCalls.Reset();
+        }
+        if (controller) controller->Close();
+        controller.Reset();
+        webview.Reset();
+        env.Reset();
+    }
 };
 
 void parseHexRgb(std::string_view bg, u8& outR, u8& outG, u8& outB) {
@@ -1328,12 +1369,7 @@ LRESULT CALLBACK sceneControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 if (sp) destroyNativeSurfaceHandles(*sp);
             }
             st->surfaces.clear();
-            if (st->controller) {
-                st->controller->Close();
-                st->controller.Reset();
-                st->webview.Reset();
-                st->env.Reset();
-            }
+            st->closeShell();
         }
         DestroyWindow(hwnd);
         PostQuitMessage(0);
@@ -1378,8 +1414,7 @@ bool SceneControlHost::hasReadySceneControlProgram(const SceneStore& scene) {
         }
         for (const auto& [rid, rec] : env.records) {
             (void)rid;
-            bool any = false;
-            if (recordIsReadySceneControl(rec, any)) return true;
+            if (recordIsReadySceneControl(rec)) return true;
         }
     }
     return false;
@@ -1390,9 +1425,7 @@ bool SceneControlHost::hasAnySceneControlProgram(const SceneStore& scene) {
         (void)ownerGuid;
         for (const auto& [rid, rec] : env.records) {
             (void)rid;
-            bool any = false;
-            recordIsReadySceneControl(rec, any);
-            if (any) return true;
+            if (isSceneControl(rec)) return true;
         }
     }
     return false;
@@ -1778,7 +1811,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
         if (!wv) return;
         wv->AddWebResourceRequestedFilter(L"https://frame-assets.local/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
         EventRegistrationToken tok{};
-        auto* handler = new WebResourceHandler([this, &st](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
+        auto handler = Microsoft::WRL::Callback<ICoreWebView2WebResourceRequestedEventHandler>([this, &st](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
             Microsoft::WRL::ComPtr<ICoreWebView2WebResourceRequest> req;
             if (FAILED(args->get_Request(&req)) || !req || !st.env) return S_OK;
             LPWSTR uriW = nullptr;
@@ -1900,15 +1933,14 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
             }
             return S_OK;
         });
-        wv->add_WebResourceRequested(handler, &tok);
-        handler->Release();
+        wv->add_WebResourceRequested(handler.Get(), &tok);
     };
 
     auto attachNewWindowHandler = std::make_shared<std::function<void(ICoreWebView2*)>>();
     *attachNewWindowHandler = [this, hInst, &st, &readMetricsSnapshot, &applyDarkChrome, attachNewWindowHandler, attachAssetsHandler](ICoreWebView2* wv) {
         if (!wv) return;
         EventRegistrationToken nwTok{};
-        auto* nwHandler = new NewWindowRequestedHandler(
+        auto nwHandler = Microsoft::WRL::Callback<ICoreWebView2NewWindowRequestedEventHandler>(
             [this, hInst, &st, &readMetricsSnapshot, &applyDarkChrome, attachNewWindowHandler, attachAssetsHandler](
                 ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
                 if (!args || !st.env) return S_OK;
@@ -1990,7 +2022,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                 args->put_Handled(TRUE);
 
                 Microsoft::WRL::ComPtr<ICoreWebView2NewWindowRequestedEventArgs> argsRef(args);
-                auto* childCtrlHandler = new ControllerCompletedHandler(
+                auto childCtrlHandler = Microsoft::WRL::Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
                     [this, &st, sid, childHwnd, argsRef, deferral, attachNewWindowHandler, attachAssetsHandler](
                         HRESULT chr, ICoreWebView2Controller* ctrl) -> HRESULT {
                         auto it = st.surfaces.find(sid);
@@ -2038,15 +2070,13 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                         if (surf->mode == "overlay" && st.repositionOverlays) st.repositionOverlays();
                         return S_OK;
                     });
-                st.env->CreateCoreWebView2Controller(childHwnd, childCtrlHandler);
-                childCtrlHandler->Release();
+                st.env->CreateCoreWebView2Controller(childHwnd, childCtrlHandler.Get());
                 return S_OK;
             });
-        wv->add_NewWindowRequested(nwHandler, &nwTok);
-        nwHandler->Release();
+        wv->add_NewWindowRequested(nwHandler.Get(), &nwTok);
     };
 
-    auto* envHandler = new EnvCompletedHandler([this, hwnd, shellDir, &st, &readMetricsSnapshot, &pushHostMetricsToWeb, attachNewWindowHandler, attachAssetsHandler](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
+    auto envHandler = Microsoft::WRL::Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>([this, hwnd, shellDir, &st, &readMetricsSnapshot, &pushHostMetricsToWeb, attachNewWindowHandler, attachAssetsHandler](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
         if (FAILED(hr) || !env) {
             std::lock_guard<std::mutex> lk(stateMutex_);
             char buf[96];
@@ -2056,7 +2086,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
             return S_OK;
         }
         st.env = env;
-        auto* ctrlHandler = new ControllerCompletedHandler([this, hwnd, shellDir, &st, &readMetricsSnapshot, &pushHostMetricsToWeb, attachNewWindowHandler, attachAssetsHandler](HRESULT chr, ICoreWebView2Controller* ctrl) -> HRESULT {
+        auto ctrlHandler = Microsoft::WRL::Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>([this, hwnd, shellDir, &st, &readMetricsSnapshot, &pushHostMetricsToWeb, attachNewWindowHandler, attachAssetsHandler](HRESULT chr, ICoreWebView2Controller* ctrl) -> HRESULT {
             if (FAILED(chr) || !ctrl) {
                 std::lock_guard<std::mutex> lk(stateMutex_);
                 char buf[96];
@@ -2101,7 +2131,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                 if (!usedVirtualHost) {
                     st.webview->AddWebResourceRequestedFilter(L"https://frame-control.local/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
                     EventRegistrationToken resTok{};
-                    auto* resHandler = new WebResourceHandler([&st](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
+                    auto resHandler = Microsoft::WRL::Callback<ICoreWebView2WebResourceRequestedEventHandler>([&st](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
                         Microsoft::WRL::ComPtr<ICoreWebView2WebResourceRequest> req;
                         if (FAILED(args->get_Request(&req)) || !req) return S_OK;
                         LPWSTR uriW = nullptr;
@@ -2136,15 +2166,14 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                         }
                         return S_OK;
                     });
-                    st.webview->add_WebResourceRequested(resHandler, &resTok);
-                    resHandler->Release();
+                    st.webview->add_WebResourceRequested(resHandler.Get(), &resTok);
                 }
 
                 if (*attachNewWindowHandler) (*attachNewWindowHandler)(st.webview.Get());
                 attachAssetsHandler(st.webview.Get());
 
                 EventRegistrationToken msgTok{};
-                auto* msgHandler = new WebMessageHandler([this, hwnd, &st, &readMetricsSnapshot, &pushHostMetricsToWeb](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                auto msgHandler = Microsoft::WRL::Callback<ICoreWebView2WebMessageReceivedEventHandler>([this, hwnd, &st, &readMetricsSnapshot, &pushHostMetricsToWeb](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
                     LPWSTR rawW = nullptr;
                     if (FAILED(args->TryGetWebMessageAsString(&rawW)) || !rawW) {
                         if (FAILED(args->get_WebMessageAsJson(&rawW)) || !rawW) return S_OK;
@@ -2331,20 +2360,21 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                     }
                     return S_OK;
                 });
-                st.webview->add_WebMessageReceived(msgHandler, &msgTok);
-                msgHandler->Release();
+                st.webview->add_WebMessageReceived(msgHandler.Get(), &msgTok);
 
-                st.webview->Navigate(L"https://frame-control.local/index.html");
+                if (FAILED(st.installSurfaceCalls()) || FAILED(st.webview->Navigate(kControlShellUrl))) {
+                    std::lock_guard<std::mutex> lock(stateMutex_);
+                    lastError_ = "Could not initialize the Scene Control surface API";
+                    initFailed_.store(true, std::memory_order_release);
+                }
             }
             return S_OK;
         });
-        env->CreateCoreWebView2Controller(hwnd, ctrlHandler);
-        ctrlHandler->Release();
+        env->CreateCoreWebView2Controller(hwnd, ctrlHandler.Get());
         return S_OK;
     });
 
-    const HRESULT envHr = CreateCoreWebView2EnvironmentWithOptions(nullptr, userDataDir.c_str(), nullptr, envHandler);
-    envHandler->Release();
+    const HRESULT envHr = CreateCoreWebView2EnvironmentWithOptions(nullptr, userDataDir.c_str(), nullptr, envHandler.Get());
     if (FAILED(envHr)) {
         {
             std::lock_guard<std::mutex> lk(stateMutex_);
@@ -2366,12 +2396,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
         if (sp) destroyNativeSurfaceHandles(*sp);
     }
     st.surfaces.clear();
-    if (st.controller) {
-        st.controller->Close();
-        st.controller.Reset();
-    }
-    st.webview.Reset();
-    st.env.Reset();
+    st.closeShell();
     if (lease != INVALID_HANDLE_VALUE) CloseHandle(lease);
     hwnd_.store(nullptr, std::memory_order_release);
     ownerHwnd_.store(nullptr, std::memory_order_release);
@@ -2392,8 +2417,23 @@ void SceneControlHost::syncDocument(const SceneStore& scene,
     // HASH and avoid a nested command while the caller owns the command bus.
     auto envelope = [](const AuthorEnvelope* env) {
         std::string json;
-        if (env && editor::author::appendFrameValueJson(editor::author::authorEnvelopeValue(*env), json, true))
-            return json;
+        if (env) {
+            auto value = editor::author::authorEnvelopeValue(*env);
+            // Only the WebView2 message carries these errors. HASH and author records stay untouched.
+            if (auto* records = value.findKeyMut("records")) {
+                for (auto& record : records->arrayVal) {
+                    const auto* payload = record.findKey("payload");
+                    const auto* format = payload ? payload->findKey("format") : nullptr;
+                    if (!format || format->strVal != "frame.scene-control") continue;
+                    const auto* data = payload->findKey("data");
+                    std::string error;
+                    if (data && editor::scene_control::validateSceneControlDescriptor(*data, error) !=
+                                editor::scene_control::ControlStatus::Ok)
+                        record.set("controlDescriptorError", FrameValue::makeString(error));
+                }
+            }
+            if (editor::author::appendFrameValueJson(value, json, true)) return json;
+        }
         return std::string{R"({"version":1,"revision":0,"records":[]})"};
     };
 
@@ -2634,15 +2674,18 @@ editor::CommandResult SceneControlHost::requestCommand(std::string_view op, cons
                 using T = std::decay_t<decltype(v)>;
                 if constexpr (std::is_same_v<T, editor::CommandValue>) {
                     return editor::author::appendFrameValueJson(v.get(), request, true);
-                } else if constexpr (std::is_same_v<T, std::monostate>) request += "null";
-                else if constexpr (std::is_same_v<T, std::string>) request += jsonEscape(v);
-                else if constexpr (std::is_arithmetic_v<T>) {
+                } else if constexpr (std::is_same_v<T, std::monostate>) {
+                    request += "null";
+                    return true;
+                } else if constexpr (std::is_same_v<T, std::string>) {
+                    request += jsonEscape(v);
+                    return true;
+                } else if constexpr (std::is_arithmetic_v<T>) {
                     if (!std::isfinite(static_cast<double>(v))) return false;
                     hash::FrameValue scalar;
                     editor::reply::assign(scalar, v);
                     return editor::author::appendFrameValueJson(scalar, request, true);
                 } else return false;
-                return true;
             }, value);
             if (!valid) return {false, "Invalid Scene Control argument: " + key, {}, "INVALID_ARGUMENT"};
         }
@@ -2663,10 +2706,7 @@ editor::CommandResult SceneControlHost::requestRuntime(const std::string& op, co
         std::lock_guard<std::mutex> lk(replyMutex_);
         pendingReplies_.try_emplace(id);
     }
-    if (op == "diagEval")
-        enqueueToWeb("{\"type\":\"diagEval\",\"id\":" + jsonEscape(id) + ",\"expr\":" + jsonEscape(argsJson) + "}");
-    else
-        enqueueToWeb("{\"type\":\"programCommand\",\"id\":" + jsonEscape(id) + ",\"op\":" + jsonEscape(op) +
+    enqueueToWeb("{\"type\":\"programCommand\",\"id\":" + jsonEscape(id) + ",\"op\":" + jsonEscape(op) +
                      ",\"args\":" + (argsJson.empty() ? "{}" : argsJson) + "}");
 
     // An exported method returns a receipt before awaiting its own editor calls.
@@ -2688,28 +2728,6 @@ editor::CommandResult SceneControlHost::requestRuntime(const std::string& op, co
     std::lock_guard<std::mutex> lk(replyMutex_);
     pendingReplies_.erase(id);
     return {false, "Scene Control command timed out: " + op};
-}
-
-bool SceneControlHost::callRuntimeCommand(const std::string& op,
-                                          const std::string& argsJson,
-                                          editor::CommandBus& bus,
-                                          SceneStore& scene,
-                                          std::string& outJson,
-                                          u32 timeoutMs,
-                                          const std::function<void(const std::string& toolName)>& onToolExecuted) {
-    auto reply = requestRuntime(op, argsJson, bus, scene, timeoutMs, onToolExecuted);
-    if (reply.value) editor::ai_detail::projectCommandData(reply);
-    outJson = std::move(reply.message);
-    return reply.ok;
-}
-
-bool SceneControlHost::evalDiagnosticJson(const std::string& jsExpr,
-                                          editor::CommandBus& bus,
-                                          SceneStore& scene,
-                                          std::string& outJson,
-                                          u32 timeoutMs,
-                                          const std::function<void(const std::string& toolName)>& onToolExecuted) {
-    return callRuntimeCommand("diagEval", jsExpr, bus, scene, outJson, timeoutMs, onToolExecuted);
 }
 
 } // namespace frame::ui

@@ -53,7 +53,10 @@ std::vector<u32> edgeMates(std::span<const u32> indices, std::span<const u32> ro
                            std::span<const u8> faceValid) {
     std::vector<u32> mate(indices.size(), omitted);
     std::vector<u32> table(indices.size() + indices.size() / 3 + 1, kInvalidU32);
-    auto key = [&](u32 c) { return edgeKey(rows[indices[c]], rows[indices[nextCorner(c)]]); };
+    auto key = [&](u32 c) {
+        const u32 a = indices[c], b = indices[nextCorner(c)];
+        return rows.empty() ? edgeKey(a, b) : edgeKey(rows[a], rows[b]);
+    };
     for (u32 c = 0; c < indices.size(); ++c) {
         if (!faceValid.empty() && !faceValid[c / 3]) continue;
         const u64 k = key(c);

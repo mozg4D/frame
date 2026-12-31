@@ -57,15 +57,20 @@ struct PixelRect {
     }
 };
 
+// Leave room for the three controls, a name and a complete tag.
+inline f32 browserIndent(f32 width, u32 depth) {
+    return std::min(f32(depth)*14,std::max(0.f,width-48-56-17));
+}
 struct BrowserColumns {
     f32 nameWidth, tagWidth, namePan, tagPan, nameNeed, indent;
+    f32 firstTag(f32 width) const { return width-32-tagWidth+tagPan+1; }
 };
 
 // Values are in logical pixels. Tags remain right-aligned until explicitly
 // panned. The first and last visible chip may be clipped independently.
 inline BrowserColumns browserColumns(f32 width, u32 depth, f32 nameNeed, u32 tags,
                                      f32 namePan=0, f32 tagPan=-1.e30f) {
-    const f32 indent=f32(std::min(depth,8u))*14;
+    const f32 indent=browserIndent(width,depth);
     const f32 space=std::max(0.f,width-indent-48);
     const f32 tagNeed=f32(tags)*17;
     const f32 tagWidth=std::max(0.f,std::min(tagNeed,space-std::min(nameNeed,std::max(56.f,space*.4f))));

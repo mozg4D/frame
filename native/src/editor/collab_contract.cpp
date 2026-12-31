@@ -1,7 +1,7 @@
 #include "editor/collab_contract.hpp"
 
 #include "core/text_encoding.hpp"
-#include "editor/material_edit.hpp"
+#include "core/sha256.hpp"
 #include "scene/documentation.hpp"
 
 #include <algorithm>
@@ -652,7 +652,7 @@ Status CollabStore::beginRun(const DocumentStamp& curDoc,
         return Status::InvalidArgument;
     }
 
-    const std::string sig = material::sha256Hex(canonicalKeyBytes.data(), canonicalKeyBytes.size());
+    const std::string sig = sha256Hex(canonicalKeyBytes.data(), canonicalKeyBytes.size());
     const std::string reqKey(requestId);
     if (auto rit = sit->second.requests.find(reqKey); rit != sit->second.requests.end()) {
         if (rit->second.signature != sig) {

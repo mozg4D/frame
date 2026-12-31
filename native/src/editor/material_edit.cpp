@@ -1,4 +1,5 @@
 #include "editor/material_edit.hpp"
+#include "core/sha256.hpp"
 #include "editor/component_selection.hpp"
 #include "editor/fields_contract.hpp"
 
@@ -13,8 +14,6 @@
 namespace frame::editor::material {
 
 namespace {
-
-constexpr u32 kMaxBatchItems = 1u << 22;
 
 size_t utf8SpaceLen(std::string_view s, size_t i) noexcept {
     const unsigned char c = static_cast<unsigned char>(s[i]);
@@ -57,105 +56,7 @@ std::string toLowerAscii(std::string_view s) {
     return out;
 }
 
-void writeU32Le(std::vector<u8>& out, u32 v) {
-    out.push_back(static_cast<u8>(v & 0xffu));
-    out.push_back(static_cast<u8>((v >> 8u) & 0xffu));
-    out.push_back(static_cast<u8>((v >> 16u) & 0xffu));
-    out.push_back(static_cast<u8>((v >> 24u) & 0xffu));
-}
-
-bool readU32Le(std::span<const u8> in, size_t& off, u32& out) noexcept {
-    if (in.size() - off < 4u) return false;
-    out = static_cast<u32>(in[off]) |
-          (static_cast<u32>(in[off + 1u]) << 8u) |
-          (static_cast<u32>(in[off + 2u]) << 16u) |
-          (static_cast<u32>(in[off + 3u]) << 24u);
-    off += 4u;
-    return true;
-}
-
-void writeStr(std::vector<u8>& out, std::string_view s) {
-    writeU32Le(out, static_cast<u32>(s.size()));
-    out.insert(out.end(), reinterpret_cast<const u8*>(s.data()), reinterpret_cast<const u8*>(s.data()) + s.size());
-}
-
-bool readStr(std::span<const u8> in, size_t& off, std::string& out) {
-    u32 len = 0;
-    if (!readU32Le(in, off, len) || len > in.size() - off) return false;
-    out.assign(reinterpret_cast<const char*>(in.data() + off), len);
-    off += len;
-    return true;
-}
-
 } // namespace
-
-std::string sha256Hex(const u8* data, size_t len) {
-    static constexpr u32 kK[64] = {
-        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
-        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
-        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
-        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
-        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
-        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
-        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
-        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
-    };
-    u32 h[8] = {
-        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
-        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
-    };
-    auto rotr = [](u32 x, u32 n) noexcept { return (x >> n) | (x << (32u - n)); };
-    auto processBlock = [&](const u8 blk[64]) noexcept {
-        u32 w[64];
-        for (u32 i = 0; i < 16u; ++i) {
-            w[i] = (static_cast<u32>(blk[i * 4u + 0u]) << 24u) |
-                   (static_cast<u32>(blk[i * 4u + 1u]) << 16u) |
-                   (static_cast<u32>(blk[i * 4u + 2u]) << 8u) |
-                   static_cast<u32>(blk[i * 4u + 3u]);
-        }
-        for (u32 i = 16u; i < 64u; ++i) {
-            const u32 s0 = rotr(w[i - 15u], 7u) ^ rotr(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
-            const u32 s1 = rotr(w[i - 2u], 17u) ^ rotr(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
-            w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
-        }
-        u32 a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
-        for (u32 i = 0; i < 64u; ++i) {
-            const u32 S1 = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u);
-            const u32 ch = (e & f) ^ ((~e) & g);
-            const u32 t1 = hh + S1 + ch + kK[i] + w[i];
-            const u32 S0 = rotr(a, 2u) ^ rotr(a, 13u) ^ rotr(a, 22u);
-            const u32 maj = (a & b) ^ (a & c) ^ (b & c);
-            const u32 t2 = S0 + maj;
-            hh = g; g = f; f = e; e = d + t1;
-            d = c; c = b; b = a; a = t1 + t2;
-        }
-        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
-        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
-    };
-    size_t pos = 0;
-    while (pos + 64u <= len) {
-        processBlock(data + pos);
-        pos += 64u;
-    }
-    u8 tail[128]{};
-    const size_t rem = len - pos;
-    if (rem > 0u && data) std::memcpy(tail, data + pos, rem);
-    tail[rem] = 0x80u;
-    const size_t totalBlocks = (rem < 56u) ? 1u : 2u;
-    const u64 bitLen = static_cast<u64>(len) * 8ull;
-    const size_t lenOff = totalBlocks * 64u - 8u;
-    for (u32 i = 0; i < 8u; ++i) tail[lenOff + i] = static_cast<u8>((bitLen >> (56u - i * 8u)) & 0xffu);
-    processBlock(tail);
-    if (totalBlocks == 2u) processBlock(tail + 64u);
-    char hex[64];
-    static constexpr char kHex[] = "0123456789abcdef";
-    for (u32 i = 0; i < 8u; ++i) {
-        for (u32 j = 0; j < 8u; ++j) {
-            hex[i * 8u + j] = kHex[(h[i] >> (28u - j * 4u)) & 0xfu];
-        }
-    }
-    return std::string(hex, 64u);
-}
 
 NumericOptions numericOptions(std::string_view key) noexcept {
     NumericOptions opt{};
@@ -801,64 +702,6 @@ Status buildAppearanceReport(u32 meshCornerCount,
         out.materials.push_back(std::move(tr));
     }
     return Status::Ok;
-}
-
-bool encodeMaterialBatch(const MaterialBatchRecord& rec, std::vector<u8>& outBytes) {
-    outBytes.clear();
-    if (rec.beforeCells.size() > kMaxBatchItems || rec.afterCells.size() > kMaxBatchItems ||
-        rec.beforeCellKeys.size() > kMaxBatchItems || rec.afterCellKeys.size() > kMaxBatchItems) {
-        return false;
-    }
-    // Header: "MTB\x01" + kind(u8) + flags(u8) + reserved(u16) + targetGuid(16B)
-    outBytes.push_back('M'); outBytes.push_back('T'); outBytes.push_back('B'); outBytes.push_back(1u);
-    outBytes.push_back(static_cast<u8>(rec.kind));
-    outBytes.push_back(static_cast<u8>((rec.hadBefore ? 1u : 0u) | (rec.hasAfter ? 2u : 0u)));
-    outBytes.push_back(0u); outBytes.push_back(0u);
-    u8 guidWire[16]{};
-    rec.targetGuid.toWireBytes(guidWire);
-    outBytes.insert(outBytes.end(), guidWire, guidWire + 16u);
-    writeStr(outBytes, rec.beforeName);
-    writeStr(outBytes, rec.afterName);
-    writeU32Le(outBytes, static_cast<u32>(rec.beforeCells.size()));
-    for (u32 c : rec.beforeCells) writeU32Le(outBytes, c);
-    writeU32Le(outBytes, static_cast<u32>(rec.afterCells.size()));
-    for (u32 c : rec.afterCells) writeU32Le(outBytes, c);
-    writeU32Le(outBytes, static_cast<u32>(rec.beforeCellKeys.size()));
-    for (const auto& k : rec.beforeCellKeys) writeStr(outBytes, k);
-    writeU32Le(outBytes, static_cast<u32>(rec.afterCellKeys.size()));
-    for (const auto& k : rec.afterCellKeys) writeStr(outBytes, k);
-    return true;
-}
-
-bool decodeMaterialBatch(std::span<const u8> bytes, MaterialBatchRecord& outRec) {
-    outRec = {};
-    if (bytes.size() < 24u) return false;
-    if (bytes[0] != 'M' || bytes[1] != 'T' || bytes[2] != 'B' || bytes[3] != 1u) return false;
-    const u8 kindByte = bytes[4];
-    if (kindByte != static_cast<u8>(BatchKind::Rename) && kindByte != static_cast<u8>(BatchKind::Surface)) {
-        return false;
-    }
-    outRec.kind = static_cast<BatchKind>(kindByte);
-    outRec.hadBefore = (bytes[5] & 1u) != 0u;
-    outRec.hasAfter  = (bytes[5] & 2u) != 0u;
-    outRec.targetGuid = Guid128::fromWireBytes(bytes.data() + 8u);
-    size_t off = 24u;
-    if (!readStr(bytes, off, outRec.beforeName)) return false;
-    if (!readStr(bytes, off, outRec.afterName)) return false;
-    u32 nBefore = 0, nAfter = 0, nBeforeK = 0, nAfterK = 0;
-    if (!readU32Le(bytes, off, nBefore) || nBefore > kMaxBatchItems || (bytes.size() - off) / 4u < nBefore) return false;
-    outRec.beforeCells.resize(nBefore);
-    for (u32 i = 0; i < nBefore; ++i) readU32Le(bytes, off, outRec.beforeCells[i]);
-    if (!readU32Le(bytes, off, nAfter) || nAfter > kMaxBatchItems || (bytes.size() - off) / 4u < nAfter) return false;
-    outRec.afterCells.resize(nAfter);
-    for (u32 i = 0; i < nAfter; ++i) readU32Le(bytes, off, outRec.afterCells[i]);
-    if (!readU32Le(bytes, off, nBeforeK) || nBeforeK > kMaxBatchItems || (bytes.size() - off) / 4u < nBeforeK) return false;
-    outRec.beforeCellKeys.resize(nBeforeK);
-    for (u32 i = 0; i < nBeforeK; ++i) if (!readStr(bytes, off, outRec.beforeCellKeys[i])) return false;
-    if (!readU32Le(bytes, off, nAfterK) || nAfterK > kMaxBatchItems || (bytes.size() - off) / 4u < nAfterK) return false;
-    outRec.afterCellKeys.resize(nAfterK);
-    for (u32 i = 0; i < nAfterK; ++i) if (!readStr(bytes, off, outRec.afterCellKeys[i])) return false;
-    return off == bytes.size();
 }
 
 } // namespace frame::editor::material

@@ -8,6 +8,7 @@ import hashlib
 from pathlib import Path
 import re
 import sys
+from tempfile import NamedTemporaryFile
 
 root = Path(__file__).resolve().parents[2]
 module = Path(sys.argv[1]).read_bytes()
@@ -67,12 +68,37 @@ updated, count = re.subn(r"const viewShadingNames=.*?; // generated", lambda _:
 if count != 1:
     raise SystemExit("Expected one view shading table")
 
+views = (editor / "view_state.hpp").read_text(encoding="utf-8")
+defaults = re.search(r"kDefaultShading\{([^{}]+)\}", views)[1]
+for name, value in (("defaultViewShadings", [shading[int(n)] for n in re.findall(r"(\d+)u", defaults)]),
+                    ("FLOATING_ORIGIN_REBASE_RADIUS", float(re.search(r"kRebaseRadiusMm = ([\d.]+);", views)[1]))):
+    updated, count = re.subn(rf"const {name}=.*?; // generated",
+                              lambda _: f"const {name}={js(value)}; // generated", updated)
+    if count != 1:
+        raise SystemExit(f"Expected one {name} declaration")
+
 mask = re.search(r"enum class Admission : uint32_t \{([^{}]+)\}", header)[1]
 bits = {k: int(v) for k, v in re.findall(r"(\w+) = (\d+)", mask)}
 updated, count = re.subn(r"const Admission=.*?; // generated", lambda _:
     "const Admission=" + js(bits) + "; // generated", updated)
 if count != 1 or not bits:
     raise SystemExit("Expected one command admission mask")
+
+def host_enum(name, path, pattern):
+    global updated
+    block = path.read_text(encoding="utf-8").split("enum " + name, 1)[1].split("};", 1)[0]
+    label = name.split()[-1]
+    items = {k: 1 << int(v) if label == "HostMeshMetaFlags" else int(v)
+             for k, v in re.findall(pattern, block)}
+    updated, n = re.subn(r"const " + label + r"=.*?; // generated", lambda _:
+                         "const " + label + "=" + js(items) + "; // generated", updated)
+    if n != 1 or not items:
+        raise SystemExit("Missing host enum " + label)
+
+
+host_enum("class HostNotice", editor / "host_effects.hpp", r"(\w+)\s*=\s*(\d+)u")
+host_enum("class HostAccess", editor / "host_effects.hpp", r"(\w+)\s*=\s*(\d+)u")
+host_enum("HostMeshMetaFlags", editor.parent / "scene" / "scene_store.hpp", r"kHostMesh(\w+)\s*=\s*1u << (\d+)")
 
 # Share immutable subtrees across descriptors, including vector and panel
 # definitions. listTools returns a detached copy to each caller.
@@ -133,7 +159,7 @@ for key, uses in shapes.items():
         shared[key] = alias
 lines.append("        return {")
 for i, (op, name, options, description, raw) in enumerate(rows, start=1):
-    if not name.isascii() or len(name) > 64 or int(numbers[op]) != i:
+    if not name.isascii() or int(numbers[op]) != i:
         raise SystemExit(f"Unexpected operation ordinal for {name}")
     flags = options.split(" | ")
     details = {}
@@ -147,44 +173,18 @@ for i, (op, name, options, description, raw) in enumerate(rows, start=1):
     lines.append(f"          {js(name)}:[{i},{js(description)},{emit(raw)},"
                  f"{js('ReadOnly' in flags)}{suffix}],")
 lines.extend(["        };", "      })(); // generated"])
-updated, count = re.subn(r"const commandCatalog=.*?; // generated", lambda _: "\n".join(lines), updated, flags=re.S)
+updated, count = re.subn(r"const commandCatalog=.*?;(?: // generated)+", lambda _: "\n".join(lines), updated, flags=re.S)
 if count != 1:
     raise SystemExit("Expected one embedded command catalogue")
 
-literal = re.findall(r"batchLiteralPath\[\]\s*=\s*\{([^{}]+)\};", header)
-if len(literal) != 1:
-    raise SystemExit("Expected one literal batch argument path")
-path = json.loads("[" + literal[0] + "]")
-if not path or not all(isinstance(segment, str) for segment in path):
-    raise SystemExit("Invalid literal batch argument path")
-updated, count = re.subn(r"const batchLiteralPath=.*?; // generated", lambda _:
-    "const batchLiteralPath=" + json.dumps(path, separators=(",", ":")) + "; // generated", updated)
-if count != 1:
-    raise SystemExit("Expected one embedded literal batch argument path")
-
-# The module loader and the self-contained editor read the same borrowed views.
-# Keep each worker helper in its own script or factory, including offline players.
-loader = (root / "native/wasm/frame_wasm_loader.mjs").read_text(encoding="utf-8")
-for name in ("readFrameGltoImages", "createFrameMeshPackets", "readFrameParsedMesh", "readFrameBooleanResult", "readFrameHardware", "readFramePresets",
-             "readFrameFieldOptions", "readSplineCellReport", "createFramePrimitives", "readFrameUvStats", "createFrameFastPatch"):
-    code = re.findall(r"^function " + name + r"\(.*?^\}$", loader, re.M | re.S)
-    if len(code) != 1:
-        raise SystemExit(f"Expected one module reader for {name}")
-    marker = rf"^([ ]*)// generated {name}\n[\s\S]*?^\1// end {name}$"
-
-    def inline(match):
-        indent = match[1]
-        block = [f"// generated {name}", *code[0].splitlines(), f"// end {name}"]
-        return "\n".join(indent + line if line else "" for line in block)
-
-    updated, count = re.subn(marker, inline, updated, flags=re.M)
-    if count != 1:
-        raise SystemExit(f"Expected one embedded reader for {name}")
-
-out = root / "wasm/frame-core.wasm"
-out.parent.mkdir(exist_ok=True)
-if not out.exists() or out.read_bytes() != module:
-    out.write_bytes(module)
 if html != updated:
-    shell.write_text(updated, encoding="utf-8", newline="\n")
-print(f"[OK] {out.name} sha256-{digest}")
+    with NamedTemporaryFile(dir=root, delete=False) as staging:
+        staged = Path(staging.name)
+        staging.write(updated.encode("utf-8"))
+    try:
+        if shell.read_text(encoding="utf-8") != html:
+            raise SystemExit("index.html changed during packaging. Rerun deploy_wasm.py.")
+        staged.replace(shell)
+    finally:
+        staged.unlink(missing_ok=True)
+print(f"[OK] Embedded {len(module)} WASM bytes in index.html sha256-{digest}")

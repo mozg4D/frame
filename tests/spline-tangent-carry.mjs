@@ -120,7 +120,7 @@ function bench(api,label) {
 
 const core=await loadActualBrowserFrameWasmCore();
 controls(core);
-controls(await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm',import.meta.url))));
+controls(await loadFrameWasm());
 if (process.argv.includes('--bench')) {
   const base='3ecd7abf7c57a7b9bfc8384f3e93ca443b079123';
   const old=execFileSync('git',['show',base+':index.html'],{encoding:'utf8',maxBuffer:16*1024*1024});

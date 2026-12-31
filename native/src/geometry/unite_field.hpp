@@ -162,14 +162,17 @@ struct Grid {
         }
     }
 
-    void packForGPU(std::vector<int32_t>& out) const {
+    bool packForGPU(std::vector<int32_t>& out) const {
         const size_t tileCount = static_cast<size_t>(tiles[0]) * static_cast<size_t>(tiles[1]) * static_cast<size_t>(tiles[2]);
         size_t brickCount = 0;
         for (size_t k = 0; k < tileCount; ++k) {
             const int m = map[k];
             if (m >= 32768 || (m != -full && m != full)) ++brickCount;
         }
-        out.resize(4 + tileCount + brickCount * 256);
+        const U64 words = 4 + U64(tileCount) + U64(brickCount) * 256;
+        ExpansionBudget budget{ExpansionBudget::remainingBytes()};
+        if (words > UINT32_MAX || !budget.reserve(out, words)) return false;
+        out.resize(static_cast<size_t>(words));
         out[0] = tiles[0]; out[1] = tiles[1]; out[2] = tiles[2];
         out[3] = static_cast<int32_t>(tileCount);
         int32_t nextBrick = 0;
@@ -199,6 +202,7 @@ struct Grid {
                 std::fill_n(out.data() + dst, 256, word);
             }
         }
+        return true;
     }
 
     size_t bytes() const { return map.size() * sizeof(int) + bricks.size() * (sizeof(Brick) + sizeof(void*)); }

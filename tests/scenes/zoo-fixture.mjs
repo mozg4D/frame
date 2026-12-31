@@ -6,7 +6,7 @@ import {dirname, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {crc32, deflateSync, gunzipSync} from 'node:zlib';
 import {H} from '../hash-codec-fixture.mjs';
-import {extractBetween, extractScript} from '../source-extract.mjs';
+import {extractBetween, extractScript, extractStatement} from '../source-extract.mjs';
 import {loadActualBrowserFrameWasmCore} from '../wasm-browser-core.mjs';
 
 const sharedImages = {
@@ -94,13 +94,13 @@ export async function ensureZoo(kind, build, describe, {count = 10000, output, m
   const html = await readFile(new URL('../../index.html', import.meta.url), 'utf8');
   const defs = extractBetween(html, 'const approximation = ', 'const generatorTypes =');
   const codec = extractBetween(html, 'function createFrameSplineCodec(types){', '// The cubic kernel, workers and GPU pipelines are lazy');
-  const spline = Function('types', 'const boltLabels={DIN912:"DIN 912"};' + defs +
-    ';const defaults=fields=>Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,Array.isArray(v)?v[0]:v]));' +
-    codec + ';return createFrameSplineCodec(types)')(types);
+  const frameWasm = await loadActualBrowserFrameWasmCore();
+  const spline = Function('types', 'globalThis', 'const boltLabels={DIN912:"DIN 912"};' + defs +
+    ';' + extractStatement(html, 'const defaults = (type,') + codec + ';return createFrameSplineCodec(types)')(types, {frameWasm});
   let kernel;
   if (kind === 'engineering') {
     kernel = Function('return (' + extractScript(html, 'frame-spline-kernel') + ')')()();
-    kernel.attachWasm(await loadActualBrowserFrameWasmCore());
+    kernel.attachWasm(frameWasm);
   }
   const {objects, materials, textures, tags, metadata} = build({count, K: kernel});
   const {K, T} = H, records = [];

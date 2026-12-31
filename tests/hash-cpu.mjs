@@ -143,8 +143,8 @@ async function hashSaveStreamingChecks(){
  check('Streaming preserves exact native record order and bytes',digest(Buffer.from(await new Blob(chunks).arrayBuffer()))===digest(bytes));
  check('Blob and stream both pass K.all through the shared writer',core.diagnostics().stats.hashOwnerBlocks===start+2);
  const after=core.diagnostics().stats;
- check('Both saves encode 4000 labels, version, owners and camera through bounded metadata batches',
-   after.hashRecordsEncoded-counters.hashRecordsEncoded===8006&&after.hashRecordBatches-counters.hashRecordBatches===16);
+ check('Each save splits 4000 labels, version, owners and camera only at large and GPU payloads',
+   after.hashRecordsEncoded-counters.hashRecordsEncoded===8006&&after.hashRecordBatches-counters.hashRecordBatches===4);
  for(const badType of [false,true]){
    const invalid=harness(),map=invalid.context.scene.records;
    if(badType)map.set(H.K.version,{...version,type:H.T.bytes});
@@ -155,7 +155,7 @@ async function hashSaveStreamingChecks(){
    check((badType?'Mistyped version':'Missing owner list')+' aborts before stream output or GPU reads',
      !writes&&aborts===1&&invalid.stats().unlocks===1&&!invalid.stats().readbacks);
  }
- const fileIndex=Function('FrameHash','frameUTF8',extractFunction(html,'createFrameFileIndex')+';return createFrameFileIndex;')(H,new TextEncoder());
+ const fileIndex=Function('FrameHash',extractFunction(html,'createFrameFileIndex')+';return createFrameFileIndex;')(H);
  const indexed=harness(),written=fileIndex(),chunksWithIndex=[],owner=id(51),long='\uFEFF'+'Ω'.repeat(240);
  const fields=[
    version,
@@ -263,11 +263,18 @@ export async function hashBestEffortChecks(){
  const types=new Map([['known_type',known]]),tagDefinitions={known_tag:{plugin:'known',fields:{Count:1}}},definitions={known_type:['Known','',known.manifest.objects[0].fields],extrude:['Extrude','',{}]};
  const FramePlugins=runtimeFunction('types','tagDefinitions',[line('  function owner(n)'),line('  function referenceField('),line('  function remapAuthoring(')].join('\n')+';return {owner,referenceField,remapAuthoring,prepareAuthoring:async()=>{}};')(types,tagDefinitions);
  const FramePluginTags={params:(s,p)=>{for(const [k,v]of Object.entries(p))if(!Object.hasOwn(s.fields,k)||typeof v!==typeof s.fields[k])throw Error('Invalid plugin tag parameter');return {...s.fields,...p};}},FramePluginRecords={restore:structuredClone,native:structuredClone};
- const validate=runtimeFunction('FramePlugins','definitions','tagDefinitions','FramePluginTags',line('function frameValidateAuthoring(')+';return frameValidateAuthoring;')(FramePlugins,definitions,tagDefinitions,FramePluginTags);
+ const validate=runtimeFunction('FramePlugins','definitions','tagDefinitions','FramePluginTags',line('const stockCarAsset=')+';'+line('function frameValidateAuthoring(')+';return frameValidateAuthoring;')(FramePlugins,definitions,tagDefinitions,FramePluginTags);
  const channels=new Map(),restore=runtimeFunction('FramePlugins','definitions','tagDefinitions','FramePluginTags','FramePluginRecords','defaults','frameRestoreChannels','frameCreaseAngleKey','frameDefaultCreaseAngle',line('function frameRestoreAuthoring(')+';return frameRestoreAuthoring;')(FramePlugins,definitions,tagDefinitions,FramePluginTags,FramePluginRecords,f=>Object.fromEntries(Object.entries(f).map(([k,v])=>[k,Array.isArray(v)?v[0]:v])),(rows,owners)=>{for(const owner of owners)channels.delete(owner);for(const [id,p,t]of rows){if(!channels.has(id))channels.set(id,new Map());channels.get(id).set(p,t);}},'crease angle',44);
  const author=runtimeFunction('FramePlugins','FramePluginRecords','FrameMorph','frameCurves','framePackTrack','framePolygonCreaseType','frameCreaseAngleKey','framePolygonCreaseAngle','frameDefaultCreaseAngle',line('function frameAuthoring(')+';return frameAuthoring;')(FramePlugins,FramePluginRecords,{sceneChannels:()=>channels,serializedTags:(_n,t)=>structuredClone(t)},{},t=>t,()=>false,'crease angle',()=>44,44);
  const numeric={kind:'number',dimensions:1,base:1,keys:[[0,{v:1}],[60,{v:2}]]},vector={kind:'number',dimensions:3,base:[0,0,0],keys:[[0,{v:[0,0,0]}],[60,{v:[1,2,3]}]]},metadata={version:1,plugin:{id:'absent',type:'missing_type',params:{Owner:A,Text:B,Nested:{value:[1,true,'safe']}}},tags:[{uid:D,kind:'missing_tag',params:{Text:A}}],animation:[['param:gain',numeric],['tag:'+D+':Gain',numeric],['position',vector]]};
  try{
+ check('Car material slots preserve sparse uint32 indices and reject duplicates and non-integers',()=>{
+  const car=(x,y)=>({version:1,tags:[],animation:[],library:{type:'car',asset:'car-hatchback-2',params:{},slots:[
+   {uid:A,materialUID:B,index:x},{uid:C,materialUID:D,index:y}
+  ]}});
+  assert.deepEqual(validate(car(10000,0xffffffff)),car(10000,0xffffffff));
+  for(const bad of [10000,-1,1.5,0x100000000,'1'])assert.throws(()=>validate(car(10000,bad)),/library slot index/);
+ });
  check('Unknown well-formed plugin and tag validate without installed definitions',()=>assert.deepEqual(validate(metadata),metadata));
  for(const plugin of [null,[],{id:'../bad',type:'missing_type',params:{}},{id:'absent',type:'../bad',params:{}},{id:'absent',type:'missing_type',params:[]},{id:'absent',type:'missing_type'}])check('Malformed unknown descriptor rejects '+JSON.stringify(plugin),()=>{if(plugin===null)return assert.doesNotThrow(()=>validate({...metadata,plugin}));assert.throws(()=>validate({...metadata,plugin}),/plugin/);});
  check('Malformed known plugin fields still reject',()=>assert.throws(()=>validate({...metadata,plugin:{id:'known',type:'known_type',params:{Count:'bad'}}}),/parameters/));
@@ -424,7 +431,7 @@ async function hashDocsLifecycleChecks(){
   }
  });
  await check('API lock rejects eagerly and after settle without executing commands',async()=>{
-  for(const mode of ['eager','queued','post-settle']){let ran=0,stopped=0;const c={FrameWasmCore:frameWasm,copy:structuredClone,FrameValue,$:()=>({hidden:true}),nativeIOBusy:mode==='eager',tail:Promise.resolve(),sequence:0,tools:new Map([['animation.pause',{inputSchema:{},annotations:{readOnlyHint:false},run:()=>ran++}]]),validate:()=>{},json:x=>x,stop:()=>stopped++,fail:(code,msg)=>{throw Object.assign(Error(msg),{code});},settle:async()=>{c.nativeIOBusy=true;},window:{dispatchEvent:()=>{}},CustomEvent:class {}};c.scene={};c.FrameAuthorData=authorRuntime().FrameAuthorData;c.FrameAuthorData.installed();vm.createContext(c);vm.runInContext(fragment('let documentationWindow=null;','      async function settleDocument')+apiSource,c);const [operation,,inputSchema]=vm.runInContext("commandCatalog['animation.pause']",c);Object.assign(c.tools.get('animation.pause'),{operation,inputSchema});const pending=c.call('animation.pause');if(mode==='queued')c.nativeIOBusy=true;await assert.rejects(pending,e=>e.code==='BUSY');assert.equal(ran,0);if(mode==='eager')assert.equal(stopped,0);}
+  for(const mode of ['eager','queued','post-settle']){let ran=0,stopped=0;const c={FrameWasmCore:frameWasm,copy:structuredClone,FrameValue,$:()=>({hidden:true}),nativeIOBusy:mode==='eager',tail:Promise.resolve(),sequence:0,tools:new Map([['animation.pause',{inputSchema:{},annotations:{readOnlyHint:false},run:()=>ran++}]]),validate:()=>{},json:x=>x,haltTimeline:()=>stopped++,fail:(code,msg)=>{throw Object.assign(Error(msg),{code});},settle:async()=>{c.nativeIOBusy=true;},window:{dispatchEvent:()=>{}},CustomEvent:class {}};c.scene={};c.FrameAuthorData=authorRuntime().FrameAuthorData;c.FrameAuthorData.installed();vm.createContext(c);vm.runInContext(fragment('let documentationWindow=null;','      async function settleDocument')+apiSource,c);const [operation,,inputSchema]=vm.runInContext("commandCatalog['animation.pause']",c);Object.assign(c.tools.get('animation.pause'),{operation,inputSchema});const pending=c.call('animation.pause');if(mode==='queued')c.nativeIOBusy=true;await assert.rejects(pending,e=>e.code==='BUSY');assert.equal(ran,0);assert.equal(stopped,mode==='eager'?0:1);}
  });
  await check('Scene reset handler notifies Docs only after nodes and parents are rebuilt',async()=>{
   const source=fragment("FrameViewWindows.onWindow('frame-engine-scene',e=>{","FrameViewWindows.onWindow('frame-engine-selection'");let reset=0,serial=0;const c={copy:structuredClone,FrameValue,nodes:[{nativeHash:'obsolete'}],selected:new Set(),selectedTags:new Set(),frameChannels:new Map(),frameCurves:{ranges:new Map(),timeSeen:new Map()},FrameProjectFile:{reset:()=>{}},FramePlugins:{hooks:()=>[]},FrameMorph:{closePose:()=>{}},FramePluginRecords:{collect:()=>{}},frameChangedMaterials:new Set(),frameShareBoundMaterials:()=>{},frameInstallMaterialState:()=>{},frameRestoreChannels:()=>{},frameUIMaterialSlots:()=>new Map(),frameUITags:x=>x,frameRestoreAuthoring:()=>{},render:()=>{},$:()=>({}),create:(type,parent,name)=>{const n={id:++serial,type,parent,name};c.nodes.push(n);return n;},window:{addEventListener:(name,fn)=>c.handler=fn,frameDocumentation:{reset:()=>{reset++;assert.equal(c.nodes.length,2);const child=c.nodes.find(n=>n.nativeHash==='child'),parent=c.nodes.find(n=>n.nativeHash==='parent');assert.equal(child.parent,parent.id);assert.equal(parent.parent,null);}}}};
@@ -538,10 +545,10 @@ export async function exportStreamingSha256Checks() {
     const process = createScopedProcess(code => { _exitCode = code; });
     const source=readFileSync(process.argv.slice(2).find(a=>!a.startsWith('--'))||'index.html','utf8');
 const exportState=extractBetween(source,'const exportTransfers=', 'function hashPartDependencies');
-const exportBlock=extractBetween(source,'const frameExportSha256K=',"register('diagnostics.replicas'");
+const exportBlock=extractBetween(source,'async function frameExportBlobDigest(','const observeReplicaResources =');
 const setup=new Function('env',`
  ${exportState}
- const {active,tools,runtime,frameHistoryBudget}=env,crypto=env.crypto,URL=env.URL,document=env.document,
+ const {active,tools,runtime,FrameWasmCore}=env,crypto=env.crypto,URL=env.URL,document=env.document,
   performance=env.clock,setTimeout=env.yieldTimer,sceneFileName='source.hash',
   encodeBase64=bytes=>Buffer.from(bytes).toString('base64'),register=(name,run)=>tools.set(name,run),refs=ids=>ids,
   fail=(code,message)=>{throw Object.assign(new Error(message),{code});},
@@ -549,17 +556,21 @@ const setup=new Function('env',`
   save3MF=()=>active('3mf'),saveGLB=()=>active('glb'),exportPartHash=ids=>active('part:'+ids.join(',')),
   frameSaveBoundFile=(...a)=>{runtime.bound.push(a);return {bound:true};};
  ${exportBlock}
- return {frameExportSha256,frameExportBlobDigest,exportTransfers,bytesHeld:()=>exportBytes};
+ register('scene.export',exportAsset);
+ register('scene.export.read',runExportRead);
+ register('scene.export.release',runExportRelease);
+ register('scene.saveAs',runSceneSaveAs);
+ return {frameExportBlobDigest,exportTransfers};
 `);
 let ticks=0,uuids=0;
-const env={runtime:{bound:[],clicks:[],yields:0,created:0,released:[],serializer:[],clickError:null},frameHistoryBudget:{uiBytes:18*1024*1024},tools:new Map(),
+const env={runtime:{bound:[],clicks:[],yields:0,created:0,released:[],serializer:[],clickError:null},FrameWasmCore:frameWasm,tools:new Map(),
  active:name=>{env.runtime.serializer.push(name);return env.blob;},
  clock:{now:()=>ticks+=20},yieldTimer:cb=>{env.runtime.yields++;queueMicrotask(cb);},
  crypto:{subtle:webcrypto.subtle,randomUUID:()=>String(uuids++)},
  URL:{createObjectURL:()=> 'blob:mock-'+(++env.runtime.created),revokeObjectURL:url=>env.runtime.released.push(url)},
  document:{createElement:type=>{assert.equal(type,'a');return {click(){if(env.runtime.clickError)throw env.runtime.clickError;env.runtime.clicks.push([this.href,this.download]);}};}}
 };
-const {frameExportSha256,frameExportBlobDigest,exportTransfers,bytesHeld}=setup(env),run=(name,args,context)=>env.tools.get(name)(args,null,context);
+const {frameExportBlobDigest,exportTransfers}=setup(env),run=(name,args,context)=>env.tools.get(name)(args,null,context);
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex'),bytes=v=>Buffer.from(v);
 const vectors=[
  ['', 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'],
@@ -568,7 +579,7 @@ const vectors=[
  ['a'.repeat(1000000),'cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0']
 ];
 for(const [msg,digest] of vectors){
- const h=frameExportSha256(),data=bytes(msg);
+ const h=frameWasm.sha256(),data=bytes(msg);
  for(let at=0;at<data.length;){const end=Math.min(data.length,at+(at%123)+1);h.update(data.subarray(at,end));at=end;}
  assert.equal(h.hex(),digest);assert.equal(h.hex(),digest);assert.throws(()=>h.update(bytes('x')),/finalized/);
 }
@@ -578,7 +589,7 @@ const rnd=()=>seed=(Math.imul(seed,1664525)+1013904223)>>>0;
 for(const length of [0,1,55,56,57,63,64,65,119,120,127,128,129,511,512,513,65535,65536,65537]){
  const allocation=Buffer.from(Array.from({length:length+9},()=>rnd()>>>24)),input=allocation.subarray(3,3+length),expected=sha(input);
  for(const step of [1,7,55,56,63,64,65,777,0]){
-  const h=frameExportSha256();
+  const h=frameWasm.sha256();
   for(let at=0;at<input.length;){
    const n=step||(rnd()%150)+1;h.update(input.subarray(at,at+n));h.update(new Uint8Array());at+=n;
   }
@@ -626,10 +637,13 @@ assert.deepEqual(receipt,{name:'single.hash',format:'hash',bytes:large.size,sha2
  transfer:{id:'0',url:'blob:mock-1',chunkBytes:MiB}});
 assert.equal(large.whole,0);assert.equal(large.peak,1);assert.equal(large.reads.length,18);assert.ok(env.runtime.yields>0);
 for(const [[at,end],i]of large.reads.map((v,i)=>[v,i]))assert.deepEqual([at,end],[i*MiB,Math.min((i+1)*MiB,large.size)]);
-assert.equal(bytesHeld(),large.size);
 env.blob=new GuardedBlob(MiB);
-await assert.rejects(run('scene.export',{transfer:true}),{code:'LIMIT'});
-assert.equal(exportTransfers.size,1);assert.equal(bytesHeld(),large.size);
+const concurrent=await run('scene.export',{transfer:true});
+assert.equal(exportTransfers.size,2);
+assert.notEqual(concurrent.transfer.id,receipt.transfer.id);
+assert.equal(concurrent.sha256,incrementalExpected(MiB));
+assert.deepEqual(await run('scene.export.release',{id:concurrent.transfer.id}),{released:true});
+assert.equal(exportTransfers.size,1);
 const readHash=createHash('sha256');let at=0,count=0;
 do{
  const r=await run('scene.export.read',{id:receipt.transfer.id,offset:at}),data=Buffer.from(r.base64,'base64');
@@ -641,7 +655,7 @@ assert.deepEqual(await run('scene.export.read',{id:receipt.transfer.id,offset:at
 assert.deepEqual(await run('scene.export.release',{id:receipt.transfer.id}),{released:true});
 assert.deepEqual(await run('scene.export.release',{id:receipt.transfer.id}),{released:false});
 await assert.rejects(run('scene.export.read',{id:receipt.transfer.id}),{code:'NOT_FOUND'});
-assert.deepEqual(env.runtime.released,['blob:mock-1']);assert.equal(bytesHeld(),0);
+assert.deepEqual(env.runtime.released,['blob:mock-2','blob:mock-1']);assert.equal(exportTransfers.size,0);
 
 const legacy=env.blob=new GuardedBlob(16*MiB+65,{inline:true});
 const inline=await run('scene.export',{includeData:true});
@@ -655,7 +669,7 @@ assert.deepEqual(env.runtime.clicks,[[download.transfer.url,'source.hash']]);
 await run('scene.export.release',{id:download.transfer.id});
 env.runtime.clickError=new Error('Browser refused download');
 await assert.rejects(run('scene.export',{download:true,transfer:true}),/refused download/);
-assert.equal(exportTransfers.size,0);assert.equal(bytesHeld(),0);assert.equal(env.runtime.released.length,3);env.runtime.clickError=null;
+assert.equal(exportTransfers.size,0);assert.equal(env.runtime.released.length,4);env.runtime.clickError=null;
 
 const created=env.runtime.created,abort=new AbortController();
 const interrupted=env.blob=new GuardedBlob(4*MiB,{onSlice:n=>{if(n===2)abort.abort();}});

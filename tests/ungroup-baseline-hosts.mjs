@@ -2,8 +2,9 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {spawn,spawnSync} from 'node:child_process';
-import {readFileSync,mkdtempSync,rmSync,mkdirSync} from 'node:fs';
-import {join} from 'node:path';
+import {readFileSync,mkdirSync} from 'node:fs';
+import {join,resolve} from 'node:path';
+import {embeddedCore} from '../tools/embedded-core.mjs';
 import {createInterface} from 'node:readline';
 import {chromium} from 'playwright';
 import {serve,ready} from '../tools/browser.mjs';
@@ -11,15 +12,10 @@ import {repoRoot,connectNativeBridge} from './native-test-harness.mjs';
 
 export const digest = x=>createHash('sha256').update(x).digest('hex');
 export const output = join(repoRoot,'tests/results/unified-core');
-const original = 'f0c7990e0524c66ee19a23dc4753531830f1f9f4';
-const accepted = '3cac0ce2bf1af76d11662f646b7fbc58ecc450b5';
-// Retain the actual camera hash in every measurement. Only the two
-// archived desktop executables used the former 27-value default.
 export function checkInitialPerspective(builds,build,backend,camera) {
   const {revision}=builds.find(b=>b.label===build);
-  const legacy=backend==='desktop' && [original,'d10ce04b1425a4cb36d3f819aa8ec9341ab1ec79'].includes(revision);
-  assert.equal(camera,legacy?'f706c9ec1ca6b1308f4293abf2970df8cfd8a19f446771541cfbd43fa2932813':
-    'ed3733e717ffb66f8c668c94e3fd57fadb01e37ffaa119a5e3b1397790d17379','Unexpected startup camera on '+backend+' at '+revision);
+  assert.equal(camera,'ed3733e717ffb66f8c668c94e3fd57fadb01e37ffaa119a5e3b1397790d17379',
+    'Unexpected startup camera on '+backend+' at '+revision);
 }
 
 function command(bin,args,cwd=repoRoot) {
@@ -27,51 +23,36 @@ function command(bin,args,cwd=repoRoot) {
   assert.equal(result.status,0,result.error?.message || result.stderr);
   return (result.stdout || result.stderr).trim();
 }
-const git = (...args)=>command('git',args);
-const paths = ['Frame.exe','index.html','frame-sw.js','wasm/frame-core.wasm','Frame.html'];
-function describe(dir,revision,label) {
-  const files = {};
-  for (const path of paths) {
-    if (revision===original && path==='Frame.html') continue;
-    const file = join(dir,path), bytes = readFileSync(file);
-    assert.equal(git('hash-object','--no-filters',file),git('rev-parse',revision+':'+path),path+' differs from Git');
-    files[path] = {sha256:digest(bytes),bytes:bytes.length};
-    if (path==='Frame.exe') assert.ok(!bytes.includes('testBypass'));
-    if (path==='wasm/frame-core.wasm') {
-      assert.ok(!WebAssembly.Module.exports(new WebAssembly.Module(bytes)).some(e=>e.name.startsWith('frame_test_')));
-      const integrity = createHash('sha256').update(bytes).digest('base64');
-      assert.ok(readFileSync(join(dir,'index.html')).includes('sha256-'+integrity));
+function describe(dir,label) {
+  const git = (...args)=>command('git',args,dir);
+  const revision=git('rev-parse','HEAD'), files={};
+  const coreSourceId=command(join(repoRoot,'native/.toolchain/cmake/bin/cmake.exe'),['-P','native/cmake/CoreId.cmake'],dir);
+  assert.match(coreSourceId,/^[a-f0-9]{64}$/);
+  for (const path of ['Frame.exe','index.html','frame-sw.js','Frame.html']) {
+    const file=join(dir,path), bytes=readFileSync(file);
+    files[path]={sha256:digest(bytes),bytes:bytes.length};
+    if (path==='Frame.exe') {
+      assert.ok(!bytes.includes('testBypass'));
+      assert.ok(bytes.includes(coreSourceId),'EXE source mismatch in '+dir);
+      continue;
+    }
+    if (path!=='Frame.html')
+      assert.equal(git('hash-object','--no-filters',file),git('rev-parse',revision+':'+path),path+' differs from Git');
+    if (path==='index.html') {
+      const wasm=embeddedCore(bytes);
+      assert.ok(!WebAssembly.Module.exports(new WebAssembly.Module(wasm)).some(e=>e.name.startsWith('frame_test_')));
+      files.core={sha256:digest(wasm),bytes:wasm.length};
     }
   }
-  const coreSourceId = command(join(repoRoot,'native/.toolchain/cmake/bin/cmake.exe'),['-P','native/cmake/CoreId.cmake'],dir);
-  assert.match(coreSourceId,/^[a-f0-9]{64}$/);
+  command(process.execPath,['tools/standalone-editor.mjs','--check'],dir);
   return {dir,revision,label,files,coreSourceId};
 }
 export async function withBuilds(run) {
   mkdirSync(output,{recursive:true});
-  const temp = mkdtempSync(join(output,'ungroup-'));
-  try {
-    const trees = ['index.html','Frame.exe','frame-sw.js','wasm','plugins','models','manifest.webmanifest',
-      'frame-*.png','frame-icon.svg','native/CMakeLists.txt','native/cmake','native/src','native/wasm','native/shaders'];
-    function archive(revision,label) {
-      const dir = join(temp,label), tar = dir+'.tar';
-      mkdirSync(dir);
-      git('archive','--format=tar','--output='+tar,revision,...trees,...(revision===original?[]:['Frame.html']));
-      command('tar',['-xf',tar,'-C',dir]);
-      return describe(dir,revision,label);
-    }
-    git('diff','--exit-code','HEAD','--','tests/ungroup-*.mjs','tests/ungroup-counters.ps1',
-      'tests/native-test-harness.mjs','tools/browser.mjs');
-    const current = describe(repoRoot,git('rev-parse','HEAD'),'current');
-    const builds = [archive(original,'original')];
-    if (paths.every(path=>git('rev-parse','HEAD:'+path)===git('rev-parse',accepted+':'+path)))
-      current.sameArtifactsAs = accepted;
-    else builds.push(archive(accepted,'accepted'));
-    builds.push(current);
-    await run(builds);
-  } finally {
-    rmSync(temp,{recursive:true,force:true,maxRetries:3});
-  }
+  const builds=[];
+  if(process.env.FRAME_BASELINE_DIR)builds.push(describe(resolve(process.env.FRAME_BASELINE_DIR),'accepted'));
+  builds.push(describe(repoRoot,'current'));
+  await run(builds);
 }
 
 export async function webHost(dir) {

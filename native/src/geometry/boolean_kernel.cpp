@@ -2,6 +2,7 @@
 // mesh preparation/repair, serialization, lazy ray BVH & voting,
 // PSLG constrained triangulation, fast face-split patterns,
 // exact Float32 validation/cleanup, and exact Isoparms display edges.
+#include "geometry/planar_triangulation.hpp"
 #include "geometry/boolean_kernel_internal.hpp"
 
 #include <algorithm>
@@ -586,116 +587,6 @@ static inline bool pointInTriInclusive2(const Pt2& q, const Pt2& a, const Pt2& b
     return orient2d(a, b, q) >= -eps && orient2d(b, c, q) >= -eps && orient2d(c, a, q) >= -eps;
 }
 
-static std::vector<std::array<u32, 3>> earClipSimpleOuter(const std::vector<Pt2>& p,
-                                                          std::vector<u32> poly,
-                                                          f64 eps) {
-    const i32 m = static_cast<i32>(poly.size());
-    if (m < 3) return {};
-    if (area2Poly(p, poly) < 0.0) std::reverse(poly.begin(), poly.end());
-    if (m == 3) {
-        if (std::abs(orient2d(p[poly[0]], p[poly[1]], p[poly[2]])) > eps) {
-            return {ccwTri(poly[0], poly[1], poly[2], p)};
-        }
-        return {};
-    }
-    std::vector<i32> prev(m), next(m), blocker(m, -1);
-    std::vector<u8> active(m, 1u);
-    std::vector<i8> isEar(m, 0);
-    std::vector<std::vector<i32>> blockedBy(m);
-    for (i32 i = 0; i < m; ++i) {
-        prev[i] = (i + m - 1) % m;
-        next[i] = (i + 1) % m;
-    }
-    std::vector<i32> heap;
-    heap.reserve(static_cast<size_t>(m) * 3u + 4u);
-    auto pushEar = [&](i32 v) {
-        heap.push_back(v);
-        size_t i = heap.size() - 1;
-        while (i > 0) {
-            const size_t j = (i - 1) >> 1;
-            if (heap[j] <= v) break;
-            heap[i] = heap[j];
-            i = j;
-        }
-        heap[i] = v;
-    };
-    auto popEar = [&]() -> i32 {
-        const i32 top = heap[0];
-        const i32 last = heap.back();
-        heap.pop_back();
-        if (!heap.empty()) {
-            size_t i = 0;
-            const size_t n = heap.size();
-            while (i * 2 + 1 < n) {
-                size_t j = i * 2 + 1;
-                if (j + 1 < n && heap[j + 1] < heap[j]) ++j;
-                if (last <= heap[j]) break;
-                heap[i] = heap[j];
-                i = j;
-            }
-            heap[i] = last;
-        }
-        return top;
-    };
-    auto classify = [&](i32 bi) {
-        const i32 ai = prev[bi], ci = next[bi];
-        const u32 a = poly[ai], b = poly[bi], c = poly[ci];
-        const Pt2& pa = p[a]; const Pt2& pb = p[b]; const Pt2& pc = p[c];
-        if (orient2d(pa, pb, pc) <= eps) { isEar[bi] = 0; blocker[bi] = -1; return; }
-        const f64 minX = std::min({pa.x, pb.x, pc.x}), maxX = std::max({pa.x, pb.x, pc.x});
-        const f64 minY = std::min({pa.y, pb.y, pc.y}), maxY = std::max({pa.y, pb.y, pc.y});
-        for (i32 ki = next[ci]; ki != ai; ki = next[ki]) {
-            const u32 q = poly[ki];
-            if (q == a || q == b || q == c) continue;
-            const Pt2& pq = p[q];
-            if (pq.x < minX || pq.x > maxX || pq.y < minY || pq.y > maxY) continue;
-            if (orient2d(pa, pb, pq) > eps && orient2d(pb, pc, pq) > eps && orient2d(pc, pa, pq) > eps) {
-                isEar[bi] = 0;
-                blocker[bi] = ki;
-                blockedBy[ki].push_back(bi);
-                return;
-            }
-        }
-        isEar[bi] = 1;
-        blocker[bi] = -1;
-        pushEar(bi);
-    };
-    for (i32 i = 0; i < m; ++i) classify(i);
-    std::vector<std::array<u32, 3>> out;
-    out.reserve(static_cast<size_t>(m) - 2u);
-    i32 rem = m;
-    while (rem > 3) {
-        i32 ear = -1;
-        while (!heap.empty()) {
-            const i32 cand = popEar();
-            if (active[cand] && isEar[cand] == 1) { ear = cand; break; }
-        }
-        if (ear < 0) return {};
-        const i32 ai = prev[ear], ci = next[ear];
-        out.push_back(ccwTri(poly[ai], poly[ear], poly[ci], p));
-        active[ear] = 0; isEar[ear] = 0;
-        next[ai] = ci; prev[ci] = ai;
-        --rem;
-        if (rem == 3) break;
-        if (!blockedBy[ear].empty()) {
-            auto wait = std::move(blockedBy[ear]);
-            blockedBy[ear].clear();
-            for (i32 qi : wait) {
-                if (qi != ai && qi != ci && active[qi] && isEar[qi] == 0 && blocker[qi] == ear) classify(qi);
-            }
-        }
-        classify(ai);
-        classify(ci);
-    }
-    i32 f0 = 0;
-    while (!active[f0]) ++f0;
-    const i32 f1 = next[f0], f2 = next[f1];
-    if (std::abs(orient2d(p[poly[f0]], p[poly[f1]], p[poly[f2]])) > eps) {
-        out.push_back(ccwTri(poly[f0], poly[f1], poly[f2], p));
-    }
-    return out;
-}
-
 template <typename OnModify>
 static bool insertPointPslg(std::vector<std::array<u32, 3>>& ts,
                             const std::vector<Pt2>& p,
@@ -797,8 +688,18 @@ static std::vector<std::array<u32, 3>> seedFromOuterAndPoints(const std::vector<
     }
     std::vector<u32> simple(rem);
     for (i32 i = 0, v = head; i < rem; ++i, v = next[v]) simple[i] = outer[v];
-    auto ts = earClipSimpleOuter(p, std::move(simple), eps);
-    if (ts.empty()) return {};
+    // Seed the constrained graph with the same contour triangulation as caps.
+    // Constraint insertion below still needs the original point numbering.
+    if (area2Poly(p, simple) < 0) std::reverse(simple.begin(), simple.end());
+    std::vector<Vec2d> ring;
+    ring.reserve(simple.size());
+    for (auto i : simple) ring.push_back({p[i].x, p[i].y});
+    std::vector<u32> seed;
+    if (!planar::triangulate(ring, {}, seed)) return {};
+    std::vector<std::array<u32, 3>> ts;
+    ts.reserve(seed.size()/3);
+    for (size_t i = 0; i < seed.size(); i += 3)
+        ts.push_back({simple[seed[i]], simple[seed[i+1]], simple[seed[i+2]]});
 
     std::vector<u8> used(p.size(), 0u);
     for (const auto& t : ts) used[t[0]] = used[t[1]] = used[t[2]] = 1u;

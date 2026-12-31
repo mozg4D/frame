@@ -3,6 +3,7 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "editor/parent_edit.hpp"
+#include "scene/entity_kind.hpp"
 
 #include <span>
 #include <vector>
@@ -35,28 +36,7 @@ enum class Status : u32 {
     RejectError  = 5u,
 };
 
-enum class ConvertKind : u8 {
-    Group       = 0u,
-    Mesh        = 1u,
-    Instance    = 2u,
-    Symmetry    = 3u,
-    Cloner      = 4u,
-    Light       = 5u,
-    Camera      = 6u,
-    Spline      = 7u,
-    Extrude     = 8u,
-    Lathe       = 9u,
-    Sweep       = 10u,
-    Boolean     = 11u,
-    SplinePatch = 12u,
-    Target      = 13u,
-    Unite       = 14u,
-    ParamSolid  = 15u,
-    ParamSpline = 16u,
-    Plant       = 17u,
-    StockAsset  = 18u,
-    Unknown     = 255u,
-};
+using ConvertKind = EntityKind;
 
 enum class ConvertAction : u8 {
     Unsupported           = 0u,

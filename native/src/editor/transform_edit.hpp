@@ -136,6 +136,8 @@ struct alignas(8) TransformDeltaRequest {
 };
 static_assert(sizeof(TransformDeltaRequest) == 464 && alignof(TransformDeltaRequest) == 8);
 
+Status buildTransformDelta(const TransformDeltaRequest& req, bool apply, WorldDelta& out) noexcept;
+
 Status buildNumericDelta(const CoordPose& pose, Vec3d currentSizeMm, f64 minScaleFloorMm,
                          Channel channel, u32 axis, f64 value,
                          bool editPivot, bool strictSize, WorldDelta& out) noexcept;

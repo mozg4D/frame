@@ -1,4 +1,7 @@
 #include "geometry/boolean_kernel.hpp"
+#include "geometry/clearance_kernel.hpp"
+#include "geometry/spline_sampling.hpp"
+#include "geometry/incident_rows.hpp"
 #include "geometry/boolean_kernel_internal.hpp"
 
 #include <algorithm>
@@ -115,17 +118,22 @@ struct AlignResult {
     f64 alignMs = 0.0;
 };
 
-AlignResult alignPlanarCurveSamples(const std::vector<std::vector<Vec2>>& contoursA,
-                                    const std::vector<std::vector<Vec2>>& contoursB,
-                                    const PlanarCurveSource& srcIn) {
+AlignResult alignPlanarCurveSamples(const PlanarCurveSource& srcIn) {
     const f64 started = nowMs();
     AlignResult out{};
-    out.contoursA = contoursA;
-    out.contoursB = contoursB;
-    out.source = srcIn;
-
     const auto& curves = srcIn.curves;
     const size_t N = curves.size();
+    for (const auto& operand : srcIn.edges) {
+        for (const auto& loop : operand) {
+            for (const auto& e : loop) {
+                if (e.curve >= N || !(e.t0 >= 0. && e.t0 <= 1.) || !(e.t1 >= 0. && e.t1 <= 1.)) {
+                    out.ok = false;
+                    out.error = "Invalid planar Boolean curve span";
+                    return out;
+                }
+            }
+        }
+    }
     for (const auto& c : curves) {
         for (const auto& p : c.cp) {
             if (!std::isfinite(p[0]) || !std::isfinite(p[1])) {
@@ -157,6 +165,21 @@ AlignResult alignPlanarCurveSamples(const std::vector<std::vector<Vec2>>& contou
     }
     constexpr f64 eps = 2e-11;
 
+    ExpansionBudget heap{ExpansionBudget::remainingBytes()};
+    struct CoincidentLink {
+        size_t other = 0;
+        f64 lo = 0.0;
+        f64 hi = 0.0;
+        f64 alpha = 1.0;
+        f64 beta = 0.0;
+    };
+    constexpr u64 curveBytes = sizeof(Cubic2) + sizeof(std::array<f64, 4>) + 2 * sizeof(size_t) +
+                               sizeof(std::vector<CoincidentLink>) + sizeof(std::vector<f64>) + sizeof(u8);
+    if (N > UINT32_MAX || !heap.take(u64(N) * curveBytes)) {
+        out.ok = false;
+        out.error = "Planar Boolean curves do not fit in memory";
+        return out;
+    }
     std::vector<Cubic2> C(N);
     std::vector<std::array<f64, 4>> bounds(N);
     for (size_t i = 0; i < N; ++i) {
@@ -177,13 +200,11 @@ AlignResult alignPlanarCurveSamples(const std::vector<std::vector<Vec2>>& contou
         };
         if (dist2(c[0], p) < eps) add(0.0);
         if (dist2(c[3], p) < eps) add(1.0);
-        f64 samples[17];
-        for (int i = 0; i <= 16; ++i) samples[i] = dist2(bezValue(c, static_cast<f64>(i) / 16.0), p);
-        for (int j = 0; j <= 16; ++j) {
-            if ((j > 0 && samples[j] > samples[j - 1]) || (j < 16 && samples[j] > samples[j + 1])) continue;
-            f64 t = static_cast<f64>(j) / 16.0;
-            f64 error = samples[j];
-            for (int k = 0; k < 24 && error > eps; ++k) {
+        // A matching point is a root of both coordinate cubics. Include
+        // derivative extrema for tangencies within the geometric tolerance.
+        const auto project = [&](f64 t) {
+            f64 error = dist2(bezValue(c, t), p);
+            while (error > eps) {
                 const Vec2 q = bezValue(c, t);
                 const Vec2 d = bezDeriv(c, t);
                 const Vec2 dd = bezSecond(c, t);
@@ -192,27 +213,28 @@ AlignResult alignPlanarCurveSamples(const std::vector<std::vector<Vec2>>& contou
                 if (std::abs(den) < 1e-30) break;
                 const f64 delta = -(x * d[0] + y * d[1]) / den;
                 bool ok = false;
-                for (f64 f = 1.0; f > 1.0 / 256.0; f *= 0.5) {
-                    const f64 u = std::max(0.0, std::min(1.0, t + delta * f));
+                if (!std::isfinite(delta) || den < 0.) break;
+                for (f64 u = std::clamp(t + delta, 0., 1.); u != t; ) {
                     const f64 e = dist2(bezValue(c, u), p);
                     if (e < error) {
                         t = u; error = e; ok = true; break;
                     }
+                    const f64 next = std::midpoint(t, u);
+                    if (next == u) break;
+                    u = next;
                 }
                 if (!ok) break;
             }
             if (error < eps) add(t);
+        };
+        for (size_t axis = 0; axis < 2; ++axis) {
+            std::array<f64, 4> level;
+            for (size_t k = 0; k < c.size(); ++k) level[k] = c[k][axis] - p[axis];
+            for (f64 t : spline_sampling::cubicBernsteinRoots(level, 0., true)) project(t);
         }
         return found;
     };
 
-    struct CoincidentLink {
-        size_t other = 0;
-        f64 lo = 0.0;
-        f64 hi = 0.0;
-        f64 alpha = 1.0;
-        f64 beta = 0.0;
-    };
     std::vector<std::vector<CoincidentLink>> adjacent(N);
     std::vector<size_t> sorted(N);
     std::iota(sorted.begin(), sorted.end(), size_t{0});
@@ -256,6 +278,12 @@ AlignResult alignPlanarCurveSamples(const std::vector<std::vector<Vec2>>& contou
             if (!hasBest) continue;
             const f64 alpha = (bestUb - bestUa) / (bestTb - bestTa);
             const f64 beta = bestUa - alpha * bestTa;
+            if (!heap.grow(adjacent[a], u64(adjacent[a].size()) + 1) ||
+                !heap.grow(adjacent[b], u64(adjacent[b].size()) + 1)) {
+                out.ok = false;
+                out.error = "Coincident spline links do not fit in memory";
+                return out;
+            }
             adjacent[a].push_back({b, std::min(bestTa, bestTb), std::max(bestTa, bestTb), alpha, beta});
             adjacent[b].push_back({a, std::min(bestUa, bestUb), std::max(bestUa, bestUb), 1.0 / alpha, -beta / alpha});
             ++pairs;
@@ -275,12 +303,13 @@ AlignResult alignPlanarCurveSamples(const std::vector<std::vector<Vec2>>& contou
         auto it = std::lower_bound(values.begin(), values.end(), t);
         if (it != values.end() && std::abs(*it - t) < 1e-10) return true;
         if (it != values.begin() && std::abs(*(it - 1) - t) < 1e-10) return true;
-        if (queue.size() >= 200000) {
+        const auto index = it - values.begin();
+        if (!heap.grow(values, u64(values.size()) + 1) || !heap.grow(queue, u64(queue.size()) + 1)) {
             out.ok = false;
-            out.error = "Coincident spline Boolean sample budget exceeded";
+            out.error = "Coincident spline samples do not fit in memory";
             return false;
         }
-        values.insert(it, t);
+        values.insert(values.begin() + index, t);
         queue.push_back({id, t});
         return true;
     };
@@ -307,10 +336,12 @@ AlignResult alignPlanarCurveSamples(const std::vector<std::vector<Vec2>>& contou
         }
     }
 
-    out.contoursA.clear();
-    out.contoursB.clear();
-    out.source.edges[0].clear();
-    out.source.edges[1].clear();
+    if (!heap.reserve(out.source.curves, N)) {
+        out.ok = false;
+        out.error = "Aligned spline curves do not fit in memory";
+        return out;
+    }
+    out.source.curves = curves;
     for (int operand = 0; operand < 2; ++operand) {
         auto& dstContours = operand == 0 ? out.contoursA : out.contoursB;
         auto& dstEdges = out.source.edges[operand];
@@ -318,13 +349,23 @@ AlignResult alignPlanarCurveSamples(const std::vector<std::vector<Vec2>>& contou
             std::vector<Vec2> points;
             std::vector<PlanarEdgeSpan> spans;
             for (const auto& e : loop) {
-                std::vector<f64> params;
-                for (f64 t : parametersByCurve[e.curve]) {
-                    if (t >= e.t0 - 1e-10 && t <= e.t1 + 1e-10) params.push_back(t);
+                const auto& params = parametersByCurve[e.curve];
+                const auto [lo, hi] = std::minmax(e.t0, e.t1);
+                auto first = std::lower_bound(params.begin(), params.end(), lo - 1e-10);
+                auto last = std::upper_bound(first, params.end(), hi + 1e-10);
+                if (last - first < 2) continue;
+                const u64 count = u64(points.size()) + (last - first - 1);
+                if (!heap.grow(points, count) || !heap.grow(spans, count)) {
+                    out.ok = false;
+                    out.error = "Aligned spline spans do not fit in memory";
+                    return out;
                 }
-                for (size_t j = 0; j + 1 < params.size(); ++j) {
-                    points.push_back(bezValue(curves[e.curve].cp, params[j]));
-                    spans.push_back({e.curve, params[j], params[j + 1]});
+                const auto step = e.t0 <= e.t1 ? 1 : -1;
+                --last;
+                if (step < 0) std::swap(first, last);
+                for (; first != last; first += step) {
+                    points.push_back(bezValue(curves[e.curve].cp, *first));
+                    spans.push_back({e.curve, *first, first[step]});
                 }
             }
             dstContours.push_back(std::move(points));
@@ -332,21 +373,26 @@ AlignResult alignPlanarCurveSamples(const std::vector<std::vector<Vec2>>& contou
         }
     }
 
-    std::vector<f64> fine(N);
-    for (size_t i = 0; i < N; ++i) fine[i] = curves[i].angle != 0.0 ? curves[i].angle : 10.0;
-    for (size_t pass = 0; pass < N; ++pass) {
-        bool changed = false;
-        for (size_t i = 0; i < N; ++i) {
-            for (const auto& e : adjacent[i]) {
-                if (fine[e.other] < fine[i]) {
-                    fine[i] = fine[e.other];
-                    changed = true;
-                }
+    // Coincident links are symmetric. Propagate the finest angle once per
+    // connected component, reusing the no-longer-needed sweep order.
+    std::vector<u8> seen(N);
+    for (size_t i = 0; i < N; ++i) {
+        if (seen[i]) continue;
+        seen[i] = 1;
+        sorted.clear();
+        sorted.push_back(i);
+        f64 finest = kInf;
+        for (size_t j = 0; j < sorted.size(); ++j) {
+            const size_t id = sorted[j];
+            finest = std::min(finest, curves[id].angle != 0. ? curves[id].angle : 10.);
+            for (const auto& e : adjacent[id]) {
+                if (seen[e.other]) continue;
+                seen[e.other] = 1;
+                sorted.push_back(e.other);
             }
         }
-        if (!changed) break;
+        for (size_t id : sorted) out.source.curves[id].angle = finest;
     }
-    for (size_t i = 0; i < N; ++i) out.source.curves[i].angle = fine[i];
 
     out.coincidentPairs = pairs;
     out.addedSamples = static_cast<u32>(queue.size() - initial);
@@ -369,19 +415,27 @@ bool planarCurveFragments(const std::vector<std::vector<SegTrace>>& walks,
                           PlanarBooleanResult& out) {
     const size_t nCurves = source.curves.size();
     std::vector<Cubic2> curves(nCurves);
-    size_t maxPath = 0;
+    std::unordered_map<u32, std::vector<u32>> paths;
     for (size_t i = 0; i < nCurves; ++i) {
         for (int k = 0; k < 4; ++k) {
             curves[i][k] = {(source.curves[i].cp[k][0] - ox) / scale, (source.curves[i].cp[k][1] - oy) / scale};
         }
-        if (source.curves[i].path + 1 > maxPath) maxPath = source.curves[i].path + 1;
+        paths[source.curves[i].path].push_back(static_cast<u32>(i));
     }
-    std::vector<std::vector<u32>> paths(maxPath);
-    for (size_t i = 0; i < nCurves; ++i) {
-        const u32 path = source.curves[i].path;
-        const u32 pc = source.curves[i].piece;
-        if (paths[path].size() <= pc) paths[path].resize(pc + 1, 0);
-        paths[path][pc] = static_cast<u32>(i);
+    // Path IDs can be sparse. A piece is an ordinal within its own path,
+    // never an allocation size supplied by the caller.
+    for (auto& [id, path] : paths) {
+        std::vector<u32> ordered(path.size(), UINT32_MAX);
+        for (u32 i : path) {
+            const u32 piece = source.curves[i].piece;
+            if (piece >= ordered.size() || ordered[piece] != UINT32_MAX) {
+                out.ok = false;
+                out.error = "Invalid spline Boolean path piece";
+                return false;
+            }
+            ordered[piece] = i;
+        }
+        path.swap(ordered);
     }
 
     auto cycle = [](i64 t, size_t n) -> size_t {
@@ -444,7 +498,7 @@ bool planarCurveFragments(const std::vector<std::vector<SegTrace>>& walks,
         auto newton = [&](f64 nt, f64 nu) -> JuncRes {
             Vec2 p = evalPath(c, nt), q = evalPath(d, nu);
             f64 err = dist2(p, q);
-            for (int it = 0; it < 40 && err > 2e-12; ++it) {
+            while (err > 2e-12) {
                 const Vec2 a = derivPath(c, nt), b = derivPath(d, nu);
                 const f64 fx = p[0] - q[0], fy = p[1] - q[1];
                 const f64 det = a[0] * b[1] - a[1] * b[0];
@@ -454,9 +508,11 @@ bool planarCurveFragments(const std::vector<std::vector<SegTrace>>& walks,
                 const f64 f = std::min(1.0, 0.25 / std::max({std::abs(dt), std::abs(du), 1e-30}));
                 dt *= f; du *= f;
                 bool accepted = false;
-                for (f64 damping = 1.0; damping >= 1.0 / 1024.0; damping *= 0.5) {
+                if (!std::isfinite(dt) || !std::isfinite(du)) break;
+                for (f64 damping = 1.; damping > 0.; damping *= .5) {
                     const f64 candT = clampT(nt + dt * damping, rt);
                     const f64 candU = clampT(nu + du * damping, ru);
+                    if (candT == nt && candU == nu) break;
                     const Vec2 np = evalPath(c, candT), nq = evalPath(d, candU);
                     const f64 ne = dist2(np, nq);
                     if (ne < err) {
@@ -476,12 +532,13 @@ bool planarCurveFragments(const std::vector<std::vector<SegTrace>>& walks,
                 f64 a = 0, b = 0, s = 0, e = 0;
                 Cubic2 cc{};
                 Cubic2 dd{};
-                int depth = 0;
             };
             std::vector<SubNode> stack;
+            const auto rangeD = windows(ru[0], ru[1]);
             for (const auto& [wa, wb] : windows(rt[0], rt[1])) {
-                for (const auto& [ws, we] : windows(ru[0], ru[1])) {
-                    stack.push_back({wa, wb, ws, we, intervalPath(c, wa, wb), intervalPath(d, ws, we), 0});
+                const auto cc = intervalPath(c, wa, wb);
+                for (const auto& [ws, we] : rangeD) {
+                    stack.push_back({wa, wb, ws, we, cc, intervalPath(d, ws, we)});
                 }
             }
             auto cmpFar = [&](const SubNode& x, const SubNode& y) {
@@ -490,29 +547,52 @@ bool planarCurveFragments(const std::vector<std::vector<SegTrace>>& walks,
                 return dx > dy; // farthest at front, closest popped from back
             };
             std::stable_sort(stack.begin(), stack.end(), cmpFar);
-            int visits = 0;
-            while (!stack.empty() && visits++ < 4096) {
+            // A Bezier stays inside its control hull. Chord normals also
+            // separate nearly parallel arcs whose axis-aligned bounds overlap.
+            const auto separated = [](const Cubic2& a, const Cubic2& b) {
+                const f64 dx = a[3][0] - a[0][0], dy = a[3][1] - a[0][1];
+                const auto projection = [&](Vec2 v) {
+                    return dx * (v[1] - a[0][1]) - dy * (v[0] - a[0][0]);
+                };
+                const f64 margin = std::hypot(dx, dy) * 2e-12;
+                const f64 lo = std::min({0., projection(a[1]), projection(a[2])}) - margin;
+                const f64 hi = std::max({0., projection(a[1]), projection(a[2])}) + margin;
+                return std::ranges::all_of(b, [&](Vec2 v) { return projection(v) < lo; }) ||
+                       std::ranges::all_of(b, [&](Vec2 v) { return projection(v) > hi; });
+            };
+            const auto deviation = [](const Cubic2& v) {
+                return std::max(dist2(v[1], mix2(v[0], v[3], 1. / 3.)),
+                                dist2(v[2], mix2(v[0], v[3], 2. / 3.)));
+            };
+            const auto xyz = [](Vec2 v) { return Vec3d{v[0], v[1], 0.}; };
+            while (!stack.empty()) {
                 const SubNode n = stack.back();
                 stack.pop_back();
                 const auto A = cubicBox(n.cc), B = cubicBox(n.dd);
-                if (A[2] < B[0] - 2e-12 || B[2] < A[0] - 2e-12 || A[3] < B[1] - 2e-12 || B[3] < A[1] - 2e-12) continue;
-                if (n.depth >= 26 || std::max(n.b - n.a, n.e - n.s) < 1e-6) {
-                    const JuncRes r = newton((n.a + n.b) * 0.5, (n.s + n.e) * 0.5);
+                if (A[2] < B[0] - 2e-12 || B[2] < A[0] - 2e-12 || A[3] < B[1] - 2e-12 || B[3] < A[1] - 2e-12 ||
+                    separated(n.cc, n.dd) || separated(n.dd, n.cc)) continue;
+                const f64 halfT = std::midpoint(n.a, n.b), halfU = std::midpoint(n.s, n.e);
+                const bool splitC = n.a < halfT && halfT < n.b, splitD = n.s < halfU && halfU < n.e;
+                const f64 dc = splitC ? deviation(n.cc) : 0., dd = splitD ? deviation(n.dd) : 0.;
+                // Bernstein weights sum to one, so these control residuals
+                // bound the distance from the same-parameter chords.
+                if (dc + dd <= 2e-12) {
+                    const auto st = clearance::closestSegmentParameters(
+                        xyz(n.cc[0]), xyz(n.cc[3]), xyz(n.dd[0]), xyz(n.dd[3]));
+                    const auto r = newton(std::lerp(n.a, n.b, st.x), std::lerp(n.s, n.e, st.y));
                     if (r.residual < best.residual) best = r;
                     if (best.residual <= 2e-12) break;
                     continue;
                 }
                 SubNode ch[2];
-                if (std::hypot(A[2] - A[0], A[3] - A[1]) >= std::hypot(B[2] - B[0], B[3] - B[1])) {
-                    const f64 h = (n.a + n.b) * 0.5;
+                if (dc >= dd) {
                     const auto [l, r] = splitCubic(n.cc, 0.5);
-                    ch[0] = {n.a, h, n.s, n.e, l, n.dd, n.depth + 1};
-                    ch[1] = {h, n.b, n.s, n.e, r, n.dd, n.depth + 1};
+                    ch[0] = {n.a, halfT, n.s, n.e, l, n.dd};
+                    ch[1] = {halfT, n.b, n.s, n.e, r, n.dd};
                 } else {
-                    const f64 h = (n.s + n.e) * 0.5;
                     const auto [l, r] = splitCubic(n.dd, 0.5);
-                    ch[0] = {n.a, n.b, n.s, h, n.cc, l, n.depth + 1};
-                    ch[1] = {n.a, n.b, h, n.e, n.cc, r, n.depth + 1};
+                    ch[0] = {n.a, n.b, n.s, halfU, n.cc, l};
+                    ch[1] = {n.a, n.b, halfU, n.e, n.cc, r};
                 }
                 if (cmpFar(ch[1], ch[0])) std::swap(ch[0], ch[1]);
                 stack.push_back(ch[0]);
@@ -677,30 +757,28 @@ PlanarBooleanResult evaluatePlanarBoolean(
     PlanarBooleanResult out{};
     out.hasCurveSource = curveSourceIn != nullptr;
 
-    std::vector<std::vector<Vec2>> contoursA = contoursAIn;
-    std::vector<std::vector<Vec2>> contoursB = contoursBIn;
-    PlanarCurveSource alignedSource{};
+    const std::vector<std::vector<Vec2>>* both[2] = {&contoursAIn, &contoursBIn};
     const PlanarCurveSource* curveSource = curveSourceIn;
-
+    AlignResult aligned;
     if (curveSourceIn) {
-        AlignResult aligned = alignPlanarCurveSamples(contoursA, contoursB, *curveSourceIn);
+        aligned = alignPlanarCurveSamples(*curveSourceIn);
         if (!aligned.ok) {
             out.ok = false;
             out.error = std::move(aligned.error);
             return out;
         }
-        contoursA = std::move(aligned.contoursA);
-        contoursB = std::move(aligned.contoursB);
-        alignedSource = std::move(aligned.source);
-        curveSource = &alignedSource;
+        if (aligned.coincidentPairs) {
+            both[0] = &aligned.contoursA;
+            both[1] = &aligned.contoursB;
+            curveSource = &aligned.source;
+        }
         out.coincidentPairs = aligned.coincidentPairs;
         out.addedSamples = aligned.addedSamples;
         out.alignMs = aligned.alignMs;
     }
 
     f64 minx = kInf, miny = kInf, maxx = -kInf, maxy = -kInf;
-    size_t total = 0;
-    const std::vector<std::vector<Vec2>>* both[2] = {&contoursA, &contoursB};
+    u64 total = 0;
     for (const auto* loops : both) {
         for (const auto& loop : *loops) {
             if (loop.size() < 3) {
@@ -709,9 +787,9 @@ PlanarBooleanResult evaluatePlanarBoolean(
                 return out;
             }
             total += loop.size();
-            if (total > 200000) {
+            if (total > UINT32_MAX) {
                 out.ok = false;
-                out.error = "Planar Boolean boundary budget exceeded";
+                out.error = "Planar Boolean edge IDs exceed 32 bits";
                 return out;
             }
             for (const auto& p : loop) {
@@ -756,6 +834,12 @@ PlanarBooleanResult evaluatePlanarBoolean(
         PlanarEdgeSpan source{};
     };
 
+    auto memoryError = [&]() {
+        out.ok = false;
+        out.error = "Planar Boolean topology does not fit in memory";
+        return std::move(out);
+    };
+    ExpansionBudget heap{ExpansionBudget::remainingBytes()};
     std::vector<PlanarEdge> edges;
     std::vector<size_t> byOperand[2];
     for (int operand = 0; operand < 2; ++operand) {
@@ -764,6 +848,8 @@ PlanarBooleanResult evaluatePlanarBoolean(
             const auto& loop = loops[li];
             const size_t n = loop.size();
             if (n < 3) continue;
+            const u64 scratch = u64(n) * (sizeof(Vec2) + sizeof(size_t));
+            if (!heap.take(scratch)) return memoryError();
             std::vector<Vec2> npts(n);
             for (size_t i = 0; i < n; ++i) {
                 npts[i] = {(loop[i][0] - ox) / scale, (loop[i][1] - oy) / scale};
@@ -787,8 +873,14 @@ PlanarBooleanResult evaluatePlanarBoolean(
                     break;
                 }
             }
-            if (kept.size() < 3) continue;
+            if (kept.size() < 3) {
+                heap.remaining += scratch;
+                continue;
+            }
             const size_t kn = kept.size();
+            if (!heap.grow(edges, u64(edges.size()) + kn) ||
+                !heap.grow(byOperand[operand], u64(byOperand[operand].size()) + kn) ||
+                !heap.take(u64(kn) * 2 * sizeof(f64))) return memoryError();
             for (size_t k = 0; k < kn; ++k) {
                 const size_t i0 = kept[k];
                 const size_t i1 = kept[(k + 1) % kn];
@@ -834,16 +926,22 @@ PlanarBooleanResult evaluatePlanarBoolean(
                 byOperand[operand].push_back(edges.size());
                 edges.push_back(std::move(e));
             }
+            heap.remaining += scratch;
         }
     }
 
-    auto addCut = [](PlanarEdge& e, f64 t) {
+    auto addCut = [&](PlanarEdge& e, f64 t) {
         const f64 d = eps / e.len;
-        if (t > d && t < 1.0 - d) e.cuts.push_back(t);
+        if (t > d && t < 1.0 - d) {
+            if (!heap.grow(e.cuts, u64(e.cuts.size()) + 1)) return false;
+            e.cuts.push_back(t);
+        }
+        return true;
     };
     auto cross2 = [](f64 ax, f64 ay, f64 bx, f64 by) { return ax * by - ay * bx; };
 
     u32 pairTests = 0, intersections = 0;
+    if (!heap.take(u64(edges.size()) * 2 * sizeof(size_t))) return memoryError();
     std::vector<size_t> sorted(edges.size());
     std::iota(sorted.begin(), sorted.end(), size_t{0});
     std::stable_sort(sorted.begin(), sorted.end(), [&](size_t a, size_t b) { return edges[a].loX < edges[b].loX; });
@@ -860,16 +958,15 @@ PlanarBooleanResult evaluatePlanarBoolean(
                 const f64 t = cross2(x, y, b.dx, b.dy) / den;
                 const f64 u = cross2(x, y, a.dx, a.dy) / den;
                 if (t >= -eps / a.len && t <= 1.0 + eps / a.len && u >= -eps / b.len && u <= 1.0 + eps / b.len) {
-                    addCut(a, t);
-                    addCut(b, u);
+                    if (!addCut(a, t) || !addCut(b, u)) return memoryError();
                     ++intersections;
                 }
             } else if (std::abs(cross2(x, y, a.dx, a.dy)) <= eps * a.len &&
                        std::abs(cross2(b.bx - a.ax, b.by - a.ay, a.dx, a.dy)) <= eps * a.len) {
-                addCut(a, (x * a.dx + y * a.dy) / a.l2);
-                addCut(a, ((b.bx - a.ax) * a.dx + (b.by - a.ay) * a.dy) / a.l2);
-                addCut(b, (-x * b.dx - y * b.dy) / b.l2);
-                addCut(b, ((a.bx - b.ax) * b.dx + (a.by - b.ay) * b.dy) / b.l2);
+                if (!addCut(a, (x * a.dx + y * a.dy) / a.l2) ||
+                    !addCut(a, ((b.bx - a.ax) * a.dx + (b.by - a.ay) * a.dy) / a.l2) ||
+                    !addCut(b, (-x * b.dx - y * b.dy) / b.l2) ||
+                    !addCut(b, ((a.bx - b.ax) * b.dx + (a.by - b.ay) * b.dy) / b.l2)) return memoryError();
             }
         }
     }
@@ -886,7 +983,11 @@ PlanarBooleanResult evaluatePlanarBoolean(
     for (int opIdx = 0; opIdx < 2; ++opIdx) {
         for (size_t ei : byOperand[opIdx]) {
             const int b0 = binY(edges[ei].loY), b1 = binY(edges[ei].hiY);
-            for (int b = b0; b <= b1; ++b) bins[opIdx][b].push_back(ei);
+            for (int b = b0; b <= b1; ++b) {
+                auto& row = bins[opIdx][b];
+                if (!heap.grow(row, u64(row.size()) + 1)) return memoryError();
+                row.push_back(ei);
+            }
         }
     }
 
@@ -913,7 +1014,7 @@ PlanarBooleanResult evaluatePlanarBoolean(
     auto addVertex = [&](f64 x, f64 y) -> u32 {
         const i64 ix = static_cast<i64>(std::floor(x / cell));
         const i64 iy = static_cast<i64>(std::floor(y / cell));
-        i32 id = -1;
+        u32 id = UINT32_MAX;
         f64 best = cell * cell;
         for (i64 dx = -1; dx <= 1; ++dx) {
             for (i64 dy = -1; dy <= 1; ++dy) {
@@ -922,13 +1023,15 @@ PlanarBooleanResult evaluatePlanarBoolean(
                 for (u32 i : it->second) {
                     const f64 d = (points[i][0] - x) * (points[i][0] - x) + (points[i][1] - y) * (points[i][1] - y);
                     if (d <= best) {
-                        id = static_cast<i32>(i);
+                        id = i;
                         best = d;
                     }
                 }
             }
         }
-        if (id >= 0) return static_cast<u32>(id);
+        if (id != UINT32_MAX) return id;
+        if (points.size() >= UINT32_MAX || !heap.grow(points, u64(points.size()) + 1) ||
+            !heap.take(sizeof(Cell2KeyP) + sizeof(std::vector<u32>) + sizeof(u32) + 3 * sizeof(void*))) return UINT32_MAX;
         const u32 nid = static_cast<u32>(points.size());
         points.push_back({x, y});
         buckets[{ix, iy}].push_back(nid);
@@ -964,6 +1067,7 @@ PlanarBooleanResult evaluatePlanarBoolean(
             if (left == right) continue;
             u32 p = addVertex(e.ax + e.dx * a, e.ay + e.dy * a);
             u32 q = addVertex(e.ax + e.dx * b, e.ay + e.dy * b);
+            if (p == UINT32_MAX || q == UINT32_MAX) return memoryError();
             if (p == q) continue;
             if (!left) std::swap(p, q);
             const u64 k = packUndirected(p, q);
@@ -976,6 +1080,8 @@ PlanarBooleanResult evaluatePlanarBoolean(
                 }
                 continue;
             }
+            if (segments.size() >= UINT32_MAX || !heap.grow(segments, u64(segments.size()) + 1) ||
+                !heap.take(sizeof(u64) + sizeof(size_t) + 3 * sizeof(void*))) return memoryError();
             unique.emplace(k, segments.size());
             OutSeg seg{p, q, {}};
             if (curveSource) {
@@ -999,38 +1105,39 @@ PlanarBooleanResult evaluatePlanarBoolean(
         }
     }
 
-    std::vector<std::vector<size_t>> outAdj(points.size());
+    std::vector<u32> offsets, adj;
+    if (!buildIncidentRows<1>(offsets, adj, static_cast<u32>(points.size()), segments.size(),
+            [&](u32 i, u32) { return segments[i].a; }, [](u32 i, u32) { return i; }, heap) ||
+        !heap.take(u64(points.size()) * sizeof(u32) + u64(segments.size()) * (sizeof(u32) + 1))) return memoryError();
     std::vector<u32> inCount(points.size(), 0);
-    for (size_t i = 0; i < segments.size(); ++i) {
-        outAdj[segments[i].a].push_back(i);
-        ++inCount[segments[i].b];
-    }
+    for (const auto& segment : segments) ++inCount[segment.b];
     for (size_t i = 0; i < points.size(); ++i) {
-        if (inCount[i] != outAdj[i].size()) {
+        if (inCount[i] != offsets[i + 1] - offsets[i]) {
             out.ok = false;
             out.error = "Planar Boolean boundary did not close at vertex " + std::to_string(i);
             return out;
         }
     }
 
-    std::vector<i32> next(segments.size(), -1);
+    std::vector<u32> next(segments.size(), UINT32_MAX);
     constexpr f64 tau = 2.0 * 3.14159265358979323846;
     for (size_t i = 0; i < segments.size(); ++i) {
         const u32 a = segments[i].a, b = segments[i].b;
         const Vec2 p = points[a], q = points[b];
         const f64 back = std::atan2(p[1] - q[1], p[0] - q[0]);
         f64 best = kInf;
-        i32 chosen = -1;
-        for (size_t j : outAdj[b]) {
+        u32 chosen = UINT32_MAX;
+        for (u32 k = offsets[b]; k < offsets[b + 1]; ++k) {
+            const u32 j = adj[k];
             const Vec2 r = points[segments[j].b];
             f64 angle = std::fmod(back - std::atan2(r[1] - q[1], r[0] - q[0]) + tau, tau);
             if (angle < 0.0) angle += tau;
             if (angle < best) {
                 best = angle;
-                chosen = static_cast<i32>(j);
+                chosen = j;
             }
         }
-        if (chosen < 0) {
+        if (chosen == UINT32_MAX) {
             out.ok = false;
             out.error = "Planar Boolean produced an open contour";
             return out;

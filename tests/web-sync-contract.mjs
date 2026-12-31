@@ -38,7 +38,7 @@ export async function webSyncContractChecks(options = {}) {
   // 1. SYNC-002 & SYNC-005: Modeling Viewport Floating Origin Sector (128 m)
   // ---------------------------------------------------------------------------
   await check('Modeling Viewport Floating Origin Sector rebases at 128m with sub-0.015mm precision at 10km', () => {
-    assert.ok(hasCode(html, 'const FLOATING_ORIGIN_REBASE_RADIUS=128000;'));
+    assert.ok(hasCode(html, 'const FLOATING_ORIGIN_REBASE_RADIUS=128000.0;'));
     assert.ok(hasCode(html, 'fn objectCenterOffset(p:vec3f,f:ObjectFrame,center:vec3f)->vec3f'));
     assert.ok(hasCode(html, "if (globalThis.frameDatasetDiagnostics) frameReportDataset(canvas, 'floatingOrigin',"));
     assert.ok(hasCode(html, 'element.dataset[name]=JSON.stringify(value)'));
@@ -58,6 +58,7 @@ export async function webSyncContractChecks(options = {}) {
     const uniform = new Uint32Array(32), spans = [];
     const ctx = {
       FrameWasmCore,
+      packedSurfaceIsoColor: mesh => mesh.splineGenerated ? 0xff344999 : 0xff221166,
       scene: {
         center: [0, 0, 0],
         scale: 2 / Math.hypot(100, 100, 100),
@@ -79,7 +80,7 @@ export async function webSyncContractChecks(options = {}) {
       elementMode: 'object',
       shadingMode: 'solid-isoparms',
       elementIds: {object: 0},
-      shadingIds: {'solid-isoparms': 4},
+      shadingInfo: () => FrameWasmCore.viewShading(4),
       clippingPlanes: () => [0.001, 100],
       cameraFocal: () => 1 / Math.tan(Math.PI / 8),
       captureCamera: () => [ctx.yaw, ctx.pitch, ctx.zoom, ctx.panX, ctx.panY, ...ctx.orbitPivot, ...ctx.orbitOffset, ctx.orbitDepth],
@@ -177,7 +178,14 @@ export async function webSyncContractChecks(options = {}) {
     reflected[0] = -1.25;
     reflected[4] = 0.375;
     const replica = {splineGenerated: true};
+    const translated = {}, rotated = {};
     ctx.writePoseUniform(replica, reflected);
+    ctx.writePoseBatch([[translated, farWorld, 0xff221166], [rotated, reflected, 0xff344999]]);
+    assert.deepEqual([...translated.frameWords], [...mesh.frameWords]);
+    assert.deepEqual([...rotated.frameInverse], [...replica.frameInverse]);
+    assert.deepEqual(rotated.frameFloats.slice(0, 19), replica.frameFloats.slice(0, 19));
+    assert.equal(rotated.frameWords[19], 0xff344999);
+    assert.equal(replica.frameWords[29], 1);
     ctx.scene.meshes.push(replica);
     for (const x of [123456.75, -7654321.625, 10000000.875]) {
       ctx.scene.center = [x, 123, -2 * x];
@@ -202,7 +210,7 @@ export async function webSyncContractChecks(options = {}) {
   // 2. SYNC-002 & SYNC-005: FramePathTracer Floating Origin Sector
   // ---------------------------------------------------------------------------
   await check('FramePathTracer Floating Origin Sector preserves exact Float64 relative inverse at 10km', () => {
-    assert.ok(hasCode(html, 'this.rebaseRadius = 128000;'));
+    assert.ok(hasCode(html, 'globalThis.frameWasm.needsRebase(this.gpuOrigin, camPosWorld)'));
     assert.ok(hasCode(html, 'syncFloatingOrigin(camPosWorld)'));
     assert.ok(hasCode(html, 'const itx = -(inv[0] * tx + inv[4] * ty + inv[8] * tz);'));
 

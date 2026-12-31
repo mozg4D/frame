@@ -20,7 +20,7 @@ namespace frame::io {
 
 // =============================================================================
 // Unified Web-Contract 3D & Vector CAD Decoders (Phase 5b)
-// Single portable C++23 source shared by Frame.exe and wasm/frame-core.wasm.
+// Single portable C++23 source shared by Frame.exe and the embedded WASM core.
 // Zero Win32, DOM, GPU, or exception dependencies.
 // =============================================================================
 
@@ -165,24 +165,26 @@ bool parseDxfWeb(std::span<const u8> bytes,
 // 4. STEP ISO 10303-21 Part-21 B-Rep Decoder (via shared surface_builder)
 // -----------------------------------------------------------------------------
 
-struct StepDecodeOptions {
-    bool rejectAssemblies = true; // PWA contract: reject MAPPED_ITEM / non-identity ITEM_DEFINED_TRANSFORMATION
-};
-
 struct StepPart {
     std::string      name;
     std::vector<f32> vertices; // vertexCount * 3 (Frame Y-up mm)
     std::vector<u32> indices;  // triangleCount * 3
 };
 
+struct StepInstance {
+    u32 part;
+    std::string name;
+    Mat4d local; // Frame Y-up, translation in mm
+};
+
 struct ParsedStepScene {
     std::vector<StepPart> parts;
+    std::vector<StepInstance> instances; // Empty when each part occurs once at the origin.
 };
 
 bool parseStepWeb(std::span<const u8> bytes,
                   ParsedStepScene& out,
-                  std::string* outError = nullptr,
-                  const StepDecodeOptions& options = {});
+                  std::string* outError = nullptr);
 
 // -----------------------------------------------------------------------------
 // 5. glTF 2.0 / GLB Decoder (All 13 Extensions, Welding, Skinning, Skeleton)
@@ -197,8 +199,6 @@ struct GltfExternalResource {
 struct GltfDecodeOptions {
     f64  units             = 1000.0; // PWA mm = 1000.0; Frame.exe meters = 1.0
     bool allowSkeletonOnly = false;
-    bool strictExtensions  = false;  // If true, fail on unsupported extensionsRequired
-    bool strictValidation  = false;  // If true, fail on malformed buffers/nodes/indices (desktop GLB strict tests)
     // Synchronous file hosts may resolve a URI on first use, while browser workers receive a preloaded table.
     std::function<bool(std::string_view, std::span<const u8>&)> externalResource;
     // Opt in only if BIN and explicit resources outlive all image payload reads.
@@ -381,7 +381,7 @@ struct GltfDocument {
     std::span<const u8> binChunk{};
     bool hasBin = false;
 
-    bool read(std::span<const u8> primaryBytes, bool strict, std::string* error);
+    bool read(std::span<const u8> primaryBytes, std::string* error);
     std::vector<std::string_view> externalUris() const;
     bool decode(std::span<const GltfExternalResource> externalResources,
                 ParsedGltfScene& out, std::string* error, const GltfDecodeOptions& options) const;

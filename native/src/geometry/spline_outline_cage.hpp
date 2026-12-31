@@ -123,42 +123,23 @@ struct OutlineApplyResult {
     OutlineReport  report{};
 };
 
-// Exact port of FrameGeometryKernel `analyzeSplineOutline`.
 OutlineAnalysis analyzeSplineOutline(const SplineCageData& data,
                                      const std::vector<std::string>& segmentIds,
                                      const OutlineOptions& options = {});
 
-// Exact port of FrameGeometryKernel `prepareSplineOutlineFlexible` (2D planar or 3D Bishop ribbon).
-bool prepareSplineOutlineFlexible(const SplineCageData& data,
+// Resolve the source once into planar paths or a 3D Bishop ribbon.
+bool prepareSplineOutline(const SplineCageData& data,
                                   const std::vector<std::string>& segmentIds,
                                   const OutlineOptions& options,
                                   PreparedSplineOutline& outPrepared,
                                   std::string* outError = nullptr);
 
-// Exact port of FrameGeometryKernel `prepareSplineOutline` (2D planar only).
-bool prepareSplineOutlinePlanar(const SplineCageData& data,
-                                const std::vector<std::string>& segmentIds,
-                                const OutlineOptions& options,
-                                PreparedSplineOutline& outPrepared,
-                                std::string* outError = nullptr);
-
-// Exact port of FrameGeometryKernel `applySplineOutline` (accepts optional pre-prepared handle).
 bool applySplineOutline(const SplineCageData& data,
                         const std::vector<std::string>& segmentIds,
                         f64 distance,
-                        const OutlineOptions& options,
-                        const PreparedSplineOutline* cached,
+                        bool inner,
+                        const PreparedSplineOutline& prepared,
                         OutlineApplyResult& outResult,
                         std::string* outError = nullptr);
-
-// Exact port of FrameGeometryKernel `distribute(positions, indices, count, seed)` (stratified LCG).
-bool distributeSurfacePoints(const f32* posPtr,
-                             u32 vertCount,
-                             const u32* idxPtr,
-                             u32 idxCount,
-                             u32 count,
-                             u32 seed,
-                             std::vector<f64>& outSamples6,
-                             std::string* outError = nullptr);
 
 } // namespace frame::spline_outline_cage

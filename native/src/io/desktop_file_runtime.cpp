@@ -5,6 +5,7 @@
 #include "core/job_system.hpp"
 #include "core/utf8_path.hpp"
 #include "io/extra_io.hpp"
+#include "io/file_bytes.hpp"
 #include "io/file_instance.hpp"
 #include "io/hash_codec.hpp"
 #include "io/player_overlay.hpp"
@@ -13,7 +14,6 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <string>
 #include <vector>
 
@@ -35,7 +35,7 @@ bool writeBytesToFile(const std::filesystem::path& outPath,
             ? "FILE_EXISTS: File already exists and createOnly is true" : "Failed to create file";
         return false;
     }
-    if (!bytes.empty()) out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    io::writeFileBytes(out, bytes);
     out.close();
     std::error_code ec;
     if (out.good()) {
@@ -71,10 +71,9 @@ u32 PluginHost::discover(const std::filesystem::path& pluginsRoot) {
             isCanonical = false;
         }
         if (ec) continue;
-        std::ifstream ifs(manifestPath, std::ios::binary);
-        if (!ifs.is_open()) continue;
-        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        if (!ifs.bad() && registerFromJson(content, directory, nullptr, isCanonical)) ++loaded;
+        std::string content;
+        if (io::readFileBytes(manifestPath, content) && registerFromJson(content, directory, nullptr, isCanonical))
+            ++loaded;
     }
     return loaded;
 }
@@ -182,13 +181,7 @@ public:
     }
 
     bool readFileBytes(std::string_view pathUtf8, std::vector<u8>& outBytes, std::string& outErr) override {
-        std::ifstream file(pathFromUtf8(pathUtf8), std::ios::binary);
-        if (!file) {
-            outErr = "Failed to open file: " + std::string(pathUtf8);
-            return false;
-        }
-        outBytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
-        return true;
+        return io::readFileBytes(pathFromUtf8(pathUtf8), outBytes, &outErr);
     }
 
     bool writeFileBytes(std::string_view pathUtf8, std::span<const u8> bytes, bool createOnly, std::string& outErr) override {

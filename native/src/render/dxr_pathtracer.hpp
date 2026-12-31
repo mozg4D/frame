@@ -28,7 +28,7 @@ struct PathTracerSettings {
     PathTracerDenoiser denoiser         = PathTracerDenoiser::AutoDlssRR;
     gpu::DlssQuality   dlssQuality      = gpu::DlssQuality::Quality;
     u32                sppPerFrame      = 1;
-    u32                maxBounces       = 4;
+    u8                 maxBounces       = 4;
     bool               enableGround     = false;
     bool               showGrid         = true;
     bool               showWireframe    = false;

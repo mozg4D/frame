@@ -26,7 +26,7 @@ bool finiteVec(const Vec3d& v) noexcept {
 
 } // namespace
 
-bool parseShadingMode(std::string_view raw, bool allowLegacyAliases,
+bool parseShadingMode(std::string_view raw,
                       ShadingHashCode& outHash, u8& outSaved) noexcept {
     if (raw.empty()) return false;
     for (u8 i = 0u; i < kShadingCount; ++i) {
@@ -36,43 +36,22 @@ bool parseShadingMode(std::string_view raw, bool allowLegacyAliases,
             return true;
         }
     }
-    if (!allowLegacyAliases) return false;
-
-    const std::string ls = toLowerAscii(raw);
-    if (ls.size() == 1u && ls[0] >= '0' && ls[0] <= '8') {
-        const u8 saved = static_cast<u8>(ls[0] - '0');
-        outSaved = saved;
-        outHash = static_cast<ShadingHashCode>(kSavedToHash[saved]);
-        return true;
-    }
-    std::string_view norm = ls;
-    if (ls == "wire")                  norm = "wireframe";
-    else if (ls == "solid_wire")       norm = "solid-wire";
-    else if (ls == "solid_isoparms")   norm = "solid-isoparms";
-    else if (ls == "isoparms-only")    norm = "isoparms";
-    else if (ls == "none")             norm = "off";
-    else if (ls == "render_wire")      norm = "render-wire";
-    else if (ls == "render_isoparms")  norm = "render-isoparms";
-
-    for (u8 i = 0u; i < kShadingCount; ++i) {
-        if (norm == kShadingTokens[i]) {
-            outHash = static_cast<ShadingHashCode>(i);
-            outSaved = kHashToSaved[i];
-            return true;
-        }
-    }
     return false;
 }
 
-u32 packShadingInfo(ShadingHashCode code, u8 webViewKind) noexcept {
+u32 packShadingInfo(ShadingHashCode code) noexcept {
+    const auto solid = toSolidShading(code);
+    const u32 pipeline = solid == ShadingHashCode::Solid ? 1u :
+                         solid == ShadingHashCode::SolidWire ? 2u :
+                         solid == ShadingHashCode::SolidIsoparms ? 3u : 0u;
     const u32 bits =
         (isSurfaceShading(code) ? 1u : 0u) |
         (isRenderShading(code) ? 2u : 0u) |
         (isSurfaceNoLines(code) ? 4u : 0u) |
         (hasLineShading(code) ? 8u : 0u) |
         (static_cast<u32>(toRenderShading(code)) << 8u) |
-        (static_cast<u32>(toSolidShading(code)) << 12u) |
-        (static_cast<u32>(defaultViewShading(webViewKind)) << 16u);
+        (static_cast<u32>(solid) << 12u) |
+        (pipeline << 4u);
     return bits;
 }
 
@@ -167,14 +146,13 @@ FramingPlan planCameraFraming(u8 webKind,
                           (centerMm.y - sceneCenterMm.y) * sceneScale,
                           (centerMm.z - sceneCenterMm.z) * sceneScale};
     const Vec3d c = rotateViewPoint(pointNorm, yawRad, pitchRad, rollRad, k);
-    const f64 radiusNorm = std::max(1e-9, diagMm * sceneScale * 0.5);
-    const f64 depthNorm = radiusNorm * 2.8;
-
-    const f64 clampedFov = std::clamp(fovYDeg, 1.0, 175.0);
-    const f64 tanHalf = std::tan(clampedFov * (3.14159265358979323846 / 360.0));
-    const f64 tanRef  = std::tan(22.5 * (3.14159265358979323846 / 180.0));
-    const f64 radiusMm = radiusNorm / sceneScale;
-    const f64 distMm = (tanHalf > 1e-9) ? (2.8 * radiusMm * (tanRef / tanHalf)) : (2.8 * radiusMm);
+    if (!(fovYDeg > 0.0 && fovYDeg < 180.0)) return plan;
+    // Keep Frame's 45 degree framing. A sphere subtends asin(radius / distance).
+    // A point has no visible extent and needs a non-zero camera distance.
+    const f64 radiusMm = diagMm > 0.0 ? diagMm * 0.5 : 0.1;
+    const f64 halfAngle = fovYDeg * (3.14159265358979323846 / 360.0);
+    const f64 distMm = radiusMm * (2.8 * std::sin(3.14159265358979323846 / 8.0) / std::sin(halfAngle));
+    const f64 depthNorm = distMm * sceneScale;
     const f64 orthoHalfMm = 1.1 * radiusMm;
 
     plan.targetMm          = centerMm;
@@ -184,7 +162,7 @@ FramingPlan planCameraFraming(u8 webKind,
     plan.distanceMm        = distMm;
     plan.orthoHalfHeightMm = orthoHalfMm;
     plan.orbitDepthNorm    = depthNorm;
-    plan.zoomNorm          = k ? (1.0 / (radiusNorm * 1.1)) : 1.0;
+    plan.zoomNorm          = k ? (1.0 / (orthoHalfMm * sceneScale)) : 1.0;
     plan.valid             = finiteVec(plan.orbitOffsetNorm) && std::isfinite(plan.zoomNorm) &&
                              std::isfinite(plan.distanceMm) && std::isfinite(plan.orthoHalfHeightMm);
     return plan;
@@ -261,28 +239,30 @@ bool computeClipPlanes(u8 webKind,
     return std::isfinite(outNearNorm) && std::isfinite(outFarNorm);
 }
 
-bool FloatingOriginState::evaluateViewportRebase(Vec3d anchorMm, bool interactionActive, Vec3d& outDeltaMm) noexcept {
-    outDeltaMm = {0.0, 0.0, 0.0};
-    if (interactionActive || !finiteVec(anchorMm)) return false;
-    const Vec3d d = anchorMm - originMm;
-    const f64 distSq = d.x * d.x + d.y * d.y + d.z * d.z;
-    if (!std::isfinite(distSq) || distSq <= kRebaseRadiusMm * kRebaseRadiusMm) return false;
-    outDeltaMm = d;
-    originMm = anchorMm;
-    ++rebaseCount;
+bool needsRebase(Vec3d originMm, Vec3d anchorMm, bool interactionActive) noexcept {
+    if (interactionActive) return false;
+    const Vec3d delta = anchorMm - originMm;
+    const f64 distance2 = dot(delta, delta);
+    return std::isfinite(distance2) && distance2 > kRebaseRadiusMm * kRebaseRadiusMm;
+}
+
+static bool rebase(Vec3d& origin, u64& count, Vec3d anchor, bool interaction, Vec3d& delta) noexcept {
+    if (!needsRebase(origin, anchor, interaction)) {
+        delta = {};
+        return false;
+    }
+    delta = anchor - origin;
+    origin = anchor;
+    ++count;
     return true;
 }
 
+bool FloatingOriginState::evaluateViewportRebase(Vec3d anchorMm, bool interactionActive, Vec3d& outDeltaMm) noexcept {
+    return rebase(originMm, rebaseCount, anchorMm, interactionActive, outDeltaMm);
+}
+
 bool FloatingOriginState::evaluatePathTracerRebase(Vec3d camPosMm, Vec3d& outDeltaMm) noexcept {
-    outDeltaMm = {0.0, 0.0, 0.0};
-    if (!finiteVec(camPosMm)) return false;
-    const Vec3d d = camPosMm - pathTracerOriginMm;
-    const f64 distSq = d.x * d.x + d.y * d.y + d.z * d.z;
-    if (!std::isfinite(distSq) || distSq <= kRebaseRadiusMm * kRebaseRadiusMm) return false;
-    outDeltaMm = d;
-    pathTracerOriginMm = camPosMm;
-    ++pathTracerRebases;
-    return true;
+    return rebase(pathTracerOriginMm, pathTracerRebases, camPosMm, false, outDeltaMm);
 }
 
 ViewStatus planViewSet(const ViewSetRequest& req,
@@ -294,44 +274,28 @@ ViewStatus planViewSet(const ViewSetRequest& req,
 
     // 1. Validate index
     u32 targetIdx = ctx.currentIndex;
-    bool targetDetached = ctx.currentDetached;
     if (req.presentMask & kViewHasIndex) {
-        if (ctx.gestureActive) {
-            outError = "Cannot switch view during active gesture";
-            return ViewStatus::Busy;
-        }
         if (req.index < 0 || req.index > static_cast<i64>(std::numeric_limits<u32>::max())) {
             outError = "Unknown view instance: " + std::to_string(req.index);
             return ViewStatus::InvalidArgument;
         }
-        const u32 idx = static_cast<u32>(req.index);
-        if (idx <= 3u) {
-            targetIdx = idx;
-            targetDetached = false;
-        } else {
-            const bool found = std::find(ctx.openDetachedIndices.begin(),
-                                         ctx.openDetachedIndices.end(), idx) != ctx.openDetachedIndices.end();
-            if (!found) {
-                outError = "Unknown view instance: " + std::to_string(req.index);
-                return ViewStatus::InvalidArgument;
-            }
-            targetIdx = idx;
-            targetDetached = true;
+        targetIdx = static_cast<u32>(req.index);
+        if (targetIdx >= 4u && !ctx.requestedDetachedOpen) {
+            outError = "Unknown view instance: " + std::to_string(req.index);
+            return ViewStatus::InvalidArgument;
         }
-        outPlan.applyMask |= kViewHasIndex;
     }
 
     // 2. Validate shading
     if (req.presentMask & kViewHasShading) {
         ShadingHashCode sh{};
         u8 saved = 0u;
-        if (!parseShadingMode(req.shading, req.allowLegacyShadingAliases, sh, saved)) {
+        if (!parseShadingMode(req.shading, sh, saved)) {
             outError = "Unknown shading mode: " + std::string(req.shading);
             return ViewStatus::InvalidArgument;
         }
         outPlan.shadingHash = sh;
         outPlan.shadingSaved = saved;
-        outPlan.applyMask |= kViewHasShading;
     }
 
     // 3. Validate selection mode
@@ -342,7 +306,6 @@ ViewStatus planViewSet(const ViewSetRequest& req,
             return ViewStatus::InvalidArgument;
         }
         outPlan.modeCode = static_cast<u8>(m);
-        outPlan.applyMask |= kViewHasMode;
     }
 
     // 4. Validate coordinates
@@ -356,12 +319,11 @@ ViewStatus planViewSet(const ViewSetRequest& req,
             outError = "Invalid coordinate space: " + std::string(req.coordinates);
             return ViewStatus::InvalidArgument;
         }
-        outPlan.applyMask |= kViewHasCoordinates;
     }
 
     // 5. Validate focus vs focusSelection mutual exclusion
-    const bool hasFocus = (req.presentMask & kViewHasFocus) != 0u && !req.focus.empty();
-    const bool wantFocusSel = (req.presentMask & kViewHasFocusSelection) != 0u && req.focusSelection;
+    const bool hasFocus = (req.presentMask & kViewHasFocus) != 0u;
+    const bool wantFocusSel = (req.presentMask & kViewHasFocusSelection) != 0u;
     if (hasFocus && wantFocusSel) {
         outError = "Specify either focus or focusSelection, not both";
         return ViewStatus::InvalidArgument;
@@ -369,8 +331,7 @@ ViewStatus planViewSet(const ViewSetRequest& req,
 
     // 6. Validate camera record and animation lock on main view 0
     if (req.presentMask & kViewHasCamera) {
-        const bool camTargetsMain = (req.presentMask & kViewHasIndex) ? !targetDetached : !ctx.currentDetached;
-        if (camTargetsMain && ctx.mainNavOwnedByAnimation) {
+        if (targetIdx < 4u && ctx.mainNavOwnedByAnimation) {
             outError = "Camera animation owns the main view";
             return ViewStatus::AnimationLocked;
         }
@@ -378,188 +339,54 @@ ViewStatus planViewSet(const ViewSetRequest& req,
             outError = "Invalid camera record";
             return ViewStatus::InvalidArgument;
         }
-        outPlan.applyMask |= kViewHasCamera;
-        outPlan.applyCamToMain = camTargetsMain;
-        if (req.camera.size() >= 23u) {
-            outPlan.camActiveIndex = static_cast<u8>(req.camera[21]);
-            outPlan.camSingle = req.camera[22] != 0.0;
-        } else {
-            outPlan.camActiveIndex = 0u;
-            outPlan.camSingle = true;
-        }
-        if (req.camera.size() == 27u) {
-            for (u8 i = 0u; i < 4u; ++i) {
-                outPlan.camHashShadings[i] = static_cast<u8>(req.camera[23u + i]);
-            }
-        } else {
-            outPlan.camHashShadings = {4u, 3u, 3u, 3u};
-        }
+    }
+    if ((hasFocus || wantFocusSel) && targetIdx == 0u && ctx.mainNavOwnedByAnimation) {
+        outError = "Camera navigation is owned by animation";
+        return ViewStatus::AnimationLocked;
     }
 
-    // 7. Focus animation lock check (after camera check, matching PWA order)
-    if (hasFocus || wantFocusSel) {
-        const u32 focusIdx = (req.presentMask & kViewHasIndex)
-            ? targetIdx
-            : (outPlan.applyCamToMain && (req.presentMask & kViewHasCamera)
-                   ? static_cast<u32>(outPlan.camActiveIndex)
-                   : targetIdx);
-        const bool focusDetached = (req.presentMask & kViewHasIndex)
-            ? targetDetached
-            : (outPlan.applyCamToMain ? false : targetDetached);
-        if (!focusDetached && focusIdx == 0u && ctx.mainNavOwnedByAnimation) {
-            outError = "Camera navigation is owned by animation";
-            return ViewStatus::AnimationLocked;
-        }
-        if (hasFocus) outPlan.applyMask |= kViewHasFocus;
-        if (wantFocusSel) outPlan.applyMask |= kViewHasFocusSelection;
-    }
-
-    // 8. Layout & transform options (quantize then snap precedence matching PWA setTransformOptions; UV forces pivot off)
-    if (req.presentMask & kViewHasSingle) {
-        outPlan.single = req.single;
-        outPlan.applyMask |= kViewHasSingle;
-    }
-    bool nextUv = ctx.currentUv;
-    if (req.presentMask & kViewHasUv) {
-        nextUv = req.uv;
-        outPlan.applyMask |= kViewHasUv;
-    }
-    bool nextPivot = ctx.currentPivot;
-    if (req.presentMask & kViewHasPivot) {
-        nextPivot = req.pivot;
-        outPlan.applyMask |= kViewHasPivot;
-    }
-    if (nextUv) nextPivot = false;
-
-    bool nextQuant = ctx.currentQuantize;
-    bool nextSnap  = ctx.currentSnap;
-    if (req.presentMask & kViewHasQuantize) {
-        nextQuant = req.quantize;
-        if (nextQuant) nextSnap = false;
-        outPlan.applyMask |= kViewHasQuantize;
-    }
-    if (req.presentMask & kViewHasSnap) {
-        nextSnap = req.snap;
-        if (nextSnap) nextQuant = false;
-        outPlan.applyMask |= kViewHasSnap;
-    }
-
-    outPlan.targetIndex    = targetIdx;
-    outPlan.targetDetached = targetDetached;
-    outPlan.finalUv        = nextUv;
-    outPlan.finalPivot     = nextPivot;
-    outPlan.finalQuantize  = nextQuant;
-    outPlan.finalSnap      = nextSnap;
+    const auto flags = [](bool snap, bool quantize, bool pivot, bool uv) -> u32 {
+        return (snap ? 1u : 0u) | (quantize ? 2u : 0u) | (pivot ? 4u : 0u) | (uv ? 8u : 0u);
+    };
+    const auto tools = resolveViewTools(flags(ctx.currentSnap, ctx.currentQuantize, ctx.currentPivot, ctx.currentUv),
+                                        (req.presentMask / kViewHasSnap) & 15u,
+                                        flags(req.snap, req.quantize, req.pivot, req.uv));
+    outPlan.targetIndex = targetIdx;
+    outPlan.single = req.single;
+    outPlan.applyMask = req.presentMask;
+    outPlan.finalSnap = (tools & 1u) != 0;
+    outPlan.finalQuantize = (tools & 2u) != 0;
+    outPlan.finalPivot = (tools & 4u) != 0;
+    outPlan.finalUv = (tools & 8u) != 0;
     return ViewStatus::Ok;
 }
 
-void ViewWindowRegistry::reset() {
-    entries_.clear();
-    entries_.reserve(8u);
-    for (u8 i = 0u; i < 4u; ++i) {
-        entries_.push_back(ViewWindowEntry{i, i, 0u, true, true, false, false});
-    }
-    activeIndex_ = 0u;
-    nextDetachedIndex_ = 4u;
-}
-
-bool ViewWindowRegistry::available(u32 index) const noexcept {
-    for (const auto& e : entries_) {
-        if (e.index == index && !e.closing) return true;
-    }
-    return false;
-}
-
-ViewStatus ViewWindowRegistry::open(u8 sourceKind, bool gestureBusy,
-                                    u32& outIndex, u32& outSlot, std::string& outError) {
-    outIndex = 0u;
-    outSlot = 0u;
-    outError.clear();
-    if (gestureBusy) {
-        outError = "Cannot open view window during active gesture";
-        return ViewStatus::Busy;
-    }
-    if (sourceKind > 3u) {
-        outError = "Invalid source view index";
-        return ViewStatus::InvalidArgument;
-    }
-    // Allocate lowest unused positive slot (1, 2, 3, ...)
-    u32 slot = 1u;
-    for (;;) {
-        bool used = false;
-        for (const auto& e : entries_) {
-            if (e.detached && !e.closing && e.slot == slot) { used = true; break; }
-        }
-        if (!used) break;
-        ++slot;
-    }
-    const u32 idx = nextDetachedIndex_++;
-    entries_.push_back(ViewWindowEntry{idx, sourceKind, slot, true, true, false, true});
-    activeIndex_ = idx;
-    outIndex = idx;
-    outSlot = slot;
+ViewStatus ViewWindowRegistry::open(u32 source, WindowViews& views) {
+    if (source >= occupied_.size()) return ViewStatus::InvalidArgument;
+    auto& slots = occupied_[source];
+    const auto slot = static_cast<size_t>(std::find(slots.begin(), slots.end(), false) - slots.begin());
+    // Placement is per source projection. Encode it in the root ID so
+    // closing a sibling cannot renumber any surviving pane.
+    const u64 root = 4u + 4u * (static_cast<u64>(slot) * 4u + source);
+    if (root + 3u >= UINT32_MAX) return ViewStatus::OutOfRange;
+    if (slot == slots.size()) slots.push_back(true);
+    else slots[slot] = true;
+    views.root = static_cast<u32>(root);
+    views.placement = static_cast<u32>(slot);
+    for (u32 kind = 0; kind < views.pane.size(); ++kind)
+        views.pane[kind] = views.root + ((kind + 4u - source) % 4u);
     return ViewStatus::Ok;
 }
 
-ViewStatus ViewWindowRegistry::focus(u32 index, std::string& outError) {
-    outError.clear();
-    for (const auto& e : entries_) {
-        if (e.index == index && !e.closing) {
-            activeIndex_ = index;
-            return ViewStatus::Ok;
-        }
-    }
-    outError = "Invalid view instance";
-    return ViewStatus::NotFound;
-}
-
-ViewStatus ViewWindowRegistry::close(u32 index, bool gestureBusy,
-                                     u32& outFallbackIndex, std::string& outError) {
-    outFallbackIndex = activeIndex_;
-    outError.clear();
-    if (index < 4u) {
-        outError = "Cannot close main view";
-        return ViewStatus::InvalidArgument;
-    }
-    if (gestureBusy) {
-        outError = "Cannot close view window during active gesture";
-        return ViewStatus::Busy;
-    }
-    for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-        if (it->index == index) {
-            entries_.erase(it);
-            if (activeIndex_ == index) activeIndex_ = 0u;
-            outFallbackIndex = activeIndex_;
-            return ViewStatus::Ok;
-        }
-    }
-    outError = "Invalid view instance";
-    return ViewStatus::NotFound;
-}
-
-ViewStatus ViewWindowRegistry::setLayout(u32 index, bool single, std::string& outError) {
-    outError.clear();
-    for (auto& e : entries_) {
-        if (e.index == index && !e.closing) {
-            e.single = single;
-            return ViewStatus::Ok;
-        }
-    }
-    outError = "Invalid view instance";
-    return ViewStatus::NotFound;
-}
-
-ViewStatus ViewWindowRegistry::setLifecycle(u32 index, bool ready, bool closing, std::string& outError) {
-    outError.clear();
-    for (auto& e : entries_) {
-        if (e.index == index) {
-            e.ready = ready;
-            e.closing = closing;
-            return ViewStatus::Ok;
-        }
-    }
-    outError = "Invalid view instance";
-    return ViewStatus::NotFound;
+bool ViewWindowRegistry::close(u32 root) noexcept {
+    if (root < 4u || (root % 4u) != 0u) return false;
+    const u32 group = root / 4u - 1u;
+    auto& slots = occupied_[group % 4u];
+    const u32 slot = group / 4u;
+    if (slot >= slots.size() || !slots[slot]) return false;
+    slots[slot] = false;
+    while (!slots.empty() && !slots.back()) slots.pop_back();
+    return true;
 }
 
 } // namespace frame::editor::view

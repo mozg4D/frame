@@ -45,6 +45,17 @@ def pe_text(image, link_map=None):
     return sha256(data[offset:offset + length]).hexdigest()
 
 
+def embedded_core(html_bytes):
+    payload = re.search(rb'<script id="frame-core" type="text/plain">([^<]+)</script>', html_bytes)
+    if not payload:
+        raise ValueError('Missing embedded core')
+    module = gzip.decompress(b64decode(payload[1], validate=True))
+    integrity = b'sha256-' + b64encode(sha256(module).digest())
+    if b'<meta name="frame-wasm" content="' + integrity + b'">' not in html_bytes:
+        raise ValueError('Stale embedded WASM')
+    return module
+
+
 def verify_exe_image(path, core_id, html_bytes=None, wasm_bytes=None):
     """Verify coreSourceId in the PE body and, for shipping EXE, the FRMP0001 web-exporter overlay."""
     data = Path(path).read_bytes()
@@ -82,8 +93,7 @@ def verify_exe_image(path, core_id, html_bytes=None, wasm_bytes=None):
     if html_bytes is not None:
         expected['index.html'] = html_bytes
     if wasm_bytes is not None:
-        payload = re.search(rb'<script id="frame-core" type="text/plain">([^<]+)</script>', html_bytes or b'')
-        if not payload or gzip.decompress(b64decode(payload[1])) != wasm_bytes:
+        if embedded_core(html_bytes) != wasm_bytes:
             raise ValueError('Stale embedded WASM')
         if exporter[2] != 1:
             raise ValueError('Unexpected duplicate web-exporter resources')
@@ -240,16 +250,16 @@ def verify_wasm_symbols(wasm_bytes, symbol_map_text, expected_exports):
 
 
 def verify_pair(registry, desktop, wasm_dir):
-    for key, filename in [('binary', 'Frame.exe'), ('wasm', 'wasm/frame-core.wasm'), ('shell', 'index.html')]:
-        if b64encode(sha256(Path(filename).read_bytes()).digest()).decode() != registry[key]:
-            raise ValueError('Recapture live registries for ' + filename)
+    html_bytes = Path('index.html').read_bytes()
+    wasm_bytes = embedded_core(html_bytes)
+    for key, blob in [('binary', Path('Frame.exe').read_bytes()), ('wasm', wasm_bytes), ('shell', html_bytes)]:
+        if b64encode(sha256(blob).digest()).decode() != registry[key]:
+            raise ValueError('Recapture live registries for ' + key)
     for host, directory in [('desktop', desktop), ('wasm', wasm_dir)]:
         if registry['coreSourceId'] not in read(directory / 'generated/frame_core_id.hpp'):
             raise ValueError('Rebuild stale ' + host + ' link evidence')
-    wasm_bytes = Path('wasm/frame-core.wasm').read_bytes()
-    if sha256((wasm_dir / 'frame_core_io_wasm.wasm').read_bytes()).hexdigest() != sha256(wasm_bytes).hexdigest():
+    if (wasm_dir / 'frame_core_io_wasm.wasm').read_bytes() != wasm_bytes:
         raise ValueError('Mapped WASM differs from the shipping module')
-    html_bytes = Path('index.html').read_bytes()
     verify_exe_image(desktop / 'frame_native.exe', registry['coreSourceId'])
     verify_exe_image(Path('Frame.exe'), registry['coreSourceId'], html_bytes=html_bytes, wasm_bytes=wasm_bytes)
 
@@ -361,9 +371,9 @@ def require_spline_links(pc, web, objects, functions, exports, refs, *, tangent_
         'splineResolver': ('cage_resolver::resolveCage', 'cage_resolver::resolveCageCells',
                            ['resolve', 'translated_rings', 'ring_candidate']),
         'splineClassification': ('surface_builder::classifyQuad', 'surface_builder::classifySurfaceCell',
-                                 ['classify_cell', 'surface_kinds']),
+                                 ['surface_kinds']),
         'splineCopy': ('spline_authoring::planSplineCopies', 'spline_authoring::applySplineCopyOrExtrude',
-                       ['copy_plan', 'extrude_v1']),
+                       ['extrude_v1']),
         'splineCut': ('spline_line_cut::execute', 'editor::cutSplineInView', ['line_cut']),
         'tangentEdit': ('spline_authoring::editTangents', 'spline_edit::setVertexHandles',
                         ['tangent_ends', 'set_soft']),
@@ -595,9 +605,9 @@ def require_project_links(pc, web, objects, functions, exports, refs):
     impl = 'frame::projectPointMm'
     cam_method = 'frame::ViewportCamera::projectWorldMmToScreen'
     consumer = 'frame::editor::ai_detail::registerViewAndDiagnostics'
-    abi = 'frame_wasm_project_point_v1'
+    abi = 'frame_wasm_doc_session_exec_v1'
     if ({'pure_math.cpp', 'viewport_camera.cpp', 'frame_ai_views.cpp'} - objects
-            or consumer not in pc
+            or consumer not in pc or impl not in web
             or abi not in (functions & set(exports) & refs)):
         raise ValueError('Missing portable point projection link evidence')
     return dict(desktop=consumer, implementation=impl, wasmExport=abi,
@@ -742,9 +752,8 @@ def require_creation_links(pc, web, objects, functions, exports, refs):
              'frame::editor::creation::validateCreateInputs',
              'frame::editor::creation::resolveCreateName')
     abis = ('frame_wasm_creation_catalog_v1',
-            'frame_wasm_validate_params_v1',
             'frame_wasm_plan_creation_placement_v1',
-            'frame_wasm_validate_create_inputs_v1')
+            'frame_wasm_doc_session_exec_v1')
     needed_objs = {'creation_edit.cpp', 'scene_creation.cpp', 'frame_ai_tools.cpp'}
     linked = functions & set(exports) & refs
     if (needed_objs - objects
@@ -878,7 +887,7 @@ def require_author_links(pc, web, objects, functions, exports, refs):
     """Verify shared portable C++23 AuthorData contract linkage across Desktop and WASM."""
     abis = ('frame_wasm_author_validate_v1',
             'frame_wasm_author_transform_v1',
-            'frame_wasm_doc_session_dispatch_v1',
+            'frame_wasm_doc_session_exec_v1',
             'frame_wasm_author_reference_status_v1')
     consumer = 'frame::editor::ai_detail::registerCollaborationAndData'
     if ({'author_contract.cpp', 'frame_value.cpp', 'frame_ai_collaboration.cpp'} - objects
@@ -925,7 +934,7 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
         'historyCut': ('frame::editor::historyCut', 'frame::SceneStore::enforceHistoryBudget',
                        'frame_wasm_doc_session_history_v1', 'command_service.cpp'),
         'docStatus': ('frame::doc::referenceStatus', 'frame::editor::ai_detail::registerViewAndDiagnostics',
-                      'frame_wasm_doc_session_dispatch_v1', 'documentation.cpp'),
+                      'frame_wasm_doc_session_exec_v1', 'documentation.cpp'),
         'docAppend': ('frame::doc::admission', 'frame::hash::importHashToScene',
                       'frame_wasm_doc_v1', 'documentation.cpp'),
         'scopedRefs': ('frame::editor::author::remapAuthorRefsArray', 'frame::io::FileInstanceManager::localizeFileInstance',
@@ -1057,9 +1066,10 @@ def require_spline_ops_links(pc, web, objects, functions, exports, refs):
                     'frame::spline_outline_cage::applySplineOutline',
                     'frame::spline_authoring::applySplineCopyOrExtrude')
     wasm_syms = ('frame::editor::spline_ops::planMaterialRemapRanges',
-                 'frame::spline_outline_cage::prepareSplineOutlinePlanar')
+                 'frame::spline_outline_cage::prepareSplineOutline', 'frame::spline_outline_cage::applySplineOutline')
     abis = ('frame_wasm_spline_edit_plan_v1',
-            'frame_wasm_spline_extrude_v1',
+            'frame_wasm_spline_extrude_v1', 'frame_wasm_spline_outline_prepare',
+                   'frame_wasm_spline_outline_apply', 'frame_wasm_spline_outline_free',
             'frame_wasm_patch_remap_v1')
     needed_objs = {'spline_ops_edit.cpp', 'spline_outline_cage.cpp', 'spline_authoring.cpp', 'frame_ai_editing.cpp'}
     linked = functions & set(exports) & refs
@@ -1117,7 +1127,6 @@ def require_anim_edit_links(pc, web, objects, functions, exports, refs):
                  'frame::editor::anim_edit::applyPsrToLocalMm',
                  'frame::editor::anim_edit::editSpatialTangent')
     abis = ('frame_wasm_anim_plan_key_v1',
-            'frame_wasm_anim_batch_v1',
             'frame_wasm_anim_timeline_v1',
             'frame_wasm_anim_apply_psr_v1',
             'frame_wasm_anim_timed_graph_v1',
@@ -1188,7 +1197,7 @@ def require_physics_links(pc, web, objects, functions, exports, refs):
                 wasmConfigureStandalone='frame::editor::physics_edit::planPhysicsConfigure' in web)
 
 
-def require_hash_plan_links(pc, web, objects, functions, exports, refs):
+def require_hash_plan_links(pc, web, objects, functions, exports, refs, wasm=""):
     """Verify portable C++23 HASH validation, index/diff, subset closure and share URL codec linkage."""
     # Single-caller helpers may inline under MSVC LTCG / Emscripten -O3 LTO; require
     # contributing C++ objects, surviving standalone symbols on both targets, and all 4 HASH plan WASM exports.
@@ -1196,8 +1205,11 @@ def require_hash_plan_links(pc, web, objects, functions, exports, refs):
                     'frame::hash::plan::planExportSubset',
                     'frame::hash::plan::encodeShareUrl',
                     'frame::hash::plan::decodeShareUrl')
-    wasm_syms = ('frame::hash::plan::computeIndexVersion',
-                 'frame::hash::plan::diffFileIndexes',
+    # Sorting instantiations retain the enclosing function name when the
+    # optimizer inlines computeIndexVersion into the index/diff ABI.
+    index = 'frame::hash::plan::computeIndexVersion'
+    index_sort = re.search(r'^\d+:.*?std::.*?sort\w*.*?frame::hash::plan::computeIndexVersion\(', wasm, re.M)
+    wasm_syms = ('frame::hash::plan::diffFileIndexes',
                  'frame::hash::plan::planExportSubset')
     abis = ('frame_wasm_hash_validate_plan_v1',
             'frame_wasm_hash_index_diff_v1',
@@ -1206,13 +1218,15 @@ def require_hash_plan_links(pc, web, objects, functions, exports, refs):
     needed_objs = {'hash_plan.cpp', 'hash_codec.cpp', 'frame_ai_tools.cpp'}
     linked = functions & set(exports) & refs
     if (needed_objs - objects
+            or (index not in web and not index_sort)
             or not set(desktop_syms) <= pc
             or not set(wasm_syms) <= web
             or not set(abis) <= linked):
         raise ValueError('Missing portable HASH validation / index / subset / share link evidence')
     return dict(desktop=desktop_syms[0], implementation='frame::hash::plan::validateHashDocumentPlan',
                 desktopOperations=list(desktop_syms), wasmExports=list(abis),
-                desktopIndexStandalone='frame::hash::plan::computeIndexVersion' in pc,
+                desktopIndexStandalone=index in pc, wasmIndexStandalone=index in web,
+                wasmIndexSort=bool(index_sort),
                 desktopDiffStandalone='frame::hash::plan::diffFileIndexes' in pc,
                 wasmValidateStandalone='frame::hash::plan::validateHashDocumentPlan' in web,
                 wasmDecodeShareStandalone='frame::hash::plan::decodeShareUrl' in web,
@@ -1310,10 +1324,10 @@ def require_field_descriptor_batch_links(pc, web, objects, functions, exports, r
 
 def require_view_state_links(pc, web, objects, functions, exports, refs):
     """Verify portable C++23 view shading, camera basis/framing, Floating Origin and view.set planner linkage."""
-    abis = ('frame_wasm_view_shading_v1',
+    abis = ('frame_wasm_shading_flags',
             'frame_wasm_view_camera_math_v1',
-            'frame_wasm_floating_origin_v1',
-            'frame_wasm_plan_view_set_v1')
+            'frame_wasm_needs_rebase',
+            'frame_wasm_view_tools', 'frame_wasm_open_view', 'frame_wasm_close_view', 'frame_wasm_doc_session_exec_v1')
     needed_objs = {'view_state.cpp', 'frame_ai_views.cpp', 'scene_instances.cpp', 'viewport_bounds.cpp'}
     linked = functions & set(exports) & refs
     if (needed_objs - objects or not set(abis) <= linked):
@@ -1348,7 +1362,7 @@ def require_render_diagnostics_links(pc, web, objects, functions, exports, refs)
 
 def require_collab_contract_links(pc, web, objects, functions, exports, refs):
     """Verify portable C++23 collaboration state machine and app.describe metadata via WasmDocumentSession."""
-    abis = ('frame_wasm_doc_session_dispatch_v1', 'frame_wasm_doc_session_host_v1')
+    abis = ('frame_wasm_doc_session_exec_v1', 'frame_wasm_doc_session_host_v1')
     retired = {'frame_wasm_collab_v1', 'frame_wasm_app_describe_v1'}
     needed_objs = {'collab_contract.cpp', 'frame_ai_collaboration.cpp', 'frame_ai_tools.cpp'}
     linked = functions & set(exports) & refs
@@ -1366,22 +1380,22 @@ def require_collab_contract_links(pc, web, objects, functions, exports, refs):
 
 
 def require_replica_eval_links(pc, web, objects, functions, exports, refs):
-    """Verify portable C++23 replica graph, relative frames, cofactor, dirty closure, pick and diagnostics linkage."""
+    """Verify portable C++23 replica graph, relative frames, cofactor, dirty closure and picking."""
     # Single-caller helpers in replica_graph.cpp may fold under MSVC LTCG.
     # Require replica_graph.cpp and host consumer objects, live SceneStore consumers,
-    # surviving WASM core symbols, and all 6 typed binary U4n WASM exports.
+    # surviving WASM core symbols, and all live typed replica exports.
     desktop_syms = ('frame::SceneStore::objectRelativeFrame',
                     'frame::SceneStore::syncGpuInstances',
                     'frame::SceneStore::resolvePickedOccurrence')
     wasm_syms = ('frame::editor::replica::objectRelativeFrame',
                  'frame::editor::replica::computeDirtyReplicaClosure',
-                 'frame::editor::replica::evaluateReplicaGraph')
+                 'frame::editor::replica::planReplicaFamily')
     abis = ('frame_wasm_relative_frame_v1',
             'frame_wasm_surface_cofactor_v1',
             'frame_wasm_replica_dirty_v1',
-            'frame_wasm_replica_eval_v1',
-            'frame_wasm_replica_materialize_v1',
-            'frame_wasm_replica_pick_v1')
+            'frame_wasm_replica_plan_v1',
+            'frame_wasm_symmetry_placements', 'frame_wasm_pack_object_frames_v1',
+            'frame_wasm_replica_pick_v1', 'frame_wasm_doc_replica_rows_v1')
     needed_objs = {'replica_graph.cpp', 'cloner.cpp', 'scene_instances.cpp',
                    'frame_ai_views.cpp', 'frame_ai_editing.cpp'}
     linked = functions & set(exports) & refs
@@ -1390,15 +1404,15 @@ def require_replica_eval_links(pc, web, objects, functions, exports, refs):
             or not set(wasm_syms) <= web
             or not set(abis) <= linked):
         raise ValueError('Missing portable replica evaluation / relative frame / diagnostics link evidence')
-    return dict(desktop=desktop_syms[0], implementation='frame::editor::replica::evaluateReplicaGraph',
+    return dict(desktop=desktop_syms[0], implementation='frame::editor::replica::planReplicaFamily',
                 desktopOperations=list(desktop_syms), wasmExports=list(abis),
                 desktopRelativeStandalone='frame::editor::replica::objectRelativeFrame' in pc,
                 desktopDirtyStandalone='frame::editor::replica::computeDirtyReplicaClosure' in pc,
-                desktopSliceStandalone='frame::editor::replica::sliceReplicaDiagnostics' in pc,
+                desktopReportStandalone='frame::editor::replica::ReplicaDiagReport::append' in pc,
                 wasmRelativeStandalone='frame::editor::replica::objectRelativeFrame' in web,
                 wasmDirtyStandalone='frame::editor::replica::computeDirtyReplicaClosure' in web,
-                wasmEvalStandalone='frame::editor::replica::evaluateReplicaGraph' in web,
-                wasmMaterializeStandalone='frame::editor::replica::materializeRunSlice' in web)
+                wasmPlanStandalone='frame::editor::replica::planReplicaFamily' in web,
+                wasmPickStandalone='frame::editor::replica::resolvePickOccurrence' in web)
 
 
 def require_history_edit_links(pc, web, objects, functions, exports, refs):
@@ -1475,7 +1489,7 @@ def require_mesh_inspect_links(pc, web, objects, functions, exports, refs):
 
 def require_mesh_to_patch_links(pc, web, objects, functions, exports, refs):
     """Verify portable polygon-to-SplinePatch surface recognition linkage across Desktop and WASM."""
-    needed_objs = {'surface_recognition.cpp', 'spline_edit.cpp', 'frame_ai_editing.cpp'}
+    needed_objs = {'surface_recognition.cpp', 'spline_edit.cpp', 'scene_hierarchy.cpp', 'frame_ai_editing.cpp'}
     abi = 'frame_wasm_surface_recognize'
     if (needed_objs - objects or abi not in (functions & set(exports) & refs)):
         raise ValueError('Missing portable mesh.toSplinePatch surface recognition link evidence')
@@ -1497,7 +1511,7 @@ def require_soft_selection_links(pc, web, objects, functions, exports, refs):
                 wasmStandalone='frame::mesh_edit::computeSoftSelectionWeights' in web)
 
 
-def require_wasm_editor_core_links(pc, web, objects, functions, exports, refs):
+def require_wasm_editor_core_links(pc, web, objects, functions, exports, refs, catalogue_handlers=()):
     """Verify live portable 153-command CommandBus + SceneStore document session linked into both Desktop and WASM."""
     needed_objs = {
         'command_bus.cpp', 'scene_creation.cpp', 'frame_ai_bridge.cpp', 'frame_ai_tools.cpp',
@@ -1520,10 +1534,6 @@ def require_wasm_editor_core_links(pc, web, objects, functions, exports, refs):
         'frame::editor::ai_detail::executeCommand',
     )
     abis = ('frame_wasm_doc_session_default_v1',
-            'frame_wasm_doc_session_create_v1',
-            'frame_wasm_doc_session_destroy_v1',
-            'frame_wasm_doc_session_reset_v1',
-            'frame_wasm_doc_session_dispatch_v1',
             'frame_wasm_doc_session_exec_v1',
             'frame_wasm_doc_session_mesh_meta_v1',
             'frame_wasm_doc_session_views_v1',
@@ -1531,20 +1541,29 @@ def require_wasm_editor_core_links(pc, web, objects, functions, exports, refs):
             'frame_wasm_doc_session_history_v1',
             'frame_wasm_doc_session_batch_v1')
     stale = {
+        'frame_wasm_doc_session_create_v1',
+        'frame_wasm_doc_session_destroy_v1',
+        'frame_wasm_doc_session_reset_v1',
+        'frame_wasm_doc_session_dispatch_v1',
         'frame_wasm_doc_status_v1',
         'frame_wasm_author_plan_replace_v1',
         'frame_wasm_place_spline_v1',
         'frame_wasm_plan_live_batch_v1',
     }
     linked = functions & set(exports) & refs
+    # MSVC can inline this registrar into registerCanonicalFrameAiCommands.
+    # The three CommandBus handler implementations must still exist in .text.
+    catalog = 'frame::editor::ai_detail::registerCoreAppAndCatalogue'
+    inline = {catalog} if set(catalogue_handlers) == {1, 2, 3} else set()
     if (needed_objs - objects
-            or not set(dual_syms) <= pc
+            or not set(dual_syms) <= (pc | inline)
             or not set(dual_syms) <= web
             or not set(abis) <= linked
             or (stale & set(exports))):
         raise ValueError('Missing live WASM FrameWasmDocument / frame_editor link evidence')
     return dict(desktop='frame::editor::registerCoreSceneCommands',
-                dualSymbols=list(dual_syms),
+                dualSymbols=[name for name in dual_syms if name in pc],
+                desktopCatalogueHandlers=sorted(catalogue_handlers),
                 wasmExports=list(abis),
                 retiredExports=sorted(stale),
                 desktopStandalone='frame::editor::registerCoreSceneCommands' in pc,
@@ -1606,11 +1625,15 @@ def link_report(registry, sources, desktop, wasm_dir):
     # demangled function names after LTO. Only compare ordinary qualified names.
     pc = set()
     merge_helper = False
+    catalogue_handlers = set()
     objects = set()
     for line in native.splitlines():
         if not line.endswith('.cpp.obj'):
             continue
         objects.add(line.split()[-1].split(':')[-1].removesuffix('.obj'))
+        if (' ?_Do_call@' in line and ' f ' in line and line.endswith(':frame_ai_tools.cpp.obj')
+                and (m := re.search(r'<lambda_(\d+)>@\?1\?\?registerCoreAppAndCatalogue@ai_detail@editor@frame@@', line))):
+            catalogue_handlers.add(int(m[1]))
         # docs.search is the only u32 lazy projection in frame_ai_views.
         # Require the emitted callback, not a type tag or an unrelated handler.
         if (' ?_Do_call@' in line and '???$bind@IV<lambda_' in line and
@@ -1636,7 +1659,7 @@ def link_report(registry, sources, desktop, wasm_dir):
         if m:
             pc.add('::'.join(reversed(m[1].split('@'))))
     web = set(re.findall(r'^\d+:(frame::[\w:]+)\(', wasm, re.M))
-    if re.search(r'^\d+:bool frame::hash::encodeValues<(?:true|false)>\(', wasm, re.M):
+    if re.search(r'^\d+:bool frame::hash::encodeValues<(?:true|false),\s*(?:true|false)>\(', wasm, re.M):
         web.add('frame::hash::encodeValues')
     if re.search(r'^\d+:frame::\(anonymous namespace\)::readBoundaries\(.*?::ByteReader&', wasm, re.M):
         web.add('frame::(anonymous namespace)::readBoundaries')
@@ -1810,7 +1833,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    animEdit=require_anim_edit_links(pc, web, objects, functions, exports, refs),
                    morphEdit=require_morph_links(pc, web, objects, functions, exports, refs),
                    physicsEdit=require_physics_links(pc, web, objects, functions, exports, refs),
-                   hashPlan=require_hash_plan_links(pc, web, objects, functions, exports, refs),
+                   hashPlan=require_hash_plan_links(pc, web, objects, functions, exports, refs, wasm),
                    filePolicy=require_file_policy_links(pc, web, objects, functions, exports, refs),
                    docSession=require_doc_session_links(pc, web, objects, functions, exports, refs),
                    pluginContract=require_plugin_contract_links(pc, web, objects, functions, exports, refs),
@@ -1823,7 +1846,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    meshInspect=require_mesh_inspect_links(pc, web, objects, functions, exports, refs),
                    meshToPatch=require_mesh_to_patch_links(pc, web, objects, functions, exports, refs),
                    softSelection=require_soft_selection_links(pc, web, objects, functions, exports, refs),
-                   wasmEditorCore=require_wasm_editor_core_links(pc, web, objects, functions, exports, refs),
+                   wasmEditorCore=require_wasm_editor_core_links(pc, web, objects, functions, exports, refs, catalogue_handlers),
                    gizmoGesture=require_gizmo_gesture_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,

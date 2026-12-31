@@ -13,6 +13,8 @@
 
 namespace frame::io {
 
+struct ImportFiles;
+
 // Scoped IDs for reproducible format-to-HASH conversion. Outside a scope the
 // ordinary SceneStore ID allocator remains authoritative. No input is retained.
 class ScopedImportIdentity {
@@ -47,10 +49,8 @@ struct MeshImportResult {
 // STL (Binary & ASCII) — Frame contract: Z-up <-> Y-up, exact vertex weld, 44° crease normals
 // =============================================================================
 
-// Both entry points decode into caller-owned staging vectors. Discard them on
-// failure. Scene import requires complete files, web preview accepts partial ASCII.
-enum class StlPolicy { CompleteFile, WebImport };
-bool decodeStlGeometry(std::span<const u8> bytes, f64 mmToSceneScale, StlPolicy policy,
+// Both hosts decode complete files into caller-owned staging vectors. Discard them on failure.
+bool decodeStlGeometry(std::span<const u8> bytes, f64 mmToSceneScale,
                        std::vector<Vec3f>& positions, std::vector<u32>& indices, std::string* outError);
 
 bool importStlBytes(std::span<const u8> bytes,
@@ -62,15 +62,6 @@ bool importStlBytes(std::span<const u8> bytes,
                     bool merge = false,
                     f64 mmToSceneScale = 0.001,
                     std::string* outError = nullptr);
-
-bool loadStlFile(const std::filesystem::path& path,
-                 SceneStore& scene,
-                 std::vector<CanonicalMesh>& meshes,
-                 JobSystem& jobs,
-                 MeshImportResult& outResult,
-                 bool merge = false,
-                 f64 mmToSceneScale = 0.001,
-                 std::string* outError = nullptr);
 
 // Empty indices mean consecutive corners. Each 50-byte record is in millimetres, Z-up.
 bool writeStlTriangles(std::span<const Vec3f> positions, std::span<const u32> indices,
@@ -103,7 +94,7 @@ void parseMtlText(std::string_view text, std::vector<ParsedMtlMaterial>& out);
 
 bool importObjBytes(std::span<const u8> bytes,
                     const std::string& baseName,
-                    const std::filesystem::path& searchDir,
+                    const ImportFiles* files,
                     SceneStore& scene,
                     std::vector<CanonicalMesh>& meshes,
                     JobSystem& jobs,
@@ -111,15 +102,6 @@ bool importObjBytes(std::span<const u8> bytes,
                     bool merge = false,
                     f64 mmToSceneScale = 0.001,
                     std::string* outError = nullptr);
-
-bool loadObjFile(const std::filesystem::path& path,
-                 SceneStore& scene,
-                 std::vector<CanonicalMesh>& meshes,
-                 JobSystem& jobs,
-                 MeshImportResult& outResult,
-                 bool merge = false,
-                 f64 mmToSceneScale = 0.001,
-                 std::string* outError = nullptr);
 
 bool exportSceneToObjText(const SceneStore& scene,
                           std::span<const CanonicalMesh> meshes,

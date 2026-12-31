@@ -5,8 +5,8 @@ The base lives in the shared C++ module with lazy per-page decoding. The CJK
 directory can be searched by Unicode code point without loading any outlines.
 The same outlines feed the UI glyph atlas and Text geometry. The site fetches
 the CJK data once per session when a visible name or a Text string first needs
-it. The standalone Frame.html requests the same integrity-checked file from
-the published site. Neither path sends the character or a region hint.
+it. Frame.html decodes its embedded font pack on first use. Both paths
+verify the pack digest and keep the character and language local.
 Frame.exe maps its embedded copy on demand. Save as HTML embeds the pack when
 the document contains a CJK name, Text value or scene documentation. This
 keeps the exported Player usable offline.
@@ -65,9 +65,9 @@ python -B tools/fonts/base.py work/fonts/include/geometry/frame_font_data.hpp
 `python -B tools/fonts/reference.py` regenerates the independent Text test
 fixture from the repository's `fonts/base.fgp` with the Python reader.
 
-Rebuilding or rechecking from source also requires Git, Node and the original
-591-glyph module from commit `944eb7b7` in local Git history. Its canonical
-Float64 control stream is pinned by SHA-256.
+Rebuilding or rechecking uses the original 591 glyphs in the C++ source at
+`5e566d75:native/src/geometry/frame_font_data.hpp` from Git. The packer
+checks the SHA-256 of the original Float64 control stream.
 
 To rebuild, put [NotoSans-Regular.ttf](https://raw.githubusercontent.com/notofonts/noto-fonts/ffebf8c1ee449e544955a7e813c54f9b73848eac/hinted/ttf/NotoSans/NotoSans-Regular.ttf)
 and [NotoSansCJKsc-Regular.otf](https://raw.githubusercontent.com/notofonts/noto-cjk/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf)

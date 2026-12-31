@@ -1,10 +1,10 @@
 #include "editor/animation_edit.hpp"
 
 #include "core/pure_math.hpp"
+#include "scene/animation.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <unordered_set>
 
@@ -64,53 +64,10 @@ inline f64 handleDv(const anim::AxisKey& k, bool isOut) noexcept {
     return k.hasHin ? k.hin : 0.0;
 }
 
-inline f64 evalAxisHandleDv(std::span<const anim::AxisKey> keys, size_t idx, bool isOut) noexcept {
-    if (idx >= keys.size()) return 0.0;
-    const auto& k = keys[idx];
-    const auto mode = static_cast<anim::KeyMode>(k.mode);
-    if (mode == anim::KeyMode::Hard || (mode == anim::KeyMode::Step && isOut)) return 0.0;
-    const ptrdiff_t seg = isOut ? static_cast<ptrdiff_t>(idx) : (static_cast<ptrdiff_t>(idx) - 1);
-    if (seg >= 0 && static_cast<size_t>(seg) + 1u < keys.size()) {
-        f64 p[8]{};
-        if (anim::segmentControl(keys.data(), static_cast<u32>(keys.size()), static_cast<u32>(seg), p)) {
-            return isOut ? (p[3] - k.value) : (p[5] - k.value);
-        }
-    }
-    return handleDv(k, isOut);
-}
-
-inline void appendU8(std::vector<u8>& dst, u8 v) { dst.push_back(v); }
-inline void appendU32(std::vector<u8>& dst, u32 v) {
-    u8 b[4];
-    std::memcpy(b, &v, 4);
-    dst.insert(dst.end(), b, b + 4);
-}
-inline void appendF64(std::vector<u8>& dst, f64 v) {
-    u8 b[8];
-    std::memcpy(b, &v, 8);
-    dst.insert(dst.end(), b, b + 8);
-}
-
-struct BinReader {
-    const u8* p = nullptr;
-    size_t len = 0;
-    size_t pos = 0;
-    bool can(size_t n) const noexcept { return n <= len - pos; }
-    bool u8v(u8& v) noexcept { if (!can(1)) return false; v = p[pos++]; return true; }
-    bool u32v(u32& v) noexcept { if (!can(4)) return false; std::memcpy(&v, p + pos, 4); pos += 4; return true; }
-    bool f64v(f64& v) noexcept { if (!can(8)) return false; std::memcpy(&v, p + pos, 8); pos += 8; return true; }
-    bool bytes(void* dst, size_t n) noexcept {
-        if (!can(n)) return false;
-        if (n) std::memcpy(dst, p + pos, n);
-        pos += n;
-        return true;
-    }
-};
-
 } // namespace
 
 bool isExactFrame(f64 frame) noexcept {
-    return std::isfinite(frame) && frame >= 0.0 && frame <= kMaxExactFrame && std::floor(frame) == frame;
+    return std::isfinite(frame) && frame >= 0.0 && frame <= kMaxExactTimelineFrame && std::floor(frame) == frame;
 }
 
 Status applyPsrToLocalMm(const Mat4d& localMm,
@@ -210,6 +167,42 @@ Status applyPsrToLocalMm(const Mat4d& localMm,
     return Status::Ok;
 }
 
+TimelineClock makeTimelineClock(const TimelineState& timeline, bool morphEdit, f64 accumSec) noexcept {
+    TimelineClock clock;
+    clock.fps = timeline.fps;
+    clock.startFrame = timeline.startFrame;
+    clock.endFrame = timeline.endFrame;
+    clock.currentFrame = timeline.currentFrame;
+    clock.accumSec = accumSec;
+    clock.flags = (timeline.playing ? kClockPlaying : 0u) |
+                  (timeline.loop ? kClockLoop : 0u) |
+                  (morphEdit ? kClockMorphEdit : 0u);
+    return clock;
+}
+
+void writeTimelineClock(TimelineState& timeline, const TimelineClock& clock) noexcept {
+    timeline.startFrame = clock.startFrame;
+    timeline.endFrame = clock.endFrame;
+    timeline.currentFrame = clock.currentFrame;
+    timeline.loop = (clock.flags & kClockLoop) != 0u;
+    timeline.playing = (clock.flags & kClockPlaying) != 0u;
+}
+
+static Status commitSeek(TimelineClock& clock, f64 targetFrame, PhysicsClockAction& outPhys) noexcept {
+    clock.flags &= ~(kClockPlaying | kClockWrappedLoop | kClockSteppedFrame);
+    clock.accumSec = 0.0;
+    clock.currentFrame = targetFrame;
+    outPhys = physicsAtFrame(targetFrame, false, (clock.flags & kClockMorphEdit) != 0u);
+    return Status::Ok;
+}
+
+Status planScrub(TimelineClock& clock, f64 targetFrame, bool snapToInteger, PhysicsClockAction& outPhys) noexcept {
+    outPhys = PhysicsClockAction::None;
+    if (!std::isfinite(targetFrame) || !(clock.endFrame >= clock.startFrame)) return Status::InvalidArgument;
+    const auto frame = snapToInteger ? std::round(targetFrame) : targetFrame;
+    return commitSeek(clock, std::clamp(frame, clock.startFrame, clock.endFrame), outPhys);
+}
+
 Status planSeek(TimelineClock& clock,
                 f64 targetFrame,
                 std::optional<f64> fromFrame,
@@ -230,16 +223,8 @@ Status planSeek(TimelineClock& clock,
         if (outError) *outError = "Morph pose frames use 0..100";
         return Status::InvalidArgument;
     }
-    clock.flags &= ~(kClockPlaying | kClockWrappedLoop | kClockSteppedFrame);
-    clock.accumSec = 0.0;
-    if (targetFrame > clock.endFrame && (clock.flags & kClockMorphEdit) == 0u) {
-        clock.endFrame = targetFrame;
-    }
-    clock.currentFrame = targetFrame;
-    // Manual seek without integration: reset physics at frame 0 (outside Morph Edit), never step on frame > 0.
-    outPhys = ((clock.flags & kClockMorphEdit) == 0u && targetFrame == 0.0)
-        ? PhysicsClockAction::ResetAtZero : PhysicsClockAction::None;
-    return Status::Ok;
+    if (targetFrame > clock.endFrame) clock.endFrame = targetFrame;
+    return commitSeek(clock, targetFrame, outPhys);
 }
 
 bool advancePlaybackStep(TimelineClock& clock,
@@ -250,7 +235,7 @@ bool advancePlaybackStep(TimelineClock& clock,
     if ((clock.flags & kClockPlaying) == 0u || !std::isfinite(dtSec) || dtSec <= 0.0) return false;
     const f64 fps = (std::isfinite(clock.fps) && clock.fps > 0.0) ? clock.fps : 60.0;
     const f64 stepSec = 1.0 / fps;
-    clock.accumSec += std::min(dtSec, 0.25);
+    clock.accumSec += dtSec;
     if (clock.accumSec + 1e-6 < stepSec) return false;
     clock.accumSec = (clock.accumSec >= stepSec) ? std::fmod(clock.accumSec, stepSec) : 0.0;
 
@@ -262,31 +247,20 @@ bool advancePlaybackStep(TimelineClock& clock,
         clock.accumSec = 0.0;
         return false;
     }
-    const f64 next = clock.currentFrame + 1.0;
-    if (next > endF) {
+    if (clock.currentFrame < endF) {
         // Reach a fractional terminal frame once before wrapping or stopping.
-        if (clock.currentFrame < endF) {
-            clock.currentFrame = endF;
-            clock.flags |= kClockSteppedFrame;
-            outPhys = morphEdit ? PhysicsClockAction::None : PhysicsClockAction::StepOne;
-            return true;
-        }
-        if ((clock.flags & kClockLoop) != 0u) {
-            clock.currentFrame = clock.startFrame;
-            clock.flags |= (kClockWrappedLoop | kClockSteppedFrame);
-            outPhys = morphEdit ? PhysicsClockAction::None
-                                : (clock.startFrame == 0.0 ? PhysicsClockAction::ResetAtZero
-                                                           : PhysicsClockAction::StepOne);
-            return true;
-        }
+        clock.currentFrame = std::min(clock.currentFrame + 1.0, endF);
+    } else if ((clock.flags & kClockLoop) != 0u) {
+        clock.currentFrame = clock.startFrame;
+        clock.flags |= kClockWrappedLoop;
+    } else {
         clock.currentFrame = endF;
         clock.flags &= ~kClockPlaying;
         clock.accumSec = 0.0;
         return false;
     }
-    clock.currentFrame = next;
     clock.flags |= kClockSteppedFrame;
-    outPhys = morphEdit ? PhysicsClockAction::None : PhysicsClockAction::StepOne;
+    outPhys = physicsAtFrame(clock.currentFrame, true, morphEdit);
     return true;
 }
 
@@ -1065,8 +1039,10 @@ Status evaluateTimedGraph(const TimedGraphRequest& req,
                                        [](const anim::AxisKey& k, f64 f) { return k.frame < f; });
             if (it != tr->keys.end() && it->frame == kf) {
                 const size_t ki = static_cast<size_t>(it - tr->keys.begin());
-                const f64 inDv = evalAxisHandleDv(tr->keys, ki, false);
-                const f64 outDv = evalAxisHandleDv(tr->keys, ki, true);
+                anim::CurveHandles handles;
+                anim::curveHandles(tr->keys.data(), static_cast<u32>(tr->keys.size()), static_cast<u32>(ki), {}, handles);
+                const f64 inDv = handles.in.value;
+                const f64 outDv = handles.out.value;
                 if (ax == 0u) { ks.inVec.x = inDv; ks.outVec.x = outDv; }
                 else if (ax == 1u) { ks.inVec.y = inDv; ks.outVec.y = outDv; }
                 else { ks.inVec.z = inDv; ks.outVec.z = outDv; }
@@ -1084,106 +1060,6 @@ Status evaluateTimedGraph(const TimedGraphRequest& req,
         out.sampleWorld = worlds[owner].translationVec();
     }
     return Status::Ok;
-}
-
-u64 AnimationBatch::heapBytes() const noexcept {
-    u64 bytes = sizeof(AnimationBatch) + tracks.capacity() * sizeof(AnimationTrackDelta);
-    for (const auto& t : tracks) {
-        bytes += t.path.capacity() + 1u;
-        for (int a = 0; a < 3; ++a) {
-            bytes += (t.beforeKeys[a].capacity() + t.afterKeys[a].capacity()) * sizeof(anim::AxisKey);
-        }
-    }
-    return bytes;
-}
-
-bool encodeAnimationBatch(const AnimationBatch& batch, std::vector<u8>& out) {
-    out.clear();
-    if (!std::isfinite(batch.beforeEndFrame) || !std::isfinite(batch.afterEndFrame)) return false;
-    out.reserve(32u + batch.tracks.size() * 64u);
-    appendU32(out, kAnimBatchMagic);
-    appendU32(out, static_cast<u32>(batch.tracks.size()));
-    appendF64(out, batch.beforeEndFrame);
-    appendF64(out, batch.afterEndFrame);
-    for (const auto& tr : batch.tracks) {
-        if (tr.dims < 1u || tr.dims > 3u) return false;
-        u8 guidBytes[16]{};
-        tr.owner.toWireBytes(guidBytes);
-        out.insert(out.end(), guidBytes, guidBytes + 16);
-        appendU8(out, tr.domain);
-        appendU8(out, tr.dims);
-        appendU8(out, tr.trackKind);
-        appendU8(out, 0u);
-        appendU32(out, static_cast<u32>(tr.path.size()));
-        out.insert(out.end(), reinterpret_cast<const u8*>(tr.path.data()),
-                   reinterpret_cast<const u8*>(tr.path.data()) + tr.path.size());
-        for (int a = 0; a < 3; ++a) appendU32(out, static_cast<u32>(tr.beforeKeys[a].size()));
-        for (int a = 0; a < 3; ++a) appendU32(out, static_cast<u32>(tr.afterKeys[a].size()));
-        for (int a = 0; a < 3; ++a) {
-            if (!tr.beforeKeys[a].empty()) {
-                const auto* raw = reinterpret_cast<const u8*>(tr.beforeKeys[a].data());
-                out.insert(out.end(), raw, raw + tr.beforeKeys[a].size() * sizeof(anim::AxisKey));
-            }
-            if (!tr.afterKeys[a].empty()) {
-                const auto* raw = reinterpret_cast<const u8*>(tr.afterKeys[a].data());
-                out.insert(out.end(), raw, raw + tr.afterKeys[a].size() * sizeof(anim::AxisKey));
-            }
-        }
-    }
-    return true;
-}
-
-bool decodeAnimationBatch(std::span<const u8> bytes, AnimationBatch& out, std::string* outError) {
-    out = {};
-    BinReader r{bytes.data(), bytes.size(), 0u};
-    u32 magic = 0u, trackCount = 0u;
-    if (!r.u32v(magic) || magic != kAnimBatchMagic ||
-        !r.u32v(trackCount) || !r.f64v(out.beforeEndFrame) || !r.f64v(out.afterEndFrame) ||
-        !std::isfinite(out.beforeEndFrame) || !std::isfinite(out.afterEndFrame)) {
-        if (outError) *outError = "Malformed FAB1 animation batch header";
-        return false;
-    }
-    if (static_cast<u64>(trackCount) * 48ull > r.len - r.pos) {
-        if (outError) *outError = "Truncated FAB1 animation batch";
-        return false;
-    }
-    out.tracks.reserve(trackCount);
-    for (u32 ti = 0; ti < trackCount; ++ti) {
-        AnimationTrackDelta tr{};
-        u8 guidBytes[16]{};
-        u8 pad = 0u;
-        u32 pathLen = 0u;
-        if (!r.bytes(guidBytes, 16) || !r.u8v(tr.domain) || !r.u8v(tr.dims) ||
-            !r.u8v(tr.trackKind) || !r.u8v(pad) || !r.u32v(pathLen) ||
-            tr.dims < 1u || tr.dims > 3u || !r.can(pathLen)) {
-            if (outError) *outError = "Malformed FAB1 track entry";
-            return false;
-        }
-        tr.owner = Guid128::fromWireBytes(guidBytes);
-        tr.path.resize(pathLen);
-        if (pathLen) r.bytes(tr.path.data(), pathLen);
-        u32 bCnt[3]{}, aCnt[3]{};
-        for (int a = 0; a < 3; ++a) if (!r.u32v(bCnt[a])) { if (outError) *outError = "Truncated FAB1 counts"; return false; }
-        for (int a = 0; a < 3; ++a) if (!r.u32v(aCnt[a])) { if (outError) *outError = "Truncated FAB1 counts"; return false; }
-        u64 totalKeys = 0ull;
-        for (int a = 0; a < 3; ++a) totalKeys += static_cast<u64>(bCnt[a]) + static_cast<u64>(aCnt[a]);
-        if (totalKeys > (r.len - r.pos) / sizeof(anim::AxisKey)) {
-            if (outError) *outError = "Truncated FAB1 key payload";
-            return false;
-        }
-        for (int a = 0; a < 3; ++a) {
-            tr.beforeKeys[a].resize(bCnt[a]);
-            if (bCnt[a]) r.bytes(tr.beforeKeys[a].data(), bCnt[a] * sizeof(anim::AxisKey));
-            tr.afterKeys[a].resize(aCnt[a]);
-            if (aCnt[a]) r.bytes(tr.afterKeys[a].data(), aCnt[a] * sizeof(anim::AxisKey));
-        }
-        out.tracks.push_back(std::move(tr));
-    }
-    if (r.pos != r.len) {
-        if (outError) *outError = "Trailing bytes in FAB1 animation batch";
-        return false;
-    }
-    return true;
 }
 
 } // namespace frame::editor::anim_edit

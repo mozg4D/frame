@@ -1,6 +1,7 @@
 #include "frame_wasm_abi.hpp"
 
 #include "core/frame_value.hpp"
+#include "core/expansion_budget.hpp"
 #include "core/frame_value_wire.hpp"
 #include "editor/author_contract.hpp"
 #include "editor/fields_contract.hpp"
@@ -325,7 +326,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_plugin_contract_v1(uint32_t op, const uint
         return 0u;
     }
     FV req{};
-    if (!hash::decodeFrameValue(std::span<const uint8_t>(ptr, bytes), req)) {
+    ExpansionBudget input{ExpansionBudget::remainingBytes()};
+    if (!hash::decodeFrameValue(std::span<const uint8_t>(ptr, bytes), req, input)) {
         setLastError("Malformed FrameValue payload");
         return 0u;
     }
@@ -407,7 +409,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_plugin_contract_v1(uint32_t op, const uint
             return replyStatus(editor::plugin::PluginStatus::InvalidTagParams, "Invalid plugin tag targets");
         }
         const f64 tcNum = tcFv->asNumber(-1.0);
-        if (!std::isfinite(tcNum) || std::trunc(tcNum) != tcNum || tcNum < 0.0 || tcNum > 1000000.0) {
+        if (!std::isfinite(tcNum) || std::trunc(tcNum) != tcNum || tcNum < 0.0 || tcNum > UINT32_MAX) {
             return replyStatus(editor::plugin::PluginStatus::InvalidTagParams, "Invalid plugin tag targets");
         }
         const u32 targetCount = static_cast<u32>(tcNum);
@@ -423,7 +425,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_plugin_contract_v1(uint32_t op, const uint
         if (changes && changes->kind == K::Undefined) changes = nullptr;
         std::vector<editor::plugin::ExistingTagSummary> existing;
         if (const FV* exArr = req.findKey("existing"); exArr && exArr->kind == K::Array) {
-            existing.reserve(exArr->arrayVal.size());
+            if (!input.reserve(existing, exArr->arrayVal.size()))
+                return replyStatus(editor::plugin::PluginStatus::InvalidTagParams, "Insufficient storage for existing tags");
             for (const auto& e : exArr->arrayVal) {
                 if (e.kind != K::Object) continue;
                 editor::plugin::ExistingTagSummary s{};
@@ -439,24 +442,41 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_plugin_contract_v1(uint32_t op, const uint
                 existing.push_back(s);
             }
         }
-        std::vector<editor::plugin::TagTargetPlan> plan;
+        editor::plugin::TagSetPlan plan;
         const auto st = editor::plugin::planPluginTagSet(
             *decl, kind->strVal, targetCount, enFv->boolVal, add, uid, changes, existing, plan, err);
-        FV extra = FV::makeObject();
-        if (st == editor::plugin::PluginStatus::Ok) {
-            FV arr = FV::makeArray();
-            arr.arrayVal.reserve(plan.size());
-            for (auto& row : plan) {
-                FV item = FV::makeObject();
-                item.objectVal.emplace_back("targetIndex", FV::makeInt(row.targetIndex));
-                item.objectVal.emplace_back("action", FV::makeInt(static_cast<i64>(row.action)));
-                item.objectVal.emplace_back("matchedTag", row.matchedTag == kInvalidU32 ? FV::makeInt(-1) : FV::makeInt(row.matchedTag));
-                item.objectVal.emplace_back("params", std::move(row.normalizedParams));
-                arr.arrayVal.push_back(std::move(item));
-            }
-            extra.objectVal.emplace_back("plan", std::move(arr));
+        if (st != editor::plugin::PluginStatus::Ok) return replyStatus(st, err);
+
+        FV result = FV::makeObject();
+        result.objectVal.emplace_back("status", FV::makeInt(static_cast<i64>(st)));
+        result.objectVal.emplace_back("error", FV::makeString(err));
+        result.objectVal.emplace_back("plan", FV::makeArray());
+        const hash::FrameValueRows rows{&result.objectVal.back().second, plan.targets.size(),
+            [&](size_t i, FV& slot) {
+                auto& fields = slot.objectVal;
+                if (fields.empty()) {
+                    slot.kind = K::Object;
+                    fields.reserve(4);
+                    fields.emplace_back("targetIndex", FV::makeInt(0));
+                    fields.emplace_back("action", FV::makeInt(0));
+                    fields.emplace_back("matchedTag", FV::makeInt(-1));
+                    fields.emplace_back("params", plan.common);
+                }
+                const auto& step = plan.targets[i];
+                fields[0].second.intVal = static_cast<i64>(i);
+                fields[1].second.intVal = static_cast<i64>(step.action);
+                fields[2].second.intVal = step.matchedTag == kInvalidU32 ? -1 : static_cast<i64>(step.matchedTag);
+                if (step.parameters != kInvalidU32)
+                    fields[3].second = std::move(plan.overrides[step.parameters]);
+                else if (i && plan.targets[i - 1].parameters != kInvalidU32)
+                    fields[3].second = plan.common;
+            }};
+        std::vector<u8> bytesOut;
+        if (!hash::encodeFrameValueRows(result, rows, bytesOut)) {
+            setLastError("Insufficient storage for plugin tag plan");
+            return 0;
         }
-        return replyStatus(st, err, std::move(extra));
+        return storeBytesResult(std::move(bytesOut));
     }
 
     if (op == 5u) {
@@ -499,7 +519,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_plugin_contract_v1(uint32_t op, const uint
 }
 
 // =============================================================================
-// 3. Scene Control commands, surface options, overlay rect, descriptors & 8 MiB job trim
+// 3. Scene Control surface options, overlay rect and descriptors
 // =============================================================================
 FRAME_WASM_EXPORT uint32_t frame_wasm_scene_control_v1(uint32_t op, const uint8_t* ptr, uint32_t bytes) {
     setLastError({});
@@ -509,24 +529,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_scene_control_v1(uint32_t op, const uint8_
     }
     ByteReader r{ptr, bytes, 0u};
     ByteWriter w;
-
-    if (op == 0u) {
-        u8 hasId = 0u, pad1 = 0u;
-        u16 pad2 = 0u;
-        std::string_view cmdOp, action;
-        if (!r.readTag("SC00") || !r.readU8(hasId) || !r.readU8(pad1) || !r.readU16(pad2) ||
-            !r.readStr(cmdOp) || !r.readStr(action) || r.pos != r.len) {
-            setLastError("Malformed SC00 packet");
-            return 0u;
-        }
-        std::string err;
-        const auto st = editor::scene_control::validateControlCommand(
-            cmdOp, action, hasId != 0u, err);
-        w.tag("SCR0");
-        w.u32v(static_cast<u32>(st));
-        w.str(err);
-        return storeBytesResult(std::move(w.out));
-    }
 
     if (op == 1u) {
         u8 isPatch = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
@@ -592,23 +594,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_scene_control_v1(uint32_t op, const uint8_
         out.objectVal.emplace_back("status", FV::makeInt(static_cast<i64>(st)));
         out.objectVal.emplace_back("error", FV::makeString(err));
         return storeFv(out);
-    }
-
-    if (op == 4u) {
-        u64 budget = 0u;
-        u32 count = 0u, pad = 0u;
-        if (!r.readTag("SC04") || !r.readU64(budget) || !r.readU32(count) || !r.readU32(pad) ||
-            count > (std::numeric_limits<uint32_t>::max() / 8u) ||
-            !r.rem(static_cast<size_t>(count) * 8u) || r.pos + static_cast<size_t>(count) * 8u != r.len) {
-            setLastError("Malformed SC04 packet");
-            return 0u;
-        }
-        std::vector<u64> jobBytes(count);
-        if (count > 0u) std::memcpy(jobBytes.data(), r.ptr + r.pos, static_cast<size_t>(count) * 8u);
-        const u32 evict = editor::scene_control::trimJobHistoryCount(jobBytes, budget);
-        w.tag("SCR4");
-        w.u32v(evict);
-        return storeBytesResult(std::move(w.out));
     }
 
     setLastError("Unsupported scene_control op");

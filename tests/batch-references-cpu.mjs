@@ -1,6 +1,6 @@
+import {commandSessionSource} from './command-session-fixture.mjs';
 // G20-01 / WG20-01. Real FIFO, batch, authoring and WASM handlers. No GPU or UI.
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
 import {execFileSync} from 'node:child_process';
 import {batchData,batchReplacement,batchCancellation,conflictingInputs,invalidBatchInputs,invalidDirectInputs,make} from './batch-references.mjs';
 import {authorRuntime, frameWasm, html} from './scene-data-runtime.mjs';
@@ -8,9 +8,6 @@ import {extractBetween, extractFunction, extractStatement} from './source-extrac
 import {FrameValue} from './hash-codec-fixture.mjs';
 
 const ai = extractFunction(html, 'initializeFrameAI');
-const header=await readFile(new URL('../native/src/editor/command_service.hpp',import.meta.url),'utf8');
-const path=header.match(/batchLiteralPath\[\]\s*=\s*\{([^{}]+)\};/)[1];
-assert.deepEqual(JSON.parse(ai.match(/const batchLiteralPath=(.+?);/)[1]),JSON.parse('['+path+']'));
 // Reuse the build-time reader. The shipping-pair test also compares this
 // projection with the native schema emitter compiled from the same rules.
 const python=process.env.FRAME_PYTHON || (process.platform==='win32'?'python':'python3');
@@ -56,18 +53,11 @@ const {call,preflightBatch} = new Function('FrameWasmCore','runtime','reset','no
   let tail=Promise.resolve(), sequence=0, nativeIOBusy=false, undoBusy=false, frameUITransaction=0, frameBatchContext=null;
   let numericSession=null, treeGesture=null, boxDrag=null, drag=null;
   ${part('let documentationWindow=null;', 'async function settleDocument')}
-  ${part('const fail=(code,message)=>', "register('tag.list'")}
-  ${part("register('authorData.get'", "register('app.describe'")}
-  ${extractFunction(ai,'call')}
-  ${extractStatement(ai,"register('scene.create'")}
-  ${extractStatement(ai,"register('scene.update'")}
-  register('scene.new',reset);
-  ${extractFunction(html,'frameRetainedBytes')}
-  ${extractFunction(html,'createFrameCollaboration')}
-  ${part('const collaboration=createFrameCollaboration(', 'const listTools=')}
+  ${commandSessionSource(html,"'scene.new':reset")}
   const preflightBatch=a=>{
-    const r=FrameWasmCore.editorSessionBatch(FrameWasmCore.editorSession(),4,{commands:a.commands,atomic:!!a.atomic},FrameValue);
-    if(!r.ok||!r.valid)fail('INVALID_ARGUMENT',r.error||r.message||'Invalid batch');
+    const r=FrameWasmCore.editorSessionBatch(FrameWasmCore.editorSession(),0,{commands:a.commands,atomic:!!a.atomic},FrameValue);
+    if(!r.ok||!r.kind)fail('INVALID_ARGUMENT',r.errorMessage||r.message||'Invalid batch');
+    if(r.kind===4)FrameWasmCore.editorSessionBatch(FrameWasmCore.editorSession(),3,{},FrameValue);
     return r;
   };
   return {call,preflightBatch};

@@ -120,6 +120,7 @@ const scene = new Blob((await Promise.all(records.map(record => H.pack(record)))
 const name = 'Scene </script><script>window.injected=true</script> " \' & 🧩.hash';
 const bytes = randomBytes(196609), resources = [
   {path: 'models/data.bin', blob: new Blob([bytes])},
+  {path: 'models/test%21%25%ce%bb.bin?rev=2', blob: new Blob([bytes])},
   {path: 'plugins/test/plugin.js', blob: new Blob(['export const value = 23;'])},
 ];
 const originalResources = resources.map(resource => ({...resource}));
@@ -134,6 +135,9 @@ for (const record of records) assert.deepEqual(await reader.read(index.get(recor
 check('Native HASH typed values survive bootstrap', true);
 check('Resource inputs retain identity and paths', resources.every((resource, i) => resource.path === originalResources[i].path && resource.blob === originalResources[i].blob));
 check('Resource resolves by relative, original absolute and relocated file URL', ['models/data.bin', sourceURL.replace('index.html', 'models/data.bin'), 'file:///offline/project/models/data.bin'].every(path => player.blob(path).size === bytes.length));
+check('Percent sign, non-ASCII and escaped punctuation use one relocated resource',
+      player.blob('models/test!%25\u03bb.bin?rev=2') === player.blob('models/test%21%25%CE%BB.bin?rev=2'));
+assert.throws(() => player.blob('models/test!%25\u03bb.bin?rev=3'), /not embedded/i);
 const resourceURL = player.resource('models/data.bin');
 check('Resource URL is reused for its canonical path', resourceURL.startsWith('blob:') && resourceURL === player.resource('./models/data.bin'));
 check('Native fetch reads exact bytes from the generated Blob URL', digest(Buffer.from(await (await fetch(resourceURL)).arrayBuffer())) === digest(bytes));
@@ -227,7 +231,7 @@ check('Player skips editor input while retaining direct scene input and lifecycl
 control.register(mount);await Promise.resolve();window.dispatchEvent(new Event('pagehide'));
 check('Page retirement cleans inline UI without closing its host', state.cleanup === 4 && state.close === 0 && control.inspect().panels === 0);
 
-const startSource = extract('async function start(){', 'const zipCRC32=', findCode(html, 'async function newFile(){').start);
+const startSource = extract('async function start(){', 'async function decodeSTEP(file){', findCode(html, 'async function newFile(){').start);
 let releaseResources, releaseScene, releaseLoad;
 const loadCalls = [], startContext = vm.createContext({frameHTMLPlayer: {name: 'Example.hash', ready: new Promise(resolve => {releaseResources = resolve;}), scene: new Promise(resolve => {releaseScene = resolve;})}, document: {title: 'Frame'}, loadHash: async (...args) => {loadCalls.push(args);await new Promise(resolve => {releaseLoad = resolve;});}});
 const start = vm.runInContext(startSource + '\nstart', startContext), pendingStart = start();
@@ -241,12 +245,14 @@ check('Player startup completes with the scene title', startContext.document.tit
 const failure = Error('WebGPU unavailable');startContext.loadHash = async () => {throw failure;};
 await assert.rejects(start, error => error === failure);
 check('Player startup propagates renderer/HASH loading failures', true);
-const catchSource = extractStatement(html, 'api.ready=start().catch(error=>{');
+const catchSource = extractStatement(html, 'api.ready=Promise.all([coreReady,start()]).then(()=>{}).catch(error=>{');
 assert.ok(catchSource, 'Shipped ready error handler');
-const readyContext = vm.createContext({api: {}, start: () => Promise.reject(failure), frameHTMLPlayer: {}, canvas: {dataset: {}}, status: {hidden: true}, fileOperationError() {}});
+for (const failCore of [true,false]) {
+const readyContext = vm.createContext({api: {}, coreReady: failCore ? Promise.reject(failure) : Promise.resolve(), start: () => failCore ? Promise.resolve() : Promise.reject(failure), frameHTMLPlayer: {}, canvas: {dataset: {}}, status: {hidden: true}, fileOperationError() {}});
 vm.runInContext(catchSource, readyContext);
 await assert.rejects(readyContext.api.ready, error => error === failure);
-check('API readiness rejects and exposes a visible player failure', readyContext.canvas.dataset.ready === 'error' && !readyContext.status.hidden && readyContext.status.textContent === failure.message);
+check((failCore ? 'Core' : 'Renderer') + ' readiness rejects and exposes a visible player failure', readyContext.canvas.dataset.ready === 'error' && !readyContext.status.hidden && readyContext.status.textContent === failure.message);
+}
 
 const cameraSource = extract('function nativeCamera(){', 'function nativeSceneEvent(', findCode(html, 'async function getRenderer(').start);
 const camera = vm.createContext({frameHTMLPlayer: {}, scene: {center: [15, 25, 50], scale: 0.5}, viewStates: [[], [], [], []], cameraRoll: 0, captureCamera: () => camera.viewStates[0].slice(), rotatePoint: point => point, defaultCamera: () => new Array(12).fill(0), viewIndex: 3, activeView: 3, mainActiveView: 3, single: false, viewShadings: [], viewShadingNames: ['solid', 'solid-wire', 'wire', 'off'], defaultViewShadings: [], shadingMode: '', restoreCamera(value) {camera.restored = value;}, orbitGeneration: 0, renderViews() {}, window: {dispatchEvent() {}}, CustomEvent: class {}, elementMode: 'object'});
@@ -318,7 +324,7 @@ function readHarness(uri) {
   const e = {descriptor: {kind: 'picked', mount: 'picked-folder', path: source.name, key: 'fixture'}, dependencies: [], dirty: true};
   const host = {
     File, Blob, URL, crypto: webcrypto, DOMException, sha256, FrameAuthorData: {documentToken: 'original'},
-    FrameHash: {newId: () => 'native-root'}, frameUTF8: new TextEncoder(),
+    FrameHash: {newId: () => 'native-root'},
     nodes: [{type: 'instance', params: {file: source.name}}], definitions: new Map(), picked: new Map(), ownedMaterials: new Set(), ownedAssets: new Set(),
     pickedFile: descriptor => {if (descriptor.path === source.name) return source;throw new DOMException('Image does not exist', 'NotFoundError');},
     relativeLocal: (descriptor, path) => ({...descriptor, path, key: path}),

@@ -187,7 +187,7 @@ test('Field replies retain large nested enum choices', async () => {
   assert.equal(size(read()), 8191);
   const {loadFrameWasm} = await import('../native/wasm/frame_wasm_loader.mjs');
   const {readFile} = await import('node:fs/promises');
-  const loader = await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm', import.meta.url)));
+  const loader = await loadFrameWasm();
   for (const core of [frameWasm,loader]) {
     assert.equal(core.validateFieldText(1,'name'.repeat(1024)),true);
     assert.equal(core.validateFieldText(2,'Ω'.repeat(32768)),true);
@@ -198,7 +198,7 @@ test('Field replies retain large nested enum choices', async () => {
 test('Author admission uses owner deltas, with no partial change or stale publication', async () => {
   const {loadFrameWasm} = await import('../native/wasm/frame_wasm_loader.mjs');
   const {readFile} = await import('node:fs/promises');
-  const loader = await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm', import.meta.url)));
+  const loader = await loadFrameWasm();
   for (const core of [frameWasm, loader]) {
     for (const [change, expected] of [
       [[0,0,0,1,0,4609],[2,4610]], [[4095,4095,0,1,0,1],[4097,4097]], [[16,65535,4095,4096,0,1],[17,65537]]

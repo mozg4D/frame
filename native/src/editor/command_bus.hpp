@@ -7,6 +7,7 @@
 #include "scene/material.hpp"
 #include "scene/scene_store.hpp"
 
+#include <array>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -31,14 +32,10 @@ enum class ArgType : u8 {
     Bool,
     Int,
     Double,
-    UInt32,
     String,
     Vec3d,
-    Mat4d,
     EntityId,
     EntityList,
-    TransformDelta,
-    Material,
 };
 
 struct CommandResult {
@@ -49,7 +46,7 @@ struct CommandResult {
     std::optional<ResultType> projection = {};
 
     // Structured command output may outlive its producer until the last
-    // synchronous batch reference. It is never pinned by the command log.
+    // synchronous batch reference.
     std::shared_ptr<reply::Data> value = {};
 
     static CommandResult data(hash::FrameValue result, EntityId entity = EntityId::invalid()) {
@@ -84,12 +81,9 @@ using CommandArg = std::variant<
     u32,
     std::string,
     Vec3d,
-    Mat4d,
     EntityId,
     std::vector<EntityId>,
     std::vector<f64>,
-    TransformDeltaEntry,
-    MaterialRecord,
     CommandValue,
     DeclaredArguments>;
 
@@ -111,18 +105,13 @@ inline CommandResult duplicateStatus(size_t roots, EntityId primary) {
     return {true, "Duplicated " + std::to_string(roots) + " root(s)", primary};
 }
 
-struct CommandLogEntry {
-    u64           seq = 0;
-    std::string   name;
-    CommandResult result;
-};
-
 // Typed, schema-validated Engine CommandBus shared by UI, hotkeys, Gizmo, plugins, and AI bridges (frameAI / Gemini).
 // Strictly platform-agnostic (zero Win32/DX12 headers -> WASM-ready).
 class CommandBus {
 public:
     using Handler = std::function<CommandResult(const CommandArgs&)>;
 
+    void registerCommand(Operation op, Handler handler);
     void registerCommand(CommandSchema schema, Handler handler);
     bool hasCommand(std::string_view name) const;
     const CommandSchema* schema(const std::string& name) const;
@@ -131,6 +120,8 @@ public:
     enum class Reply { Status, Api };
     CommandResult dispatch(std::string_view name, const CommandArgs& args = {}, uint32_t batchTicket = 0,
                            Reply reply = Reply::Status);
+    // An effect belongs to the innermost handler, including within collab.run and batch steps.
+    const CommandSpec* activeCommand() const noexcept { return activeCommand_; }
     // Only synchronous forwarding handlers may lend their current ticket.
     // Ordinary dispatch (including reentrant UI) always requests admission.
     CommandResult forward(std::string_view name, const CommandArgs& args, Reply reply = Reply::Status) {
@@ -164,9 +155,6 @@ public:
     }
 
     std::vector<const CommandSchema*> schemas() const;
-    const std::vector<CommandLogEntry>& log() const { return log_; }
-    void clearLog() { log_.clear(); }
-
     // Helpers to read typed arguments cleanly inside handlers
     template <typename T>
     static const T* getArg(const CommandArgs& args, const std::string& key) {
@@ -184,10 +172,8 @@ private:
     static bool matchesType(const CommandArg& arg, ArgType expected);
 
     std::unordered_map<std::string, Entry> registry_;
-    std::vector<CommandLogEntry>           log_;
     uint32_t                               handlerTicket_ = 0;
-    u64                                    nextSeq_ = 1;
-    static constexpr size_t                kMaxLogEntries = 256;
+    const CommandSpec*                     activeCommand_ = nullptr;
 };
 
 class PluginHost;
@@ -207,17 +193,27 @@ struct HostProgramRuntime {
     std::function<CommandResult(std::string_view op, const CommandArgs& args, u32 timeoutMs)> requestCommand;
 };
 
+struct HostViewRecord {
+    u32 index = 0, kind = 0, window = 0, placement = 0;
+    bool single = true, active = false, visible = false;
+    u8 shading = 0;
+    std::array<f64, 12> camera{};
+};
+
 struct HostViewRuntime {
-    std::function<std::vector<u32>()> openDetachedIndices;
+    std::function<bool(u32 source, u32& root)> openWindow;
+    std::function<bool(u32 index)> closeWindow;
+    std::function<bool(u32 index)> focusWindow;
+    std::function<std::vector<HostViewRecord>()> viewRows;
+    std::function<bool(u32)> isDetachedOpen;
     std::function<u32()>  activeViewIndex;
-    std::function<bool()> isActiveDetached;
     std::function<bool()> isSingleView;
     std::function<u8()>   activeSavedShading;
     std::function<bool()> isSnapEnabled;
     std::function<bool()> isQuantizeEnabled;
     std::function<bool()> isPivotEdit;
     std::function<bool()> isUvProjection;
-    std::function<ViewportCamera*(std::optional<u32> idx, bool& outIsMain)> perspectiveForCameraApply;
+    std::function<ViewportCamera*(u32 idx)> perspectiveForCameraApply;
     std::function<void(bool appliedToMain)> onCameraApplied;
     std::function<void(u32 idx)> setActiveViewIndex;
     std::function<void(bool single)> setSingleView;
@@ -228,7 +224,7 @@ struct HostViewRuntime {
     std::function<ViewportCamera*()> activeTargetCamera;
     std::function<void()> frameSelectionOrScene;
     std::function<void(u32& outW, u32& outH)> activeViewportSize;
-    std::function<std::optional<std::vector<f64>>(u8& outActivePane, bool& outSingle)> activeDetachedCameraRecord;
+    std::function<void(std::array<f64, 27>&)> activeDetachedCameraRecord;
 };
 
 struct HostRenderOutput {
@@ -288,7 +284,7 @@ struct HostRenderRuntime {
     std::function<HostRenderExportResult(std::string_view kind)> exportImage;
     std::function<HostPixelSampleResult(std::span<const std::array<f64, 2>> pts, bool linear)> readRenderPixels;
     std::function<HostPixelSampleResult(std::span<const std::array<f64, 2>> pts)> readViewportPixels;
-    std::function<bool(u32 count, std::vector<HostFrameTiming>& outFrames,
+    std::function<bool(size_t count, std::vector<HostFrameTiming>& outFrames,
                        HostWorklistStats& outWorklist, u32& outW, u32& outH)> measureFrames;
 };
 
@@ -392,9 +388,6 @@ std::shared_ptr<HostFileRuntime> createDefaultHostFileRuntime(
     SceneStore& scene,
     std::vector<CanonicalMesh>* meshes,
     HostViewportAccessor& viewport);
-
-CommandResult applyViewCamera(SceneStore& scene, const CommandArgs& args,
-                              ViewportCamera& camera, bool mainView = true);
 
 void commitCreationWithSelection(SceneStore& scene,
                                  HistoryEntry&& history,

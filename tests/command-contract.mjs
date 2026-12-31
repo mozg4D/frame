@@ -348,13 +348,17 @@ try {
   }
   console.log('PASS descriptors',adapter,dx12);
   const nativeTools=new Map(desktop.listTools().map(t=>[t.name,t]));
-  const extensions=new Set(['authorData.replace','fields.list','fields.read','fields.write']);
   assert.equal(tools.length,153);
   assert.deepEqual([...nativeTools.keys()].sort(),tools.map(t=>t.name).sort());
-  for(const {name,inputSchema,annotations} of tools){
+  for(const {name,description,inputSchema,annotations} of tools){
     const desktopTool=nativeTools.get(name);
-    const schema=extensions.has(name)?(await desktop.request({op:'getSchema',tool:name})).inputSchema:desktopTool.inputSchema;
-    assert.deepEqual(schema,inputSchema,name+' public arguments');
+    assert.equal(desktopTool.description,description,name+' description');
+    assert.deepEqual(desktopTool.inputSchema,inputSchema,name+' public arguments');
+    const found=await desktop.request({op:'getSchema',tool:name});
+    assert.deepEqual(found.inputSchema,inputSchema,name+' schema lookup');
+    assert.deepEqual(found.params,desktopTool.params,name+' bindings');
+    assert.deepEqual(found.params.map(p=>p.name).sort(),Object.keys(inputSchema.properties||{}).sort(),name+' properties');
+    assert.deepEqual(found.params.filter(p=>p.required).map(p=>p.name).sort(),[...(inputSchema.required||[])].sort(),name+' required');
     assert.equal(desktopTool.annotations.readOnlyHint,annotations.readOnlyHint,name+' read only');
     const invalid={unknownField:true};
     const webError=await rawWeb(name,invalid),nativeError=await rawDesktop(name,invalid);

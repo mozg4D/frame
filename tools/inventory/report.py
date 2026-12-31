@@ -14,7 +14,7 @@ from sources import read, scan_sources
 
 
 OUT = Path('tests/results/unified-core')
-STAGE = 'U14b'
+STAGE = 'current'
 RECEIPT = Path('native/evidence') / (STAGE + '.json')
 # An owner can contain several kinds of work. These are review queues, never
 # permission to skip nodes which don't match a known mutation or entry name.
@@ -182,7 +182,7 @@ def run(args):
     reviewed = list(review_recoveries(scan, sources))
     if args.source_only:
         if counts != json.loads(read(RECEIPT))['source']:
-            raise ValueError('Route inventory changed. Regenerate and review the full U1 report.')
+            raise ValueError('Route inventory changed. Regenerate and review the full report.')
         print('PASS source inventory only', counts['scopes'], 'owners', counts['sites'])
         return
     print('Reconciling live commands, Hub shortcuts, direct input routes and final links', flush=True)
@@ -224,7 +224,7 @@ def run(args):
                    pluginRows=dict(packages), pluginReportSHA256=digest(OUT / 'plugins.jsonl'),
                    routes=sum(dispositions.values()), byWork=dict(by_work), dispositions=dict(dispositions),
                    artifacts={p: dict(bytes=Path(p).stat().st_size, sha256=digest(p))
-                              for p in ('index.html', 'frame-sw.js', 'Frame.html', 'wasm/frame-core.wasm', 'Frame.exe')},
+                              for p in ('index.html', 'frame-sw.js', 'Frame.html', 'Frame.exe')},
                    reportSHA256=digest(OUT / 'routes.jsonl'), problems=problems)
     store('summary.json', summary)
     if problems:
@@ -234,9 +234,9 @@ def run(args):
         for key in ('stage', 'source', 'coreSourceId', 'public', 'artifacts', 'ungroup', 'architecture',
                     'reportSHA256', 'pluginReportSHA256'):
             if expected[key] != summary[key]:
-                raise ValueError('Review changed U1 inventory: ' + key)
+                raise ValueError('Review changed route inventory: ' + key)
         if not summary['links']['sameCode'] or not summary['links']['sameWasm']:
-            raise ValueError('Review changed U1 inventory: links code/wasm identity')
+            raise ValueError('Review changed route inventory: links code/wasm identity')
         for link_key in ('shippedText', 'sameCode', 'sameWasm', 'frameExports', 'libraries',
                          'hardwareSelection', 'commandValidation', 'commands', 'parentAssignment', 'replicaLinks',
                          'cameraOrientation', 'pointProjection', 'patchDetail', 'patchIncidence', 'patchSampling', 'patchOrigin',
@@ -255,7 +255,7 @@ def run(args):
                          'docStatus', 'docAppend', 'authorMerge', 'authorClosure', 'instanceSource', 'scopedRefs',
                          'instanceLocal', 'instanceBinding'):
             if expected['links'].get(link_key) != summary['links'].get(link_key):
-                raise ValueError('Review changed U1 inventory: links.' + link_key)
+                raise ValueError('Review changed route inventory: links.' + link_key)
     print('PASS', public, 'routes', dict(dispositions), 'see', OUT / 'summary.json')
     if not links['summary']['sameCode']:
         print('NOTE native map is for a rebuild with different .text bytes. Keep that distinction in the receipt.')

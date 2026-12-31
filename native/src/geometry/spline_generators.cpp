@@ -160,38 +160,6 @@ inline std::array<Vec3d, 4> reverseCp(const std::array<Vec3d, 4>& cp) {
     return {cp[3], cp[2], cp[1], cp[0]};
 }
 
-inline Vec3d cubicEval3(const std::array<Vec3d, 4>& cp, f64 t) {
-    const f64 s = 1.0 - t;
-    return cp[0] * (s * s * s) + cp[1] * (3.0 * s * s * t) + cp[2] * (3.0 * s * t * t) + cp[3] * (t * t * t);
-}
-
-inline Vec3d cubicDeriv3(const std::array<Vec3d, 4>& cp, f64 t) {
-    const f64 s = 1.0 - t;
-    return (cp[1] - cp[0]) * (3.0 * s * s) + (cp[2] - cp[1]) * (6.0 * s * t) + (cp[3] - cp[2]) * (3.0 * t * t);
-}
-
-// Exact port of index.html SurfacePatch.tangentVector (for single cubic Bezier).
-Vec3d surfacePatchTangentVector(const std::array<Vec3d, 4>& c, f64 t) {
-    const Vec3d d = cubicDeriv3(c, t);
-    if (lenSq3(d) > 1e-24) return d;
-    if (t <= 1e-12) {
-        for (int i = 1; i < 4; ++i) {
-            const Vec3d v = c[i] - c[0];
-            if (lenSq3(v) > 1e-24) return v;
-        }
-    } else if (t >= 1.0 - 1e-12) {
-        for (int i = 2; i >= 0; --i) {
-            const Vec3d v = c[3] - c[i];
-            if (lenSq3(v) > 1e-24) return v;
-        }
-    } else {
-        const f64 u = 1.0 - t;
-        const Vec3d v = ((c[2] - c[1] * 2.0 + c[0]) * u + (c[3] - c[2] * 2.0 + c[1]) * t) * 6.0;
-        if (lenSq3(v) > 1e-24) return v;
-    }
-    return c[3] - c[0];
-}
-
 // Construction spans can be unsequenced. Keep the cubic parameterization
 // even for hard spans, without inspecting unrelated cells or the whole graph.
 bool splitConstructionSpan(SplineCageData& data, u32 id, f64 t, std::string* error) {
@@ -209,32 +177,52 @@ bool splitConstructionSpan(SplineCageData& data, u32 id, f64 t, std::string* err
     return true;
 }
 
-void appendPrefixedCage(SplineCageData& dst, const SplineCageData& src, const std::string& prefix) {
+template<class Name>
+void appendCage(SplineCageData& dst, const SplineCageData& src, const Name& name,
+                const Mat4d* relative, bool includeHandles) {
     const u32 vBase = static_cast<u32>(dst.vertices.size());
     const u32 sBase = static_cast<u32>(dst.segments.size());
-    dst.vertices.reserve(dst.vertices.size() + src.vertices.size());
+    if (!relative) {
+        dst.vertices.reserve(dst.vertices.size() + src.vertices.size());
+        dst.segments.reserve(dst.segments.size() + src.segments.size());
+        dst.sequences.reserve(dst.sequences.size() + src.sequences.size());
+    }
     for (const auto& v : src.vertices) {
-        SplineVertex nv = v;
-        nv.id = prefix + v.id;
-        dst.vertices.push_back(std::move(nv));
+        dst.vertices.push_back({name('v', v.id), relative ? relative->transformPoint(v.pos) : v.pos});
     }
-    dst.segments.reserve(dst.segments.size() + src.segments.size());
     for (const auto& s : src.segments) {
-        SplineSegment ns = s;
-        ns.id = prefix + s.id;
-        ns.a = vBase + s.a;
-        ns.b = vBase + s.b;
-        if (!ns.sequence.empty()) ns.sequence = prefix + ns.sequence;
-        dst.segments.push_back(std::move(ns));
+        auto& edge = dst.segments.emplace_back(s);
+        edge.id = name('s', s.id);
+        edge.a += vBase;
+        edge.b += vBase;
+        if (relative) {
+            edge.ha = relative->transformVector(edge.ha);
+            edge.hb = relative->transformVector(edge.hb);
+        } else if (!s.sequence.empty()) edge.sequence = name('q', s.sequence);
+        if (!edge.approxAngle && src.approxAngle != dst.approxAngle) edge.approxAngle = src.approxAngle;
     }
-    dst.sequences.reserve(dst.sequences.size() + src.sequences.size());
     for (const auto& q : src.sequences) {
-        SplineSequence nq = q;
-        nq.id = prefix + q.id;
-        if (nq.first != kInvalidU32) nq.first = vBase + nq.first;
-        for (u32& si : nq.segments) si = sBase + si;
-        dst.sequences.push_back(std::move(nq));
+        auto& sequence = dst.sequences.emplace_back(q);
+        sequence.id = name('q', q.id);
+        if (sequence.first != kInvalidU32) sequence.first += vBase;
+        for (u32& si : sequence.segments) {
+            si += sBase;
+            if (relative && si < dst.segments.size()) dst.segments[si].sequence = sequence.id;
+        }
     }
+    if (includeHandles) for (auto handle : src.freeHandles) {
+        handle.vertex += vBase;
+        if (relative) {
+            handle.in = relative->transformVector(handle.in);
+            handle.out = relative->transformVector(handle.out);
+        }
+        dst.freeHandles.push_back(handle);
+    }
+}
+
+void appendPrefixedCage(SplineCageData& dst, const SplineCageData& src, const std::string& prefix,
+                        bool includeHandles = false) {
+    appendCage(dst, src, [&](char, const std::string& id) { return prefix + id; }, nullptr, includeHandles);
 }
 
 Vec3d transformPointaffine(const Mat4d& m, Vec3d p) {
@@ -655,7 +643,8 @@ Vec3d loopAreaNormal(const SplineCageData& c, const LoopRefList& loop) {
         if (ref.reversed) cp = reverseCp(cp);
         for (int k = 0; k < 4; ++k) cp[k] = cp[k] - origin;
         for (int i = 0; i < 3; ++i) {
-            const Vec3d v = cross(cubicEval3(cp, nodes[i]), cubicDeriv3(cp, nodes[i]));
+            const Vec3d v = cross(spline_sampling::cubicPoint(cp.data(), nodes[i]),
+                                  spline_sampling::cubicDerivative(cp.data(), nodes[i]));
             sum = sum + v * weights[i];
         }
     }
@@ -693,12 +682,7 @@ bool orientCapLoops(const SplineCageData& c, std::vector<LoopRefList> loops, boo
 }
 
 bool resolveSourceCaps(const SplineCageData& profile, cage_resolver::ResolveResult& out) {
-    cage_resolver::ResolveOptions opts;
-    std::string err;
-    if (!cage_resolver::resolveCage(profile, opts, out, &err)) return false;
-    if (out.diagnostics.candidateCapReached) return false;
-    if (out.diagnostics.hasCycleSearchComplete && !out.diagnostics.cycleSearchComplete) return false;
-    return true;
+    return cage_resolver::resolveCage(profile, {}, out);
 }
 
 bool buildMappedCaps(const SplineCageData& data,
@@ -1142,10 +1126,6 @@ bool finishConstructedSurface(const SplineCageData& data,
         ? "closed-candidate" : "surface-open";
     outPlan.generatedFamily = family;
     outPlan.generatedCells = static_cast<u32>(fills.size());
-    outPlan.cycleSearchComplete = true;
-    outPlan.candidateCapReached = false;
-    outPlan.hasSelectionSearchComplete = true;
-    outPlan.selectionSearchComplete = true;
     outPlan.hasForcedSelection = true;
     outPlan.forcedSelection = true;
     outPlan.planarRule = "even-odd";
@@ -2144,7 +2124,7 @@ bool buildLatheCage(const SplineCageData& input,
                 f64 bestT = 0.5;
                 f64 bestR = -1.0;
                 for (f64 t : {0.25, 0.5, 0.75}) {
-                    const Vec3d p = cubicEval3(cp, t);
+                    const Vec3d p = spline_sampling::cubicPoint(cp.data(), t);
                     const f64 r = hypot2(p.x, p.z);
                     if (r > bestR) { bestR = r; bestT = t; }
                 }
@@ -2518,7 +2498,7 @@ SweepStrip buildSweepChain(const SweepAxis& axis, const OrderedChain& chain, Vec
     for (const auto& e : order.edges) {
         auto cp = segmentCp(axis.data, e.id);
         if (e.reversed) cp = reverseCp(cp);
-        dirs.push_back({unit3(surfacePatchTangentVector(cp, 0.0)), unit3(surfacePatchTangentVector(cp, 1.0))});
+        dirs.push_back({unit3(spline_sampling::cubicTangent(cp, 0.0)), unit3(spline_sampling::cubicTangent(cp, 1.0))});
         total += controlPolyLen(cp);
         strip.curves.push_back(cp);
     }
@@ -2620,7 +2600,7 @@ struct RmfSample {
 RmfSample evalSweepRmf(const SweepFrame& start, const SweepFrame& finish, const std::array<Vec3d, 4>& cp, f64 c) {
     if (c <= 0.0) return {start.t, start.n, start.b};
     if (c >= 1.0) return {finish.t, finish.n, finish.b};
-    auto tangentAt = [&](f64 u) { return unit3(surfacePatchTangentVector(cp, u)); };
+    auto tangentAt = [&](f64 u) { return unit3(spline_sampling::cubicTangent(cp, u)); };
     Vec3d h = tangentAt(c);
     if (lenSq3(h) < 1e-20) h = unit3(mix3(start.t, finish.t, c));
     Quat f = Quat::fromUnitVectors(tangentAt(0.0), start.t);
@@ -2669,8 +2649,8 @@ RmfFit fitSweepRmf(const std::array<Vec3d, 4>& cp, const SweepFrame& start, cons
         fit.handles[e][0] = sAxes[e] + c[e][0] * (80.0 / 3.0) - c[e][1] * 20.0;
         fit.handles[e][1] = fAxes[e] - c[e][0] * 20.0 + c[e][1] * (80.0 / 3.0);
     }
-    const bool alignedStart = dot(start.t, unit3(surfacePatchTangentVector(cp, 0.0))) > 1.0 - 1e-10;
-    const bool alignedEnd = dot(finish.t, unit3(surfacePatchTangentVector(cp, 1.0))) > 1.0 - 1e-10;
+    const bool alignedStart = dot(start.t, unit3(spline_sampling::cubicTangent(cp, 0.0))) > 1.0 - 1e-10;
+    const bool alignedEnd = dot(finish.t, unit3(spline_sampling::cubicTangent(cp, 1.0))) > 1.0 - 1e-10;
     if (alignedStart && alignedEnd) {
         constexpr f64 e = 3.0 / 35.0;
         const f64 n = 9.0 * dot(start.t, finish.t) / 140.0;
@@ -2986,38 +2966,10 @@ void scaleCageInPlace(SplineCageData& c, f64 s) {
     }
 }
 
-void mergeResolvedPlans(const std::vector<GeneratedCellPlan>& plans,
-                        const std::vector<SplineCageData>& sources,
-                        const char* family,
-                        GeneratedCellPlan& out) {
-    out = {};
-    out.present = true;
-    bool allSameFamily = true;
-    u32 constructionCount = 0;
-    bool allCycles = true;
-    bool anyCap = false;
-    u32 segOffset = 0;
-    for (size_t i = 0; i < plans.size(); ++i) {
-        const auto& p = plans[i];
-        if (p.generatedFamily == family) ++constructionCount;
-        else allSameFamily = false;
-        if (!p.cycleSearchComplete) allCycles = false;
-        if (p.candidateCapReached) anyCap = true;
-        for (size_t j = 0; j < p.fills.size(); ++j) {
-            GeneratedFace nf = p.fills[j];
-            nf.id = "source:" + std::to_string(i) + ":" + std::to_string(j);
-            for (auto& loop : nf.loops) {
-                for (auto& ref : loop) ref.edge += segOffset;
-            }
-            out.fills.push_back(std::move(nf));
-        }
-        segOffset += static_cast<u32>(sources[i].segments.size());
-    }
-    if (allSameFamily && family && *family) out.generatedFamily = family;
-    out.constructionSources = constructionCount;
-    out.independentSources = static_cast<u32>(sources.size());
-    out.cycleSearchComplete = allCycles;
-    out.candidateCapReached = anyCap;
+void appendSourceFace(GeneratedCellPlan& out, GeneratedFace&& face, size_t source, size_t index, u32 offset) {
+    face.id = "source:" + std::to_string(source) + ":" + std::to_string(index);
+    for (auto& loop : face.loops) for (auto& ref : loop) ref.edge += offset;
+    out.fills.push_back(std::move(face));
 }
 
 } // namespace
@@ -3223,10 +3175,52 @@ bool validateSplineCage(const SplineCageData& cage, std::string* outError) {
     return true;
 }
 
+void CageConnection::append(SplineCageData& dst, const SplineCageData& src, const Mat4d& relative) {
+    auto allocate = [&](char type, const std::string& id) {
+        auto& used = type == 'v' ? vertexIds_ : type == 's' ? segmentIds_ : sequenceIds_;
+        if (!id.empty() && used.insert(id).second) return id;
+        std::string unique;
+        do { unique = type + std::to_string(nextId_++); } while (!used.insert(unique).second);
+        return unique;
+    };
+    if (dst.vertices.empty()) dst.approxAngle = src.approxAngle;
+    const auto segmentBase = dst.segments.size(), sequenceBase = dst.sequences.size();
+    appendCage(dst, src, allocate, &relative, true);
+    // A detached span can still reference a named sequence. Map it once using
+    // the original IDs so collisions cannot redirect a later sequence.
+    size_t owned = 0;
+    for (const auto& q : src.sequences) owned += q.segments.size();
+    if (owned < src.segments.size() && !src.sequences.empty()) {
+        std::unordered_map<std::string_view, size_t> renamed;
+        for (size_t i = 0; i < src.sequences.size(); ++i) {
+            const auto& id = src.sequences[i].id;
+            if (!id.empty() && id != dst.sequences[sequenceBase + i].id) renamed.emplace(id, sequenceBase + i);
+        }
+        for (size_t i = 0; i < src.segments.size(); ++i) {
+            auto& id = dst.segments[segmentBase + i].sequence;
+            if (id != src.segments[i].sequence) continue;
+            if (auto it = renamed.find(id); it != renamed.end()) id = dst.sequences[it->second].id;
+        }
+    }
+    dst.nextId = std::max(dst.nextId, src.nextId);
+}
+
 SplineCageData mergeSplineCages(std::span<const SplineCageData> parts) {
-    SplineCageData out = makeEmptyCage(parts.empty() ? 10.0 : parts[0].approxAngle);
+    SplineCageData out;
+    if (!parts.empty()) out.approxAngle = std::max(1.0, std::round(parts.front().approxAngle));
+    size_t vertices = 0, segments = 0, sequences = 0, handles = 0;
+    for (const auto& part : parts) {
+        vertices += part.vertices.size();
+        segments += part.segments.size();
+        sequences += part.sequences.size();
+        handles += part.freeHandles.size();
+    }
+    out.vertices.reserve(vertices);
+    out.segments.reserve(segments);
+    out.sequences.reserve(sequences);
+    out.freeHandles.reserve(handles);
     for (size_t i = 0; i < parts.size(); ++i) {
-        appendPrefixedCage(out, parts[i], "c" + std::to_string(i) + ":");
+        appendPrefixedCage(out, parts[i], "c" + std::to_string(i) + ":", true);
     }
     return out;
 }
@@ -3267,11 +3261,11 @@ std::vector<u8> computeHardProfileVerts(const SplineCageData& profile) {
         const auto cp0 = segmentCp(profile, s0);
         const auto cp1 = segmentCp(profile, s1);
         const Vec3d tIn = (profile.segments[s0].b == v)
-            ? unit3(surfacePatchTangentVector(cp0, 1.0))
-            : (unit3(surfacePatchTangentVector(cp0, 0.0)) * -1.0);
+            ? unit3(spline_sampling::cubicTangent(cp0, 1.0))
+            : (unit3(spline_sampling::cubicTangent(cp0, 0.0)) * -1.0);
         const Vec3d tOut = (profile.segments[s1].a == v)
-            ? unit3(surfacePatchTangentVector(cp1, 0.0))
-            : (unit3(surfacePatchTangentVector(cp1, 1.0)) * -1.0);
+            ? unit3(spline_sampling::cubicTangent(cp1, 0.0))
+            : (unit3(spline_sampling::cubicTangent(cp1, 1.0)) * -1.0);
         const bool smooth = lenSq3(tIn) > 0.5 && lenSq3(tOut) > 0.5 &&
                             dot(tIn, tOut) > 0.0 && len3(cross(tIn, tOut)) <= 1e-4;
         hard[v] = smooth ? 0u : 1u;
@@ -3782,12 +3776,29 @@ static bool generateSingleCage(const GeneratorParams& params,
                                GeneratedCellPlan& outPlan,
                                std::string* outError) {
     outPlan = {};
-    if (inputs.empty()) {
-        if (outError) *outError = "Choose a spline profile";
-        return false;
-    }
     if (params.kind == GeneratorKind::SplinePatch) {
         outCage = mergeSplineCages(inputs);
+        outCage.version = 2; // Independent faces are transient, never authored.
+        if (!params.resolvePatch) return true;
+        outPlan.present = true;
+        outPlan.independentSources = static_cast<u32>(inputs.size());
+        u32 offset = 0;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            cage_resolver::ResolveResult plan;
+            if (!cage_resolver::resolveCage(inputs[i], {}, plan, outError)) return false;
+            for (size_t j = 0; j < plan.fills.size(); ++j) {
+                auto& cell = plan.fills[j];
+                GeneratedFace face;
+                face.planar = cell.planar;
+                face.sides = cell.sides;
+                face.hasArea = cell.hasArea;
+                face.omitArea = plan.diagnostics.translatedRings;
+                face.area = cell.area;
+                face.loops = std::move(cell.loops);
+                appendSourceFace(outPlan, std::move(face), i, j, offset);
+            }
+            offset += static_cast<u32>(inputs[i].segments.size());
+        }
         return true;
     }
     if (params.kind == GeneratorKind::Lathe) {
@@ -3824,7 +3835,7 @@ bool generateSplineCage(const GeneratorParams& params,
                         std::string* outError,
                         const std::vector<const ExtrusionPlan*>* cachedPlans) {
     out = {};
-    if (inputs.empty()) {
+    if (inputs.empty() && params.kind != GeneratorKind::SplinePatch) {
         if (outError) *outError = "Choose a spline profile";
         return false;
     }
@@ -3975,20 +3986,25 @@ bool generateSplineCage(const GeneratorParams& params,
     const bool independent = (params.kind == GeneratorKind::Extrude || params.kind == GeneratorKind::Lathe) &&
                              inputs.size() > 1u;
     if (independent) {
-        std::vector<GeneratedCellPlan> plans;
-        plans.reserve(inputs.size());
+        const char* family = params.kind == GeneratorKind::Lathe ? "lathe" : "extrude";
+        out.resolved.present = true;
+        out.resolved.independentSources = static_cast<u32>(inputs.size());
+        u32 offset = 0;
         out.sources.reserve(inputs.size());
         for (size_t i = 0; i < inputs.size(); ++i) {
             SplineCageData sc;
             GeneratedCellPlan sp;
             if (!generateSingleCage(params, {&inputs[i], 1}, sc, sp, outError)) return false;
+            if (sp.generatedFamily == family) ++out.resolved.constructionSources;
+            for (size_t j = 0; j < sp.fills.size(); ++j) {
+                appendSourceFace(out.resolved, std::move(sp.fills[j]), i, j, offset);
+            }
+            offset += static_cast<u32>(sc.segments.size());
             out.sources.push_back(std::move(sc));
-            plans.push_back(std::move(sp));
         }
         out.hasSources = true;
         out.cage = mergeSplineCages(out.sources);
-        const char* fam = params.kind == GeneratorKind::Lathe ? "lathe" : "extrude";
-        mergeResolvedPlans(plans, out.sources, fam, out.resolved);
+        if (out.resolved.constructionSources == inputs.size()) out.resolved.generatedFamily = family;
         return true;
     }
 

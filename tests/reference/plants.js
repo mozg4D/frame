@@ -179,7 +179,7 @@ function makePlantPreview(sleeves,cardPoints,cardUV,footprints,scale,wood){
 function makePlant(p,withPreview=false) {
   const mesh={sleeves:[],cards:[]};
   const age=(p.growth??100)/100,ground=isGround(p.form),fern=p.form==='fern';
-  if(!age||ground&&!p.density)return {nativeExact:true,vertexCount:0,triangleCount:0,vertices:new Float32Array(),indices:new Uint32Array(),uv:new Float32Array(),ranges:[]};
+  if(!age||ground&&!p.density)return {vertexCount:0,triangleCount:0,vertices:new Float32Array(),indices:new Uint32Array(),uv:new Float32Array(),ranges:[]};
   const rand=(i,k)=>noise(p.seed,i,k);
   const n=p.trunks,spread=p.spread/100,h=p.habit/100,b=p.branching/100,kink=p.kink/100,thick=p.thickness/100;
   const broad=1-ease(0.32,0.89,h),pine=ease(0.16,0.86,h);
@@ -523,7 +523,7 @@ function makePlant(p,withPreview=false) {
       radiusSquared=Math.max(radiusSquared,x*x+y*y+z*z);
     }
   }
-  return {vertices:Float32Array.from(positions),indices:Uint32Array.from(indices),uv:Float32Array.from(uv),nativeExact:true,preview,diameter:2*Math.sqrt(radiusSquared),
+  return {vertices:Float32Array.from(positions),indices:Uint32Array.from(indices),uv:Float32Array.from(uv),preview,diameter:2*Math.sqrt(radiusSquared),
     vertexCount:positions.length/3,triangleCount,baseMaterial:wood?0:1,ranges:[{start:0,count:wood,material:0},{start:wood,count:triangleCount-wood,material:1}]};
 }
 

@@ -1,4 +1,5 @@
 #include "scene/viewport_camera.hpp"
+#include "editor/view_state.hpp"
 #include "scene/scene_store.hpp"
 #include "geometry/spline_edit.hpp"
 
@@ -262,12 +263,14 @@ void ViewportCamera::zoomAtCursor(f64 wheelSteps,
     recomputePose();
 }
 
-void ViewportCamera::frameBounds(Vec3d center, f64 radius) {
-    if (!finiteVec3(center) || !std::isfinite(radius)) return;
-    const f64 r = radius > 0 ? radius : 1e-4; // A point has no framing extent.
-    if (!setScale(r / std::sin(fovYRad_ * 0.45), r * 1.35)) return;
-    target_ = center;
-    rememberedSurface_    = center;
+void ViewportCamera::frameBounds(Vec3d minMeters, Vec3d maxMeters) {
+    const auto plan = editor::view::planCameraFraming(
+        editor::view::sceneViewKindOrdToWebKind(static_cast<u8>(viewKind_)),
+        minMeters * 1000.0, maxMeters * 1000.0, yawRad(), pitchRad(), roll_,
+        fovYRad_ * (180.0 / 3.14159265358979323846), 0.001, {});
+    if (!plan.valid || !setScale(plan.distanceMm * 0.001, plan.orthoHalfHeightMm * 0.001)) return;
+    target_ = plan.targetMm * 0.001;
+    rememberedSurface_    = target_;
     hasRememberedSurface_ = true;
     rememberedDepth_      = distance_;
     recomputePose();
@@ -509,31 +512,13 @@ void ViewportCamera::restorePose(const CameraPoseSnapshot& snap) {
     }
 }
 
-std::array<f64, 8> ViewportCamera::toHashCameraArray(f64 sceneToMmScale) const {
-    return {
-        target_.x * sceneToMmScale,
-        target_.y * sceneToMmScale,
-        target_.z * sceneToMmScale,
-        yaw_,
-        pitch_,
-        distance_ * sceneToMmScale,
-        static_cast<f64>(fovYRad_),
-        orthoHalfHeight_ * sceneToMmScale
-    };
-}
-
-std::array<f64, 27> ViewportCamera::toWebHashCameraArray(f64 sceneToMmScale,
-                                                         u8 webShading0,
-                                                         u8 activeView,
-                                                         bool singleView) const {
-    // Exact index.html:41346-41357 canonical 27-Float64 K::camera layout:
+std::array<f64, 27> ViewportCamera::toWebHashCameraArray(f64 sceneToMmScale) const {
     // [0] yaw (web Z-reflected -> yaw_ + pi), [1] pitch, [2] zoom (>0), [3] panX, [4] panY,
     // [5..7] orbitPivot_mm, [8..10] eyeWorld_mm, [11] orbitDepth_mm (>0),
-    // [12..14] Top (panX, panY, halfH_mm), [15..17] Front, [18..20] Right,
+    // [12..14] Top (panX, panY, halfH_mm), [15..17] Right, [18..20] Front,
     // [21] activeView (0..3), [22] single (0/1), [23..26] viewShadings[0..3] (0..8)
     const f64 distMm  = distance_ * sceneToMmScale;
     const f64 orthoMm = orthoHalfHeight_ * sceneToMmScale;
-    const u8  s0      = std::min<u8>(webShading0, 8u);
     f64 webYaw = std::fmod(yaw_ + kPiD, 2.0 * kPiD);
     if (webYaw > kPiD)  webYaw -= 2.0 * kPiD;
     if (webYaw < -kPiD) webYaw += 2.0 * kPiD;
@@ -553,13 +538,9 @@ std::array<f64, 27> ViewportCamera::toWebHashCameraArray(f64 sceneToMmScale,
         target_.x * sceneToMmScale, target_.z * sceneToMmScale, orthoMm,
         target_.x * sceneToMmScale, target_.y * sceneToMmScale, orthoMm,
         target_.z * sceneToMmScale, target_.y * sceneToMmScale, orthoMm,
-        static_cast<f64>(std::min<u8>(activeView, 3u)),
-        singleView ? 1.0 : 0.0,
-        static_cast<f64>(s0),
-        4.0, // isoparms
-        4.0, // isoparms
-        4.0  // isoparms
+        0.0, 1.0,
     };
+    std::copy(editor::view::kDefaultShading.begin(), editor::view::kDefaultShading.end(), out.begin() + 23);
     if (perspective_.mmToSceneScale > 0.0) {
         std::copy(perspective_.values.begin(), perspective_.values.end(), out.begin());
         const f64 factor = perspective_.mmToSceneScale * sceneToMmScale;
@@ -570,9 +551,6 @@ std::array<f64, 27> ViewportCamera::toWebHashCameraArray(f64 sceneToMmScale,
 
 bool ViewportCamera::fromHashCameraArray(std::span<const f64> vals,
                                          f64 mmToSceneScale,
-                                         u8* outWebShading0,
-                                         u8* outActiveView,
-                                         bool* outSingleView,
                                          bool fileDefaults) {
     if (vals.size() < 6 || !std::isfinite(mmToSceneScale) || mmToSceneScale <= 0) return false;
     for (f64 v : vals) {
@@ -619,11 +597,7 @@ bool ViewportCamera::fromHashCameraArray(std::span<const f64> vals,
         }
         if (vals.size() >= 23) {
             if (!setScale(distance_, vals[14] * mmToSceneScale)) return false;
-            if (outActiveView) *outActiveView = static_cast<u8>(std::clamp<i64>(std::llround(vals[21]), 0, 3));
-            if (outSingleView) *outSingleView = (vals[22] > 0.5);
         }
-        if (vals.size() == 27 && outWebShading0)
-            *outWebShading0 = static_cast<u8>(std::clamp<i64>(std::llround(vals[23]), 0, 8));
         hasPrev_ = false;
         return !unframed;
     }

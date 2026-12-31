@@ -1,17 +1,18 @@
 # Frame cross-host verification
 
-Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for acceptance criteria. [Earlier measurements and migration receipts](https://github.com/mozg4D/frame/blob/0f5a111f/native/WEB_SYNC.md) describe previous builds only.
+Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for acceptance criteria.
 
 ## Current integration
 
 - Both object browsers collect ordered visibility and enable writes. Release submits one batch to `planPropertyEdits`. Escape and focus loss discard pending writes. Test camera displacement and Undo with `objectMarqueeBrowser`.
-- `step::read` parses Part 21 once, retaining spans backed by `step::Document`. Both hosts use `step::evaluate` for standard B-Rep. Native assembly, tessellated and reduced-schema inputs still require distinct geometry evaluation. Run `Wave5CoreUndoJobGeometryAndStep` after edits.
+- [STEP import](src/io/web_io_step.cpp) uses `parseStepWeb` on both hosts. `readDocument` reads Part 21 once. `StepEvaluator` and `evaluateScene` share geometry, units and assembly resolution. Check `Wave5CoreUndoJobGeometryAndStep` and the browser import cases after changes.
+- The in-tree [planar triangulator](src/geometry/planar_triangulation.cpp) serves both builds. Verify winding, holes, component order and degenerate boundaries on the same input.
 - `build-wasm.cmd speed --deploy` embeds the compressed module and digest into `index.html`. The standalone editor, Player and EXE web exporter carry this source. The raw WASM file is a local tool and test input.
 - Desktop links DX12 directly without PIX instrumentation. Check the final PE imports after SDK changes. The four shared shader parity probes are compiled for tests and excluded from the editor bundle.
 
 ## Windows idle and pointer checks
 
-After the release build, run `python tests/native-idle.py` at DPR 1 on a private desktop. The test covers idle intervals after Save and file polling, Hub inspection, hover, selection, playback, zoom and Render. Changed highlights must still produce feedback. The [Windows measurements](https://github.com/mozg4D/frame/blob/38b61e421742d13dc57330692f6a157432fa7efe/native/WEB_SYNC.md#2026-12-28--windows-pointer-motion) record the earlier and updated GPU work.
+After the release build, run `python tests/native-idle.py` at DPR 1 on a private desktop. The test covers idle intervals after Save and file polling, Hub inspection, hover, selection, playback, zoom and Render. Changed highlights must still produce feedback.
 
 ## Shared Text splines
 
@@ -22,22 +23,10 @@ plane from the controls when its anchors alone do not determine a plane.
 No generator crease thresholds changed. The optional CJK pack is independent
 of the base font. See [delivery and encoding](../fonts/README.md).
 
-In `2026 31 dec 04:05`, the optimized WASM shrank from 11,120,171 to
-11,058,807 bytes versus `46312a91`. The 35,753-byte embedded data keeps
-all remaining original knots exact. MSVC and release WASM produced identical
-866,368-byte control streams. The [source check](../fonts/README.md)
-verified all 44,318 code points, spacing, winding and the 0.5% deviation
-bound. `tools/fonts/digons.mjs` exercised 660 capped meshes and 7,700 CAD
-and Organic topology plans through WASM. Native matrix Text cases passed
-101 assertions. A separate NVIDIA WebGPU probe at DPR 1 checked finite,
-indexed geometry on 11 Text cases including isolated two-arc dots in both
-Patch modes, Extrude, Sweep and Lathe.
+Check [font source and encoding](../fonts/README.md), `node tools/fonts/digons.mjs` and native Text cases after changing the pack. Compare control streams in WASM and MSVC.
 
 The translated-ring fast path accepts a two-arc loop only when the spans
-are distinct and the sampled ring has nonzero projected area. The dense
-probe checks 512 dots in both offset directions and retraced arcs with
-different sampling angles. `curvedTextSweep` and `planarExtrude` passed
-55 browser checks, including conversion to an editable cage and HASH reopen.
+are distinct and the sampled ring has nonzero projected area. Run the dense dot and retraced-arc probes with `curvedTextSweep` and `planarExtrude`. Verify editable conversion and HASH reopen.
 
 ## Shared UI
 
@@ -97,17 +86,6 @@ The second fragment output controls destination attenuation per channel
 on the same render target. Web UI layers provide their opaque panel color
 behind the controls before the browser composites the canvas. Keep the
 viewport, material image colors and scene exports independent of this choice.
-
-In a local DPR 1 Chromium comparison on the RTX 2080 Ti, the median
-time to editor readiness was 1,214 ms at `808bd86c` and 1,224 ms with
-automatic smoothing and the shared dock. The ranges overlapped (1,186–1,289
-and 1,203–1,326 ms). Each build had one warm-up and five interleaved
-measurements on a blank document, using the local HTML and WASM responses.
-No startup request fetched the CJK pack. Timings cover readiness of the
-viewport and command API. Pixel readback checks channel order independently
-of the physical panel. In two local runs of 60 warm camera dock redraws
-the median CPU submission took 0.6–0.7 ms. The median GPU timestamp
-interval for its render pass was 0.012 ms. Both exclude scene rendering.
 
 ## Shared file and shader contracts
 

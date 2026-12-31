@@ -148,20 +148,17 @@ async function measure(build,backend,counters) {
     const state=await host.call('scene.inspect');
     const viewportMatch=state.selection.nativeObjects?
       hash(state.selection.nativeObjects)===hash(state.selection.objects):null;
-    if (build.label!=='original' && backend==='web') assert.equal(viewportMatch,true);
-    const explicit=()=>host.call('scene.ungroup',{ids:state.selection.objects});
-    const unsupported=backend==='desktop' && build.label==='original';
-    if (unsupported) await assert.rejects(explicit,/Unknown parameter 'ids'/);
-    else await explicit();
-    if (build.label!=='original') {
-      blocks.expanded=await block(host,explicitUngroup,counters);
-      blocks.atomic=await block(host,atomicUngroup,counters);
-    }
+    if (backend==='web') assert.equal(viewportMatch,true);
+    await host.call('scene.ungroup',{ids:state.selection.objects});
+    blocks.expanded=await block(host,explicitUngroup,counters);
+    blocks.atomic=await block(host,atomicUngroup,counters);
     const transfers=await host.transfers?.();
-    if (transfers) for (const name of ['index.html','wasm/frame-core.wasm'])
-      assert.equal(transfers.find(r=>r.file==='/'+name)?.body,build.files[name].bytes);
+    if (transfers) {
+      assert.equal(transfers.find(r=>r.file==='/index.html')?.body,build.files['index.html'].bytes);
+      assert.ok(!transfers.some(r=>r.file.endsWith('.wasm')));
+    }
     return {build:build.label,backend,adapter:host.adapter,launchMs:ms(host.startup),firstCreate,
-      viewportMatch,explicitAccepted:!unsupported,transfers,blocks};
+      viewportMatch,explicitAccepted:true,transfers,blocks};
   } finally { await host.close(); }
 }
 

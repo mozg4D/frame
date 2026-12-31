@@ -1,5 +1,9 @@
 #include "frame_wasm_abi.hpp"
 #include "core/frame_value.hpp"
+#include "core/expansion_budget.hpp"
+#include "io/three_mf_writer.hpp"
+#include "scene/material.hpp"
+#include <unordered_map>
 #include "editor/author_contract.hpp"
 #include "io/file_policy.hpp"
 #include "io/hash_plan.hpp"
@@ -189,25 +193,24 @@ bool readAuthorEnvelopeCompact(U7Reader& r, frame::AuthorEnvelope& out) {
 } // namespace
 
 // =============================================================================
-// 1. frame_wasm_hash_validate_plan_v1 ("HVP1" -> "HVPR")
+// 1. frame_wasm_hash_validate_plan_v1 ("HVP2" -> "HVPR")
 // =============================================================================
 FRAME_WASM_EXPORT uint32_t frame_wasm_hash_validate_plan_v1(const uint8_t* ptr, uint32_t bytes) {
     using namespace frame::hash::plan;
-    if (!ptr || bytes < 64u || !readableRange(ptr, bytes, 1u, 1u)) {
-        setLastError("Malformed HVP1 packet");
+    if (!ptr || bytes < 60u || !readableRange(ptr, bytes, 1u, 1u)) {
+        setLastError("Malformed HVP2 packet");
         return 0u;
     }
     U7Reader r{ptr, bytes, 0u};
     GlobalMeta gm{};
     uint32_t gFlags = 0u, objCount = 0u, plugCount = 0u, matCount = 0u, assetCount = 0u, tagCount = 0u;
     uint8_t uLen = 0u, u0 = 0u, u1 = 0u, pad0 = 0u;
-    if (!r.tag("HVP1") || !r.u32v(gFlags) || !r.u32v(gm.schemaVersion) ||
+    if (!r.tag("HVP2") || !r.u32v(gFlags) || !r.u32v(gm.schemaVersion) ||
         !r.i64v(gm.globalParamsVersion) || !r.f64v(gm.frame) || !r.f64v(gm.total) ||
-        !r.f64v(gm.maxLightIntensity) ||
         !r.u8v(uLen) || !r.u8v(u0) || !r.u8v(u1) || !r.u8v(pad0) ||
         !r.u32v(objCount) || !r.u32v(plugCount) ||
         !r.u32v(matCount) || !r.u32v(assetCount) || !r.u32v(tagCount)) {
-        setLastError("Malformed HVP1 header");
+        setLastError("Malformed HVP2 header");
         return 0u;
     }
     gm.hasSchemaVersion        = (gFlags & (1u << 0)) != 0u;
@@ -221,7 +224,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_validate_plan_v1(const uint8_t* ptr, 
     gm.unit0   = u0;
     gm.unit1   = u1;
 
-    if (!r.canCount(objCount, 48u)) { setLastError("Truncated HVP1 objects"); return 0u; }
+    if (!r.canCount(objCount, 48u)) { setLastError("Truncated HVP2 objects"); return 0u; }
     std::vector<ObjectMetaRow> objs(objCount);
     for (uint32_t i = 0u; i < objCount; ++i) {
         auto& o = objs[i];
@@ -230,26 +233,26 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_validate_plan_v1(const uint8_t* ptr, 
             !r.u8v(o.rawType) || !r.u8v(o.flags) || !r.u16v(o.bits) ||
             !r.u8v(o.badLengths) || !r.u8v(o.lightCount) || !r.u16v(pad16) ||
             !r.u32v(o.pluginRecStart) || !r.u32v(o.pluginRecCount)) {
-            setLastError("Truncated HVP1 object row");
+            setLastError("Truncated HVP2 object row");
             return 0u;
         }
-        if ((o.bits & kObjHasMatrix) != 0u && !r.mat12(o.matrixMm)) { setLastError("Truncated HVP1 matrix"); return 0u; }
-        if ((o.bits & kObjHasPivot) != 0u && !r.mat12(o.pivotMm)) { setLastError("Truncated HVP1 pivot"); return 0u; }
-        if ((o.bits & kObjHasProjection) != 0u && !r.mat12(o.projectionMm)) { setLastError("Truncated HVP1 projection"); return 0u; }
+        if ((o.bits & kObjHasMatrix) != 0u && !r.mat12(o.matrixMm)) { setLastError("Truncated HVP2 matrix"); return 0u; }
+        if ((o.bits & kObjHasPivot) != 0u && !r.mat12(o.pivotMm)) { setLastError("Truncated HVP2 pivot"); return 0u; }
+        if ((o.bits & kObjHasProjection) != 0u && !r.mat12(o.projectionMm)) { setLastError("Truncated HVP2 projection"); return 0u; }
         if ((o.bits & kObjHasLight) != 0u) {
             if (!r.f64v(o.light[0]) || !r.f64v(o.light[1]) || !r.f64v(o.light[2])) {
-                setLastError("Truncated HVP1 light");
+                setLastError("Truncated HVP2 light");
                 return 0u;
             }
         }
     }
 
-    if (!r.canCount(plugCount, 18u)) { setLastError("Truncated HVP1 plugin records"); return 0u; }
+    if (!r.canCount(plugCount, 18u)) { setLastError("Truncated HVP2 plugin records"); return 0u; }
     std::vector<PluginRecordDecl> precs(plugCount);
     for (uint32_t i = 0u; i < plugCount; ++i) {
         uint8_t fin = 0u;
         if (!r.guid(precs[i].key) || !r.u8v(precs[i].type) || !r.u8v(fin)) {
-            setLastError("Truncated HVP1 plugin record row");
+            setLastError("Truncated HVP2 plugin record row");
             return 0u;
         }
         precs[i].valuesFinite = fin != 0u;
@@ -257,14 +260,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_validate_plan_v1(const uint8_t* ptr, 
 
     const uint64_t totalIdCount = static_cast<uint64_t>(matCount) + assetCount + tagCount;
     if (totalIdCount > (r.len - r.pos) / 16u) {
-        setLastError("Truncated HVP1 id tables");
+        setLastError("Truncated HVP2 id tables");
         return 0u;
     }
     std::vector<frame::Guid128> mats(matCount), assets(assetCount), tags(tagCount);
-    for (uint32_t i = 0u; i < matCount; ++i)   if (!r.guid(mats[i]))   { setLastError("Truncated HVP1 mats"); return 0u; }
-    for (uint32_t i = 0u; i < assetCount; ++i) if (!r.guid(assets[i])) { setLastError("Truncated HVP1 assets"); return 0u; }
-    for (uint32_t i = 0u; i < tagCount; ++i)   if (!r.guid(tags[i]))   { setLastError("Truncated HVP1 tags"); return 0u; }
-    if (r.pos != r.len) { setLastError("Trailing HVP1 bytes"); return 0u; }
+    for (uint32_t i = 0u; i < matCount; ++i)   if (!r.guid(mats[i]))   { setLastError("Truncated HVP2 mats"); return 0u; }
+    for (uint32_t i = 0u; i < assetCount; ++i) if (!r.guid(assets[i])) { setLastError("Truncated HVP2 assets"); return 0u; }
+    for (uint32_t i = 0u; i < tagCount; ++i)   if (!r.guid(tags[i]))   { setLastError("Truncated HVP2 tags"); return 0u; }
+    if (r.pos != r.len) { setLastError("Trailing HVP2 bytes"); return 0u; }
 
     ValidationResult res{};
     std::string err;
@@ -496,7 +499,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_share_link_v1(uint32_t op, const uint8_t* 
 // 5. frame_wasm_file_policy_v1 ("FPL1" -> "FPLR")
 // op=0 normalizeRelativePath, op=1 isSupportedModelExtension, op=2 computeDependencyDigest,
 // op=3 validateFileGraphCycles, op=4 validateExportRequest, op=5 validateExportReadRange,
-// op=6 validateFileRequest, op=7 evaluateProjectSync
+// op=6 validateFileRequest, op=7 evaluateProjectSync, op=8 modelExtensions
 // =============================================================================
 FRAME_WASM_EXPORT uint32_t frame_wasm_file_policy_v1(uint32_t op, const uint8_t* ptr, uint32_t bytes) {
     using namespace frame::io::policy;
@@ -525,9 +528,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_file_policy_v1(uint32_t op, const uint8_t*
     if (op == 1u) {
         std::string name;
         if (!r.str(name) || r.pos != r.len) { setLastError("Malformed FPL1 op=1"); return 0u; }
-        const bool ok = isSupportedModelExtension(name);
+        const auto parser = modelParser(name);
+        const bool ok = !parser.empty();
         w.u32v(ok ? 0u : static_cast<uint32_t>(FileError::UnsupportedExtension));
         w.str(ok ? "" : "Unsupported model file extension");
+        w.str(parser);
         return storeBytesResult(std::move(w.buf));
     }
     if (op == 2u) {
@@ -615,6 +620,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_file_policy_v1(uint32_t op, const uint8_t*
         return storeBytesResult(std::move(w.buf));
     }
 
+    if (op == 8u && r.pos == r.len) {
+        w.u32v(0);
+        w.str("");
+        w.u32v(static_cast<uint32_t>(std::size(modelExtensions)));
+        for (auto ext : modelExtensions) w.str(ext);
+        return storeBytesResult(std::move(w.buf));
+    }
     setLastError("Invalid FPL1 op");
     return 0u;
 }
@@ -674,4 +686,70 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_player_assets_v1(const uint8_t* ptr, uint3
     w.u32v(static_cast<uint32_t>(spec.stock.size()));
     for (const auto& s : spec.stock) w.str(s);
     return storeBytesResult(std::move(w.buf));
+}
+
+// Shared streaming 3MF writer. Metadata is consumed once. Subsequent calls
+// supply typed vertex or triangle slices and drain the generated archive bytes.
+FRAME_WASM_EXPORT uint32_t frame_wasm_write_3mf_v1(uint32_t op, uint32_t handle, const uint8_t* data,
+                                                  uint32_t bytes, const uint32_t* faceMaterials) {
+    using namespace frame;
+    struct Export {
+        io::ThreeMfWriter writer;
+        std::vector<u8> output;
+    };
+    static std::unordered_map<u32, Export> exports;
+    static u32 serial = 0;
+    setLastError("");
+    if (op == 4) return exports.erase(handle) ? 1u : 0u;
+    auto fail = [](const char* error) { setLastError(error); return 0u; };
+    if (!readableRange(data, bytes, 1u, op == 0 ? 1u : 4u)) return fail("Invalid 3MF export buffer");
+    if (op == 0) {
+        U7Reader r{data, bytes};
+        u32 colors = 0, owners = 0, count = 0;
+        ExpansionBudget memory{ExpansionBudget::remainingBytes()};
+        if (handle || !r.tag("3MF1") || !r.u32v(colors) || !r.u32v(owners) || !r.u32v(count) ||
+            !colors || !owners || !count || u64(colors) * 36 + u64(owners) * 8 + u64(count) * 113 > bytes - r.pos ||
+            !memory.take(u64(colors) * sizeof(io::ThreeMfMaterial) + u64(owners) * sizeof(io::ThreeMfNode) +
+                         u64(count) * sizeof(io::ThreeMfPart))) return fail("Invalid 3MF export counts");
+        std::vector<io::ThreeMfMaterial> palette(colors);
+        for (auto& color : palette) {
+            MaterialRecord m;
+            if (!r.str(color.name) || !r.f64v(m.h) || !r.f64v(m.s) || !r.f64v(m.l) || !r.f64v(m.opac) ||
+                !std::isfinite(m.h) || !std::isfinite(m.s) || !std::isfinite(m.l) || !std::isfinite(m.opac))
+                return fail("Invalid 3MF material");
+            color.rgba8 = m.previewRgba8();
+        }
+        std::vector<io::ThreeMfNode> nodes(owners);
+        for (auto& node : nodes) {
+            if (!r.str(node.name) || !r.u32v(node.parent)) return fail("Invalid 3MF node");
+        }
+        std::vector<io::ThreeMfPart> parts(count);
+        for (auto& part : parts) {
+            u8 surface = 0;
+            if (!r.u32v(part.owner) || !r.u32v(part.vertices) || !r.u32v(part.triangles) || !r.u32v(part.material) ||
+                !r.u8v(surface) || !r.mat12(part.world)) return fail("Invalid 3MF part");
+            part.surface = surface != 0;
+        }
+        Export state;
+        if (r.pos != bytes || !state.writer.begin(palette, nodes, std::move(parts), 1.0, state.output))
+            return fail("Invalid 3MF geometry or cyclic hierarchy");
+        do { ++serial; } while (!serial || exports.contains(serial));
+        exports.emplace(serial, std::move(state));
+        return serial;
+    }
+    const auto it = exports.find(handle);
+    if (it == exports.end()) return fail("Invalid 3MF export handle");
+    auto& [writer, out] = it->second;
+    bool ok = false;
+    if (op == 1 && bytes % sizeof(Vec3f) == 0) {
+        ok = writer.vertices({reinterpret_cast<const Vec3f*>(data), bytes / sizeof(Vec3f)}, out);
+    } else if (op == 2 && bytes % 12 == 0 && (!faceMaterials || readableRange(faceMaterials, bytes / 12, 4, 4))) {
+        ok = writer.triangles({reinterpret_cast<const u32*>(data), bytes / 4}, {faceMaterials, faceMaterials ? bytes / 12 : 0u}, out);
+    } else if (op == 3 && !bytes) {
+        ok = writer.finish(out);
+    }
+    const u32 result = ok ? storeBytesResult(std::move(out)) : 0;
+    if (!result || op == 3) exports.erase(it);
+    if (!ok) return fail("Invalid or incomplete 3MF mesh payload");
+    return result;
 }

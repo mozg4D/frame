@@ -1,4 +1,3 @@
-import {convertBinarySTL} from './reference/stl.mjs';
 import {isMainModule, runCPUSuite, createCapturedConsole, finalizeCapturedScript, testDprs} from "./test-policy.mjs";
 import {atomicDisplayBoundsChecks, atomicMaterialReadinessChecks} from "../plugins/atomic/tests/display-bounds.mjs";
 import assert from "node:assert/strict";
@@ -23,6 +22,37 @@ export async function pluginNavigationChecks(){
  await test('Other plugin hooks retain their first handled result',()=>{const run=dispatch([{pick:()=>false},{pick:()=>42},{pick:()=>{throw Error('Unexpected extra handler');}}]);assert.equal(run('pick'),42);});
  await test('Navigation provider errors remain observable',async()=>{await assert.rejects(dispatch([{navigation:async()=>{throw Error('Navigation failed');}}])('navigation'),/Navigation failed/);});
  return {pass:true,checks,timings:[]};
+}
+
+export async function pluginPanelChecks(source=html){
+ const checks=[],check=(name,condition)=>{assert.ok(condition,name);checks.push({name,pass:true});};
+ const names=['pluginHelperDescriptor','pluginViewportDescriptor','pluginHelperVertices','syncPluginActionButton','show'];
+ const buttons=[],rows=Array.from({length:73},(_,i)=>({id:'item'+i,name:'Item '+i,icon:'icon'+i}));
+ const setup=names.map(name=>extractFunction(source,name)).join('\n');
+ const api=vm.runInNewContext('let panelPending;'+setup+';({'+names.join(',')+'})',{
+  Float32Array,iconCatalogue:async()=>rows,pluginButtons:new Map(),errors:new Map(),icons:{},readPluginIcon:async()=>'<svg/>',
+  document:{createElement:()=>({dataset:{},append(){}})},Image:class{},$:()=>({append:b=>buttons.push(b)})
+ });
+ await api.show();await api.show();
+ check('The entire declared icon catalogue appears once, in order',buttons.length===rows.length&&buttons.every((b,i)=>b.dataset.plugin===rows[i].id));
+ const progress={hasAttribute:()=>true},button={previousElementSibling:progress,classList:{toggle(){}},setAttribute(){}};
+ for(const value of ['Detailed plugin status '.repeat(5),0]){
+  api.syncPluginActionButton(button,{progress:value});
+  check('Plugin action text preserves '+String(value).length+' characters',progress.textContent===String(value));
+ }
+ const bounds={min:[0,0,0],max:[1,1,1]},lines=new Float32Array(6*10001);
+ lines[lines.length-1]=0.75;
+ const viewport=api.pluginViewportDescriptor({lines,bounds,color:[1,1,1,1],selectedColor:[0,0,0,1],settings(){},shader:'',
+  helpers:{part:{lines,bounds,axisLines:[0,1,10000]}}},[{type:'part'}]);
+ const mesh=api.pluginHelperVertices(viewport);
+ check('Helper batches keep every segment, vertex offset and axis beyond 10000',
+  mesh.stride===4&&mesh.values.length===40004*4&&mesh.offsets.get(viewport.helpers.part)===20002&&mesh.values.at(-2)===0.75&&mesh.values.at(-1)===3);
+ assert.throws(()=>api.pluginHelperDescriptor({bounds,lines:lines.subarray(1)}),/Invalid plugin helper/);
+ assert.throws(()=>api.pluginHelperDescriptor({bounds,lines,axisLines:[0,1,10001]}),/axis lines/);
+ lines[lines.length-1]=NaN;
+ assert.throws(()=>api.pluginHelperDescriptor({bounds,lines}),/Invalid plugin helper/);
+ check('Partial segments, out-of-range axis indices and nonfinite endpoints stay invalid',true);
+ return {pass:true,checks};
 }
 
 // Plugin overlay refresh
@@ -162,7 +192,10 @@ export async function pluginReferenceChecks(){
  ref.tags=[];setReference(field,owner.id);
  const frameAuthoring=runtimeFunction('frameCurves','FrameMorph','FramePlugins','framePolygonCreaseType','frameCreaseAngleKey','framePolygonCreaseAngle','frameDefaultCreaseAngle',line('function frameAuthoring(')+';return frameAuthoring;')({}, {sceneChannels:()=>new Map(),serializedTags:(_n,t)=>t}, FramePlugins, ()=>false, 'crease angle', ()=>44, 44),savedAuthoring=frameAuthoring(ref);
  check('Actual authoring serializer persists the dropped native hash',()=>assert.equal(savedAuthoring.plugin.params.Owner,A));
- const restoreAuthoring=runtimeFunction('FramePlugins','defaults','definitions','tagDefinitions',line('function frameRestoreAuthoring(')+';return frameRestoreAuthoring;')(FramePlugins,f=>Object.fromEntries(Object.entries(f).map(([k,v])=>[k,Array.isArray(v)?v[0]:v])),{[declaration.type]:['Fixture','icon',declaration.fields]},{}),restored={tags:[]};restoreAuthoring(restored,savedAuthoring);
+ const restoreAuthoring=runtimeFunction('FramePlugins','definitions','tagDefinitions','globalThis',
+   line('const defaults = (type,stored=false)')+'\n'+line('function frameRestoreAuthoring(')+';return frameRestoreAuthoring;')(
+     FramePlugins,{[declaration.type]:['Fixture','icon',declaration.fields]},{},{frameWasm});
+ const restored={tags:[]};restoreAuthoring(restored,savedAuthoring);
  check('Actual authoring restore preserves native references and literal controls',()=>assert.deepEqual(restored.params,ref.params));
  check('Pointer drop routes the first dragged owner to the reference field without moving rows',()=>{
   const calls=[],link={dataset:{field:'Owner'}},idle=()=>{};
@@ -293,7 +326,7 @@ const animation=new Function('tagDefinitions','FramePluginTags','frameTarget','F
 check('native animation executes against exact tag container and validates finite numeric values',()=>{const tag=owners[0].tags.find(t=>t.kind==='magneto'),path='tag:'+tag.uid+':Material';animation.frameWriteAttribute('a',path,2);assert.equal(tag.params.Material,materials[2]);animation.frameWriteAttribute('a',path,99);assert.equal(tag.params.Material,materials[5]);assert.throws(()=>animation.frameWriteAttribute('a',path,NaN));assert.equal(tag.params.Material,materials[5]);});
 const updateSource=extractStatement(extractFunction(html,'renderAttributes'),'const update=(key,value)=>{');
 check('native Attributes update executes strict before-mutation validation',()=>{const tag=owners[0].tags.find(t=>t.kind==='magneto'),values=tag.params,n=owners[0];const update=new Function('tag','tagDefinitions','FramePluginTags','n','values','hardwareName','frameCreaseAngleKey','window','choices',updateSource+';return update;')(tag,tagDefinitions,tags,n,values,()=>null,'crease angle',{},false);const prior=structuredClone(values);assert.throws(()=>update('Material','invalid'));assert.deepEqual(values,prior);update('Material',materials[1]);assert.equal(values.Material,materials[1]);});
-check('API schemas expose params/read and validate before module activation',()=>{const tagSet=line("register('tag.set'");const planAt=findCode(tagSet,'FramePlugins.tagPlan('),ensureAt=findCode(tagSet,'await FramePlugins.ensureTag');assert.ok(planAt&&ensureAt&&planAt.start<ensureAt.start);const {catalog}=extractCommandCatalog(html);assert.deepEqual(catalog['tag.read'][2].required,['ids','kind']);assert.equal(catalog['tag.set'][2].properties.params.type,'object');assert.ok(line("register('tag.read'"));});
+check('API schemas expose params/read and validate before module activation',()=>{const tagSet=line('const runTagSet =');const planAt=findCode(tagSet,'FramePlugins.tagPlan('),ensureAt=findCode(tagSet,'await FramePlugins.ensureTag');assert.ok(planAt&&ensureAt&&planAt.start<ensureAt.start);const {catalog}=extractCommandCatalog(html);assert.deepEqual(catalog['tag.read'][2].required,['ids','kind']);assert.equal(catalog['tag.set'][2].properties.params.type,'object');assert.ok(line('const runTagRead ='));});
 const start=performance.now();for(let i=0;i<100;i++)runtime.setTags(owners,'magneto',true,{Material:materials[i%6]});const ms=performance.now()-start;timings.push({name:'100 completed two-owner edits',ms,limit:500});check('completed-operation CPU latency under 500ms',()=>assert.ok(ms<500));
 const result={pass:true,indexSHA256:createHash('sha256').update(bytes).digest('hex'),checks,timings,scope:'CPU source-extracted native paths only. Browser/GPU/full suite not run.'};await mkdir(new URL('./results/',import.meta.url),{recursive:true});await writeFile(new URL('./results/plugin-tag-fields-cpu.json',import.meta.url),JSON.stringify(result,null,2));console.log(JSON.stringify(result,null,2));
     return finalizeCapturedScript("pluginTagFields", _logs);
@@ -308,8 +341,8 @@ const {authoringStampFixture, authoringStampCPUChecks} = (() => {
 const A='a'.repeat(32);
 const plain = value => JSON.parse(JSON.stringify(value));
 function authoringStampFixture(){
- const sess=globalThis.frameWasm.editorSessionCreate();
- globalThis.frameWasm.editorSessionHistory(sess,0,{totalLimit:1024*1024*1024,uiLimit:256*1024*1024,uiSlot:192,hysteresisDenom:0,exactHostLeaseBytes:true});
+ const sess=globalThis.frameWasm.editorSession();
+ globalThis.frameWasm.editorSessionHistory(sess,8);globalThis.frameWasm.editorSessionHistory(sess,0,{totalLimit:1024*1024*1024,uiLimit:256*1024*1024,uiSlot:192,hysteresisDenom:0,exactHostLeaseBytes:true});
  const frameHostLeases=new Map();
  const frameSessionHistory=(op,opts)=>{const r=globalThis.frameWasm.editorSessionHistory(sess,op,opts);for(const id of r.evicted||[])frameHostLeases.delete(id);return r;};
  const c={crypto:webcrypto,console,performance,structuredClone,TextEncoder,TextDecoder,DOMException,frameWasm:globalThis.frameWasm,FrameWasmCore:globalThis.frameWasm,scene:{},nativeIOBusy:false,undoBusy:false,frameUITransaction:0,frameBatchDepth:0,numericSession:null,treeGesture:null,api:{transforming:false,ready:Promise.resolve()},heldPointers:new Set(),boxDrag:null,drag:null,editFinishing:false,
@@ -376,11 +409,24 @@ export async function simdChecks(){
  const wasmCore=await loadActualBrowserFrameWasmCore();
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
  const check=(name,pass)=>{checks.push({name,pass:!!pass});if(!pass)throw Error(name);},digest=a=>createHash('sha256').update(new Uint8Array(a.buffer,a.byteOffset,a.byteLength)).digest('hex');
- check('STL scalar reference stays outside the runtime', !html.includes('function convertBinarySTL('));
+ check('STL import has no JS parser', !html.includes('function convertBinarySTL('));
  check('Standalone stl-simd base64 blobs are removed from index.html',!html.includes('function FrameAffineSIMD(')&&(html.match(/AGFzbQE/g)||[]).length===0);
  function stl(count,repeat=false){const bytes=new ArrayBuffer(84+count*50),v=new DataView(bytes);v.setUint32(80,count,true);for(let t=0;t<count;t++){const x=repeat?0:t*4;for(let i=0;i<3;i++)for(let k=0;k<3;k++)v.setFloat32(96+t*50+i*12+k*4,k===0?x+(i===1?1:0):k===1?(i===2?1:-0):0,true);}return bytes;}
- for(const repeat of [false,true]){const input=stl(12288,repeat),js=convertBinarySTL(input),wasm=wasmCore.parseMeshFormat('stl',new Uint8Array(input));check((repeat?'repeated':'independent')+' STL runs in frame-core.wasm',wasm.backend==='wasm-core');check((repeat?'repeated':'independent')+' STL exact position/index bits',digest(js.vertices)===digest(wasm.vertices)&&digest(js.indices)===digest(wasm.indices));check('STL exact unique vertex count '+repeat,wasm.vertexCount===(repeat?3:36864));}
- for(const value of [NaN,Infinity,-Infinity]){const input=stl(8192);new DataView(input).setFloat32(input.byteLength-14,value,true);let rejected=false;try{wasmCore.parseMeshFormat('stl',new Uint8Array(input));}catch(e){rejected=/NaN|infinite/.test(e.message);}check('WASM STL rejects '+value+' in final coordinate',rejected);}
+ for(const repeat of [false,true]){
+  const wasm=wasmCore.parseMeshFormat('stl',new Uint8Array(stl(12288,repeat)));
+  const hash=createHash('sha256').update(wasm.vertices).update(wasm.indices).digest('hex');
+  const expected=repeat?'2382b431ed7dca6dcfe64772c885d1bbf0b690d890685370fb57ac4bb3e32a3b':'eed78325244a47fdded06f8f5d8e884b39beb7949cb885c45f4aebc12d64c0e8';
+  check((repeat?'repeated':'independent')+' STL runs in frame-core.wasm',wasm.backend==='wasm-core');
+  check((repeat?'repeated':'independent')+' STL exact position/index bits',hash===expected);
+  check('STL exact unique vertex count '+repeat,wasm.vertexCount===(repeat?3:36864));
+ }
+ for(const count of [2,8191,8192])for(const value of [NaN,Infinity,-Infinity]){
+  const input=stl(count);
+  new DataView(input).setFloat32(input.byteLength-14,value,true);
+  let rejected=false;
+  try{wasmCore.parseMeshFormat('stl',new Uint8Array(input));}catch(e){rejected=/NaN|infinite/.test(e.message);}
+  check('WASM STL rejects '+value+' in final coordinate of '+count+' facets',rejected);
+ }
  const workerAffine=Function(wasmCore.booleanWorkerRuntimeSource()+';return mod=>createWasmAffineTransform(createWorkerWasmRuntime(mod));')()(wasmCore.compiledModule());
  check('SIMD affine kernel available in frame-core.wasm and boolean worker runtime',typeof wasmCore.affineTransform==='function'&&typeof workerAffine==='function');
  const positions=new Float32Array(150000);let seed=71;for(let i=0;i<positions.length;i++){seed=(Math.imul(seed,1664525)+1013904223)>>>0;positions[i]=(seed/4294967296-.5)*100000;}
@@ -599,6 +645,7 @@ export {iconIds, iconRasterReferences, deriveIconRasterExpectation, opticsIncomi
 
 export const pluginsCoreCpuStages = [
   {id: "pluginNavigationCPU", run: pluginNavigationChecks},
+  {id: "pluginPanelCPU", run: () => pluginPanelChecks()},
   {id: "pluginOverlayRefresh", run: async () => { const [src, atomic] = await Promise.all([readFile(new URL('../index.html', import.meta.url), 'utf8'), readFile(new URL('../plugins/atomic/plugin.js', import.meta.url), 'utf8')]); const checks = pluginOverlayRefreshChecks(src, atomic); const neg = pluginOverlayRefreshNegatives(src, atomic); return {pass: true, checks, negativeControls: neg}; }},
   {id: "pluginReferences", run: pluginReferenceChecks},
   {id: "pluginTagFields", run: pluginTagFieldsChecks},

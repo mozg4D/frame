@@ -1,4 +1,5 @@
 #include "geometry/source_accuracy.hpp"
+#include "core/expansion_budget.hpp"
 
 #include "geometry/fast_patch_topology.hpp"
 #include "geometry/spline_sampling.hpp"
@@ -11,6 +12,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <span>
+#include <string_view>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -28,7 +31,7 @@ constexpr f64 kPow2Neg110 = 7.7037197775489434122239117703398e-34;
 
 // =============================================================================
 // ExactInt: exact arbitrary-precision signed integer with 256-bit inline SBO
-// (zero heap allocations for all shifted planar predicates & bisections).
+// (common shifted planar predicates fit in the inline storage).
 // =============================================================================
 
 struct ExactInt {
@@ -90,21 +93,6 @@ struct ExactInt {
         }
     }
 
-    static bool fromDouble(f64 x, ExactInt& out) {
-        out.sign = 0;
-        out.len = 0u;
-        out.heapLimbs.clear();
-        const u64 bits = std::bit_cast<u64>(x);
-        const u32 exp = static_cast<u32>((bits >> 52) & 0x7ffu);
-        if (exp == 0x7ffu) return false;
-        const u64 mant = (bits & ((1ull << 52) - 1ull)) | (exp ? (1ull << 52) : 0ull);
-        if (mant == 0ull) return true;
-        const u32 shift = exp ? (exp - 1u) : 0u;
-        const i8 s = (bits >> 63) ? -1 : 1;
-        out = fromU64Shifted(mant, shift, s);
-        return true;
-    }
-
     static ExactInt fromU64Shifted(u64 mag, u32 shiftBits, i8 s) {
         ExactInt r;
         if (mag == 0ull || s == 0) return r;
@@ -128,8 +116,8 @@ struct ExactInt {
         return r;
     }
 
-    // Exact (integer(x) >> rightShift) << leftShift, valid whenever rightShift <= (e ? e-1 : 0) + ctz(mant).
-    static bool fromDoubleShifted(f64 x, u32 rightShift, u32 leftShift, ExactInt& out) {
+    // Remove only powers of two common to all points in the projection.
+    static bool fromDouble(f64 x, ExactInt& out, u32 rightShift = 0) {
         out.sign = 0;
         out.len = 0u;
         out.heapLimbs.clear();
@@ -140,7 +128,7 @@ struct ExactInt {
         if (mant == 0ull) return true;
         const i8 s = (bits >> 63) ? -1 : 1;
         const u32 baseShift = exp ? (exp - 1u) : 0u;
-        const i64 net = static_cast<i64>(baseShift) - static_cast<i64>(rightShift) + static_cast<i64>(leftShift);
+        const i64 net = static_cast<i64>(baseShift) - static_cast<i64>(rightShift);
         if (net >= 0) {
             out = fromU64Shifted(mant, static_cast<u32>(net), s);
         } else {
@@ -286,24 +274,6 @@ struct ExactInt {
         return r;
     }
 
-    // Truncating division by 2 (matches JS BigInt x / 2n).
-    ExactInt div2Trunc() const {
-        if (sign == 0) return *this;
-        ExactInt r;
-        r.resizeZero(len);
-        const u32* da = data();
-        u32* dr = r.mutData();
-        u32 carry = 0u;
-        for (u32 i = len; i > 0u; --i) {
-            const u32 v = da[i - 1u];
-            dr[i - 1u] = (v >> 1u) | (carry << 31u);
-            carry = v & 1u;
-        }
-        r.sign = sign;
-        r.normalize();
-        return r;
-    }
-
     bool operator==(const ExactInt& b) const { return cmp(*this, b) == 0; }
     bool operator!=(const ExactInt& b) const { return cmp(*this, b) != 0; }
     bool operator<(const ExactInt& b) const { return cmp(*this, b) < 0; }
@@ -332,7 +302,7 @@ inline bool ezero(const ExactVec3& v) { return v.x.isZero() && v.y.isZero() && v
 
 inline ExactVec2 e2sub(const ExactVec2& a, const ExactVec2& b) { return {a.x - b.x, a.y - b.y}; }
 inline ExactInt e2dot(const ExactVec2& a, const ExactVec2& b) { return a.x * b.x + a.y * b.y; }
-inline ExactVec2 e2mid(const ExactVec2& a, const ExactVec2& b) { return {(a.x + b.x).div2Trunc(), (a.y + b.y).div2Trunc()}; }
+inline ExactVec2 e2add(const ExactVec2& a, const ExactVec2& b) { return {a.x + b.x, a.y + b.y}; }
 
 inline f64 vcomp(const Vec3d& p, int k) { return k == 0 ? p.x : (k == 1 ? p.y : p.z); }
 inline const ExactInt& evcomp(const ExactVec3& p, int k) { return k == 0 ? p.x : (k == 1 ? p.y : p.z); }
@@ -345,6 +315,7 @@ inline u64 doubleKey(f64 x) {
 }
 
 struct ExactMemo {
+    ExpansionBudget& heap;
     std::unordered_map<u64, ExactInt> cache;
 
     bool get(f64 x, ExactInt& out) {
@@ -355,7 +326,8 @@ struct ExactMemo {
             return true;
         }
         if (!ExactInt::fromDouble(x, out)) return false;
-        cache.emplace(k, out);
+        if (heap.take(sizeof(decltype(cache)::value_type) + 4 * sizeof(void*) + u64(out.len) * sizeof(u32)))
+            cache.emplace(k, out);
         return true;
     }
 
@@ -473,12 +445,6 @@ bool straightMonotoneEdge(ExactMemo& memo, const std::array<Vec3d, 4>& cp, bool&
     return true;
 }
 
-inline f64 maxStep(const std::vector<f64>& a) {
-    f64 m = 0.0;
-    for (size_t i = 1; i < a.size(); ++i) m = std::max(m, a[i] - a[i - 1]);
-    return m;
-}
-
 inline f64 edgeSecondDerivMax(const std::array<Vec3d, 4>& cp) {
     f64 best = 0.0;
     for (int i = 0; i < 2; ++i) {
@@ -505,16 +471,28 @@ struct Box2D {
     ExactInt minX, maxX, minY, maxY;
 };
 
-template <size_t N>
-Box2D boxOf(const ExactVec2 (&pts)[N]) {
-    Box2D b{pts[0].x, pts[0].x, pts[0].y, pts[0].y};
-    for (size_t i = 1; i < N; ++i) {
-        if (pts[i].x < b.minX) b.minX = pts[i].x;
-        if (pts[i].x > b.maxX) b.maxX = pts[i].x;
-        if (pts[i].y < b.minY) b.minY = pts[i].y;
-        if (pts[i].y > b.maxY) b.maxY = pts[i].y;
+// Source coordinates are binary64. Bounds from unmodified endpoints and
+// controls conservatively cover each segment and its cubic convex hull.
+struct ProjectedBox {
+    f64 lx, hx, ly, hy;
+    size_t index;
+    void include(f64 x, f64 y) {
+        lx = std::min(lx, x); hx = std::max(hx, x);
+        ly = std::min(ly, y); hy = std::max(hy, y);
     }
-    return b;
+};
+
+template<class Check>
+bool checkOverlaps(std::vector<ProjectedBox>& boxes, Check check) {
+    std::sort(boxes.begin(), boxes.end(), [](const auto& a, const auto& b) { return a.lx < b.lx; });
+    for (size_t i = 0; i < boxes.size(); ++i) {
+        const auto& a = boxes[i];
+        for (size_t j = i + 1; j < boxes.size() && boxes[j].lx <= a.hx; ++j) {
+            const auto& b = boxes[j];
+            if (b.ly <= a.hy && a.ly <= b.hy && !check(a.index, b.index)) return false;
+        }
+    }
+    return true;
 }
 
 Box2D boxOfCubic(const Cubic2D& cp) {
@@ -545,10 +523,11 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
     if (!input.cage || !input.fills) return makeUnknown("SOURCE_EMPTY");
     const SplineCageData& cage = *input.cage;
     const auto& fills = *input.fills;
-    if (input.mode == AccuracyMode::FastPatch && fills.empty()) return makeUnknown("SOURCE_EMPTY");
-    if (fills.size() > 4096u || cage.segments.size() * 12u > 65536u) {
-        return makeUnknown("SOURCE_ACCURACY_WORK_LIMIT");
-    }
+    if (fills.empty()) return makeUnknown("SOURCE_EMPTY");
+    constexpr auto storageError = "SOURCE_ACCURACY_STORAGE";
+    ExpansionBudget heap{ExpansionBudget::remainingBytes()};
+    if (fills.size() > UINT32_MAX || cage.vertices.size() > UINT32_MAX || cage.segments.size() > UINT32_MAX ||
+        !heap.take(u64(fills.size()) * (sizeof(u32) + sizeof(CachedPlanarProof)))) return makeUnknown(storageError);
     auto fin3 = [](const Vec3d& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
     for (const auto& v : cage.vertices) {
         if (!fin3(v.pos)) return makeUnknown("SOURCE_ACCURACY_NUMERIC");
@@ -563,24 +542,13 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
         for (const auto& lp : fill.loops) {
             for (const auto& ref : lp) {
                 if (ref.edge >= cage.segments.size()) return makeUnknown("SOURCE_INVALID_TOPOLOGY");
-                if (input.mode == AccuracyMode::Worker && ref.edge >= input.edgeParams.size()) {
-                    return makeUnknown("SOURCE_INVALID_TOPOLOGY");
-                }
             }
         }
     }
 
-    ExactMemo memo;
-    bool workLimitHit = false;
+    ExactMemo memo{heap, {}};
+    bool storageDenied = false;
     bool numericErrHit = false;
-    u32 planarWork = 0u;
-    auto spend = [&]() -> bool {
-        if (++planarWork > 262144u) {
-            workLimitHit = true;
-            return false;
-        }
-        return true;
-    };
 
     auto segmentCp = [&](u32 segIdx, bool reversed) -> EdgeCp {
         EdgeCp out{};
@@ -594,30 +562,41 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
         return out;
     };
 
-    // FastPatch mode on-demand edge sampler (reusing fast_patch::cadEdgeSamples & organicEdgeSamples)
     fast_patch::FastPatchCageInput fpCage;
-    if (input.mode == AccuracyMode::FastPatch) {
-        fpCage.approxAngle = cage.approxAngle;
-        fpCage.vertices.resize(cage.vertices.size());
-        for (size_t i = 0; i < cage.vertices.size(); ++i) fpCage.vertices[i] = cage.vertices[i].pos;
-        fpCage.edges.resize(cage.segments.size());
-        for (size_t i = 0; i < cage.segments.size(); ++i) {
-            const auto& s = cage.segments[i];
-            auto& e = fpCage.edges[i];
-            e.id = s.id; e.a = s.a; e.b = s.b; e.ha = s.ha; e.hb = s.hb;
-            if (s.approxAngle.has_value()) { e.hasApproxAngle = true; e.approxAngle = *s.approxAngle; }
-        }
+    fpCage.approxAngle = cage.approxAngle;
+    if (!heap.reserve(fpCage.vertices, cage.vertices.size()) || !heap.reserve(fpCage.edges, cage.segments.size()))
+        return makeUnknown(storageError);
+    fpCage.vertices.resize(cage.vertices.size());
+    for (size_t i = 0; i < cage.vertices.size(); ++i) fpCage.vertices[i] = cage.vertices[i].pos;
+    fpCage.edges.resize(cage.segments.size());
+    for (size_t i = 0; i < cage.segments.size(); ++i) {
+        const auto& s = cage.segments[i];
+        auto& e = fpCage.edges[i];
+        e.id = s.id; e.a = s.a; e.b = s.b; e.ha = s.ha; e.hb = s.hb;
+        if (s.approxAngle.has_value()) { e.hasApproxAngle = true; e.approxAngle = *s.approxAngle; }
     }
 
     std::unordered_map<u32, std::vector<surface_builder::EdgeSamplePoint>> fpSampleCache;
-    std::unordered_map<u32, std::vector<f64>> fpParamCache;
+    const auto subdivisions = [&](u32 i) {
+        return i < input.edgeSubdivs.size() ? std::max(1u, input.edgeSubdivs[i]) : 1u;
+    };
+    const auto parameterCount = [&](u32 i) -> u64 {
+        return u64(subdivisions(i)) + 1;
+    };
 
     auto getFpEdgeSamples = [&](u32 segIdx) -> const std::vector<surface_builder::EdgeSamplePoint>& {
         auto it = fpSampleCache.find(segIdx);
         if (it != fpSampleCache.end()) return it->second;
-        const u32 n = (segIdx < input.edgeSubdivs.size() && input.edgeSubdivs[segIdx] >= 1u)
-                          ? input.edgeSubdivs[segIdx]
-                          : 1u;
+        const u32 n = subdivisions(segIdx);
+        const u64 count = u64(n) + 1;
+        std::vector<surface_builder::EdgeSamplePoint> pts;
+        if (n == UINT32_MAX || count > pts.max_size() ||
+            !heap.take(count * sizeof(surface_builder::EdgeSamplePoint)) ||
+            count > heap.remaining / (sizeof(fast_patch::EdgeArcSample) + sizeof(f64))) {
+            storageDenied = true;
+            static const std::vector<surface_builder::EdgeSamplePoint> empty;
+            return empty;
+        }
         std::vector<fast_patch::EdgeArcSample> raw;
         if (input.fpMode == fast_patch::FastPatchMode::Cad) {
             fast_patch::cadEdgeSamples(fpCage, segIdx, n, raw);
@@ -625,52 +604,41 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
             const auto& s = cage.segments[segIdx];
             fast_patch::organicEdgeSamples(cage.vertices[s.a].pos, cage.vertices[s.b].pos, s.ha, s.hb, n, raw);
         }
-        std::vector<surface_builder::EdgeSamplePoint> pts;
         pts.reserve(raw.size());
-        for (size_t i = 0; i < raw.size(); ++i) {
-            pts.push_back({raw[i].bezierT, raw[i].position, raw[i].exactTangent, static_cast<u32>(i), false, false});
-        }
+        for (const auto& sample : raw) pts.push_back({sample.bezierT, sample.position});
         return fpSampleCache.emplace(segIdx, std::move(pts)).first->second;
     };
 
-    auto getEdgeParams = [&](u32 segIdx, bool reversed) -> std::vector<f64> {
-        const std::vector<f64>* base = nullptr;
-        if (input.mode == AccuracyMode::Worker) {
-            base = &input.edgeParams[segIdx];
-        } else {
-            auto it = fpParamCache.find(segIdx);
-            if (it != fpParamCache.end()) {
-                base = &it->second;
-            } else {
-                const u32 n = (segIdx < input.edgeSubdivs.size() && input.edgeSubdivs[segIdx] >= 1u)
-                                  ? input.edgeSubdivs[segIdx]
-                                  : 1u;
-                std::vector<f64> ts;
-                if (n <= 1u) {
-                    ts = {0.0, 1.0};
-                } else {
-                    const auto& s = getFpEdgeSamples(segIdx);
-                    ts.reserve(s.size());
-                    for (const auto& pt : s) ts.push_back(pt.t);
-                }
-                base = &fpParamCache.emplace(segIdx, std::move(ts)).first->second;
-            }
+    // Parameter direction changes the rounding of (1 - t). Evaluate the
+    // original expression in place without cloning or reversing whole edges.
+    auto edgeStep = [&](u32 segIdx, bool reversed) {
+        if (subdivisions(segIdx) == 1) return 1.0;
+        const auto& samples = getFpEdgeSamples(segIdx);
+        f64 largest = 0.0;
+        for (size_t i = 1; i < samples.size(); ++i) {
+            const f64 a = samples[i - 1].t, b = samples[i].t;
+            largest = std::max(largest, reversed ? (1.0 - a) - (1.0 - b) : b - a);
         }
-        if (!reversed) return *base;
-        std::vector<f64> rev(base->size());
-        for (size_t i = 0; i < base->size(); ++i) rev[i] = 1.0 - (*base)[base->size() - 1u - i];
-        return rev;
+        return largest;
     };
 
     auto planarBound = [&](const cage_resolver::ResolvedCell& fill,
                            const std::vector<EdgeCp>& edges,
-                           bool cellPlanar,
                            const std::vector<f64>& cellPositions,
                            const std::vector<u32>& cellIndices,
                            const std::vector<std::pair<std::string, u32>>& cellBoundary) -> CellBound {
         auto fail = [](const char* r) { return CellBound{true, r, 0.0, 0.0, false}; };
-        if (!cellPlanar || cellPositions.empty() || cellIndices.empty()) return fail("SOURCE_PLANAR_TRIANGULATION");
-        if (edges.size() > 64u || cellPositions.size() > 1536u) return fail("SOURCE_ACCURACY_WORK_LIMIT");
+        if (cellPositions.empty() || cellIndices.empty()) return fail("SOURCE_PLANAR_TRIANGULATION");
+        if (edges.empty() || cellPositions.size() % 3 || cellIndices.size() % 3)
+            return fail("SOURCE_PLANAR_TRIANGULATION");
+        const size_t nVerts = cellPositions.size() / 3;
+        auto noStorage = [&] { storageDenied = true; return fail(storageError); };
+        ExpansionBudget scratch = heap;
+        if (nVerts > UINT32_MAX || edges.size() > UINT32_MAX ||
+            !scratch.take(u64(edges.size()) * (4 * sizeof(Vec3d) + sizeof(Cubic2D) + sizeof(size_t))) ||
+            !scratch.take(u64(nVerts) * sizeof(ExactVec2)) ||
+            !scratch.take(u64(cellBoundary.size()) * (sizeof(std::string_view) + 5 * sizeof(u32) + 6 * sizeof(void*))) ||
+            !scratch.take(u64(cellIndices.size()) * (sizeof(u64) + sizeof(u32) + 4 * sizeof(void*)))) return noStorage();
 
         const size_t ctrlCount = edges.size() * 4u;
         std::vector<Vec3d> controls;
@@ -709,7 +677,6 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
             shift = std::min(shift, doubleTrailingShift(vcomp(p, ax0)));
             shift = std::min(shift, doubleTrailingShift(vcomp(p, ax1)));
         }
-        const size_t nVerts = cellPositions.size() / 3u;
         for (size_t i = 0; i < nVerts; ++i) {
             const Vec3d p{cellPositions[3u * i], cellPositions[3u * i + 1u], cellPositions[3u * i + 2u]};
             shift = std::min(shift, doubleTrailingShift(vcomp(p, ax0)));
@@ -717,29 +684,28 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
         }
 
         auto toPt2 = [&](const Vec3d& p, ExactVec2& out) -> bool {
-            if (!ExactInt::fromDoubleShifted(vcomp(p, ax0), shift, 36u, out.x) ||
-                !ExactInt::fromDoubleShifted(vcomp(p, ax1), shift, 36u, out.y)) {
+            if (!ExactInt::fromDouble(vcomp(p, ax0), out.x, shift) ||
+                !ExactInt::fromDouble(vcomp(p, ax1), out.y, shift)) {
                 numericErrHit = true;
+                return false;
+            }
+            if (!scratch.take((u64(out.x.heapLimbs.capacity()) + out.y.heapLimbs.capacity()) * sizeof(u32))) {
+                storageDenied = true;
                 return false;
             }
             return true;
         };
 
-        auto turn2 = [&](const ExactVec2& a, const ExactVec2& b, const ExactVec2& c, ExactInt& out) -> bool {
-            if (!spend()) return false;
+        const auto turn2 = [](const ExactVec2& a, const ExactVec2& b, const ExactVec2& c) {
             const ExactVec2 u = e2sub(b, a);
             const ExactVec2 v = e2sub(c, a);
-            out = u.x * v.y - u.y * v.x;
-            return true;
+            return u.x * v.y - u.y * v.x;
         };
 
-        auto separate = [&](const Cubic2D& A, const Cubic2D& B, bool& outSep) -> bool {
-            outSep = false;
-            if (!spend()) return false;
+        auto separate = [&](const Cubic2D& A, const Cubic2D& B) {
             const Box2D a = boxOfCubic(A);
             const Box2D b = boxOfCubic(B);
             if (a.maxX < b.minX || b.maxX < a.minX || a.maxY < b.minY || b.maxY < a.minY) {
-                outSep = true;
                 return true;
             }
             const Cubic2D* pair[2] = {&A, &B};
@@ -751,71 +717,66 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
                         bool xLe = true, xLt = true, xGe = true, xGt = true;
                         bool yLe = true, yLt = true, yGe = true, yGt = true;
                         for (int k = 0; k < 4; ++k) {
-                            ExactInt t;
-                            if (!turn2(pts[i], pts[j], A[k], t)) return false;
+                            const auto t = turn2(pts[i], pts[j], A[k]);
                             if (t.isPos()) { xLe = false; xLt = false; }
                             else if (t.isNeg()) { xGe = false; xGt = false; }
                             else { xLt = false; xGt = false; }
                         }
                         for (int k = 0; k < 4; ++k) {
-                            ExactInt t;
-                            if (!turn2(pts[i], pts[j], B[k], t)) return false;
+                            const auto t = turn2(pts[i], pts[j], B[k]);
                             if (t.isPos()) { yLe = false; yLt = false; }
                             else if (t.isNeg()) { yGe = false; yGt = false; }
                             else { yLt = false; yGt = false; }
                         }
                         if ((xLe && yGt) || (xLt && yGe) || (yLe && xGt) || (yLt && xGe)) {
-                            outSep = true;
                             return true;
                         }
                     }
                 }
             }
-            return true;
+            return false;
         };
 
-        auto splitCubic = [](const Cubic2D& cp, Cubic2D& left, Cubic2D& right) {
-            const ExactVec2 a = e2mid(cp[0], cp[1]);
-            const ExactVec2 b = e2mid(cp[1], cp[2]);
-            const ExactVec2 c = e2mid(cp[2], cp[3]);
-            const ExactVec2 d = e2mid(a, b);
-            const ExactVec2 e = e2mid(b, c);
-            const ExactVec2 f = e2mid(d, e);
-            left = {cp[0], a, d, f};
-            right = {f, e, c, cp[3]};
-        };
-
-        auto extentOf = [](const Cubic2D& cp) -> ExactInt {
-            const Box2D b = boxOfCubic(cp);
-            const ExactInt dx = b.maxX - b.minX;
-            const ExactInt dy = b.maxY - b.minY;
-            return dx >= dy ? dx : dy;
-        };
-
-        auto disjointRec = [&](auto&& self, const Cubic2D& A, const Cubic2D& B, int depth, bool& outDisj) -> bool {
-            outDisj = false;
-            bool sep = false;
-            if (!separate(A, B, sep)) return false;
-            if (sep) { outDisj = true; return true; }
-            if (depth == 12) return true;
-            if (extentOf(A) >= extentOf(B)) {
-                Cubic2D a0, a1;
-                splitCubic(A, a0, a1);
-                bool d0 = false, d1 = false;
-                if (!self(self, a0, B, depth + 1, d0)) return false;
-                if (!d0) return true;
-                if (!self(self, a1, B, depth + 1, d1)) return false;
-                outDisj = d1;
-                return true;
-            } else {
-                Cubic2D b0, b1;
-                splitCubic(B, b0, b1);
-                bool d0 = false, d1 = false;
-                if (!self(self, A, b0, depth + 1, d0)) return false;
-                if (!d0) return true;
-                if (!self(self, A, b1, depth + 1, d1)) return false;
-                outDisj = d1;
-                return true;
+        // A midpoint subdivision of a cubic needs three binary fractions.
+        // Scale both curves by eight during the split so every comparison
+        // stays exact, including at arbitrarily close disjoint features.
+        struct Arc { Cubic2D cp; f64 lo, hi; };
+        struct Pair { Arc a, b; };
+        std::vector<Pair> pending;
+        auto disjoint = [&](const Cubic2D& a, const Cubic2D& b) {
+            if (a[0] == b[0] || a[3] == b[0] || a[0] == b[3] || a[3] == b[3]) return false;
+            if (separate(a, b)) return true;
+            const auto extent = [](const Cubic2D& c) {
+                const auto box = boxOfCubic(c);
+                return std::max(box.maxX - box.minX, box.maxY - box.minY);
+            };
+            const auto scale = [](const ExactVec2& p, u32 bits) { return ExactVec2{p.x.shl(bits), p.y.shl(bits)}; };
+            Arc u{a, 0, 1}, v{b, 0, 1};
+            for (;;) {
+                if (extent(u.cp) < extent(v.cp)) std::swap(u, v);
+                const f64 mid = (u.lo + u.hi) * .5;
+                if (!(u.lo < mid && mid < u.hi)) return false;
+                const auto p = e2add(u.cp[0], u.cp[1]), q = e2add(u.cp[1], u.cp[2]), r = e2add(u.cp[2], u.cp[3]);
+                const auto s = e2add(p, q), t = e2add(q, r), m = e2add(s, t);
+                Arc left{{scale(u.cp[0], 3), scale(p, 2), scale(s, 1), m}, u.lo, mid};
+                Arc right{{m, scale(t, 1), scale(r, 2), scale(u.cp[3], 3)}, mid, u.hi};
+                for (auto& pt : v.cp) pt = scale(pt, 3);
+                const bool checkLeft = !separate(left.cp, v.cp), checkRight = !separate(right.cp, v.cp);
+                if (checkLeft && checkRight) {
+                    if (!scratch.grow(pending, u64(pending.size()) + 1)) {
+                        storageDenied = true;
+                        return false;
+                    }
+                    pending.push_back({std::move(right), v});
+                }
+                if (checkLeft) u = std::move(left);
+                else if (checkRight) u = std::move(right);
+                else {
+                    if (pending.empty()) return true;
+                    u = std::move(pending.back().a);
+                    v = std::move(pending.back().b);
+                    pending.pop_back();
+                }
             }
         };
 
@@ -826,18 +787,13 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
             }
         }
 
-        std::vector<std::vector<Cubic2D>> loops;
+        std::vector<size_t> next(curves.size());
         size_t cursor = 0;
         for (const auto& refs : fill.loops) {
-            if (refs.size() < 2u || cursor + refs.size() > curves.size()) return fail("SOURCE_PLANAR_TOPOLOGY");
-            std::vector<Cubic2D> loop(curves.begin() + static_cast<ptrdiff_t>(cursor),
-                                      curves.begin() + static_cast<ptrdiff_t>(cursor + refs.size()));
+            if (refs.size() < 2u || refs.size() > curves.size() - cursor) return fail("SOURCE_PLANAR_TOPOLOGY");
+            const auto loop = std::span<const Cubic2D>(curves).subspan(cursor, refs.size());
+            for (size_t i = 0; i < loop.size(); ++i) next[cursor + i] = cursor + ((i + 1) % loop.size());
             cursor += refs.size();
-            for (size_t i = 0; i < loop.size(); ++i) {
-                for (size_t j = 0; j < i; ++j) {
-                    if (loop[i][0] == loop[j][0]) return fail("SOURCE_PLANAR_TOPOLOGY");
-                }
-            }
             for (size_t i = 0; i < loop.size(); ++i) {
                 const Cubic2D& A = loop[i];
                 const Cubic2D& B = loop[(i + 1u) % loop.size()];
@@ -866,11 +822,8 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
             if (loop.size() == 2u) {
                 int orient[2] = {0, 0};
                 for (int li = 0; li < 2; ++li) {
-                    ExactInt t1, t2;
-                    if (!turn2(loop[li][0], loop[li][3], loop[li][1], t1) ||
-                        !turn2(loop[li][0], loop[li][3], loop[li][2], t2)) {
-                        return fail("SOURCE_ACCURACY_WORK_LIMIT");
-                    }
+                    const auto t1 = turn2(loop[li][0], loop[li][3], loop[li][1]);
+                    const auto t2 = turn2(loop[li][0], loop[li][3], loop[li][2]);
                     const bool ge = !t1.isNeg() && !t2.isNeg();
                     const bool gt = t1.isPos() || t2.isPos();
                     const bool le = !t1.isPos() && !t2.isPos();
@@ -885,27 +838,19 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
                     return fail("SOURCE_PLANAR_TOPOLOGY");
                 }
             }
-            for (size_t i = 0; i < loop.size(); ++i) {
-                for (size_t j = i + 2; j < loop.size(); ++j) {
-                    if (i == 0 && j == loop.size() - 1u) continue;
-                    bool disj = false;
-                    if (!disjointRec(disjointRec, loop[i], loop[j], 0, disj)) return fail("SOURCE_ACCURACY_WORK_LIMIT");
-                    if (!disj) return fail("SOURCE_PLANAR_TOPOLOGY");
-                }
-            }
-            loops.push_back(std::move(loop));
         }
-        for (size_t i = 0; i < loops.size(); ++i) {
-            for (size_t j = i + 1; j < loops.size(); ++j) {
-                for (const auto& A : loops[i]) {
-                    for (const auto& B : loops[j]) {
-                        bool disj = false;
-                        if (!disjointRec(disjointRec, A, B, 0, disj)) return fail("SOURCE_ACCURACY_WORK_LIMIT");
-                        if (!disj) return fail("SOURCE_PLANAR_TOPOLOGY");
-                    }
-                }
-            }
+        if (cursor != curves.size()) return fail("SOURCE_PLANAR_TOPOLOGY");
+        std::vector<ProjectedBox> boxes;
+        if (!scratch.reserve(boxes, edges.size())) return noStorage();
+        for (size_t i = 0; i < edges.size(); ++i) {
+            const auto& cp = edges[i].cp;
+            const f64 x = vcomp(cp[0], ax0), y = vcomp(cp[0], ax1);
+            auto& box = boxes.emplace_back(ProjectedBox{x, x, y, y, i});
+            for (size_t k = 1; k < cp.size(); ++k) box.include(vcomp(cp[k], ax0), vcomp(cp[k], ax1));
         }
+        if (!checkOverlaps(boxes, [&](size_t i, size_t j) {
+            return next[i] == j || next[j] == i || disjoint(curves[i], curves[j]);
+        })) return fail("SOURCE_PLANAR_TOPOLOGY");
 
         std::vector<ExactVec2> positions(nVerts);
         for (size_t i = 0; i < nVerts; ++i) {
@@ -914,9 +859,12 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
             }
         }
 
-        std::unordered_map<std::string, u32> keyMap;
+        std::unordered_map<std::string_view, u32> keyMap;
         keyMap.reserve(cellBoundary.size());
-        for (const auto& [k, v] : cellBoundary) keyMap.emplace(k, v);
+        for (const auto& [k, v] : cellBoundary) {
+            if (v >= nVerts) return fail("SOURCE_PLANAR_TRIANGULATION");
+            keyMap.emplace(k, v);
+        }
 
         std::vector<std::pair<u32, u32>> boundary;
         int outerSign = 0;
@@ -925,10 +873,10 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
             std::vector<u32> ids;
             for (const auto& ref : refs) {
                 const auto& seg = cage.segments[ref.edge];
-                const size_t n = (input.mode == AccuracyMode::Worker)
-                                     ? input.edgeParams[ref.edge].size()
-                                     : getEdgeParams(ref.edge, false).size();
-                if (n < 2u) return fail("SOURCE_PLANAR_TRIANGULATION");
+                const u64 count = parameterCount(ref.edge);
+                if (count < 2 || count > cellBoundary.size() || count - 1 > cellBoundary.size() - ids.size())
+                    return fail("SOURCE_PLANAR_TRIANGULATION");
+                const auto n = static_cast<size_t>(count);
                 std::vector<u32> list(n);
                 for (size_t i = 0; i < n; ++i) {
                     std::string k;
@@ -961,40 +909,31 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
                 const auto& b = positions[ids[i]];
                 const auto& c = positions[ids[(i + 1u) % ids.size()]];
                 if (b == c) return fail("SOURCE_PLANAR_TRIANGULATION");
-                ExactInt t;
-                if (!turn2(a, b, c, t)) return fail("SOURCE_ACCURACY_WORK_LIMIT");
+                const auto t = turn2(a, b, c);
                 if (t.isZero() && e2dot(e2sub(a, b), e2sub(c, b)).isPos()) return fail("SOURCE_PLANAR_TRIANGULATION");
                 boundary.emplace_back(ids[i], ids[(i + 1u) % ids.size()]);
             }
         }
 
-        auto intersects = [&](const ExactVec2& A, const ExactVec2& B, const ExactVec2& C, const ExactVec2& D, bool& outHit) -> bool {
-            outHit = false;
-            if (!spend()) return false;
-            const ExactVec2 ab[2] = {A, B};
-            const ExactVec2 cd[2] = {C, D};
-            const Box2D a = boxOf(ab);
-            const Box2D b = boxOf(cd);
-            if (a.maxX < b.minX || b.maxX < a.minX || a.maxY < b.minY || b.maxY < a.minY) return true;
-            ExactInt x, y, u, v;
-            if (!turn2(A, B, C, x) || !turn2(A, B, D, y) || !turn2(C, D, A, u) || !turn2(C, D, B, v)) return false;
-            outHit = ((x.isZero() || y.isZero() || (x.isNeg() != y.isNeg())) &&
-                      (u.isZero() || v.isZero() || (u.isNeg() != v.isNeg())));
-            return true;
-        };
-
+        boxes.clear();
+        if (!scratch.grow(boxes, boundary.size())) return noStorage();
         for (size_t i = 0; i < boundary.size(); ++i) {
-            for (size_t j = i + 1; j < boundary.size(); ++j) {
-                const auto [a, b] = boundary[i];
-                const auto [c, d] = boundary[j];
-                if (a == c || a == d || b == c || b == d) continue;
-                bool hit = false;
-                if (!intersects(positions[a], positions[b], positions[c], positions[d], hit)) {
-                    return fail("SOURCE_ACCURACY_WORK_LIMIT");
-                }
-                if (hit) return fail("SOURCE_PLANAR_TRIANGULATION");
-            }
+            const auto [a, b] = boundary[i];
+            const f64 x = cellPositions[size_t(a) * 3 + ax0], y = cellPositions[size_t(a) * 3 + ax1];
+            boxes.push_back({x, x, y, y, i});
+            boxes.back().include(cellPositions[size_t(b) * 3 + ax0], cellPositions[size_t(b) * 3 + ax1]);
         }
+        if (!checkOverlaps(boxes, [&](size_t i, size_t j) {
+            const auto [a, b] = boundary[i];
+            const auto [c, d] = boundary[j];
+            if (a == c || a == d || b == c || b == d) return true;
+            const auto sameSide = [&](u32 p, u32 q, u32 r, u32 s) {
+                const auto x = turn2(positions[p], positions[q], positions[r]);
+                const auto y = turn2(positions[p], positions[q], positions[s]);
+                return !x.isZero() && !y.isZero() && (x.isNeg() == y.isNeg());
+            };
+            return sameSide(a, b, c, d) || sameSide(c, d, a, b);
+        })) return fail("SOURCE_PLANAR_TRIANGULATION");
 
         auto eKey = [](u32 a, u32 b) -> u64 {
             return a < b ? (static_cast<u64>(a) << 32) | b : (static_cast<u64>(b) << 32) | a;
@@ -1015,8 +954,7 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
             if (i0 >= positions.size() || i1 >= positions.size() || i2 >= positions.size()) {
                 return fail("SOURCE_PLANAR_TRIANGULATION");
             }
-            ExactInt area;
-            if (!turn2(positions[i0], positions[i1], positions[i2], area)) return fail("SOURCE_ACCURACY_WORK_LIMIT");
+            const auto area = turn2(positions[i0], positions[i1], positions[i2]);
             const int s = area.isPos() ? 1 : (area.isNeg() ? -1 : 0);
             if (s == 0 || (triSign != 0 && s != triSign)) return fail("SOURCE_PLANAR_TRIANGULATION");
             triSign = s;
@@ -1055,8 +993,7 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
         size_t eIdx = 0;
         for (const auto& lp : fill.loops) {
             for (const auto& ref : lp) {
-                const auto params = getEdgeParams(ref.edge, input.mode == AccuracyMode::FastPatch ? ref.reversed : false);
-                const f64 step = maxStep(params);
+                const f64 step = edgeStep(ref.edge, ref.reversed);
                 const f64 deriv = edgeSecondDerivMax(edges[eIdx].cp);
                 chordError = std::max(chordError, step * step * deriv / 8.0);
                 ++eIdx;
@@ -1098,7 +1035,7 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
             bool allLen2 = hardAll && constAxis;
             if (allLen2) {
                 for (const auto& ref : loop) {
-                    if (getEdgeParams(ref.edge, false).size() != 2u) { allLen2 = false; break; }
+                    if (parameterCount(ref.edge) != 2u) { allLen2 = false; break; }
                 }
             }
             if (allLen2) {
@@ -1199,16 +1136,8 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
             uv = 0.0;
         }
 
-        const auto p0 = getEdgeParams(loop[0].edge, loop[0].reversed);
-        const auto p1 = getEdgeParams(loop[1].edge, loop[1].reversed);
-        f64 du = maxStep(p0);
-        f64 dv = maxStep(p1);
-        if (input.mode == AccuracyMode::FastPatch) {
-            const auto p2 = getEdgeParams(loop[2].edge, loop[2].reversed);
-            const auto p3 = getEdgeParams(loop[3].edge, loop[3].reversed);
-            du = std::max(du, maxStep(p2));
-            dv = std::max(dv, maxStep(p3));
-        }
+        const f64 du = std::max(edgeStep(loop[0].edge, loop[0].reversed), edgeStep(loop[2].edge, loop[2].reversed));
+        const f64 dv = std::max(edgeStep(loop[1].edge, loop[1].reversed), edgeStep(loop[3].edge, loop[3].reversed));
 
         f64 scale = 1.0;
         for (int i = 0; i < 4; ++i) {
@@ -1217,7 +1146,7 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
             }
         }
         const f64 weights = (q.mode == 0u) ? 1.0 : (1.0 + std::abs(w[0]) + std::abs(w[1]) + std::abs(w[2]) + std::abs(w[3]));
-        const f64 numExtra = (p0.size() > 2u && p1.size() > 2u) ? ((q.mode == 0u ? 128.0 : 512.0) * weights * weights) : 0.0;
+        const f64 numExtra = (parameterCount(loop[0].edge) > 2u && parameterCount(loop[1].edge) > 2u) ? ((q.mode == 0u ? 128.0 : 512.0) * weights * weights) : 0.0;
         const f64 numeric = (128.0 + numExtra) * kPow2Neg24 * kSqrt3 * scale + kPow2Neg110;
 
         bool isStraightPlanar = false;
@@ -1249,202 +1178,123 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
         encMax.x = std::max(encMax.x, p.x); encMax.y = std::max(encMax.y, p.y); encMax.z = std::max(encMax.z, p.z);
     };
 
-    std::unordered_map<u32, std::vector<u32>> incidence;
+    // Union cells as their references are visited. No per-edge occurrence lists
+    // or final component hash table are required.
+    struct EdgeUse { u32 first = UINT32_MAX; bool paired = false; };
+    std::vector<EdgeUse> uses;
+    if (!heap.reserve(uses, cage.segments.size())) return makeUnknown(storageError);
+    uses.resize(cage.segments.size());
+    u32 components = static_cast<u32>(fills.size());
+    bool used = false, closed = true;
     std::vector<u32> parents(fills.size());
     for (u32 i = 0; i < fills.size(); ++i) parents[i] = i;
     auto rootOf = [&](u32 i) -> u32 {
-        while (parents[i] != i) i = parents[i];
+        while (parents[i] != i) i = parents[i] = parents[parents[i]];
         return i;
     };
 
     std::vector<CachedPlanarProof> computedProofs(fills.size());
 
+    std::vector<EdgeCp> edges;
     for (size_t i = 0; i < fills.size(); ++i) {
         const auto& fill = fills[i];
-        std::vector<EdgeCp> edges;
+        edges.clear();
         for (const auto& lp : fill.loops) {
+            if (!heap.grow(edges, u64(edges.size()) + lp.size())) return makeUnknown(storageError);
             for (const auto& ref : lp) edges.push_back(segmentCp(ref.edge, ref.reversed));
         }
 
-        bool hasQ = false;
         surface_builder::ClassifiedQuad q{};
-        bool planarHint = fill.planar;
         CellBound bound{};
-
-        if (input.mode == AccuracyMode::Worker) {
-            hasQ = (i < input.fillHasQuad.size() && input.fillHasQuad[i] != 0u && i < input.fillQuads.size());
-            if (hasQ) q = input.fillQuads[i];
-            if (hasQ) {
-                bound = quadBound(q, fill, fill.planar);
-            } else {
-                bool sp = false;
-                if (fill.planar) {
-                    if (!straightPlanarEdges(memo, edges, sp, numericErrHit)) {
-                        return makeUnknown("SOURCE_ACCURACY_NUMERIC");
-                    }
-                }
-                if (fill.planar && sp) {
-                    f64 scale = 1.0;
-                    for (const auto& e : edges) {
-                        for (int k = 0; k < 4; ++k) {
-                            scale = std::max({scale, std::abs(e.cp[k].x), std::abs(e.cp[k].y), std::abs(e.cp[k].z)});
-                        }
-                    }
-                    bound = {false, {}, 0.0, 128.0 * kPow2Neg24 * kSqrt3 * scale + kPow2Neg110, true};
-                } else if (fill.planar && i < input.workerCells.size() && input.workerCells[i].hasCell) {
-                    const auto& wc = input.workerCells[i];
-                    if (wc.cachedPlanar.valid) {
-                        bound = {wc.cachedPlanar.isUnknown, wc.cachedPlanar.unknownReason,
-                                 wc.cachedPlanar.shape, wc.cachedPlanar.numeric, wc.cachedPlanar.matched};
-                    } else {
-                        bound = planarBound(fill, edges, wc.planar, wc.positions, wc.indices, wc.boundary);
-                        if (workLimitHit) return makeUnknown("SOURCE_ACCURACY_WORK_LIMIT");
-                        if (numericErrHit) return makeUnknown("SOURCE_ACCURACY_NUMERIC");
-                        computedProofs[i] = {true, bound.isUnknown, bound.unknownReason, bound.shape, bound.numeric, bound.matched};
-                    }
-                } else {
-                    bound = {true, "SOURCE_CELL_FAMILY", 0.0, 0.0, false};
-                }
-            }
-            if (workLimitHit) return makeUnknown("SOURCE_ACCURACY_WORK_LIMIT");
-            if (numericErrHit) return makeUnknown("SOURCE_ACCURACY_NUMERIC");
-
-            if (bound.isUnknown) {
-                const auto& wc = (i < input.workerCells.size()) ? input.workerCells[i] : WorkerCellAccuracyInput{};
-                if (!wc.hasCell || bound.unknownReason == "SOURCE_PLANAR_TRIANGULATION" ||
-                    bound.unknownReason == "SOURCE_NONPLANAR_CONTROLS") {
-                    // stays unknown
-                } else {
-                    bool hasBounds = wc.hasEnclosure;
-                    Vec3d bMin = wc.enclosureMin;
-                    Vec3d bMax = wc.enclosureMax;
-                    bool allFinite = true;
-                    for (const auto& e : edges) {
-                        for (int k = 0; k < 4; ++k) {
-                            if (!std::isfinite(e.cp[k].x) || !std::isfinite(e.cp[k].y) || !std::isfinite(e.cp[k].z)) {
-                                allFinite = false;
-                            }
-                        }
-                    }
-                    if (fill.planar && allFinite) {
-                        bool ep = false;
-                        if (!exactPlanarEdges(memo, edges, ep, numericErrHit)) return makeUnknown("SOURCE_ACCURACY_NUMERIC");
-                        if (!ep) {
-                            bound = {true, "SOURCE_NONPLANAR_CONTROLS", 0.0, 0.0, false};
-                            hasBounds = false;
-                        } else {
-                            bMin = {std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
-                            bMax = {-std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity()};
-                            for (const auto& e : edges) {
-                                for (int k = 0; k < 4; ++k) {
-                                    bMin.x = std::min(bMin.x, e.cp[k].x); bMin.y = std::min(bMin.y, e.cp[k].y); bMin.z = std::min(bMin.z, e.cp[k].z);
-                                    bMax.x = std::max(bMax.x, e.cp[k].x); bMax.y = std::max(bMax.y, e.cp[k].y); bMax.z = std::max(bMax.z, e.cp[k].z);
-                                }
-                            }
-                            hasBounds = true;
-                        }
-                    }
-                    if (hasBounds) {
-                        include(bMin);
-                        include(bMax);
-                        domainBand = true;
-                        addCoarseReason(bound.unknownReason);
-                        bound = {false, {}, 0.0, 0.0, true};
-                    }
-                }
-            }
+        bool isExactPlanar = false;
+        if (!exactPlanarEdges(memo, edges, isExactPlanar, numericErrHit)) {
+            return makeUnknown("SOURCE_ACCURACY_NUMERIC");
+        }
+        const bool planarHint = fill.planar || isExactPlanar;
+        cage_resolver::ResolvedCell fillWithPlanar = fill;
+        fillWithPlanar.planar = isExactPlanar;
+        const bool hasQ = surface_builder::classifySurfaceCell(cage, fillWithPlanar, q);
+        if (hasQ) {
+            bound = quadBound(q, fill, isExactPlanar);
         } else {
-            // FastPatch mode
-            bool isExactPlanar = false;
-            if (!exactPlanarEdges(memo, edges, isExactPlanar, numericErrHit)) {
-                return makeUnknown("SOURCE_ACCURACY_NUMERIC");
+            bool sp = false;
+            if (isExactPlanar) {
+                if (!straightPlanarEdges(memo, edges, sp, numericErrHit)) {
+                    return makeUnknown("SOURCE_ACCURACY_NUMERIC");
+                }
             }
-            planarHint = fill.planar || isExactPlanar;
-            cage_resolver::ResolvedCell fillWithPlanar = fill;
-            fillWithPlanar.planar = isExactPlanar;
-            hasQ = surface_builder::classifySurfaceCell(cage, fillWithPlanar, q);
-            if (hasQ) {
-                bound = quadBound(q, fill, isExactPlanar);
-            } else {
-                bool sp = false;
-                if (isExactPlanar) {
-                    if (!straightPlanarEdges(memo, edges, sp, numericErrHit)) {
-                        return makeUnknown("SOURCE_ACCURACY_NUMERIC");
+            if (isExactPlanar && sp) {
+                f64 scale = 1.0;
+                for (const auto& e : edges) {
+                    for (int k = 0; k < 4; ++k) {
+                        scale = std::max({scale, std::abs(e.cp[k].x), std::abs(e.cp[k].y), std::abs(e.cp[k].z)});
                     }
                 }
-                if (isExactPlanar && sp) {
-                    f64 scale = 1.0;
-                    for (const auto& e : edges) {
-                        for (int k = 0; k < 4; ++k) {
-                            scale = std::max({scale, std::abs(e.cp[k].x), std::abs(e.cp[k].y), std::abs(e.cp[k].z)});
-                        }
-                    }
-                    bound = {false, {}, 0.0, 128.0 * kPow2Neg24 * kSqrt3 * scale + kPow2Neg110, true};
-                } else if (planarHint) {
-                    if (i < input.fpCachedPlanar.size() && input.fpCachedPlanar[i].valid) {
-                        const auto& cp = input.fpCachedPlanar[i];
-                        bound = {cp.isUnknown, cp.unknownReason, cp.shape, cp.numeric, cp.matched};
-                    } else {
-                        bool builtPlanar = false;
-                        surface_builder::BuiltSplineCell builtCell;
-                        if (isExactPlanar) {
-                            // Ensure samples for all edges of this fill are populated
-                            for (const auto& lp : fill.loops) {
-                                for (const auto& ref : lp) (void)getFpEdgeSamples(ref.edge);
-                            }
-                            cage_resolver::ResolvedCell pFill = fill;
-                            pFill.planar = true;
-                            surface_builder::BuildSplineCellOptions bOpts{};
-                            bOpts.angle = 10;
-                            bOpts.edgeSamples = &fpSampleCache;
-                            if (surface_builder::buildSplineCell(cage, pFill, bOpts, builtCell, nullptr) &&
-                                builtCell.report.builder == "frame-planar") {
-                                builtPlanar = true;
-                            }
-                        }
-                        if (builtPlanar) {
-                            bound = planarBound(fill, edges, true, builtCell.positions, builtCell.indices, builtCell.boundary);
-                        } else {
-                            bound = {true, isExactPlanar ? "SOURCE_CELL_FAMILY" : "SOURCE_NONPLANAR_CONTROLS", 0.0, 0.0, false};
-                        }
-                        if (workLimitHit) return makeUnknown("SOURCE_ACCURACY_WORK_LIMIT");
-                        if (numericErrHit) return makeUnknown("SOURCE_ACCURACY_NUMERIC");
-                        computedProofs[i] = {true, bound.isUnknown, bound.unknownReason, bound.shape, bound.numeric, bound.matched};
-                    }
+                bound = {false, {}, 0.0, 128.0 * kPow2Neg24 * kSqrt3 * scale + kPow2Neg110, true};
+            } else if (planarHint) {
+                if (i < input.fpCachedPlanar.size() && input.fpCachedPlanar[i].valid) {
+                    const auto& cp = input.fpCachedPlanar[i];
+                    bound = {cp.isUnknown, cp.unknownReason, cp.shape, cp.numeric, cp.matched};
                 } else {
-                    bound = {true, "SOURCE_CELL_FAMILY", 0.0, 0.0, false};
-                }
-            }
-            if (workLimitHit) return makeUnknown("SOURCE_ACCURACY_WORK_LIMIT");
-            if (numericErrHit) return makeUnknown("SOURCE_ACCURACY_NUMERIC");
-
-            if (bound.isUnknown) {
-                if (bound.unknownReason == "SOURCE_PLANAR_TRIANGULATION" ||
-                    bound.unknownReason == "SOURCE_NONPLANAR_CONTROLS") {
-                    // stays unknown
-                } else if (planarHint) {
-                    if (!isExactPlanar) {
-                        bound = {true, "SOURCE_NONPLANAR_CONTROLS", 0.0, 0.0, false};
-                    } else {
-                        for (const auto& e : edges) {
-                            for (int k = 0; k < 4; ++k) include(e.cp[k]);
+                    bool builtPlanar = false;
+                    surface_builder::BuiltSplineCell builtCell;
+                    if (isExactPlanar) {
+                        // Ensure samples for all edges of this fill are populated
+                        for (const auto& lp : fill.loops) {
+                            for (const auto& ref : lp) if (getFpEdgeSamples(ref.edge).empty()) return makeUnknown(storageError);
                         }
-                        domainBand = true;
-                        addCoarseReason(bound.unknownReason);
-                        bound = {false, {}, 0.0, 0.0, true};
+                        cage_resolver::ResolvedCell pFill = fill;
+                        pFill.planar = true;
+                        surface_builder::BuildSplineCellOptions bOpts{};
+                        bOpts.angle = 10;
+                        bOpts.edgeSamples = &fpSampleCache;
+                        if (surface_builder::buildSplineCell(cage, pFill, bOpts, builtCell, nullptr) &&
+                            builtCell.report.builder == "frame-planar") {
+                            builtPlanar = true;
+                        }
                     }
+                    if (builtPlanar) {
+                        bound = planarBound(fill, edges, builtCell.positions, builtCell.indices, builtCell.boundary);
+                    } else {
+                        bound = {true, isExactPlanar ? "SOURCE_CELL_FAMILY" : "SOURCE_NONPLANAR_CONTROLS", 0.0, 0.0, false};
+                    }
+                    if (storageDenied) return makeUnknown(storageError);
+                    if (numericErrHit) return makeUnknown("SOURCE_ACCURACY_NUMERIC");
+                    computedProofs[i] = {true, bound.isUnknown, bound.unknownReason, bound.shape, bound.numeric, bound.matched};
+                }
+            } else {
+                bound = {true, "SOURCE_CELL_FAMILY", 0.0, 0.0, false};
+            }
+        }
+        if (storageDenied) return makeUnknown(storageError);
+        if (numericErrHit) return makeUnknown("SOURCE_ACCURACY_NUMERIC");
+
+        if (bound.isUnknown) {
+            if (bound.unknownReason == "SOURCE_PLANAR_TRIANGULATION" ||
+                bound.unknownReason == "SOURCE_NONPLANAR_CONTROLS") {
+                // stays unknown
+            } else if (planarHint) {
+                if (!isExactPlanar) {
+                    bound = {true, "SOURCE_NONPLANAR_CONTROLS", 0.0, 0.0, false};
                 } else {
                     for (const auto& e : edges) {
                         for (int k = 0; k < 4; ++k) include(e.cp[k]);
-                    }
-                    if (input.hasLocalBounds) {
-                        include(input.localBoundsMin);
-                        include(input.localBoundsMax);
                     }
                     domainBand = true;
                     addCoarseReason(bound.unknownReason);
                     bound = {false, {}, 0.0, 0.0, true};
                 }
+            } else {
+                for (const auto& e : edges) {
+                    for (int k = 0; k < 4; ++k) include(e.cp[k]);
+                }
+                if (input.hasLocalBounds) {
+                    include(input.localBoundsMin);
+                    include(input.localBoundsMax);
+                }
+                domainBand = true;
+                addCoarseReason(bound.unknownReason);
+                bound = {false, {}, 0.0, 0.0, true};
             }
         }
 
@@ -1467,9 +1317,6 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
             const f64 radius = maxD * 4.0;
             include({p0.x - radius, p0.y - radius, p0.z - radius});
             include({p0.x + radius, p0.y + radius, p0.z + radius});
-        } else if (input.mode == AccuracyMode::Worker && i < input.workerCells.size() && input.workerCells[i].hasNativeEnclosure) {
-            include(input.workerCells[i].nativeEnclosureMin);
-            include(input.workerCells[i].nativeEnclosureMax);
         }
 
         if (!std::isfinite(bound.shape + bound.numeric)) {
@@ -1480,7 +1327,21 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
         numeric = std::max(numeric, bound.numeric);
         matched = matched && bound.matched;
         for (const auto& lp : fill.loops) {
-            for (const auto& ref : lp) incidence[ref.edge].push_back(static_cast<u32>(i));
+            for (const auto& ref : lp) {
+                auto& edge = uses[ref.edge];
+                if (edge.first == UINT32_MAX) {
+                    edge.first = static_cast<u32>(i);
+                    used = true;
+                    continue;
+                }
+                if (edge.paired) closed = false;
+                edge.paired = true;
+                const u32 a = rootOf(edge.first), b = rootOf(static_cast<u32>(i));
+                if (a != b) {
+                    parents[std::max(a, b)] = std::min(a, b);
+                    --components;
+                }
+            }
         }
     }
 
@@ -1490,22 +1351,9 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
         return r;
     }
 
-    bool closed = !incidence.empty();
-    if (closed) {
-        for (const auto& [_, list] : incidence) {
-            if (list.size() != 2u) { closed = false; break; }
-        }
-    }
-    for (const auto& [_, list] : incidence) {
-        for (size_t j = 1; j < list.size(); ++j) {
-            const u32 a = rootOf(list[0]);
-            const u32 b = rootOf(list[j]);
-            if (a != b) parents[std::max(a, b)] = std::min(a, b);
-        }
-    }
-    std::unordered_set<u32> compSet;
-    for (u32 i = 0; i < fills.size(); ++i) compSet.insert(rootOf(i));
-    const u32 components = static_cast<u32>(compSet.size());
+    closed = used && closed && std::ranges::all_of(uses, [](const EdgeUse& e) {
+        return e.first == UINT32_MAX || e.paired;
+    });
 
     const bool componentBand = (components > 1u && closed && !domainBand);
     if (componentBand) addCoarseReason("SOURCE_COMPONENT_RELATION");

@@ -3,6 +3,7 @@
 #include "core/types.hpp"
 
 #include <cmath>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -127,6 +128,16 @@ void normalizeNumericKindsToDouble(FrameValue& value);
 bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* outError = nullptr);
 bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, ExpansionBudget& budget, std::string* outError = nullptr);
 bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::string* outError = nullptr);
+// The row producer may reuse a single record and all of its mutable fields.
+// Each projected array element is a record, so its collection uses wire tag 9.
+struct FrameValueRows {
+    const FrameValue* target;
+    size_t count;
+    std::function<void(size_t, FrameValue&)> read;
+    std::function<std::string(size_t)> key = {};
+};
+bool encodeFrameValueRows(const FrameValue& root, const FrameValueRows& rows,
+                          std::vector<u8>& outBytes, std::string* outError = nullptr);
 bool encodeFrameValueWithFlags(const FrameValue& value, ValueEncodeFlags flags,
                                std::vector<u8>& outBytes, std::string* outError = nullptr);
 // Existing array and value tags, sorted object members for order-insensitive

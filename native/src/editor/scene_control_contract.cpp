@@ -1,4 +1,5 @@
 #include "editor/scene_control_contract.hpp"
+#include "core/rounding.hpp"
 
 #include "editor/author_contract.hpp"
 #include "editor/plugin_contract.hpp"
@@ -15,8 +16,7 @@ using K  = hash::FrameValue::Kind;
 
 i32 jsRoundClampI32(f64 v) noexcept {
     if (!std::isfinite(v)) return 0;
-    const f64 f = std::floor(v);
-    const f64 r = (v - f >= 0.5) ? (f + 1.0) : f;
+    const f64 r = roundTiesUp(v);
     if (r >= static_cast<f64>(std::numeric_limits<i32>::max())) return std::numeric_limits<i32>::max();
     if (r <= static_cast<f64>(std::numeric_limits<i32>::min())) return std::numeric_limits<i32>::min();
     return static_cast<i32>(r);
@@ -492,41 +492,6 @@ ControlStatus validateSceneControlDescriptor(const FV& dataFv, std::string& outE
         return ControlStatus::InvalidDescriptor;
     }
     return ControlStatus::Ok;
-}
-
-u32 trimJobHistoryCount(std::span<const u64> completedJobBytes, u64 budget) noexcept {
-    if (completedJobBytes.size() <= 1u) return 0u;
-    u64 total = 0u;
-    for (u64 b : completedJobBytes) {
-        if (b > std::numeric_limits<u64>::max() - total) {
-            total = std::numeric_limits<u64>::max();
-        } else {
-            total += b;
-        }
-    }
-    size_t evict = 0u;
-    // Always keep the newest completed job (last element) even if it alone exceeds budget.
-    const size_t maxEvict = completedJobBytes.size() - 1u;
-    while (evict < maxEvict && total > budget) {
-        const u64 b = completedJobBytes[evict];
-        total = (total == std::numeric_limits<u64>::max())
-            ? 0u // recompute exact remaining below if saturated
-            : (total >= b ? total - b : 0u);
-        ++evict;
-        if (total == 0u && evict < maxEvict) {
-            // Recompute remaining exact sum after saturation
-            u64 rem = 0u;
-            for (size_t i = evict; i < completedJobBytes.size(); ++i) {
-                if (completedJobBytes[i] > std::numeric_limits<u64>::max() - rem) {
-                    rem = std::numeric_limits<u64>::max();
-                    break;
-                }
-                rem += completedJobBytes[i];
-            }
-            total = rem;
-        }
-    }
-    return static_cast<u32>(std::min<size_t>(evict, std::numeric_limits<u32>::max()));
 }
 
 } // namespace frame::editor::scene_control

@@ -147,6 +147,7 @@ target_include_directories(frame_gpu PUBLIC
 )
 target_link_libraries(frame_gpu PUBLIC
     frame_core
+    frame_io
     frame_d3d12ma
     d3d12.lib
     dxgi.lib
@@ -220,7 +221,6 @@ endif()
 # Slang -> DXIL & WGSL Shader Compilation Target (SYNC-003)
 # =============================================================================
 
-add_custom_target(frame_shaders ALL)
 set(SLANG_COMMON "${CMAKE_CURRENT_SOURCE_DIR}/shaders/common.slang")
 set(SLANG_VIS_LIGHT "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_lighting.slang")
 set(SLANG_SHARED_PBR "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_pbr.slang")
@@ -232,55 +232,55 @@ set(SLANG_SHARED_UNITE_FILTER  "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame
 set(SLANG_SHARED_UNITE_RESTORE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_unite_restore.slang")
 set(SLANG_SHARED_UNITE_QEF     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_unite_qef.slang")
 set(SLANG_SHARED_UNITE_RELAX   "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_unite_relax.slang")
-set(SLANG_SHARED_MODULES "${SLANG_SHARED_PBR}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_studio.h" "${SLANG_SHARED_CURV}" "${SLANG_SHARED_VIEWPORT}" "${SLANG_SHARED_PATCH}"
-    "${SLANG_SHARED_UNITE_RASTER}" "${SLANG_SHARED_UNITE_FILTER}" "${SLANG_SHARED_UNITE_RESTORE}"
-    "${SLANG_SHARED_UNITE_QEF}" "${SLANG_SHARED_UNITE_RELAX}")
-set(SLANG_SHARED_DEPS "${SLANG_COMMON}" "${SLANG_VIS_LIGHT}" ${SLANG_SHARED_MODULES})
+set(SLANG_COMMON_DEPS "${SLANG_COMMON}" "${SLANG_SHARED_PBR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_studio.h" "${SLANG_SHARED_VIEWPORT}")
+set(SLANG_LIGHTING_DEPS ${SLANG_COMMON_DEPS} "${SLANG_VIS_LIGHT}")
+set(SLANG_PROBE_DEPS ${SLANG_COMMON_DEPS} "${SLANG_SHARED_CURV}" "${SLANG_SHARED_PATCH}")
 
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cull_instances.slang"
-    ENTRY csCullInstances PROFILE cs_6_6 OUTPUT_NAME cull_instances DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csCullInstances PROFILE cs_6_6 OUTPUT_NAME cull_instances DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cull_instances.slang"
-    ENTRY csCullLargeMeshlets PROFILE cs_6_6 OUTPUT_NAME cull_large_meshlets DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csCullLargeMeshlets PROFILE cs_6_6 OUTPUT_NAME cull_large_meshlets DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cull_instances.slang"
-    ENTRY csFinalizeIndirect PROFILE cs_6_6 OUTPUT_NAME finalize_indirect DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csFinalizeIndirect PROFILE cs_6_6 OUTPUT_NAME finalize_indirect DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_mesh.slang"
-    ENTRY msMeshletEmit PROFILE ms_6_6 OUTPUT_NAME visbuf_ms DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY msMeshletEmit PROFILE ms_6_6 OUTPUT_NAME visbuf_ms DEPENDS ${SLANG_LIGHTING_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_mesh.slang"
-    ENTRY psVisBuf PROFILE ps_6_6 OUTPUT_NAME visbuf_ps DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY psVisBuf PROFILE ps_6_6 OUTPUT_NAME visbuf_ps DEPENDS ${SLANG_LIGHTING_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_mesh.slang"
-    ENTRY msMeshletEmitFiltered PROFILE ms_6_6 OUTPUT_NAME visbuf_ms_filtered DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY msMeshletEmitFiltered PROFILE ms_6_6 OUTPUT_NAME visbuf_ms_filtered DEPENDS ${SLANG_LIGHTING_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_mesh.slang"
-    ENTRY psVisBufFiltered PROFILE ps_6_6 OUTPUT_NAME visbuf_ps_filtered DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY psVisBufFiltered PROFILE ps_6_6 OUTPUT_NAME visbuf_ps_filtered DEPENDS ${SLANG_LIGHTING_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_mesh.slang"
-    ENTRY psVisBufCutout PROFILE ps_6_6 OUTPUT_NAME visbuf_ps_cutout DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY psVisBufCutout PROFILE ps_6_6 OUTPUT_NAME visbuf_ps_cutout DEPENDS ${SLANG_LIGHTING_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_mesh.slang"
-    ENTRY psVisBufWboit PROFILE ps_6_6 OUTPUT_NAME visbuf_ps_wboit DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY psVisBufWboit PROFILE ps_6_6 OUTPUT_NAME visbuf_ps_wboit DEPENDS ${SLANG_LIGHTING_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hiz_build.slang"
-    ENTRY csHizMip0 PROFILE cs_6_6 OUTPUT_NAME hiz_mip0 DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csHizMip0 PROFILE cs_6_6 OUTPUT_NAME hiz_mip0 DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hiz_build.slang"
-    ENTRY csHizDownsample PROFILE cs_6_6 OUTPUT_NAME hiz_downsample DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csHizDownsample PROFILE cs_6_6 OUTPUT_NAME hiz_downsample DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_shade.slang"
-    ENTRY csVisBufShade PROFILE cs_6_6 OUTPUT_NAME visbuf_shade DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csVisBufShade PROFILE cs_6_6 OUTPUT_NAME visbuf_shade DEPENDS ${SLANG_LIGHTING_DEPS} "${SLANG_SHARED_CURV}")
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_shade.slang"
-    ENTRY csWboitComposite PROFILE cs_6_6 OUTPUT_NAME visbuf_wboit_composite DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csWboitComposite PROFILE cs_6_6 OUTPUT_NAME visbuf_wboit_composite DEPENDS ${SLANG_LIGHTING_DEPS} "${SLANG_SHARED_CURV}")
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/line_overlay.slang"
-    ENTRY msMeshEdgeLines PROFILE ms_6_6 OUTPUT_NAME line_mesh_ms DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY msMeshEdgeLines PROFILE ms_6_6 OUTPUT_NAME line_mesh_ms DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/line_overlay.slang"
-    ENTRY psMeshEdgeLines PROFILE ps_6_6 OUTPUT_NAME line_mesh_ps DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY psMeshEdgeLines PROFILE ps_6_6 OUTPUT_NAME line_mesh_ps DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/line_overlay.slang"
-    ENTRY vsWorldLines PROFILE vs_6_6 OUTPUT_NAME line_world_vs DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY vsWorldLines PROFILE vs_6_6 OUTPUT_NAME line_world_vs DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/line_overlay.slang"
-    ENTRY psWorldLines PROFILE ps_6_6 OUTPUT_NAME line_world_ps DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY psWorldLines PROFILE ps_6_6 OUTPUT_NAME line_world_ps DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/pick.slang"
-    ENTRY csPick PROFILE cs_6_6 OUTPUT_NAME pick DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csPick PROFILE cs_6_6 OUTPUT_NAME pick DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/marquee.slang"
-    ENTRY csMarqueeClear PROFILE cs_6_6 OUTPUT_NAME marquee_clear DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csMarqueeClear PROFILE cs_6_6 OUTPUT_NAME marquee_clear DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/marquee.slang"
-    ENTRY csMarqueeSelect PROFILE cs_6_6 OUTPUT_NAME marquee_select DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csMarqueeSelect PROFILE cs_6_6 OUTPUT_NAME marquee_select DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ui_sdf.slang"
-    ENTRY vsUiQuad PROFILE vs_6_6 OUTPUT_NAME ui_vs DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY vsUiQuad PROFILE vs_6_6 OUTPUT_NAME ui_vs DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ui_sdf.slang"
-    ENTRY psUiQuad PROFILE ps_6_6 OUTPUT_NAME ui_ps DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY psUiQuad PROFILE ps_6_6 OUTPUT_NAME ui_ps DEPENDS ${SLANG_COMMON_DEPS})
 # Compile the same special CAD surface equations as the PWA.
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 set(SCENE_RUNTIME "${CMAKE_CURRENT_BINARY_DIR}/frame_programs.inc")
@@ -302,96 +302,98 @@ add_custom_command(OUTPUT ${PATCH_SHARED}
     DEPENDS cmake/pack_patch.py "${CMAKE_CURRENT_SOURCE_DIR}/../index.html"
     VERBATIM)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
-    ENTRY csPrepEdges PROFILE cs_6_6 OUTPUT_NAME rmf_prep_edges DEPENDS ${SLANG_SHARED_DEPS} ${PATCH_SHARED})
+    ENTRY csPrepEdges PROFILE cs_6_6 OUTPUT_NAME rmf_prep_edges DEPENDS ${SLANG_COMMON_DEPS} "${SLANG_SHARED_PATCH}" ${PATCH_SHARED})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
-    ENTRY csPrepCells PROFILE cs_6_6 OUTPUT_NAME rmf_prep_cells DEPENDS ${SLANG_SHARED_DEPS} ${PATCH_SHARED})
+    ENTRY csPrepCells PROFILE cs_6_6 OUTPUT_NAME rmf_prep_cells DEPENDS ${SLANG_COMMON_DEPS} "${SLANG_SHARED_PATCH}" ${PATCH_SHARED})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
-    ENTRY csEvalAliases PROFILE cs_6_6 OUTPUT_NAME rmf_eval_aliases DEPENDS ${SLANG_SHARED_DEPS} ${PATCH_SHARED})
+    ENTRY csEvalAliases PROFILE cs_6_6 OUTPUT_NAME rmf_eval_aliases DEPENDS ${SLANG_COMMON_DEPS} "${SLANG_SHARED_PATCH}" ${PATCH_SHARED})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
-    ENTRY csOrganicEval PROFILE cs_6_6 OUTPUT_NAME rmf_organic_eval DEPENDS ${SLANG_SHARED_DEPS} ${PATCH_SHARED})
+    ENTRY csOrganicEval PROFILE cs_6_6 OUTPUT_NAME rmf_organic_eval DEPENDS ${SLANG_COMMON_DEPS} "${SLANG_SHARED_PATCH}" ${PATCH_SHARED})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/quad_patch_gpu.slang"
-    ENTRY csQuadRelax PROFILE cs_6_6 OUTPUT_NAME quad_patch_relax DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csQuadRelax PROFILE cs_6_6 OUTPUT_NAME quad_patch_relax DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/quad_patch_gpu.slang"
-    ENTRY csQuadBezierFit PROFILE cs_6_6 OUTPUT_NAME quad_patch_bezier DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csQuadBezierFit PROFILE cs_6_6 OUTPUT_NAME quad_patch_bezier DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/quad_patch_gpu.slang"
-    ENTRY csQuadG1Align PROFILE cs_6_6 OUTPUT_NAME quad_patch_g1 DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csQuadG1Align PROFILE cs_6_6 OUTPUT_NAME quad_patch_g1 DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_tlas_build.slang"
-    ENTRY csBuildTlasInstances PROFILE cs_6_6 OUTPUT_NAME dxr_tlas_build DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csBuildTlasInstances PROFILE cs_6_6 OUTPUT_NAME dxr_tlas_build DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_pathtrace.slang"
-    ENTRY csDxrPathTrace PROFILE cs_6_6 OUTPUT_NAME dxr_pathtrace DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csDxrPathTrace PROFILE cs_6_6 OUTPUT_NAME dxr_pathtrace DEPENDS ${SLANG_LIGHTING_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_resolve.slang"
-    ENTRY csPtAtrousDenoise PROFILE cs_6_6 OUTPUT_NAME dxr_atrous DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csPtAtrousDenoise PROFILE cs_6_6 OUTPUT_NAME dxr_atrous DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_resolve.slang"
-    ENTRY csPtResolveOverlay PROFILE cs_6_6 OUTPUT_NAME dxr_resolve DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csPtResolveOverlay PROFILE cs_6_6 OUTPUT_NAME dxr_resolve DEPENDS ${SLANG_COMMON_DEPS})
 
-# Dual-target Shared Slang -> DXIL + WebGPU WGSL exports (BRDF / Smart Glass / Smart SSS / AgX / Curvature / Viewport / FastPatch)
-frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
-    ENTRY csSharedPbrEval PROFILE cs_6_6 OUTPUT_NAME shared_pbr_eval DEPENDS ${SLANG_SHARED_MODULES})
-frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
-    ENTRY csSharedCurvatureEval PROFILE cs_6_6 OUTPUT_NAME shared_curv_eval DEPENDS ${SLANG_SHARED_MODULES})
-frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
-    ENTRY csSharedViewportEval PROFILE cs_6_6 OUTPUT_NAME shared_viewport_eval DEPENDS ${SLANG_SHARED_MODULES})
-frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
-    ENTRY csSharedPatchEval PROFILE cs_6_6 OUTPUT_NAME shared_patch_eval DEPENDS ${SLANG_SHARED_MODULES})
-frame_add_slang_wgsl_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
-    ENTRY csSharedPbrEval STAGE compute OUTPUT_NAME frame_pbr_shared DEPENDS ${SLANG_SHARED_MODULES})
-frame_add_slang_wgsl_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
-    ENTRY csSharedCurvatureEval STAGE compute OUTPUT_NAME frame_curvature_shared DEPENDS ${SLANG_SHARED_MODULES})
-frame_add_slang_wgsl_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
-    ENTRY csSharedViewportEval STAGE compute OUTPUT_NAME frame_viewport_shared DEPENDS ${SLANG_SHARED_MODULES})
-frame_add_slang_wgsl_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
-    ENTRY csSharedPatchEval STAGE compute OUTPUT_NAME frame_patch_shared DEPENDS ${SLANG_SHARED_MODULES})
+# Only frame_tests dispatches these paired DXIL/WGSL probes.
+frame_add_slang_shader(TARGET frame_shader_probes SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
+    ENTRY csSharedPbrEval PROFILE cs_6_6 OUTPUT_NAME shared_pbr_eval DEPENDS ${SLANG_PROBE_DEPS})
+frame_add_slang_shader(TARGET frame_shader_probes SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
+    ENTRY csSharedCurvatureEval PROFILE cs_6_6 OUTPUT_NAME shared_curv_eval DEPENDS ${SLANG_PROBE_DEPS})
+frame_add_slang_shader(TARGET frame_shader_probes SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
+    ENTRY csSharedViewportEval PROFILE cs_6_6 OUTPUT_NAME shared_viewport_eval DEPENDS ${SLANG_PROBE_DEPS})
+frame_add_slang_shader(TARGET frame_shader_probes SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
+    ENTRY csSharedPatchEval PROFILE cs_6_6 OUTPUT_NAME shared_patch_eval DEPENDS ${SLANG_PROBE_DEPS})
+frame_add_slang_wgsl_shader(TARGET frame_shader_probes SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
+    ENTRY csSharedPbrEval STAGE compute OUTPUT_NAME frame_pbr_shared DEPENDS ${SLANG_PROBE_DEPS})
+frame_add_slang_wgsl_shader(TARGET frame_shader_probes SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
+    ENTRY csSharedCurvatureEval STAGE compute OUTPUT_NAME frame_curvature_shared DEPENDS ${SLANG_PROBE_DEPS})
+frame_add_slang_wgsl_shader(TARGET frame_shader_probes SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
+    ENTRY csSharedViewportEval STAGE compute OUTPUT_NAME frame_viewport_shared DEPENDS ${SLANG_PROBE_DEPS})
+frame_add_slang_wgsl_shader(TARGET frame_shader_probes SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
+    ENTRY csSharedPatchEval STAGE compute OUTPUT_NAME frame_patch_shared DEPENDS ${SLANG_PROBE_DEPS})
 
-# Phase 5d: Single-source Slang GPU Compute Unite shaders (compiled to DXIL cs_6_6 for Frame.exe & WGSL for PWA)
+# WebGPU uses the same Unite sources via tools/sync-slang-wgsl.mjs.
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RASTER}"
-    ENTRY small PROFILE cs_6_6 OUTPUT_NAME unite_small DEPENDS "${SLANG_SHARED_UNITE_RASTER}")
+    ENTRY small PROFILE cs_6_6 OUTPUT_NAME unite_small)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RASTER}"
-    ENTRY large PROFILE cs_6_6 OUTPUT_NAME unite_large DEPENDS "${SLANG_SHARED_UNITE_RASTER}")
+    ENTRY large PROFILE cs_6_6 OUTPUT_NAME unite_large)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RASTER}"
-    ENTRY scan PROFILE cs_6_6 OUTPUT_NAME unite_scan DEPENDS "${SLANG_SHARED_UNITE_RASTER}")
+    ENTRY scan PROFILE cs_6_6 OUTPUT_NAME unite_scan)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RASTER}"
-    ENTRY pack PROFILE cs_6_6 OUTPUT_NAME unite_pack DEPENDS "${SLANG_SHARED_UNITE_RASTER}")
+    ENTRY pack PROFILE cs_6_6 OUTPUT_NAME unite_pack)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_FILTER}"
-    ENTRY seed PROFILE cs_6_6 OUTPUT_NAME unite_seed DEPENDS "${SLANG_SHARED_UNITE_FILTER}")
+    ENTRY seed PROFILE cs_6_6 OUTPUT_NAME unite_seed)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_FILTER}"
-    ENTRY extend PROFILE cs_6_6 OUTPUT_NAME unite_extend DEPENDS "${SLANG_SHARED_UNITE_FILTER}")
+    ENTRY extend PROFILE cs_6_6 OUTPUT_NAME unite_extend)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_FILTER}"
-    ENTRY blurX PROFILE cs_6_6 OUTPUT_NAME unite_blur_x DEPENDS "${SLANG_SHARED_UNITE_FILTER}")
+    ENTRY blurX PROFILE cs_6_6 OUTPUT_NAME unite_blur_x)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_FILTER}"
-    ENTRY blurY PROFILE cs_6_6 OUTPUT_NAME unite_blur_y DEPENDS "${SLANG_SHARED_UNITE_FILTER}")
+    ENTRY blurY PROFILE cs_6_6 OUTPUT_NAME unite_blur_y)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_FILTER}"
-    ENTRY blurZ PROFILE cs_6_6 OUTPUT_NAME unite_blur_z DEPENDS "${SLANG_SHARED_UNITE_FILTER}")
+    ENTRY blurZ PROFILE cs_6_6 OUTPUT_NAME unite_blur_z)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RESTORE}"
-    ENTRY restore PROFILE cs_6_6 OUTPUT_NAME unite_restore DEPENDS "${SLANG_SHARED_UNITE_RESTORE}")
+    ENTRY restore PROFILE cs_6_6 OUTPUT_NAME unite_restore)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_QEF}"
-    ENTRY solveQef PROFILE cs_6_6 OUTPUT_NAME unite_solve_qef DEPENDS "${SLANG_SHARED_UNITE_QEF}")
+    ENTRY solveQef PROFILE cs_6_6 OUTPUT_NAME unite_solve_qef)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RELAX}"
-    ENTRY relaxInit PROFILE cs_6_6 OUTPUT_NAME unite_relax_init DEPENDS "${SLANG_SHARED_UNITE_RELAX}")
+    ENTRY relaxInit PROFILE cs_6_6 OUTPUT_NAME unite_relax_init)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RELAX}"
-    ENTRY relaxPrepare PROFILE cs_6_6 OUTPUT_NAME unite_relax_prepare DEPENDS "${SLANG_SHARED_UNITE_RELAX}")
+    ENTRY relaxPrepare PROFILE cs_6_6 OUTPUT_NAME unite_relax_prepare)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RELAX}"
-    ENTRY relaxPropose PROFILE cs_6_6 OUTPUT_NAME unite_relax_propose DEPENDS "${SLANG_SHARED_UNITE_RELAX}")
+    ENTRY relaxPropose PROFILE cs_6_6 OUTPUT_NAME unite_relax_propose)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RELAX}"
-    ENTRY relaxProject PROFILE cs_6_6 OUTPUT_NAME unite_relax_project DEPENDS "${SLANG_SHARED_UNITE_RELAX}")
+    ENTRY relaxProject PROFILE cs_6_6 OUTPUT_NAME unite_relax_project)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RELAX}"
-    ENTRY relaxValidateVerts PROFILE cs_6_6 OUTPUT_NAME unite_relax_val_verts DEPENDS "${SLANG_SHARED_UNITE_RELAX}")
+    ENTRY relaxValidateVerts PROFILE cs_6_6 OUTPUT_NAME unite_relax_val_verts)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RELAX}"
-    ENTRY relaxValidateTris PROFILE cs_6_6 OUTPUT_NAME unite_relax_val_tris DEPENDS "${SLANG_SHARED_UNITE_RELAX}")
+    ENTRY relaxValidateTris PROFILE cs_6_6 OUTPUT_NAME unite_relax_val_tris)
 
-get_property(ALL_DXIL_SHADERS TARGET frame_shaders PROPERTY FRAME_COMPILED_SHADERS)
-get_property(ALL_WGSL_SHADERS TARGET frame_shaders PROPERTY FRAME_COMPILED_WGSL)
-add_custom_target(frame_shaders_build DEPENDS ${ALL_DXIL_SHADERS} ${ALL_WGSL_SHADERS})
-add_dependencies(frame_shaders frame_shaders_build)
+get_property(FRAME_DXIL_SHADERS DIRECTORY PROPERTY frame_shaders_outputs)
+get_property(FRAME_SHADER_PROBES DIRECTORY PROPERTY frame_shader_probes_outputs)
+add_custom_target(frame_shaders DEPENDS ${FRAME_DXIL_SHADERS})
+add_custom_target(frame_shader_probes DEPENDS ${FRAME_SHADER_PROBES})
 
 # Helper to deploy Agility SDK + NVIDIA Streamline v2.14.16 DLLs next to an executable
+set(FRAME_AGILITY_RUNTIME
+    "${FRAME_AGILITY_DIR}/bin/x64/D3D12Core.dll"
+    "${FRAME_AGILITY_DIR}/bin/x64/D3D12StateObjectCompiler.dll")
 function(frame_deploy_runtime_dlls TARGET_NAME)
     set(SL_BIN_DIR "${FRAME_STREAMLINE_DIR}/bin/x64")
     add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${TARGET_NAME}>/D3D12"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${FRAME_AGILITY_DIR}/bin/x64/D3D12Core.dll"
+            ${FRAME_AGILITY_RUNTIME}
             "${FRAME_AGILITY_DIR}/bin/x64/d3d12SDKLayers.dll"
-            "${FRAME_AGILITY_DIR}/bin/x64/D3D12StateObjectCompiler.dll"
             "$<TARGET_FILE_DIR:${TARGET_NAME}>/D3D12/"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${SL_BIN_DIR}/sl.interposer.dll"
@@ -433,56 +435,63 @@ set(FRAME_BUNDLE_BIN "${FRAME_BUNDLE_DIR}/frame_bundle.bin")
 set(FRAME_BUNDLE_ICO "${FRAME_BUNDLE_DIR}/frame.ico")
 set(FRAME_BUNDLE_RC  "${FRAME_BUNDLE_DIR}/frame_bundle.rc")
 set(FRAME_MODULES_BIN "${FRAME_BUNDLE_DIR}/frame_modules.bin")
-set(FRAME_NATIVE_RC_SRC "")
-if(Python3_Interpreter_FOUND)
-    file(GLOB FRAME_STOCK_MODELS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../models/*.hash")
-    file(GLOB FRAME_STOCK_TEXTURES CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/../textures/*.webp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../textures/*.png"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../textures/*.jpg"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../textures/*.jpeg")
-    add_custom_command(
-        OUTPUT "${FRAME_BUNDLE_BIN}" "${FRAME_BUNDLE_ICO}" "${FRAME_BUNDLE_RC}"
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
-            --mode=base
-            --shaders "${CMAKE_CURRENT_BINARY_DIR}/shaders"
-            --agility "${FRAME_AGILITY_DIR}/bin/x64"
-            --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
-            --out-dir "${FRAME_BUNDLE_DIR}"
-            --hub-exe "$<TARGET_FILE:frame_hub>"
-        DEPENDS ${ALL_DXIL_SHADERS}
-            "${CMAKE_CURRENT_SOURCE_DIR}/../fonts/cjk.fgp"
-            ${FRAME_STOCK_MODELS}
-            ${FRAME_STOCK_TEXTURES}
-            frame_hub
-            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
-            "${FRAME_AGILITY_DIR}/bin/x64/D3D12Core.dll"
-            "${FRAME_AGILITY_DIR}/bin/x64/D3D12StateObjectCompiler.dll"
-        COMMENT "Packing standalone embedded resource bundle (shaders + Agility SDK 621 + stock assets + icon + frame-hub.exe)"
-        VERBATIM
-    )
-    add_custom_target(frame_bundle_gen DEPENDS "${FRAME_BUNDLE_BIN}" "${FRAME_BUNDLE_ICO}" "${FRAME_BUNDLE_RC}")
-    set_source_files_properties("${FRAME_BUNDLE_RC}" PROPERTIES OBJECT_DEPENDS
-        "${FRAME_BUNDLE_BIN};${FRAME_BUNDLE_ICO};${CMAKE_CURRENT_SOURCE_DIR}/../fonts/cjk.fgp")
-    set(FRAME_NATIVE_RC_SRC "${FRAME_BUNDLE_RC}")
+file(GLOB FRAME_STOCK_MODELS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../models/*.hash")
+file(GLOB FRAME_STOCK_TEXTURES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/../textures/*.webp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../textures/*.png"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../textures/*.jpg"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../textures/*.jpeg")
 
-    add_custom_command(
-        OUTPUT "${FRAME_MODULES_BIN}"
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
-            --mode=build-modules
-            --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
-            --out-dir "${FRAME_BUNDLE_DIR}"
-        DEPENDS
-            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../index.html"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../plugins/atomic/plugin.json"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../plugins/atomic/icon.svg"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../plugins/atomic/plugin.js"
-        COMMENT "Packing detachable editor PE overlay blocks (web-exporter + plugin:atomic)"
-        VERBATIM
-    )
-    add_custom_target(frame_modules_gen DEPENDS "${FRAME_MODULES_BIN}")
-endif()
+# Manifest keys and input dependencies are produced together. Do not scan
+# the output tree for binaries left by earlier builds or the test target.
+set(FRAME_MANIFEST "${FRAME_BUNDLE_DIR}/frame_bundle.inputs")
+macro(frame_bundle_files prefix inputs)
+    list(SORT ${inputs})
+    foreach(asset IN LISTS ${inputs})
+        get_filename_component(filename "${asset}" NAME)
+        string(APPEND FRAME_MANIFEST_ROWS "${prefix}/${filename}\t${asset}\n")
+    endforeach()
+    list(APPEND FRAME_MANIFEST_INPUTS ${${inputs}})
+endmacro()
+frame_bundle_files(shaders FRAME_DXIL_SHADERS)
+frame_bundle_files(D3D12 FRAME_AGILITY_RUNTIME)
+frame_bundle_files(models FRAME_STOCK_MODELS)
+frame_bundle_files(textures FRAME_STOCK_TEXTURES)
+string(APPEND FRAME_MANIFEST_ROWS "bin/frame-hub.exe\t$<TARGET_FILE:frame_hub>\n")
+file(GENERATE OUTPUT "${FRAME_MANIFEST}" CONTENT "${FRAME_MANIFEST_ROWS}")
+
+add_custom_command(
+    OUTPUT "${FRAME_BUNDLE_BIN}" "${FRAME_BUNDLE_ICO}" "${FRAME_BUNDLE_RC}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
+        --mode=base --manifest "${FRAME_MANIFEST}"
+        --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
+        --out-dir "${FRAME_BUNDLE_DIR}"
+    DEPENDS "${FRAME_MANIFEST}" ${FRAME_MANIFEST_INPUTS} frame_hub
+        "${CMAKE_CURRENT_SOURCE_DIR}/../fonts/cjk.fgp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
+    COMMENT "Packing embedded shaders, Agility SDK, stock assets, icon and Frame Hub"
+    VERBATIM
+)
+add_custom_target(frame_bundle_gen DEPENDS "${FRAME_BUNDLE_BIN}" "${FRAME_BUNDLE_ICO}" "${FRAME_BUNDLE_RC}")
+set_source_files_properties("${FRAME_BUNDLE_RC}" PROPERTIES OBJECT_DEPENDS
+    "${FRAME_BUNDLE_BIN};${FRAME_BUNDLE_ICO};${CMAKE_CURRENT_SOURCE_DIR}/../fonts/cjk.fgp")
+
+add_custom_command(
+    OUTPUT "${FRAME_MODULES_BIN}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
+        --mode=build-modules
+        --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
+        --out-dir "${FRAME_BUNDLE_DIR}"
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../index.html"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../plugins/atomic/plugin.json"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../plugins/atomic/icon.svg"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../plugins/atomic/plugin.js"
+    COMMENT "Packing detachable editor PE overlay blocks (web-exporter + plugin:atomic)"
+    VERBATIM
+)
+add_custom_target(frame_modules_gen DEPENDS "${FRAME_MODULES_BIN}")
 
 # =============================================================================
 # Executables
@@ -493,37 +502,22 @@ add_executable(frame_native
     src/app_frame/mcp_bridge_client.cpp
     src/app_frame/viewport_bounds.cpp
     src/app_frame/viewport_picking.cpp
-    ${FRAME_NATIVE_RC_SRC}
+    src/render/shader_source.cpp
+    "${FRAME_BUNDLE_RC}"
 )
-if(TARGET frame_bundle_gen)
-    add_dependencies(frame_native frame_bundle_gen)
-endif()
-if(TARGET frame_modules_gen)
-    add_dependencies(frame_native frame_modules_gen)
-    # Reattach export resources even when only the shell or WASM changed.
-    set_property(TARGET frame_native APPEND PROPERTY LINK_DEPENDS "${FRAME_MODULES_BIN}")
-    # Non-incremental link keeps POST_BUILD PE overlay attachment cleanly idempotent without LNK incremental warnings.
-    target_link_options(frame_native PRIVATE /INCREMENTAL:NO)
-    add_custom_command(TARGET frame_native POST_BUILD
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
-            --mode=attach-modules
-            --exe "$<TARGET_FILE:frame_native>"
-            --modules-bin "${FRAME_MODULES_BIN}"
-            --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
-        COMMENT "Attaching detachable editor FRMP overlay (web-exporter + plugin:atomic) to frame_native"
-        VERBATIM
-    )
-    add_custom_target(frame_native_modules_sync ALL
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
-            --mode=attach-modules
-            --exe "$<TARGET_FILE:frame_native>"
-            --modules-bin "${FRAME_MODULES_BIN}"
-            --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
-        DEPENDS frame_native "${FRAME_MODULES_BIN}"
-        COMMENT "Synchronizing detachable FRMP overlay on frame_native"
-        VERBATIM
-    )
-endif()
+add_dependencies(frame_native frame_bundle_gen frame_modules_gen)
+# Reattach export resources even when only the shell or WASM changed.
+set_property(TARGET frame_native APPEND PROPERTY LINK_DEPENDS "${FRAME_MODULES_BIN}")
+# Non-incremental link keeps POST_BUILD PE overlay attachment cleanly idempotent without LNK incremental warnings.
+target_link_options(frame_native PRIVATE /INCREMENTAL:NO)
+add_custom_command(TARGET frame_native POST_BUILD
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
+        --mode=attach-modules
+        --exe "$<TARGET_FILE:frame_native>"
+        --modules-bin "${FRAME_MODULES_BIN}"
+    COMMENT "Attaching detachable editor FRMP overlay (web-exporter + plugin:atomic) to frame_native"
+    VERBATIM
+)
 target_link_libraries(frame_native PRIVATE
     frame_render
     frame_ui
@@ -536,12 +530,14 @@ add_dependencies(frame_native frame_shaders)
 frame_deploy_runtime_dlls(frame_native)
 
 add_executable(frame_tests
+    src/render/shader_source.cpp
     src/tests/main_tests.cpp
     src/tests/core_coverage_combinations.cpp
     src/tests/surface_coverage.cpp
     src/app_frame/viewport_bounds.cpp
 )
 target_compile_options(frame_tests PRIVATE /bigobj)
+target_compile_definitions(frame_tests PRIVATE FRAME_TEST_SHADERS=1)
 target_link_libraries(frame_tests PRIVATE
     frame_core
     frame_scene
@@ -552,7 +548,7 @@ target_link_libraries(frame_tests PRIVATE
     frame_render
     frame_ui
 )
-add_dependencies(frame_tests frame_shaders)
+add_dependencies(frame_tests frame_shaders frame_shader_probes)
 frame_deploy_runtime_dlls(frame_tests)
 
 include(CTest)

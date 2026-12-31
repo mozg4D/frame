@@ -483,6 +483,18 @@ export async function sceneCreateNameBrowserChecks(page){
  const measure=async(name,fn,budget=2500)=>{const at=performance.now(),value=await fn(),ms=performance.now()-at;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return value;};
  const inspect=()=>call('scene.inspect'),object=async hash=>(await inspect()).objects.find(n=>n.hash===hash);
  const unchangedState=()=>page.evaluate(async()=>{const s=await frameAI.call('scene.inspect');const uRows=frameSessionHistory(22,{branchKind:1}).rows,rRows=frameSessionHistory(22,{branchKind:0}).rows;return {objects:s.objects,selection:s.selection,snapshot:snapshot(),history:{undo:uRows.map(r=>frameHostLeases.get(r.leaseId)?.uiSnapshot||null),redo:rRows.map(r=>frameHostLeases.get(r.leaseId)?.uiSnapshot||null),undoSequence:uRows.map(r=>r.leaseId),redoSequence:rRows.map(r=>r.leaseId)},document:{token:FrameAuthorData.documentToken,epoch:FrameAuthorData.epoch,generation:FrameAuthorData.generation,ready:FrameAuthorData.ready}};});
+ const displayedName=(id,name)=>page.locator('#row-'+id+' .ob-name').evaluate((label,expected)=>{
+   if(label.ariaLabel!==expected)return false;
+   const tree=document.getElementById('obCanvas'),bounds=tree.getBoundingClientRect();
+   const copy=document.createElement('canvas');copy.width=tree.width;copy.height=tree.height;
+   const ctx=copy.getContext('2d',{willReadFrequently:true});
+   frameDrawBrowser();
+   ctx.drawImage(tree,0,0);
+   const scale=tree.width/bounds.width,r=label.getBoundingClientRect();
+   const px=ctx.getImageData((r.left-bounds.left)*scale,(r.top-bounds.top+2)*scale,
+     Math.min(r.width,expected.length*8)*scale,12*scale).data;
+   return new Set(new Uint32Array(px.buffer)).size>2;
+ },name);
  const validHash=hash=>typeof hash==='string'&&/^[a-f0-9]{32}$/.test(hash);
  try{
   await call('render.stop');await call('scene.new');await call('view.set',{single:true,mode:'object'});
@@ -497,7 +509,7 @@ export async function sceneCreateNameBrowserChecks(page){
    const n=await measure(c.type+' explicit label complete creation',()=>call('scene.create',{type:c.type,name:c.name,params:c.params}));
    check(c.type+' returns requested name and final parameters',n.name===c.name&&Object.entries(c.params).every(([k,v])=>n.params[k]===v),n);
    check(c.type+' has a completed native surface',!n.buildError&&n.mesh?.triangles>0,{buildError:n.buildError,mesh:n.mesh});
-   check(c.type+' Object Browser displays the requested name',await page.locator('[data-id="'+n.id+'"] .ob-namebox').innerText()===c.name);
+   check(c.type+' Object Browser displays the requested name',await displayedName(n.id,c.name));
    await measure(c.type+' creation Undo',()=>call('edit.history',{action:'undo'}));check(c.type+' creation is one Undo',(await inspect()).objects.length===0);
    await measure(c.type+' creation Redo',()=>call('edit.history',{action:'redo'}));const redone=await object(n.hash);check(c.type+' Redo restores exact name and parameters',redone?.name===c.name&&Object.entries(c.params).every(([k,v])=>redone.params[k]===v));
    const saved=await measure(c.type+' named HASH save',()=>call('scene.export',{includeData:true}));await measure(c.type+' named HASH open',()=>call('scene.open',{name:'explicit-create-name.hash',base64:saved.base64}));
@@ -530,7 +542,7 @@ export async function sceneCreateNameBrowserChecks(page){
   await call('scene.new');
   const source=await measure('Named instance source creation',()=>call('scene.create',{type:'cube',name:'Part 42 🔩'}));await page.locator('#btnInstance').click();
   const instance=(await inspect()).objects.find(n=>n.type==='instance');check('Instance toolbar copies the exact source name and reference',instance?.name===source.name&&instance.params.object===source.hash,instance);
-  check('Instance name appears in the Object Browser',await page.locator('[data-id="'+instance.id+'"] .ob-namebox').innerText()===source.name);
+  check('Instance name appears in the Object Browser',await displayedName(instance.id,source.name));
   await measure('Named instance Undo',()=>call('edit.history',{action:'undo'}));check('One Undo removes the named instance only',(await inspect()).objects.length===1&&!!await object(source.hash));
   await measure('Named instance Redo',()=>call('edit.history',{action:'redo'}));check('Redo restores the instance name and source',(await object(instance.hash))?.name===source.name&&(await object(instance.hash)).params.object===source.hash);
   const savedInstance=await measure('Named instance HASH export',()=>call('scene.export',{includeData:true}));await measure('Named instance HASH open',()=>call('scene.open',{name:'named-instance.hash',base64:savedInstance.base64}));check('HASH preserves the instance name and source',(await object(instance.hash))?.name===source.name&&(await object(instance.hash)).params.object===source.hash);
@@ -970,7 +982,12 @@ async function sceneControlDataBrowserChecks(page) {
       equal('Native visibility UI reaches the same field',visibleAfter.value,!visibility.value);
       check('Native visibility advances shared revision',visibleAfter.revision > visibility.revision);
       equal('Renaming never rewrites source hash literals',(await get(ownerA.hash)).data.records.find(r => r.id === O.source).payload.text,sourceText(ownerB.hash,'object'));
-      await reject('Overlength UI/API field domain uses the same validator','fields.write',{writes:[{owner:ownerA.hash,field:'name',value:'x'.repeat(4097),epoch:visibleAfter.epoch,revision:visibleAfter.revision}]},/native name|long/i);
+      const longName='x'.repeat(4097)+'\u03a9',beforeLong=await read(ownerA.hash,'name');
+      await call('fields.write',{writes:[{owner:ownerA.hash,field:'name',value:longName,epoch:beforeLong.epoch,revision:beforeLong.revision}]});
+      equal('Long field names survive the command and session boundaries',(await read(ownerA.hash,'name')).value,longName);
+      equal('The document retains the full Unicode name',(await call('scene.inspect')).objects.find(n=>n.hash===ownerA.hash).name,longName);
+      await call('edit.history',{action:'undo'});
+      equal('Undo restores the original name',(await read(ownerA.hash,'name')).value,beforeLong.value);
     });
 
     await run('Actual native Save/Open preserves all envelopes and fences identical reopen',async () => {

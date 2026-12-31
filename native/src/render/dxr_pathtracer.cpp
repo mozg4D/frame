@@ -1,4 +1,5 @@
 #include "render/dxr_pathtracer.hpp"
+#include "render/shader_source.hpp"
 #include "render/sample_count.hpp"
 
 #include <algorithm>
@@ -25,10 +26,10 @@ struct PathTracePush {
     u32 ptMotionUav;
     u32 specHitDistUav;
 
-    u32 renderW;
-    u32 renderH;
+    u32 extent;
+    u32 samples;
     u32 firstSample;
-    u32 flagsAndSpp;
+    u32 flags;
 };
 static_assert(sizeof(PathTracePush) == 64);
 
@@ -166,21 +167,9 @@ void DxrPathTracer::compileDeferredPso(u32 index) {
     if (psoReady_[slot].load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lock(psoMutex_);
     if (psoReady_[slot].load(std::memory_order_relaxed) || !ctx_) return;
-    auto* dev     = ctx_->device();
-    auto* rootSig = ctx_->globalRootSignature();
-    auto makeComputePso = [&](const char* dxilName, const wchar_t* debugName) {
-        auto bytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / dxilName);
-        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-        desc.pRootSignature = rootSig;
-        desc.CS             = {bytes.data(), bytes.size()};
-        gpu::ComPtr<ID3D12PipelineState> pso;
-        DX_CHECK(dev->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso)));
-        pso->SetName(debugName);
-        return pso;
-    };
-    if (slot == 0u)      psoPathTrace_ = makeComputePso("dxr_pathtrace.dxil", L"PsoDxrPathTrace");
-    else if (slot == 1u) psoAtrous_    = makeComputePso("dxr_atrous.dxil",    L"PsoPtAtrousDenoise");
-    else                 psoResolve_   = makeComputePso("dxr_resolve.dxil",   L"PsoPtResolveOverlay");
+    if (slot == 0u)      psoPathTrace_ = makeComputePso(*ctx_, shaderDir_ / "dxr_pathtrace.dxil", L"PsoDxrPathTrace");
+    else if (slot == 1u) psoAtrous_    = makeComputePso(*ctx_, shaderDir_ / "dxr_atrous.dxil",    L"PsoPtAtrousDenoise");
+    else                 psoResolve_   = makeComputePso(*ctx_, shaderDir_ / "dxr_resolve.dxil",   L"PsoPtResolveOverlay");
     psoReady_[slot].store(true, std::memory_order_release);
 }
 
@@ -419,17 +408,17 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     ptPush.ptDepthUav        = ptTargets.ptDepth.uavIndex;
     ptPush.ptMotionUav       = ptTargets.ptMotion.uavIndex;
     ptPush.specHitDistUav    = ptTargets.specHitDist.uavIndex;
-    ptPush.renderW           = renderW;
-    ptPush.renderH           = renderH;
+    static_assert(D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION <= UINT16_MAX);
+    ptPush.extent            = renderW | (renderH << 16u);
+    ptPush.samples           = spp;
     ptPush.firstSample       = batch.first;
     const bool hasAlphaOrGlass = visBuf.hasActiveCutout() || visBuf.hasActiveTransparent();
-    ptPush.flagsAndSpp       = (spp & 0xFFu) |
-                               (resetNow ? (1u << 8u) : 0u) |
+    ptPush.flags             = (resetNow ? (1u << 8u) : 0u) |
                                (useAccum ? (1u << 9u) : 0u) |
                                (settings.enableGround ? (1u << 10u) : 0u) |
                                (hasAlphaOrGlass ? (1u << 11u) : 0u) |
                                ((st.sampleIndex & 15u) << 12u) |
-                               ((std::clamp(settings.maxBounces, 2u, 12u) & 0xFFu) << 16u) |
+                               (static_cast<u32>(settings.maxBounces) << 16u) |
                                (batch.saturated ? (1u << 24u) : 0u);
 
     cmd->SetComputeRootConstantBufferView(1, visBuf.lastFrameConstantsGpu());

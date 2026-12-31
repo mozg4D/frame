@@ -48,9 +48,7 @@ export const invalidBatchInputs = [
   ['authorData.get',{owner:'x'.repeat(33)},'arguments.owner is too long'],
   ['authorData.inspect',{owner:'😀'.repeat(17)},'arguments.owner is too long']
 ];
-// Native direct fields.list({}) still enumerates legacy named fields.
-export const invalidDirectInputs=invalidBatchInputs.filter(([name,args])=>
-  !(name==='fields.list' && !('owner' in args)) && !args.id?.$ref);
+export const invalidDirectInputs=invalidBatchInputs.filter(([,args])=>!args.id?.$ref);
 export const make={name:'scene.create',args:{type:'group',name:'Temporary'},as:'made'};
 
 // A malformed argument is reported before the protocol checks (aliases,

@@ -98,20 +98,9 @@ namespace ai_detail {
 
 class HostEffectContext;
 
-struct BatchHostReply {
-    bool             ok              = false;
-    hash::FrameValue result{};
-    std::string      errorCode;
-    std::string      errorMessage;
-    bool             errorCompleted  = false;
-    bool             hasErrorReceipt = false;
-    hash::FrameValue errorReceipt{};
-};
-
 struct BatchStepResult {
     enum class Kind : u8 {
         Rejected        = 0u,
-        InvokeHost      = 1u,
         NeedRollback    = 2u,
         Done            = 3u,
         NeedHostEffects = 4u,
@@ -119,12 +108,9 @@ struct BatchStepResult {
     Kind               kind              = Kind::Rejected;
     u32                index             = 0u;
     std::string        name;
-    hash::FrameValue   resolvedArgs{};
-    bool               hasRefBinding     = false;
-    u32                admission         = 0u;
     bool               atomic            = false;
     bool               allOk             = false;
-    std::string        errorCode;
+    const char*        errorCode         = "";
     std::string        errorMessage;
     bool               reservationFailed = false;
     TransferStepResult rollbackStep{};
@@ -142,19 +128,18 @@ public:
     u32  ticket() const noexcept;
     BatchStepResult begin(hash::FrameValue commands, bool stopOnError, bool atomic,
                           CommandBus& bus, SceneStore& scene,
-                          bool legacy = false, bool hostExecutesSteps = false,
-                          HostEffectContext* effects = nullptr,
-                          std::function<bool(std::string_view)> forceHostStep = {});
-    BatchStepResult stepHostReply(const BatchHostReply& reply);
-    BatchStepResult resumeHostEffects();
+                          bool legacy = false, HostEffectContext* effects = nullptr);
+    BatchStepResult resumeHostEffects(CommandResult continuation);
     BatchStepResult stepRollback(bool hostOk, std::string hostError = {});
     void            abort();
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
-    BatchStepResult advance();
+    BatchStepResult advance(const CommandResult& continuation);
     BatchStepResult finalizeBatch();
+    BatchStepResult finishRollback(TransferStepResult rb);
+    BatchStepResult finishReceipt(bool rolledBack);
 };
 
 std::string executeCommand(const std::string& tool, hash::FrameValue* input,

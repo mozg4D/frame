@@ -14,7 +14,6 @@
 #include "core/base64.hpp"
 #include "core/job_system.hpp"
 #include "core/utf8_path.hpp"
-#include "geometry/cad_generators.hpp"
 #include "geometry/frame_parametric.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "geometry/primitives.hpp"
@@ -63,7 +62,6 @@ bool readNativeParameter(const SceneStore& scene, const std::vector<CanonicalMes
                          EntityId id, std::string_view type, std::string_view key, FrameValue& out);
 bool decodeArgumentText(std::string_view src, FrameValue& out);
 void normalizeAuthorNumbers(FrameValue& value);
-FrameValue authorValue(FrameValue value);
 bool exactIndex(const FrameValue& value, i64& out);
 bool integerList(const FrameValue& value, std::vector<i64>& out);
 
@@ -76,16 +74,8 @@ bool authorId(std::string_view id);
 
 bool commandKeys(const FrameValue& value, std::initializer_list<std::string_view> allowed);
 
-bool validAuthorValue(const FrameValue& value, std::string& error);
-
 
 std::string toLowerCopy(std::string_view s);
-
-std::string sha256Hex(const u8* data, size_t len);
-
-std::string canonicalShadingName(u8 mode);
-
-bool parseCanonicalShadingMode(std::string_view raw, u8& outCode, std::string& outName);
 
 const CanonicalMesh* inspectionMesh(SceneStore& scene, std::vector<CanonicalMesh>& meshes, EntityId owner);
 u32 countCanonicalLogicalVertices(const CanonicalMesh& cm);
@@ -130,38 +120,11 @@ struct FrameAiSessionState {
     std::shared_ptr<HostFileRuntime>         fileRuntime;
     // Public IDs are opaque strings. A numeric prefix does not own a file.
     std::unordered_map<std::string, std::vector<u8>> exportHandles;
-    std::deque<std::string>                          exportHandleOrder;
-    size_t                                           exportHandleBytes = 0;
-    u32                                      nextExportHandle = 1;
-    static constexpr size_t kMaxExportBytes   = 128u * 1024u * 1024u;
-    void clearExportHandles() {
-        exportHandles.clear();
-        exportHandleOrder.clear();
-        exportHandleBytes = 0;
-    }
-    bool releaseExportHandle(const std::string& id) {
-        auto it = exportHandles.find(id);
-        if (it == exportHandles.end()) return false;
-        exportHandleBytes -= std::min(exportHandleBytes, it->second.capacity());
-        exportHandles.erase(it);
-        exportHandleOrder.erase(std::remove(exportHandleOrder.begin(), exportHandleOrder.end(), id), exportHandleOrder.end());
-        return true;
-    }
+    u32 nextExportHandle = 1;
+    void clearExportHandles() { exportHandles.clear(); }
+    bool releaseExportHandle(const std::string& id) { return exportHandles.erase(id) != 0; }
     bool retainExportHandle(const std::string& id, std::vector<u8>&& data) {
-        const size_t sz = data.capacity();
-        while (!exportHandleOrder.empty() && exportHandleBytes + sz > kMaxExportBytes) {
-            const std::string victim = exportHandleOrder.front();
-            exportHandleOrder.pop_front();
-            if (auto vit = exportHandles.find(victim); vit != exportHandles.end()) {
-                exportHandleBytes -= std::min(exportHandleBytes, vit->second.capacity());
-                exportHandles.erase(vit);
-            }
-        }
-        auto [it, inserted] = exportHandles.try_emplace(id, std::move(data));
-        if (!inserted) return false;
-        exportHandleBytes += sz;
-        exportHandleOrder.push_back(id);
-        return true;
+        return exportHandles.try_emplace(id, std::move(data)).second;
     }
     bool                                     pendingFileReq   = false;
     std::string                              requestedFilePath;
@@ -182,7 +145,6 @@ struct FrameAiSessionState {
     bool                                     uvWindowOpen     = false;
     bool                                     renderRunning    = false;
     u32                                      renderSamples    = 64;
-    view::ViewWindowRegistry                 windowRegistry{};
     std::array<ViewportCamera, 4>            viewCams{
         ViewportCamera{ViewKind::Perspective},
         ViewportCamera{ViewKind::Top},
@@ -192,7 +154,6 @@ struct FrameAiSessionState {
     ViewportCamera                           activeViewCam{ViewKind::Perspective};
     u32                                      activeViewIndex  = 0u;
     bool                                     activeViewSingle = true;
-    std::array<std::string, 4>               viewShadings     = {"solid-isoparms", "isoparms", "isoparms", "isoparms"};
     u32                                      activeViewW      = 1440u;
     u32                                      activeViewH      = 860u;
     bool                                     pivotEdit        = false;
@@ -222,10 +183,6 @@ struct FrameAiSessionState {
     u64                                             fieldCasGeneration = 0;
     u64                                             fieldObservedReplayRev = 0;
     std::array<u64, 14>                             fieldObservedRevisions{};
-    // The legacy numeric-only CAS form has no epoch. Its global runtime token
-    // therefore survives document replacement and never rewinds or wraps.
-    u64                                             typedFieldCasGeneration = 0;
-    bool                                            typedFieldCasExhausted = false;
 };
 
 
@@ -296,7 +253,7 @@ inline void syncLiveComponentSelection(const SceneStore& scene, const std::share
         const EntityId primary = scene.selectedEntity();
         const std::string primaryHex = (primary.isValid() && scene.isAlive(primary))
             ? scene.guids()[scene.toDense(primary)].toHex() : std::string{};
-        state->effects->emitPostEffect(HostEffectKind::ViewportSyncSelection, reply::record({
+        state->effects->emitPostEffect(HostNotice::ViewportSyncSelection, reply::record({
             {"primary", primaryHex},
             {"mode", liveMode},
             {"scope", state->selectionScope},
@@ -330,7 +287,7 @@ inline void syncLiveSoftSelection(const std::shared_ptr<FrameAiSessionState>& st
         state->viewport.setSoftSelection(state->softSelEnabled, state->softSelRadius);
     }
     if (state->effects) {
-        state->effects->emitPostEffect(HostEffectKind::ViewportSyncSelection, reply::record({
+        state->effects->emitPostEffect(HostNotice::ViewportSyncSelection, reply::record({
             {"softEnabled", state->softSelEnabled},
             {"softRadiusMm", state->softSelRadius}
         }));
@@ -717,10 +674,12 @@ inline u32 assignDesktopMeshSlot(SceneStore& scene, std::vector<CanonicalMesh>& 
     return mi;
 }
 
-inline hash::FrameValue commandArgsToFrameValue(const SceneStore& scene, const CommandArgs& args) {
+inline hash::FrameValue commandArgsToFrameValue(const SceneStore& scene, const CommandArgs& args,
+                                               std::string_view omit = {}) {
     hash::FrameValue out = hash::FrameValue::makeObject();
     out.objectVal.reserve(args.size());
     for (const auto& [k, v] : args) {
+        if (k == omit) continue;
         if (std::holds_alternative<std::monostate>(v)) {
             out.set(k, hash::FrameValue::makeNull());
         } else if (const auto* b = std::get_if<bool>(&v)) {
@@ -751,10 +710,6 @@ inline hash::FrameValue commandArgsToFrameValue(const SceneStore& scene, const C
             auto arr = reply::array(dv->size());
             for (f64 x : *dv) reply::item(arr, hash::FrameValue::makeNumber(x));
             out.set(k, std::move(arr));
-        } else if (const auto* mat = std::get_if<Mat4d>(&v)) {
-            auto arr = reply::array(16u);
-            for (size_t j = 0u; j < 16u; ++j) reply::item(arr, hash::FrameValue::makeNumber(mat->m[j]));
-            out.set(k, std::move(arr));
         } else if (const auto* cv = std::get_if<CommandValue>(&v)) {
             out.set(k, cv->get());
         } else if (const auto* da = std::get_if<DeclaredArguments>(&v)) {
@@ -765,35 +720,42 @@ inline hash::FrameValue commandArgsToFrameValue(const SceneStore& scene, const C
     return out;
 }
 
-inline CommandResult suspendForHostEffect(FrameAiSessionState& state,
-                                          HostEffectKind kind,
-                                          hash::FrameValue params,
-                                          std::vector<u8> blob = {}) {
+inline CommandResult finishHostReply(HostEffectReply& rep, EntityId entity = EntityId::invalid()) {
+    if (!rep.ok) {
+        return {false, rep.errorMessage.empty() ? "Host runtime request failed" : std::move(rep.errorMessage),
+                EntityId::invalid(), staticErrorCode(rep.errorCode)};
+    }
+    return CommandResult::data(std::move(rep.data), entity);
+}
+
+// Only terminal requests consume their reply here. Construct arguments once,
+// before suspension, and move the host-owned result on resume.
+template<class Prepare>
+inline CommandResult requestHost(FrameAiSessionState& state, Prepare prepare) {
     auto* fx = state.effects;
     if (!fx) return {false, "Host runtime unavailable", EntityId::invalid(), "UNAVAILABLE"};
     const u32 slot = fx->nextRequestSlot();
-    if (const auto* rep = fx->replyFor(slot)) {
-        if (!rep->ok) {
-            return {false, rep->errorMessage.empty() ? "Host runtime request failed" : rep->errorMessage,
-                    EntityId::invalid(), staticErrorCode(rep->errorCode)};
-        }
-        return CommandResult::data(rep->data);
-    }
-    fx->queueRequest(slot, kind, std::move(params), std::move(blob));
+    if (auto* rep = fx->replyFor(slot)) return finishHostReply(*rep);
+    fx->queueRequest(slot, prepare());
     return CommandResult::suspendForHostEffects();
 }
 
-inline CommandResult suspendHostCommand(FrameAiSessionState& state,
-                                        const SceneStore& scene,
-                                        HostEffectKind kind,
-                                        std::string_view op,
-                                        const CommandArgs& args) {
-    return suspendForHostEffect(state, kind,
-        reply::record({{"op", op}, {"args", commandArgsToFrameValue(scene, args)}}));
+inline CommandResult suspendForHostEffect(FrameAiSessionState& state,
+                                          hash::FrameValue params = hash::FrameValue::makeObject()) {
+    return requestHost(state, [&] { return std::move(params); });
+}
+
+inline CommandResult suspendHostCommand(FrameAiSessionState& state, const SceneStore& scene, const CommandArgs& args) {
+    return requestHost(state, [&] { return commandArgsToFrameValue(scene, args); });
 }
 
 void bindSplineReply(CommandResult& result, std::string_view name,
                      std::shared_ptr<const SplineCageData> cage, bool editable);
+
+inline size_t collabReplyBytes(reply::Data* payload, std::string_view code, std::string_view message) {
+    return payload ? payload->freeze(collab::kHistoryBytes)
+                   : sizeof(collab::RequestRecord) + message.size() + code.size();
+}
 
 inline std::string collabPayloadKey(std::string_view sid, std::string_view reqId) {
     std::string k;

@@ -1,4 +1,5 @@
 #include "geometry/spline_line_cut.hpp"
+#include "geometry/spline_sampling.hpp"
 #include "geometry/spline_authoring.hpp"
 #include "geometry/cage_resolver.hpp"
 
@@ -16,104 +17,10 @@ namespace frame::spline_line_cut {
 
 namespace {
 
-struct Proj4 {
-    f64 x = 0.0;
-    f64 y = 0.0;
-    f64 w = 1.0;
-    f64 depth = 0.0;
-};
-
-Proj4 projectPoint(const Projection& c, const Vec3d& p) {
-    const auto& m = c.frame;
-    const f64 x = p.x, y = p.y, z = p.z;
-    const f64 depth = c.eyeZ - (m[2] * x + m[6] * y + m[10] * z + m[14]);
-    const f64 w = c.ortho ? 1.0 : depth;
-    const f64 hx = c.cx * w + (m[0] * x + m[4] * y + m[8] * z + m[12]) * c.pixels;
-    const f64 hy = c.cy * w - (m[1] * x + m[5] * y + m[9] * z + m[13]) * c.pixels;
-    return {hx, hy, w, depth};
-}
-
-Vec3d evalCubic(const std::array<Vec3d, 4>& cp, f64 t) {
-    const f64 s = 1.0 - t;
-    const f64 s2 = s * s;
-    const f64 t2 = t * t;
-    return cp[0] * (s * s2) + cp[1] * (3.0 * s2 * t) + cp[2] * (3.0 * s * t2) + cp[3] * (t2 * t);
-}
-
 std::string formatPrecision13(f64 v) {
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%.13g", v);
     return std::string(buf);
-}
-
-std::vector<f64> cubicBernsteinRoots(const std::array<f64, 4>& vIn) {
-    const f64 scale = std::max({std::abs(vIn[0]), std::abs(vIn[1]), std::abs(vIn[2]), std::abs(vIn[3])});
-    if (!(scale > 0.0) || !std::isfinite(scale)) return {};
-    const std::array<f64, 4> v = {vIn[0] / scale, vIn[1] / scale, vIn[2] / scale, vIn[3] / scale};
-    const f64 a = -v[0] + 3.0 * v[1] - 3.0 * v[2] + v[3];
-    const f64 b = 3.0 * v[0] - 6.0 * v[1] + 3.0 * v[2];
-    const f64 c = 3.0 * (v[1] - v[0]);
-    constexpr f64 kEps = 128.0 * std::numeric_limits<f64>::epsilon();
-    auto at = [&](f64 t) -> f64 {
-        const f64 s = 1.0 - t;
-        return s * s * s * v[0] + 3.0 * s * s * t * v[1] + 3.0 * s * t * t * v[2] + t * t * t * v[3];
-    };
-
-    std::vector<f64> cuts = {0.0, 1.0};
-    const f64 A = 3.0 * a;
-    const f64 B = 2.0 * b;
-    const f64 C = c;
-    if (std::abs(A) < kEps) {
-        if (std::abs(B) > kEps) cuts.push_back(-C / B);
-    } else {
-        const f64 d = B * B - 4.0 * A * C;
-        if (d >= 0.0) {
-            const f64 q = -0.5 * (B + (B < 0.0 ? -1.0 : 1.0) * std::sqrt(d));
-            if (q != 0.0) {
-                cuts.push_back(q / A);
-                cuts.push_back(C / q);
-            } else {
-                cuts.push_back(-B / (2.0 * A));
-            }
-        }
-    }
-
-    std::vector<f64> sorted;
-    sorted.reserve(cuts.size());
-    for (f64 t : cuts) {
-        if (t >= 0.0 && t <= 1.0) sorted.push_back(t);
-    }
-    std::sort(sorted.begin(), sorted.end());
-
-    std::vector<f64> out;
-    for (f64 t : sorted) {
-        if (std::abs(at(t)) <= kEps) out.push_back(t);
-    }
-    for (size_t i = 1; i < sorted.size(); ++i) {
-        f64 lo = sorted[i - 1];
-        f64 hi = sorted[i];
-        f64 f = at(lo);
-        if (f * at(hi) >= 0.0) continue;
-        for (int j = 0; j < 60; ++j) {
-            const f64 mid = (lo + hi) * 0.5;
-            if (mid == lo || mid == hi) break;
-            const f64 g = at(mid);
-            if (f * g <= 0.0) {
-                hi = mid;
-            } else {
-                lo = mid;
-                f = g;
-            }
-        }
-        out.push_back((lo + hi) * 0.5);
-    }
-    std::sort(out.begin(), out.end());
-    std::vector<f64> filtered;
-    filtered.reserve(out.size());
-    for (size_t i = 0; i < out.size(); ++i) {
-        if (i == 0 || (out[i] - out[i - 1]) > 1e-7) filtered.push_back(out[i]);
-    }
-    return filtered;
 }
 
 } // namespace
@@ -137,7 +44,7 @@ bool execute(const SplineCageData& input,
     if (!options.hasPlan) {
         const Projection& c = options.projection;
         const auto& line = options.line;
-        if (line.size() < 2 || line.size() > 1000 || !std::isfinite(c.cx) || !std::isfinite(c.cy) ||
+        if (line.size() < 2 || !std::isfinite(c.cx) || !std::isfinite(c.cy) ||
             !std::isfinite(c.pixels) || !(c.pixels > 0) || !std::isfinite(c.eyeZ) ||
             !std::isfinite(c.nearPlane) || !std::isfinite(c.farPlane) || c.farPlane <= c.nearPlane ||
             !std::all_of(c.frame.begin(), c.frame.end(), [](f64 a) { return std::isfinite(a); })) {
@@ -231,10 +138,10 @@ bool execute(const SplineCageData& input,
                     (cc.h[2].x - a.x * cc.h[2].w) * dy - (cc.h[2].y - a.y * cc.h[2].w) * dx,
                     (cc.h[3].x - a.x * cc.h[3].w) * dy - (cc.h[3].y - a.y * cc.h[3].w) * dx
                 };
-                for (f64 t : cubicBernsteinRoots(vals)) {
+                for (f64 t : spline_sampling::cubicBernsteinRoots(vals)) {
                     if (t <= 1e-6) t = 0.0;
                     else if (t >= 1.0 - 1e-6) t = 1.0;
-                    const Vec3d pt = evalCubic(cc.cp, t);
+                    const Vec3d pt = spline_sampling::cubicPoint(cc.cp.data(), t);
                     const Proj4 q = projectPoint(c, pt);
                     if (!std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.w) ||
                         !std::isfinite(q.depth) || std::abs(q.w) <= 1e-12) continue;
@@ -294,7 +201,7 @@ bool execute(const SplineCageData& input,
                             cc.h[2].y - p.y * cc.h[2].w,
                             cc.h[3].y - p.y * cc.h[3].w
                         };
-                        const auto ts = cubicBernsteinRoots(level);
+                        const auto ts = spline_sampling::cubicBernsteinRoots(level);
                         auto above = [&](f64 t) -> bool {
                             const f64 u = 1.0 - t;
                             return (u * u * u * level[0] + 3.0 * u * u * t * level[1] +
@@ -302,7 +209,7 @@ bool execute(const SplineCageData& input,
                         };
                         for (size_t i = 0; i < ts.size(); ++i) {
                             const f64 t = ts[i];
-                            const Proj4 q = projectPoint(c, evalCubic(cc.cp, t));
+                            const Proj4 q = projectPoint(c, spline_sampling::cubicPoint(cc.cp.data(), t));
                             if (q.depth < c.nearPlane || q.depth > c.farPlane || (q.x / q.w) <= p.x) continue;
                             const f64 prevT = (i > 0) ? ts[i - 1] : 0.0;
                             const f64 nextT = (i + 1 < ts.size()) ? ts[i + 1] : 1.0;

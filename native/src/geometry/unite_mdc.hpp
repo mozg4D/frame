@@ -2,7 +2,7 @@
 
 // Shared C++23 Hermite Dual Contouring, bounded active-set QR-QEF solver,
 // octree MDC clustering, manifold repair, and SDF relaxation preparation.
-// Compiled into both Frame.exe and wasm/frame-core.wasm (100% portable C++23).
+// Compiled into both Frame.exe and the embedded WASM core (100% portable C++23).
 // Included strictly inside namespace frame::unite_kernel in unite_kernel.cpp.
 
 namespace unite_mdc {
@@ -1450,13 +1450,6 @@ void volume_ingest_hermite(Volume* v, const U* words, U wordCount, int overflow)
     }
 }
 
-void volume_clear_hermite(Volume* v) {
-    if (!v || !v->hermite) return;
-    v->hermite->store.clear();
-    v->hermite->overflow = false;
-    v->hermite->pending.reset();
-}
-
 int volume_hermite_overflow(const Volume* v) {
     return (v && v->hermite && v->hermite->overflow) ? 1 : 0;
 }
@@ -1905,14 +1898,14 @@ int finish_hermite(Volume* v, Surface* s, const float* solved,
 int volume_begin_restore(Volume* v, int* outWorkingDims) {
     if (!v || !v->coarse || !v->working || v->step <= 1) return 0;
     if (!v->hermite) v->hermite = std::make_unique<unite_mdc::HermiteState>();
+    if (!v->coarse->packForGPU(v->hermite->restoreBasePacked) ||
+        !v->working->packForGPU(v->hermite->restoreSmoothPacked)) return 0;
     v->restoreBase = std::move(v->coarse);
     v->restoreSmooth = std::move(v->working);
     v->restoreStep = v->step;
     v->step = 1;
     v->filtered.reset();
     v->working = std::make_unique<unite_field::Grid>(v->raw.size[0], v->raw.size[1], v->raw.size[2]);
-    v->restoreBase->packForGPU(v->hermite->restoreBasePacked);
-    v->restoreSmooth->packForGPU(v->hermite->restoreSmoothPacked);
     v->hermite->restoreWorkingDims[0] = v->restoreSmooth->size[0];
     v->hermite->restoreWorkingDims[1] = v->restoreSmooth->size[1];
     v->hermite->restoreWorkingDims[2] = v->restoreSmooth->size[2];
@@ -1994,6 +1987,10 @@ U prepare_relax(Volume* v, const float* vertices, U nv, const U* indices, U ni,
     if (!v->hermite) v->hermite = std::make_unique<unite_mdc::HermiteState>();
     auto& hs = *v->hermite;
     hs.relaxFreeVertices = 0u;
+    ExpansionBudget budget{ExpansionBudget::remainingBytes()};
+    const U64 scratch = U64(ni) * sizeof(double) + U64(nv) * (4 * sizeof(double) + sizeof(float));
+    if (nv > UINT32_MAX / 3u || !budget.take(scratch) ||
+        !budget.reserve(hs.relaxClass, nv) || !budget.reserve(hs.relaxLocks, nv)) return none;
     const U nt = ni / 3u;
     std::vector<double> fn(static_cast<size_t>(nt) * 3u, 0.0);
     std::vector<double> avg(static_cast<size_t>(nv) * 3u, 0.0);
@@ -2068,7 +2065,12 @@ U prepare_relax(Volume* v, const float* vertices, U nv, const U* indices, U ni,
         return 0u;
     }
     const auto& field = (smoothing > 0.0 && v->filtered) ? *v->filtered : v->raw;
-    field.packForGPU(hs.relaxPackedField);
+    // The packed field can reuse storage released by normal classification.
+    std::vector<double>().swap(fn);
+    std::vector<double>().swap(avg);
+    std::vector<double>().swap(minDot);
+    std::vector<float>().swap(edgeMax);
+    if (!field.packForGPU(hs.relaxPackedField)) return none;
     return freeVertices;
 }
 

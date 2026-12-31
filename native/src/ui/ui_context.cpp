@@ -1,4 +1,5 @@
 #include "ui/ui_context.hpp"
+#include "gpu/win32_window.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -12,38 +13,28 @@ void UiContext::resetNodes() {
 }
 
 void UiContext::beginLayout(UiRenderer& renderer,
-                                u32 viewportWidthPx,
-                                u32 viewportHeightPx,
-                                f32 effectiveScale,
-                                f32 mouseXPx,
-                                f32 mouseYPx,
-                                bool mouseClicked,
-                                bool mouseJustPressed,
-                                bool mouseDoubleClicked,
-                                bool mouseRightClicked) {
+                            u32 viewportWidthPx,
+                            u32 viewportHeightPx,
+                            f32 effectiveScale) {
     resetNodes();
     renderer_            = &renderer;
     viewW_               = std::max(viewportWidthPx, 1u);
     viewH_               = std::max(viewportHeightPx, 1u);
     scale_               = std::clamp(effectiveScale, 0.5f, 3.0f);
-    mouseX_              = mouseXPx;
-    mouseY_              = mouseYPx;
-    mouseClicked_        = mouseClicked;
-    mousePressed_        = mouseJustPressed;
-    mouseDblClick_       = mouseDoubleClicked;
-    mouseRClick_         = mouseRightClicked;
     clickedAction_       = 0;
     pressedAction_       = 0;
     doubleClickedAction_ = 0;
     rightClickedAction_  = 0;
     hoveredAction_       = 0;
+    doubleClickedEmpty_  = false;
+    rightClickedEmpty_   = false;
     mouseOverUi_         = false;
 
     layout_.clear(scale_);
     beginBox({}, 0);
 }
 
-u32 UiContext::beginBox(const BoxStyle& style, u32 actionId) {
+u32 UiContext::beginBox(const BoxStyle& style, UiAction actionId) {
     const u32 idx = layout_.append(stack_.empty() ? kInvalidU32 : stack_.back(), style);
     auto& n = nodes_.emplace_back();
     n.style = style;
@@ -74,7 +65,7 @@ void UiContext::addText(std::string text, FontKind font, f32 fontSizeDip, u32 co
     n.textColor   = colorRgba8;
 }
 
-u32 UiContext::addButton(std::string label, u32 actionId, bool active, f32 fontSizeDip, f32 padXDip, f32 padYDip) {
+u32 UiContext::addButton(std::string label, UiAction actionId, bool active, f32 fontSizeDip, f32 padXDip, f32 padYDip) {
     // Matches index.html .attr-btn / .attr-btn.on
     BoxStyle s{};
     s.dir         = FlexDir::Row;
@@ -98,7 +89,7 @@ u32 UiContext::addButton(std::string label, u32 actionId, bool active, f32 fontS
     return id;
 }
 
-u32 UiContext::addIconButton(IconId icon, u32 actionId, bool active,
+u32 UiContext::addIconButton(IconId icon, UiAction actionId, bool active,
                                  f32 widthDip, f32 heightDip, f32 radiusDip, f32 opacity,
                                  bool showActiveBox, bool cornerTriangle) {
     // Matches index.html .tbtn / .tbtn:hover / .tbtn.on
@@ -126,10 +117,46 @@ u32 UiContext::addIconButton(IconId icon, u32 actionId, bool active,
     return id;
 }
 
-void UiContext::endLayoutAndEmit() {
-    if (nodes_.empty()) return;
+void UiContext::endLayoutAndEmit(const gpu::WindowInputState& input) {
+    const bool cancel = input.focusLost || input.keyPressed == VK_ESCAPE || input.touchPanning;
+    const bool pressed = !cancel && (input.leftJustPressed || input.leftDoubleJustPressed);
+    const bool rightPressed = !cancel && input.rightJustPressed;
+    const bool hover = input.mouseInside || pressed || rightPressed || input.leftClicked || input.leftDoubleClicked || input.rightClicked;
+    mouseX_ = hover ? input.mouseX : -1.0f;
+    mouseY_ = hover ? input.mouseY : -1.0f;
     layout_.solve(static_cast<f32>(viewW_), static_cast<f32>(viewH_));
     for (u32 i=0; i<nodes_.size(); ++i) paint(i);
+
+    if (pressed || rightPressed) {
+        // Motion and release can arrive before the next layout. Hit the
+        // original point using the same stacking and clipping as paint().
+        armed_ = pressed ? Button::Left : Button::Right;
+        armedAction_ = hoveredAction_;
+        if (input.leftJustReleased || input.rightJustReleased || input.mouseDeltaX || input.mouseDeltaY || input.dragged) {
+            armedAction_ = 0;
+            for (size_t i = nodes_.size(); i-- > 0;) {
+                const auto& n = nodes_[i];
+                if (n.style.interactive && n.actionId &&
+                    layout_.target(static_cast<u32>(i)).contains(input.pressStartX, input.pressStartY)) {
+                    armedAction_ = n.actionId;
+                    break;
+                }
+            }
+        }
+        if (pressed) pressedAction_ = armedAction_;
+    }
+    if (!cancel && armedAction_ == hoveredAction_) {
+        if (armed_ == Button::Left && input.leftJustReleased) {
+            if (input.leftDoubleClicked) {
+                doubleClickedAction_ = armedAction_;
+                doubleClickedEmpty_ = !armedAction_;
+            } else if (input.leftClicked) clickedAction_ = armedAction_;
+        } else if (armed_ == Button::Right && input.rightClicked) {
+            rightClickedAction_ = armedAction_;
+            rightClickedEmpty_ = !armedAction_;
+        }
+    }
+    if (cancel || !(armed_ == Button::Right ? input.rightDown : input.leftDown)) armed_ = Button::None;
 }
 
 bool UiContext::blocksViewportAt(f32 x, f32 y) const {
@@ -161,13 +188,7 @@ void UiContext::paint(u32 idx) {
     u32 bg = n.style.bgColor;
     if (inside && n.style.interactive) {
         if (n.style.hoverBgColor != 0) bg = n.style.hoverBgColor;
-        if (n.actionId != 0) {
-            hoveredAction_ = n.actionId;
-            if (mouseClicked_)  clickedAction_       = n.actionId;
-            if (mousePressed_)  pressedAction_       = n.actionId;
-            if (mouseDblClick_) doubleClickedAction_ = n.actionId;
-            if (mouseRClick_)   rightClickedAction_  = n.actionId;
-        }
+        if (n.actionId != 0) hoveredAction_ = n.actionId;
     }
 
     u32 effBorderCol = n.style.borderColor;

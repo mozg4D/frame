@@ -1,4 +1,5 @@
 #include "scene_store_internal.hpp"
+#include "editor/component_selection.hpp"
 #include "editor/mesh_ops_edit.hpp"
 #include "editor/selection.hpp"
 #include "geometry/patch_mask.hpp"
@@ -1072,9 +1073,7 @@ bool SceneStore::remapEntityMaterialFaceTagsBySourceFaces(EntityId id, std::span
                 if (fi <= maxNeededOldFace) oldBits[fi >> 5u] |= (1u << (fi & 31u));
             }
             editor::mesh_ops::remapFaceBitsetMask(oldBits, sourceFaces, newBits);
-            for (u32 f = 0; f < newTriCount; ++f) {
-                if ((newBits[f >> 5u] >> (f & 31u)) & 1u) remapped.push_back(f);
-            }
+            editor::comp_sel::visitMaskIndices(newBits, newTriCount, [&](u32 f) { remapped.push_back(f); });
         }
         if (remapped != tag.faceIndices || (tag.authoredFaceMaskBytes > 0u && tag.authoredFaceMaskBytes != maskByteCount)) {
             tag.faceIndices = std::move(remapped);

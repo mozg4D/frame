@@ -285,26 +285,66 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_parse_step(const uint8_t* dataPtr,
     }
     io::ParsedStepScene parsed{};
     std::string err;
-    io::StepDecodeOptions opts{};
-    opts.rejectAssemblies = true;
-    if (!io::parseStepWeb(std::span<const u8>(dataPtr, byteLen), parsed, &err, opts)) {
+    if (!io::parseStepWeb(std::span<const u8>(dataPtr, byteLen), parsed, &err)) {
         setLastError(err.empty() ? "STEP: parse failed" : err);
         return 0u;
     }
 
+    // STPO carries placed meshes. Keep prototype sharing through decoding and
+    // write transformed positions directly into the final payload.
+    const bool assembly = !parsed.instances.empty();
+    const size_t count = assembly ? parsed.instances.size() : parsed.parts.size();
+    auto partAt = [&](size_t i) -> const io::StepPart& {
+        return parsed.parts[assembly ? parsed.instances[i].part : i];
+    };
+    auto nameAt = [&](size_t i) -> std::string_view {
+        return assembly ? parsed.instances[i].name : parsed.parts[i].name;
+    };
     WireWriter w;
-    w.buf.reserve(512u + parsed.parts.size() * 256u);
+    u64 bytes = 8;
+    for (size_t i = 0; i < count; ++i) {
+        const auto& p = partAt(i);
+        bytes = (bytes + 12 + nameAt(i).size() + 3) & ~u64{3};
+        bytes += static_cast<u64>(p.vertices.size()) * sizeof(f32) + static_cast<u64>(p.indices.size()) * sizeof(u32);
+        if (bytes > UINT32_MAX || bytes > w.buf.max_size()) {
+            setLastError("STEP: result exceeds addressable storage");
+            return 0u;
+        }
+    }
+    if (bytes > ExpansionBudget::available()) {
+        setLastError("STEP: insufficient memory for placed meshes");
+        return 0u;
+    }
+    w.buf.reserve(static_cast<size_t>(bytes));
     w.writeTag("STPO");
-    w.writeU32(static_cast<uint32_t>(parsed.parts.size()));
-    for (const auto& p : parsed.parts) {
-        w.writeStr(p.name);
-        const uint32_t vc = static_cast<uint32_t>(p.vertices.size() / 3u);
-        const uint32_t tc = static_cast<uint32_t>(p.indices.size() / 3u);
-        w.writeU32(vc);
-        w.writeU32(tc);
+    w.writeU32(static_cast<u32>(count));
+    for (size_t i = 0; i < count; ++i) {
+        const auto& p = partAt(i);
+        w.writeStr(nameAt(i));
+        w.writeU32(static_cast<u32>(p.vertices.size() / 3));
+        w.writeU32(static_cast<u32>(p.indices.size() / 3));
         w.align4();
-        w.writeRaw(p.vertices.data(), static_cast<size_t>(vc) * 12u);
-        w.writeRaw(p.indices.data(), static_cast<size_t>(tc) * 12u);
+        const auto* local = assembly ? &parsed.instances[i].local : nullptr;
+        if (!local) w.writeRaw(p.vertices.data(), p.vertices.size() * sizeof(f32));
+        else {
+            for (size_t j = 0; j < p.vertices.size(); j += 3) {
+                const auto v = local->transformPoint({p.vertices[j], p.vertices[j + 1], p.vertices[j + 2]});
+                constexpr auto max = std::numeric_limits<f32>::max();
+                if (!(std::abs(v.x) <= max && std::abs(v.y) <= max && std::abs(v.z) <= max)) {
+                    setLastError("STEP: placement exceeds Float32 range");
+                    return 0u;
+                }
+                const f32 xyz[]{static_cast<f32>(v.x), static_cast<f32>(v.y), static_cast<f32>(v.z)};
+                w.writeRaw(xyz, sizeof(xyz));
+            }
+        }
+        if (local && local->determinant3x3() < 0) {
+            for (size_t j = 0; j < p.indices.size(); j += 3) {
+                w.writeU32(p.indices[j]);
+                w.writeU32(p.indices[j + 2]);
+                w.writeU32(p.indices[j + 1]);
+            }
+        } else w.writeRaw(p.indices.data(), p.indices.size() * sizeof(u32));
     }
     return storeBytesResult(std::move(w.buf));
 }
@@ -320,7 +360,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_prepare_gltf(const uint8_t* data, uint32_t
     if (!readableRange(data, len, 1u)) { setLastError("Invalid glTF input buffer"); return 0; }
     auto doc = std::make_unique<io::GltfDocument>();
     std::string error;
-    if (!doc->read({data, len}, false, &error)) { setLastError(std::move(error)); return 0; }
+    if (!doc->read({data, len}, &error)) { setLastError(std::move(error)); return 0; }
     WireWriter uris;
     for (auto uri : doc->externalUris()) uris.writeStr(uri);
     const auto h = storeBytesResult(std::move(uris.buf));
@@ -328,11 +368,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_prepare_gltf(const uint8_t* data, uint32_t
     return h;
 }
 
-static uint32_t decodeGltf(const uint8_t* dataPtr, uint32_t byteLen,
-                           const uint8_t* extPtr, uint32_t extLen, double units,
-                           uint32_t allowSkeletonOnly, std::unique_ptr<io::GltfDocument> doc) {
+FRAME_WASM_EXPORT uint32_t frame_wasm_finish_gltf(uint32_t handle, const uint8_t* extPtr,
+                                                  uint32_t extLen, double units, uint32_t allowSkeletonOnly) {
     setLastError("");
-    if (!readableRange(dataPtr, byteLen, 1u) || !readableRange(extPtr, extLen, 1u)) {
+    auto* slot = gltfDocumentSlot(handle);
+    if (!slot || !*slot) { setLastError("Invalid prepared glTF handle"); return 0; }
+    auto doc = std::move(*slot);
+    if (!readableRange(extPtr, extLen, 1u)) {
         setLastError("Invalid glTF input buffer");
         return 0u;
     }
@@ -372,10 +414,7 @@ static uint32_t decodeGltf(const uint8_t* dataPtr, uint32_t byteLen,
     opts.units = (units > 0.0) ? units : 1000.0;
     opts.allowSkeletonOnly = (allowSkeletonOnly != 0u);
     opts.borrowInputImages = true;
-    opts.strictExtensions = false;
-    opts.strictValidation = false;
-    const bool ok = doc ? doc->decode(externals, parsed, &err, opts)
-                        : io::decodeGltfWeb({dataPtr, byteLen}, externals, parsed, &err, opts);
+    const bool ok = doc->decode(externals, parsed, &err, opts);
     doc.reset();
     if (!ok) {
         setLastError(err.empty() ? "glTF decode failed" : err);
@@ -570,19 +609,6 @@ static uint32_t decodeGltf(const uint8_t* dataPtr, uint32_t byteLen,
     writeStrVec(r.ignoredFeatures);
 
     return storeBytesResult(std::move(w.buf));
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_decode_gltf(const uint8_t* data, uint32_t len,
-                                                  const uint8_t* ext, uint32_t extLen,
-                                                  double units, uint32_t allowSkeletonOnly) {
-    return decodeGltf(data, len, ext, extLen, units, allowSkeletonOnly, {});
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_finish_gltf(uint32_t h, const uint8_t* ext,
-                                                  uint32_t extLen, double units, uint32_t allowSkeletonOnly) {
-    auto* doc = gltfDocumentSlot(h);
-    if (!doc || !*doc) { setLastError("Invalid prepared glTF handle"); return 0; }
-    return decodeGltf(nullptr, 0, ext, extLen, units, allowSkeletonOnly, std::move(*doc));
 }
 
 } // namespace frame::wasm_abi

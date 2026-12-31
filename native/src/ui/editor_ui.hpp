@@ -29,6 +29,7 @@
 #include <functional>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -39,88 +40,52 @@ enum class EditorHostEvent : u32 {
     None = 0,
     NewScene,
     OpenScene,
-    MergeScene,
     SaveHash,
     SaveHashAs,
     SaveIncremental,
     ExportScene,
     ExportStl,
     ExportGlb,
-    ExportObj,
     ExportPly,
     ExportVtk,
     Export3mf,
-    ExportSvg,
-    ExportDxf,
-    ExportStep,
-    ExportGltf,
     ExportHtml,
     ExportExe,
     OpenRecentFile,
     ShareScene,
-    Undo,
-    Redo,
     CreateCube,
     CreateSphere,
     CreateCylinder,
     CreateTube,
     CreateCapsule,
-    CreateCone,
-    CreateTorus,
-    CreatePlane,
     CreateSplinePatch,
     CreatePolyhedron,
     CreatePulley,
-    CreateFileInstance,
     ToggleIsolate,
     ToggleSplineDraw,
     ToggleSplineLineCut,
-    ConvertToSplinePatch,
     QuadPatchAttachToggle,
-    ApplyQuadPatchAtViewport,
     LoadMaterialMap,
     ApplyLibraryTexture,
     AssignMaterialAtViewport,
     AssignTextureAtViewport,
-    ApplyCurvatureAtViewport,
     LoadEnvironmentHdri,
-    CycleEnvironmentMode,
     LinkExternalInstanceFile,
     ReloadExternalInstances,
     ApplyMeshCreaseAngle,
     ApplySoftSelRadius,
-    UvMeshEdited,
     ClearEntityUvTag,
     ApplyComponentCoordDelta,
-    SetModeSolid,
-    SetModeWire,
-    SetModeSolidIsoparms,
-    SetModeWireframeOnly,
-    SetModeIsoparmsOnly,
-    SetModeMeshlets,
-    SetModeMotion,
-    SetModeCurvature,
-    SetModeRender,
-    SetModeRenderWire,
-    SetModeRenderIsoparms,
-    SetModeOff,
     CycleSurfaceMode,
     CycleLinesMode,
-    CycleDlssMode,
-    ToggleReflex,
     ToggleCoordSpace,
     TogglePivotEdit,
     ToggleQuantize,
     ToggleSnap,
-    ToggleMarqueeMode,
-    ToggleQuadView,
-    CycleActiveViewKind,
     SetEditModeObject,
     SetEditModeVertex,
     SetEditModeEdge,
     SetEditModePolygon,
-    ComponentExtrude,
-    ComponentDelete,
     MeshCloseHole,
     MeshBridge,
     MeshSelectLoop,
@@ -129,25 +94,12 @@ enum class EditorHostEvent : u32 {
     ToggleSoftSelection,
     ToggleMeshLineCut,
     ToggleMeshLineCutVisibleOnly,
-    MeshAssignFaceMaterial,
     SelectMaterialMaskPolygons,
     ConnectOrMakeEditable,
-    ToggleHiZ,
-    ToggleAutoLod,
-    Populate10k,
-    Populate100k,
-    Populate500k,
-    UiScaleDown,
-    UiScaleUp,
-    ToggleDetachedView,
     OpenDetachedPane,
-    ToggleVsync,
-    FrameSelected,
-    DeleteSelected,
     GroupSelected,
     UngroupSelected,
     SelectChildren,
-    DuplicateSelected,
     CreateInstance,
     CreateSymmetry,
     CreateCloner,
@@ -175,43 +127,24 @@ enum class EditorHostEvent : u32 {
     CreateSweep,
     CreateBoolean,
     SplineToggleSmooth,
-    SplineSubdivideSeg,
-    SplineExtrudeSeg,
-    SplineDeleteSel,
     SplineOutline,
     SplineBevel,
     SplineToggleBorder,
     SplineEqualHandles,
     SplineHardHandles,
-    MeshRetopoQem,
-    MeshIsotropicRemesh,
-    MeshSubdivide,
-    MeshTaubinSmooth,
-    MeshSlicePlane,
     MorphAddTag,
     MorphCapturePose,
     MorphUpdateActivePose,
     PhysicsPinSelectedVerts,
     PhysicsUnpinSelectedVerts,
-    PhysicsBindCollider,
     CurvatureAttachToggle,
-    CameraToggleLookThrough,
     CameraExportViewPng,
     CameraCancelExport,
     CameraRenderPng,
     CameraRenderVideo,
-    LoadMaterialTexture,
-    ImportCustomTexture,
-    UvSmartUnwrap,
-    UvProjectBox,
-    UvProjectPlanar,
-    UvProjectCylindrical,
-    UvProjectSpherical,
-    UvExportTemplatePng,
     UvProjectionEdited,
     AnimSetKey,
     AnimDeleteKey,
-    AnimRemoveTracks,
     AnimTogglePlay,
     AnimToggleLoop,
     AnimPrevKey,
@@ -219,8 +152,6 @@ enum class EditorHostEvent : u32 {
     DetachDoc,
     DetachUvViewer,
     DetachSceneControl,
-    DetachHelp,
-    ToggleUvWindow,
     ToggleUvProjectionMode,
     DropOpenFiles,
     DropMergeFiles,
@@ -231,7 +162,6 @@ enum class StandaloneToolKind : u8 {
     Doc          = 0,
     UvEditor     = 1,
     SceneControl = 2,
-    Help         = 3,
 };
 
 struct ViewportPaneOverlay {
@@ -383,23 +313,23 @@ public:
                                      const editor::GizmoDrawList* boundsFlashOverlay = nullptr,
                                      const MultiPaneOverlays* multiPane = nullptr);
 
-    // Renders a popped-out Doc / UV Editor / Scene Control / Help panel inside its own independent Win32 OS window!
-    EditorHostEvent renderStandaloneToolWindow(StandaloneToolKind kind,
-                                               UiRenderer& uiRenderer,
-                                               UiContext& uiTree,
-                                               const gpu::WindowInputState& input,
-                                               u32 viewW,
-                                               u32 viewH,
-                                               f32 uiScale,
-                                               SceneStore& scene,
-                                               editor::CommandBus& bus,
-                                               render::MaterialSystem& matSys,
-                                               const render::CullStats& cullStats,
-                                               const gpu::GpuProfiler& profiler,
-                                               const std::string& adapterName,
-                                               const EditorUiState& state,
-                                               std::span<CanonicalMesh> meshes = {},
-                                               const mesh_edit::ComponentSelection* compSel = nullptr);
+    // Detached windows share the main renderer and scene.
+    void renderStandaloneToolWindow(StandaloneToolKind kind,
+                                    UiRenderer& uiRenderer,
+                                    UiContext& uiTree,
+                                    const gpu::WindowInputState& input,
+                                    u32 viewW,
+                                    u32 viewH,
+                                    f32 uiScale,
+                                    SceneStore& scene,
+                                    editor::CommandBus& bus,
+                                    render::MaterialSystem& matSys,
+                                    const render::CullStats& cullStats,
+                                    const gpu::GpuProfiler& profiler,
+                                    const std::string& adapterName,
+                                    const EditorUiState& state,
+                                    std::span<CanonicalMesh> meshes = {},
+                                    const mesh_edit::ComponentSelection* compSel = nullptr);
 
     // Cancels any active UI drag/scrub/resize/menu on focus loss (WM_KILLFOCUS / WM_CAPTURECHANGED)
     void cancelActiveInteractions(SceneStore& scene,
@@ -459,7 +389,7 @@ public:
         return editFieldId_ != 0 || (editingDoc_ && (showDoc_ || standaloneDocOpen_)) || textEditMode_ != TextEditMode::None;
     }
     bool hasDocumentGesture() const {
-        return isScrubbing() || browserDragEntity_.isValid() ||
+        return isScrubbing() || !treePaintWrites_.empty() || browserDragEntity_.isValid() ||
                (editFieldId_ >= kPosX && editFieldId_ <= kSclZ);
     }
     bool isScrubbing() const { return scrubFieldId_ != 0 || enumScrubAct_ != 0u || hslBarDragging_ >= 0; }
@@ -467,11 +397,11 @@ public:
         return scrubFieldId_ != 0 || pendingNumScrubField_ != 0 || enumScrubAct_ != 0u ||
                hslBarDragging_ >= 0 || treeResizing_ || curvesResizing_ || curvesDragKind_ != 0u ||
                curvesMarqueeActive_ ||
-               treePainting_ || timelineDragging_ || browserDragging_ || browserDragEntity_.isValid() ||
+               !treePaintWrites_.empty() || timelineDragging_ || browserDragging_ || browserDragEntity_.isValid() ||
                browserMarqueeActive_ || matMarqueeActive_ ||
                browserMatTagDragging_ || browserMatTagDragSrc_.isValid() || browserPanning_ ||
                assetDragging_ || assetDragKind_ != DragAssetKind::None ||
-               uvDraggingIsland_ || panelPanning_ ||
+               panelPanning_ ||
                editFieldId_ != 0 || (editingDoc_ && (showDoc_ || standaloneDocOpen_)) || textEditMode_ != TextEditMode::None;
     }
     bool isHoveringBrowser(f32 mouseX, f32 mouseY) const {
@@ -494,7 +424,7 @@ public:
     bool capturesMouse() const {
         return scrubFieldId_ != 0 || pendingNumScrubField_ != 0 ||
                enumScrubAct_ != 0u || hslBarDragging_ >= 0 ||
-               treeResizing_ || curvesResizing_ || curvesDragKind_ != 0 || treePainting_ ||
+               treeResizing_ || curvesResizing_ || curvesDragKind_ != 0 || !treePaintWrites_.empty() ||
                timelineDragging_ || panelPanning_ || browserPanning_ ||
                browserDragging_ || browserMatTagDragging_ || browserMarqueeActive_ || matMarqueeActive_ || assetDragging_ || menuOpen_ ||
                showSceneControl_ || showHelp_ || showDoc_;
@@ -630,8 +560,6 @@ public:
         return true;
     }
     f32         panelScrollDip() const { return panelScrollDip_; }
-    u32         lastUvEditedMeshIndex() const { return lastUvEditedMeshIdx_; }
-    bool        takeUvBeforeSnapshot(CanonicalMesh& outBefore);
 
     const std::filesystem::path& pendingTexturePath() const { return pendingTexturePath_; }
     const std::filesystem::path& pendingRecentFilePath() const { return pendingRecentFile_; }
@@ -690,12 +618,10 @@ public:
         kClnSplineStep = 128,
         kClnSplineOffset = 129,
         kClnCount      = 130,
-        kMorphWeightBase = 200, // 200..711 -> Morph pose weights 0..511
+        kMorphWeightBase = 200, // Last field family, indexed by pose
     };
-    static constexpr u32 kMaxMorphPoseFields = 512u;
-    static constexpr u32 kMaxNumericFieldId  = kMorphWeightBase + kMaxMorphPoseFields;
     static bool isMorphWeightField(u32 fid) {
-        return fid == kMorphWeight || (fid >= kMorphWeightBase && fid < kMorphWeightBase + kMaxMorphPoseFields);
+        return fid == kMorphWeight || fid >= kMorphWeightBase;
     }
 
     static bool isMaterialField(u32 fid) { return fid >= kMatHue && fid <= kMatSssRad; }
@@ -743,8 +669,6 @@ private:
         None = 0,
         Material,
         Texture,
-        Curvature,
-        QuadPatch,
     };
 
     void ensureTreeCache(SceneStore& scene, bool reveal = false);
@@ -844,7 +768,6 @@ private:
     f32  curvesResizeStartY_      = 0.0f;
     f32  curvesResizeStartH_      = 180.0f;
     f32  curvesResizeStartPref_   = -1.0f;
-    u32  curvesChannelMask_       = 0x7u; // legacy fallback mirror
     std::vector<CurveChannelDesc> curvesChannels_;
 
     // Scroll offsets & MMB drag-panning for #obScroll and #panels
@@ -856,12 +779,15 @@ private:
     bool panelPanning_         = false;
     f32  panelPanStartY_       = 0.0f;
     f32  panelPanStartScroll_  = 0.0f;
-    bool browserPanning_       = false;
-    f32  browserPanStartY_     = 0.0f;
-    f64  browserPanStartScroll_ = 0.0;
-    f32  lastPanelMaxScrollDip_   = 0.0f;
-    f32  lastMatListMaxScrollDip_ = 4000.0f;
-    f32  lastTexGridMaxScrollDip_ = 4000.0f;
+    bool browserPanning_ = false;
+    EntityId browserPanTags_ = EntityId::invalid();
+    std::unordered_map<u32, f32> tagOffsets_;
+    f32 browserPanStartPx_ = 0.0f;
+    f64 browserPanStartScroll_ = 0.0;
+    f64 controlScrollDip_ = 0.0;
+    f32 lastPanelMaxScrollDip_ = 0.0f;
+    f32 lastMatListMaxScrollDip_ = 0.0f;
+    f32 lastTexGridMaxScrollDip_ = 0.0f;
     EntityId lastAttrPanelEntity_ = EntityId::invalid();
 
     // Tree cache & Fold-All state
@@ -873,15 +799,13 @@ private:
     std::vector<editor::BrowserRow> treeRows_;
 
     // Tree Show/Enable drag-painting state (one batch on release, Escape discards pending writes)
-    bool treePainting_       = false;
-    bool treePaintIsEnable_  = false;
-    bool treePaintVal_       = true;
+    bool treePaintIsEnable_ = false;
     std::unordered_set<u32> treePaintSeen_;
     std::vector<std::pair<EntityId, bool>> treePaintWrites_;
-    f32  lastVisColX0_       = 0.0f;
-    f32  lastVisColX1_       = 0.0f;
-    f32  lastEnColX0_        = 0.0f;
-    f32  lastEnColX1_        = 0.0f;
+    void clearTreePaint() {
+        treePaintSeen_.clear();
+        treePaintWrites_.clear();
+    }
 
     // Objects Browser drag-and-drop reparenting / reference-drop / material-tag-drag state
     bool     browserDragging_    = false;
@@ -1069,22 +993,10 @@ private:
     std::vector<std::filesystem::path> recentFiles_;
     u32                                pendingDetachedPaneIdx_ = 0;
 
-    // Interactive UV Editor state (Pan/Zoom/Fit + Island Move/Rotate/Scale + Cubic Box projection!)
+    // UV inspection window
     Vec2f            uvPan_{0.0f, 0.0f};
     f32              uvZoom_            = 1.0f;
-    u32              uvSelectedIsland_  = kInvalidU32;
-    u32              uvSelectedMeshIdx_ = kInvalidU32;
     bool             uvPanning_         = false;
-    bool             uvDraggingIsland_  = false;
-    u8               uvDragOp_          = 0u; // 0=Move, 1=Rotate (Shift), 2=Scale (Ctrl)
-    Vec2f            uvDragStartUv_{};
-    Vec2f            uvDragCentroidUv_{};
-    std::vector<u32> uvDragVerts_;
-    std::vector<Vec2f> uvDragBeforeUvs_;
-    CanonicalMesh    uvBeforeMeshSnapshot_{};
-    bool             hasUvBeforeSnapshot_ = false;
-    u32              lastUvEditedMeshIdx_ = kInvalidU32;
-    Vec4f            lastUvCanvasRect_{};
 
     // Timeline / Curve Editor dragging & interactive keyframe/tangent/marquee/2D/3D view state
     bool                        timelineDragging_     = false;
@@ -1124,7 +1036,6 @@ private:
     f32                         curvesZoomStart2d_    = 1.0f;
     Vec2f                       curvesPanStart3d_{0.0f, 0.0f};
     f32                         curvesZoomStart3d_    = 3.1f;
-    f64                         curvesDragOppLen_     = 0.0;
     std::vector<std::pair<i32, i32>> curvesMultiSel_; // (trackIdx, keyIdx)
     f64                         curvesDragStartFrame_ = 0.0;
     f64                         curvesDragStartVal_   = 0.0;
@@ -1216,7 +1127,6 @@ private:
     bool                        enumScrubMutated_        = false;
     EntityId                    enumScrubEntity_         = EntityId::invalid();
     std::vector<SceneStore::AttributeEdit> enumScrubBeforeAttr_;
-    MaterialRecord              enumScrubBeforeMat_{};
     bool                        suppressNextEnumClick_   = false;
     editor::PluginHost* pluginHost_   = nullptr;
     bool           browserDropValid_        = false;

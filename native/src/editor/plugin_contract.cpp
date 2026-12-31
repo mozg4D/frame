@@ -1,4 +1,5 @@
 #include "editor/plugin_contract.hpp"
+#include "core/expansion_budget.hpp"
 
 #include "core/pure_math.hpp"
 #include "editor/fields_contract.hpp"
@@ -1043,9 +1044,9 @@ PluginStatus planPluginTagSet(const FV& tagDeclFv,
                               std::optional<std::string_view> uidHex32,
                               const FV* changesFv,
                               std::span<const ExistingTagSummary> existingTags,
-                              std::vector<TagTargetPlan>& outPlan,
+                              TagSetPlan& outPlan,
                               std::string& outError) {
-    outPlan.clear();
+    outPlan = {};
     outError.clear();
     if (targetCount == 0u || tagDeclFv.kind != K::Object || !isValidTagKind(kind)) {
         outError = "Invalid plugin tag targets";
@@ -1065,83 +1066,66 @@ PluginStatus planPluginTagSet(const FV& tagDeclFv,
         outError = "Adding another tag instance requires a multiple-instance tag";
         return PluginStatus::InvalidTagParams;
     }
-    FV emptyObj{};
-    emptyObj.kind = K::Object;
-    if (changesFv && changesFv->kind != K::Undefined) {
-        FV checkOut{};
-        const auto st = validatePluginTagParams(tagDeclFv, *changesFv, false, checkOut, outError);
+    const FV emptyObj = FV::makeObject();
+    const bool changes = changesFv && changesFv->kind != K::Undefined;
+    if (enabled) {
+        const auto st = validatePluginTagParams(tagDeclFv, changes ? *changesFv : emptyObj, false, outPlan.common, outError);
         if (st != PluginStatus::Ok) return st;
     }
 
-    // Index existing tags matching `kind` by targetIndex in O(N + M)
-    std::vector<u32> bucketHead(targetCount, kInvalidU32);
-    std::vector<u32> bucketTail(targetCount, kInvalidU32);
-    std::vector<u32> nextSame(existingTags.size(), kInvalidU32);
-    for (u32 ei = 0u; ei < existingTags.size(); ++ei) {
-        const auto& ex = existingTags[ei];
-        if (ex.kind != kind || ex.targetIndex >= targetCount) continue;
-        if (bucketHead[ex.targetIndex] == kInvalidU32) {
-            bucketHead[ex.targetIndex] = bucketTail[ex.targetIndex] = ei;
-        } else {
-            nextSame[bucketTail[ex.targetIndex]] = ei;
-            bucketTail[ex.targetIndex] = ei;
+    ExpansionBudget memory{ExpansionBudget::remainingBytes()};
+    const auto insufficient = [&] {
+        outError = "Insufficient storage for plugin tag targets";
+        return PluginStatus::InvalidTagParams;
+    };
+    if (existingTags.size() > UINT32_MAX || !memory.reserve(outPlan.targets, targetCount)) return insufficient();
+    outPlan.targets.resize(targetCount);
+
+    // Only the first matching kind and optional UID contributes to a target.
+    if (!add) {
+        for (u32 ei = 0; ei < existingTags.size(); ++ei) {
+            const auto& ex = existingTags[ei];
+            if (ex.kind != kind || ex.targetIndex >= targetCount || (uidHex32 && ex.uid != *uidHex32)) continue;
+            auto& step = outPlan.targets[ex.targetIndex];
+            if (step.matchedTag == kInvalidU32) step.matchedTag = ei;
         }
     }
-
-    auto findMatched = [&](u32 ti) -> u32 {
-        for (u32 ei = bucketHead[ti]; ei != kInvalidU32; ei = nextSame[ei]) {
-            if (!uidHex32 || existingTags[ei].uid == *uidHex32) return ei;
+    for (auto& step : outPlan.targets) {
+        if (!enabled) {
+            if (step.matchedTag != kInvalidU32) step.action = TagPlanAction::Remove;
+            continue;
         }
-        return kInvalidU32;
-    };
-
-    outPlan.reserve(targetCount);
-    for (u32 ti = 0u; ti < targetCount; ++ti) {
-        TagTargetPlan row{};
-        row.targetIndex = ti;
-        if (enabled) {
-            if (add) {
-                const auto st = validatePluginTagParams(tagDeclFv, changesFv ? *changesFv : emptyObj, false, row.normalizedParams, outError);
-                if (st != PluginStatus::Ok) return st;
-                row.action = TagPlanAction::Add;
-                outPlan.push_back(std::move(row));
-                continue;
-            }
-            const u32 matched = findMatched(ti);
-            if (uidHex32 && matched == kInvalidU32) {
+        if (step.matchedTag == kInvalidU32) {
+            if (uidHex32) {
                 outError = "Plugin tag not found";
                 return PluginStatus::TagNotFound;
             }
-            FV merged{};
-            merged.kind = K::Object;
-            if (matched != kInvalidU32 && existingTags[matched].params && existingTags[matched].params->kind == K::Object) {
-                merged = *existingTags[matched].params;
-            }
-            if (changesFv && changesFv->kind == K::Object) {
-                for (const auto& [ck, cv] : changesFv->objectVal) {
-                    setOrReplaceKey(merged, ck, cv);
-                }
-            }
-            const auto st = validatePluginTagParams(tagDeclFv, merged, false, row.normalizedParams, outError);
-            if (st != PluginStatus::Ok) return st;
-            if (matched == kInvalidU32) {
-                row.action = TagPlanAction::Add;
-            } else {
-                row.matchedTag = matched;
-                const FV& prev = existingTags[matched].params ? *existingTags[matched].params : emptyObj;
-                row.action = author::sameFrameValue(prev, row.normalizedParams) ? TagPlanAction::Noop : TagPlanAction::Update;
-            }
-            outPlan.push_back(std::move(row));
-        } else {
-            const u32 matched = findMatched(ti);
-            if (matched != kInvalidU32) {
-                row.action = TagPlanAction::Remove;
-                row.matchedTag = matched;
-            } else {
-                row.action = TagPlanAction::Noop;
-            }
-            outPlan.push_back(std::move(row));
+            step.action = TagPlanAction::Add;
+            continue;
         }
+        const FV* params = existingTags[step.matchedTag].params;
+        const FV& prev = params ? *params : emptyObj;
+        if (prev.kind == K::Object && !prev.objectVal.empty()) {
+            FV merged;
+            if (changes) {
+                merged = prev;
+                for (const auto& [key, value] : changesFv->objectVal) setOrReplaceKey(merged, key, value);
+            }
+            FV normalized;
+            const auto st = validatePluginTagParams(tagDeclFv, changes ? merged : prev, false, normalized, outError);
+            if (st != PluginStatus::Ok) return st;
+            const auto index = outPlan.overrides.size();
+            if (!memory.grow(outPlan.overrides, u64(index) + 1) ||
+                !memory.take(u64(normalized.objectVal.capacity()) * sizeof(normalized.objectVal.front())))
+                return insufficient();
+            for (const auto& [key, value] : normalized.objectVal) {
+                if (key.capacity() > std::string{}.capacity() && !memory.take(key.capacity() + 1u)) return insufficient();
+                if (value.strVal.capacity() > std::string{}.capacity() && !memory.take(value.strVal.capacity() + 1u)) return insufficient();
+            }
+            step.parameters = static_cast<u32>(index);
+            outPlan.overrides.push_back(std::move(normalized));
+        }
+        step.action = author::sameFrameValue(prev, outPlan.params(step)) ? TagPlanAction::Noop : TagPlanAction::Update;
     }
     return PluginStatus::Ok;
 }

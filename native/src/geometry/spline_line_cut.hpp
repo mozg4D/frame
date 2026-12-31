@@ -26,6 +26,23 @@ struct Projection {
     f64  farPlane  = 100.0;
 };
 
+struct Proj4 {
+    f64 x = 0.0;
+    f64 y = 0.0;
+    f64 w = 1.0;
+    f64 depth = 0.0;
+};
+
+inline Proj4 projectPoint(const Projection& c, const Vec3d& p) {
+    const auto& m = c.frame;
+    const f64 x = p.x, y = p.y, z = p.z;
+    const f64 depth = c.eyeZ - (m[2] * x + m[6] * y + m[10] * z + m[14]);
+    const f64 w = c.ortho ? 1.0 : depth;
+    const f64 hx = c.cx * w + (m[0] * x + m[4] * y + m[8] * z + m[12]) * c.pixels;
+    const f64 hy = c.cy * w - (m[1] * x + m[5] * y + m[9] * z + m[13]) * c.pixels;
+    return {hx, hy, w, depth};
+}
+
 struct Hit {
     std::string segmentId;
     f64         t = 0.0;

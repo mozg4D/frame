@@ -1,4 +1,4 @@
-// Run against a rebuilt wasm/frame-core.wasm. Optional --baseline=<git-sha>
+// Run against the embedded WASM core. Optional --baseline=<git-sha>
 // compares the original JS solver on the same tracks. For a prior WASM
 // implementation, also supply --baseline-wasm=<matching frame-core.wasm>.
 // --hosts --binary=<exe> opens isolated hardware PWA and EXE sequentially.
@@ -124,7 +124,7 @@ export function checkCurvesMath(core,baselineHtml,baselineCore=core) {
 function valueFit(html,core) {
   const names=['frameHasAxis','frameSortedFrames','frameCurveValueBounds'];
   if (html.includes('function frameBezierNumber('))
-    names.push('frameKeyNumbers','frameCubicNumber','frameBezierNumber','frameSegmentControl');
+    names.push('frameKeyNumbers','frameBezierNumber','frameSegmentControl');
   const code=names.map(name=>extractFunction(html,name)).join('\n');
   return new Function('globalThis',code+'\nreturn frameCurveValueBounds;')({frameWasm:core});
 }

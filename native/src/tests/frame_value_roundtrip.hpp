@@ -34,6 +34,29 @@ void frameValueRoundTrip(Check check) {
     nested.arrayVal.assign(256, row);
     nested.arrayVal.back().objectVal.emplace_back("other", FrameValue{});
     check(roundTrip(nested), "G11-01 nested keys and repeated values");
+    {
+        auto source = FrameValue::makeArray();
+        auto document = FrameValue::makeObject();
+        document.objectVal.emplace_back("key", FrameValue::makeString("label"));
+        document.objectVal.emplace_back("rows", FrameValue::makeArray());
+        for (int i = 0; i < 96; ++i) {
+            auto record = FrameValue::makeObject();
+            if (i % 3) record.objectVal.emplace_back("label", FrameValue::makeString(
+                i % 2 ? std::string("\xed\xa0\x80") : std::string(40, 'x') + std::to_string(i)));
+            if (i % 4) record.objectVal.emplace_back("key", FrameValue::makeString(i % 2 ? "label" : ""));
+            if (i % 5) record.objectVal.emplace_back("params", FrameValue::makeObject());
+            record.objectVal.emplace_back("value", i % 2 ? FrameValue::makeInt(0) : FrameValue::makeNumber(-0.0));
+            source.arrayVal.push_back(std::move(record));
+        }
+        auto materialized = document;
+        materialized.objectVal.back().second = source;
+        const hash::FrameValueRows borrowed{document.findKey("rows"), source.arrayVal.size(),
+            [&](size_t i, FrameValue& slot) { slot = source.arrayVal[i]; }};
+        std::vector<u8> complete, projected;
+        check(hash::encodeFrameValue(materialized, complete) && hash::encodeFrameValueRows(document, borrowed, projected) &&
+              projected == complete && document.findKey("rows")->arrayVal.empty(),
+              "Projected FrameValue rows preserve order, aliases, empty and absent fields and exact wire tags");
+    }
     std::vector<u8> corrupt;
     FrameValue invalid;
     nested.arrayVal.back().objectVal.emplace_back("label", FrameValue{});

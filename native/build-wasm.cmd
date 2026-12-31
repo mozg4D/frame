@@ -36,7 +36,7 @@ if /I "%~2"=="--deploy" set "MAP_FLAG=-DCMAKE_EXE_LINKER_FLAGS_RELEASE=--emit-sy
   -DCMAKE_BUILD_TYPE=Release ^
   -DFRAME_WASM_OPT_LEVEL=%OPT_LEVEL% %MAP_FLAG% || exit /b 1
 
-"%CMAKE%" --build "%BDIR%" --parallel || exit /b 1
+"%CMAKE%" --build "%BDIR%" || exit /b 1
 echo [OK] WASM build succeeded (%PROFILE% / -%OPT_LEVEL%): %BDIR%
 
 if /I "%~2"=="--deploy" (

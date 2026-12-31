@@ -143,9 +143,20 @@ struct PhysicsMassSummary {
     u32 vertexCount     = 0u;
     u32 dynamicVertices = 0u;
     u32 pinnedVertices  = 0u;
+
+    f64 addMass(f64 mass) noexcept {
+        ++vertexCount;
+        if (mass > 0.0) {
+            ++dynamicVertices;
+            return 1.0 / mass;
+        }
+        ++pinnedVertices;
+        return 0.0;
+    }
 };
 
-PhysicsMassSummary summarizePhysicsCounts(const std::optional<PhysicsConfigMm>& cfg,
-                                          std::span<const std::string_view> cageVertIds) noexcept;
+PhysicsMassSummary summarizePhysicsCounts(const PhysicsConfigMm& cfg,
+                                          std::span<const std::string_view> cageVertIds,
+                                          std::vector<f64>* inverse = nullptr);
 
 } // namespace frame::editor::physics_edit

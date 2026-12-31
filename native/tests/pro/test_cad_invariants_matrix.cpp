@@ -8,7 +8,7 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "editor/command_bus.hpp"
-#include "geometry/cad_generators.hpp"
+#include "geometry/frame_parametric.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/mesh_boolean.hpp"
 #include "geometry/mesh_edit.hpp"
@@ -16,6 +16,7 @@
 #include "geometry/primitives.hpp"
 #include "geometry/retopology.hpp"
 #include "geometry/spline_edit.hpp"
+#include "geometry/spline_line_cut.hpp"
 #include "geometry/spline_patch.hpp"
 #include "scene/scene_store.hpp"
 #include "scene/viewport_camera.hpp"
@@ -145,7 +146,9 @@ std::vector<u8> meshBytes(const CanonicalMesh& m) {
     ExactBytes b;
     b.put(m.name); b.put(m.positions); b.put(m.normals); b.put(m.uvs); b.put(m.indices);
     b.put(m.vertexEdgeFlags); b.put(m.vertexSoftWeights); b.put(m.triEdgeFlags);
-    b.put(m.triCurvatureMask); b.put(m.triCellIds); b.put(m.triMaterialIds); b.put(m.materialPalette);
+    b.put(m.triCurvatureMask); b.put(m.triCellIds); b.put(m.triMaterialIds.wide());
+    m.triMaterialIds.visit([&](const auto& slots){ b.put(slots); });
+    b.put(m.materialPalette);
     b.put(m.hasAuthoredUv); b.put(m.hasCustomUvProjection); b.put(m.uvProjectionMatrix); b.put(m.creaseAngleDeg);
     b.put(m.bounds.min); b.put(m.bounds.max); b.put(m.sphere);
     return std::move(b.data);
@@ -186,8 +189,9 @@ bool checkMesh(CaseContext& t, const CanonicalMesh& m, const std::string& label)
     faceChannel(m.triCellIds.size(), "cells"); faceChannel(m.triMaterialIds.size(), "materials");
     t.check(std::all_of(m.vertexSoftWeights.begin(), m.vertexSoftWeights.end(), [](float x) { return std::isfinite(x) && x >= 0 && x <= 1; }),
             "mesh.soft_weights.valid", label);
-    t.check(std::all_of(m.triMaterialIds.begin(), m.triMaterialIds.end(), [&](u16 i) { return i <= m.materialPalette.size(); }),
-            "mesh.material_palette.references", label);
+    t.check(m.triMaterialIds.visit([&](const auto& slots){
+        return std::all_of(slots.begin(),slots.end(),[&](u32 i){ return i<=m.materialPalette.size(); });
+    }),"mesh.material_palette.references",label);
     if (!safe) return false; // Never pass invalid indices/non-finite points to production topology code.
 
     const auto topo = mesh_edit::LogicalMeshTopology::build(m);
@@ -1181,7 +1185,14 @@ SplineCageData fixture(int variant,double scale) {
     switch(variant) {
     case 0:case 1:cage=spline_edit::makeSquareSpline(2.0*scale,1.5*scale,0,2);break;
     case 2:case 3:cage=spline_edit::makeCircleSpline(scale,2);break;
-    case 4:cage=spline_edit::makeNGonSpline(scale,5,2);break;
+    case 4:{
+        parametric::ParamSplineDesc pentagon;
+        pentagon.shape=SplineShapeType::Polyhedron;
+        pentagon.diameter=2*scale;
+        pentagon.faces=5;
+        if(!parametric::generateParamSpline(pentagon,cage))return {};
+        break;
+    }
     case 5:cage=makeTestCurvedCubeCage(static_cast<float>(scale),0.18f);break;
     case 6:cage=spline_edit::makeSplineWithHole(1.2*scale,0.45*scale,2);break;
     default:cage=spline_edit::makeArcSpline(scale,0,220,2);break;
@@ -1212,6 +1223,27 @@ void runSplineCase(CaseContext& t,int localIndex) {
     const int variant=localIndex%8;
     const double scale=0.7+0.07*(localIndex/8);
     SplineCageData cage=fixture(variant,scale);
+    auto lineCut=[&](Vec3d a,Vec3d b,Vec3d view,u32 only=kInvalidU32){
+        spline_line_cut::Options options;
+        options.unitsPerMm=0.001;
+        options.projection.eyeZ=32;
+        options.projection.pixels=1000;
+        if(view.y!=0) options.projection.frame=std::to_array(Mat4d::rotationX(kPiD/2).m);
+        for(auto p:{a,b}) {
+            const auto projected=spline_line_cut::projectPoint(options.projection,p);
+            options.line.push_back({projected.x,projected.y});
+        }
+        if(only!=kInvalidU32){
+            options.hasSegmentsFilter=true;
+            options.segments={cage.segments.at(only).id};
+        }
+        spline_line_cut::Result cut;
+        std::string error;
+        const bool ok=spline_line_cut::execute(cage,std::move(options),cut,&error);
+        t.require(ok,"spline.line_cut_execute",error);
+        if(cut.changed)cage=std::move(cut.data);
+        return static_cast<u32>(cut.vertices.size());
+    };
     const unsigned operations=20+static_cast<unsigned>(localIndex%6);
     std::string pendingDelete;
     Curve pendingCurve{};bool hasPendingCurve=false;
@@ -1230,7 +1262,7 @@ void runSplineCase(CaseContext& t,int localIndex) {
             const double y=0.113*scale;
             t.step("spline.lineCut unrestricted A=(-3s,0.113s,0) B=(3s,0.113s,0) view=(0,0,1) s="+
                    number(scale)+" oldCells="+std::to_string(oldCells.size()));
-            const u32 hits=spline_edit::splineLineCut(cage,{-3*scale,y,0},{3*scale,y,0},{0,0,1});
+            const u32 hits=lineCut({-3*scale,y,0},{3*scale,y,0},{0,0,1});
             t.hit("spline.lineCut",hits>0);
             t.check(hits==(variant==6?4u:2u),"spline.seed_cut_intersection_count","hits="+std::to_string(hits));
             const auto after=resolveSplineCells(cage);
@@ -1330,9 +1362,19 @@ void runSplineCase(CaseContext& t,int localIndex) {
             t.step("spline.lineCut restricted segment="+std::to_string(si)+" through t=0.413 view=("+
                    number(view.x)+","+number(view.y)+","+number(view.z)+")");
             const size_t before=cage.vertices.size();
-            const u32 hits=spline_edit::splineLineCut(cage,mid-cut,mid+cut,view,std::array<u32,1>{si});
+            const u32 hits=lineCut(mid-cut,mid+cut,view,si);
             t.hit("spline.lineCut",hits>0);
-            t.check(hits==1,"spline.restricted_cut_intersection_count","hits="+std::to_string(hits));
+            // A projected cubic can cross the same cut more than once.
+            // Require the intended contact and verify every split independently.
+            const double tol=curveTolerance(pendingCurve);
+            bool intended=false, onLine=true;
+            for(size_t j=before;j<cage.vertices.size();++j) {
+                const Vec3d d=cage.vertices[j].pos-mid;
+                intended|=norm(d)<=tol;
+                onLine&=std::abs(dot(d,crossProduct(view,cut)))<=tol*norm(cut);
+            }
+            t.check(hits>=1 && hits<=3 && cage.vertices.size()==before+hits && onLine && intended,
+                    "spline.restricted_cut_intersections","hits="+std::to_string(hits));
             if(hits==1 && cage.vertices.size()==before+1) {
                 pendingDelete=cage.vertices.back().id;hasPendingCurve=true;
             }

@@ -386,14 +386,21 @@ struct LoopOrBoundaryOutput {
 struct VisibleLineRun {
     u32 segment = 0; // 1-based polyline segment index
     u32 face    = 0; // 0-based source face index
-    f64 ax      = 0.0;
-    f64 ay      = 0.0;
-    f64 bx      = 0.0;
-    f64 by      = 0.0;
     f64 start   = 0.0;
     f64 end     = 0.0;
     f64 step    = 0.0;
 };
+
+struct LineVisibility {
+    f64 left = 0, top = 0, width = 0, height = 0;
+    u32 pixelWidth = 0, pixelHeight = 0, faceBase = 0, faceCount = 0, batch = 0;
+    u32 segment = 0;
+    u64 next = 0, first = 0;
+    u32 face = 0, reserved = 0;
+};
+
+bool lineVisibilityBatch(LineVisibility& view, std::span<const f64> line,
+                         std::span<const u32> ids, std::vector<u8>& out);
 
 struct ProjectionParams {
     f64  matrix[12]{};

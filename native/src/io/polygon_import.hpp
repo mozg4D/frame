@@ -9,8 +9,21 @@
 
 namespace frame::io {
 
+// Line views live until next(). Ordinary lines borrow the input, only
+// continued lines need a temporary joined string.
+struct WavefrontReader {
+    explicit WavefrontReader(std::string_view text) : remaining(text) {}
+    bool next();
+    std::string_view library() const;
+    std::string_view mapPath() const;
+    std::string_view line, key, value;
+private:
+    std::string_view remaining;
+    std::string joined;
+};
+
 struct PolygonInput {
-    struct Name { u32 offset, length; };
+    struct Name { size_t offset, length; };
     struct Range { u32 start, count; Name material; };
     struct Group { u32 first; std::string name; bool hasUv = false; };
 

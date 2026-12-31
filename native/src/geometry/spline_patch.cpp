@@ -1535,7 +1535,6 @@ struct RibbonCell {
             if (sides == 4) revolution = rotated(0) ? 0 : rotated(1) ? 1 : -1;
             if (revolution < 0 && !surface_builder::SurfacePatch::make(edges, {.fastPatch = true}, patch, error)) return false;
         }
-        patch.hasArcMaps = true;
         patch.arcMaps.resize(sides);
         for (u32 k = 0; k < sides; ++k) {
             const u32 packed = def[k + 2];

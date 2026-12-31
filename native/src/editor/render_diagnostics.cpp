@@ -1,7 +1,6 @@
 #include "editor/render_diagnostics.hpp"
 
-#include "editor/material_edit.hpp"
-#include "render/sample_count.hpp"
+#include "core/sha256.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -48,46 +47,9 @@ bool parseRenderExportKind(std::string_view raw, bool allowDesktopAliases, Rende
     return false;
 }
 
-u32 clampRenderSamples(f64 raw, u32 fallback, u32 maxSamples) noexcept {
-    const u32 hi = maxSamples >= 1u ? maxSamples : 1u;
-    if (!std::isfinite(raw)) {
-        return std::clamp(fallback >= 1u ? fallback : 1u, 1u, hi);
-    }
-    const f64 clamped = std::clamp(raw, 1.0, static_cast<f64>(hi));
-    const f64 rounded = std::floor(clamped + 0.5);
-    return static_cast<u32>(std::clamp(rounded, 1.0, static_cast<f64>(hi)));
-}
-
-NormalizedRenderSettings normalizeRenderSettings(bool usePathTracer,
-                                                 f64 rawSamples,
-                                                 u8 rawEnvMode,
-                                                 bool realtimeDuringNav,
-                                                 bool realtime,
-                                                 f64 rawResX,
-                                                 f64 rawResY,
-                                                 f64 rawFovDeg,
-                                                 u32 maxSamples) noexcept {
-    NormalizedRenderSettings out{};
-    out.usePathTracer = usePathTracer;
-    out.samples = clampRenderSamples(rawSamples, kDefaultRenderSamples, maxSamples);
-    out.envMode = rawEnvMode <= static_cast<u8>(EnvMode::Image)
-        ? static_cast<EnvMode>(rawEnvMode) : EnvMode::Default;
-    out.realtimeDuringNav = realtimeDuringNav;
-    out.realtime = realtime;
-    out.resX = (std::isfinite(rawResX) && rawResX >= 1.0)
-        ? static_cast<u32>(std::clamp(std::floor(rawResX + 0.5), 1.0, 16384.0)) : 1920u;
-    out.resY = (std::isfinite(rawResY) && rawResY >= 1.0)
-        ? static_cast<u32>(std::clamp(std::floor(rawResY + 0.5), 1.0, 16384.0)) : 1080u;
-    out.fovDeg = std::isfinite(rawFovDeg) ? std::clamp(rawFovDeg, 1.0, 175.0) : 45.0;
-    return out;
-}
-
-bool isPathTracedView(u32 viewIdx,
-                      view::ShadingHashCode shading,
-                      bool hasEnabledPtCamera,
-                      bool previewActive) noexcept {
-    if (view::isRenderShading(shading)) return true;
-    return viewIdx == 0u && hasEnabledPtCamera && previewActive && view::isSurfaceShading(shading);
+u32 clampRenderSamples(f64 raw, u32 fallback) noexcept {
+    if (!std::isfinite(raw)) return std::max(fallback, 1u);
+    return static_cast<u32>(std::clamp(std::floor(raw + 0.5), 1.0, static_cast<f64>(UINT32_MAX)));
 }
 
 RenderPhaseSummary computeRenderPhase(const RenderPhaseInput& in) {
@@ -200,7 +162,6 @@ view::ViewStatus preflightRenderExport(RenderExportKind kind,
                                        u32 resX,
                                        u32 resY,
                                        u32 maxTexDim,
-                                       u32 targetSamples,
                                        RenderExportPlan& outPlan,
                                        std::string& outError) {
     outPlan = RenderExportPlan{};
@@ -213,7 +174,8 @@ view::ViewStatus preflightRenderExport(RenderExportKind kind,
         outError = "A render export is already in progress";
         return view::ViewStatus::Busy;
     }
-    if (resX == 0u || resY == 0u || (maxTexDim > 0u && (resX > maxTexDim || resY > maxTexDim))) {
+    if (kind != RenderExportKind::View &&
+        (resX == 0u || resY == 0u || (maxTexDim > 0u && (resX > maxTexDim || resY > maxTexDim)))) {
         outError = "Camera resolution exceeds supported GPU texture limits";
         return view::ViewStatus::OutOfRange;
     }
@@ -223,25 +185,11 @@ view::ViewStatus preflightRenderExport(RenderExportKind kind,
         outError = "Invalid export frame range";
         return view::ViewStatus::OutOfRange;
     }
-    const i64 diff = endFrame - startFrame;
-    if (diff < 0 || diff >= 1000000) {
-        outError = "Invalid export frame range";
-        return view::ViewStatus::OutOfRange;
+    if (kind == RenderExportKind::Video || kind == RenderExportKind::Sequence) {
+        outPlan.firstFrame = startFrame;
+        outPlan.lastFrame = endFrame;
+        outPlan.frameCount = static_cast<u64>(endFrame - startFrame) + 1u;
     }
-    const bool isVideo = (kind == RenderExportKind::Video || kind == RenderExportKind::Sequence);
-    const i64 first = isVideo ? startFrame : 0;
-    const i64 last  = isVideo ? endFrame : 0;
-    const u32 count = isVideo ? static_cast<u32>(diff + 1) : 1u;
-
-    const u32 spp = std::max(1u, targetSamples);
-    const auto batch = frame::render::pathSampleBatch(0u, spp, spp, 0u, false);
-    outPlan.kind       = kind;
-    outPlan.firstFrame = first;
-    outPlan.lastFrame  = last;
-    outPlan.frameCount = count;
-    outPlan.resX       = resX;
-    outPlan.resY       = resY;
-    outPlan.batchSpp   = std::max(1u, batch.count);
     return view::ViewStatus::Ok;
 }
 
@@ -492,9 +440,9 @@ view::ViewStatus evaluateMeshDiagnostics(std::span<const f32> positionsMm,
         }
     }
     outReport.signedVolume = volume;
-    outReport.positionsSHA256 = material::sha256Hex(
+    outReport.positionsSHA256 = sha256Hex(
         reinterpret_cast<const u8*>(positionsMm.data()), positionsMm.size() * sizeof(f32));
-    outReport.indicesSHA256 = material::sha256Hex(
+    outReport.indicesSHA256 = sha256Hex(
         reinterpret_cast<const u8*>(indices.data()), indices.size() * sizeof(u32));
 
     if (!cellRanges.empty()) {
@@ -506,7 +454,7 @@ view::ViewStatus evaluateMeshDiagnostics(std::span<const f32> positionsMm,
             }
             const u8* base = reinterpret_cast<const u8*>(positionsMm.data() + static_cast<size_t>(cr.startVertex) * 3u);
             const size_t nBytes = static_cast<size_t>(cr.vertexCount) * 12u;
-            outReport.cells.push_back({cr.id, cr.vertexCount, material::sha256Hex(base, nBytes)});
+            outReport.cells.push_back({cr.id, cr.vertexCount, sha256Hex(base, nBytes)});
         }
     }
     return view::ViewStatus::Ok;

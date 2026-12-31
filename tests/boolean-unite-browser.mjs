@@ -8,7 +8,6 @@ import {physicalPixelNeighborhoods} from "./view-suite.js";
 import {surfaceDeviation} from "./boolean-unite-cpu.mjs";
 import {upperToolbarChecks} from "./file-io-browser.mjs";
 import {box} from "./box-fixture.mjs";
-import {loadFrameWasm} from "../native/wasm/frame_wasm_loader.mjs";
 
 // Engineering fixtures
 const {revolve, engineeringFixtures, binarySTL} = (() => {
@@ -190,12 +189,6 @@ const {booleanIsoparmsChecks} = (() => {
   check(label+' draws all four cyan outline strokes',visible.every(Boolean),visible);
  };
  try{
-  const wasm=await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm',import.meta.url)));
-  for(const scale of [1,1e-8]){
-   const p=Float32Array.from([0,0,0,2,0,0,4,0,0,0,2,0,2,2,0,4,2,0],v=>v*scale),ix=new Uint32Array([0,1,4,0,4,3,1,2,5,1,5,4]),guides=Float32Array.from([0,0,0,4,0,0],v=>v*scale),seam=Float32Array.from([2,0,0,2,2,0],v=>v*scale),result=wasm.booleanDisplayEdges(p,ix,guides,new Uint32Array([0,2]),seam,new Uint32Array([0,1])),keys=Array.from({length:result.length/2},(_,i)=>[result[i*2],result[i*2+1]].sort().join(':')).sort();
-   check('Worker retains split source/seam edges at scale '+scale,JSON.stringify(keys)===JSON.stringify(['0:1','1:2','1:4']),keys);
-   const away=Float32Array.from(guides,(v,i)=>i%3===2?scale*1e-4:v),negative=wasm.booleanDisplayEdges(p,ix,away,new Uint32Array([0,2]),new Float32Array(0),new Uint32Array(0));check('Worker rejects a separate nearby guide at scale '+scale,negative.length===0,Array.from(negative));
-  }
   const adapter=await page.evaluate(()=>{const a=frameEngine.renderer.device.adapterInfo;return {vendor:a.vendor,architecture:a.architecture,isFallbackAdapter:a.isFallbackAdapter,dpr:devicePixelRatio};});check('Uses hardware WebGPU at requested DPR',adapter.isFallbackAdapter===false&&!/swiftshader|llvmpipe|software/i.test(JSON.stringify(adapter))&&adapter.dpr===Number(process.env.FRAME_DPR||1),adapter);
   let inner;
   for(const [op,length]of [['subtract',1620],['union',2400],['intersect',840]]){
@@ -258,7 +251,8 @@ export async function booleanThreadingChecks(page){
       const b={positions:p,indices:ix,faceMaterials:matB,matrix:matrix(small?8:30,true)};
       const partsA=[a],partsB=[b];
       if(!small)(smaller==='A'?partsB:partsA).push({positions:tetraPos,indices:tetraIx,matrix:matrix(90)});
-      const r=await FrameGeometry.worker('boolean',{cmd:'run',op:1,partsA,partsB,cagePoints:p,cageLines:Uint32Array.of(0,2)},[p.buffer,ix.buffer,matA.buffer,matB.buffer]);
+      const cagePoints=Float64Array.from(p);
+      const r=await FrameGeometry.worker('boolean',{cmd:'run',op:1,partsA,partsB,cagePoints,cageLines:Uint32Array.of(0,2)},[p.buffer,ix.buffer,matA.buffer,matB.buffer,cagePoints.buffer]);
       const hashes={};
       for(const k of ['positions','indices','faceMaterials','seamPositions','seamIndices','displayEdges']){
         hashes[k]=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',r[k]))).join(',');
@@ -487,7 +481,7 @@ function audit(mesh){
 }
 async function nativeFit(){
   const {loadFrameWasm}=await import('../native/wasm/frame_wasm_loader.mjs');
-  const wasm=await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm',import.meta.url)));
+  const wasm=await loadFrameWasm();
   const api=wasm.uniteKernel();
   return (input,pitch,optimize)=>{
     const s=api.begin_surface(),ptr=api.malloc(24);

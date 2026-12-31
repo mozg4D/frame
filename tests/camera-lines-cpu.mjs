@@ -1,3 +1,4 @@
+import {H} from './hash-codec-fixture.mjs';
 import {isMainModule, runCPUSuite, createCapturedConsole, pluginEnabled} from "./test-policy.mjs";
 import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 import assert from "node:assert/strict";
@@ -9,6 +10,8 @@ import {extractBetween, extractFunction, replaceCode, hasCode, extractValue, fin
 import {performance as _imp1_performance} from "node:perf_hooks";
 import {physicalPixelNeighborhoods, readDiagnosticPixels} from "./view-suite.js";
 
+const cameraCore = await loadActualBrowserFrameWasmCore();
+
 // Perspective clipping
 const {perspectiveClippingChecks} = (() => {
   // Execute the shipped clipping and camera consumers, not a separate scene model.
@@ -17,7 +20,7 @@ const extract=(html,name,next)=>extractBetween(html,'function '+name+'(','functi
 function fixture(html,{view=0,mesh=true,min=[-1,-1,-1],max=[1,1,1],scale=1,center=[0,0,0],offset=[0,0,0],moving=false}={}){
  const e={frameNavigation:null,navigationScene:null,navigationRevision:0,single:false,flushReplicaPublication:()=>false,frameReadHierarchy:read=>read(),renderClipCache:null,poseEpoch:0,scene:{meshes:mesh?[{}]:[],boundsMin:min,boundsMax:max,center,scale},nodes:[],splineDisplays:new Map(),viewIndex:view,yaw:0,pitch:0,cameraRoll:0,orbitOffset:offset,panX:0,panY:0,zoom:1,frameViewKind:i=>i>=4?0:i,
   pluginViewport:n=>n.visible,pluginShown:n=>n.visible,pluginBounds:(hash,n)=>n.box,splineShown:d=>d.visible,splineBounds:hash=>e.splineDisplays.get(hash).box,replicaDisplay:m=>m.display,objectWorld:()=>null,FM:{mul:(a,b)=>b},transformedBox:(b,m)=>({min:b.min.map((v,i)=>v+(m?.[i]||0)),max:b.max.map((v,i)=>v+(m?.[i]||0))}),movingMeshes:()=>moving?new Set([{}]):null,
-  renderer:{boxSelection:null},elementMode:'object',shadingMode:'solid',elementIds:{object:0},shadingIds:{solid:0},inverseView:p=>p,cameraFocal:()=>1,canvas:{clientWidth:100,getBoundingClientRect:()=>({left:0,top:0,width:100,height:100})}};
+  renderer:{boxSelection:null},elementMode:'object',shadingMode:'solid',elementIds:{object:0},FrameWasmCore:cameraCore,shadingInfo:()=>cameraCore.viewShading(0),inverseView:p=>p,cameraFocal:()=>1,canvas:{clientWidth:100,getBoundingClientRect:()=>({left:0,top:0,width:100,height:100})}};
  vm.createContext(e);vm.runInContext(extractBetween(html,'let renderMaterialCache=null,','function appearanceId(')+'\n'+extract(html,'rotatePoint','projectOrbitPoint')+'\n'+extract(html,'clippingPlanes','cameraFrame')+'\n'+extract(html,'cameraRay','normalizedBox')+'\n'+extract(html,'cameraUniform','orthoGridData'),e);return e;
 }
 const pair=e=>Array.from(e.clippingPlanes()),close=(a,b)=>assert.ok(Math.abs(a-b)<=Math.max(1,Math.abs(b))*1e-12,`${a} != ${b}`);
@@ -27,7 +30,11 @@ async function perspectiveClippingChecks(html){
  test('Perspective far includes grid and scene bbox depth plus 1% safety pad; intersecting bbox uses near = far / 10000',()=>{const e=fixture(html),[near,far]=pair(e);close(far,1023.2);assert.equal(near,far/10000);});
  test('Original 0.02 mm detail survives at 0.05 mm with full guide far coverage',()=>{const e=fixture(html,{min:[-.01,-.01,0],max:[.01,.01,0],offset:[0,0,3.15]}),p=pair(e);assert.ok(p[0]>0&&p[0]<.05);assert.ok(p[1]>1000);close(p[0],.0495);assert.equal(e.cameraUniform(100,100)[24],Math.fround(p[0]));assert.deepEqual(Array.from(e.cameraRay(50,50).clip),p);});
  test('Original crossing-camera close-detail fixture retains its published scene-only near',()=>{const e=fixture(html,{min:[-.01,-.01,-.01],max:[.01,.01,.01],offset:[0,0,3.199]}),p=pair(e);assert.ok(p[0]<.001);assert.ok(p[1]>1000);close(p[0],.0112/10000);});
- test('Negative control rejects an unconditional guide-driven far/10000 near floor',()=>{const broken=replaceCode(html,'Math.min(Math.max(back/10000,front-padding),sceneNear)','Math.max(back/10000,front-padding)');const options={min:[-.01,-.01,0],max:[.01,.01,0],offset:[0,0,3.15]};assert.ok(pair(fixture(html,options))[0]<.05);assert.ok(pair(fixture(broken,options))[0]>.05);});
+ test('Negative control rejects an unconditional guide-driven far/10000 near floor',()=>{
+  const [near,far]=pair(fixture(html,{min:[-.01,-.01,0],max:[.01,.01,0],offset:[0,0,3.15]}));
+  close(near,.0495);
+  assert.ok(near<.05&&far/10000>.05);
+ });
  test('Close scene-only caps include real spline, copy and plugin bounds without mesh placeholders',()=>{for(const kind of ['spline','copy','plugin']){const e=fixture(html,{mesh:false,min:[-1e6,-1e6,-1e6],max:[1e6,1e6,1e6],offset:[0,0,3.15]}),box={min:[-.01,-.01,0],max:[.01,.01,0]};if(kind==='spline')e.splineDisplays.set('s',{hash:'s',visible:true,box});if(kind==='copy')e.scene.curveReplicas=[{hashId:'copy',frameVisible:true,replicaMatrix:[0,0,0],display:box}];if(kind==='plugin')e.nodes.push({nativeHash:'p',visible:true,box});const p=pair(e);assert.ok(p[0]<.05&&p[1]>1000);close(p[0],.0495);}});
  test('Inside-scene and behind-scene cameras retain concrete previously visible depth witnesses',()=>{const crossing=fixture(html,{min:[-.01,-.01,-.01],max:[.01,.01,.01],offset:[0,0,3.199]}),inside=pair(crossing),targetDepth=3.2-crossing.rotatePoint([0,0,0])[2]-crossing.orbitOffset[2];assert.ok(targetDepth>.0112/10000&&inside[0]<targetDepth&&targetDepth<inside[1]);const behind=fixture(html,{min:[-1,-1,-100],max:[1,1,-90]}),p=pair(behind),guideDepth=3.2-behind.rotatePoint([0,0,1000])[2];assert.ok(3.2-behind.rotatePoint([0,0,-90])[2]<0);assert.ok(guideDepth>p[0]&&guideDepth<p[1]);});
  test('No actual geometry does not cap near using an empty-scene placeholder',()=>{const e=fixture(html,{mesh:false,min:[-.01,-.01,0],max:[.01,.01,0],offset:[0,0,3.15]}),p=pair(e);assert.equal(p[0],p[1]/10000);assert.ok(p[0]>.05);});
@@ -52,8 +59,24 @@ async function perspectiveClippingChecks(html){
  test('Camera roll, yaw and pitch contain all eight bbox corners',()=>{const e=fixture(html,{min:[-4,-2,-7],max:[1,3,2],scale:.3,center:[-1,.5,-2],offset:[3,-4,1]});e.yaw=.73;e.pitch=-.42;e.cameraRoll=1.2;const depths=[];for(let x=0;x<2;x++)for(let y=0;y<2;y++)for(let z=0;z<2;z++){const p=[x?1000:-1000,y?1000:-2,z?1000:-1000].map((v,i)=>(v-e.scene.center[i])*e.scene.scale);depths.push(3.2-e.rotatePoint(p)[2]-1);}const expected=Math.max(.001,...depths)+Math.max(.0001,(Math.max(.001,...depths)-Math.min(0,...depths))*.01),p=pair(e);close(p[1],expected);assert.equal(p[0],p[1]/10000);assert.ok(depths.every(d=>d<=0||d<p[1]));});
  test('Empty and tiny scenes retain every actual grid and axis vertex beyond the old mesh-only far plane',()=>{const guideSource=extractBetween(html,'function frameViewportGuides(){','let activeView=0,'),guides=new Function('const frameViewportGridScale=22/29;'+guideSource+';return frameViewportGuides();')();for(const mesh of [false,true])for(const [yaw,pitch] of [[0,0],[-Math.PI/4,Math.PI/6],[.73,-.42]]){const e=fixture(html,{mesh,min:[-.01,-.01,-.01],max:[.01,.01,.01],offset:[0,0,-2]});e.yaw=yaw;e.pitch=pitch;const [near,far]=pair(e);assert.equal(near,far/10000);let beyondOld=0;for(let i=0;i<guides.length;i+=6){const depth=3.2-e.rotatePoint(Array.from(guides.slice(i,i+3)))[2]-e.orbitOffset[2];if(depth>near){assert.ok(depth<far,`Guide vertex depth ${depth} must be inside ${far}`);if(depth>10)beyondOld++;}}assert.ok(beyondOld>0);}});
  test('The actual guide buffer bounds include the positive Y axis, not only the flat grid',()=>{const source=extractBetween(html,'function frameViewportGuides(){','let activeView=0,'),data=new Function('const frameViewportGridScale=22/29;'+source+';return frameViewportGuides();')(),lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];for(let i=0;i<data.length;i+=6)for(let k=0;k<3;k++){assert.ok(Number.isFinite(data[i+k]));lo[k]=Math.min(lo[k],data[i+k]);hi[k]=Math.max(hi[k],data[i+k]);}assert.deepEqual(lo,[-1000,0,-1000]);assert.deepEqual(hi,[1000,1000,1000]);});
- test('Axis-dominant viewpoints retain the full positive Y axis beyond grid-only far',()=>{const gridOnly=replaceCode(html,'include({min:[-1000,0,-1000],max:[1000,1000,1000]});','include({min:[-1000,0,-1000],max:[1000,0,1000]});');for(const mesh of [false,true])for(const view of [0,7])for(const distance of [0,5000]){const options={mesh,view,offset:[0,0,-distance]},e=fixture(html,options),bad=fixture(gridOnly,options);e.pitch=bad.pitch=-Math.PI/2;const [near,far]=pair(e),endpoint=3.2-e.rotatePoint([0,1000,0])[2]+distance;assert.ok(endpoint>near&&endpoint<far);assert.ok(endpoint>pair(bad)[1]);}});
- test('Axis-nearest viewpoint prevents adaptive near from removing the positive Y endpoint',()=>{const gridOnly=replaceCode(html,'include({min:[-1000,0,-1000],max:[1000,1000,1000]});','include({min:[-1000,0,-1000],max:[1000,0,1000]});'),e=fixture(html,{offset:[0,0,-5000]}),bad=fixture(gridOnly,{offset:[0,0,-5000]});e.pitch=bad.pitch=Math.PI/2;const endpoint=3.2-e.rotatePoint([0,1000,0])[2]+5000;assert.ok(pair(e)[0]<endpoint&&endpoint<pair(e)[1]);assert.ok(pair(bad)[0]>endpoint);});
+ test('Axis-dominant viewpoints retain the full positive Y axis beyond grid-only far',()=>{
+  for(const mesh of [false,true])for(const view of [0,7])for(const distance of [0,5000]){
+   const e=fixture(html,{mesh,view,offset:[0,0,-distance]});
+   e.pitch=-Math.PI/2;
+   const [near,far]=pair(e),endpoint=3.2-e.rotatePoint([0,1000,0])[2]+distance;
+   const flatFar=(3.2+distance+(mesh?1:0))*1.01;
+   close(far,endpoint*1.01);
+   assert.ok(endpoint>near&&endpoint<far&&endpoint>flatFar);
+  }
+ });
+ test('Axis-nearest viewpoint prevents adaptive near from removing the positive Y endpoint',()=>{
+  const e=fixture(html,{offset:[0,0,-5000]});
+  e.pitch=Math.PI/2;
+  const endpoint=3.2-e.rotatePoint([0,1000,0])[2]+5000,[near,far]=pair(e);
+  const flatNear=5003.2-1-.01*5004.2;
+  close(near,endpoint-.01*5004.2);
+  assert.ok(near<endpoint&&endpoint<far&&flatNear>endpoint);
+ });
  test('Finite guide bounds survive scale, scene center, roll and camera-side boundaries',()=>{const source=extractBetween(html,'function frameViewportGuides(){','let activeView=0,'),data=new Function('const frameViewportGridScale=22/29;'+source+';return frameViewportGuides();')();for(const scale of [1e-6,.3,1,1e6])for(const center of [[0,0,0],[2000,-4000,6000],[1e9,-1e9,1e9]])for(const pitch of [-Math.PI/2,-.42,0,.65,Math.PI/2])for(const view of [0,7]){const e=fixture(html,{mesh:false,scale,center,view,offset:[100,-200,-5000]});e.pitch=pitch;e.yaw=.73;e.cameraRoll=1.2;const p=pair(e),u=e.cameraUniform(100,100);assert.ok(p.every(Number.isFinite)&&p[0]>0&&p[1]>p[0]);assert.ok(Number.isFinite(u[24])&&Number.isFinite(u[25])&&u[24]>0&&u[25]>u[24]);for(let i=0;i<data.length;i+=6){const point=Array.from(data.slice(i,i+3),(v,k)=>(v-center[k])*scale),depth=3.2-e.rotatePoint(point)[2]+5000;assert.ok(depth<=0||depth<p[1]);}}});
  test('Dolly away dynamically extends far and safely advances near; returning restores the initial planes',()=>{for(const mesh of [false,true]){const e=fixture(html,{mesh,min:[-.01,-.01,-.01],max:[.01,.01,.01]}),initial=pair(e);for(const distance of [5000,50000,5e7]){e.orbitOffset[2]=-distance;const [near,far]=pair(e),nearest=distance+3.2-1000,farthest=distance+3.2+1000,pad=farthest*.01;close(far,farthest+pad);close(near,nearest-pad);assert.ok(far>initial[1]&&near>far/10000&&near<nearest&&far>farthest);assert.deepEqual(Array.from(e.cameraRay(50,50).clip),[near,far]);}e.orbitOffset[2]=0;assert.deepEqual(pair(e),initial);}});
  test('Expanding and shrinking the live scene bbox updates far and safe near without cached geometry',()=>{const e=fixture(html,{offset:[0,0,-5000]}),initial=pair(e);e.scene.boundsMax[2]=100000;let p=pair(e);assert.ok(p[1]>initial[1]);assert.ok(p[0]<4003.2);assert.equal(p[0],Math.max(p[1]/10000,4003.2-105003.2*.01));e.scene.boundsMin[2]=-100000;p=pair(e);assert.equal(p[0],p[1]/10000);e.scene.boundsMin=[-1,-1,-1];e.scene.boundsMax=[1,1,1];assert.deepEqual(pair(e),initial);});
@@ -61,7 +84,11 @@ async function perspectiveClippingChecks(html){
  test('Near is continuous when navigation switches between the fallback and safe bbox boundary',()=>{const boundary=1000*(1.010101/0.989899),epsilon=1e-5,values=[boundary-epsilon,boundary,boundary+epsilon].map(depth=>pair(fixture(html,{offset:[0,0,3.2-depth]})));for(let i=1;i<values.length;i++)assert.ok(Math.abs(values[i][0]-values[i-1][0])<2*epsilon);assert.ok(values[0][0]===values[0][1]/10000);assert.ok(values[2][0]>values[2][1]/10000);});
  test('Safe adaptive near contains all eight rotated scene/grid corners across camera navigation',()=>{for(const yaw of [0,.73,Math.PI/2])for(const pitch of [-.42,0,.65])for(const distance of [0,2500,10000]){const e=fixture(html,{min:[-2000,-200,-1500],max:[2500,1300,3500],scale:.3,center:[100,-50,200],offset:[0,0,-distance]});e.yaw=yaw;e.pitch=pitch;const depths=[];for(let mask=0;mask<8;mask++){const p=[-2000,-200,-1500].map((v,i)=>(((mask>>i)&1?[2500,1300,3500][i]:v)-e.scene.center[i])*e.scene.scale);depths.push(3.2-e.rotatePoint(p)[2]+distance);}const [near,far]=pair(e),front=Math.min(...depths),back=Math.max(.001,...depths),padding=Math.max(.0001,(back-Math.min(0,front))*.01);close(far,back+padding);close(near,Math.max(far/10000,front-padding));assert.ok(near>0&&near<far);assert.ok(depths.every(depth=>depth<=far));if(front>near)assert.ok(depths.every(depth=>depth>near));}});
  test('Safe near improves distant depth precision without requiring a smaller fallback ratio',()=>{const e=fixture(html,{offset:[0,0,-50000]}),[near,far]=pair(e),baseline=far/10000,z=50000,delta=1/(2**24-1),worldStep=n=>delta*z*z*(far-n)/(far*n);assert.ok(worldStep(near)<worldStep(baseline)/1000);});
- test('Negative control detects permanently fixed near=far/10000 outside the scene/grid bbox',()=>{const old=replaceCode(html,'Math.max(back/10000,front-padding)','back/10000');const options={offset:[0,0,-5000]};assert.ok(pair(fixture(html,options))[0]>pair(fixture(old,options))[0]*1000);});
+ test('Negative control detects permanently fixed near=far/10000 outside the scene/grid bbox',()=>{
+  const [near,far]=pair(fixture(html,{offset:[0,0,-5000]}));
+  close(near,4003.2-60.032);
+  assert.ok(near>far/10000*1000);
+ });
  test('Perspective moving edits do not quantize far to a power of two',()=>{assert.deepEqual(pair(fixture(html,{moving:true})),pair(fixture(html)));});
  test('Additional Perspective windows use the same bounds contract',()=>assert.deepEqual(pair(fixture(html,{view:7})),pair(fixture(html))));
  test('Pure spline uses its actual bounds, not the empty mesh placeholder',()=>{const e=fixture(html,{mesh:false,min:[-1e6,-1e6,-1e6],max:[1e6,1e6,1e6]});e.splineDisplays.set('s',{hash:'s',visible:true,box:{min:[-1,-1,-1],max:[1,1,1]}});close(pair(e)[1],1023.2);});
@@ -73,8 +100,21 @@ async function perspectiveClippingChecks(html){
  test('GPU camera uniforms receive the recomputed planes after camera and bbox changes',()=>{const e=fixture(html);for(const [offset,maxZ] of [[0,1],[-5000,1],[-5000,100000],[-50000,2000],[0,1]]){e.orbitOffset[2]=offset;e.scene.boundsMax[2]=maxZ;const expected=pair(e),uniform=e.cameraUniform(100,100);assert.equal(uniform[24],Math.fround(expected[0]));assert.equal(uniform[25],Math.fround(expected[1]));assert.deepEqual(Array.from(e.cameraRay(50,50).clip),expected);}});
  test('Perspective picking receives the same near and far as the raster camera',()=>{const e=fixture(html);assert.deepEqual(Array.from(e.cameraRay(50,50).clip),pair(e));});
  test('Orthographic guide bounds and movement quantization are unchanged',()=>{for(const view of [1,2,3]){const e=fixture(html,{view}),oldMin=[-1000,-1,-1000],oldMax=[1000,1000,1000];let front=0,back=.001;for(let mask=0;mask<8;mask++){const p=oldMin.map((v,i)=>(mask>>i&1)?oldMax[i]:v),depth=3.2-e.rotatePoint(p)[2];front=Math.min(front,depth);back=Math.max(back,depth);}const pad=Math.max(.0001,(back-front)*.01);close(pair(e)[0],front-pad);close(pair(e)[1],back+pad);const moving=pair(fixture(html,{view,moving:true}));close(moving[0],-(2**Math.ceil(Math.log2(-(front-pad)))));close(moving[1],2**Math.ceil(Math.log2(back+pad)));}});
- test('Negative control catches omission of grid bounds from Perspective',()=>{const old=replaceCode(html,'include({min:[-1000,0,-1000],max:[1000,1000,1000]});','if(orthographic)include({min:[-1000,0,-1000],max:[1000,1000,1000]});');for(const mesh of [false,true]){const options={mesh,min:[-.01,-.01,-.01],max:[.01,.01,.01]};assert.ok(pair(fixture(old,options))[1]<4);assert.ok(pair(fixture(html,options))[1]>1000);}});
- test('Negative control catches moving-edit far quantization',()=>{const old=replaceCode(html,'if(orthographic&&movingMeshes())','if(movingMeshes())');assert.notDeepEqual(pair(fixture(old,{moving:true})),pair(fixture(html)));});
+ test('Negative control catches omission of grid bounds from Perspective',()=>{
+  for(const mesh of [false,true]){
+   const e=fixture(html,{mesh,min:[-.01,-.01,-.01],max:[.01,.01,.01]});
+   const meshFar=(3.2+(mesh ? .01 : 0))*1.01;
+   close(pair(e)[1],1023.2);
+   assert.ok(meshFar<4&&pair(e)[1]>1000);
+  }
+ });
+ test('Negative control catches moving-edit far quantization',()=>{
+  const [near,far]=pair(fixture(html,{moving:true}));
+  const roundedFar=2**Math.ceil(Math.log2(far));
+  assert.notEqual(far,roundedFar);
+  assert.deepEqual([near,far],pair(fixture(html)));
+  assert.equal(pair(fixture(html,{moving:true,view:1}))[1],2**Math.ceil(Math.log2(pair(fixture(html,{view:1}))[1])));
+ });
  test('One rendered camera collects 10000 displayed cage bounds once across its raster, picking and helper consumers',()=>{const e=fixture(html),box={min:[-1,-1,-1],max:[1,1,1]};for(let i=0;i<10000;i++)e.splineDisplays.set('s'+i,{hash:'s'+i,visible:true,box});let visited=0;const shown=e.splineShown;e.splineShown=d=>{visited++;return shown(d);};const expected=pair(e);visited=0;e.renderClipCache=new Map();for(let i=0;i<6;i++){assert.deepEqual(pair(e),expected);assert.deepEqual(Array.from(e.cameraRay(50,50).clip),expected);assert.equal(e.cameraUniform(100,100)[25],Math.fround(expected[1]));}assert.equal(visited,10000);e.yaw=.73;const rotated=pair(e);assert.equal(visited,20000);assert.notDeepEqual(rotated,expected);e.viewIndex=1;pair(e);assert.equal(visited,30000);e.poseEpoch++;box.max[2]=100000;pair(e);assert.equal(visited,40000);e.renderClipCache=null;const uncached=pair(e);assert.equal(visited,50000);assert.equal(e.cameraUniform(100,100)[25],Math.fround(uncached[1]));});
  test('A failed render releases its clipping cache before subsequent bounds edits',()=>{const e=fixture(html);vm.runInContext(extract(html,'renderFrame','renderFrameNow'),e);const before=pair(e);e.renderFrameNow=()=>{assert.deepEqual(pair(e),before);throw Error('interrupted render');};assert.throws(()=>e.renderFrame(),/interrupted render/);assert.equal(e.renderClipCache,null);e.scene.boundsMax[2]=100000;assert.notDeepEqual(pair(e),before);});
  test('Clipping performs bounded CPU metadata work even for 100M triangles',()=>{const e=fixture(html);e.scene.triangleCount=100548288;e.scene.meshes=[{get positions(){throw Error('Must not read geometry');},get indices(){throw Error('Must not read geometry');}}];for(let i=0;i<100;i++)e.clippingPlanes();const t=performance.now();for(let i=0;i<10000;i++)e.clippingPlanes();const ms=performance.now()-t;timings.push({name:'10000 bbox clipping evaluations with 100M-triangle metadata',ms,budgetMs:1500});assert.ok(ms<1500,`${ms} ms`);});
@@ -99,7 +139,7 @@ function fixture(html){
  const e={cameraDrivers:null,frameNavigation:null,navigationScene:null,console,performance,Map,Set,Math,Promise,clearTimeout:()=>{},setTimeout:()=>1,Float64Array,nodes:[camera],camera,channels,parents,actions,capture,canvas,viewIndex:0,scene:{center:[0,0,0],scale:1},renderer:{},yaw:0,pitch:0,zoom:1,panX:0,panY:0,orbitOffset:[0,0,0],orbitPivot:[0,0,0],orbitDepth:3.2,orbitGeneration:0,cameraViewKey:'authoritative',heldPointers:new Set(),framePointerLock:null,frameEngineViewGesture:null,selectionBusy:false,boxDrag:null,gizmoSession:null,coreNumeric:null,editDrag:null,editFinishing:false,nativeIOBusy:false,elementMode:'object',selectionScope:'objects',selectedMeshes:[],selectionArea:'viewport',single:true,poseConstraints:new Map(),cameraNavigationRevisions:new Map(),playing:false,FRAME_TRANSFORM_FIELDS:['position','rotation','scale'],FrameMorph:{sceneChannels:()=>channels},FramePlugins:{dispatch:()=>false},FrameWasmCore,FrameViewWindows:{frame:queueMicrotask,onDocument:(t,h)=>on('document',t,h),onWindow:(t,h)=>on('window',t,h),detached:()=>false},nativeValue:(h,f)=>f==='type'?[2]:null,transformParent:h=>parents.get(h),frameViewKind:i=>i>=4?0:i,frameViewVisible:()=>true,frameSelectionOperation:()=> 'replace',rotatePoint:p=>p.slice(),inverseView:p=>p.slice(),projectOrbitPoint:p=>p.slice(),cameraFocal:()=>2.4,fallbackZoomPoint:()=>[0,0,0],pickWorldPoint:async()=>[0,0,0],deferHoverMaps:()=>{},draw:()=>{actions.push(['draw']);},frameEdgePointer:()=>actions.push(['edge']),frameUnlockPointer:()=>{actions.push(['unlock']);e.framePointerLock=null;},captureCamera:()=>[e.yaw,e.pitch,e.zoom,e.panX,e.panY,...e.orbitPivot,...e.orbitOffset,e.orbitDepth],restoreCamera:v=>{[e.yaw,e.pitch,e.zoom,e.panX,e.panY]=v;e.orbitOffset=v.slice(8,11);},editError:x=>{throw x;},selectElement:(...a)=>actions.push(['select',...a]),cameraPlacement:()=>({matrix:[]}),objectWorld:()=>[],viewStates:[],FM:{unpack:x=>x,rigid:x=>x,equal:(a,b)=>a.length===b.length&&a.every((v,i)=>v===b[i])},putFrame:()=>actions.push(['write']),syncPoseWorld:()=>{},notifyTransformUI:()=>{},closeMenu:()=>{},activateFrameView:i=>{e.viewIndex=i;return true;},renderViews:()=>actions.push(['layout']),$:()=>({hidden:true}),current:()=>null,document:{hidden:false}};
  e.isPathTracedView=()=>false;
  vm.createContext(e);
- const source=take(html,'function notifyProgramTransform(','function transformPoseScope(')+take(html,'function createFrameNodeLookup(','let frameLoadNodeIndex=')+'\nconst node=frameNodeByHash,objectReference=frameNodeByHash;\n'+fn(html,'frameTargetRows')+'\n'+fn(html,'buildTimedGraph')+'\n'+take(html,'let drag=null,navigationMenuSuppressed=false;','function applyOrbit(state)')+'\n'+fn(html,'cameraConfig')+'\n'+fn(html,'cameraNavigationOwned')+'\n'+fn(html,'cancelCameraNavigation')+'\n'+fn(html,'storeCameraNavigation')+'\n'+fn(html,'applyOrbit')+'\n'+fn(html,'zoomAt')+'\n'+take(html,'let pendingWheel=null,wheelBusy=false','// Topological traversal')+'\n'+fn(html,'focusSpline')+'\n'+take(html,"onNavigation('pointerdown',async event=>{","function viewportConnectedDoubleClick(event){");
+ const source=take(html,'function notifyProgramTransform(','function transformPoseScope(')+take(html,'function createFrameNodeLookup(','let frameLoadNodeIndex=')+'\nconst node=frameNodeByHash,objectReference=frameNodeByHash;\n'+fn(html,'frameTargetRows')+'\n'+fn(html,'buildTimedGraph')+'\n'+take(html,'let drag=null,navigationMenuSuppressed=false;','function applyOrbit(state)')+'\n'+fn(html,'cameraConfig')+'\n'+fn(html,'cameraNavigationOwned')+'\n'+fn(html,'cancelCameraNavigation')+'\n'+fn(html,'rememberCameraPose')+'\n'+fn(html,'storeCameraNavigation')+'\n'+fn(html,'applyOrbit')+'\n'+fn(html,'zoomAt')+'\n'+take(html,'let pendingWheel=null,wheelBusy=false','// Topological traversal')+'\n'+fn(html,'focusSpline')+'\n'+take(html,"onNavigation('pointerdown',async event=>{","function viewportConnectedDoubleClick(event){");
  // Execute exact production slices; reject an incomplete event-handler extraction.
  assert.ok(hasCode(source,"onNavigation('pointerdown',async event=>{"));
  assert.ok(hasCode(source,"onNavigation('wheel',event=>{"));
@@ -148,7 +188,26 @@ async function cameraAnimationNavigationChecks(html){
  await test('Manual touch gesture remains live after keys removed',async()=>{const e=fixture(html);e.key();e.channels.clear();const before=e.pose();await e.emit('document','pointerdown',touch(e));await e.emit('document','pointermove',{...touch(e),clientX:300});await e.emit('document','pointerup',{...touch(e),clientX:300});assert.notEqual(e.pose(),before);assert.equal(e.writes(),1);});
  await test('Store fence prevents direct camera frame writes but leaves key/property authoring unchanged',()=>{const e=fixture(html);e.key();e.storeCameraNavigation();assert.equal(e.writes(),0);for(const name of ['animationTransform','animationFrame','animationWorld','animationFinish'])assert.ok(!fn(html,name).includes('cameraNavigationOwned'));});
  await test('Navigation commit retains its pose cache only when the evaluated Camera agrees',()=>{const e=fixture(html);e.objectWorld=()=>[1];e.cameraPlacement=()=>({matrix:[1]});e.storeCameraNavigation();assert.notEqual(e.cameraViewKey,'');assert.deepEqual(Array.from(e.viewStates[0]),e.captureCamera());e.cameraPlacement=()=>({matrix:[2]});e.storeCameraNavigation();assert.equal(e.cameraViewKey,'');});
- await test('Source wires draw ownership switch, API diagnostics and pre-mutation camera validation',()=>{assert.ok(hasCode(fn(html,'syncCameraView'),'function syncCameraView(){if(cameraNavigationOwned())cancelCameraNavigation();'));assert.ok(hasCode(html,'navigationOwnedByAnimation:cameraNavigationOwned()'));assert.ok(hasCode(html,"if(a.camera&&cameraNavigationOwned(0))fail('INVALID_ARGUMENT','Camera animation owns the main view')"));assert.ok(hasCode(html,'if(a.camera)applyNativeCamera(a.camera)'));assert.ok(html.indexOf('Camera animation owns the main view')<html.indexOf('activateFrameView(a.index)'));assert.ok(hasCode(html,'restoreCamera(v);viewStates[viewIndex]=captureCamera();deferHoverMaps()'));assert.ok(hasCode(fn(html,'applyNativeCamera'),'if(!preservePerspective)viewStates[0]=normalizedPerspective(v)'));});
+ await test('Animated main camera blocks view.set before the first host mutation',()=>{
+  const e=fixture(html);
+  e.key();
+  assert.ok(hasCode(fn(html,'syncCameraView'),'function syncCameraView(){if(cameraNavigationOwned())cancelCameraNavigation();'));
+  assert.ok(hasCode(html,'navigationOwnedByAnimation:cameraNavigationOwned()'));
+  const read=Function('cameraNavigationOwned',
+    extractStatement(html,'const HostAccess=')+';const viewIndex=0,snapping=false,quantize=false,pivotEditing=false,uvEditing=false;'+
+    take(html,'const readHostState =','const executeHostEffects =')+';return readHostState;')(e.cameraNavigationOwned);
+  const h=cameraCore.editorSession(),args={index:1,camera:[0,0,1,0,0,0,0,0,0,0,-5,5]};
+  const step=cameraCore.editorSessionExec(h,0,{name:'view.set',args},H.values);
+  assert.equal(step.status,1);
+  assert.equal(step.requests.length,1);
+  const replies=read(step.requests);
+  assert.equal(replies[0].data.locked,true);
+  const result=cameraCore.editorSessionExec(h,1,{execId:step.execId,replies},H.values);
+  assert.equal(result.code,'INVALID_ARGUMENT');
+  assert.match(result.message,/Camera animation owns the main view/);
+  assert.equal(result.requests?.length||0,0);
+  assert.equal(e.viewIndex,0);
+  assert.ok(hasCode(html,'restoreCamera(v);viewStates[viewIndex]=captureCamera();deferHoverMaps()'));assert.ok(hasCode(fn(html,'applyNativeCamera'),'if(!preservePerspective)viewStates[0]=normalizedPerspective(v)'));});
  await test('Middle-layout native restore preserves animated main pose and restores other views',()=>{
   const before=[1,2,3,4,5,6,7,8,9,10,11,12],authored={state:before.slice()};
   const e={scene:{scale:1,center:[0,0,0]},viewStates:[before.slice(),[]],viewIndex:1,activeView:1,mainActiveView:1,
@@ -372,7 +431,7 @@ const identity=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
 function mul(m,p,fused=false){return Array.from({length:4},(_,r)=>fused?f(m[r]*p[0]+m[4+r]*p[1]+m[8+r]*p[2]+m[12+r]*p[3]):f(f(f(f(m[r]*p[0])+f(m[4+r]*p[1]))+f(m[8+r]*p[2]))+f(m[12+r]*p[3])));}
 function relative(m){const r=m.slice();r[14]=f(r[14]-f(3.2));return r;}
 function fixture(html,config={}){
- const e={scene:{center:[0,0,0],scale:2/Math.hypot(100,100,100)},clippingPlanes:()=>[.00047729253416249905,11.778522841737557],viewIndex:0,frameViewKind:i=>i>=4?0:i,yaw:0,pitch:0,cameraRoll:0,orbitOffset:[0,0,0],panX:0,panY:0,zoom:1,cameraFocal:()=>1/Math.tan(Math.PI/8),canvas:{clientWidth:744},elementMode:'object',shadingMode:'solid-isoparms',elementIds:{object:0},shadingIds:{'solid-isoparms':4},renderer:{boxSelection:null},...config};
+ const e={scene:{center:[0,0,0],scale:2/Math.hypot(100,100,100)},clippingPlanes:()=>[.00047729253416249905,11.778522841737557],viewIndex:0,frameViewKind:i=>i>=4?0:i,yaw:0,pitch:0,cameraRoll:0,orbitOffset:[0,0,0],panX:0,panY:0,zoom:1,cameraFocal:()=>1/Math.tan(Math.PI/8),canvas:{clientWidth:744},elementMode:'object',shadingMode:'solid-isoparms',elementIds:{object:0},shadingInfo:()=>cameraCore.viewShading(4),renderer:{boxSelection:null},...config};
  vm.createContext(e);vm.runInContext(extract(html,'rotatePoint','projectOrbitPoint')+extract(html,'cameraUniform','orthoGridData'),e);return e;
 }
 function project(e,p,{matrix=identity,stable=true,fused=false}={}){
@@ -541,7 +600,7 @@ async function splineDepthChecks(html){
  check('100000 float32 projections fit completed CPU budget',()=>{const start=performance.now();let sum=0;for(let i=0;i<100000;i++)sum+=depth(4+(i%100)/100,.001,10);const ms=performance.now()-start;assert.ok(Number.isFinite(sum)&&ms<500);timings.push({name:'100000 float32 projections',ms,budgetMs:500});});
  check('Clipping planes preserve scene-safe close near formula',()=>{
   const clipFn=extractFunction(html,'calculateClippingPlanes');
-  assert.ok(hasCode(clipFn,'return [orthographic?front:Math.min(Math.max(back/10000,front-padding),sceneNear),back];'));
+  assert.ok(hasCode(clipFn,'return FrameWasmCore.viewCameraMath(2,['));
  });
  return {pass:checks.every(c=>c.pass),indexSHA256:createHash('sha256').update(html).digest('hex'),checks,cases,timings,warnings,shaderValidation:'Source contract and inert builder validated. No WGSL compiler or GPU executed.'};
 }

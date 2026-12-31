@@ -3,7 +3,6 @@
 #include "core/frame_value.hpp"
 #include "core/types.hpp"
 
-#include <span>
 #include <string>
 #include <string_view>
 
@@ -100,18 +99,13 @@ ControlStatus validateSurfaceOptions(const hash::FrameValue& optsFv,
                                      hash::FrameValue& outNormalizedFv,
                                      std::string& outError);
 
-// Exact parity with runControlCommand action validation (`panel` and `surfaces`).
+// Validate the action before dispatching an operation to either UI host.
 ControlStatus validateControlCommand(std::string_view op,
                                      std::string_view action,
                                      bool hasId,
                                      std::string& outError);
 
-// Exact parity with createSceneProgramPlans descriptor data validation (`frame.scene-control` v1).
+// The WebView2 and PWA program runtimes consume only checked descriptor data.
 ControlStatus validateSceneControlDescriptor(const hash::FrameValue& dataFv, std::string& outError);
-
-// Job history eviction budget: 8 MiB + current finished job (always keeps the newest job).
-inline constexpr u64 kSceneControlJobHistoryBudget = 8ull * 1024ull * 1024ull;
-u32 trimJobHistoryCount(std::span<const u64> completedJobBytes,
-                        u64 budget = kSceneControlJobHistoryBudget) noexcept;
 
 } // namespace frame::editor::scene_control

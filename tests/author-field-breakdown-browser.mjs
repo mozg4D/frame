@@ -55,7 +55,7 @@ function fieldHooks(start) {
     undo.push(() => window.removeEventListener('frame-ai-call', event));
     for (const key of [
       'commit', 'snapshot', 'checkpoint', 'framePruneRemovedMaterials', 'frameTrimHistory',
-      'render', 'frameReadHierarchy', 'renderTree', 'visibleRows', 'frameBrowserRowHTML',
+      'render', 'frameReadHierarchy', 'renderTree', 'frameDrawBrowser', 'frameBrowserTarget',
       'renderAttributes', 'frameSyncMaterialUV', 'syncHUD', 'refreshTabActions',
       'frameRefreshAnimationUI', 'frameSyncEngineVisibility', 'frameComputeEffectiveVisibility',
       'frameAuthoring', 'frameSyncMaterials', 'frameProgramNotifyChange', 'structuredClone'
@@ -65,7 +65,7 @@ function fieldHooks(start) {
     const wasm = window.frameWasm;
     window.frameWasm = Object.create(wasm);
     undo.push(() => { window.frameWasm = wasm; });
-    for (const key of ['preflightFieldWrites', 'hashOwnerFields', 'hashLayout'])
+    for (const key of ['preflightFieldWrites', 'hashOwnerFields', 'hashLayout', 'browserRows'])
       wrap(window.frameWasm, key, 'wasm.');
     const inner = document.getElementById('obInner');
     const html = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
@@ -111,7 +111,7 @@ function profileSummary({nodes, samples, timeDeltas}) {
   assert.ok(samples?.length > 0);
   const focus = new Set([
     'commit', 'snapshot', 'openSnapshot', 'checkpoint', 'encode', 'decode', 'copyJson',
-    'render', 'frameReadHierarchy', 'renderTree', 'frameBrowserRowHTML', 'renderAttributes',
+    'render', 'frameReadHierarchy', 'renderTree', 'frameDrawBrowser', 'frameBrowserTarget', 'browserRows', 'renderAttributes',
     'frameSyncEngineVisibility', 'frameComputeEffectiveVisibility', 'frameAuthoring',
     'syncNativeObjects', 'installNativeRecords', 'reserveObjects', 'reservationPlan',
     'setVisibility', 'syncReplicas', 'drawGizmo', 'syncActiveCameraAutoStart',
@@ -245,7 +245,7 @@ function installLayoutMarks(start) {
           const stack = new Error().stack || '';
           item.stack = ['worldPerPixel', 'nodeBounds', 'objectSelectionBounds', 'objectBoundsUnion',
             'syncPoseWorld', 'syncReplicas', 'syncNativeObjects', 'drawGizmo', 'frameSyncEngineVisibility',
-            'frameBrowserMounted', 'renderTree', 'frameReadHierarchy', 'renderAttributes', 'syncHUD']
+            'frameDrawBrowser', 'renderTree', 'frameReadHierarchy', 'renderAttributes', 'syncHUD']
             .filter(name => stack.includes(name + ' ('));
         }
       }

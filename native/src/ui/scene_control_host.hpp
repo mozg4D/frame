@@ -134,32 +134,15 @@ public:
     editor::CommandResult requestCommand(std::string_view op, const editor::CommandArgs& args,
         editor::CommandBus& bus, SceneStore& scene, u32 timeoutMs,
         const std::function<void(const std::string&)>& onToolExecuted);
+    editor::CommandResult idleStatus() const;
+
+    bool waitUntilReady(u32 timeoutMs = 10000u);
+
+private:
     editor::CommandResult requestRuntime(const std::string& op, const std::string& argsJson,
         editor::CommandBus& bus, SceneStore& scene, u32 timeoutMs,
         const std::function<void(const std::string&)>& onToolExecuted = nullptr);
 
-    // Diagnostic adapters use the same protocol and return wire text.
-    bool callRuntimeCommand(const std::string& op,
-                            const std::string& argsJson,
-                            editor::CommandBus& bus,
-                            SceneStore& scene,
-                            std::string& outJson,
-                            u32 timeoutMs = 8000u,
-                            const std::function<void(const std::string& toolName)>& onToolExecuted = nullptr);
-
-    editor::CommandResult idleStatus() const;
-
-    // Captures a PNG/BMP-compatible RGBA snapshot or evaluates a diagnostic script (for tests).
-    bool waitUntilReady(u32 timeoutMs = 10000u);
-
-    bool evalDiagnosticJson(const std::string& jsExpr,
-                            editor::CommandBus& bus,
-                            SceneStore& scene,
-                            std::string& outJson,
-                            u32 timeoutMs = 5000u,
-                            const std::function<void(const std::string& toolName)>& onToolExecuted = nullptr);
-
-private:
     bool ensureThreadStarted(HWND ownerHwnd, bool showInitially);
     void staThreadMain(HWND ownerHwnd, bool showInitially);
     void enqueueToWeb(std::string jsonUtf8);

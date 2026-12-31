@@ -209,7 +209,7 @@ struct BooleanResult {
     BooleanReport report{};
 };
 
-// --- Core building blocks (also directly unit-testable from C++ and WASM) ---
+// --- Core building blocks ---
 
 bool partsBoundsOverlap(std::span<const RawPart> parts);
 FlatRawMesh nativeOperandParts(std::span<const RawPart> parts);

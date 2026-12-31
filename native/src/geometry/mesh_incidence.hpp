@@ -23,10 +23,10 @@ std::vector<u32> remapHardEdges(std::span<const u32> pairs, std::span<const u32>
 using EdgeSet = std::unordered_set<u64>;
 EdgeSet hardEdgeSet(std::span<const u32> rows, std::span<const u32> pairs);
 
-// Each triangle corner names its outgoing edge. Keep only one representative
-// of a non-manifold edge, and never use it to connect two smoothing fans.
+// Empty rows preserve original vertex IDs. Each corner names its outgoing edge.
+// A non-manifold edge keeps one representative without joining smoothing fans.
 constexpr u32 boundary = kInvalidU32, multiple = boundary - 1, omitted = boundary - 2;
-std::vector<u32> edgeMates(std::span<const u32> indices, std::span<const u32> rows,
+std::vector<u32> edgeMates(std::span<const u32> indices, std::span<const u32> rows = {},
                            std::span<const u8> faceValid = {});
 
 inline f64 dihedralCos(Vec3d a, Vec3d b, bool sameDirection) {

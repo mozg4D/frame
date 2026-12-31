@@ -273,6 +273,7 @@ u32 projectBrowser(std::span<BrowserNode> nodes, std::span<BrowserRow> rows) {
     for (auto it = rows.rbegin(); it != rows.rend(); ++it) {
         const u32 slot = it->denseSlot;
         auto& node = nodes[slot];
+        if (node.flags & N::Hidden) continue;
         auto& first = node.parent == kInvalidU32 ? head : nodes[node.parent].first;
         node.next = first;
         first = slot;
@@ -287,15 +288,13 @@ u32 projectBrowser(std::span<BrowserNode> nodes, std::span<BrowserRow> rows) {
     u32 count = 0, depth = 0;
     for (u32 slot = head; slot != kInvalidU32;) {
         const auto& node = nodes[slot];
-        if (!(node.flags & N::Hidden)) {
-            const bool children = node.first != kInvalidU32;
-            const bool open = !children || !(node.flags & N::Folded);
-            rows[count++] = {slot, depth, children, open};
-            if (children && open) {
-                ++depth;
-                slot = node.first;
-                continue;
-            }
+        const bool children = node.first != kInvalidU32;
+        const bool open = !children || !(node.flags & N::Folded);
+        rows[count++] = {slot, depth, children, open};
+        if (children && open) {
+            ++depth;
+            slot = node.first;
+            continue;
         }
         while (nodes[slot].next == kInvalidU32 && depth) {
             slot = nodes[slot].parent;

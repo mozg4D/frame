@@ -1,16 +1,15 @@
 #include "io/mesh_io.hpp"
+#include "io/field_reader.hpp"
 #include "geometry/position_index.hpp"
 #include "io/polygon_import.hpp"
 #include "core/utf8_path.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <cstdlib>
 #ifndef __EMSCRIPTEN__
-#include <fstream>
+#include "io/file_bytes.hpp"
 #endif
 #include <iomanip>
 #include <limits>
@@ -91,61 +90,11 @@ std::string objTextureName(const TextureAssetRecord& asset, size_t index, std::s
     else if (b.size() >= 3 && b[0] == 255 && b[1] == 216 && b[2] == 255) ext = ".jpg";
     else if (b.size() >= 12 && std::memcmp(b.data(), "RIFF", 4) == 0 && std::memcmp(b.data()+8, "WEBP", 4) == 0) ext = ".webp";
     else if (b.size() >= 2 && b[0] == 'B' && b[1] == 'M') ext = ".bmp";
-    if (ext.empty() || ext.size() > 8 || ext.find_first_not_of(".abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != std::string::npos) ext = ".bin";
+    if (ext.empty() || ext.find_first_not_of(".abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != std::string::npos) ext = ".bin";
     return pathToUtf8(pathFromUtf8(std::string(mtlName)).stem()) + "_texture_" + std::to_string(index) + ext;
 }
 
 constexpr const char* objMapKeys[kMapSlotCount] = {"map_Kd", "map_d", "map_Ke", "map_ORM", "map_Pr", "map_Pm", "norm", "map_AO"};
-
-#ifndef __EMSCRIPTEN__
-bool readFileAllBytes(const std::filesystem::path& path, std::vector<u8>& out, std::string* err) {
-    const bool success = checkedImport([&]() -> bool {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f.is_open()) {
-        if (err) *err = "Failed to open file: " + pathToUtf8(path);
-        return false;
-    }
-    const auto sz = f.tellg();
-    if (sz < 0) {
-        if (err) *err = "Failed to read file size";
-        return false;
-    }
-    const u64 byteCount = static_cast<u64>(static_cast<std::streamoff>(sz));
-    if (byteCount > std::numeric_limits<size_t>::max() ||
-        byteCount > static_cast<u64>(std::numeric_limits<std::streamsize>::max()) ||
-        byteCount > out.max_size()) {
-        if (err) *err = "File size exceeds addressable storage";
-        return false;
-    }
-    out.resize(static_cast<size_t>(byteCount));
-    f.seekg(0, std::ios::beg);
-    if (byteCount > 0 && !f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()))) {
-        if (err) *err = "Truncated file read";
-        out.clear();
-        return false;
-    }
-    return true;
-    }, err);
-    if (!success) out.clear();
-    return success;
-}
-
-bool writeFileAllBytes(const std::filesystem::path& path, std::span<const u8> bytes, std::string* err) {
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f.is_open()) {
-        if (err) *err = "Failed to create file: " + pathToUtf8(path);
-        return false;
-    }
-    if (!bytes.empty()) {
-        f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    }
-    if (!f.good()) {
-        if (err) *err = "Failed to write file: " + pathToUtf8(path);
-        return false;
-    }
-    return true;
-}
-#endif
 
 void rgbToFrameHsl(f32 r, f32 g, f32 b, f64& outH, f64& outS, f64& outL) {
     const f64 rf = std::clamp<f64>(r, 0.0, 1.0);
@@ -170,14 +119,14 @@ void rgbToFrameHsl(f32 r, f32 g, f32 b, f64& outH, f64& outS, f64& outL) {
 }
 
 #ifndef __EMSCRIPTEN__
-bool parseMtlFile(const std::filesystem::path& mtlPath,
+bool parseMtlFile(const ImportFiles& files, const std::filesystem::path& mtlPath,
                   SceneStore& scene,
                   std::unordered_map<std::string, u32>& outMatByName,
                   u32& outAddedMats) {
-    std::vector<u8> rawBytes;
-    if (!readFileAllBytes(mtlPath, rawBytes, nullptr)) return false;
+    std::string text;
+    if (!readFileBytes(mtlPath, text, nullptr, &files)) return false;
     std::vector<ParsedMtlMaterial> parsed;
-    parseMtlText(std::string_view(reinterpret_cast<const char*>(rawBytes.data()), rawBytes.size()), parsed);
+    parseMtlText(text, parsed);
     for (const auto& pm : parsed) {
         MaterialRecord curMat{};
         curMat.name = pm.name;
@@ -196,11 +145,13 @@ bool parseMtlFile(const std::filesystem::path& mtlPath,
             if (rel.empty()) continue;
             TextureAssetRecord asset{};
             asset.uid = nextImportGuid();
-            asset.path = rel;
             std::filesystem::path safeMapPath;
-            if (!resolveSafeRelativePath(mtlPath.parent_path(), rel, safeMapPath) ||
-                !readFileAllBytes(safeMapPath, asset.encodedBytes, nullptr))
-                asset.encodedBytes.clear();
+            if (resolveSafeRelativePath(mtlPath.parent_path(), rel, safeMapPath)) {
+                std::error_code ec;
+                const auto relative = std::filesystem::relative(safeMapPath, files.directory, ec);
+                if (!ec) asset.path = pathToUtf8(relative);
+                readFileBytes(safeMapPath, asset.encodedBytes, nullptr, &files);
+            }
             const u32 ai = scene.addTextureAsset(std::move(asset));
             curMat.mapAssets[slot] = ai;
             curMat.mapGuids[slot] = scene.textureAssets()[ai].uid;
@@ -220,13 +171,6 @@ void parseMtlText(std::string_view text, std::vector<ParsedMtlMaterial>& out) {
     auto clamp01 = [](f64 v) -> f64 {
         return std::isfinite(v) ? std::clamp(v, 0.0, 1.0) : 0.0;
     };
-    auto trim = [](std::string_view s) -> std::string_view {
-        size_t a = 0, b = s.size();
-        while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
-        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
-        return s.substr(a, b - a);
-    };
-
     struct Draft {
         std::string name;
         f64 kd[3] = {0.5, 0.5, 0.5};
@@ -253,21 +197,10 @@ void parseMtlText(std::string_view text, std::vector<ParsedMtlMaterial>& out) {
         out.push_back(std::move(m));
     };
 
-    size_t pos = 0;
-    while (pos < text.size()) {
-        size_t nl = text.find('\n', pos);
-        if (nl == std::string_view::npos) nl = text.size();
-        std::string_view raw = text.substr(pos, nl - pos);
-        pos = (nl < text.size()) ? nl + 1 : nl;
-        const size_t hashPos = raw.find('#');
-        if (hashPos != std::string_view::npos) raw = raw.substr(0, hashPos);
-        const std::string_view line = trim(raw);
-        if (line.empty()) continue;
-
-        size_t sp = 0;
-        while (sp < line.size() && line[sp] != ' ' && line[sp] != '\t') ++sp;
-        const std::string_view kind = line.substr(0, sp);
-        const std::string_view rest = trim(line.substr(sp));
+    WavefrontReader reader(text);
+    while (reader.next()) {
+        const auto kind = reader.key;
+        const auto rest = reader.value;
         if (kind == "newmtl") {
             flush();
             cur = Draft{};
@@ -281,8 +214,7 @@ void parseMtlText(std::string_view text, std::vector<ParsedMtlMaterial>& out) {
 
         auto readNums = [](std::string_view s, f64* dst, int maxCount) -> int {
             int n = 0;
-            std::istringstream iss{std::string(s)};
-            while (n < maxCount && (iss >> dst[n])) ++n;
+            while (n < maxCount && parseFieldDecimal(nextField(s), dst[n])) ++n;
             return n;
         };
         f64 vals[3] = {0.0, 0.0, 0.0};
@@ -317,10 +249,7 @@ void parseMtlText(std::string_view text, std::vector<ParsedMtlMaterial>& out) {
         } else {
             for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
                 if (kind != objMapKeys[slot] && !(slot == kMapNormal && (kind == "map_Bump" || kind == "bump"))) continue;
-                std::string_view rel = rest;
-                if (rel.empty() || rel.front() == '-') break;
-                if (rel.size() >= 2 && rel.front() == '"' && rel.back() == '"') rel = rel.substr(1, rel.size() - 2);
-                cur.mapPaths[slot] = std::string(rel);
+                cur.mapPaths[slot] = reader.mapPath();
                 break;
             }
         }
@@ -332,192 +261,117 @@ void parseMtlText(std::string_view text, std::vector<ParsedMtlMaterial>& out) {
 // STL Import / Export
 // =============================================================================
 
-bool decodeStlGeometry(std::span<const u8> bytes, f64 mmToSceneScale, StlPolicy policy,
+bool decodeStlGeometry(std::span<const u8> bytes, f64 mmToSceneScale,
                        std::vector<Vec3f>& positions, std::vector<u32>& indices, std::string* outError) {
     positions.clear();
     indices.clear();
-    const bool strict = policy == StlPolicy::CompleteFile;
-    if (!std::isfinite(mmToSceneScale)) { if (outError) *outError = "Non-finite STL scale"; return false; }
-    if (bytes.size() < 15) {
-        if (outError) *outError = "STL file is too short.";
-        return false;
-    }
-
-    // Binary STL check: exact size match (84 + triCount * 50), or padded binary when header is not ASCII `solid ... facet`
-    auto looksLikeAsciiStlHeader = [](std::span<const u8> b) -> bool {
-        const size_t n = std::min<size_t>(256u, b.size());
-        auto isWs = [](u8 c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; };
-        auto isWord = [](u8 c) {
-            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
-        };
-        auto ieq = [&](size_t pos, const char* lit, size_t len) {
-            if (pos + len > n) return false;
-            for (size_t i = 0; i < len; ++i) {
-                u8 c = b[pos + i];
-                if (c >= 'A' && c <= 'Z') c = static_cast<u8>(c + 32u);
-                if (c != static_cast<u8>(lit[i])) return false;
-            }
-            return true;
-        };
-        size_t i = 0u;
-        while (i < n && isWs(b[i])) ++i;
-        if (!ieq(i, "solid", 5u) || (i + 5u < n && isWord(b[i + 5u]))) return false;
-        for (size_t j = i + 5u; j + 5u <= n; ++j) {
-            if (!isWord(b[j - 1u]) && ieq(j, "facet", 5u) && (j + 5u == n || !isWord(b[j + 5u]))) return true;
-        }
+    auto fail = [&](const char* message) {
+        if (outError) *outError = message;
         return false;
     };
+    if (!std::isfinite(mmToSceneScale)) return fail("Non-finite STL scale");
+    if (bytes.size() < 15) return fail("STL file is too short.");
 
-    bool isBinary = false;
-    u32 binaryTriCount = 0;
+    std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    if (text.starts_with("\xef\xbb\xbf")) text.remove_prefix(3);
+    const auto skipName = [](std::string_view& s) {
+        const auto end = s.find_first_of("\r\n\0", 0, 3);
+        if (end != s.npos && s[end] == '\0') return false;
+        s.remove_prefix(end == s.npos ? s.size() : end);
+        return true;
+    };
+    const auto asciiHeader = [&]() {
+        auto src = text;
+        if (!equalsIgnoreCase(nextField(src), "solid") || !skipName(src)) return false;
+        const auto first = nextField(src);
+        return equalsIgnoreCase(first, "facet") || equalsIgnoreCase(first, "endsolid");
+    };
+
+    // Size distinguishes binary exports even when their header begins with
+    // "solid". Prefer an exact record count in either byte order, then
+    // accept trailing padding on little-endian records.
+    u32 records = 0;
+    bool little = true;
     if (bytes.size() >= 84) {
-        std::memcpy(&binaryTriCount, bytes.data() + 80, 4);
-        const u64 expected = 84ull + static_cast<u64>(binaryTriCount) * 50ull;
-        if (expected == bytes.size()) {
-            isBinary = true;
-        } else if (binaryTriCount > 0 && expected < bytes.size() && !looksLikeAsciiStlHeader(bytes)) {
-            isBinary = true;
-        }
+        const auto size = bytes.size() - 84;
+        records = loadField<u32>(bytes.data() + 80);
+        if (u64{records} * 50 != size) {
+            if (u64{std::byteswap(records)} * 50 == size) {
+                records = std::byteswap(records);
+                little = false;
+            } else if (records > size / 50 || asciiHeader()) records = 0;
+        } else if (!records) return fail("STL contains no triangles.");
     }
 
-    if (isBinary && !binaryTriCount) {
-        if (outError) *outError = "STL contains no triangles.";
-        return false;
-    }
-    geometry::PositionIndex vertWeld(isBinary ? binaryTriCount : 256u);
-    auto addWeldedVert = [&](f32 sx, f32 sy, f32 sz) -> u32 {
-        // Frame contract: STL Z-up -> Frame Y-up: (x, y, z)_stl -> (x, z, -y)_frame
-        Vec3f p{};
-        if (mmToSceneScale == 1.0) p = {sx, sz, -sy};
-        else if (!scaledPosition(sx, sz, -sy, mmToSceneScale, p)) return kInvalidU32;
-        return vertWeld.insert(p, positions, true);
+    geometry::PositionIndex weld(records);
+    const auto vertex = [&](f32 x, f32 y, f32 z) {
+        Vec3f p{x, z, -y}; // Z-up STL to Y-up Frame, preserving winding.
+        if (mmToSceneScale != 1.0 && !scaledPosition(x, z, -y, mmToSceneScale, p)) return kInvalidU32;
+        return weld.insert(p, positions, true);
     };
-
-    if (isBinary) {
-        positions.reserve(binaryTriCount);
-        indices.reserve(static_cast<size_t>(binaryTriCount) * 3u);
-        const u8* ptr = bytes.data() + 84;
-        for (u32 t = 0; t < binaryTriCount; ++t) {
-            // Skip 12-byte STL stored normal (Frame contract: stored STL normals are not authoritative!)
-            f32 v[9]{};
-            std::memcpy(v, ptr + 12, 36);
-            ptr += 50;
-            bool finite = true;
-            for (f32 f : v) if (!std::isfinite(f)) { finite = false; break; }
-            if (!finite) {
-                // As in convertBinarySTL, small web imports skip a bad facet.
-                if (!strict && binaryTriCount < 8192u) continue;
-                if (outError) *outError = "STL contains a NaN or infinite coordinate.";
-                return false;
-            }
-            const u32 i0 = addWeldedVert(v[0], v[1], v[2]);
-            const u32 i1 = addWeldedVert(v[3], v[4], v[5]);
-            const u32 i2 = addWeldedVert(v[6], v[7], v[8]);
-            if (i0 == kInvalidU32 || i1 == kInvalidU32 || i2 == kInvalidU32) {
-                if (outError) *outError = "STL coordinate or index exceeds storage range";
-                return false;
-            }
-            if (strict && (i0 == i1 || i1 == i2 || i2 == i0)) continue;
-            indices.push_back(i0);
-            indices.push_back(i1);
-            indices.push_back(i2);
+    f32 points[9];
+    const auto facet = [&]() {
+        for (f32 value : points) {
+            if (!std::isfinite(value)) return fail("STL contains a NaN or infinite coordinate.");
         }
-    } else if (strict) {
-        // A facet is published only after its complete grammar has been read.
-        std::istringstream iss(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
-        std::string tok, tail;
-        auto token = [&](std::string_view expected) { return (iss >> tok) && tok == expected; };
-        auto malformed = [&]() { if (outError) *outError = "Malformed or truncated ASCII STL"; return false; };
-        bool haveSolid = false;
-        while (iss >> tok) {
-            if (tok != "solid") return malformed();
-            haveSolid = true;
-            std::getline(iss, tail);
-            bool ended = false;
-            while (iss >> tok) {
-                if (tok == "endsolid") { std::getline(iss, tail); ended = true; break; }
-                if (tok != "facet" || !token("normal")) return malformed();
-                f64 nx, ny, nz;
-                if (!(iss >> nx >> ny >> nz) || !token("outer") || !token("loop")) return malformed();
-                u32 tri[3]{};
-                for (u32 c = 0; c < 3; ++c) {
-                    f32 x, y, z;
-                    if (!token("vertex") || !(iss >> x >> y >> z) ||
-                        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return malformed();
-                    tri[c] = addWeldedVert(x, y, z);
-                    if (tri[c] == kInvalidU32) return malformed();
+        const u32 a = vertex(points[0], points[1], points[2]);
+        const u32 b = vertex(points[3], points[4], points[5]);
+        const u32 c = vertex(points[6], points[7], points[8]);
+        if (a == kInvalidU32 || b == kInvalidU32 || c == kInvalidU32)
+            return fail("STL coordinate or index exceeds storage range");
+        if (a != b && b != c && a != c) {
+            if (indices.size() > indices.max_size() - 3) return fail("STL index storage overflow");
+            indices.push_back(a);
+            indices.push_back(b);
+            indices.push_back(c);
+        }
+        return true;
+    };
+    if (records) {
+        if (records > positions.max_size() || records > indices.max_size() / 3u)
+            return fail("STL exceeds addressable storage");
+        positions.reserve(records);
+        indices.reserve(static_cast<size_t>(records) * 3u);
+        const u8* record = bytes.data() + 84;
+        for (u32 i = 0; i < records; ++i, record += 50) {
+            // Skip the stored normal. The mesh computes normals from geometry.
+            if (little == (std::endian::native == std::endian::little))
+                std::memcpy(points, record + 12, sizeof(points));
+            else
+                for (size_t c = 0; c < 9; ++c) points[c] = loadField<f32>(record + 12 + 4 * c, little);
+            if (!facet()) return false;
+        }
+    } else {
+        const auto token = [&](std::string_view expected) {
+            return equalsIgnoreCase(nextField(text), expected);
+        };
+        const auto malformed = [&] { return fail("Malformed or truncated ASCII STL"); };
+        while (true) {
+            const auto start = nextField(text);
+            if (start.empty()) break;
+            if (!equalsIgnoreCase(start, "solid") || !skipName(text)) return malformed();
+            while (true) {
+                const auto keyword = nextField(text);
+                if (equalsIgnoreCase(keyword, "endsolid")) {
+                    if (!skipName(text)) return malformed();
+                    break;
+                }
+                if (!equalsIgnoreCase(keyword, "facet") || !token("normal")) return malformed();
+                f64 value;
+                for (size_t i = 0; i < 3; ++i)
+                    if (!parseFieldDecimal(nextField(text), value)) return malformed();
+                if (!token("outer") || !token("loop")) return malformed();
+                for (size_t c = 0; c < 9; ++c) {
+                    if ((c % 3 == 0 && !token("vertex")) || !parseFieldDecimal(nextField(text), value) ||
+                        std::abs(value) > std::numeric_limits<f32>::max()) return malformed();
+                    points[c] = static_cast<f32>(value);
                 }
                 if (!token("endloop") || !token("endfacet")) return malformed();
-                if (tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2])
-                    indices.insert(indices.end(), tri, tri + 3);
-            }
-            if (!ended) return malformed();
-        }
-        if (!haveSolid) return malformed();
-    } else {
-        // The PWA can recover unwrapped ASCII vertex triples. Match its decimal
-        // grammar (including exponents) without copying the entire source.
-        const auto ws = [](u8 c) { return c == ' ' || (c >= 9 && c <= 13); };
-        const auto digit = [](u8 c) { return c >= '0' && c <= '9'; };
-        const auto word = [&](u8 c) { return digit(c) || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; };
-        const size_t n = bytes.size();
-        auto number = [&](size_t& i, f32& value) {
-            if (i >= n || !ws(bytes[i])) return false;
-            while (i < n && ws(bytes[i])) ++i;
-            const size_t start = i;
-            if (i < n && (bytes[i] == '+' || bytes[i] == '-')) ++i;
-            size_t before = i;
-            while (i < n && digit(bytes[i])) ++i;
-            bool any = i > before;
-            if (i < n && bytes[i] == '.') {
-                before = ++i;
-                while (i < n && digit(bytes[i])) ++i;
-                any |= i > before;
-            }
-            if (!any) return false;
-            if (i < n && (bytes[i] == 'E' || bytes[i] == 'e')) {
-                size_t end = i + 1;
-                if (end < n && (bytes[end] == '+' || bytes[end] == '-')) ++end;
-                if (end < n && digit(bytes[end])) {
-                    while (end < n && digit(bytes[end])) ++end;
-                    i = end;
-                }
-            }
-            const auto* data = reinterpret_cast<const char*>(bytes.data() + start);
-            const std::string token(data, i - start);
-            value = static_cast<f32>(std::strtod(token.c_str(), nullptr));
-            return true;
-        };
-        Vec3f tri[3]{};
-        size_t count = 0;
-        for (size_t pos = 0; pos + 6 < n; ++pos) {
-            if (pos && word(bytes[pos - 1])) continue;
-            size_t i = pos;
-            for (char c : std::string_view("vertex")) {
-                if ((bytes[i] | 32) != c) break;
-                ++i;
-            }
-            auto& p = tri[count];
-            if (i != pos + 6 || !number(i, p.x) || !number(i, p.y) || !number(i, p.z)) continue;
-            pos = i - 1;
-            if (++count != 3) continue;
-            count = 0;
-            bool finite = true;
-            for (auto v : tri) finite &= std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
-            if (!finite) continue;
-            for (auto v : tri) {
-                const auto id = addWeldedVert(v.x, v.y, v.z);
-                if (id == kInvalidU32) { if (outError) *outError = "STL vertex out of range"; return false; }
-                indices.push_back(id);
+                if (!facet()) return false;
             }
         }
     }
-
-    if (indices.size() < 3) {
-        if (outError) *outError = isBinary ? "STL contains no valid triangles." : "Invalid STL: no valid triangles found.";
-        return false;
-    }
-
+    if (indices.empty()) return fail("STL contains no valid triangles.");
     return true;
 }
 
@@ -534,7 +388,7 @@ bool importStlBytes(std::span<const u8> bytes,
     outResult = MeshImportResult{};
     CanonicalMesh cm{};
     cm.name = meshName.empty() ? "STL_Mesh" : meshName;
-    if (!decodeStlGeometry(bytes, mmToSceneScale, StlPolicy::CompleteFile, cm.positions, cm.indices, outError)) return false;
+    if (!decodeStlGeometry(bytes, mmToSceneScale, cm.positions, cm.indices, outError)) return false;
 
     cm.creaseAngleDeg = 44.0f;
     cm.computeCreaseNormals();
@@ -569,25 +423,6 @@ bool importStlBytes(std::span<const u8> bytes,
     outResult.worldBounds = box;
     return true;
     }, outError);
-}
-
-bool loadStlFile(const std::filesystem::path& path,
-                 SceneStore& scene,
-                 std::vector<CanonicalMesh>& meshes,
-                 JobSystem& jobs,
-                 MeshImportResult& outResult,
-                 bool merge,
-                 f64 mmToSceneScale,
-                 std::string* outError) {
-#ifdef __EMSCRIPTEN__
-    (void)path; (void)scene; (void)meshes; (void)jobs; (void)outResult; (void)merge; (void)mmToSceneScale;
-    if (outError) *outError = "Filesystem STL I/O unavailable in WASM";
-    return false;
-#else
-    std::vector<u8> bytes;
-    if (!readFileAllBytes(path, bytes, outError)) return false;
-    return importStlBytes(bytes, pathToUtf8(path.stem()), scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
-#endif
 }
 
 bool writeStlTriangles(std::span<const Vec3f> positions, std::span<const u32> indices,
@@ -669,7 +504,7 @@ bool saveStlFile(const std::filesystem::path& path,
         if (outError) *outError = "No visible geometry to export as STL";
         return false;
     }
-    return writeFileAllBytes(path, bytes, outError);
+    return writeFileBytes(path, bytes, outError);
 #endif
 }
 
@@ -679,7 +514,7 @@ bool saveStlFile(const std::filesystem::path& path,
 
 static bool importObjBytesImpl(std::span<const u8> bytes,
                     const std::string& baseName,
-                    const std::filesystem::path& searchDir,
+                    const ImportFiles* files,
                     SceneStore& scene,
                     std::vector<CanonicalMesh>& meshes,
                     JobSystem& jobs,
@@ -697,27 +532,20 @@ static bool importObjBytesImpl(std::span<const u8> bytes,
     PolygonInput input;
     if (!parseObj(bytes, mmToSceneScale, input, outError)) return false;
     auto malformed = [&](const char* reason) { if (outError) *outError = reason; return false; };
-    std::vector<std::filesystem::path> mtlPaths;
     std::unordered_map<std::string, u32> matByName;
     u32 addedMats = 0;
-#ifndef __EMSCRIPTEN__
-    if (!searchDir.empty()) for (const auto ref : input.libraries) {
-        auto relative = input.text(ref);
-        if (relative.size() >= 2 && relative.front() == '"' && relative.back() == '"')
-            relative = relative.substr(1, relative.size() - 2);
-        std::filesystem::path path;
-        if (!relative.empty() && resolveSafeRelativePath(searchDir, std::string(relative), path))
-            mtlPaths.push_back(std::move(path));
-    }
-#endif
     // Parsing/validation above never mutates the loaded document.
     if (!merge) { scene.clear(); meshes.clear(); }
     const size_t texBefore  = merge ? scene.textureAssets().size() : 0u;
     const size_t matsBefore = merge ? scene.materials().size() : 0u;
 #ifndef __EMSCRIPTEN__
-    for (const auto& path : mtlPaths) parseMtlFile(path, scene, matByName, addedMats);
+    if (files) for (const auto ref : input.libraries) {
+        std::filesystem::path path;
+        if (resolveSafeRelativePath(files->directory, input.text(ref), path))
+            parseMtlFile(*files, path, scene, matByName, addedMats);
+    }
 #else
-    (void)searchDir; (void)mtlPaths; (void)addedMats;
+    (void)files;
 #endif
 
     HistoryEntry mergeHist{};
@@ -840,7 +668,7 @@ static bool importObjBytesImpl(std::span<const u8> bytes,
 
 bool importObjBytes(std::span<const u8> bytes,
                     const std::string& baseName,
-                    const std::filesystem::path& searchDir,
+                    const ImportFiles* files,
                     SceneStore& scene,
                     std::vector<CanonicalMesh>& meshes,
                     JobSystem& jobs,
@@ -863,7 +691,7 @@ bool importObjBytes(std::span<const u8> bytes,
             if (outError) *outError = "Too many OBJ destination meshes";
             return false;
         }
-        if (!importObjBytesImpl(bytes, baseName, searchDir, staged, importedMeshes, jobs,
+        if (!importObjBytesImpl(bytes, baseName, files, staged, importedMeshes, jobs,
                                 importedResult, merge, mmToSceneScale, outError, meshBase)) return false;
         if (merge) {
             if (importedMeshes.size() > meshes.max_size() - meshes.size()) {
@@ -879,25 +707,6 @@ bool importObjBytes(std::span<const u8> bytes,
         outResult = std::move(importedResult);
         return true;
     }, outError);
-}
-
-bool loadObjFile(const std::filesystem::path& path,
-                 SceneStore& scene,
-                 std::vector<CanonicalMesh>& meshes,
-                 JobSystem& jobs,
-                 MeshImportResult& outResult,
-                 bool merge,
-                 f64 mmToSceneScale,
-                 std::string* outError) {
-#ifdef __EMSCRIPTEN__
-    (void)path; (void)scene; (void)meshes; (void)jobs; (void)outResult; (void)merge; (void)mmToSceneScale;
-    if (outError) *outError = "Filesystem OBJ I/O unavailable in WASM";
-    return false;
-#else
-    std::vector<u8> bytes;
-    if (!readFileAllBytes(path, bytes, outError)) return false;
-    return importObjBytes(bytes, pathToUtf8(path.stem()), path.parent_path(), scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
-#endif
 }
 
 bool exportSceneToObjText(const SceneStore& scene,
@@ -1104,11 +913,11 @@ bool saveObjFile(const std::filesystem::path& path,
             // OBJ/MTL permits unresolved external maps. Only embedded images
             // need generated companions; path-only maps remain external URIs.
             if (asset.encodedBytes.empty()) continue;
-            if (!writeFileAllBytes(path.parent_path() / pathFromUtf8(objTextureName(asset, ai, pathToUtf8(mtlPath.filename()))), asset.encodedBytes, outError)) return false;
+            if (!writeFileBytes(path.parent_path() / pathFromUtf8(objTextureName(asset, ai, pathToUtf8(mtlPath.filename()))), asset.encodedBytes, outError)) return false;
         }
-        if (!writeFileAllBytes(mtlPath, {reinterpret_cast<const u8*>(mtlText.data()), mtlText.size()}, outError)) return false;
+        if (!writeFileBytes(mtlPath, {reinterpret_cast<const u8*>(mtlText.data()), mtlText.size()}, outError)) return false;
     }
-    return writeFileAllBytes(path, {reinterpret_cast<const u8*>(objText.data()), objText.size()}, outError);
+    return writeFileBytes(path, {reinterpret_cast<const u8*>(objText.data()), objText.size()}, outError);
 #endif
 }
 

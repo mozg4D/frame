@@ -7,7 +7,9 @@ set(FRAME_CORE_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/core/frame_value.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/core/job_system.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/core/pure_math.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/core/sha256.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/io/gzip_codec.cpp"
+    "$<$<NOT:$<PLATFORM_ID:Emscripten>>:${CMAKE_CURRENT_LIST_DIR}/platform/available_memory.cpp>"
 )
 
 set(FRAME_GEOMETRY_SOURCES
@@ -15,7 +17,6 @@ set(FRAME_GEOMETRY_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/geometry/boolean_csg.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/boolean_kernel.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/boolean_planar.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/geometry/cad_generators.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/cage_resolver.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/canonical_mesh.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/mesh_incidence.cpp"
@@ -26,6 +27,7 @@ set(FRAME_GEOMETRY_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/geometry/mesh_edit.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/mesh_unite.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/normal_map_kernel.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/geometry/planar_triangulation.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/primitives.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/procedural_plants.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/quad_spline_patch.cpp"
@@ -71,6 +73,7 @@ set(FRAME_SCENE_SOURCES
 
 set(FRAME_IO_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/io/extra_io.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/io/three_mf_writer.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/io/file_policy.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/io/gltf_io.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/io/hash_codec.cpp"

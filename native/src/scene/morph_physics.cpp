@@ -1567,7 +1567,7 @@ bool SplinePhysicsTag::step(SplineCageData& cage, f64 dtSec, const std::vector<V
     const size_t ns = cage.segments.size();
     std::vector<f64> posFlat(nv * 3u), prevFlat(nv * 3u), velFlat(nv * 3u), restFlat(nv * 3u), targFlat(nv * 3u);
     std::vector<f64> invM(nv, 0.0);
-    u32 dynCount = 0u, pinCount = 0u;
+    editor::physics_edit::PhysicsMassSummary counts;
     for (size_t i = 0; i < nv; ++i) {
         const f64 m = i < vertexMasses.size() ? vertexMasses[i] : vertexMass;
         if (!validMass(m)) return false;
@@ -1576,13 +1576,7 @@ bool SplinePhysicsTag::step(SplineCageData& cage, f64 dtSec, const std::vector<V
                               ? (*kinematicTargets)[i]
                               : ((m == 0.0) ? cage.vertices[i].pos : restPos[i]);
         if (hasKin && (!std::isfinite(tgt.x) || !std::isfinite(tgt.y) || !std::isfinite(tgt.z))) return false;
-        if (m == 0.0) {
-            invM[i] = 0.0;
-            ++pinCount;
-        } else {
-            invM[i] = 1.0 / m;
-            ++dynCount;
-        }
+        invM[i] = counts.addMass(m);
         const size_t o = i * 3u;
         posFlat[o]  = cage.vertices[i].pos.x; posFlat[o + 1]  = cage.vertices[i].pos.y; posFlat[o + 2]  = cage.vertices[i].pos.z;
         prevFlat[o] = prevPos[i].x;           prevFlat[o + 1] = prevPos[i].y;           prevFlat[o + 2] = prevPos[i].z;
@@ -1693,8 +1687,8 @@ bool SplinePhysicsTag::step(SplineCageData& cage, f64 dtSec, const std::vector<V
     ++simStep;
     lastKinetic      = ke;
     lastMaxDisp      = maxDisp;
-    lastDynamicVerts = dynCount;
-    lastPinnedVerts  = pinCount;
+    lastDynamicVerts = counts.dynamicVertices;
+    lastPinnedVerts  = counts.pinnedVertices;
     return true;
 }
 

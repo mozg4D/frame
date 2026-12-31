@@ -1,5 +1,7 @@
+#include "geometry/planar_triangulation.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "core/pure_math.hpp"
+#include "core/expansion_budget.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1748,6 +1750,127 @@ bool insertVertexOnTriangleOrEdge(CanonicalMesh& mesh,
     return addPointOnFace(mesh, triIdx, {w0 * invSum, w1 * invSum, w2 * invSum}, outNewLogicalVert, outSourceFaces, nullptr);
 }
 
+namespace web_poly {
+namespace {
+
+struct LineInterval {
+    Vec2d a{}, d{};
+    f64 lo = 0, hi = 1;
+    u64 count = 0;
+
+    f64 parameter(f64 sample) const {
+        if (sample == 0) return lo;
+        if (sample == f64(count)) return hi;
+        return lo + (hi - lo) * (sample / f64(count));
+    }
+    Vec2d pixel(u64 sample, const LineVisibility& view) const {
+        const f64 t = parameter(f64(sample) + 0.5);
+        return {(a.x + d.x * t - view.left) * view.pixelWidth / view.width,
+                (a.y + d.y * t - view.top) * view.pixelHeight / view.height};
+    }
+};
+
+// Clip in the host's screen coordinates, retaining parameters on the original
+// segment. Length and sampling density are measured in physical pixels.
+template<class Batch>
+bool visitLine(LineVisibility& view, std::span<const f64> line, u64 maximum, Batch batch) {
+    if (line.size() < 4 || line.size() % 2 || line.size() / 2 > UINT32_MAX ||
+        !view.pixelWidth || !view.pixelHeight || !(view.width > 0) || !(view.height > 0) ||
+        !std::isfinite(view.left + view.width) || !std::isfinite(view.top + view.height) ||
+        view.first > view.next || view.segment >= line.size() / 2) return false;
+    while (maximum && view.segment + 1 < line.size() / 2) {
+        const auto p = line.data() + 2 * size_t(view.segment);
+        LineInterval s{{p[0], p[1]}, {p[2] - p[0], p[3] - p[1]}};
+        if (!std::isfinite(s.d.x) || !std::isfinite(s.d.y)) return false;
+        const auto clip = [&](f64 a, f64 d, f64 low, f64 length) {
+            if (!d) return a >= low && a < low + length;
+            const f64 x = (low - a) / d, y = (low + length - a) / d;
+            s.lo = std::max(s.lo, std::min(x, y));
+            s.hi = std::min(s.hi, std::max(x, y));
+            return s.lo < s.hi;
+        };
+        if (clip(s.a.x, s.d.x, view.left, view.width) && clip(s.a.y, s.d.y, view.top, view.height)) {
+            const auto pixels = [&](f64 d, f64 length, u32 extent) {
+                return std::min(f64(extent), std::abs(d) * (s.hi - s.lo) * extent / length);
+            };
+            const f64 length = std::hypot(pixels(s.d.x, view.width, view.pixelWidth),
+                                          pixels(s.d.y, view.height, view.pixelHeight));
+            s.count = std::max<u64>(1, static_cast<u64>(std::ceil(length)));
+            if (view.next >= s.count) return false;
+            const u64 take = std::min(maximum, s.count - view.next);
+            if (!batch(s, view.next, view.next + take)) return false;
+            maximum -= take;
+            view.next += take;
+            if (view.next < s.count) break;
+        }
+        ++view.segment;
+        view.next = view.first = 0;
+    }
+    return true;
+}
+
+// Only completed runs are emitted. A dispatch boundary can split a face
+// without adding a seam or changing the first or last interval endpoint.
+template<class Read, class Emit>
+bool visibleRuns(LineVisibility& view, std::span<const f64> line, u64 maximum, Read read, Emit emit) {
+    return visitLine(view, line, maximum, [&](const LineInterval& s, u64 begin, u64 end) {
+        const auto finish = [&](u64 after) {
+            return view.face >= view.faceCount || emit(VisibleLineRun{view.segment + 1, view.face,
+                s.parameter(f64(view.first)), s.parameter(f64(after)), (s.hi - s.lo) / f64(s.count)});
+        };
+        for (u64 j = begin; j < end; ++j) {
+            const u32 face = read(s, j);
+            if (!j || face != view.face) {
+                if (j && !finish(j)) return false;
+                view.first = j;
+                view.face = face;
+            }
+        }
+        return end != s.count || finish(end);
+    });
+}
+
+} // namespace
+
+bool lineVisibilityBatch(LineVisibility& view, std::span<const f64> line, std::span<const u32> ids,
+                         std::vector<u8>& out) {
+    out.clear();
+    if (!view.batch || ids.size() > view.batch) return false;
+    ExpansionBudget heap{ExpansionBudget::remainingBytes()};
+    if (ids.empty()) {
+        // The host queries these points before advancing the cursor with their face IDs.
+        auto cursor = view;
+        const u64 available = heap.remaining / (sizeof(u32) + 2 * sizeof(VisibleLineRun));
+        return available && visitLine(cursor, line, std::min<u64>(view.batch, available),
+            [&](const LineInterval& s, u64 begin, u64 end) {
+                const u64 size = out.size() + (end - begin) * 2 * sizeof(f32);
+                if (!heap.grow(out, size)) return false;
+                size_t offset = out.size();
+                out.resize(static_cast<size_t>(size));
+                for (u64 j = begin; j < end; ++j) {
+                    const auto p = s.pixel(j, view);
+                    const f32 xy[2]{f32(p.x), f32(p.y)};
+                    std::memcpy(out.data() + offset, xy, sizeof(xy));
+                    offset += sizeof(xy);
+                }
+                return true;
+            });
+    }
+    size_t i = 0;
+    return visibleRuns(view, line, ids.size(), [&](const LineInterval&, u64) {
+        const u32 id = ids[i++];
+        return id > view.faceBase ? id - view.faceBase - 1 : kInvalidU32;
+    }, [&](const VisibleLineRun& run) {
+        const u64 size = u64(out.size()) + sizeof(run);
+        if (!heap.grow(out, size)) return false;
+        out.resize(static_cast<size_t>(size));
+        std::memcpy(out.data() + out.size() - sizeof(run), &run, sizeof(run));
+        return true;
+    }) && i == ids.size();
+}
+
+} // namespace web_poly
+
 u32 lineCutWithCamera(CanonicalMesh& mesh,
                       const LineCutCameraDesc& cam,
                       std::span<const Vec2d> screenLine,
@@ -1799,7 +1922,13 @@ u32 lineCutWithCamera(CanonicalMesh& mesh,
         }
     }
 
-    std::vector<f64> lineFlat(screenLine.size() * 2u);
+    ExpansionBudget heap{ExpansionBudget::remainingBytes()};
+    std::vector<f64> lineFlat;
+    if (screenLine.size() > UINT32_MAX / 2u || !heap.reserve(lineFlat, u64(screenLine.size()) * 2)) {
+        if (outError) *outError = "Line Cut exceeds available storage or line indices";
+        return 0;
+    }
+    lineFlat.resize(screenLine.size() * 2u);
     for (size_t i = 0; i < screenLine.size(); ++i) {
         lineFlat[i * 2u + 0u] = screenLine[i].x;
         lineFlat[i * 2u + 1u] = screenLine[i].y;
@@ -1811,18 +1940,12 @@ u32 lineCutWithCamera(CanonicalMesh& mesh,
         bvh.build(packed.pos, packed.idx);
         const Mat4d invWorld = Mat4d::inverseAffine(cam.worldMatrix);
         const f64 minT = cam.ortho ? -1e30 : 1e-5;
-        for (size_t i = 1; i < screenLine.size(); ++i) {
-            const Vec2d A = screenLine[i - 1u];
-            const Vec2d B = screenLine[i];
-            const f64 segLen = std::hypot(B.x - A.x, B.y - A.y);
-            const u32 n = std::clamp<u32>(static_cast<u32>(std::ceil(segLen)), 1u, 16384u);
-            std::vector<u32> hits(n, kInvalidU32);
-            for (u32 j = 0; j < n; ++j) {
-                const f64 t = (static_cast<f64>(j) + 0.5) / static_cast<f64>(n);
-                const f64 px = A.x + (B.x - A.x) * t;
-                const f64 py = A.y + (B.y - A.y) * t;
-                const f64 ndcX = (px / w) * 2.0 - 1.0;
-                const f64 ndcY = 1.0 - (py / h) * 2.0;
+        web_poly::LineVisibility view{0, 0, w, h, std::max(cam.viewW, 1u), std::max(cam.viewH, 1u), 0, packed.triCount};
+        if (!web_poly::visibleRuns(view, lineFlat, UINT64_MAX,
+            [&](const web_poly::LineInterval& segment, u64 j) {
+                const auto p = segment.pixel(j, view);
+                const f64 ndcX = (p.x / w) * 2.0 - 1.0;
+                const f64 ndcY = 1.0 - (p.y / h) * 2.0;
                 Vec3d roW{}, rdW{};
                 if (cam.ortho) {
                     const f64 halfH = cam.orthoHalfHeight;
@@ -1835,21 +1958,14 @@ u32 lineCutWithCamera(CanonicalMesh& mesh,
                 }
                 const Vec3d roL = invWorld.transformPoint(roW);
                 const Vec3d rdL = invWorld.transformVector(rdW);
-                hits[j] = bvh.raycast(roL, rdL, minT);
-            }
-            for (u32 j = 0; j < n;) {
-                const u32 face = hits[j];
-                const u32 start = j;
-                while (++j < n && hits[j] == face) {}
-                if (face == kInvalidU32 || face >= packed.triCount) continue;
-                visRuns.push_back(web_poly::VisibleLineRun{
-                    static_cast<u32>(i), face,
-                    A.x, A.y, B.x, B.y,
-                    static_cast<f64>(start) / static_cast<f64>(n),
-                    static_cast<f64>(j) / static_cast<f64>(n),
-                    1.0 / static_cast<f64>(n)
-                });
-            }
+                return bvh.raycast(roL, rdL, minT);
+            }, [&](const web_poly::VisibleLineRun& run) {
+                if (visRuns.size() >= UINT32_MAX || !heap.grow(visRuns, u64(visRuns.size()) + 1)) return false;
+                visRuns.push_back(run);
+                return true;
+            })) {
+            if (outError) *outError = "Invalid Line Cut coordinates or insufficient visibility storage";
+            return 0;
         }
     }
 
@@ -2318,178 +2434,26 @@ struct PolyWorkspace {
             outError = "Boundary needs three vertices";
             return false;
         }
-        const size_t o0 = static_cast<size_t>(loop[0]) * 3u;
-        const f64 ox = p[o0], oy = p[o0 + 1u], oz = p[o0 + 2u];
-        std::vector<f64> lx(m), ly(m), lz(m);
-        for (size_t i = 0; i < m; ++i) {
-            const size_t v3 = static_cast<size_t>(loop[i]) * 3u;
-            lx[i] = p[v3] - ox;
-            ly[i] = p[v3 + 1u] - oy;
-            lz[i] = p[v3 + 2u] - oz;
-        }
-        f64 nx = 0.0, ny = 0.0, nz = 0.0;
-        for (size_t i = 0; i < m; ++i) {
-            const size_t j = (i + 1u) % m;
-            nx += ly[i] * lz[j] - lz[i] * ly[j];
-            ny += lz[i] * lx[j] - lx[i] * lz[j];
-            nz += lx[i] * ly[j] - ly[i] * lx[j];
-        }
-        const f64 ax0 = std::abs(nx), ax1 = std::abs(ny), ax2 = std::abs(nz);
-        const int axis = (ax0 >= ax1 && ax0 >= ax2) ? 0 : ((ax1 >= ax2) ? 1 : 2);
-        const std::vector<f64>& lu = (axis == 0) ? ly : ((axis == 1) ? lz : lx);
-        const std::vector<f64>& lv = (axis == 0) ? lz : ((axis == 1) ? lx : ly);
-        const f64 nComp = (axis == 0) ? nx : ((axis == 1) ? ny : nz);
-        const int sign = (nComp > 0.0) ? 1 : ((nComp < 0.0) ? -1 : 0);
-        if (sign == 0) {
+        auto point = [&](size_t i) {
+            const size_t j = size_t(loop[i]) * 3;
+            return Vec3d{p[j], p[j + 1], p[j + 2]};
+        };
+        const auto project = planar::projection(m, point);
+        if (!project) {
             outError = "Degenerate boundary";
             return false;
         }
-        if (m == 3u) {
-            outTris.push_back({loop[0], loop[1], loop[2]});
-            return true;
+        std::vector<Vec2d> points;
+        points.reserve(m);
+        for (size_t i = 0; i < m; ++i) points.push_back((*project)(point(i)));
+        std::vector<u32> triangles;
+        if (!planar::triangulate(points, {}, triangles)) {
+            outError = "Boundary cannot be triangulated";
+            return false;
         }
-
-        auto turn = [&](i32 i, i32 j, i32 k) -> int {
-            const f64 au = lu[static_cast<size_t>(i)], av = lv[static_cast<size_t>(i)];
-            const f64 left = (lu[static_cast<size_t>(j)] - au) * (lv[static_cast<size_t>(k)] - av);
-            const f64 right = (lv[static_cast<size_t>(j)] - av) * (lu[static_cast<size_t>(k)] - au);
-            const f64 diff = left - right;
-            if (std::abs(diff) <= 8.0 * std::numeric_limits<f64>::epsilon() * (std::abs(left) + std::abs(right))) {
-                return 0;
-            }
-            return ((diff > 0.0) ? 1 : -1) * sign;
-        };
-
-        const i32 mi = static_cast<i32>(m);
-        std::vector<i32> prev(m), next(m), blocker(m, -1);
-        std::vector<u8> active(m, 1u);
-        std::vector<i8> isConvex(m, 0), isEar(m, 0);
-        std::vector<std::vector<i32>> blockedBy(m);
-        for (i32 i = 0; i < mi; ++i) {
-            prev[static_cast<size_t>(i)] = (i + mi - 1) % mi;
-            next[static_cast<size_t>(i)] = (i + 1) % mi;
-        }
-
-        std::vector<i32> heap;
-        heap.reserve(m * 3u + 4u);
-        auto pushEar = [&](i32 v) {
-            size_t i = heap.size();
-            heap.push_back(v);
-            while (i > 0u) {
-                const size_t j = (i - 1u) >> 1u;
-                if (heap[j] <= v) break;
-                heap[i] = heap[j];
-                i = j;
-            }
-            heap[i] = v;
-        };
-        auto popEar = [&]() -> i32 {
-            const i32 top = heap[0];
-            const i32 last = heap.back();
-            heap.pop_back();
-            if (!heap.empty()) {
-                size_t i = 0u;
-                const size_t n = heap.size();
-                while (i * 2u + 1u < n) {
-                    size_t j = i * 2u + 1u;
-                    if (j + 1u < n && heap[j + 1u] < heap[j]) ++j;
-                    if (last <= heap[j]) break;
-                    heap[i] = heap[j];
-                    i = j;
-                }
-                heap[i] = last;
-            }
-            return top;
-        };
-
-        auto classify = [&](i32 b) {
-            const size_t bs = static_cast<size_t>(b);
-            const i32 a = prev[bs], c = next[bs];
-            if (turn(a, b, c) <= 0) {
-                isConvex[bs] = 0;
-                isEar[bs] = 0;
-                blocker[bs] = -1;
-                return;
-            }
-            isConvex[bs] = 1;
-            const f64 au = lu[static_cast<size_t>(a)], av = lv[static_cast<size_t>(a)];
-            const f64 bu = lu[bs], bv = lv[bs];
-            const f64 cu = lu[static_cast<size_t>(c)], cv = lv[static_cast<size_t>(c)];
-            const f64 minU = std::min({au, bu, cu}), maxU = std::max({au, bu, cu});
-            const f64 minV = std::min({av, bv, cv}), maxV = std::max({av, bv, cv});
-            const f64 padU = (maxU - minU) * 1e-12 + 1e-15;
-            const f64 padV = (maxV - minV) * 1e-12 + 1e-15;
-            const f64 loU = minU - padU, hiU = maxU + padU;
-            const f64 loV = minV - padV, hiV = maxV + padV;
-            for (i32 k = next[static_cast<size_t>(c)]; k != a; k = next[static_cast<size_t>(k)]) {
-                const f64 ku = lu[static_cast<size_t>(k)];
-                if (ku < loU || ku > hiU) continue;
-                const f64 kv = lv[static_cast<size_t>(k)];
-                if (kv < loV || kv > hiV) continue;
-                if (turn(a, b, k) >= 0 && turn(b, c, k) >= 0 && turn(c, a, k) >= 0) {
-                    isEar[bs] = 0;
-                    blocker[bs] = k;
-                    blockedBy[static_cast<size_t>(k)].push_back(b);
-                    return;
-                }
-            }
-            isEar[bs] = 1;
-            blocker[bs] = -1;
-            pushEar(b);
-        };
-
-        for (i32 i = 0; i < mi; ++i) classify(i);
-        outTris.reserve(m - 2u);
-        size_t rem = m;
-        while (rem > 3u) {
-            i32 ear = -1;
-            while (!heap.empty()) {
-                const i32 cand = popEar();
-                if (active[static_cast<size_t>(cand)] && isEar[static_cast<size_t>(cand)] == 1) {
-                    ear = cand;
-                    break;
-                }
-            }
-            if (ear < 0) {
-                outError = "Boundary cannot be triangulated";
-                return false;
-            }
-            const size_t es = static_cast<size_t>(ear);
-            const i32 a = prev[es], c = next[es];
-            outTris.push_back({loop[static_cast<size_t>(a)], loop[es], loop[static_cast<size_t>(c)]});
-            active[es] = 0u;
-            isEar[es] = 0;
-            next[static_cast<size_t>(a)] = c;
-            prev[static_cast<size_t>(c)] = a;
-            --rem;
-            if (rem == 3u) break;
-            if (!blockedBy[es].empty()) {
-                std::vector<i32> wait = std::move(blockedBy[es]);
-                blockedBy[es].clear();
-                for (i32 q : wait) {
-                    const size_t qs = static_cast<size_t>(q);
-                    if (q != a && q != c && active[qs] && isEar[qs] == 0 && blocker[qs] == ear) {
-                        classify(q);
-                    }
-                }
-            }
-            classify(a);
-            classify(c);
-        }
-
-        i32 first = 0;
-        while (!active[static_cast<size_t>(first)]) ++first;
-        const i32 second = next[static_cast<size_t>(first)];
-        const i32 third = next[static_cast<size_t>(second)];
-        std::array<i32, 3> remIdx{first, second, third};
-        if (!(first < second && second < third)) {
-            std::sort(remIdx.begin(), remIdx.end());
-        }
-        outTris.push_back({
-            loop[static_cast<size_t>(remIdx[0])],
-            loop[static_cast<size_t>(remIdx[1])],
-            loop[static_cast<size_t>(remIdx[2])]
-        });
+        outTris.reserve(triangles.size() / 3);
+        for (size_t i = 0; i < triangles.size(); i += 3)
+            outTris.push_back({loop[triangles[i]], loop[triangles[i + 1]], loop[triangles[i + 2]]});
         return true;
     }
 
@@ -3560,7 +3524,8 @@ bool lineCut(const f32* posPtr, u32 vertCount,
         screen.assign(screenPtr, screenPtr + screenFloatCount);
     }
 
-    if (screen.size() != static_cast<size_t>(ws.vLen) * 3u || !linePtr || linePointCount < 2u) {
+    if (screen.size() != static_cast<size_t>(ws.vLen) * 3u || !linePtr || linePointCount < 2u ||
+        linePointCount > UINT32_MAX / 2u) {
         outError = "Line Cut needs projected vertices and a line";
         return false;
     }
@@ -3621,8 +3586,9 @@ bool lineCut(const f32* posPtr, u32 vertCount,
                 const f64 c = turn2(P0, P1, pt) / D;
                 return {1.0 - b - c, b, c};
             };
-            const auto a = weights({run.ax, run.ay});
-            const auto b = weights({run.bx, run.by});
+            const auto& segment = work[run.segment - 1u];
+            const auto a = weights(segment.S);
+            const auto b = weights(segment.T);
             f64 lo = 0.0, hi = 1.0;
             for (int k = 0; k < 3; ++k) {
                 const f64 delta = b[k] - a[k];
@@ -3983,17 +3949,8 @@ bool lineCut(const f32* posPtr, u32 vertCount,
                 while (loop.size() > 1u && loop.back() == loop[0]) loop.pop_back();
                 if (loop.size() < 3u) continue;
                 std::vector<std::array<u32, 3>> faces;
-                if (loop.size() == 3u) {
-                    faces.push_back({loop[0], loop[1], loop[2]});
-                } else {
-                    std::string triErr;
-                    if (!ws.triangulate(loop, faces, triErr)) {
-                        faces.clear();
-                        for (size_t k = 1u; k + 1u < loop.size(); ++k) {
-                            faces.push_back({loop[0], loop[k], loop[k + 1u]});
-                        }
-                    }
-                }
+                if (loop.size() == 3u) faces.push_back({loop[0], loop[1], loop[2]});
+                else if (!ws.triangulate(loop, faces, outError)) return false;
                 for (const auto& face : faces) {
                     if (ws.hasUV) {
                         f64 cUV[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};

@@ -293,23 +293,21 @@ bool computeSurfaceSampleAreas(const f32* posPtr, u32 vertCount,
                                f64* outCumAreas,
                                const char** outError = nullptr);
 
-bool sampleSurfacePointsLcgContinue(const f32* posPtr, u32 vertCount,
-                                    const u32* idxPtr, const f64* cumAreas, u32 triCount,
-                                    f64 totalArea, u64 stride, u32 count, u32& inOutSeed,
-                                    f64* outSamples6,
-                                    const char** outError = nullptr);
+struct SurfaceSampleSource {
+    const f32* positions;
+    u32 vertexCount;
+    const u32* indices;
+    u32 triangleCount;
+    const f64* cumulative;
+    f64 cumulativeWorldArea;
+    f64 areaScale = 1.0;
+};
 
-bool sampleSurfacePointsLcgRange(const f32* posPtr, u32 vertCount,
-                                 const u32* idxPtr, const f64* cumAreas, u32 triCount,
-                                 f64 totalArea, u64 first, u64 stride, u32 count, u32 seed,
-                                 f64* outSamples6,
-                                 u32* outNextSeed = nullptr,
+// Skip first samples from the incoming seed, then advance it by count * stride.
+// Pass first=0 to continue an existing stream in the next batch.
+bool sampleSurfacePointsLcgRange(std::span<const SurfaceSampleSource> sources,
+                                 u64 first, u64 stride, u32 count, u32& inOutSeed,
+                                 f64* outSamples6, u32* outSources = nullptr,
                                  const char** outError = nullptr);
-
-bool sampleSurfacePointsLcg(const f32* posPtr, u32 vertCount,
-                            const u32* idxPtr, const f64* cumAreas, u32 triCount,
-                            f64 totalArea, u32 count, u32 seed,
-                            f64* outSamples6,
-                            const char** outError = nullptr);
 
 } // namespace frame

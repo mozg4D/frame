@@ -911,7 +911,7 @@ InverseResult runLocalInverse(const CompiledSubset& subset,
     const size_t mAct = indices.size();
     const bool dual = mAct > resLen;
     const size_t n = std::min(mAct, resLen), width = std::max(mAct, resLen);
-    ExpansionBudget budget{ExpansionBudget::available()};
+    ExpansionBudget budget{ExpansionBudget::remainingBytes()};
     const auto take = [&](size_t count, u64 bytes) {
         return !count || (bytes <= budget.remaining / count && budget.take(count * bytes));
     };
@@ -2384,13 +2384,14 @@ static const char* skeletonSchedule(const SkeletonBakeInput& input, u32& count, 
     u64 payload = sizeof(SkeletonBakedPose) + sizeof(Delta) * (vertices + handles);
     for (const auto& id : input.targetVertexIds) payload += id.size() + 2;
     for (const auto& seg : input.targetSegments) payload += 2 * (seg.id.size() + 3);
-    const u64 perPose = 3 * payload + (s.keyframes ? 5 * sizeof(Keyframe) : 0);
-    ExpansionBudget budget{ExpansionBudget::available()};
+    const u64 perPose = 3 * payload + (s.keyframes ? sizeof(f64) + 5 * sizeof(Keyframe) : 0);
+    ExpansionBudget budget{ExpansionBudget::remainingBytes()};
     if (!budget.take(u64(input.nodes.size()) * (sizeof(SkeletonNode) + 16*sizeof(f64) + 2*sizeof(size_t))) ||
         !budget.take(u64(input.skin.joints.size()) * (16*sizeof(f64) + sizeof(Vec3d) + sizeof(i32))) ||
         !budget.take(vertices * (4 * (sizeof(f32) + sizeof(u32)) +
           (input.isSpline ? sizeof(Vec3d) + 9 * sizeof(f64) : 0))) ||
-        count > budget.remaining / perPose) return "Skeleton bake exceeds memory capacity";
+        count > budget.remaining / perPose || count > std::vector<SkeletonBakedPose>{}.max_size() ||
+        (s.keyframes && count > frames.max_size())) return "Skeleton bake exceeds memory capacity";
     if (!s.keyframes) return nullptr;
     const f64 duration = s.frameEnd >= 0 ? s.frameEnd - s.frameStart : std::max(samples - 1, ticks);
     if (!(duration >= samples - 1 && duration <= TimelineState::maxExactFrame - s.frameStart))

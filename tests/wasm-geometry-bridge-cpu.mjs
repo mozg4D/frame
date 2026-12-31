@@ -1,7 +1,89 @@
 import assert from 'node:assert/strict';
+import {readFileSync, readdirSync} from 'node:fs';
+import {embeddedCore} from '../tools/embedded-core.mjs';
 import {loadFrameWasm} from '../native/wasm/frame_wasm_loader.mjs';
 import {isMainModule, printSuiteResult} from './test-policy.mjs';
 import {createActualBrowserFrameWasmBridge, loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
+
+// The standalone linker emits no Emscripten JS fixups. Every i32 address
+// needs unsigned interpretation before arithmetic, including worker aliases.
+function checkAddresses(html, core) {
+  const dir = new URL('../native/wasm/', import.meta.url);
+  const symbols = readdirSync(dir).filter(f => f.endsWith('.cpp')).flatMap(file =>
+    [...readFileSync(new URL(file, dir), 'utf8').matchAll(/FRAME_WASM_EXPORT\s+[^;(]*\*\s*(frame_wasm_\w+)\s*\(/g)].map(m => m[1]));
+  assert.ok(symbols.includes('frame_wasm_alloc') && symbols.includes('frame_wasm_bytes_ptr'));
+  const aliases = [...html.matchAll(new RegExp('\\b([A-Za-z_]\\w*):\\s*ex\\.(?:'+symbols.join('|')+')\\b(?!\\s*\\()', 'g'))];
+  const calls = symbols.concat(aliases.map(m => 'api\\.'+m[1]));
+  for (const match of html.matchAll(new RegExp('\\b(?:'+calls.join('|')+')\\s*\\(', 'g'))) {
+    let p = match.index + match[0].length, depth = 1;
+    for (; depth && p < html.length; ++p) {
+      if (html[p] === '(') depth++;
+      else if (html[p] === ')') depth--;
+    }
+    assert.match(html.slice(p,p+12), /^\s*>>>\s*0\b/, match[0]+' returns a signed i32');
+  }
+  assert.equal(/\((?:raw|\w+Ptr)\s*\+\s*\d+\)\s*&\s*~/.test(html), false);
+
+  // Model the upper half with a tiny buffer, leaving the actual JS binding
+  // untouched. Its offsets (including WASI writes) must be unsigned.
+  const memory = {buffer:new ArrayBuffer(128)}, base = 2 ** 31, high = n => (base+n)|0;
+  const offset = p => {
+    assert.ok(p >= base && p < base + memory.buffer.byteLength);
+    return p - base;
+  };
+  const Bytes = new Proxy(Uint8Array,{construct(target,args) {
+    if (args[0] === memory.buffer) args[1] = offset(args[1]);
+    return Reflect.construct(target,args);
+  }});
+  class View extends DataView {
+    setUint32(p,...args) { super.setUint32(offset(p),...args); }
+    setBigUint64(p,...args) { super.setBigUint64(offset(p),...args); }
+  }
+  let wasi;
+  const runtime = {Instance:class {
+    constructor(_module,imports) {
+      wasi = imports.wasi_snapshot_preview1;
+      this.exports = {memory,frame_wasm_alloc:()=>high(16),frame_wasm_bytes_len:()=>3,
+        frame_wasm_bytes_ptr:()=>high(16),frame_wasm_bytes_free(){},
+        frame_wasm_last_error_ptr:()=>high(16),frame_wasm_last_error_len:()=>3};
+    }
+  }};
+  const worker = new Function('WebAssembly','Uint8Array','DataView',
+    core.workerRuntimeSource()+';return createWorkerWasmRuntime({})')(runtime,Bytes,View);
+  const data = Uint8Array.of(65,66,67);
+  assert.equal(worker.alloc(data), base+16);
+  assert.deepEqual(worker.takeBytes(1), data);
+  assert.equal(worker.err(), 'ABC');
+  wasi.fd_write(0,0,0,high(24));
+  wasi.environ_sizes_get(high(28),high(32));
+  wasi.clock_time_get(1,0,high(40));
+}
+
+function checkMemorySection(bytes) {
+  let pos = 8;
+  const read = () => {
+    let value = 0, scale = 1;
+    while (pos < bytes.length) {
+      const byte = bytes[pos++];
+      value += (byte & 127) * scale;
+      if (byte < 128) return value;
+      scale *= 128;
+    }
+    throw Error('Truncated WASM size');
+  };
+  while (pos < bytes.length) {
+    const section = bytes[pos++], length = read();
+    if (section === 5) {
+      assert.equal(read(), 1);
+      assert.equal(read(), 1);
+      read();
+      assert.equal(read(), Math.floor(0xffffffff / 65536));
+      return;
+    }
+    pos += length;
+  }
+  assert.fail('Missing WASM memory declaration');
+}
 
 // Interpose on JS-facing allocations only. The shipped module still executes every kernel.
 async function allocatorProbe() {
@@ -44,6 +126,10 @@ export async function wasmGeometryBridgeCPU() {
   const core = await loadActualBrowserFrameWasmCore(), checks = [];
   const loader = await loadFrameWasm(core.compiledModule());
   const check = name => checks.push({name, pass: true});
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  checkAddresses(html, core);
+  checkMemorySection(embeddedCore(html));
+  check('Standalone wasm32 uses all addressable pages and unsigned offsets across worker and host bindings');
   const a = {
     id: 'AΩ', occurrenceId: 'AΩ#2',
     positions: Float32Array.of(999, -100,0,-5, 100,0,-5, 100,0,5, -100,0,5, 999).subarray(1, 13),
@@ -228,7 +314,9 @@ export async function wasmGeometryBridgeCPU() {
 
   const source = core.splineWorkerRuntimeSource();
   const worker = Function(source + ';return mod=>createWorkerSplineBridge(createWorkerWasmRuntime(mod));')()(core.compiledModule());
-  assert.equal(worker.earcut2D([0,0, 1,0, 1,1, 0,1]).length, 6);
+  const boxCage = worker.splinePrimitive('cube', {'size x':2, 'size y':3, 'size z':4}, false).data;
+  const face = worker.resolveCage(boxCage).fills[0];
+  assert.equal(worker.buildSplineSurface(boxCage,{cells:{fills:[face]}}).indices.length, 6);
   assert.equal(/frame_wasm_clearance_(closest|swept)/.test(source), false, 'Editor-only mesh serializers in worker');
   check('Spline worker triangulates independently of the editor-only clearance adapters');
   const bolt = {type:'DIN 7985 H', size:'M3', length:10, 'angle approximation':12};
@@ -238,24 +326,24 @@ export async function wasmGeometryBridgeCPU() {
     ['cylinder', {height:8, diameter:6}], ['tube', {height:9, 'inner diameter':3, 'outer diameter':8}],
     ['sphere', {diameter:4}], ['capsule', {'cylinder height':3, 'total height':7, diameter:4}]
   ]) {
-    const single = core.paramSolidCage(type, params, true);
+    const single = core.splinePrimitive(type, params, true);
     const resolved = single.resolved ?? core.resolveCage(single.data);
     for (const bridge of [core, worker, loader]) {
-      const result = bridge.paramSolidCage(type, params, true, true);
+      const result = bridge.splinePrimitive(type, params, true, true);
       assert.deepEqual(result.data, single.data);
       assert.deepEqual(result.resolved, resolved, type + ' combined cells differ from standalone resolution');
     }
   }
-  const shifted = core.paramSolidCage('cube', {'size x':0, 'size y':0, 'size z':0}, true);
+  const shifted = core.splinePrimitive('cube', {'size x':0, 'size y':0, 'size z':0}, true);
   for (const point of Object.values(shifted.data.vertices)) assert.deepEqual(point, [0,0,0]);
   Object.assign(probe, {step:0, fail:1, grow:0});
-  assert.throws(() => probe.core.paramSolidCage('bolt', bolt, true, true), /OOM/);
+  assert.throws(() => probe.core.splinePrimitive('bolt', bolt, true, true), /OOM/);
   Object.assign(probe, {step:0, fail:0, grow:1});
-  assert.deepEqual(probe.core.paramSolidCage('bolt', bolt, true, true), core.paramSolidCage('bolt', bolt, true, true));
+  assert.deepEqual(probe.core.splinePrimitive('bolt', bolt, true, true), core.splinePrimitive('bolt', bolt, true, true));
   assert.equal(probe.step, 1);
   assert.equal(probe.live.size, 0);
   check('Primitive bridge preserves authored origins and complete cell plans in one allocation across heap growth');
-  const {data,resolved} = core.paramSolidCage('bolt', bolt, true, true);
+  const {data,resolved} = core.splinePrimitive('bolt', bolt, true, true);
   for (const fill of resolved.fills) Object.freeze(fill);
   const planOpts = {mode:'cad',cacheParameters:true,captureSubdivKey:true};
   assert.throws(() => probe.core.compileFastPatchTopology(data,resolved,{...planOpts,bytes:1}), /capacity/);
@@ -302,7 +390,11 @@ export async function wasmGeometryBridgeCPU() {
   assert.ok(fits());
   const held = ex.frame_wasm_alloc(allowance);
   assert.ok(held);
-  try { assert.equal(fits(),false); } finally { ex.frame_wasm_free(held); }
+  try {
+    assert.equal(fits(),false);
+    ex.memory.grow(1);
+    assert.equal(fits(),false);
+  } finally { ex.frame_wasm_free(held); }
   assert.ok(fits());
   check('Patch admission counts live allocations and recovers after a temporary buffer is released');
   const disjoint = Float32Array.of(9,25000,0,25001,0,25000,1,35000,0,35000,1,35001,0).subarray(1);
@@ -342,9 +434,10 @@ export async function wasmGeometryBridgeCPU() {
     ['cube', {'size x': 40, 'size y': 40, 'size z': 40}, 6],
     ['sphere', {diameter: 100}, 8],
   ]) {
-    const cage = core.paramSolidCage(kind, params).data;
+    const cage = core.splinePrimitive(kind, params).data;
     const cell = core.resolveCage(cage).fills[0];
-    const expected = core.buildSplineCell(cage, cell, 10).report;
+    const options = {angle:10, cells:{fills:[cell]}};
+    const expected = core.buildSplineSurface(cage, options).report.fillReports[0];
     assert.equal(expected.builder === 'frame-planar', kind === 'cube');
     assert.ok(expected.triangles > 0);
     for (const bridge of [core, loader, worker]) {
@@ -352,7 +445,7 @@ export async function wasmGeometryBridgeCPU() {
       assert.equal(fillReports.length, faces);
       assert.equal(fillReports.reduce((n, r) => n + r.triangles, 0), triangles);
       assert.deepEqual(fillReports[0], expected);
-      assert.deepEqual(bridge.buildSplineCell(cage, cell, 10).report, expected);
+      assert.deepEqual(bridge.buildSplineSurface(cage, options).report.fillReports[0], expected);
     }
     check(kind + ' reports agree for single cells and complete surfaces in the editor, loader and worker');
   }

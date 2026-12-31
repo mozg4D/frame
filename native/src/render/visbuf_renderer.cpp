@@ -1,4 +1,5 @@
 #include "render/visbuf_renderer.hpp"
+#include "render/shader_source.hpp"
 #include "render/gpu_spline_patch.hpp"
 #include "scene/lighting.hpp"
 
@@ -446,17 +447,6 @@ void VisBufRenderer::ensureDeferredPso(u32 index) {
     auto* dev     = ctx_->device();
     auto* rootSig = ctx_->globalRootSignature();
 
-    auto makeComputePso = [&](const char* dxilName, const wchar_t* debugName) {
-        auto bytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / dxilName);
-        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-        desc.pRootSignature = rootSig;
-        desc.CS             = {bytes.data(), bytes.size()};
-        gpu::ComPtr<ID3D12PipelineState> pso;
-        DX_CHECK(dev->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso)));
-        pso->SetName(debugName);
-        return pso;
-    };
-
     auto makeBaseMeshDesc = [&]() {
         D3DX12_MESH_SHADER_PIPELINE_STATE_DESC psoDesc{};
         psoDesc.pRootSignature                        = rootSig;
@@ -541,7 +531,7 @@ void VisBufRenderer::ensureDeferredPso(u32 index) {
         break;
     }
     case 3u:
-        psoWboitComposite_ = makeComputePso("visbuf_wboit_composite.dxil", L"PsoWboitComposite");
+        psoWboitComposite_ = makeComputePso(*ctx_, shaderDir_ / "visbuf_wboit_composite.dxil", L"PsoWboitComposite");
         break;
     case 4u: {
         auto lineMsBytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "line_mesh_ms.dxil");
@@ -572,10 +562,10 @@ void VisBufRenderer::ensureDeferredPso(u32 index) {
         break;
     }
     case 5u:
-        psoMarqueeClear_ = makeComputePso("marquee_clear.dxil", L"PsoMarqueeClear");
+        psoMarqueeClear_ = makeComputePso(*ctx_, shaderDir_ / "marquee_clear.dxil", L"PsoMarqueeClear");
         break;
     case 6u:
-        psoMarqueeSelect_ = makeComputePso("marquee_select.dxil", L"PsoMarqueeSelect");
+        psoMarqueeSelect_ = makeComputePso(*ctx_, shaderDir_ / "marquee_select.dxil", L"PsoMarqueeSelect");
         break;
     }
     deferredReady_[index].store(true, std::memory_order_release);
@@ -585,24 +575,13 @@ void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir, boo
     auto* dev     = ctx_->device();
     auto* rootSig = ctx_->globalRootSignature();
 
-    auto makeComputePso = [&](const char* dxilName, const wchar_t* debugName) {
-        auto bytes = gpu::Dx12Context::loadShaderBinary(shaderDir / dxilName);
-        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-        desc.pRootSignature = rootSig;
-        desc.CS             = {bytes.data(), bytes.size()};
-        gpu::ComPtr<ID3D12PipelineState> pso;
-        DX_CHECK(dev->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso)));
-        pso->SetName(debugName);
-        return pso;
-    };
-
-    psoCullInstances_     = makeComputePso("cull_instances.dxil",      L"PsoCullInstances");
-    psoCullLargeMeshlets_ = makeComputePso("cull_large_meshlets.dxil", L"PsoCullLargeMeshlets");
-    psoFinalizeIndirect_  = makeComputePso("finalize_indirect.dxil",   L"PsoFinalizeIndirect");
-    psoHizMip0_           = makeComputePso("hiz_mip0.dxil",            L"PsoHizMip0");
-    psoHizDownsample_     = makeComputePso("hiz_downsample.dxil",      L"PsoHizDownsample");
-    psoVisBufShade_       = makeComputePso("visbuf_shade.dxil",        L"PsoVisBufShade");
-    psoPick_              = makeComputePso("pick.dxil",                L"PsoPick");
+    psoCullInstances_     = makeComputePso(*ctx_, shaderDir / "cull_instances.dxil",      L"PsoCullInstances");
+    psoCullLargeMeshlets_ = makeComputePso(*ctx_, shaderDir / "cull_large_meshlets.dxil", L"PsoCullLargeMeshlets");
+    psoFinalizeIndirect_  = makeComputePso(*ctx_, shaderDir / "finalize_indirect.dxil",   L"PsoFinalizeIndirect");
+    psoHizMip0_           = makeComputePso(*ctx_, shaderDir / "hiz_mip0.dxil",            L"PsoHizMip0");
+    psoHizDownsample_     = makeComputePso(*ctx_, shaderDir / "hiz_downsample.dxil",      L"PsoHizDownsample");
+    psoVisBufShade_       = makeComputePso(*ctx_, shaderDir / "visbuf_shade.dxil",        L"PsoVisBufShade");
+    psoPick_              = makeComputePso(*ctx_, shaderDir / "pick.dxil",                L"PsoPick");
 
     // 1. Pure Fast-Path Direct Mesh Shader + Visibility Buffer PSO (ZERO material reads, 12B VisPrimOut!)
     auto msBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "visbuf_ms.dxil");

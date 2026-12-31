@@ -14,6 +14,7 @@ Packs Frame Native standalone assets:
 import argparse
 import gzip
 import os
+from pathlib import Path
 import struct
 import zlib
 
@@ -22,13 +23,11 @@ FRMD_DIR_MAGIC = b"FRMD"
 FRMP_FOOTER_SIZE = 64
 FRMP_VERSION = 1
 
-OVERLAY_FLAG_PLAYER_MODE = 1 << 0
 OVERLAY_FLAG_HAS_WEB_EXPORTER = 1 << 1
 OVERLAY_FLAG_HAS_PLUGIN_ATOMIC = 1 << 2
 
 BLOCK_FLAG_DETACHABLE_EDITOR = 1 << 0
 BLOCK_FLAG_PLUGIN = 1 << 1
-BLOCK_FLAG_PLAYER_PAYLOAD = 1 << 2
 
 ENTRY_FLAG_GZIP = 1 << 0
 
@@ -116,49 +115,19 @@ def write_frame_ico(path: str) -> None:
 
 def build_base_bundle(args: argparse.Namespace) -> None:
     os.makedirs(args.out_dir, exist_ok=True)
-    items: list[tuple[str, bytes]] = []
-
-    # The four Slang parity entry points are only dispatched by frame_tests.
-    probes = {"shared_curv_eval.dxil", "shared_patch_eval.dxil",
-              "shared_pbr_eval.dxil", "shared_viewport_eval.dxil"}
-    if os.path.isdir(args.shaders):
-        for fn in sorted(os.listdir(args.shaders)):
-            if fn.lower().endswith(".dxil") and fn.lower() not in probes:
-                full = os.path.join(args.shaders, fn)
-                if os.path.isfile(full):
-                    items.append((f"shaders/{fn}", open(full, "rb").read()))
-
-    # 2. Agility SDK 621 core runtime DLLs (no debug layers needed for release standalone)
-    for dll in ("D3D12Core.dll", "D3D12StateObjectCompiler.dll"):
-        full = os.path.join(args.agility, dll)
-        if os.path.isfile(full):
-            items.append((f"D3D12/{dll}", open(full, "rb").read()))
-
-    # 3. Stock models (.hash)
-    models_dir = os.path.join(args.repo_root, "models")
-    if os.path.isdir(models_dir):
-        for fn in sorted(os.listdir(models_dir)):
-            if fn.lower().endswith(".hash"):
-                full = os.path.join(models_dir, fn)
-                if os.path.isfile(full):
-                    items.append((f"models/{fn}", open(full, "rb").read()))
-
-    # 4. Built-in textures (top-level webp/png/jpg, skipping textures/src/)
-    tex_dir = os.path.join(args.repo_root, "textures")
-    if os.path.isdir(tex_dir):
-        for fn in sorted(os.listdir(tex_dir)):
-            full = os.path.join(tex_dir, fn)
-            if os.path.isfile(full) and fn.lower().endswith((".webp", ".png", ".jpg", ".jpeg")):
-                items.append((f"textures/{fn}", open(full, "rb").read()))
-
-    # 5. Embedded standalone MCP Hub binary (unpacked to %LOCALAPPDATA%\Frame\frame-hub.exe)
-    if args.hub_exe and os.path.isfile(args.hub_exe):
-        items.append(("bin/frame-hub.exe", open(args.hub_exe, "rb").read()))
-
+    # CMake names the exact inputs to the editor. Never enumerate the build
+    # directory: it can contain obsolete DXIL and parity-test binaries.
     packed: list[tuple[bytes, int, bytes]] = []
-    for key, raw in items:
-        gz = gzip.compress(raw, compresslevel=9, mtime=0)
-        packed.append((key.encode("utf-8"), len(raw), gz))
+    keys = set()
+    for row in Path(args.manifest).read_text(encoding="utf-8").splitlines():
+        key, path = row.split("\t", 1)
+        if key in keys:
+            raise SystemExit(f"Duplicate Frame bundle key: {key}")
+        keys.add(key)
+        raw = Path(path).read_bytes()
+        if key.startswith("shaders/") and not raw.startswith(b"DXBC"):
+            raise SystemExit(f"Invalid DXIL shader container: {path}")
+        packed.append((key.encode("utf-8"), len(raw), gzip.compress(raw, compresslevel=9, mtime=0)))
 
     header_size = 8
     for name_b, _, _ in packed:
@@ -205,33 +174,19 @@ def build_base_bundle(args: argparse.Namespace) -> None:
 
 def build_modules_blob(repo_root: str) -> tuple[bytes, int, int, int, int]:
     """Builds the FRMP payload + FRMD directory (everything before the 64-byte footer)."""
-    overlay_flags = 0
-    block_specs: list[tuple[str, int, list[tuple[str, bytes]]]] = []
-
-    # Detachable Block 1: web-exporter (index.html with embedded core)
-    idx_path = os.path.join(repo_root, "index.html")
-    if os.path.isfile(idx_path):
-        block_specs.append((
-            "web-exporter",
-            BLOCK_FLAG_DETACHABLE_EDITOR,
-            [
-                ("index.html", open(idx_path, "rb").read()),
-            ],
-        ))
-        overlay_flags |= OVERLAY_FLAG_HAS_WEB_EXPORTER
-
-    # Detachable Block 2: plugin:atomic (autonomous catalog + Atomic plugin files)
-    atomic_dir = os.path.join(repo_root, "plugins", "atomic")
-    atomic_files = ["plugin.json", "icon.svg", "plugin.js"]
-    if all(os.path.isfile(os.path.join(atomic_dir, fn)) for fn in atomic_files):
-        atomic_entries: list[tuple[str, bytes]] = [
-            ("plugins/index.json", b'["atomic/plugin.json"]\n'),
-            ("plugins/icons.json", b'[{"id":"atomic","name":"Atomic","icon":"atomic/icon.svg"}]\n'),
-        ]
-        for fn in atomic_files:
-            atomic_entries.append((f"plugins/atomic/{fn}", open(os.path.join(atomic_dir, fn), "rb").read()))
-        block_specs.append(("plugin:atomic", BLOCK_FLAG_PLUGIN, atomic_entries))
-        overlay_flags |= OVERLAY_FLAG_HAS_PLUGIN_ATOMIC
+    root = Path(repo_root)
+    atomic_entries = [
+        ("plugins/index.json", b'["atomic/plugin.json"]\n'),
+        ("plugins/icons.json", b'[{"id":"atomic","name":"Atomic","icon":"atomic/icon.svg"}]\n'),
+    ]
+    for name in ("plugin.json", "icon.svg", "plugin.js"):
+        path = f"plugins/atomic/{name}"
+        atomic_entries.append((path, (root / path).read_bytes()))
+    overlay_flags = OVERLAY_FLAG_HAS_WEB_EXPORTER | OVERLAY_FLAG_HAS_PLUGIN_ATOMIC
+    block_specs = (
+        ("web-exporter", BLOCK_FLAG_DETACHABLE_EDITOR, [("index.html", (root / "index.html").read_bytes())]),
+        ("plugin:atomic", BLOCK_FLAG_PLUGIN, atomic_entries),
+    )
 
     payload = bytearray()
     block_descs: list[tuple[bytes, int, int, int, int, int]] = []
@@ -330,17 +285,16 @@ def attach_modules_to_exe(args: argparse.Namespace) -> None:
     if not os.path.isfile(args.exe):
         raise SystemExit(f"Target executable not found: {args.exe}")
 
-    if args.modules_bin and os.path.isfile(args.modules_bin):
-        raw = open(args.modules_bin, "rb").read()
-        if len(raw) < FRMP_FOOTER_SIZE or raw[-FRMP_FOOTER_SIZE:-FRMP_FOOTER_SIZE + 8] != FRMP_FOOTER_MAGIC:
-            raise SystemExit(f"Invalid modules cache file: {args.modules_bin}")
-        footer = raw[-FRMP_FOOTER_SIZE:]
-        _b, _osz, dir_offset, dir_size, overlay_flags, ver, _pchk, dir_checksum = struct.unpack("<QQQQIIQQ", footer[8:])
-        if ver != FRMP_VERSION:
-            raise SystemExit(f"Unsupported modules cache version: {ver}")
-        body = raw[:-FRMP_FOOTER_SIZE]
-    else:
-        body, dir_offset, dir_size, overlay_flags, dir_checksum = build_modules_blob(args.repo_root)
+    raw = Path(args.modules_bin).read_bytes()
+    if len(raw) < FRMP_FOOTER_SIZE or not raw[-FRMP_FOOTER_SIZE:].startswith(FRMP_FOOTER_MAGIC):
+        raise SystemExit(f"Invalid modules cache file: {args.modules_bin}")
+    footer = raw[-FRMP_FOOTER_SIZE:]
+    base, size, dir_offset, dir_size, overlay_flags, ver, _, dir_checksum = struct.unpack("<QQQQIIQQ", footer[8:])
+    body = raw[:-FRMP_FOOTER_SIZE]
+    if ver != FRMP_VERSION or base or size != len(raw) or dir_offset + dir_size != len(body):
+        raise SystemExit(f"Invalid modules cache layout: {args.modules_bin}")
+    if fnv1a64(body[dir_offset:]) != dir_checksum:
+        raise SystemExit(f"Invalid modules cache directory: {args.modules_bin}")
 
     base_pe_size = detect_clean_base_pe_size(args.exe)
     overlay = make_frmp_overlay(body, base_pe_size, dir_offset, dir_size, overlay_flags, dir_checksum)
@@ -364,13 +318,11 @@ def attach_modules_to_exe(args: argparse.Namespace) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["base", "build-modules", "attach-modules"], default="base")
-    ap.add_argument("--shaders", default="")
-    ap.add_argument("--agility", default="")
+    ap.add_argument("--manifest", default="")
     ap.add_argument("--repo-root", default="")
     ap.add_argument("--out-dir", default="")
     ap.add_argument("--exe", default="")
     ap.add_argument("--modules-bin", default="")
-    ap.add_argument("--hub-exe", default="")
     args = ap.parse_args()
 
     if args.mode == "base":

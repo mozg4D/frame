@@ -2581,36 +2581,6 @@ void SceneStore::applyConvertedSnapInPlace(EntityId target, const EntitySnapshot
     fullGpuUploadPending_ = true;
 }
 
-namespace {
-
-editor::convert::ConvertKind toConvertKind(EntityKind k) noexcept {
-    using CK = editor::convert::ConvertKind;
-    switch (k) {
-    case EntityKind::Group:       return CK::Group;
-    case EntityKind::Mesh:        return CK::Mesh;
-    case EntityKind::Instance:    return CK::Instance;
-    case EntityKind::Symmetry:    return CK::Symmetry;
-    case EntityKind::Cloner:      return CK::Cloner;
-    case EntityKind::Light:       return CK::Light;
-    case EntityKind::Camera:      return CK::Camera;
-    case EntityKind::Spline:      return CK::Spline;
-    case EntityKind::Extrude:     return CK::Extrude;
-    case EntityKind::Lathe:       return CK::Lathe;
-    case EntityKind::Sweep:       return CK::Sweep;
-    case EntityKind::Boolean:     return CK::Boolean;
-    case EntityKind::SplinePatch: return CK::SplinePatch;
-    case EntityKind::Target:      return CK::Target;
-    case EntityKind::Unite:       return CK::Unite;
-    case EntityKind::ParamSolid:  return CK::ParamSolid;
-    case EntityKind::ParamSpline: return CK::ParamSpline;
-    case EntityKind::Plant:       return CK::Plant;
-    case EntityKind::StockAsset:  return CK::StockAsset;
-    default:                      return CK::Unknown;
-    }
-}
-
-} // namespace
-
 void SceneStore::buildConvertInputs(std::vector<editor::convert::SceneNode>& outNodes,
                                     std::vector<editor::convert::RefEdge>& outRefs,
                                     std::vector<u32>& outSoloLive) const {
@@ -2624,7 +2594,7 @@ void SceneStore::buildConvertInputs(std::vector<editor::convert::SceneNode>& out
         SceneNode sn{};
         sn.parent = parentSlots_[i];
         sn.order  = siblingOrderOf(eid);
-        sn.kind   = toConvertKind(kinds_[i]);
+        sn.kind   = kinds_[i];
         u32 f = 0u;
         if ((flags_[i] & kEntityEnabled) != 0u) f |= kFlagEnabled;
         if (meshIndices_[i] != kInvalidU32) {
@@ -3565,99 +3535,201 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
     return baked;
 }
 
-bool SceneStore::convertMeshEntityToSplinePatchInPlace(EntityId meshId,
-                                                       SplineCageData&& cage,
-                                                       std::vector<CanonicalMesh>& meshes,
-                                                       bool recordUndo) {
+bool SceneStore::convertMeshEntityToSplinePatchInPlace(EntityId meshId, std::vector<CanonicalMesh>& meshes) {
     const u32 slot = handles_.toDense(meshId);
-    if (slot == kInvalidU32 || kinds_[slot] != EntityKind::Mesh) return false;
+    if (slot == kInvalidU32 || kinds_[slot] != EntityKind::Mesh || !childrenOf(meshId).empty()) return false;
     const u32 mi = meshIndices_[slot];
     if (mi >= meshes.size()) return false;
+    spline_edit::MeshToPatchPlan plan;
+    if (!spline_edit::convertMeshToSplinePatch(meshes[mi], plan)) return false;
 
-    const EntitySnapshot beforeSnap = snapshotEntity(meshId);
-    const CanonicalMesh beforeMesh  = meshes[mi];
-    const Guid128 ownerGuid         = guids_[slot];
-    const bool miShared             = isMeshSlotShared(meshId, mi, true);
-    u32 workMi = mi;
-    if (miShared) {
-        workMi = static_cast<u32>(meshes.size());
-        meshes.push_back(meshes[mi]);
-        assignMeshIndexSlot(slot, workMi);
+    // Build only the new generators with the same evaluator as the active
+    // viewport. A failed cell or empty batch cannot mutate the original scene.
+    const bool partial = !plan.sourceFaces.empty();
+    const bool grouped = partial || plan.batches.size() > 1;
+    u64 rows = plan.batches.size() + size_t(partial);
+    for (const auto& batch : plan.batches) rows += batch.size();
+    if (rows > UINT32_MAX - count() || rows > ExpansionBudget::remainingBytes() / sizeof(EntitySnapshot)) return false;
+    struct Conversion {
+        EntitySnapshot before, after;
+        std::vector<EntitySnapshot> children;
+        CanonicalMesh source;
+        std::vector<CanonicalMesh> generated;
+        std::vector<u32> slots;
+    };
+    auto tx = std::make_shared<Conversion>();
+    tx->before = snapshotEntity(meshId);
+    tx->after = tx->before;
+    auto& after = tx->after;
+    after.kind = grouped ? EntityKind::Group : EntityKind::SplinePatch;
+    after.meshIndex = kInvalidU32;
+    after.hasSplinePatch = !grouped;
+    after.hasMorphTag = after.hasQuadPatchTag = false;
+    after.morphTag = {};
+    after.quadPatchTag = {};
+    after.curvatureTags.clear();
+    after.materialTags.clear();
+    auto staged = std::make_unique<SceneStore>();
+    staged->setCanonicalMeshesRef(&tx->generated);
+    staged->hostPatchEvaluator = hostPatchEvaluator;
+    staged->reserve(static_cast<u32>(rows));
+    std::vector<EntityId> uvOwners;
+    std::vector<SplineCageData> uvCages;
+    auto appearance = [&](auto& desc) {
+        desc.materialId = after.materialId;
+        desc.colorRgba8 = after.colorRgba8;
+        desc.roughness8 = after.roughness8;
+        desc.metallic8 = after.metallic8;
+        desc.matType = after.matType;
+    };
+    for (size_t i = 0; i < plan.batches.size(); ++i) {
+        auto& parts = plan.batches[i];
+        EntityCreateDesc d{};
+        d.kind = EntityKind::SplinePatch;
+        d.name = grouped ? "Recognized" : after.name;
+        if (plan.batches.size() > 1) d.name += " " + std::to_string(i + 1);
+        d.guid = grouped ? allocateFreshGuid() : after.guid;
+        appearance(d);
+        d.splinePatchParams.hasCustomUvProjection = meshes[mi].hasCustomUvProjection;
+        d.splinePatchParams.uvProjectionMatrix = meshes[mi].uvProjectionMatrix;
+        const auto patch = staged->createEntity(d);
+        if (!patch.isValid()) return false;
+        for (size_t j = 0; j < parts.size(); ++j) {
+            EntityCreateDesc child{};
+            child.kind = EntityKind::Spline;
+            child.guid = allocateFreshGuid();
+            child.name = parts.size() == 1 ? "Spline" : "Part " + std::to_string(j + 1);
+            child.parent = patch;
+            child.splineData.approxAngleDeg = parts[j].approxAngle;
+            child.splineData.cage = std::move(parts[j]);
+            child.localSphere = spline_edit::computeCageSphere(child.splineData.cage);
+            if (!staged->createEntity(child).isValid()) return false;
+        }
+        if (meshes[mi].hasAuthoredUv) {
+            uvOwners.push_back(patch);
+            if (!staged->resolvePatchSources(patch, &uvCages.emplace_back(), nullptr)) return false;
+        }
     }
-
-    EntityCreateDesc childDesc{};
-    childDesc.name                      = names_[slot] + " Spline";
-    childDesc.kind                      = EntityKind::Spline;
-    childDesc.parent                    = meshId;
-    childDesc.local                     = Mat4d::identity();
-    childDesc.pivot                     = Mat4d::identity();
-    childDesc.flags                     = kEntityVisible | kEntityEnabled;
-    childDesc.splineData.cage           = std::move(cage);
-    childDesc.splineData.isSurfacePatch = false;
-    childDesc.splineData.approxAngleDeg = 10.0;
-    childDesc.localSphere               = spline_edit::computeCageSphere(childDesc.splineData.cage);
-    const EntityId childId              = createEntity(childDesc);
-    const EntitySnapshot childSnap      = snapshotEntity(childId);
-    const Guid128 childGuid             = childSnap.guid;
-
-    EntitySnapshot afterSnap = beforeSnap;
-    afterSnap.kind              = EntityKind::SplinePatch;
-    afterSnap.meshIndex         = workMi;
-    afterSnap.hasSpline         = false;
-    afterSnap.splineData        = SplineNodeData{};
-    afterSnap.hasSplinePatch    = true;
-    afterSnap.splinePatchParams = SplinePatchParams{};
-    afterSnap.hasMorphTag       = false;
-    afterSnap.morphTag          = MorphTag{};
-    afterSnap.curvatureTags.clear();
-    applyConvertedSnapInPlace(meshId, afterSnap);
-
-    markCadDirty();
-    std::vector<u32> reb;
-    evaluateCadGenerators(meshes, reb);
-    selectSingle(meshId);
-
-    const u32 afterMi = meshIndices_[handles_.toDense(meshId)];
-    afterSnap.meshIndex = afterMi;
-    if (recordUndo) {
-        const CanonicalMesh afterMesh = (afterMi < meshes.size()) ? meshes[afterMi] : CanonicalMesh{};
-        const u32 undoMi = miShared ? workMi : mi;
-        EntitySnapshot undoSnap = beforeSnap;
-        undoSnap.meshIndex = undoMi;
-        HistoryEntry he{};
-        he.label = "To Spline Patch";
-        HistoryCustomOp op{};
-        op.approxBytes = sizeof(EntitySnapshot) * 3u +
-                         canonicalMeshHeapBytes(beforeMesh) + canonicalMeshHeapBytes(afterMesh) + 1024u;
-        op.meshLeases.push_back(mi);
-        if (workMi != mi) op.meshLeases.push_back(workMi);
-        if (afterMi != mi && afterMi != workMi && afterMi != kInvalidU32) op.meshLeases.push_back(afterMi);
-        op.sceneUndoFn = [&meshes, ownerGuid, childGuid, undoMi, undoSnap, beforeMesh](SceneStore& self) {
-            if (EntityId ch = self.findByGuid(childGuid); ch.isValid() && self.isAlive(ch)) {
-                self.destroyEntity(ch);
+    if (!uvOwners.empty()) {
+        const auto& source = meshes[mi];
+        std::vector<uv_tools::ProjectedPatch> projected;
+        if (!uv_tools::projectMeshUv(source.positions, source.indices, source.uvs, false,
+                                     source.localOrigin, uvCages, projected)) return false;
+        uvCages.clear();
+        for (size_t i = 0; i < uvOwners.size(); ++i) {
+            auto& params = staged->splinePatchParams_.at(uvOwners[i].raw);
+            auto& table = params.patchUV;
+            params.hasPatchUV = true;
+            table.uid = allocateFreshGuid();
+            table.revision = 1;
+            table.byIndex.reserve(projected[i].size());
+            for (auto& row : projected[i]) {
+                if (!row.key.empty()) table.byKey[std::move(row.key)] = row.uv;
+                table.byIndex.push_back(std::move(row.uv));
             }
-            if (undoMi < meshes.size()) meshes[undoMi] = beforeMesh;
-            if (EntityId eid = self.findByGuid(ownerGuid); eid.isValid() && self.isAlive(eid)) {
-                self.applyConvertedSnapInPlace(eid, undoSnap);
-                if (undoMi < meshes.size()) self.setMeshIndex(eid, undoMi, meshes[undoMi].sphere);
-                self.selectSingle(eid);
-            }
-        };
-        op.sceneRedoFn = [&meshes, ownerGuid, childSnap, afterMi, afterSnap, afterMesh](SceneStore& self) {
-            if (!self.findByGuid(childSnap.guid).isValid()) {
-                self.restoreEntitySnapshot(childSnap);
-            }
-            if (afterMi < meshes.size()) meshes[afterMi] = afterMesh;
-            if (EntityId eid = self.findByGuid(ownerGuid); eid.isValid() && self.isAlive(eid)) {
-                self.applyConvertedSnapInPlace(eid, afterSnap);
-                if (afterMi < meshes.size()) self.setMeshIndex(eid, afterMi, meshes[afterMi].sphere);
-                self.markCadDirty();
-                self.selectSingle(eid);
-            }
-        };
-        he.ops.push_back(std::move(op));
-        commitHistory(std::move(he));
+        }
     }
+    std::vector<u32> rebuilt;
+    staged->evaluateCadGenerators(tx->generated, rebuilt);
+    if (tx->generated.size() != plan.batches.size()) return false;
+    tx->children.reserve(static_cast<size_t>(rows) - size_t(!grouped));
+    for (const auto id : staged->entityIds()) {
+        auto snap = staged->snapshotEntity(id);
+        if (snap.kind == EntityKind::SplinePatch) {
+            if (snap.meshIndex >= tx->generated.size() || tx->generated[snap.meshIndex].indices.empty()) return false;
+            for (const auto& tag : tx->before.materialTags) {
+                if (!isUnmaskedMaterialTag(tag)) continue;
+                snap.materialTags.push_back(tag);
+                if (grouped) snap.materialTags.back().tagUid = allocateFreshGuid();
+            }
+            if (!grouped) {
+                after.meshIndex = snap.meshIndex;
+                after.localSphere = snap.localSphere;
+                after.materialTags = std::move(snap.materialTags);
+                after.splinePatchParams = std::move(snap.splinePatchParams);
+                continue;
+            }
+            snap.parentGuid = after.guid;
+        }
+        tx->children.push_back(std::move(snap));
+    }
+    if (partial) {
+        EntitySnapshot rest{};
+        rest.kind = EntityKind::Mesh;
+        rest.name = "Unrecognized";
+        rest.guid = allocateFreshGuid();
+        rest.localSphere = plan.remainder.sphere;
+        rest.meshIndex = static_cast<u32>(tx->generated.size());
+        tx->generated.push_back(std::move(plan.remainder));
+        appearance(rest);
+        rest.materialTags = tx->before.materialTags;
+        for (auto& tag : rest.materialTags) tag.tagUid = allocateFreshGuid();
+        const auto id = staged->restoreEntitySnapshot(rest);
+        if (!id.isValid()) return false;
+        staged->remapEntityMaterialFaceTagsBySourceFaces(id, plan.sourceFaces);
+        auto& child = tx->children.emplace_back(staged->snapshotEntity(id));
+        child.parentGuid = after.guid;
+    }
+    staged.reset();
+
+    // Reuse the original slot only if it is private. The inactive copy is
+    // immutable across scene transactions and sibling edits on either branch.
+    const bool shared = isMeshSlotShared(meshId, mi, true);
+    if (!shared) tx->slots.push_back(mi);
+    for (u32 i = 0; i < meshes.size() && tx->slots.size() < tx->generated.size(); ++i) {
+        if (i != mi && !isMeshSlotReferencedAnywhere(i)) tx->slots.push_back(i);
+    }
+    const size_t nextSize = meshes.size() + tx->generated.size() - tx->slots.size();
+    if (nextSize > UINT32_MAX || nextSize > meshes.max_size()) return false;
+    for (size_t i = meshes.size(); i < nextSize; ++i) tx->slots.push_back(static_cast<u32>(i));
+    tx->before.meshIndex = tx->slots.front();
+    if (!grouped) after.meshIndex = tx->slots[after.meshIndex];
+    for (auto& child : tx->children) if (child.meshIndex != kInvalidU32)
+        child.meshIndex = tx->slots[child.meshIndex];
+
+    HistoryEntry entry{};
+    entry.label = "To Spline Patch";
+    HistoryCustomOp op{};
+    op.meshLeases = tx->slots;
+    op.approxBytes = sizeof(Conversion) + snapshotHeapBytes(tx->before) + snapshotHeapBytes(after) +
+        tx->children.capacity() * sizeof(EntitySnapshot) + tx->generated.capacity() * sizeof(CanonicalMesh) +
+        tx->slots.capacity() * sizeof(u32) + canonicalMeshHeapBytes(meshes[mi]);
+    for (const auto& child : tx->children) op.approxBytes += snapshotHeapBytes(child);
+    for (const auto& cm : tx->generated) op.approxBytes += canonicalMeshHeapBytes(cm);
+    op.sceneUndoFn = [tx, &meshes](SceneStore& self) {
+        const auto owner = self.findByGuid(tx->before.guid);
+        if (!owner.isValid()) return;
+        auto& store = self.canonicalMeshesMut_ ? *self.canonicalMeshesMut_ : meshes;
+        for (auto it = tx->children.rbegin(); it != tx->children.rend(); ++it) {
+            if (const auto child = self.findByGuid(it->guid); child.isValid()) self.destroyEntity(child);
+        }
+        const u32 idx = tx->before.meshIndex;
+        store[idx] = tx->source;
+        self.applyConvertedSnapInPlace(owner, tx->before);
+        self.setMeshIndex(owner, idx, store[idx].sphere);
+        self.selectSingle(owner);
+        if (self.hostPatchPublisher) self.hostPatchPublisher({&idx, 1});
+    };
+    op.sceneRedoFn = [tx, &meshes](SceneStore& self) {
+        const auto owner = self.findByGuid(tx->after.guid);
+        if (!owner.isValid()) return;
+        auto& store = self.canonicalMeshesMut_ ? *self.canonicalMeshesMut_ : meshes;
+        for (size_t i = 0; i < tx->slots.size(); ++i) {
+            store[tx->slots[i]] = tx->generated[i];
+            ++self.meshSlotRev_[tx->slots[i]];
+        }
+        self.applyConvertedSnapInPlace(owner, tx->after);
+        for (const auto& snap : tx->children) self.restoreEntitySnapshot(snap);
+        self.selectSingle(owner);
+        if (self.hostPatchPublisher) self.hostPatchPublisher(tx->slots);
+    };
+    reserve(count() + static_cast<u32>(tx->children.size()));
+    meshes.resize(nextSize);
+    if (shared) tx->source = meshes[mi];
+    else tx->source = std::move(meshes[mi]);
+    op.sceneRedoFn(*this);
+    entry.ops.push_back(std::move(op));
+    commitHistory(std::move(entry));
     return true;
 }
 

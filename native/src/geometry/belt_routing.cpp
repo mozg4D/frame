@@ -512,7 +512,7 @@ bool buildBeltPitchSplineCage(const BeltRouteResult& route,
     };
     // Each wrap needs at most four quarter-circle cubics.
     const u64 maxSpans = route.spans.size() + 4ull * route.rollers.size();
-    if (maxSpans >= kCageSpanCapacity) return false;
+    if (maxSpans >= availableCageSpans()) return false;
     std::vector<Piece> pieces;
     pieces.reserve(route.spans.size() + route.rollers.size());
     size_t spanIdx = 0u;
@@ -607,9 +607,10 @@ bool buildBeltSurfaceCage(const BeltRouteResult& route,
         return std::abs(deg) > 1e-3 ? std::max(3.0, std::ceil(std::abs(deg) / 30.0)) : 1.0;
     };
     auto wrapSteps = [](f64 deg) { return std::max(2.0, std::ceil(deg / 22.5)); };
+    const size_t ringCapacity = availableCageSpans() / 8u;
     size_t ringCount = 0;
     auto plan = [&](f64 steps) {
-        if (!(steps + 1.0 <= kCageSpanCapacity / 8u - ringCount)) return false;
+        if (!(steps + 1.0 <= ringCapacity - ringCount)) return false;
         ringCount += static_cast<size_t>(steps) + 1u;
         return true;
     };

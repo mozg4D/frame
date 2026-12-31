@@ -1,7 +1,7 @@
-import {launch, ready, hardwareAdapter} from '../../tools/browser.mjs';
+import {createHash} from 'node:crypto';
 import {open, readFile, stat, unlink} from 'node:fs/promises';
 import {H} from '../hash-codec-fixture.mjs';
-import {replaceCode} from '../source-extract.mjs';
+import {loadActualBrowserFrameWasmCore} from '../wasm-browser-core.mjs';
 import {isMainModule, localSceneFixture} from '../test-policy.mjs';
 
 async function exists(url) {
@@ -15,46 +15,43 @@ async function importMesh() {
   if (!await exists(new URL(source, import.meta.url))) {
     throw Error('Place tst.stl or test.stl in tests/scenes to build the 64-copy fixture');
   }
-  const session = await launch({headless: !process.argv.includes('--visible'), isolated: true});
-  try {
-    // The saved benchmark uses the GPU's 10-ULP weld. Production STL import
-    // now keeps exact WASM output. Enable the original pass only on this page.
-    const editor = await readFile(new URL('../../index.html', import.meta.url), 'utf8');
-    const parse = "let input=await parseInWorker('stl',raw);";
-    const body = replaceCode(editor, parse, parse + 'input.nativeExact=false;');
-    await session.page.route('**/index.html', route => route.fulfill({contentType: 'text/html', body}));
-    await session.page.reload();
-    await ready(session.page);
-    await hardwareAdapter(session.page);
-    await session.page.evaluate(url => frameAI.call('scene.open', {url}), 'tests/scenes/' + source);
-    const [download] = await Promise.all([
-      session.page.waitForEvent('download', {timeout: 120000}),
-      session.page.evaluate(async () => {
-        const mesh = (await frameAI.call('scene.inspect')).objects.find(n => n.mesh);
-        const cleanup = frameEngine.scene.meshes.find(n => n.hashId === mesh.hash)?.cleanup;
-        if (cleanup?.maxCoordinateULP !== 10 || cleanup.mergedVertices !== 41 || cleanup.removedTriangles !== 82 ||
-            mesh.mesh.vertices !== 785493 || mesh.mesh.triangles !== 1571067) {
-          throw Error('Unexpected stress mesh after GPU cleanup: ' + JSON.stringify(cleanup));
-        }
-        const {vertices, indices} = await frameEngine.readGeometry(mesh.hash);
-        const header = new Uint32Array([vertices.length, indices.length]);
-        const link = document.createElement('a');
-        link.href = URL.createObjectURL(new Blob([header, vertices, indices]));
-        link.download = 'heavy-source.bin';
-        link.click();
-      }),
-    ]);
-    // Playwright removes the private download on close.
-    const raw = await readFile(await download.path());
-    const [nv, ni] = new Uint32Array(raw.buffer, raw.byteOffset, 2);
-    if (!nv || !ni || nv % 3 || ni % 3 || raw.length !== 8 + 4 * (nv + ni)) throw Error('Invalid heavy mesh');
-    const vertices = new Float32Array(raw.buffer, raw.byteOffset + 8, nv);
-    const indices = new Uint32Array(raw.buffer, raw.byteOffset + 8 + 4 * nv, ni);
-    for (let i = 0; i < nv; i++) vertices[i] *= 1000;
-    return {vertices, indices};
-  } finally {
-    await session.close();
+  const core = await loadActualBrowserFrameWasmCore();
+  const {vertices, indices} = core.parseMeshFormat('stl', await readFile(new URL(source, import.meta.url)));
+  const sha = data => createHash('sha256').update(data).digest('hex');
+  if (sha(vertices) !== '2bdaa90a17701bb862292373343379d81bf96f4bb217991d5bceed24015e800f' ||
+      sha(indices) !== '340a224f78769b95834233e567b83eae7d1895739596e9e39c59face0b71af4e') {
+    throw Error('Unexpected STL geometry for the 100M reference fixture');
   }
+  // The reference mesh predates exact STL import. Preserve its 41 merged
+  // vertices here as source-to-owner IDs. Production uploads keep every ID.
+  const aliases = new Map([
+    [605123,605122],[583839,583840],[583838,583840],[589363,589360],[588923,588925],
+    [588996,588998],[589024,589001],[589321,589320],[589313,589325],[584922,584923],
+    [584920,584919],[584961,584966],[594046,594057],[594047,594057],[594064,594017],
+    [599156,599157],[599155,599148],[599145,721454],[599181,599180],[599190,599192],
+    [478590,478573],[723819,723813],[723840,723817],[723632,721782],[723675,721782],
+    [723688,721782],[723720,721782],[723687,721782],[443724,443725],[721793,721794],
+    [784510,784489],[785312,784313],[783895,759947],[288853,288598],[437255,437245],
+    [233785,236779],[437355,439164],[233684,233683],[233664,233662],[233663,233662],
+    [233661,233662]
+  ]);
+  const ids = new Uint32Array(vertices.length / 3);
+  let nv = 0, ni = 0;
+  for (let i = 0; i < ids.length; i++) {
+    if (aliases.has(i)) continue;
+    ids[i] = nv++;
+    for (let k = 0; k < 3; k++) vertices[ids[i]*3+k] = vertices[i*3+k] * 1000;
+  }
+  for (const [from, to] of aliases) ids[from] = ids[to];
+  for (let i = 0; i < indices.length; i += 3) {
+    const a = ids[indices[i]], b = ids[indices[i+1]], c = ids[indices[i+2]];
+    if (a === b || b === c || a === c) continue;
+    indices[ni++] = a;
+    indices[ni++] = b;
+    indices[ni++] = c;
+  }
+  if (nv !== 785493 || ni / 3 !== 1571067) throw Error('Unexpected 100M fixture topology');
+  return {vertices: vertices.subarray(0, 3*nv), indices: indices.subarray(0, ni)};
 }
 
 export async function ensureHeavyScene({output} = {}) {

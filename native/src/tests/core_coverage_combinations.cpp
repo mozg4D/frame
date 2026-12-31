@@ -57,14 +57,10 @@ editor::CommandArg validArg(editor::ArgType type, EntityId entity) {
     case ArgType::Bool: return true;
     case ArgType::Int: return i64{1};
     case ArgType::Double: return f64{1};
-    case ArgType::UInt32: return u32{1};
     case ArgType::String: return std::string("coverage");
     case ArgType::Vec3d: return Vec3d{1, 2, 3};
-    case ArgType::Mat4d: return Mat4d::identity();
     case ArgType::EntityId: return entity;
     case ArgType::EntityList: return std::vector<EntityId>{entity};
-    case ArgType::TransformDelta: return TransformDeltaEntry{};
-    case ArgType::Material: return MaterialRecord{};
     }
     return std::monostate{};
 }
@@ -93,7 +89,7 @@ void commandSchemaCoverage(CoverageChecks& c, JobSystem& jobs) {
     const auto schemas = bus.schemas();
     c.expect(!schemas.empty(), "registered schema inventory is nonempty");
     std::set<std::string> commandNames;
-    unsigned required = 0, typed = 0, finite = 0, unsignedRanges = 0;
+    unsigned required = 0, typed = 0, finite = 0;
     auto reject = [&](const std::string& name, const editor::CommandArgs& args, const std::string& why) {
         std::string error;
         const bool valid = bus.validate(name, args, error);
@@ -151,74 +147,24 @@ void commandSchemaCoverage(CoverageChecks& c, JobSystem& jobs) {
                     ++finite;
                 }
             }
-            if (p.type == editor::ArgType::Mat4d) {
-                for (int element = 0; element < 16; ++element) {
-                    Mat4d m = Mat4d::identity();
-                    m.m[element] = std::numeric_limits<f64>::infinity();
-                    auto invalid = base;
-                    invalid[p.name] = m;
-                    reject(schema->name, invalid, "nonfinite matrix " + p.name + "/" + std::to_string(element));
-                    ++finite;
-                }
-            }
-            if (p.type == editor::ArgType::UInt32) {
-                for (i64 bad : {i64{-1}, i64{4294967296LL}, std::numeric_limits<i64>::max()}) {
-                    auto invalid = base;
-                    invalid[p.name] = bad;
-                    reject(schema->name, invalid, "out-of-range uint32 " + p.name + "=" + std::to_string(bad));
-                    ++unsignedRanges;
-                }
-            }
         }
     }
     reject("__coverage_unknown_command", {}, "unknown command");
-    c.expect(bus.log().size() <= 256, "command rejection log stays bounded");
-    for (size_t i = 1; i < bus.log().size(); ++i)
-        c.expect(bus.log()[i].seq > bus.log()[i - 1].seq, "bounded log retains strictly increasing sequence IDs");
-    bus.clearLog();
-    c.expect(bus.log().empty(), "command log clear works after capacity rollover");
 
-    // Independent handler witness proves rejection occurs before dispatch, including compound arguments.
-    unsigned handled = 0;
     editor::CommandBus probe;
-    probe.registerCommand({"coverage.compound", "test witness", {{"delta", editor::ArgType::TransformDelta, true}}},
-        [&](const editor::CommandArgs&) { ++handled; return editor::CommandResult{true, "called"}; });
-    for (int field = 0; field < 4; ++field) {
-        TransformDeltaEntry delta;
-        delta.items.push_back({witness});
-        delta.items[0].affectsPivot = true;
-        SceneFrame* matrices[] = {&delta.items[0].beforeLocal, &delta.items[0].afterLocal,
-                            &delta.items[0].beforePivot, &delta.items[0].afterPivot};
-        *matrices[field] = Mat4d::translation({std::numeric_limits<f64>::quiet_NaN(), 0., 0.});
-        c.expect(!probe.dispatch("coverage.compound", {{"delta", delta}}).ok && handled == 0,
-                 "compound transform rejects nonfinite matrix before invoking handler " + std::to_string(field));
-    }
-    probe.registerCommand({"coverage.material", "finite material witness", {{"material", editor::ArgType::Material, true}}},
-        [&](const editor::CommandArgs&) { ++handled; return editor::CommandResult{true, "called"}; });
-    const unsigned beforeMaterial = handled;
-    for (auto field : {&MaterialRecord::h, &MaterialRecord::s, &MaterialRecord::l, &MaterialRecord::emm,
-                       &MaterialRecord::rough, &MaterialRecord::metal, &MaterialRecord::opac, &MaterialRecord::bump,
-                       &MaterialRecord::alphaCutoff, &MaterialRecord::aoStrength, &MaterialRecord::heightBump,
-                       &MaterialRecord::normalY, &MaterialRecord::ior, &MaterialRecord::sss, &MaterialRecord::sssRadius}) {
-        MaterialRecord badMaterial; badMaterial.*field = std::numeric_limits<f64>::quiet_NaN();
-        c.expect(!probe.dispatch("coverage.material", {{"material", badMaterial}}).ok && handled == beforeMaterial,
-                 "material rejects each nonfinite parameter before invoking handler");
-    }
     probe.registerCommand({"coverage.numeric", "accepted numeric alternatives reach canonical typed handler",
-        {{"integer", editor::ArgType::Int, true}, {"number", editor::ArgType::Double, true}, {"unsigned", editor::ArgType::UInt32, true}}},
+        {{"integer", editor::ArgType::Int, true}, {"number", editor::ArgType::Double, true}}},
         [](const editor::CommandArgs& args) {
             const auto* i = editor::CommandBus::getArg<i64>(args, "integer");
             const auto* d = editor::CommandBus::getArg<f64>(args, "number");
-            const auto* u = editor::CommandBus::getArg<u32>(args, "unsigned");
-            return editor::CommandResult{i && d && u && *i == 42 && *d == 42 && *u == 42, "canonical numeric arguments"};
+            return editor::CommandResult{i && d && *i == 42 && *d == 42, "canonical numeric arguments"};
         });
     for (const editor::CommandArg integerArg : {editor::CommandArg{i64{42}}, editor::CommandArg{u32{42}}})
     for (const editor::CommandArg doubleArg : {editor::CommandArg{f64{42}}, editor::CommandArg{i64{42}}, editor::CommandArg{u32{42}}})
-    for (const editor::CommandArg unsignedArg : {editor::CommandArg{u32{42}}, editor::CommandArg{i64{42}}})
-        c.expect(probe.dispatch("coverage.numeric", {{"integer", integerArg}, {"number", doubleArg}, {"unsigned", unsignedArg}}).ok,
-                 "all 12 accepted numeric-type combinations reach a correctly typed handler");
-    std::printf("[Coverage] Schemas=%zu required=%u typed=%u nonfinite=%u unsigned-boundaries=%u\n",
-                schemas.size(), required, typed, finite, unsignedRanges);
+        c.expect(probe.dispatch("coverage.numeric", {{"integer", integerArg}, {"number", doubleArg}}).ok,
+                 "accepted numeric types reach the typed handler");
+    std::printf("[Coverage] Schemas=%zu required=%u typed=%u nonfinite=%u\n",
+                schemas.size(), required, typed, finite);
 }
 
 void retainedParameterHandlerCoverage(CoverageChecks& c) {
@@ -324,7 +270,6 @@ void jsonBoundaryCoverage(CoverageChecks& c) {
     unsigned called = 0;
     std::string text;
     i64 integer = 0;
-    u32 unsignedValue = 0;
     f64 number = 0;
     bus.registerCommand({"coverage.text", "JSON text probe", {{"value", editor::ArgType::String, true}}},
         [&](const editor::CommandArgs& args) {
@@ -340,11 +285,6 @@ void jsonBoundaryCoverage(CoverageChecks& c) {
         [&](const editor::CommandArgs& args) {
             ++called; integer = *editor::CommandBus::getArg<i64>(args, "value");
             return editor::CommandResult{true, "integer"};
-        });
-    bus.registerCommand({"coverage.uint", "JSON uint32 probe", {{"value", editor::ArgType::UInt32, true}}},
-        [&](const editor::CommandArgs& args) {
-            ++called; unsignedValue = *editor::CommandBus::getArg<u32>(args, "value");
-            return editor::CommandResult{true, "unsigned"};
         });
     bus.registerCommand({"coverage.id", "JSON entity handle probe", {{"value", editor::ArgType::EntityId, true}}},
         [&](const editor::CommandArgs&) { ++called; return editor::CommandResult{true, "entity"}; });
@@ -376,8 +316,6 @@ void jsonBoundaryCoverage(CoverageChecks& c) {
     for (const auto& bytes : std::vector<std::string>{"\x80", "\xc0\xaf", "\xe0\x80\x80", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xf0\x9f"}) {
         rejected(request("text", "\"" + bytes + "\""), "invalid UTF-8 byte sequence");
     }
-    for (const std::string literal : {"-1", "4294967296", "1.25", "1e30"})
-        rejected(request("uint", literal), "uint32 coercion " + literal);
     for (const std::string literal : {"0.5", "1e30", "9223372036854775808", "-9223372036854777856"})
         rejected(request("int", literal), "int64 coercion " + literal);
     for (const std::string literal : {"-1", "4294967296", "1.5", "1e30"})
@@ -401,11 +339,6 @@ void jsonBoundaryCoverage(CoverageChecks& c) {
             {"\"\xd0\xa2\xd0\xb5\xd1\x81\xd1\x82 \xf0\x9f\x9a\x80\"", "\xd0\xa2\xd0\xb5\xd1\x81\xd1\x82 \xf0\x9f\x9a\x80"}}) {
         const auto result = editor::executeFrameAiJson(request("text", literal), bus, scene);
         c.expect(result.starts_with("{\"ok\":true") && text == expected, "JSON decodes exact Unicode and escaped bytes: " + literal);
-    }
-    for (const std::string literal : {"0", "4294967295"}) {
-        const auto response = editor::executeFrameAiJson(request("uint", literal), bus, scene);
-        c.expect(response.starts_with("{\"ok\":true") && unsignedValue == (literal == "0" ? 0u : 0xffffffffu),
-                 "JSON accepts uint32 boundary " + literal);
     }
     c.expect(editor::executeFrameAiJson(request("int", "-9223372036854775808"), bus, scene).starts_with("{\"ok\":true") &&
                  integer == std::numeric_limits<i64>::min(), "JSON accepts representable int64 lower boundary");

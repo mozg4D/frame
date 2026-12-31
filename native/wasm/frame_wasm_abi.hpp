@@ -17,40 +17,6 @@ namespace frame::wasm_abi {
 
 constexpr uint32_t kAbiVersion = 1u;
 
-// Format IDs shared between C++ WASM and JS host
-enum FormatId : uint32_t {
-    kFormatHash = 0,
-    kFormatStl  = 1,
-    kFormatObj  = 2,
-    kFormatGlb  = 3,
-    kFormatStep = 4,
-    kFormatPly  = 5,
-    kFormatVtk  = 6,
-    kFormat3mf  = 7,
-    kFormatSvg  = 8,
-    kFormatDxf  = 9,
-    kFormatGltf = 10,
-};
-
-// Flat POD header describing a CanonicalMesh owned in WASM linear memory.
-// All pointers are 32-bit byte offsets inside WASM linear memory.
-struct alignas(8) WasmMeshHeader {
-    uint32_t vertexCount;
-    uint32_t triCount;
-    uint32_t posPtr;          // f32[3 * vertexCount]
-    uint32_t normPtr;         // f32[3 * vertexCount]
-    uint32_t uvPtr;           // f32[2 * vertexCount] (0 if absent)
-    uint32_t idxPtr;          // u32[3 * triCount]
-    uint32_t triEdgeFlagsPtr; // u8[triCount] (0 if absent)
-    uint32_t triCellIdsPtr;   // u32[triCount] (0 if absent)
-    uint32_t triMatIdsPtr;    // u16[triCount], or u32 when flags bit 4 is set (0 if absent)
-    uint32_t flags;           // bit0=hasAuthoredUv, bit1=hasTriEdgeFlags, bit2=hasTriCellIds, bit3=hasTriMatIds
-    float    boundsMin[3];
-    float    boundsMax[3];
-    double   signedVolume;
-};
-static_assert(sizeof(WasmMeshHeader) == 72);
-
 // Path Tracer 2-level Child-Pair BVH2 BLAS result
 struct alignas(8) WasmBlasHeader {
     uint32_t nodeCount;
@@ -292,7 +258,7 @@ void setLastError(std::string msg);
 uint32_t storeBytesResult(std::vector<uint8_t>&& bytes);
 std::unique_ptr<io::GltfDocument>* gltfDocumentSlot(uint32_t handle);
 
-inline bool readableRange(const void* ptr, uint64_t count, size_t width, size_t alignment = 1u) {
+inline bool readableRange(const void* ptr, uint64_t count, size_t width = 1u, size_t alignment = 1u) {
     if (!ptr) return count == 0u;
     if (alignment > 1u && (reinterpret_cast<uintptr_t>(ptr) % alignment) != 0u) return false;
     if (count == 0u) return true;

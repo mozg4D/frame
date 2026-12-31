@@ -5,6 +5,7 @@
 #include "core/types.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "io/gltf_io.hpp"
+#include "io/file_bytes.hpp"
 #include "scene/scene_store.hpp"
 #include "scene/viewport_camera.hpp"
 
@@ -65,10 +66,6 @@ bool importDxfBytes(std::span<const u8> bytes, const std::string& name, SceneSto
 bool exportSceneToDxfBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
                            std::vector<u8>& outBytes, f64 sceneToMmScale = 1000.0);
 
-// glTF 2.0 (.gltf JSON + data-URI/external .bin) + Skeletal Skin/Animation baking into MorphTag & standalone .gltf export!
-bool importGltfJsonFile(const std::filesystem::path& path, SceneStore& scene,
-                        std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
-                        bool merge = false, std::string* outError = nullptr);
 bool exportSceneToGltfJsonBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
                                 std::vector<u8>& outBytes, const GltfImageSource& source = {}, std::string* error = nullptr);
 
@@ -91,7 +88,8 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
 bool loadExtraFormatFile(const std::filesystem::path& path, SceneStore& scene,
                          std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
                          bool merge = false, f64 mmToSceneScale = 0.001, std::string* outError = nullptr,
-                         std::optional<std::span<const u8>> payload = std::nullopt);
+                         std::optional<std::span<const u8>> payload = std::nullopt,
+                         const FileReadObserver& observe = {});
 bool saveExtraFormatFile(const std::filesystem::path& path, const SceneStore& scene,
                          std::span<const CanonicalMesh> meshes, f64 sceneToMmScale = 1000.0,
                          std::string* outError = nullptr, const GltfImageSource& source = {});

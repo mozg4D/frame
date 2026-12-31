@@ -109,12 +109,7 @@ inline Value matrix(const auto& m, int rows) {
 
 // Project large typed arrays one record at a time. The encoder reuses
 // one row, a batch reference can read one index without decoding the reply.
-struct Rows {
-    const Value* target;
-    size_t count;
-    std::function<void(size_t, Value&)> read;
-    std::function<std::string(size_t)> key = {};
-};
+using Rows = hash::FrameValueRows;
 struct Data {
     Value root;
     std::vector<Rows> lists;

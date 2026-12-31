@@ -1,4 +1,5 @@
 #include "editor/numeric_scrub.hpp"
+#include "core/rounding.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -6,13 +7,6 @@
 namespace frame::editor {
 
 namespace {
-
-inline f64 jsRound(f64 x) {
-    if (!std::isfinite(x) || std::abs(x) >= 4503599627370496.0) return x;
-    const f64 f = std::floor(x);
-    const f64 r = (x - f >= 0.5) ? (f + 1.0) : f;
-    return (r == 0.0) ? 0.0 : r;
-}
 
 inline f64 safeUnit(const NumericScrubSpec& spec) {
     return (std::isfinite(spec.unit) && spec.unit > 0.0) ? spec.unit : 1.0;
@@ -34,7 +28,7 @@ f64 numericStepFor(const NumericScrubSpec& spec, f64 curVal, bool keyboard, bool
     }
     if (fixed) return spec.stepFixed / unit;
     if ((spec.flags & kNumericScrubFlagInt) != 0u) {
-        return std::max(1.0, jsRound(niceNumericStep(curVal) * unit)) / unit;
+        return std::max(1.0, roundTiesUp(niceNumericStep(curVal) * unit)) / unit;
     }
     const f64 precFloor = ((spec.flags & kNumericScrubFlagHasPrec) != 0u)
                               ? (std::pow(10.0, -static_cast<f64>(spec.prec)) / unit)
@@ -48,17 +42,17 @@ f64 numericClamp(const NumericScrubSpec& spec, f64 v) {
     if (!std::isfinite(scaled)) return std::numeric_limits<f64>::quiet_NaN();
     if (scaled < spec.minVal) return spec.minVal / unit;
     if (scaled > spec.maxVal) return spec.maxVal / unit;
-    return v == 0 ? 0.0 : v;
+    return canonicalZero(v);
 }
 
 f64 numericRound(const NumericScrubSpec& spec, f64 v) {
     const f64 unit = safeUnit(spec);
     const f64 scaled = v * unit;
-    if ((spec.flags & kNumericScrubFlagInt) != 0u) return jsRound(scaled) / unit;
+    if ((spec.flags & kNumericScrubFlagInt) != 0u) return canonicalZero(roundTiesUp(scaled) / unit);
     if ((spec.flags & kNumericScrubFlagHasPrec) == 0u) return v;
     const f64 power = std::pow(10.0, static_cast<f64>(spec.prec));
     if (!std::isfinite(scaled * power)) return v;
-    return (jsRound(scaled * power) / power) / unit;
+    return canonicalZero((roundTiesUp(scaled * power) / power) / unit);
 }
 
 f64 numericEdit(const NumericScrubSpec& spec, f64 value, bool quantize) {
@@ -67,7 +61,7 @@ f64 numericEdit(const NumericScrubSpec& spec, f64 value, bool quantize) {
     if (spec.flags & kNumericScrubFlagInt) {
         const f64 lo = std::ceil(spec.minVal), hi = std::floor(spec.maxVal), unit = safeUnit(spec);
         if (lo > hi) return std::numeric_limits<f64>::quiet_NaN();
-        return std::clamp(jsRound(value * unit), lo, hi) / unit;
+        return canonicalZero(std::clamp(roundTiesUp(value * unit), lo, hi) / unit);
     }
     return quantize && (spec.flags & kNumericScrubFlagHasPrec) ? numericClamp(spec, numericRound(spec, value)) : value;
 }

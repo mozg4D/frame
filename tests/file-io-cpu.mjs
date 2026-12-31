@@ -62,12 +62,17 @@ export async function fileHostChecks(){
   const session=await connect();r=await request('file',host.token,{op:'beginRead',path:source});check('Bootstrap token cannot access filesystem operations',()=>assert.equal(r.status,403));r=await request('file',session,{op:'beginWrite',path:denied});check('Connected document cannot grant another path',()=>assert.equal(r.status,400));
   const second=await connect(),transfer=(await request('file',session,{op:'beginRead',path:source})).body;assert.ok(transfer.id);r=await request('file',second,{op:'read',id:transfer.id});check('Another document session cannot access a transfer',()=>assert.equal(r.status,400));
   const at=performance.now(),chunks=[];let done=false;while(!done){r=await request('file',session,{op:'read',id:transfer.id});assert.equal(r.status,200);chunks.push(Buffer.from(r.body.base64,'base64'));done=r.body.done;}r=await request('file',session,{op:'finish',id:transfer.id});const digest=createHash('sha256').update(bytes).digest('hex');check('More than16MiB streams with exact bytes and digest',()=>{assert.deepEqual(Buffer.concat(chunks),bytes);assert.equal(r.body.sha256,digest);});
-  for(let pass=0;pass<2;pass++){const write=(await request('file',session,{op:'beginWrite',path:target})).body;assert.ok(write.id);for(const chunk of chunks)assert.equal((await request('file',session,{op:'write',id:write.id,base64:chunk.toString('base64')})).status,200);r=await request('file',session,{op:'finish',id:write.id});check('Save '+pass+' completes with exact receipt and file',()=>assert.equal(r.body.sha256,digest));assert.deepEqual(await readFile(target),bytes);}
+  for(let pass=0;pass<2;pass++){const write=(await request('file',session,{op:'beginWrite',path:target})).body;assert.ok(write.id);if(pass){
+   for(const base64 of ['AAA','A===','AA=A','====','AA-_','AA\n='])
+    assert.equal((await request('file',session,{op:'write',id:write.id,base64})).status,400);
+  }
+  // Cover both the usual streaming batches and one authenticated multi-batch request.
+  for(const chunk of pass?[bytes]:chunks)assert.equal((await request('file',session,{op:'write',id:write.id,base64:chunk.toString('base64')})).status,200);r=await request('file',session,{op:'finish',id:write.id});check((pass?'Single-request':'Streamed')+' save completes with exact receipt and file',()=>assert.equal(r.body.sha256,digest));assert.deepEqual(await readFile(target),bytes);}
   const ms=performance.now()-at;timings.push({name:'20MiB read and two atomic saves over actual loopback HTTP',ms,budget:15000});check('Completed transfer budget',()=>assert.ok(ms<15000));
   const write=(await request('file',session,{op:'beginWrite',path:target})).body;await request('file',session,{op:'write',id:write.id,base64:'bmV3'});await request('disconnect',session);r=await request('file',session,{op:'finish',id:write.id});check('Disconnect revokes session and aborts incomplete save',()=>assert.equal(r.status,403));assert.deepEqual(await readFile(target),bytes);const files=await readdir(dir);check('No temporary output remains after disconnect',()=>assert.ok(!files.some(n=>n.startsWith('.frame-'))));
   const third=await connect();check('A new document can reconnect with explicit authorization',()=>assert.notEqual(third,session));await request('disconnect',third);await request('disconnect',second);
   return {pass:true,checks,timings};
- }catch(error){return {pass:false,checks,timings,error:error.stack};}finally{await host.close();}
+ }catch(error){return {pass:false,checks,timings,error:error.stack};}finally{await host.close();await rm(dir,{recursive:true,force:true});}
 }
 
 // File host concurrency
@@ -127,7 +132,7 @@ async function fileHostConcurrencyChecks(){
   check('Late begin is aborted without leaving a temporary file or path lock',()=>assert.equal(bytes,'external edit'));await controlled.close();check('The host creates and closes its shared bridge exactly once',()=>{assert.equal(created,1);assert.equal(closed,1);});
   const ms=performance.now()-at;timings.push({name:'Actual HTTP shared ownership, lock lifecycle and controlled disconnect races',ms,budget:10000});check('Completed concurrency and cleanup budget',()=>assert.ok(ms<10000));
   return {pass:true,checks,timings,scope:'Actual loopback HTTP and disk. Only delayed-begin scheduling uses an injected wrapper around the real bridge and unchanged host factory.'};
- }catch(error){return {pass:false,checks,timings,error:error.stack};}finally{releaseBegin?.();await Promise.all(hosts.map(host=>host.close()));}
+ }catch(error){return {pass:false,checks,timings,error:error.stack};}finally{releaseBegin?.();await Promise.all(hosts.map(host=>host.close()));await rm(dir,{recursive:true,force:true});}
 }
   return {fileHostConcurrencyChecks};
 })();
@@ -153,7 +158,7 @@ async function fileHostIdleChecks(){
   const detached=win.__frameFileHost;await win.__frameFileHostConnection.close();offset=requests.length;await assert.rejects(detached({op:'beginWrite',path:target}),e=>e.code==='FILE_HOST_DISCONNECTED');check('Explicit disconnect cannot renew or mutate through a retained callback',()=>{assert.equal(requests.length,offset);assert.equal(typeof win.__frameFileHost,'undefined');});
   await connect({url:server.url,token:server.token});await pause(370);let release;holdConnect=new Promise(r=>release=r);const observed=new Promise(r=>connectObserved=r);offset=requests.length;const pending=win.__frameFileHost({op:'beginWrite',path:target}).then(()=>null,e=>e);await observed;const closing=win.__frameFileHostConnection.close();release();const failed=await pending;await closing;holdConnect=null;check('Disconnect during renewal revokes the new session before any file operation',()=>{assert.equal(failed?.code,'FILE_HOST_DISCONNECTED');assert.equal(requests.slice(offset).filter(r=>r.route==='file').length,0);assert.equal(requests.slice(offset).filter(r=>r.route==='disconnect'&&r.status===200).length,1);});
   return {pass:true,checks,timings,scope:'Actual loopback HTTP with accelerated120ms session expiry; native20-minute policy uses identical expiry code'};
- }catch(error){return {pass:false,checks,timings,error:error.stack};}finally{await win.__frameFileHostConnection?.close().catch(()=>{});await server.close();}
+ }catch(error){return {pass:false,checks,timings,error:error.stack};}finally{await win.__frameFileHostConnection?.close().catch(()=>{});await server.close();await rm(dir,{recursive:true,force:true});}
 }
   return {fileHostIdleChecks};
 })();

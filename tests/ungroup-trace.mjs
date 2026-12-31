@@ -1,3 +1,4 @@
+import {embeddedCore} from '../tools/embedded-core.mjs';
 // Run after native\build-inventory.cmd --trace. No probes in shipping files.
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
@@ -160,10 +161,11 @@ const cmake = spawnSync(join(repoRoot,'native/.toolchain/cmake/bin/cmake.exe'),[
 assert.equal(cmake.status,0,cmake.error?.message || cmake.stderr);
 const coreSourceId = cmake.stderr.trim();
 assert.match(coreSourceId,/^[a-f0-9]{64}$/);
-const [image,wasm,map,symbols,html,release,production] = await Promise.all([
+const [image,wasm,map,symbols,html,release] = await Promise.all([
   exe,modulePath,exe.replace(/\.exe$/,'.map'),modulePath+'.symbols',
-  ...['index.html','Frame.exe','wasm/frame-core.wasm'].map(path=>join(repoRoot,path))
+  ...['index.html','Frame.exe'].map(path=>join(repoRoot,path))
 ].map(path=>readFile(path)));
+const production = embeddedCore(html);
 const shell = instrumentShell(html,wasm);
 const stamp = image.readUInt32LE(image.readUInt32LE(60)+8);
 assert.ok(map.subarray(0,256).includes('Timestamp is '+stamp.toString(16)+' '));
@@ -200,7 +202,7 @@ async function run(host,backend) {
     if (backend==='DX12') assert.ok(exit.quitAcknowledged && exit.code===0,JSON.stringify(exit));
   }
 }
-const web = await run(await documentBrowser({shell,wasm}),'WebGPU');
+const web = await run(await documentBrowser({shell}),'WebGPU');
 const native = await run(await desktop(),'DX12');
 assert.deepEqual(web.observations,native.observations);
 // The unknown GUID is resolved at different boundaries, before any write.

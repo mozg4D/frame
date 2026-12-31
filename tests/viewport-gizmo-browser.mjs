@@ -1,10 +1,9 @@
-import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript, pluginEnabled, testDprs} from "./test-policy.mjs";
+import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript, pluginEnabled} from "./test-policy.mjs";
 import {readyWithDiagnostics as ready} from "../tools/browser.mjs";
 import {readFile, writeFile, mkdir} from "node:fs/promises";
 import {createHash} from "node:crypto";
 import {fileURLToPath} from "node:url";
 import assert from "node:assert/strict";
-import {chromium} from "playwright";
 import {currentReleaseFixture, installNativeFileCompletion, waitNativeFileCompletion, restoreNativeFileCompletion} from "./file-io-browser.mjs";
 import {buffer} from "node:stream/consumers";
 import {installTestSavePicker} from "./file-io-cpu.mjs";
@@ -386,6 +385,14 @@ async function objectRevealChecks(page){
   assert.equal(histAfterCancel.undoDepth,histBeforePaint.undoDepth);
   assert.equal(histAfterCancel.redoDepth,histBeforePaint.redoDepth);
   checks.push({name:'Browser Enable waits for release and Escape leaves competing cameras unchanged and preserves Redo',pass:true,detail:afterCancel});
+  await page.mouse.down();
+  await page.mouse.move(enA.x-24,enA.y+enA.height/2);
+  await page.mouse.up();
+  const afterMiss=await call('edit.history',{action:'status'});
+  assert.equal(afterMiss.undoDepth,histBeforePaint.undoDepth);
+  assert.equal(afterMiss.redoDepth,histBeforePaint.redoDepth);
+  assert.equal(await page.evaluate(h=>frameNodeByHash(h).enabled,camA),false);
+  checks.push({name:'Browser Enable release outside the control cancels the single-row toggle',pass:true});
   // Commit paint on release -> 1 Undo restores CamB and Redo switches back to CamA.
   await page.mouse.click(enA.x+enA.width/2,enA.y+enA.height/2);
   const afterCommit=await page.evaluate(([a,b])=>({a:frameNodeByHash(a).enabled,b:frameNodeByHash(b).enabled}),[camA,camB]);
@@ -397,6 +404,15 @@ async function objectRevealChecks(page){
   const afterRedo=await page.evaluate(([a,b])=>({a:frameNodeByHash(a).enabled,b:frameNodeByHash(b).enabled}),[camA,camB]);
   assert.equal(afterRedo.a,true);assert.equal(afterRedo.b,false);
   checks.push({name:'Browser Enable paint commit + Undo/Redo uses portable PropertyBatch',pass:true,detail:{afterCommit,afterUndo,afterRedo}});
+  const enable=page.locator('#'+rowA+' .ob-enable');
+  await enable.focus();
+  await page.keyboard.down('Space');
+  assert.equal(await page.evaluate(h=>frameNodeByHash(h).enabled,camA),true);
+  await page.keyboard.up('Space');
+  assert.equal(await page.evaluate(h=>frameNodeByHash(h).enabled,camA),false);
+  await call('edit.history',{action:'undo'});
+  assert.equal(await page.evaluate(h=>frameNodeByHash(h).enabled,camA),true);
+  checks.push({name:'Browser Enable keyboard activation toggles once on Space release',pass:true});
   await call('scene.new');
   return {pass:true,checks,timings};
 }
@@ -414,8 +430,11 @@ export async function objectBrowserMarqueeChecks(page,{fixture}={}){
   assert.ok(top>=outer.y&&bottom<=outer.y+outer.height,'Marquee rows fit visible browser');
   const first=rects[0],x=tags?(await page.locator('#row-'+rows[0].id+' .ob-tag').boundingBox()).x-1:first.x+4;
   if(alt)await page.keyboard.down('Alt');if(modifier)await page.keyboard.down(modifier);
+  if(cancel==='pointercancel')await page.evaluate(()=>document.addEventListener('pointerdown',e=>{
+   window.__cancelMarquee=()=>e.target.dispatchEvent(new PointerEvent('pointercancel',e));
+  },{capture:true,once:true}));
   await page.mouse.move(x,top);await page.mouse.down();await page.mouse.move(tags?x+20:x+60,bottom,{steps:5});
-  if(cancel==='Escape')await page.keyboard.press('Escape');else if(cancel==='pointercancel')await page.evaluate(()=>document.dispatchEvent(new PointerEvent('pointercancel',{bubbles:true})));else if(cancel==='blur')await page.evaluate(()=>window.dispatchEvent(new Event('blur')));
+  if(cancel==='Escape')await page.keyboard.press('Escape');else if(cancel==='pointercancel')await page.evaluate(()=>{window.__cancelMarquee();delete window.__cancelMarquee;});else if(cancel==='blur')await page.evaluate(()=>window.dispatchEvent(new Event('blur')));
   await page.mouse.up();if(modifier)await page.keyboard.up(modifier);if(alt)await page.keyboard.up('Alt');await inspect();
  };
  try{
@@ -530,33 +549,269 @@ const record=(rows,name,pass,detail)=>{rows.push({name,pass:!!pass,detail});asse
 async function objectEnableChecks(page){
  const checks=[],timings=[],check=(n,p,d)=>record(checks,n,p,d),call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
  try{
+  checks.push(...(await objectEnableArtworkChecks()).checks);
   await call('scene.new');const obj=await call('scene.create',{type:'extrude'}),get=async()=>(await call('scene.inspect')).objects.find(o=>o.hash===obj.hash),id=(await get()).id,row=page.locator('#row-'+id),button=row.locator('.ob-enable');
-  const read=()=>button.evaluate(b=>{const s=b.querySelector('svg'),r=s?.querySelector('rect'),box=b.getBoundingClientRect(),sb=s?.getBoundingClientRect(),rb=b.closest('.ob-row').getBoundingClientRect();return {pressed:b.getAttribute('aria-pressed'),fill:r&&getComputedStyle(r).fill,background:getComputedStyle(b).backgroundColor,shadow:getComputedStyle(b).boxShadow,button:[box.width,box.height],svg:sb&&[sb.width,sb.height],geometry:r&&['x','y','width','height','rx'].map(n=>r.getAttribute(n)),viewBox:s?.getAttribute('viewBox'),transform:s&&getComputedStyle(s).transform,inside:box.x>=rb.x&&box.y>=rb.y&&box.right<=rb.right&&box.bottom<=rb.bottom,svgs:b.querySelectorAll('svg').length};});
-  const enabled=(name,o)=>{check(name+' dim green',o.fill==='rgb(57, 109, 57)',o);check(name+' native dimensions and geometry',JSON.stringify(o.button)==='[16,16]'&&JSON.stringify(o.svg)==='[16,16]'&&o.viewBox==='0 0 16 16'&&o.transform==='none'&&JSON.stringify(o.geometry)==='["3.5","3.5","9","9","1"]',o);check(name+' row fit and unchanged enabled background',o.inside&&o.pressed==='true'&&o.background==='rgba(0, 0, 0, 0)'&&o.shadow==='none',o);};
-  await page.mouse.move(0,0);enabled('Selected',await read());await call('scene.select',{ids:[]});enabled('Idle',await read());await button.hover();enabled('Hovered',await read());
+  const read=()=>button.evaluate((b,hash)=>{
+   const tree=document.getElementById('obCanvas'),bounds=tree.getBoundingClientRect(),copy=document.createElement('canvas');
+   copy.width=tree.width;copy.height=tree.height;
+   const ctx=copy.getContext('2d',{willReadFrequently:true});
+   // Copy the actual WebGPU frame in the task that submits it, before presentation clears the texture.
+   frameDrawBrowser();ctx.drawImage(tree,0,0);
+   const box=b.getBoundingClientRect(),rb=b.closest('.ob-row').getBoundingClientRect(),scale=tree.width/bounds.width,size=Math.round(16*scale);
+   const data=ctx.getImageData(Math.round((box.left-bounds.left)*scale),Math.round((box.top-bounds.top)*scale),size,size).data;
+   const pixels=new Uint32Array(data.buffer),mid=(size>>1)*(size+1),footprint=[size,size,-1,-1];
+   let opaque=0;
+   for(let y=0;y<size;y++)for(let x=0;x<size;x++){
+    const p=pixels[y*size+x];
+    if(p===pixels[mid])opaque++;
+    if(p===pixels[0])continue;
+    footprint[0]=Math.min(footprint[0],x);footprint[1]=Math.min(footprint[1],y);
+    footprint[2]=Math.max(footprint[2],x);footprint[3]=Math.max(footprint[3],y);
+   }
+   return {enabled:frameNodeByHash(hash).enabled,pressed:b.getAttribute('aria-pressed'),button:[box.width,box.height],
+    inside:box.left>=rb.left&&box.top>=rb.top&&box.right===rb.right&&box.bottom<=rb.bottom,
+    scale,footprint,opaque,center:[...data.slice(mid*4,mid*4+4)],corner:[...data.slice(0,4)]};
+  },obj.hash);
+  const verify=(name,o,value,hover=false)=>{
+   const scale=o.scale,min=Math.floor(3.5*scale),max=Math.ceil(12.5*scale)-1;
+   check(name+' scene and accessible state',o.enabled===value&&o.pressed===String(value),o);
+   check(name+' native row-end hit target',o.inside&&o.button[0]===16&&o.button[1]===16,o);
+   check(name+' rendered square footprint',o.footprint.every((v,i)=>v===(i<2?min:max)),o);
+   check(name+' rendered '+(value?'green':'gray')+' square',o.center.join()===(value?'57,109,57,255':'85,85,85,255')&&o.opaque>=49*scale*scale,o);
+   if(hover)check(name+' rendered hover background',o.corner.join()==='68,68,68,255',o);
+  };
+  await page.mouse.move(0,0);verify('Selected',await read(),true);await call('scene.select',{ids:[]});verify('Idle',await read(),true);
+  await button.hover();verify('Hovered',await read(),true,true);
   await mkdir(out,{recursive:true});await row.screenshot({path:fileURLToPath(new URL('object-enable-native-enabled.png',out))});
   for(let repeat=0;repeat<2;repeat++)for(const value of [false,true]){
-   const at=performance.now();await button.click();const state=await get(),ms=performance.now()-at;timings.push({name:'Toggle '+value+' repeat '+repeat,ms,budget:1000});check('Completed toggle latency '+value+'/'+repeat,ms<1000,{ms});check('Native scene state '+value+'/'+repeat,state.enabled===value);const o=await read();if(value)enabled('Re-enabled '+repeat,o);else{check('Disabled shows native gray square and hover '+repeat,o.pressed==='false'&&o.svgs===1&&o.fill==='rgb(85, 85, 85)'&&o.inside&&JSON.stringify(o.button)==='[16,16]'&&JSON.stringify(o.svg)==='[16,16]'&&JSON.stringify(o.geometry)==='["3.5","3.5","9","9","1"]'&&o.transform==='none'&&o.background==='rgb(68, 68, 68)',o);if(!repeat)await row.screenshot({path:fileURLToPath(new URL('object-enable-native-disabled.png',out))});}
+   await button.hover();const at=performance.now();await page.mouse.down();let held;
+   try{held=await read();}finally{await page.mouse.up();}
+   const state=await get(),ms=performance.now()-at;
+   timings.push({name:'Toggle '+value+' repeat '+repeat,ms,budget:1000});
+   check('Completed toggle latency '+value+'/'+repeat,ms<1000,{ms});
+   verify('Held before '+value+'/'+repeat,held,!value,true);
+   check('Release changes scene state '+value+'/'+repeat,state.enabled===value);
+   verify('Released '+value+'/'+repeat,await read(),value);
+   if(!value&&!repeat)await row.screenshot({path:fileURLToPath(new URL('object-enable-native-disabled.png',out))});
   }
-  await call('edit.history',{action:'undo'});check('Undo restores disabled state',!(await get()).enabled&&(await read()).fill==='rgb(85, 85, 85)');await call('edit.history',{action:'redo'});check('Redo restores enabled state',(await get()).enabled);enabled('Redo',await read());await call('scene.new');return {pass:true,checks,timings};
+  await call('edit.history',{action:'undo'});check('Undo restores disabled state',!(await get()).enabled);verify('Undo',await read(),false);
+  await call('edit.history',{action:'redo'});check('Redo restores enabled state',(await get()).enabled);verify('Redo',await read(),true);
+  await call('scene.new');return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
 async function objectEnableArtworkChecks(){
- const checks=[],timings=[],html=await readFile(source,'utf8'),sha=createHash('sha256').update(html).digest('hex'),check=(n,p,d)=>record(checks,n,p,d),match=html.match(/^  "ICO_TREE_ENABLE": ("[^\n]+"),$/m);
- check('Exact shipped enable icon exists',!!match);const icon=JSON.parse(match[1]),disabledIcon=JSON.parse(html.match(/^  "ICO_TREE_DISABLE": ("[^\n]+"),$/m)[1]),css=html.match(/<style>([\s\S]*?)<\/style>/)[1];check('No scaling, filter or opacity',!/(?:transform|filter|opacity|style)=/.test(icon));
- const browser=await chromium.launch({headless:true,executablePath:process.env.FRAME_BROWSER||undefined});try{await mkdir(out,{recursive:true});for(const dpr of testDprs){
-  const context=await browser.newContext({viewport:{width:640,height:280},deviceScaleFactor:dpr}),page=await context.newPage(),at=performance.now();
-  await page.setContent(`<style>${css}body{overflow:auto;padding:24px}#obWrap{width:280px;height:100px}.ob-namebox{width:220px}</style><div id="obWrap">${['Enabled','Selected','Disabled'].map((name,i)=>`<div class="ob-row${i===1?' sel':''}"><span class="ob-namebox"><span class="ob-name">${name}</span></span><span class="ob-rightgroup"><button class="ob-show"></button><button class="ob-enable" aria-pressed="${i!==2}">${i!==2?icon:disabledIcon}</button></span></div>`).join('')}</div>`);
-  const pixels=await page.evaluate(async({icon,dpr})=>{const img=new Image();img.src='data:image/svg+xml;base64,'+btoa(icon);await img.decode();const c=document.createElement('canvas');c.width=c.height=16*dpr;const ctx=c.getContext('2d');ctx.drawImage(img,0,0,c.width,c.height);const data=ctx.getImageData(0,0,c.width,c.height).data,bounds=[c.width,c.height,-1,-1];let opaque=0;for(let y=0;y<c.height;y++)for(let x=0;x<c.width;x++){const i=4*(y*c.width+x);if(data[i+3]){bounds[0]=Math.min(bounds[0],x);bounds[1]=Math.min(bounds[1],y);bounds[2]=Math.max(bounds[2],x);bounds[3]=Math.max(bounds[3],y);}if(data[i+3]===255&&data[i]===57&&data[i+1]===109&&data[i+2]===57)opaque++;}const mid=4*(8*dpr*c.width+8*dpr);return {bounds,opaque,center:Array.from(data.slice(mid,mid+4))};},{icon,dpr});
-  check('DPR '+dpr+' unchanged pixel footprint',JSON.stringify(pixels.bounds)===JSON.stringify(dpr===1?[3,3,12,12]:[7,7,24,24]),pixels);check('DPR '+dpr+' opaque quiet green pixels',JSON.stringify(pixels.center)==='[57,109,57,255]'&&pixels.opaque>=49*dpr*dpr,pixels);
-  check('DPR '+dpr+' disabled square stays gray at native size',await page.locator('.ob-enable').nth(2).evaluate(b=>{const svg=b.querySelector('svg'),r=svg?.querySelector('rect'),box=svg?.getBoundingClientRect();return !!r&&getComputedStyle(r).fill==='rgb(85, 85, 85)'&&box.width===16&&box.height===16&&getComputedStyle(svg).transform==='none';}));await page.locator('.ob-enable').first().hover();check('DPR '+dpr+' hover retains green',await page.locator('.ob-enable rect').first().evaluate(r=>getComputedStyle(r).fill)==='rgb(57, 109, 57)');await page.screenshot({path:fileURLToPath(new URL('object-enable-artwork-dpr'+dpr+'.png',out))});const ms=performance.now()-at;timings.push({name:'DPR '+dpr+' decode/raster/screenshot',ms,budget:2000});check('DPR '+dpr+' completed artwork latency',ms<2000,{ms});await context.close();
- }check('Source unchanged through artwork test',createHash('sha256').update(await readFile(source)).digest('hex')===sha);return {pass:true,checks,timings,indexSHA256:sha,kind:'2D artwork only; no runtime or hardware qualification'};}finally{await browser.close();}
+ const checks=[],html=await readFile(source,'utf8');
+ for(const [name,fill] of [['ENABLE','#396d39'],['DISABLE','#555555']]){
+  const icon=JSON.parse(html.match(new RegExp('"ICO_TREE_'+name+'": ("[^\\n]+"),'))[1]);
+  record(checks,name+' native SVG geometry',icon.includes('width="16" height="16" viewBox="0 0 16 16"')&&
+   icon.includes('<rect x="3.5" y="3.5" width="9" height="9" rx="1" fill="'+fill+'"')&&!/(?:transform|filter|opacity|style)=/.test(icon),icon);
+ }
+ return {pass:true,checks};
 }
   return {objectEnableChecks, objectEnableArtworkChecks};
 })();
 export {objectEnableChecks, objectEnableArtworkChecks};
 
 // Viewport connected
+export async function browserVirtualRowsChecks(page){
+ const checks=[],check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+' '+JSON.stringify(detail));};
+ const started=performance.now(),setup=await page.evaluate(async()=>{
+  await frameAI.call('scene.new');
+  const {uid}=await frameAI.call('material.create',{name:'Deep'});
+  let parent;
+  for(let depth=0;depth<11;depth++){
+   const row=await frameAI.call('scene.create',{type:'group',...parent?{parent}:{},name:'Branch '+depth});
+   parent=row.hash;
+  }
+  const count=Math.ceil($('obScroll').clientHeight/17)+16;
+  for(let i=0;i<count;i++){
+   const {hash}=await frameAI.call('scene.create',{type:'group',name:'Tagged '+i,parent});
+   await frameAI.call('material.assign',{id:hash,material:uid});
+  }
+  const rows=frameBrowserWindow.rows,ids=rows.slice(11).map(({n})=>n.id);
+  frameBrowserReveal(ids[0]);
+  const indent=i=>frameBrowserWindow.mounted.get(i)?.layout.indent;
+  return {ids,count,depth:rows[11].depth,indent8:indent(8),indent9:indent(9)};
+ });
+ const {ids}=setup,first=ids[0],last=ids.at(-1),selector=id=>'#row-'+id+' .ob-tag';
+ check('Deep rows retain their actual depth and keep indenting past level eight',ids.length===setup.count&&setup.depth===11&&setup.indent9>setup.indent8,setup);
+ await page.locator(selector(first)).click();
+ const read=()=>page.evaluate(()=>[...selectedTags]);
+ for(const [start,end] of [[first,last],[last,first]]){
+  await page.evaluate(id=>frameBrowserReveal(id),end);
+  check('The anchor row is outside the mounted range '+start,await page.locator(selector(start)).count()===0);
+  const before=await read(),r=await page.locator(selector(end)).boundingBox();
+  await page.mouse.move(r.x+r.width/2,r.y+r.height/2);await page.keyboard.down('Shift');
+  try{
+   await page.mouse.down();
+   check('Holding Shift and a tag leaves the range untouched '+end,(await read()).join()===before.join());
+   await page.mouse.up();
+  }finally{await page.keyboard.up('Shift');}
+  const actual=await read();
+  check('The released tag range contains every offscreen owner '+end,actual.length===ids.length&&ids.every((id,i)=>actual[i]===id+':0'),actual);
+ }
+ const horizontal=await page.evaluate(()=>{
+  const ranges=[],w={width:256,rows:[
+   {depth:10,n:{id:'a',name:'Left aligned',tags:new Array(3)}},
+   {depth:10,n:{id:'panned',name:'Middle aligned',tags:new Array(800),tagPan:-40*17}},
+   {depth:10,n:{id:'b',name:'Right aligned',tags:new Array(5)}}
+  ]};
+  FrameUI.tagRange(w,2,0,4,2,(id,first,end)=>ranges.push([id,first,end]));
+  return ranges;
+ });
+ check('Horizontal clipping and panning use actual chip coordinates',horizontal[0][1]===2&&horizontal[0][2]===3&&horizontal[2][1]===4&&horizontal[2][2]===5&&horizontal[1][1]===40&&horizontal[1][2]===41,horizontal);
+ return {checks,timings:[{name:'Deep virtual rows and offscreen Shift selection',ms:performance.now()-started}]};
+}
+
+export async function browserAssetPagingChecks(page){
+ const checks=[],check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+' '+JSON.stringify(detail));};
+ const start=performance.now(),result=await page.evaluate(async()=>{
+  await frameAI.call('scene.new');
+  const create=(name,h)=>frameAI.call('material.create',{name,params:{h,s:100,l:50}});
+  const red=await create('Atlas red',0),green=await create('Atlas green',120);
+  const redIndex=materials.findIndex(m=>m.uid===red.uid),greenIndex=materials.findIndex(m=>m.uid===green.uid);
+  const d=frameEngine.renderer.device;
+  d.pushErrorScope('validation');
+  const canvas=document.createElement('canvas'),copy=document.createElement('canvas');
+  const ctx=copy.getContext('2d',{willReadFrequently:true});
+  const draw=ids=>{
+   FrameUI.start();
+   for(const [i,id] of ids.entries())FrameUI.add(2,0,0,0,i*16,0,16,16,'',id);
+   FrameUI.render(canvas,ids.length*16,16);
+   copy.width=canvas.width;copy.height=canvas.height;ctx.drawImage(canvas,0,0);
+   return ids.map((id,i)=>[...ctx.getImageData(16*i+8,8,1,1).data]);
+  };
+  const enable=FrameUI.asset('ICO_TREE_ENABLE');
+  FrameUI.start(true);
+  const first=FrameUI.material(redIndex);
+  const iconIds=new Set(),materialIds=new Set([first]);
+  const ids=[];
+  for(let i=0;i<530;++i){
+   const fill=i===0?'#f00':i===529?'#00f':'#0f0';
+   const id=FrameUI.asset('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" id="asset'+i+'"><rect width="16" height="16" fill="'+fill+'"/></svg>');
+   iconIds.add(id);ids.push(id);
+  }
+  const initial=materials.length;
+  try{
+   for(let i=0;i<2051;++i){
+    frameCopyMaterial(materials[greenIndex]);
+    materialIds.add(FrameUI.material(materials.length-1));
+   }
+  }finally{materials.length=initial;}
+  const last=FrameUI.material(greenIndex);materialIds.add(last);
+  const all=[first,last,ids[0],ids[529],enable],start=performance.now();
+  let colors;
+  do{
+   await new Promise(requestAnimationFrame);
+   colors=draw(all);
+  }while((colors[2][0]<200||colors[3][2]<200)&&performance.now()-start<3000);
+  const gpuError=(await d.popErrorScope())?.message;
+  FrameUI.start(true);FrameUI.start(true);
+  const again=draw([FrameUI.material(redIndex),FrameUI.material(greenIndex)]);
+  return {colors,again,icons:iconIds.size,materials:materialIds.size,disabled:iconIds.has(0)||materialIds.has(0),gpuError};
+ });
+ const {colors:[r,g,icon1,icon2,dot]}=result;
+ check('Distinct icon and chip IDs survive independent sheet growth',result.icons===530&&result.materials===2053&&!result.disabled,result);
+ check('First and last SVGs are painted on different sheets',icon1[0]>200&&icon1[2]<30&&icon2[2]>200&&icon2[0]<30,result);
+ check('Original Enable icon remains green',dot[1]>dot[0]&&dot[1]>dot[2],dot);
+ check('Material colors survive page growth and slot reuse',r[0]>r[1]&&g[1]>g[0]&&result.again[0].join()===r.join()&&result.again[1].join()===g.join(),result);
+ check('No WebGPU validation errors while growing the image array',!result.gpuError,result.gpuError);
+ return {checks,timings:[{name:'Browser image array growth and readback',ms:performance.now()-start}]};
+}
+
+export async function buttonReleaseChecks(page){
+ const checks=[],check=(name,value)=>{checks.push({name,pass:!!value});assert.ok(value,name);};
+ const point=async (item,edge=false)=>{const r=await item.boundingBox();assert.ok(r);return [r.x+r.width-(edge?1:r.width/2),r.y+r.height/2];};
+ const press=async (item,button='left',edge=false)=>{const p=await point(item,edge);await page.mouse.move(...p);await page.mouse.down({button});return p;};
+ const cancel=async kind=>{
+  if(kind==='escape')await page.keyboard.press('Escape');
+  else if(kind==='blur')await page.evaluate(()=>window.dispatchEvent(new Event('blur')));
+  else await page.evaluate(type=>{const e=window.__frameProbePress;e.target.dispatchEvent(new PointerEvent(type,e));},kind);
+ };
+ const menu=page.locator('#menu'),hidden=()=>menu.isHidden();
+ const snap=page.locator('#btnSnap'),on=()=>snap.evaluate(el=>el.classList.contains('on'));
+ await page.evaluate(async()=>{
+  await frameAI.call('scene.new');
+  window.__frameProbeDown=e=>window.__frameProbePress=e;
+  document.addEventListener('pointerdown',window.__frameProbeDown,true);
+ });
+ const initial=await on();
+ try{
+  for(const reason of ['escape','blur','pointercancel','lostpointercapture']){
+   await press(snap);
+   check('Snap is unchanged while held before '+reason,(await on())===initial);
+   await cancel(reason);await page.mouse.up();
+   check('Snap ignores release after '+reason,(await on())===initial);
+  }
+  await press(snap);
+  await page.evaluate(()=>{const e=window.__frameProbePress;e.target.dispatchEvent(new PointerEvent('pointerup',{pointerId:e.pointerId+1,bubbles:true}));});
+  check('Another pointer cannot release Snap',(await on())===initial);
+  await page.mouse.up();check('Matching release activates Snap',(await on())!==initial);
+  await snap.click();check('Second release restores Snap',(await on())===initial);
+  await snap.focus();
+  for(const key of ['Space','Enter']){
+   for(const reason of ['escape','blur','commit']){
+    await page.keyboard.down(key);
+    check('Native button waits while '+key+' is held before '+reason,(await on())===initial);
+    if(reason!=='commit')await cancel(reason);
+    await page.keyboard.up(key);
+    check(key+' release after '+reason,(await on())===(reason==='commit'?!initial:initial));
+   }
+   await page.keyboard.press(key);
+  }
+  await page.locator('#tabMaterialMgr').click();
+  for(let i=0;i<2;++i)await page.locator('#tabAddMaterial').click();
+  await page.locator('#tabMaterials').click();
+  const first=page.locator('.mat-card').first(),last=page.locator('.mat-card').last();
+  const selected=async el=>(await el.getAttribute('aria-pressed'))==='true';
+  await press(first);await cancel('escape');await page.mouse.up();
+  check('Cancelled material-card release preserves shelf selection',await selected(last)&&!await selected(first));
+  await first.focus();await page.keyboard.down('Space');
+  check('A focused material card waits for Space release',await selected(last));
+  await page.keyboard.up('Space');check('Space activates a material card exactly once',await selected(first));
+  await last.focus();await page.keyboard.down('Enter');await cancel('escape');await page.keyboard.up('Enter');
+  check('Escape disarms Enter before keyup',await selected(first));
+  await page.locator('#tabMaterialMgr').click();
+  const texture=page.locator('#btnRoughnessTex');
+  const source=await page.evaluate(async()=>{
+   const image=document.createElement('canvas');image.width=image.height=1;
+   const file=new File([await new Promise(ok=>image.toBlob(ok))],'release.png',{type:'image/png'});
+   await loadMaterialTexture(await frameImportTexture(file),'roughAsset');
+   return materials[activeMaterial].roughAsset;
+  });
+  const asset=()=>page.evaluate(()=>materials[activeMaterial].roughAsset);
+  check('Texture slot contains a real uploaded image',!!source);
+  for(const reason of ['escape','blur']){
+   await press(texture);await cancel(reason);await page.mouse.up();
+   check('Texture survives left release after '+reason,(await asset())===source);
+   await press(texture,'right');await cancel(reason);await page.mouse.up({button:'right'});
+   check('Right release after '+reason+' does not open a texture menu',await hidden());
+  }
+  const [x,y]=await press(texture,'left',true);
+  await page.mouse.move(x+2,y);await page.mouse.up();
+  check('Captured release just outside the slot keeps its texture',(await asset())===source);
+  await press(texture,'right');check('Texture menu waits for right release',await hidden());
+  await page.mouse.up({button:'right'});check('Right release opens texture menu',!await hidden());
+  await page.keyboard.press('Escape');
+  await press(texture);check('Texture remains on a held slot',(await asset())===source);
+  await page.mouse.up();check('Matching release removes the texture',!await asset());
+  const camera=page.locator('#btnRender');
+  const [cx,cy]=await press(camera);
+  await page.mouse.move(cx,cy+8);
+  const item=page.getByRole('menuitem',{name:'Target',exact:true});
+  check('Camera drag opens Target without adding an object',await item.isVisible()&&!await page.evaluate(()=>nodes.length));
+  await page.mouse.move(...await point(item));await page.mouse.up();
+  await page.waitForFunction(()=>nodes.length!==0);
+  check('Release over Target creates exactly one Target',await page.evaluate(()=>nodes.length===1&&nodes[0].type==='target'));
+  return {checks,timings:[]};
+ }finally{
+  await page.evaluate(()=>{
+   document.removeEventListener('pointerdown',window.__frameProbeDown,true);
+   delete window.__frameProbePress;delete window.__frameProbeDown;
+  });
+ }
+}
+
 export async function viewportConnectedBrowserChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  const total=s=>s.selection.counts.reduce((a,b)=>a+b,0),history=()=>page.evaluate(()=>{const s=frameSessionHistory(2);return {undo:s.undoDepth,redo:s.redoDepth};});
@@ -838,6 +1093,18 @@ try{
   assert.equal(await mp.getByRole('menuitem',{name:'STL mesh (.stl)',exact:true}).isVisible(),false);
   await touch('touchMove',[[sb.x+sb.width/2,sb.y+sb.height]]);
   const item=await mp.getByRole('menuitem',{name:'STL mesh (.stl)',exact:true}).boundingBox();await touch('touchMove',[[item.x+item.width/2,item.y+item.height/2]]);await touch('touchEnd',[]);await mp.evaluate(()=>new Promise(requestAnimationFrame));
+  await mp.evaluate(()=>frameAI.call('scene.create',{type:'infinite'}));
+  const dot=mp.locator('.ob-row .ob-enable').first();
+  await dot.scrollIntoViewIfNeeded();
+  const box=await dot.boundingBox(),point=[box.x+box.width/2,box.y+box.height/2];
+  for(const reason of ['cancel','outside','commit']){
+   await touch('touchStart',[point]);
+   check('Enable remains on during touch before '+reason,await dot.getAttribute('aria-pressed')==='true');
+   if(reason==='outside')await touch('touchMove',[[point[0]-16,point[1]]]);
+   await touch(reason==='cancel'?'touchCancel':'touchEnd',[]);
+   await mp.evaluate(()=>new Promise(requestAnimationFrame));
+   check('Enable touch release after '+reason,await dot.getAttribute('aria-pressed')===(reason==='commit'?'false':'true'));
+  }
   const touchSaves=await mp.evaluate(()=>__touchSaves);check('Touch dropdown release invokes STL picker once despite implicit pointer capture',touchSaves.length===1&&touchSaves[0].name.endsWith('.stl')&&touchSaves[0].active,touchSaves);await cdp.detach();
  }finally{await mobile.close();}
  report.gpu=await page.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message||null,uncaptured:__feedbackGPU}));
@@ -903,7 +1170,7 @@ export async function componentFeedbackChecks(page){
   ({n,data,vs,es}=await open());await select(n,'vertex',vs);const center=await project(n.hash,[-29,12,8]);await page.mouse.click(...center,{button:'right'});await page.getByRole('menuitem',{name:'Bevel',exact:true}).click();await measure('Interactive vertex Bevel release',1500,async()=>{await drag([center[0]+40,center[1]+20],[center[0]+60,center[1]+20]);await page.keyboard.press('Enter');await call('scene.inspect');});const d=(await call('spline.inspect',{id:n.hash})).data;check('Native Bevel release retains valid vertex highlights',(await call('scene.inspect')).selection.splines.some(r=>r.components.length&&r.components.every(v=>d.vertices[v])));
   ({n,data,vs,es}=await open());await select(n,'vertex',vs);const g=await page.evaluate(()=>frameEngine.gizmoState),handle=g.handles.find(h=>h.part==='move0').suggested;await measure('Ctrl vertex group copy',1500,()=>drag(handle,[handle[0]+65,handle[1]],true));const copied=(await call('spline.inspect',{id:n.hash})).data,added=Object.keys(copied.vertices).filter(v=>!data.vertices[v]),addedEdges=Object.values(copied.segments).filter(e=>!data.segments[e.id]);check('Ctrl drag copies four perimeter segments',added.length===4&&addedEdges.length===4&&addedEdges.every(e=>added.includes(e.a)&&added.includes(e.b)),{added,addedEdges});check('Ctrl drag leaves original vertices and segments exact',Object.entries(data.vertices).every(([v,p])=>JSON.stringify(copied.vertices[v])===JSON.stringify(p))&&Object.entries(data.segments).every(([id,e])=>JSON.stringify(copied.segments[id])===JSON.stringify(e)));check('Copied group retains vertex mode and selection',(await call('scene.inspect')).selection.splines.some(r=>r.components.length===4&&r.components.every(v=>added.includes(v))));await call('edit.history',{action:'undo'});check('Ctrl group copy exact single Undo',JSON.stringify((await call('spline.inspect',{id:n.hash})).data)===JSON.stringify(data));
   const scene=await call('scene.inspect');await call('scene.delete',{ids:scene.objects.filter(o=>!o.parent).map(o=>o.hash)});n=await call('mesh.create',{vertices:[-40,-40,0,40,-40,0,40,40,0,-40,40,0],indices:[0,1,2,0,2,3]});await call('view.set',{index:2,single:true,focus:n.hash,mode:'vertex',shading:'solid-wire'});await select(n,'vertex',[0,1]);const meshBefore=(await call('scene.inspect')).selection;await page.mouse.click(...await project(n.hash,[0,15,0]));const meshAfter=(await call('scene.inspect')).selection;check('Polygon body vertex miss clears components and retains the editable owner',meshBefore.counts.reduce((a,b)=>a+b,0)===2&&meshAfter.counts.every(count=>count===0)&&meshAfter.objects.includes(n.hash)&&meshAfter.bounds===null&&!await page.evaluate(()=>!!frameEngine.gizmoState),{before:meshBefore,after:meshAfter});
-  await measure('Explicit filled-cell maximum vertex round',500,async()=>{const proof=await page.evaluate(()=>{const K=FrameSpline.K(),G=FrameGeometry.K(),data=K.createSplineData(),q=K.addSplineSequence(data),vertices=[[-3,0,-3],[3,0,-3],[3,0,3],[-3,0,3]].map(p=>K.addSplineVertex(data,p)),edges=vertices.map((a,i)=>K.addSplineSegment(data,q,a,vertices[(i+1)%4]));data.version=4;data.sourceCells=[{loops:[edges.map(edge=>({edge,reversed:false}))]}];const r=G.bevel({data,curve:true,vertices,size:3,round:true});return {vertices:Object.keys(r.data.vertices).length,segments:Object.keys(r.data.segments).length,selected:r.selection.length,loop:FrameSpline.decodeShape(FrameSpline.encodeShape({type:"spline",params:{},data:r.data}).slice()).data.sourceCells[0].loops[0].length};});check('Explicit filled-cell loop survives sequence reorientation',proof.vertices===4&&proof.segments===4&&proof.selected===4&&proof.loop===4,proof);});
+  await measure('Explicit filled-cell maximum vertex round',500,async()=>{const proof=await page.evaluate(()=>{const K=FrameSpline.K(),data=K.createSplineData(),q=K.addSplineSequence(data),vertices=[[-3,0,-3],[3,0,-3],[3,0,3],[-3,0,3]].map(p=>K.addSplineVertex(data,p)),edges=vertices.map((a,i)=>K.addSplineSegment(data,q,a,vertices[(i+1)%4]));data.version=4;data.sourceCells=[{loops:[edges.map(edge=>({edge,reversed:false}))]}];const r=frameWasm.splineBevel({data,curve:true,vertices,size:3,round:true});return {vertices:Object.keys(r.data.vertices).length,segments:Object.keys(r.data.segments).length,selected:r.selection.length,loop:FrameSpline.decodeShape(FrameSpline.encodeShape({type:"spline",params:{},data:r.data}).slice()).data.sourceCells[0].loops[0].length};});check('Explicit filled-cell loop survives sequence reorientation',proof.vertices===4&&proof.segments===4&&proof.selected===4&&proof.loop===4,proof);});
   return {pass:true,checks,timings};
  }catch(e){await page.mouse.up().catch(()=>{});return {pass:false,checks,timings,error:e.stack};}
 }
@@ -1332,7 +1599,7 @@ export async function followupChecks(page,{heavy=true}={}){
  const pixels=async points=>{const r=await page.locator('#frame-engine-canvas').boundingBox(),result=await call('diagnostics.pixels',{points:points.map(([x,y])=>[r.x+x*r.width,r.y+y*r.height])});return {pixels:result.colors.map((rgba,i)=>({point:points[i],rgba:rgba.map(v=>v/255)}))};};
  try{
   await clear();let n=await call('scene.create',{type:'pulley'});await page.locator('#tabAttributes').click();check('Pulley profile uses five buttons',await page.locator('button[data-field="profile"]').count()===5&&await page.locator('select[data-field="profile"]').count()===0);await page.locator('button[data-field="profile"][data-value="GT3"]').click();check('Pulley profile button changes the native source',(await call('scene.inspect')).objects.find(o=>o.hash===n.hash).params.profile==='GT3');
-  const gear=await page.evaluate(()=>{const K=FrameSpline.K(),result=[];for(const teeth of [40,60]){const data=K.primitive('gear',{teeth,module:2,'bore diameter':0}),radii=[],crossings=[];for(const id of Object.keys(data.segments)){const cp=K.segmentPoints(data,id),point=t=>[0,1,2].map(k=>(1-t)**3*cp[0][k]+3*t*(1-t)**2*cp[1][k]+3*t*t*(1-t)*cp[2][k]+t**3*cp[3][k]);let last=Math.hypot(...point(0))-teeth;if(Math.abs(last)<1e-10){const p=point(0);crossings.push(Math.atan2(p[1],p[0]));}for(let j=1;j<=32;j++){const t=j/32,r=Math.hypot(...point(t))-teeth;radii.push(r+teeth);if(Math.abs(r)<1e-10){const p=point(t);crossings.push(Math.atan2(p[1],p[0]));}else if(last*r<0&&Math.abs(last)>1e-10){let lo=t-1/32,hi=t;for(let k=0;k<35;k++){const mid=(lo+hi)/2,q=Math.hypot(...point(mid))-teeth;if(q*last>=0)lo=mid;else hi=mid;}const p=point((lo+hi)/2);crossings.push(Math.atan2(p[1],p[0]));}last=r;}}crossings.sort((a,b)=>a-b);const unique=crossings.filter((a,i)=>!i||a-crossings[i-1]>1e-8);crossings.splice(0,crossings.length,...unique);const widths=crossings.map((a,i)=>((crossings[(i+1)%crossings.length]-a+Math.PI*2)%(Math.PI*2))*teeth);result.push({teeth,outside:2*Math.max(...radii),root:2*Math.min(...radii),crossings:crossings.length,maxWidthError:Math.max(...widths.map(v=>Math.abs(v-Math.PI)))});}return result;});
+  const gear=await page.evaluate(()=>{const K=FrameSpline.K(),result=[];for(const teeth of [40,60]){const data=frameWasm.splinePrimitive('gear',{teeth,module:2,'bore diameter':0},true).data,radii=[],crossings=[];for(const id of Object.keys(data.segments)){const cp=K.segmentPoints(data,id),point=t=>[0,1,2].map(k=>(1-t)**3*cp[0][k]+3*t*(1-t)**2*cp[1][k]+3*t*t*(1-t)*cp[2][k]+t**3*cp[3][k]);let last=Math.hypot(...point(0))-teeth;if(Math.abs(last)<1e-10){const p=point(0);crossings.push(Math.atan2(p[1],p[0]));}for(let j=1;j<=32;j++){const t=j/32,r=Math.hypot(...point(t))-teeth;radii.push(r+teeth);if(Math.abs(r)<1e-10){const p=point(t);crossings.push(Math.atan2(p[1],p[0]));}else if(last*r<0&&Math.abs(last)>1e-10){let lo=t-1/32,hi=t;for(let k=0;k<35;k++){const mid=(lo+hi)/2,q=Math.hypot(...point(mid))-teeth;if(q*last>=0)lo=mid;else hi=mid;}const p=point((lo+hi)/2);crossings.push(Math.atan2(p[1],p[0]));}last=r;}}crossings.sort((a,b)=>a-b);const unique=crossings.filter((a,i)=>!i||a-crossings[i-1]>1e-8);crossings.splice(0,crossings.length,...unique);const widths=crossings.map((a,i)=>((crossings[(i+1)%crossings.length]-a+Math.PI*2)%(Math.PI*2))*teeth);result.push({teeth,outside:2*Math.max(...radii),root:2*Math.min(...radii),crossings:crossings.length,maxWidthError:Math.max(...widths.map(v=>Math.abs(v-Math.PI)))});}return result;});
   check('Gear 40/module 2 has 84/75 mm diameters and pi mm pitch tooth thickness',Math.abs(gear[0].outside-84)<1e-5&&Math.abs(gear[0].root-75)<1e-5&&gear[0].crossings===80&&gear[0].maxWidthError<.0001,gear[0]);check('Gear involute never dips below a root above its base circle',Math.abs(gear[1].root-115)<1e-5&&gear[1].maxWidthError<.0001,gear[1]);
   await clear();n=await call('scene.create',{type:'cube'});await call('view.set',{index:2,single:true,mode:'object',coordinates:'world',focus:n.hash});await page.locator('#tabAttributes').click();const size=page.locator('#attrContent input[data-field="size x"]');await size.fill('180');await size.press('Enter');let state=await call('scene.inspect');check('Cube dimension change updates both surface and cage',await page.evaluate(h=>{const d=frameEngine.splineDisplays.get(h),m=frameEngine.scene.meshes.find(m=>m.hashId===h),xs=Object.values(d.data.vertices).map(p=>p[0]);return Math.abs(Math.max(...xs)-Math.min(...xs)-180)<1e-5&&Math.abs(m.localBoundsMax[0]-m.localBoundsMin[0]-180)<1e-5;},n.hash));
   let p=await handle('move0');await page.mouse.move(...p);await page.mouse.down();await page.mouse.move(p[0]+35,p[1],{steps:3});await page.waitForFunction(()=>document.querySelector('[data-distance-axis="0"]'));check('Gizmo move displays only the distance on a dark plate',/^-?[0-9.]+$/.test(await page.locator('[data-distance-axis="0"]').textContent())&&await page.locator('[data-gizmo-feedback="move"] [data-distance-plate]').count()>0&&!await page.locator('[data-gizmo-feedback="move"] text[stroke]').count());await finishDrag();await call('edit.history',{action:'undo'});
@@ -1549,7 +1816,18 @@ export async function october24GeometryChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,budget,fn)=>{const at=performance.now(),r=await fn(),ms=performance.now()-at;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return r;},clear=async()=>{await page.keyboard.press('Escape');const s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(o=>!o.parent).map(o=>o.hash)});},raw=id=>page.evaluate(id=>frameEngine.readGeometry(id).then(r=>({vertices:Array.from(r.vertices),indices:Array.from(r.indices)})),id),topology=g=>{const counts=new Map();for(let i=0;i<g.indices.length;i+=3)for(let j=0;j<3;j++){const a=g.indices[i+j],b=g.indices[i+(j+1)%3],key=Math.min(a,b)+':'+Math.max(a,b);counts.set(key,(counts.get(key)||0)+1);}return {boundary:[...counts.values()].filter(n=>n===1).length,nonmanifold:[...counts.values()].filter(n=>n>2).length};};
  try{
   await clear();let n=await call('scene.create',{type:'cube'});n=await call('scene.convert',{id:n.hash});let d=(await call('spline.inspect',{id:n.hash})).data;await call('spline.tangents',{id:n.hash,vertices:Object.keys(d.vertices),action:'soft'});d=(await call('spline.inspect',{id:n.hash})).data;
-  const original=await call('diagnostics.mesh',{id:n.hash,geometry:true}),sample=async data=>page.evaluate(d=>{const K=FrameSpline.K();return K.buildSplineSurface.resolve(d).fills.map(f=>{const edges=f.loops[0].map(r=>{const p=K.segmentPoints(d,r.edge);return r.reversed?p.reverse():p;}),prepared=K.SurfaceBuilder.buildCell({edges,angleMax:10,probes:64}).prepared;return Array.from({length:49},(_,i)=>prepared.surface.evaluate((i%7+1)/8,(Math.floor(i/7)+1)/8));});},data),baseline=await sample(d),volume=Math.abs(original.signedVolume);
+  const original=await call('diagnostics.mesh',{id:n.hash,geometry:true}),sample=async data=>page.evaluate(d=>{
+    // Eight equal knot intervals on each edge give the same 7 x 7 interior UV grid on every face.
+    const K=FrameSpline.K(),ids=Object.keys(d.segments),ts=Array.from({length:9},(_,i)=>i/8);
+    const points=K.cubicPoints(ids.map(id=>K.segmentPoints(d,id)),ts);
+    const samples=new Map(ids.map((id,i)=>[id,ts.map((t,j)=>({t,p:points[9*i+j]}))]));
+    return K.buildSplineSurface.resolve(d).fills.map(face=>{
+      const cells={status:'surface-open',fills:[face]};
+      const {positions,report}=K.buildSplineSurface(d,{angle:10,cells,sampleSegment:id=>samples.get(id)});
+      if(report.fillReports[0].plan?.method!=='matched-grid'||report.interiorVertices!==49)throw Error('Expected 7 x 7 patch interior');
+      return Array.from({length:49},(_,i)=>Array.from(positions.subarray(3*(32+i),3*(33+i))));
+    });
+  },data),baseline=await sample(d),volume=Math.abs(original.signedVolume);
   for(const step of [-1,-.1,-.001,.000001,.001,.1,1]){const q=structuredClone(d);q.vertices[Object.keys(q.vertices)[0]][0]+=step;await measure('Soft cube vertex '+step,1800,()=>call('spline.replace',{id:n.hash,data:q}));const mesh=await call('diagnostics.mesh',{id:n.hash,geometry:true}),points=await sample(q),max=Math.max(...points.flatMap((face,i)=>face.map((p,j)=>Math.hypot(...p.map((x,k)=>x-baseline[i][j][k])))));check('Soft cube continuous sampled field '+step,max<Math.abs(step)*2+.0002,{max,step});check('Soft cube continuous enclosed volume '+step,Math.abs(Math.abs(mesh.signedVolume)/volume-1)<Math.abs(step)*.003+.00002,{before:volume,after:mesh.signedVolume});const prior=await raw(n.hash);await call('spline.rebuild',{id:n.hash});const full=await raw(n.hash),sorted=g=>Array.from({length:g.vertices.length/3},(_,i)=>g.vertices.slice(i*3,i*3+3)).sort((a,b)=>a[0]-b[0]||a[1]-b[1]||a[2]-b[2]),A=sorted(prior),B=sorted(full),difference=A.length===B.length?Math.max(...A.map(p=>Math.min(...B.map(q=>Math.hypot(...p.map((v,k)=>v-q[k])))))):Infinity;check('Soft cube incremental equals full '+step,difference<.0001,{difference,incremental:A.length,full:B.length});}
   const vertices=[-50,-50,-50,50,-50,-50,50,50,-50,-50,50,-50,-50,-50,50,50,-50,50,50,50,50,-50,50,50],indices=[0,2,1,0,3,2,4,5,6,4,6,7,0,1,5,0,5,4,3,7,6,3,6,2,0,4,7,0,7,3,1,2,6,1,6,5];
   for(const view of [0,1,2,3]){await clear();n=await call('mesh.create',{vertices,indices});await call('view.set',{index:view,single:true,shading:'solid',mode:'vertex',focus:n.hash});const box=await page.locator('#frame-engine-canvas').boundingBox(),center=(await call('view.project',{id:n.hash,point:[0,0,0]})).screen,line=[[center[0]-box.width*.3,center[1]-9],[center[0]+box.width*.3,center[1]+13]],r=await measure('Visible cube Line Cut view '+view,1800,()=>call('mesh.edit',{id:n.hash,op:'lineCut',line,visibleOnly:true})),g=await raw(r.id),t=topology(g);check('Visible cut splits a closed cube '+view,g.vertices.length>vertices.length&&t.boundary===0&&t.nonmanifold===0,{vertices:g.vertices.length/3,...t});await call('scene.select',{ids:[r.id],mode:'vertex',components:[vertices.length/3]});const value=await page.evaluate(()=>frameEngine.transformState.position[0]);await call('transform.set',{channel:'position',axis:0,value:value+4,coordinates:'world'});const moved=topology(await raw(r.id));check('Moving cut point preserves closed shared topology '+view,moved.boundary===0&&moved.nonmanifold===0,moved);}
@@ -1580,7 +1858,7 @@ export async function october24LatencyChecks(page){
   await clear();const text=await call('scene.create',{type:'text',params:{text:'Frame modeling'}}),spline=await call('scene.convert',{id:text.hash}),base=(await call('spline.inspect',{id:spline.hash})).data,vertices=Object.keys(base.vertices);await call('scene.select',{ids:[spline.hash],mode:'vertex',components:vertices});
   await measure('Complete text Outline worker, rebuild and selection',1000,()=>call('spline.outline',{id:spline.hash,distance:2}));check('Text Outline preserves original control selection',await page.evaluate(ids=>ids.every(id=>FrameSpline.selection().has(id)),vertices));await call('edit.history',{action:'undo'});check('Text Outline is one exact Undo',JSON.stringify((await call('spline.inspect',{id:spline.hash})).data)===JSON.stringify(base));
   const reference=JSON.parse(await readFile(new URL('./outline-reference.json',import.meta.url),'utf8')),inputs=JSON.parse(await readFile(new URL('scenes/outline-inputs.json',import.meta.url),'utf8')).inputs;
-  const results=await page.evaluate(async ({entries,inputs})=>{const K=FrameSpline.K(),G=Function('K','return ('+document.getElementById('frame-geometry-kernel').textContent+')(K)')(K),rows=[];let text=null,d,ids,prepared;for(const e of entries){if(text!==e.text){text=e.text;d=inputs[text];ids=Object.keys(d.segments);prepared=G.prepareOutline(d,ids);}const at=performance.now(),r=G.outline(d,ids,{distance:e.distance,prepared}),ms=performance.now()-at,digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(r.data)));rows.push({characters:text.length,distance:e.distance,ms,sha256:Array.from(new Uint8Array(digest),v=>v.toString(16).padStart(2,'0')).join(''),vertices:Object.keys(r.data.vertices).length,segments:Object.keys(r.data.segments).length});}return rows;},{entries:reference.entries,inputs});
+  const results=await page.evaluate(async ({entries,inputs})=>{const rows=[];let text=null,d,ids,prepared;try{for(const e of entries){if(text!==e.text){text=e.text;d=inputs[text];ids=Object.keys(d.segments);if(prepared)frameWasm.splineOutlineFree(prepared);prepared=frameWasm.splineOutlinePrepare(d,ids);}const at=performance.now(),r=frameWasm.splineOutlineApply(prepared,{distance:e.distance}),ms=performance.now()-at,digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(r.data)));rows.push({characters:text.length,distance:e.distance,ms,sha256:Array.from(new Uint8Array(digest),v=>v.toString(16).padStart(2,'0')).join(''),vertices:Object.keys(r.data.vertices).length,segments:Object.keys(r.data.segments).length});}return rows;}finally{if(prepared)frameWasm.splineOutlineFree(prepared);}},{entries:reference.entries,inputs});
   for(let i=0;i<results.length;i++){const r=results[i],e=reference.entries[i];check('Outline exact Float64 reference '+r.characters+' chars offset '+r.distance,r.sha256===e.sha256&&r.vertices===e.vertices&&r.segments===e.segments,r);timings.push({name:'Outline '+r.characters+' chars offset '+r.distance,ms:r.ms,limit:1200});check('Outline compute budget '+r.characters+' chars offset '+r.distance,r.ms<1200,r);}
   for(const type of ['helix','text','nut','washer','bolt']){await clear();const n=await call('scene.create',{type}),converted=await call('scene.convert',{id:n.hash});check(type+' retains logical pivot after Make Editable',converted.pivot.every((v,k)=>Math.abs(v-n.pivot[k])<1e-8),{before:n.pivot,after:converted.pivot});const saved=await call('scene.export',{includeData:true});await call('scene.open',{name:'pivot.hash',base64:saved.base64});check(type+' converted pivot survives HASH',(await call('scene.inspect')).objects.find(o=>o.hash===n.hash).pivot.every((v,k)=>Math.abs(v-n.pivot[k])<1e-8));}
   for(const view of [1,2,3])for(const snap of [false,true])for(const gesture of ['axis','viewport']){
@@ -1724,8 +2002,15 @@ export async function october28Checks(page){
   for(const format of ['stl','glb','ply','vtk','3mf','hash']){await page.mouse.move(400,500);await page.locator('#btnSave').hover();await page.getByRole('menuitem',{name:new RegExp('\\(\\.'+format+'\\)')}).click();await page.waitForFunction(n=>__saves.length===n&&__saves.at(-1).closed,['stl','glb','ply','vtk','3mf','hash'].indexOf(format)+1);check('Save dropdown writes '+format,await page.evaluate(f=>__saves.at(-1).name.endsWith('.'+f)&&__saves.at(-1).bytes.length>30,format));const event=page.waitForEvent('download');await page.locator('#btnDownload').click();const download=await event;check('Download follows last saved '+format,download.suggestedFilename().endsWith('.'+format),download.suggestedFilename());await download.delete();}
   await page.mouse.move(400,500);await page.locator('#btnSave').hover();await page.getByRole('menuitem',{name:'STL mesh (.stl)',exact:true}).click();await page.waitForFunction(()=>__saves.length===7&&__saves.at(-1).closed);await timed('Plain Save after STL writes HASH',1500,async()=>{await page.locator('#btnSave').click();await page.waitForFunction(()=>__saves.length===8&&__saves.at(-1).closed);});check('Plain Save restricts the chooser to HASH',await page.evaluate(()=>__saves.at(-1).name.endsWith('.hash')&&__saves.at(-1).types.length===1));await page.keyboard.press('Control+s');await page.waitForFunction(()=>__saves.length===9&&__saves.at(-1).closed);check('Ctrl S reuses only the HASH handle',await page.evaluate(()=>__saves.at(-1).name.endsWith('.hash')));
   for(const mode of ['vertex','edge','polygon']){await clear();let n=await call('mesh.create',{vertices:[-60,-20,0,-20,-20,0,-60,20,0,20,-20,0,60,-20,0,20,20,0],indices:[0,1,2,3,4,5]});await call('view.set',{index:2,single:true,mode,focus:n.hash,coordinates:'world'});await call('scene.select',{ids:[n.hash],mode,...mode==='vertex'?{components:[0]}:{}});if(mode!=='vertex'){const p=(await call('view.project',{point:mode==='edge'?[-40,-20,0]:[-47,-7,0]})).screen;await call('selection.pick',{x:p[0],y:p[1]});}await page.mouse.move(400,350);await page.locator('#frame-engine-canvas').focus();const selection=(await state()).selection,gizmo=await page.evaluate(()=>frameEngine.gizmoState?.pivot);await page.keyboard.press('Delete');await state();await timed(mode+' Undo restores components and gizmo',1000,()=>call('edit.history',{action:'undo'}));let restored=(await state()).selection;check(mode+' component selection restored',restored.scope==='components'&&restored.counts.reduce((a,b)=>a+b,0)===selection.counts.reduce((a,b)=>a+b,0)&&JSON.stringify(restored.bounds)===JSON.stringify(selection.bounds),{selection,restored});check(mode+' gizmo restored',await page.evaluate(p=>JSON.stringify(frameEngine.gizmoState?.pivot)===JSON.stringify(p),gizmo));await timed(mode+' Backspace deletes again after Undo',1000,async()=>{await page.keyboard.press('Backspace');await state();});check(mode+' repeat deletion removes selected faces',(await state()).objects.some(o=>o.mesh?.triangles===1));await call('edit.history',{action:'undo'});await call('edit.history',{action:'redo'});check(mode+' Redo retains the deletion',(await state()).objects.some(o=>o.mesh?.triangles===1));}
-  // A hidden editable source must disappear on pointerdown, in every mode.
-  await clear();let n=await call('mesh.create',{vertices:[-50,-50,0,50,-50,0,0,50,0],indices:[0,1,2]});for(const mode of ['object','vertex','edge','polygon']){await call('view.set',{index:2,single:true,mode,focus:n.hash,shading:'solid'});await call('scene.select',{ids:[n.hash],mode,...mode==='vertex'?{components:[0]}:{}});await call('diagnostics.frame',{frames:2});const row=page.locator('#row-'+n.id+' [data-action="visible"]'),p=(await call('view.project',{point:[0,0,0]})).screen,before=(await call('diagnostics.pixels',{points:[p]})).colors[0];const rect=await row.boundingBox();await page.mouse.move(rect.x+rect.width/2,rect.y+rect.height/2);await timed(mode+' visibility pointerdown',500,async()=>{await page.mouse.down();await page.waitForTimeout(30);});const hidden=(await call('diagnostics.pixels',{points:[p]})).colors[0];check(mode+' red square immediately hides selected geometry',hidden.slice(0,3).every(v=>v<55)&&before.slice(0,3).some(v=>v>65),{before,hidden});await page.mouse.up();await row.click();await state();}
+  // Keep the source visible until the pointer is released over its visibility control.
+  await clear();let n=await call('mesh.create',{vertices:[-50,-50,0,50,-50,0,0,50,0],indices:[0,1,2]});for(const mode of ['object','vertex','edge','polygon']){await call('view.set',{index:2,single:true,mode,focus:n.hash,shading:'solid'});await call('scene.select',{ids:[n.hash],mode,...mode==='vertex'?{components:[0]}:{}});await call('diagnostics.frame',{frames:2});const row=page.locator('#row-'+n.id+' [data-action="visible"]'),p=(await call('view.project',{point:[0,0,0]})).screen,before=(await call('diagnostics.pixels',{points:[p]})).colors[0];const rect=await row.boundingBox();await page.mouse.move(rect.x+rect.width/2,rect.y+rect.height/2);
+    const pixel=async()=>(await call('diagnostics.pixels',{points:[p]})).colors[0];
+    await page.mouse.down();
+    const held=await pixel();
+    check(mode+' visibility stays unchanged on press',held.slice(0,3).some(v=>v>65)&&before.slice(0,3).some(v=>v>65),{before,held});
+    const hidden=await timed(mode+' visibility release',500,async()=>{await page.mouse.up();return pixel();});
+    check(mode+' red square hides selected geometry on release',hidden.slice(0,3).every(v=>v<55),{before,held,hidden});
+    await row.click();await state();}
   await clear();const a=await call('plugins.create',{plugin:'atomic'}),h=a.hash;await cmd(h,'create-atoms',{atoms:[{species:6,position:[-10,0,0]},{species:6,position:[10,0,0]},{species:6,position:[0,10,0]}]});await cmd(h,'settings',{Temperature:-273.15,Damping:0,Confinement:.001});await page.evaluate(h=>{const m=frameEngine.pluginMath.I();frameEngine.pluginSetPivot(h,m);},h);await call('scene.select',{ids:[h]});await page.locator('#tabAttributes').click();check('Confinement label and numeric field fit one row',await page.locator('[data-field="Confinement"]').evaluate(e=>{const row=e.closest('.attr-row'),lab=row.querySelector('.attr-lab'),r=row.getBoundingClientRect(),l=lab.getBoundingClientRect(),v=e.getBoundingClientRect();return r.height<30&&lab.scrollWidth<=lab.clientWidth&&l.right<=v.left&&v.right<=r.right+1;}));
   const forces=await timed('Confinement evaluates constant radial forces',15000,()=>cmd(h,'inspect',{forces:true,runtime:true}));let badForce=false;try{await cmd(h,'settings',{Confinement:-1});}catch{badForce=true;}check('Negative Confinement rejects before mutation',badForce&&(await state()).objects.find(n=>n.hash===h).params.Confinement===.001);check('Each atom has the same inward force magnitude',forces.atoms.every(atom=>{const f=atom.force,p=atom.position;return Math.abs(Math.hypot(...f)-.001)<1e-7&&f.every((v,k)=>Math.abs(v+.001*p[k]/Math.hypot(...p))<1e-7);}),forces);await cmd(h,'step',{timeFs:20});const moved=await cmd(h,'inspect',{runtime:true});check('Confinement moves free atoms toward the pivot',moved.atoms[0].position[0]>-10&&moved.atoms[1].position[0]<10&&moved.atoms[2].position[1]<10,moved);
   await cmd(h,'settings',{Confinement:0});const disabled=await cmd(h,'inspect',{forces:true});check('Zero Confinement adds no force',disabled.atoms.every(atom=>Math.hypot(...atom.force)<1e-9));await cmd(h,'settings',{Confinement:.002});const saved=await call('scene.export',{includeData:true});await call('scene.open',{name:'confinement.hash',base64:saved.base64});check('Confinement and pivot survive HASH',(await state()).objects.find(o=>o.hash===h).params.Confinement===.002);
@@ -1866,6 +2151,9 @@ export const viewportGizmoBrowserStages = [
   {id: "objectBrowserMarquee", run: objectBrowserMarqueeChecks},
   {id: "objectClickSelection", run: objectClickSelectionChecks, script: true},
   {id: "objectEnable", run: objectEnableChecks},
+  {id: "buttonRelease", run: buttonReleaseChecks},
+  {id: "browserAssetPaging", run: browserAssetPagingChecks, isolated: true},
+  {id: "browserVirtualRows", run: browserVirtualRowsChecks, isolated: true},
   {id: "viewportConnectedBrowser", run: viewportConnectedBrowserChecks},
   {id: "panelLayoutBrowser", run: panelLayoutBrowserChecks, isolated: true},
   {id: "attributesChoiceBrowser", run: attributesChoiceBrowserChecks, script: true},

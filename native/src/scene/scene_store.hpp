@@ -18,6 +18,7 @@
 #include "editor/material_edit.hpp"
 #include "editor/animation_edit.hpp"
 #include "scene/cloner.hpp"
+#include "scene/entity_kind.hpp"
 #include "scene/lighting.hpp"
 #include "scene/scene_frame.hpp"
 #include "core/math.hpp"
@@ -71,28 +72,6 @@ enum EntityFlags : u8 {
 // When set, the instance's materialId unconditionally overrides per-triangle mesh material masks.
 static constexpr u8 kGpuInstanceOverrideMeshMats = 1u << 5;
 
-enum class EntityKind : u8 {
-    Group       = 0,
-    Mesh        = 1,
-    Instance    = 2,
-    Symmetry    = 3,
-    Cloner      = 4,
-    Light       = 5,
-    Camera      = 6,
-    Spline      = 7,
-    Extrude     = 8,
-    Lathe       = 9,
-    Sweep       = 10,
-    Boolean     = 11,
-    SplinePatch = 12,
-    Target      = 13,
-    Unite       = 14,
-    ParamSolid  = 15,
-    ParamSpline = 16,
-    Plant       = 17,
-    StockAsset  = 18,
-};
-
 inline const char* entityKindBadge(EntityKind k) {
     switch (k) {
     case EntityKind::Group:       return "G";
@@ -114,8 +93,9 @@ inline const char* entityKindBadge(EntityKind k) {
     case EntityKind::ParamSpline: return "Q";
     case EntityKind::Plant:       return "PL";
     case EntityKind::StockAsset:  return "ST";
+    case EntityKind::Unknown:     break;
     }
-    return "M";
+    return "?";
 }
 
 struct SplineNodeData {
@@ -145,7 +125,7 @@ struct CameraParams {
     // Fields accept the full unsigned domain. Bound UI, HASH and animation
     // inputs in floating point before rounding or narrowing to a sample count.
     static u32 clampSamples(f64 value) {
-        return editor::render_cfg::clampRenderSamples(value, 1u, UINT32_MAX);
+        return editor::render_cfg::clampRenderSamples(value, 1u);
     }
     bool operator==(const CameraParams&) const = default;
 
@@ -217,6 +197,8 @@ enum HostMeshMetaFlags : u32 {
     kHostMeshIsPagedTexture    = 1u << 8,  // WebGPU PagedTexture backend
     kHostMeshHasSourceRows     = 1u << 9,  // Authored polygon logical vertex IDs
     kHostMeshHasLocalOrigin    = 1u << 10, // Sparse entry in hostMeshLocalOrigins_
+    kHostMeshHasMorph          = 1u << 11,
+    kHostMeshHasMaskedMaterial = 1u << 12,
 };
 
 struct alignas(8) HostMeshMeta {
@@ -881,17 +863,10 @@ private:
 class SceneClipboard {
 public:
     struct FrozenHostMesh {
-        u32              srcMeshIndex   = kInvalidU32;
         HostMeshMeta     meta{};
         std::vector<u32> palette;
         bool             hasLocalOrigin = false;
         Vec3d            localOrigin{0.0, 0.0, 0.0};
-    };
-    struct PastedHostMeshCopy {
-        u32     srcMeshIndex  = kInvalidU32;
-        u64     srcHostHandle = 0u;
-        u32     dstMeshIndex  = kInvalidU32;
-        Guid128 dstGuid{};
     };
     bool copySelected(const SceneStore& scene);
     std::vector<EntityId> paste(SceneStore& scene, bool recordUndo = true,
@@ -901,7 +876,6 @@ public:
         rootCount_ = 0u;
         frozenMeshes_.clear();
         frozenHostMeshes_.clear();
-        lastPastedHostCopies_.clear();
         frozenMaterials_.clear();
         frozenTextures_.clear();
         frozenRoot_ = {};
@@ -910,15 +884,12 @@ public:
     bool empty() const { return entries_.empty(); }
     u32  count() const { return static_cast<u32>(entries_.size()); }
     u32  rootCount() const { return rootCount_; }
-    const std::unordered_map<u32, FrozenHostMesh>& frozenHostMeshes() const noexcept { return frozenHostMeshes_; }
-    const std::vector<PastedHostMeshCopy>& lastPastedHostCopies() const noexcept { return lastPastedHostCopies_; }
 
 private:
     std::vector<EntitySnapshot>                     entries_;
     u32                                             rootCount_ = 0u;
     std::unordered_map<u32, CanonicalMesh>          frozenMeshes_;
     std::unordered_map<u32, FrozenHostMesh>         frozenHostMeshes_;
-    mutable std::vector<PastedHostMeshCopy>         lastPastedHostCopies_;
     std::unordered_map<u32, MaterialRecord>         frozenMaterials_;
     std::vector<TextureAssetRecord>                 frozenTextures_;
     AuthorEnvelope                                  frozenRoot_;
@@ -1167,9 +1138,10 @@ public:
     u8   savedViewShading(u8 idx) const { return savedViewShadings_[idx <= 3u ? idx : 0u]; }
     void setSavedViewShading(u8 idx, u8 m) {
         const u8 i = (idx <= 3u) ? idx : 0u;
-        const u8 v = (m <= 8u) ? m : (i == 0u ? 2u : 4u);
-        savedViewShadings_[i] = v;
+        savedViewShadings_[i] = m < editor::view::kShadingCount ? m : editor::view::kDefaultSavedShading[i];
     }
+    bool hasCustomShading() const { return savedViewShadings_ != editor::view::kDefaultSavedShading; }
+    void resetViewShading() { savedViewShadings_ = editor::view::kDefaultSavedShading; }
     u8   savedActiveViewIndex() const { return savedActiveViewIndex_; }
     void setSavedActiveViewIndex(u8 idx) { savedActiveViewIndex_ = (idx <= 3u) ? idx : 0u; }
     bool savedSingleView() const { return savedSingleView_; }
@@ -1325,9 +1297,11 @@ public:
 
     // Optional mesh span for Surface Cloner sampling
     void setSurfaceClonerMeshes(std::span<const CanonicalMesh> meshes) {
+        // The host refreshes this span every frame, even for an unchanged scene.
+        if (meshes.data() != surfaceClonerMeshes_.data() || meshes.size() < surfaceClonerMeshes_.size())
+            surfaceCdfCache_.clear();
         surfaceClonerMeshes_ = meshes;
         surfaceClonerMeshesExplicit_ = !meshes.empty() && (!canonicalMeshesMut_ || meshes.data() != canonicalMeshesMut_->data());
-        surfaceCdfCache_.clear();
     }
     std::span<const CanonicalMesh> activeSurfaceClonerMeshes() const {
         return surfaceClonerMeshesExplicit_ ? surfaceClonerMeshes_
@@ -1423,10 +1397,7 @@ public:
                              bool recordUndo);
     void finishInstanceLocalization(EntityId owner, HistoryEntry* history);
     bool localizeInstances(std::span<const EntityId> ids, const std::function<bool(EntityId)>& readFile);
-    bool                  convertMeshEntityToSplinePatchInPlace(EntityId meshId,
-                                                                SplineCageData&& cage,
-                                                                std::vector<CanonicalMesh>& meshes,
-                                                                bool recordUndo = true);
+    bool convertMeshEntityToSplinePatchInPlace(EntityId meshId, std::vector<CanonicalMesh>& meshes);
     bool                  bakeQuadPatchTagToSplinePatchWithUndo(EntityId id,
                                                                 SplineCageData&& bakedCage,
                                                                 u32 subdiv,
@@ -1522,7 +1493,10 @@ public:
         }
         return out;
     }
-    void                                   setCanonicalMeshesRef(std::vector<CanonicalMesh>* meshes) { canonicalMeshesMut_ = meshes; }
+    void setCanonicalMeshesRef(std::vector<CanonicalMesh>* meshes) {
+        if (canonicalMeshesMut_ != meshes) surfaceCdfCache_.clear();
+        canonicalMeshesMut_ = meshes;
+    }
     const std::vector<CanonicalMesh>*      canonicalMeshesPtr() const { return canonicalMeshesMut_; }
 
     // Host-resident GPU mesh metadata (Single GPUDevice: zero persistent CPU polygon mirror on WASM).
@@ -1658,55 +1632,46 @@ public:
     const std::vector<std::string>&      names() const { return names_; }
 
     // Drain dirty GPU/transform entity slots accumulated since the last host sync.
+    // Typed projection of an already committed host edit. Resolve references
+    // only after all owners are present, without adding native Undo entries.
+    struct HostParent { EntityId owner; Guid128 parent; };
+    bool publishHostParents(std::span<const HostParent> rows);
+    void syncHostOwner(EntityId id, EntityKind kind, i32 order, bool explicitPivot,
+                       const SceneFrame& pivot, InstanceParams source, bool clonerSurface);
     void setDeltaTracking(bool enabled) noexcept {
         deltaTrackEnabled_ = enabled;
         if (!enabled) {
             deltaCreatedGuids_.clear();
             deltaDeletedGuids_.clear();
-            deltaStructureOverflow_ = false;
         }
     }
-    void drainDirtyEntitySlots(std::vector<u32>& outSlots, bool& outOverflow, u32 maxSlots = 4096u) {
-        outSlots.clear();
-        outOverflow = fullGpuUploadPending_;
-        if (!outOverflow && dirtyGpuList_.size() > maxSlots) outOverflow = true;
-        if (!outOverflow) {
-            outSlots = dirtyGpuList_;
-        }
-        if (fullGpuUploadPending_) {
-            std::fill(dirtyGpu_.begin(), dirtyGpu_.end(), u8{0});
-        } else {
-            for (u32 s : dirtyGpuList_) {
-                if (s < dirtyGpu_.size()) dirtyGpu_[s] = 0u;
-            }
-        }
+    // Host imports already own their rows. Drop their notifications without
+    // walking the GUID index or allocating three temporary result arrays.
+    void discardHostChanges() {
+        if (fullGpuUploadPending_) std::fill(dirtyGpu_.begin(), dirtyGpu_.end(), u8{0});
+        else for (u32 s : dirtyGpuList_) if (s < dirtyGpu_.size()) dirtyGpu_[s] = 0u;
         dirtyGpuList_.clear();
         fullGpuUploadPending_ = false;
-    }
-    void drainStructureDelta(std::vector<u32>& outCreatedSlots,
-                             std::vector<Guid128>& outDeletedGuids,
-                             bool& outOverflow) {
-        outCreatedSlots.clear();
-        outDeletedGuids.clear();
-        outOverflow = deltaStructureOverflow_;
-        if (!outOverflow) {
-            if (!deltaCreatedGuids_.empty()) {
-                outCreatedSlots.reserve(deltaCreatedGuids_.size());
-                for (const Guid128& g : deltaCreatedGuids_) {
-                    const EntityId eid = findByGuid(g);
-                    if (eid.isValid() && isAlive(eid)) outCreatedSlots.push_back(handles_.toDense(eid));
-                }
-            }
-            if (!deltaDeletedGuids_.empty()) {
-                outDeletedGuids.reserve(deltaDeletedGuids_.size());
-                for (const Guid128& g : deltaDeletedGuids_) {
-                    if (!findByGuid(g).isValid()) outDeletedGuids.push_back(g);
-                }
-            }
-        }
         deltaCreatedGuids_.clear();
         deltaDeletedGuids_.clear();
-        deltaStructureOverflow_ = false;
+    }
+    bool drainHostChanges(std::vector<u32>& dirty, std::vector<u32>& created,
+                          std::vector<Guid128>& deleted) {
+        const bool full = fullGpuUploadPending_;
+        dirty.clear();
+        if (!full) dirty = dirtyGpuList_;
+        created.clear();
+        created.reserve(deltaCreatedGuids_.size());
+        for (const auto& g : deltaCreatedGuids_) {
+            const auto id = findByGuid(g);
+            if (isAlive(id)) created.push_back(handles_.toDense(id));
+        }
+        deleted.clear();
+        deleted.reserve(deltaDeletedGuids_.size());
+        for (const auto& g : deltaDeletedGuids_)
+            if (!findByGuid(g).isValid()) deleted.push_back(g);
+        discardHostChanges();
+        return full;
     }
 
     EntityId                     selectedEntity() const { return primarySelected_; }
@@ -1728,20 +1693,6 @@ public:
     }
     void                  collectHelperSlots(std::vector<u32>& outSlots) const;
     std::vector<u32>      splineSlots() const;
-
-    struct HostSurfaceSampleSet {
-        u64                sig       = 0u;
-        std::vector<Mat4d> locals;
-        f64                totalArea = 0.0;
-    };
-    void setHostSurfaceSamples(Guid128 clonerGuid, u64 sig, std::vector<Mat4d> locals, f64 totalArea) {
-        hostSurfaceSamples_[clonerGuid] = HostSurfaceSampleSet{sig, std::move(locals), totalArea};
-    }
-    const HostSurfaceSampleSet* hostSurfaceSamples(Guid128 clonerGuid) const noexcept {
-        auto it = hostSurfaceSamples_.find(clonerGuid);
-        return it != hostSurfaceSamples_.end() ? &it->second : nullptr;
-    }
-    void clearHostSurfaceSamples() { hostSurfaceSamples_.clear(); }
 
     // Transient clicked Symmetry occurrence tracking & live generator occurrence lookup
     const ActiveSymmetryOccurrence&         activeSymmetryOccurrence() const { return activeSymOcc_; }
@@ -1776,8 +1727,8 @@ public:
                                              std::string* outError = nullptr,
                                              bool* outRecoverable = nullptr) const;
     EntityId transformParentOf(EntityId id) const;
-    bool     isPoseConstrained(EntityId id) const;
-    Mat4d    objectRelativeFrame(EntityId source, EntityId target = EntityId::invalid(), bool inMm = false) const;
+    std::optional<SceneFrame> objectRelativeFrame(EntityId source, EntityId target,
+                                                  std::span<const u32> profilePath = {}) const;
     Vec3d    entityMeshLocalOrigin(EntityId id) const noexcept {
         if (entityMeshLocalOrigin_.empty() || !id.isValid()) return {0.0, 0.0, 0.0};
         const auto it = entityMeshLocalOrigin_.find(id.raw);
@@ -2038,7 +1989,7 @@ private:
     FrameFieldsStore               fields_;
     SceneControlProgramStore       programs_;
     std::vector<UnknownHashRecord> unknownHashRecords_;
-    std::array<u8, 4>              savedViewShadings_{2u, 4u, 4u, 4u};
+    std::array<u8, 4>              savedViewShadings_ = editor::view::kDefaultSavedShading;
     u8                             savedActiveViewIndex_ = 0u;
     bool                           savedSingleView_ = true;
     u8                             savedDisplayUnit_ = kMillimeters;
@@ -2116,7 +2067,6 @@ private:
     std::vector<u32> hierarchyWork_;
     std::vector<u32> dirtyGpuList_;
     bool                 deltaTrackEnabled_      = false;
-    bool                 deltaStructureOverflow_ = false;
     std::vector<Guid128> deltaCreatedGuids_;
     std::vector<Guid128> deltaDeletedGuids_;
 
@@ -2144,18 +2094,17 @@ private:
     mutable std::vector<u8>          constrainedPoseCache_;
     mutable u64                      constrainedPoseStructRev_ = 0;
     mutable u64                      constrainedPoseVisRev_    = 0;
+    u32                              transformParentSlot(u32 slot) const;
     void                             ensureConstrainedPoseCache() const;
+    // A source's live area distribution can be borrowed by several generators.
+    // Replacing an entry leaves already borrowed immutable tables valid until expansion completes.
     struct SurfaceCdfCacheEntry {
-        u32              meshIndex    = kInvalidU32;
-        u32              vertexCount  = 0u;
-        u32              indexCount   = 0u;
-        u64              provenanceId = 0u;
-        u64              geomHash     = 0u;
-        f64              invariants6[6]{};
-        f64              totalArea    = 0.0;
-        std::vector<f64> cumAreas;
+        u64 geometry = 0;
+        f64 invariants[6]{};
+        std::shared_ptr<const std::vector<f64>> areas;
+        bool used = false;
     };
-    mutable std::vector<SurfaceCdfCacheEntry> surfaceCdfCache_;
+    mutable std::unordered_map<u32, SurfaceCdfCacheEntry> surfaceCdfCache_;
     std::vector<i32>                 siblingOrders_;
     i32                              nextSiblingOrder_      = 16;
     i32                              firstSiblingOrder_     = 0;
@@ -2170,6 +2119,8 @@ private:
     bool projectHierarchy(editor::HierarchyOp op, std::span<const EntityId> ids, u32 destination,
                           std::vector<editor::HierarchyRow>& rows, std::vector<u32>& slots,
                           std::vector<editor::HierarchyWrite>& writes) const;
+    void attachOwnerData(EntityId id, const EntityCreateDesc& desc);
+    void dropOwnerData(EntityId id, bool& camera, bool& light, bool& cad);
     void publishParentFrame(u32 slot, u32 parent, const SceneFrame& local, bool deferWorld,
                             const SceneFrame* parentWorld = nullptr);
     bool installParentFrame(u32 slot, const editor::ParentEdit& edit, bool inverse, bool deferWorld = false);
@@ -2195,7 +2146,6 @@ private:
     std::vector<HostMeshMeta> hostMeshMeta_;
     std::unordered_map<u32, std::vector<u32>> hostMeshPalettes_;
     std::unordered_map<u32, Vec3d> hostMeshLocalOrigins_;
-    std::unordered_map<Guid128, HostSurfaceSampleSet, Guid128Hash> hostSurfaceSamples_;
     std::vector<CanonicalMesh>* canonicalMeshesMut_ = nullptr;
     AppendMeshFn appendMeshFn_;
     struct CameraLock {

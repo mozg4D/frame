@@ -9,7 +9,6 @@
 #include "editor/plugin_host.hpp"
 #include "editor/selection_tools.hpp"
 #include "editor/transform_gizmo.hpp"
-#include "geometry/cad_generators.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/frame_parametric.hpp"
 #include "geometry/mesh_boolean.hpp"
@@ -215,10 +214,11 @@ struct SplineDragPreview {
             structure = scene.structureRevision();
             transform = scene.transformRevision();
             mesh = scene.meshIndices()[scene.toDense(owner)];
-            const auto relative = source == owner ? Mat4d::identity() : scene.objectRelativeFrame(source, owner);
+            const auto relative = scene.objectRelativeFrame(source, owner);
+            if (!relative) return finish();
             const auto layout = scene.resolvedSplineSummary(owner)->layout.lock();
             if (mesh >= assets.canonical.size() || mesh >= assets.meshlets.size() ||
-                !drag.begin(before, affected, relative, scene.splinePatchOptions(owner), assets.canonical[mesh], layout.get()))
+                !drag.begin(before, affected, relative->metres(), scene.splinePatchOptions(owner), assets.canonical[mesh], layout.get()))
                 return finish();
         }
         const auto* sd = scene.splineData(source);

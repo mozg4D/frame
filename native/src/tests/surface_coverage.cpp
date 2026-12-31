@@ -2,6 +2,8 @@
 #include "geometry/primitives.hpp"
 #include "geometry/quad_spline_patch.hpp"
 #include "geometry/rmf_ribbon_plan.hpp"
+#include "geometry/spline_sampling.hpp"
+#include "geometry/surface_builder.hpp"
 
 #include <algorithm>
 #include <array>
@@ -9,6 +11,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <chrono>
+#include <functional>
+#include <limits>
+#include <numbers>
 #include <map>
 #include <numeric>
 #include <set>
@@ -433,11 +439,432 @@ void quadTests(JobSystem&jobs){
         }
     }
 }
+
+// Exercise the public surface builder with independent analytic surfaces and
+// measured boundary samples. No test handles or derivative exports in WASM.
+namespace formula {
+using namespace surface_builder;
+using Edges = std::vector<CubicEdge>;
+using Curve = std::function<Vec3d(f64)>;
+using Shape = std::function<Vec3d(f64, f64)>;
+using Distance = std::function<f64(Vec3d)>;
+using Normal = std::function<Vec3d(Vec3d)>;
+constexpr f64 pi = std::numbers::pi_v<f64>, r = 50.0;
+constexpr f64 quarter = pi / 4, half = pi / 2;
+
+f64 degrees(f64 cosine) { return std::acos(std::clamp(cosine, -1.0, 1.0)) * 180 / pi; }
+
+CubicEdge fit(const Curve& curve) {
+    // Fit the midpoint and estimate the two independent endpoint tangents.
+    constexpr f64 h = 1e-6;
+    const auto a = curve(0), b = curve(1), d = (curve(h) - a) * (1 / h), e = (b - curve(1 - h)) * (1 / h);
+    const auto u = normalize(d), v = normalize(e);
+    const auto rhs = (curve(.5) - (a + (b - a) * .5)) * (8.0 / 3);
+    const f64 c = dot(u, v), det = 1 - c * c;
+    f64 x = length(d) / 3, y = length(e) / 3;
+    if (det > 1e-6) {
+        const f64 p = dot(rhs, u), q = -dot(rhs, v);
+        const f64 s = (p + c*q) / det, t = (q + c*p) / det;
+        if (s > 1e-6 && t > 1e-6 && std::max(s, t) < 2 * length(b - a)) { x = s; y = t; }
+    } else if (c < -.999 && dot(rhs, u) > 2e-6) {
+        x = y = .5 * dot(rhs, u);
+    }
+    return {{a, a + u*x, b - v*y, b}};
+}
+
+Edges polygonOn(const Shape& shape, std::initializer_list<Vec2d> polygon) {
+    Edges result;
+    for (size_t i = 0; i < polygon.size(); ++i) {
+        const auto a = polygon.begin()[i], b = polygon.begin()[(i + 1) % polygon.size()];
+        result.push_back(fit([&](f64 t) { return shape(a.x + (b.x-a.x)*t, a.y + (b.y-a.y)*t); }));
+    }
+    return result;
+}
+
+Edges rectangle(const Shape& shape, f64 u, f64 v, f64 bottom = 0, f64 left = 0) {
+    return polygonOn(shape, {{left,bottom},{u,bottom},{u,v},{left,v}});
+}
+
+Vec3d roundPoint(f64 a, f64 z, f64 radius = r) { return {radius * std::cos(a), radius * std::sin(a), z}; }
+Vec3d sphere(f64 u, f64 v) { return roundPoint(u, r * std::sin(v), r * std::cos(v)); }
+CubicEdge greatArc(Vec3d a, Vec3d b) {
+    a = normalize(a); b = normalize(b);
+    const f64 angle = std::acos(std::clamp(dot(a, b), -1.0, 1.0));
+    return fit([&](f64 t) {
+        return (a * std::sin((1-t) * angle) + b * std::sin(t * angle)) * (r / std::sin(angle));
+    });
+}
+
+Edges sphericalPolygon(const std::vector<Vec3d>& points) {
+    Edges edges;
+    for (size_t i = 0; i < points.size(); ++i)
+        edges.push_back(greatArc(points[i], points[(i + 1) % points.size()]));
+    return edges;
+}
+
+SurfacePatch patch(const Edges& edges) {
+    SurfacePatch result;
+    std::string error;
+    const bool ok = SurfacePatch::make(edges, {}, result, &error);
+    check(ok, error.c_str());
+    return result;
+}
+
+Vec3d patchNormal(const SurfacePatch& surface, f64 u, f64 v) {
+    constexpr f64 h = 1e-6;
+    const auto du = surface.evaluate(std::min(1., u+h), v) - surface.evaluate(std::max(0., u-h), v);
+    const auto dv = surface.evaluate(u, std::min(1., v+h)) - surface.evaluate(u, std::max(0., v-h));
+    return normalize(cross(du,dv));
+}
+
+void seam(const char* name, const SurfacePatch& a, u32 i, bool reverseA,
+          const SurfacePatch& b, u32 j, bool reverseB, bool smooth = true) {
+    context = name;
+    if (!check(i < a.edges.size() && j < b.edges.size(), "Missing seam edge")) return;
+    const auto transverse = [](const SurfacePatch& side, u32 k, f64 t) {
+        if (!side.sides.empty()) {
+            f64 values[10];
+            side.sides[k].crossField.evalDirInto(t, values);
+            return Vec3d{values[3],values[4],values[5]};
+        }
+        const Vec2d uv[]{{t,0},{1,t},{1-t,1},{0,1-t}};
+        const auto tangent = spline_sampling::cubicDerivative(side.edges[k].cp.data(), t);
+        return normalize(cross(patchNormal(side,uv[k].x,uv[k].y), tangent));
+    };
+    f64 maximum = 0;
+    for (u32 k = 1; k < 10; ++k) {
+        const f64 t = k / 10.;
+        const auto x = transverse(a,i,reverseA ? 1-t : t), y = transverse(b,j,reverseB ? 1-t : t);
+        maximum = std::max(maximum, length(cross(x,y)));
+    }
+    check((maximum <= 1e-5) == smooth, "Cross-boundary tangent continuity");
+}
+
+struct Shell {
+    struct Incident { Vec3d normal; u32 count; };
+    std::map<std::array<i64,3>,u32> boundary;
+    std::map<std::pair<u32,u32>, Incident> edges;
+    u32 next = 0;
+    f64 dihedral = 0;
+
+    void append(const SurfaceCellBuildOutput& mesh, const Normal& normal, f64 limit) {
+        const auto& ix = mesh.indices;
+        const auto& uv = mesh.uv;
+        std::vector<u32> ids(mesh.positions.size()/3);
+        const auto point = [&](u32 i) {
+            return Vec3d{mesh.positions[i*3],mesh.positions[i*3+1],mesh.positions[i*3+2]};
+        };
+        for (u32 i = 0; i < ids.size(); ++i) {
+            if (i >= mesh.boundaryCount) { ids[i] = next++; continue; }
+            const auto p = point(i);
+            const std::array<i64,3> key{std::llround(p.x*1e6),std::llround(p.y*1e6),std::llround(p.z*1e6)};
+            const auto [it,added] = boundary.try_emplace(key,next);
+            if (added) ++next;
+            ids[i] = it->second;
+        }
+        f64 angle = 0;
+        bool winding = true, manifold = true;
+        for (size_t t = 0; t < ix.size(); t += 3) {
+            const auto a = ix[t], b = ix[t+1], c = ix[t+2];
+            if (!check(std::max({a,b,c}) < ids.size(), "Triangle indices in range")) return;
+            winding &= (uv[2*b]-uv[2*a])*(uv[2*c+1]-uv[2*a+1]) > (uv[2*b+1]-uv[2*a+1])*(uv[2*c]-uv[2*a]);
+            const auto p = point(a), q = point(b), s = point(c);
+            const auto n = normalize(cross(q-p,s-p));
+            if (normal) {
+                const auto ref = normalize(normal((p+q+s)*(1./3)));
+                angle = std::max(angle, degrees(std::abs(dot(n,ref))));
+            }
+            for (size_t k = 0; k < 3; ++k) {
+                const auto x = ids[ix[t+k]], y = ids[ix[t+(k+1)%3]];
+                auto& incident = edges[std::minmax(x,y)];
+                if (incident.count++) dihedral = std::max(dihedral, degrees(dot(incident.normal,n)));
+                else incident.normal = n;
+                manifold &= incident.count <= 2;
+            }
+        }
+        check(manifold, "At most two faces on each edge");
+        check(winding, "Positive triangle UV winding");
+        check(dihedral <= 60, "No fold over 60 degrees");
+        if (normal) check(angle <= limit, "Face normals match analytic normals");
+    }
+};
+
+SurfaceCellBuildOutput tessellate(const char* name, Edges edges, i32 angle, Shell& shell,
+                                 const Normal& normal = {}, f64 limit = 0) {
+    context = name;
+    for (size_t i = 0; i < edges.size(); ++i) edges[(i+1)%edges.size()].cp[0] = edges[i].cp[3];
+    SurfaceCellBuildInput input;
+    input.edges = std::move(edges);
+    input.angleMax = angle;
+    std::vector<std::vector<EdgeSamplePoint>> storage(input.edges.size());
+    std::vector<spline_sampling::AdaptiveBreak> scratch;
+    for (size_t i = 0; i < input.edges.size(); ++i) {
+        const auto& cp = input.edges[i].cp;
+        for (const auto& k : spline_sampling::segmentKnots(cp.data(),cp[1]-cp[0],cp[2]-cp[3],angle,scratch))
+            storage[i].push_back({k.t, spline_sampling::cubicPoint(cp.data(),k.t)});
+        input.samples.emplace_back(storage[i]);
+    }
+    SurfaceCellBuildOutput out;
+    std::string error;
+    const bool built = buildSurfaceCell(input, out, &error);
+    if (!check(built, error.c_str()) ||
+        !check(!out.indices.empty() && out.indices.size()%3 == 0 && 3*out.uv.size() == 2*out.positions.size(),
+               "Populated mesh with UVs")) return {};
+    size_t index = 0;
+    bool exact = true;
+    for (const auto& side : storage) {
+        for (size_t i = 0; i + 1 < side.size(); ++i, ++index) {
+            const auto p = side[i].p;
+            exact &= index < out.boundaryCount && out.positions[3*index] == p.x &&
+                     out.positions[3*index+1] == p.y && out.positions[3*index+2] == p.z;
+        }
+    }
+    check(exact && index == out.boundaryCount, "Every input boundary point retained in order at Float64 precision");
+    shell.append(out,normal,limit);
+    return out;
+}
+
+SurfaceCellBuildOutput shape(const char* name, const Edges& edges, const Distance& distance, f64 limit,
+           const Normal& normal = {}, f64 angleLimit = 0, i32 angle = 8) {
+    Shell shell;
+    auto mesh = tessellate(name,edges,angle,shell,normal,angleLimit);
+    bool accurate = true;
+    for (size_t i = 0; i < mesh.positions.size(); i += 3) {
+        const Vec3d p{mesh.positions[i],mesh.positions[i+1],mesh.positions[i+2]};
+        accurate &= finite(p) && std::abs(distance(p)) <= limit;
+    }
+    check(accurate, "Mesh vertices match analytic surface");
+    return mesh;
+}
+
+
+void analyticCases() {
+    const auto sphereDistance = [](Vec3d p) { return length(p) - r; };
+    const auto sphereNormal = [](Vec3d p) { return p; };
+    const auto octant = sphericalPolygon({{r,0,0},{0,r,0},{0,0,r}});
+    const auto mesh = shape("Sphere octant", octant, sphereDistance, .1, sphereNormal, 3);
+    check(mesh.boundaryCount >= 9 && mesh.indices.size() >= 36, "Octant preserves a curved contour and interior");
+    const auto lat = rectangle(sphere,half,quarter);
+    shape("Sphere latitude/longitude 90x45", lat, sphereDistance, .05, sphereNormal, 3);
+    shape("Projected cube face", sphericalPolygon({{-1,-1,1},{1,-1,1},{1,1,1},{-1,1,1}}),
+          sphereDistance,.05,sphereNormal,4);
+    for (const auto width : {half, 2*pi/3}) {
+        const Edges lune{fit([](f64 t){return sphere(0,-half+pi*t);}),
+                         fit([&](f64 t){return sphere(width,half-pi*t);})};
+        shape(width == half ? "Sphere lune 90" : "Sphere lune 120",lune,sphereDistance,
+              width == half ? 1.1 : 1.3, sphereNormal,width == half ? 6 : 9);
+    }
+    for (const bool dodecahedron : {false,true}) {
+        std::vector<Vec3d> points;
+        for (u32 i = 0; i < 5; ++i) {
+            const f64 a = 2*pi*i/5, d = .607062;
+            points.push_back(dodecahedron ? roundPoint(a,std::sqrt(1-d*d),d) : sphere(a,quarter));
+        }
+        shape(dodecahedron ? "Dodecahedron face" : "Pentagonal cap", sphericalPolygon(points),
+              sphereDistance, dodecahedron ? .15 : .2, sphereNormal, 3);
+    }
+    const Edges narrow{fit([](f64 t){return sphere(.18*t,0);}),
+                       fit([](f64 t){return sphere(.18,half*t);}),
+                       fit([](f64 t){return sphere(0,half*(1-t));})};
+    shape("Narrow sphere triangle",narrow,sphereDistance,.35,sphereNormal,8,10);
+    const auto cap = patch({fit([](f64 t){return sphere(half*t,quarter);}),
+                            greatArc(sphere(half,quarter),sphere(.3,1.3)),
+                            greatArc(sphere(.3,1.3),sphere(0,quarter))});
+    seam("Sphere quad/triangle seam",patch(lat),2,true,cap,0,false);
+
+    const auto cylinder = [](f64 u, f64 z){return roundPoint(u,z);};
+    const auto cylinderDistance = [](Vec3d p){return std::hypot(p.x,p.y)-r;};
+    const auto cylinderNormal = [](Vec3d p){return Vec3d{p.x,p.y,0};};
+    shape("Cylinder 90",rectangle(cylinder,half,80),cylinderDistance,.05,cylinderNormal,3);
+    shape("Cylinder 120",rectangle(cylinder,2*pi/3,80),cylinderDistance,.12,cylinderNormal,3);
+    const auto cut = [](f64 h, f64 slope) {
+        return Edges{fit([](f64 t){return roundPoint(half*t,0);}),
+                     fit([&](f64 t){return Vec3d{0,r,h*t};}),
+                     fit([&](f64 t){return roundPoint(half*(1-t),h+slope*std::cos(half*(1-t)));}),
+                     fit([&](f64 t){return Vec3d{r,0,(h+slope)*(1-t)};})};
+    };
+    shape("Oblique cylinder cut",cut(80,35),cylinderDistance,.08,cylinderNormal,3);
+    const Edges continuation{fit([](f64 t){return roundPoint(half*t,60+25*std::cos(half*t));}),
+                             fit([](f64 t){return Vec3d{0,r,60+70*t};}),
+                             fit([](f64 t){return roundPoint(half*(1-t),120+10*std::sin(half*(1-t)));}),
+                             fit([](f64 t){return Vec3d{r,0,85+35*(1-t)};})};
+    seam("Oblique cylinder continuation",patch(cut(60,25)),2,true,patch(continuation),0,false);
+    const auto kink = [](f64 u, f64 t) {
+        return roundPoint(u,50 + 50*std::cos(pi/360)*t,r - 50*std::sin(pi/360)*t);
+    };
+    seam("Half-degree cone crease",patch(rectangle(cylinder,half,50)),2,true,
+         patch(rectangle(kink,half,1)),0,false,false);
+
+    const auto torus = [](f64 u,f64 v){return roundPoint(u,20*std::sin(v),60+20*std::cos(v));};
+    const auto torDistance = [](Vec3d p){return std::hypot(std::hypot(p.x,p.y)-60,p.z)-20;};
+    const auto torNormal = [](Vec3d p){return p-normalize(Vec3d{p.x,p.y,0})*60;};
+    const auto tor = [&](const char* name,const Edges& e,f64 limit,f64 normal) {
+        shape(name,e,torDistance,limit,torNormal,normal);
+    };
+    const auto outer = rectangle(torus,half,quarter,-quarter);
+    tor("Outer torus",outer,.05,3);
+    tor("Top torus",rectangle(torus,half,3*quarter,quarter),.05,3);
+    tor("Inner saddle",rectangle(torus,half,5*quarter,3*quarter),.05,3);
+    tor("Wide torus",rectangle(torus,2*pi/3,pi/3,-pi/3),.2,4);
+    tor("Diagonal torus",polygonOn(torus,{{0,0},{quarter,quarter},{0,half},{-quarter,quarter}}),.25,3);
+    tor("Diagonal saddle",polygonOn(torus,{{0,pi},{quarter,5*quarter},{0,3*half},{-quarter,5*quarter}}),.3,8);
+    auto skew = polygonOn(torus,{{.1,-.3},{1.2,.2},{.9,1.3},{-.2,.7}});
+    tor("Skewed torus",skew,.15,6);
+    tor("Outer to inner",rectangle(torus,2*pi/3,pi),.6,6);
+    tor("Triangle torus",polygonOn(torus,{{0,-.4},{1.1,-.3},{.5,.9}}),.4,7);
+    tor("Pentagon torus",polygonOn(torus,{{0,-.5},{.7,-.4},{.9,.2},{.3,.7},{-.3,.2}}),.3,9);
+    seam("Collinear torus seam",patch(outer),1,false,patch(rectangle(torus,pi,quarter,-quarter,half)),3,true);
+
+    const auto thin = rectangle([](f64 u,f64 v){return roundPoint(u,std::sin(v),100+std::cos(v));},pi/3,5*pi/6);
+    shape("Thin torus 100:1", thin, [](Vec3d p){return std::hypot(std::hypot(p.x,p.y)-100,p.z)-1;},.02,{},0,10);
+    const auto thinPatch = patch(thin);
+    const auto transform = [](Vec3d p) {
+        const auto x = std::cos(.73)*p.x-std::sin(.73)*p.y, y = std::sin(.73)*p.x+std::cos(.73)*p.y;
+        const auto z = -std::sin(-1.12)*x+std::cos(-1.12)*p.z;
+        return Vec3d{std::cos(-1.12)*x + std::sin(-1.12)*p.z,
+                     std::cos(2.41)*y - std::sin(2.41)*z,
+                     std::sin(2.41)*y + std::cos(2.41)*z} * 3.7 + Vec3d{1234.5,-678.9,420.1};
+    };
+    const auto base = patch(skew);
+    Edges moved = skew;
+    for (auto& e : moved) for (auto& p : e.cp) p = transform(p);
+    const auto rigid = patch(moved);
+    const auto cyclic = patch({skew[1],skew[2],skew[3],skew[0]});
+    std::reverse(skew.begin(),skew.end());
+    for (auto& e : skew) std::reverse(e.cp.begin(),e.cp.end());
+    const auto reversed = patch(skew);
+    if (base.n && cyclic.n && rigid.n && reversed.n && thinPatch.n) {
+        for (u32 i = 1; i < 8; ++i) for (u32 j = 1; j < 8; ++j) {
+            const auto u = i/8., v = j/8.;
+            const auto t = thinPatch.evaluate(u,v), radial = normalize(t-normalize(Vec3d{t.x,t.y,0})*100);
+            check(degrees(std::abs(dot(patchNormal(thinPatch,u,v),radial))) < 1.5, "Thin torus analytic normal");
+            const auto p = base.evaluate(u,v);
+            check(length(rigid.evaluate(u,v)-transform(p)) < 1e-10, "Rigid transform and scale invariance");
+            check(length(cyclic.evaluate(v,1-u)-p) < 1e-10, "Cyclic invariance");
+            check(length(reversed.evaluate(v,u)-p) < 1e-10, "Loop reversal invariance");
+        }
+    }
+    shape("Cone",rectangle([](f64 u,f64 s){return roundPoint(u,60*s,40-20*s);},half,1),
+          [](Vec3d p){return (std::hypot(p.x,p.y)-(40-p.z/3))/std::hypot(1.,1./3);},.05);
+    shape("Goblet",rectangle([](f64 u,f64 s){return roundPoint(u,60*s,20+12*std::sin(pi*s));},half,1),
+          [](Vec3d p){return std::hypot(p.x,p.y)-(20+12*std::sin(pi*p.z/60));},.25);
+    const auto arch = [](f64 u,f64 v){return Vec3d{std::cos(.94*pi*v)+50*u*.3,50*u,std::sin(.94*pi*v)+50*u*.2};};
+    shape("Rolled arch",rectangle(arch,1,1),
+          [](Vec3d p){return std::hypot(p.x-.3*p.y,p.z-.2*p.y)-1;},.05,{},0,4);
+    const auto helix = [](f64 t){return roundPoint(1.2*t,30*t,40);};
+    const auto sweep = [&](f64 t, f64 a) {
+        const auto tangent = normalize(Vec3d{-48*std::sin(1.2*t),48*std::cos(1.2*t),30});
+        const auto n = Vec3d{-std::cos(1.2*t),-std::sin(1.2*t),0};
+        return helix(t)+(n*(10*std::cos(a))+cross(tangent,n)*(10*std::sin(a)));
+    };
+    shape("Helix sweep",rectangle(sweep,1,half),[&](Vec3d p) {
+        f64 best = std::numeric_limits<f64>::infinity();
+        for (int i = 0; i <= 120; ++i) best = std::min(best,length(p-helix(i/120.)));
+        return best-10;
+    },.05);
+}
+
+
+CubicEdge handles(Vec3d a, Vec3d ha, Vec3d hb, Vec3d b) {
+    return {{a,a+ha,b+hb,b}};
+}
+CubicEdge reversed(CubicEdge edge) {
+    std::reverse(edge.cp.begin(),edge.cp.end());
+    return edge;
+}
+
+void deformationCases() {
+    const f64 h = 27.61423749153968;
+    const Vec3d equator[]{{r,0,0},{0,0,r},{-r,0,0},{0,0,-r}};
+    const Vec3d bottom{0,-r,0};
+    for (const bool inverted : {false, true}) {
+        const auto name = inverted ? "Inverted-pole sphere bowl" : "Stretched sphere";
+        const auto top = inverted ? Vec3d{0,-26.457,0} : Vec3d{2.5030771548446116,162.37557933432515,-2.896803192006569};
+        const auto meridian = [&](size_t i, bool upper) {
+            return handles(equator[i],{0,upper ? h : -h,0},equator[i]*(h/r),upper ? top : bottom);
+        };
+        Shell shell;
+        SurfacePatch patches[8];
+        for (size_t i = 0; i < 4; ++i) {
+            const size_t j = (i+1)%4;
+            const auto edge = handles(equator[i],equator[j]*(h/r),equator[i]*(h/r),equator[j]);
+            const Edges north{edge,meridian(j,true),reversed(meridian(i,true))};
+            const Edges south{reversed(edge),meridian(i,false),reversed(meridian(j,false))};
+            tessellate(name,north,10,shell);
+            tessellate(name,south,10,shell);
+            patches[i] = patch(north);
+            patches[i+4] = patch(south);
+        }
+        check(shell.dihedral < (inverted ? 28 : 20), "No folds on rim and inter-octant seams");
+        check(std::all_of(shell.edges.begin(),shell.edges.end(),[](const auto& edge){return edge.second.count == 2;}),
+              "All sphere boundaries share exactly two incident faces");
+        seam(name,patches[0],1,false,patches[1],2,true);
+        if (inverted) seam(name,patches[0],0,false,patches[4],0,true);
+        else if (patches[0].n) {
+            Vec3d previous{};
+            for (u32 i = 1; i <= 9; ++i) {
+                const auto n = patchNormal(patches[0],.001*i,.99);
+                if (i > 1) check(degrees(dot(previous,n)) < 5,"No kink near the stretched apex");
+                previous = n;
+            }
+        }
+    }
+
+    const Vec3d a{35,44,40}, b{33,52,-7};
+    const Vec3d c{31.65456805793241,51.6,-6.889036540860404}, d{33.65848898180109,43.6,39.84884382893534};
+    const Edges rim{
+        handles(a,{2.8357279561649746,-.17899916038919778,-15.973346745726282},
+                  {1.191296259609619,-5.61039273331006,15.176478728607032},b),
+        handles(b,{-.30661606134992486,.581040149647501,.0065112419000936264},
+                  {.2392733168897557,.5500000000000028,-.0598183292224399},c),
+        handles(c,{1.1873092829365717,-5.588584476028853,15.09107951003714},
+                  {2.792692557544264,-.22809516208386318,-15.891239770181295},d),
+        handles(d,{0,.55,0},{-.3701586297397744,.2707342306169285,-.09318216162650983},a)
+    };
+    for (const auto angle : {10,2}) {
+        Shell shell;
+        const auto mesh = tessellate("Curved rim 48 x 1.7",rim,angle,shell);
+        check(shell.dihedral < std::max(1.5*angle,6.), "Long rim dihedral");
+        f64 lo = a.x, hi = a.x;
+        for (size_t i = 0; i < mesh.positions.size(); i += 3) {
+            lo = std::min(lo,mesh.positions[i]);
+            hi = std::max(hi,mesh.positions[i]);
+        }
+        check(hi-lo < 10,"Long rim remains narrow");
+    }
+    const auto side = patch(rim);
+    if (side.n) for (const auto u : {0.,1.}) {
+        const auto n = patchNormal(side,u,.05), adjacent = patchNormal(side,u == 0 ? .01 : .99,.05);
+        check(degrees(dot(n,adjacent)) < 5,"Long rim boundary normals");
+    }
+
+    for (const auto turn : {quarter,half}) {
+        const Vec3d corners[]{{0,-1,0},{100,-std::cos(turn),-std::sin(turn)},
+                              {100,std::cos(turn),std::sin(turn)},{0,1,0}};
+        Edges strip;
+        for (size_t i = 0; i < 4; ++i) {
+            const auto p = corners[i], q = corners[(i+1)%4];
+            strip.push_back({{p,p+(q-p)*(1./3),p+(q-p)*(2./3),q}});
+        }
+        Shell shell;
+        const auto mesh = tessellate("Twisted strip 100 x 2",strip,10,shell);
+        check(mesh.indices.size() >= 18, "Twist subdivides even when the edges are straight");
+    }
+}
+
+void checks() {
+    const auto start = std::chrono::steady_clock::now();
+    analyticCases();
+    deformationCases();
+    context = "Analytic surface suite";
+    check(std::chrono::steady_clock::now()-start < std::chrono::seconds(2),"Surface test latency budget");
+}
+} // namespace formula
 } // namespace
 int runSurfaceCoverage(JobSystem&jobs){
     assertions=0;failures=0;
     std::printf("[Surface coverage] Real CPU RMF topology and quad fitting; no GPU shader qualification\n");
-    rmfTests();quadTests(jobs);
+    rmfTests();quadTests(jobs);formula::checks();
     std::printf("[Surface coverage] %u assertions, %d failures\n",assertions,failures);
     return failures;
 }

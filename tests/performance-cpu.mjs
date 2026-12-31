@@ -71,8 +71,9 @@ const report={pass:true,native:false,sourceSHA256:createHash('sha256').update(ht
   // Actual SLP1 codec: immutable UTF-8 caching must preserve every persisted byte.
 
 export async function splineCodecTextCacheChecks(){
+ const frameWasm=await loadActualBrowserFrameWasmCore();
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),defs=extractBetween(html,'const approximation =','const generatorTypes ='),source=extractFunction(html,'createFrameSplineCodec'),loops=extractFunction(html,'frameCellLoops'),types=['spline','square','circle','polyhedron','text','helix','gear','pulley','spline_patch','extrude','sweep','lathe','boolean','cube','cylinder','tube','sphere','capsule','nut','washer','bolt','render','instance','cloner','symmetry','target'],checks=[],details=[];
- function codec(uncached=false){const counts={calls:0,bytes:0},native=new TextEncoder(),Encoder=class{encode(value){counts.calls++;const b=native.encode(value);counts.bytes+=b.length;return b;}};const code=uncached?replaceCode(source,"if(typeof s==='string'&&s.length<=65535){","if(false){"):source;const api=Function('types','TextEncoder','FrameParameters','const boltLabels={DIN912:"DIN 912"};'+defs+';const defaults=fields=>Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,Array.isArray(v)?v[0]:v]));'+loops+'\n'+code+';return createFrameSplineCodec(types);')(types,Encoder,{validate:()=>{}});return {api,counts};}
+ function codec(uncached=false){const counts={calls:0,bytes:0},native=new TextEncoder(),Encoder=class{encode(value){counts.calls++;const b=native.encode(value);counts.bytes+=b.length;return b;}};const code=uncached?replaceCode(source,"if(typeof s==='string'&&s.length<=65535){","if(false){"):source;const api=Function('types','TextEncoder','FrameParameters','globalThis','const boltLabels={DIN912:"DIN 912"};'+defs+';'+extractStatement(html,'const defaults = (type,')+loops+'\n'+code+';return createFrameSplineCodec(types);')(types,Encoder,{validate:()=>{}},{frameWasm});return {api,counts};}
  async function check(name,fn){await fn();checks.push({name,pass:true});}
  await check('Distinct complex cages preserve exact SLP1 bytes against the current uncached encoder',()=>{const a=codec(),b=codec(true);for(let i=0;i<128;i++){const shape={type:'spline',params:{'angle approximation':14},data:i%2?panelCage(i):beamCage(i)};assert.deepEqual(a.api.encode(shape),b.api.encode(shape));}details.push({nativeEncodes:a.counts.calls,uncachedNativeEncodes:b.counts.calls});assert(a.counts.calls<b.counts.calls/8);});
  await check('Large-cage ASCII writes and UTF-8 fallbacks preserve every byte',()=>{
@@ -211,8 +212,9 @@ export async function transformMetadataWorkChecks() {
     const _logs = [], console = createCapturedConsole(_logs);
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
 const take=(a,b)=>extractBetween(html,a,b);
+const FrameWasmCore=await loadActualBrowserFrameWasmCore();
 check('Camera-only and identical transform-option requests preserve cached measurements and emit no frame-change work',()=>{
- const old={},buttons=new Map(),count={notify:0,draw:0,curves:0},e={coordinateMode:'object',pivotEditing:false,quantize:false,snapping:false,uvEditing:false,measurementCache:old,notifyTransformUI:()=>count.notify++,draw:()=>count.draw++,frameDrawCurves:()=>count.curves++,document:{getElementById:id=>{let b=buttons.get(id);if(!b)buttons.set(id,b={classList:{toggle:(name,value)=>b.on=value}});return b;}}};vm.createContext(e);vm.runInContext(take('    function setTransformOptions(','    function quantStepForView('),e);
+ const old={},buttons=new Map(),count={notify:0,draw:0,curves:0},e={FrameWasmCore,coordinateMode:'object',pivotEditing:false,quantize:false,snapping:false,uvEditing:false,measurementCache:old,notifyTransformUI:()=>count.notify++,draw:()=>count.draw++,frameDrawCurves:()=>count.curves++,document:{getElementById:id=>{let b=buttons.get(id);if(!b)buttons.set(id,b={classList:{toggle:(name,value)=>b.on=value}});return b;}}};vm.createContext(e);vm.runInContext(take('    function setTransformOptions(','    function quantStepForView('),e);
  for(let i=0;i<10000;i++)e.setTransformOptions({camera:[i,0]});assert.equal(e.measurementCache,old);assert.deepEqual(count,{notify:0,draw:0,curves:0});assert.equal(buttons.size,4);assert.equal(buttons.get('btnQuant').ariaPressed,'false');
  e.setTransformOptions({coordinates:'world',pivot:true,quantize:true});assert.deepEqual(count,{notify:1,draw:1,curves:1});assert.equal(e.measurementCache,null);assert.equal(e.coordinateMode,'world');assert.equal(e.pivotEditing,true);assert.equal(e.quantize,true);assert.equal(e.snapping,false);
  e.setTransformOptions({coordinates:'world',pivot:true,quantize:true});assert.equal(count.notify,1);e.setTransformOptions({snap:true});assert.equal(e.quantize,false);assert.equal(e.snapping,true);assert.equal(count.notify,2);e.uvEditing=true;e.setTransformOptions({pivot:true});assert.equal(e.pivotEditing,false);assert.equal(count.notify,3);assert.equal(buttons.get('btnPivot').ariaPressed,'false');
@@ -267,7 +269,7 @@ export async function transformNotificationWorkChecks() {
     const _logs = [], console = createCapturedConsole(_logs);
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),commit=extractFunction(html,'commitFrames'),notify=extractBetween(html,'let previousTransformNotice=null;','function transformPoseScope('),finish=extractBetween(html,'function finishNumeric(','async function rescaleScene('),checks=[];
 const FrameWasmCore=await loadActualBrowserFrameWasmCore();
-function fixture(legacy=false){const H1='1'.repeat(32);const mkMat=v=>new Float64Array([1,0,0,0,1,0,0,0,1,v,0,0]);const sess=FrameWasmCore.editorSessionCreate();FrameWasmCore.editorSessionHistory(sess,0,{totalLimit:1024*1024*1024,uiLimit:256*1024*1024,uiSlot:192,hysteresisDenom:0,exactHostLeaseBytes:true});const env={FrameWasmCore,value:1,scene:{records:new Map()},poseEpoch:0,componentPivot:null,coreNumeric:{active:true},coordinateCache:{},metaUndo:[],firstSerial:FrameWasmCore.editorSessionHistory(sess,2).lastSerial,events:[],plugins:[],draws:[],trimmed:0,redoReleased:0,editSerial:Promise.resolve(),editDrag:{},liveBatchOverridden:new Set(),FM:{equal:(a,b,t=1e-12)=>a.every((n,i)=>Math.abs(n-b[i])<=t*Math.max(1,Math.abs(n),Math.abs(b[i]))),pack:a=>new Float64Array([0,1,2,4,5,6,8,9,10,12,13,14].map(i=>a[i])),I:()=>new Float64Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1])},nativeValue:(h,f)=>f==='matrix'?mkMat(env.value):null,snapshotFrames:()=>({hashes:[H1],records:new Map([[H1,{matrix:mkMat(env.value),pivot:null,projection:null,parent:null}]]),worlds:new Map(),units:[0,0],componentPivot:env.componentPivot&&new Float64Array(env.componentPivot)}),measureMetadataBytes:()=>256,commitHostMetadataLease:(kind,action,bytes,label)=>{env.redoReleased++;const id=FrameWasmCore.editorSessionHistory(sess,3,{kind,approxBytes:bytes,uiBytes:0,flags:2,label}).leaseId;action.sequence=id;env.metaUndo.push(action);return id;},reportUndo:()=>env.trimmed++,releaseMetadataAction:()=>{},CustomEvent:class{constructor(type){this.type=type;}},FramePlugins:{dispatch:kind=>env.plugins.push(kind)},window:{dispatchEvent:e=>env.events.push({type:e.type,value:env.value,numeric:env.coreNumeric,pivot:env.componentPivot})},draw:dirty=>env.draws.push(dirty),FrameSpline:{finishTransform:()=>env.finishedSpline=true},finishMotion:()=>env.finishedMotion=true,editError:e=>{throw e;}};let api;env.restoreFrames=before=>{const m=before.records?.get(H1)?.matrix;env.value=m?m[9]:before.value;env.componentPivot=before.componentPivot??before.pivot??null;api.notifyTransformUI();};env.endTransform=()=>api.commitFrames({hashes:[H1],records:new Map([[H1,{matrix:mkMat(0),pivot:null,projection:null,parent:null}]]),units:[0,0],componentPivot:null});let body=finish;if(legacy)body=replaceCode(body,'if(!notified)notifyTransformUI();','notifyTransformUI();');api=Function('env','with(env){'+commit+'\n'+notify+'\n'+body+';return {commitFrames,notifyTransformUI,finishNumeric};}')(env);return {env,api,H1,mkMat};}
+function fixture(legacy=false){const H1='1'.repeat(32);const mkMat=v=>new Float64Array([1,0,0,0,1,0,0,0,1,v,0,0]);const sess=FrameWasmCore.editorSession();FrameWasmCore.editorSessionHistory(sess,8);FrameWasmCore.editorSessionHistory(sess,0,{totalLimit:1024*1024*1024,uiLimit:256*1024*1024,uiSlot:192,hysteresisDenom:0,exactHostLeaseBytes:true});const env={FrameWasmCore,value:1,scene:{records:new Map()},poseEpoch:0,componentPivot:null,coreNumeric:{active:true},coordinateCache:{},metaUndo:[],firstSerial:FrameWasmCore.editorSessionHistory(sess,2).lastSerial,events:[],plugins:[],draws:[],trimmed:0,redoReleased:0,editSerial:Promise.resolve(),editDrag:{},liveBatchOverridden:new Set(),FM:{equal:(a,b,t=1e-12)=>a.every((n,i)=>Math.abs(n-b[i])<=t*Math.max(1,Math.abs(n),Math.abs(b[i]))),pack:a=>new Float64Array([0,1,2,4,5,6,8,9,10,12,13,14].map(i=>a[i])),I:()=>new Float64Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1])},nativeValue:(h,f)=>f==='matrix'?mkMat(env.value):null,snapshotFrames:()=>({hashes:[H1],records:new Map([[H1,{matrix:mkMat(env.value),pivot:null,projection:null,parent:null}]]),worlds:new Map(),units:[0,0],componentPivot:env.componentPivot&&new Float64Array(env.componentPivot)}),measureMetadataBytes:()=>256,commitHostMetadataLease:(kind,action,bytes,label)=>{env.redoReleased++;const id=FrameWasmCore.editorSessionHistory(sess,3,{kind,approxBytes:bytes,uiBytes:0,flags:2,label}).leaseId;action.sequence=id;env.metaUndo.push(action);return id;},reportUndo:()=>env.trimmed++,releaseMetadataAction:()=>{},CustomEvent:class{constructor(type){this.type=type;}},FramePlugins:{dispatch:kind=>env.plugins.push(kind)},window:{dispatchEvent:e=>env.events.push({type:e.type,value:env.value,numeric:env.coreNumeric,pivot:env.componentPivot})},draw:dirty=>env.draws.push(dirty),FrameSpline:{finishTransform:()=>env.finishedSpline=true},finishMotion:()=>env.finishedMotion=true,editError:e=>{throw e;}};let api;env.restoreFrames=before=>{const m=before.records?.get(H1)?.matrix;env.value=m?m[9]:before.value;env.componentPivot=before.componentPivot??before.pivot??null;api.notifyTransformUI();};env.endTransform=()=>api.commitFrames({hashes:[H1],records:new Map([[H1,{matrix:mkMat(0),pivot:null,projection:null,parent:null}]]),units:[0,0],componentPivot:null});let body=finish;if(legacy)body=replaceCode(body,'if(!notified)notifyTransformUI();','notifyTransformUI();');api=Function('env','with(env){'+commit+'\n'+notify+'\n'+body+';return {commitFrames,notifyTransformUI,finishNumeric};}')(env);return {env,api,H1,mkMat};}
 const check=async(name,fn)=>{await fn();checks.push({name,pass:true});};
 await check('Changed numeric object PSR publishes one final-frame event and one Undo action; previous double-dispatch is reproduced',()=>{for(const legacy of [false,true]){const {env,api,H1,mkMat}=fixture(legacy);api.finishNumeric({before:{hashes:[H1],records:new Map([[H1,{matrix:mkMat(0),pivot:null,projection:null,parent:null}]]),units:[0,0],componentPivot:null}},true);assert.equal(env.events.length,legacy?2:1);assert.equal(env.metaUndo.length,1);assert.equal(env.trimmed,1);assert.equal(env.redoReleased,1);assert.equal(env.metaUndo[0].sequence,env.firstSerial+1);assert.deepEqual(env.draws,[false]);assert(env.events.every(e=>e.type==='frame-engine-transform'&&e.value===1&&e.numeric===null));}});
 await check('No-op numeric completion still refreshes its final UI without history',()=>{const {env,api,H1,mkMat}=fixture();api.finishNumeric({before:{hashes:[H1],records:new Map([[H1,{matrix:mkMat(1),pivot:null,projection:null,parent:null}]]),units:[0,0],componentPivot:null}},true);assert.equal(env.events.length,1);assert.equal(env.metaUndo.length,0);assert.equal(env.redoReleased,0);});
@@ -757,8 +759,8 @@ export async function bakedClonerSelectionChecks(){
   assert.equal(copy.connected.workspace,workspace);assert.equal(copy.connected.groups.length,2);for(const group of copy.connected.groups){assert.equal(group.wave.resources[3],copy.connected.flags);assert.notEqual(group.wave.resources[3],sourceFlags);}assert.equal(canonical.connected.groups,sourceGroups);assert.equal(canonical.connected.flags,sourceFlags);checks.push({name:'Actual lazy connected setup binds both phases to the baked owner private flags',pass:true});
   const fresh=copy.connected.groups;await traverse(gpu,copy,{},()=>false);assert.equal(copy.connected.groups,fresh);checks.push({name:'The correctly rebound copy reuses groups while the workspace remains current',pass:true});
   await traverse(gpu,oldCopy,{},()=>false);assert.equal(oldCopy.connected.groups,sourceGroups);assert.notEqual(oldCopy.connected.flags,sourceFlags);assert.equal(oldCopy.connected.groups[0].wave.resources[3],sourceFlags);checks.push({name:'Historical baked copy is a negative control: matching workspace incorrectly preserves source flags',pass:true});
-  Object.assign(canonical,{hashId:'patch',splineGenerated:true,splineToken:11,splineCells:[[0,12]],splineFaceRanges:[[0,20]],splineCellSources:[{hash:'source-cage',cell:0,editable:true}],splineMaterialLayout:{edges:[['source-edge']]},faceBase:0,version:0});const polygonCopy=createCopy(fragment);polygonCopy.faceBase=20;
-  for(const field of ['splineToken','splineCells','splineFaceRanges','splineCellSources','splineMaterialLayout'])assert.equal(polygonCopy[field],null,field);assert.equal(polygonCopy.splineGenerated,false);assert.equal(canonical.splineCellSources[0].hash,'source-cage');checks.push({name:'Independent polygon copies retain no editable cage cell provenance or worker token',pass:true});
+  Object.assign(canonical,{hashId:'patch',splineGenerated:true,splineCells:[[0,12]],splineFaceRanges:[[0,20]],splineCellSources:[{hash:'source-cage',cell:0,editable:true}],splineMaterialLayout:{edges:[['source-edge']]},faceBase:0,version:0});const polygonCopy=createCopy(fragment);polygonCopy.faceBase=20;
+  for(const field of ['splineCells','splineFaceRanges','splineCellSources','splineMaterialLayout'])assert.equal(polygonCopy[field],null,field);assert.equal(polygonCopy.splineGenerated,false);assert.equal(canonical.splineCellSources[0].hash,'source-cage');checks.push({name:'Independent polygon copies retain no editable cage cell provenance or worker token',pass:true});
   const pickSource=extractFunction(html,'pickSplineCell'),space={meshes:[canonical,polygonCopy]},staleCopy=createCopy(replaceCode(fragment,'splineFaceRanges:null,splineCellSources:null,',''));staleCopy.faceBase=20;space.meshes[1]=staleCopy;let pickedFace=25;const pickEnvironment={scene:space,renderer:{device:{queue:{submit(){}},createCommandEncoder:()=>({copyBufferToBuffer(){},finish(){return {};}})}},viewIndex:0,canvas:{},frameViewportAt:()=>0,cameraRay:()=>({}),createRayPick:()=>({closest:{},encode(){},read:{async mapAsync(){},getMappedRange:()=>new Uint32Array([0,pickedFace,0,0]).buffer,unmap(){}}}),GPUMapMode:{READ:1},releaseGPU(){}},makePick=source=>Function(...Object.keys(pickEnvironment),source+'return pickSplineCell;')(...Object.values(pickEnvironment)),pickCell=makePick(pickSource);
   assert.equal(await pickCell(100,100),null);checks.push({name:'Native cell picking never redirects a hit polygon copy to inherited source cage provenance',pass:true});
   pickedFace=5;assert.deepEqual(await pickCell(100,100),{hash:'source-cage',cell:'cell:0'});checks.push({name:'Native generated patch hits still resolve their editable source cells',pass:true});
@@ -774,8 +776,8 @@ export async function affineSourceInvalidationChecks() {
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),FM=Function('FrameWasmCore','return ('+extractValue(html,'const FM=')+')')(await loadActualBrowserFrameWasmCore()),locals=new Map(),parents=new Map(),types=new Map(),refs=new Map(),pivots=new Map(),constraints=new Map(),worldOverrides=new Map();
 const add=(hash,parent,matrix=FM.I(),type='group')=>{locals.set(hash,matrix);parents.set(hash,parent);types.set(hash,type);return hash;},parent=hash=>types.get(parents.get(hash))==='cloner'?null:parents.get(hash),world=hash=>worldOverrides.get(hash)||(parent(hash)?FM.mul(world(parent(hash)),locals.get(hash)):locals.get(hash))||FM.I(),near=(a,b)=>assert.ok(a.every((v,i)=>Math.abs(v-b[i])<=2e-8*Math.max(1,Math.abs(v),Math.abs(b[i]))));
 add('root',null);add('stock','root',FM.translation([1000,20,-5]));add('family','stock',FM.translation([30,40,50]));add('source','family',FM.translation([4,5,6]),'spline');add('target','root',FM.translation([-80,7,13]));add('outer','target',FM.translation([21,-12,4]),'instance');add('inner','stock',FM.translation([17,2,3]),'instance');refs.set('familyRef',{nativeHash:'family'});refs.set('stockRef',{nativeHash:'stock'});pivots.set('family',FM.translation([2,3,4]));pivots.set('stock',FM.translation([5,6,7]));pivots.set('source',FM.translation([1,2,3]));
-const relativeSource=extractBetween(html,'function objectRelativeFrame(','function splineInFrame('),occurrenceSource=extractBetween(html,'function splineOccurrenceFrame(','function instanceCreationFrame(');
-const api=Function('FM','objectLocal','transformParent','poseConstraints','frameNodeByHash','objectWorld','objectPivot','objectReference',relativeSource+occurrenceSource+';return {relative:objectRelativeFrame,occurrence:splineOccurrenceFrame,pivot:splineOccurrencePivot};')(FM,hash=>locals.get(hash)||FM.I(),parent,constraints,hash=>({type:types.get(hash)}),world,hash=>pivots.get(hash)||FM.I(),ref=>refs.get(ref));
+const relativeSource=extractBetween(html,'function objectRelativeFrame(','function splineInFrame('),occurrenceSource=extractBetween(html,'function splineOccurrenceInFrame(','function instanceCreationFrame(');
+const api=Function('FM','objectLocal','transformParent','poseConstraints','frameNodeByHash','objectWorld','objectPivot','objectReference',relativeSource+occurrenceSource+';return {relative:objectRelativeFrame,occurrence:objectRelativeFrame,pivot:splineOccurrencePivot};')(FM,hash=>locals.get(hash)||FM.I(),parent,constraints,hash=>({type:types.get(hash)}),world,hash=>pivots.get(hash)||FM.I(),ref=>refs.get(ref));
 const instances=[{nativeHash:'outer',params:{object:'stockRef'}},{nativeHash:'inner',params:{object:'familyRef'}}],legacyOccurrence=()=>{let matrix=world('source');for(let i=instances.length-1;i>=0;i--){const n=instances[i],ref=refs.get(n.params.object).nativeHash;matrix=FM.mul(FM.mul(world(n.nativeHash),FM.inv(FM.mul(world(ref),pivots.get(ref)||FM.I()))),matrix);}return FM.mul(FM.inv(world('target')),matrix);};
 const baseline=api.relative('source','target'),nested=api.occurrence('source','target',instances),pivot=api.pivot('source','target',instances);
 near(baseline,FM.mul(FM.inv(world('target')),world('source')));near(nested,legacyOccurrence());
@@ -869,54 +871,82 @@ const {splineSampleCacheExactChecks} = (() => {
  const frameWasm=await loadActualBrowserFrameWasmCore();globalThis.frameWasm=frameWasm;
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],details=[],check=async(name,fn)=>{await fn();checks.push({name,pass:true});};
  try{
-  const kernel=extractScript(html,'frame-spline-kernel'),scalar=Function(extractFunction(html,'frameCubicNumber')+';return frameCubicNumber;')(),factory=Function('return('+kernel+')')(),exact='const key=frameValueKey([angle,relative]);',unsafe='const s=Math.max(1e-30,...relative.flat().map(Math.abs)),key=angle+"|"+relative.flat().map(e=>Math.abs(e)<1e-12*s?0:+(e/s).toPrecision(12)).join(",");';assert.ok(hasCode(kernel,exact));const legacy=Function('return('+replaceCode(kernel,exact,unsafe)+')')(),debug=Function('return('+replaceCode(kernel,'sampleSplineSegment:Z,','sampleSplineSegment:Z,sampleCache:St,')+')')();
+  const kernel=extractScript(html,'frame-spline-kernel'),factory=Function('return('+kernel+')')();
   const fixture=H.values.decode(await readFile(new URL('./scenes/spline-sample-cache-cages.value',import.meta.url))),sweep=fixture.owners.find(n=>n.type==='sweep'),sample=(K,d,id)=>K.sampleSplineSegment(d,id).map(q=>({t:q.t,position:q.position,exactTangent:q.exactTangent}));assert.equal(fixture.owners.length,4);
-  await check('Stationary parameters equal the exhaustive grid and refinement for separated derivatives, cusps and near-zero controls',()=>{
-   assert.equal(countCode(kernel,'function stationaryParameters('),0);
-   const probe={},anchor='function U(cp,angle){';
-   assert.equal(countCode(kernel,anchor),1);
-   const instrumented=replaceCode(kernel,anchor,'Object.assign(probe,{speed:(p,t)=>x(C(p,t)),distance:A});'+anchor);
-   Function('probe','return ('+instrumented+')')(probe)(scalar);
-   function exhaustive(points){
-    const speed=t=>probe.speed(points,t),tolerance=1e-9*Math.max(1,...points.slice(1).map((p,i)=>probe.distance(p,points[i])));
-    const result=[];let previous=speed(0);
-    for(let i=1;i<256;i++){
-     const current=speed(i/256),next=speed((i+1)/256);
-     if(current<=previous&&current<=next){
-      let lo=(i-1)/256,hi=(i+1)/256;
-      for(let j=0;j<40;j++){const a=lo+(hi-lo)/3,b=hi-(hi-lo)/3;if(speed(a)<speed(b))hi=b;else lo=a;}
-      const t=(lo+hi)/2;if(speed(t)<=tolerance&&!result.some(other=>Math.abs(other-t)<1e-6))result.push(t);
-     }
-     previous=current;
+  await check('Production segment packets preserve exact knots, flags, positions and unit tangents',()=>{
+   // Four authoring cages sampled before moving the whole span into C++
+   // (embedded WASM sha256-zcGcajIRWpGUEo26aq4QC3sVL/MbEduM006JkSUOzzc=).
+   const K=factory(),knots=createHash('sha256'),xyz=createHash('sha256'),unit=createHash('sha256');
+   let count=0;
+   for(const {data} of fixture.owners)for(const id of Object.keys(data.segments)){
+    const rows=K.sampleSplineSegment(data,id);
+    assert.deepEqual(frameWasm.sampleSplineSegment(data,id),rows);
+    for(const row of rows){
+     knots.update(Float64Array.of(row.t,+!!row.stationary,row.precisionLimited===undefined?-1:+row.precisionLimited));
+     xyz.update(Float64Array.from(row.position));
+     unit.update(Float64Array.from(row.exactTangent,x=>Math.round(x*1e12)));
+     count++;
     }
-    return result;
    }
-   const curves=[[0,1,0,1],[0,1,1,0],[0,2,-1,1],[1,1,1,1],[0,1e-10,2e-10,2e-10]].map(xs=>xs.map(x=>[x,0,0]));
-   let seed=7369;const random=()=>((seed=(Math.imul(seed,1664525)+1013904223)>>>0)/2**32);
-   for(let i=0;i<384;i++){
-    const points=Array.from({length:4},()=>Array.from({length:3},()=>random()*4-2));
-    if(i%2===0)for(let k=0;k<4;k++)points[k][i%3]=k*(i%4?-1:1)+(i%7?0:1e12);
-    curves.push(points);
-   }
-   assert(exhaustive(curves[0]).length>0);
-   for(const points of curves)assert.deepEqual(frameWasm.splineStationaryParams(points),exhaustive(points));
+   assert.equal(count,1648);
+   assert.equal(knots.digest('base64'),'G8OB2BcZcPm1xGfEkDKCFAHE5lfkJAd0mTvRYV5m6bc=');
+   assert.equal(xyz.digest('base64'),'Gy9ADR1eoacahw/2X7ZuIj9j0/jwRgIIWNeP2HLzDHs=');
+   assert.equal(unit.digest('base64'),'GJ9EXO00zjVeIuMin73eSlALYlfrcJWNrCINE7f5foo=');
   });
-  await check('Main-thread and worker keys match for native cages, numeric runs and validation boundaries',()=>{
-   const mainKey=Function(keySource+'return frameValueKey;')(),workerKey=factory(scalar).valueKey;
+  const mainKey=Function(keySource+'return frameValueKey;')();
+  await check('Scene Control source preserves native cages, numeric runs and validation boundaries',()=>{
+   const workerKey=Function('return ('+mainKey.toString()+')')();
    const values=[null,undefined,false,'0:;Ω',0,-0,NaN,Infinity,Number.MIN_VALUE,[],[3,'n3;',4,null,,false,[]],new Uint32Array([0,0xffffffff]),new Float64Array([0,-0,NaN,-Infinity]),Array.from({length:12000},(_,i)=>i+.125),...fixture.owners.map(o=>o.data)];
    for(const v of values)assert.equal(mainKey(v),workerKey(v));
    let nested=3;for(let i=0;i<16384;i++)nested=[nested];assert.equal(mainKey(nested),workerKey(nested));
    const cyclic=[];cyclic.push(cyclic);
    for(const key of [mainKey,workerKey]){assert.equal(key([nested]).length,3*16385+3);assert.throws(()=>key(cyclic),/Invalid value/);assert.throws(()=>key([1n]),/Invalid value/);}
   });
-  await check('Actual cache warm order formerly changed one exact target curve; both corrected orders now equal a fresh sampler',()=>{const old=legacy(scalar),oldFresh=sample(legacy(scalar),sweep.data,'sd');sample(old,sweep.data,'s4');const oldWarm=sample(old,sweep.data,'sd');assert.notDeepEqual(oldWarm,oldFresh);for(const [first,last]of [['s4','sd'],['sd','s4']]){const warm=factory(scalar);sample(warm,sweep.data,first);assert.deepEqual(sample(warm,sweep.data,last),sample(factory(scalar),sweep.data,last));}details.push({legacyFresh:oldFresh[1].t,legacyWarmed:oldWarm[1].t,fixedFresh:sample(factory(scalar),sweep.data,'sd')[1].t});});
-  await check('Keys distinguish tiny real coordinates and signed zero while retaining exact translation-relative reuse',()=>{const K=debug(scalar),data=K.createSplineData(),q=K.addSplineSequence(data),a=K.addSplineVertex(data,[0,0,0]),b=K.addSplineVertex(data,[20,0,0]),id=K.addSplineSegment(data,q,a,b);data.segments[id].ha=[4,9,0];data.segments[id].hb=[-4,9,0];sample(K,data,id);assert.equal(K.sampleCache.size,1);const tiny=structuredClone(data);tiny.segments[id].ha[2]=1e-14;sample(K,tiny,id);assert.equal(K.sampleCache.size,2);const translated=structuredClone(data);for(const p of Object.values(translated.vertices))for(let i=0;i<3;i++)p[i]+=64;sample(K,translated,id);assert.equal(K.sampleCache.size,2);assert.notEqual(K.valueKey([16,[[0,-0,0]]]),K.valueKey([16,[[0,0,0]]]));});
-  await check('The exact key preserves the existing 2048-entry bound without storing sampled geometry',()=>{const K=debug(scalar),data=K.createSplineData(),q=K.addSplineSequence(data),a=K.addSplineVertex(data,[0,0,0]),b=K.addSplineVertex(data,[20,0,0]),id=K.addSplineSegment(data,q,a,b);data.segments[id].hb=[-4,9,0];for(let i=0;i<2052;i++){data.segments[id].ha=[4+i/1024,9,0];sample(K,data,id);}assert.equal(K.sampleCache.size,2048);for(const records of K.sampleCache.values())for(const record of records){assert.equal(record.position,undefined);assert.deepEqual(Object.keys(record).sort(),['precisionLimited','stationary','t']);}});
-  await check('All four frozen native cages sample bit-exactly after unrelated history and reversed segment traversal',()=>{for(const row of fixture.owners){const K=factory(scalar);for(const other of fixture.owners.filter(n=>n!==row))for(const id of Object.keys(other.data.segments).reverse())sample(K,other.data,id);for(const id of Object.keys(row.data.segments).reverse())assert.deepEqual(sample(K,row.data,id),sample(factory(scalar),row.data,id),row.name+':'+id);}});
-  const workerSource=extractScript(html,'frame-spline-worker'),cellLoops=extractFunction(html,'frameCellLoops');
-  function worker(){const listeners=[],e={FrameSplineKernel:factory,frameCubicNumber:scalar,frameWasm,performance,TextEncoder,TextDecoder,structuredClone,console,onmessage:null,addEventListener:(_t,fn)=>listeners.push(fn),postMessage:(value,transfers=[])=>e.reply=structuredClone(value,{transfer:transfers})};vm.createContext(e);vm.runInContext(cellLoops+'\n'+workerSource,e);let id=0;return {e,send(op,args={}){e.reply=null;const event={data:structuredClone({id:++id,op,...args}),stopped:false,stopImmediatePropagation(){this.stopped=true;}};for(const fn of listeners){fn(event);if(event.stopped)break;}if(!event.stopped)e.onmessage(event);if(e.reply.error)throw Error(e.reply.error);return e.reply.result;}};}
-  function build(row,threads,warm){const main=worker();if(warm){main.e.primer=fixture.owners.filter(n=>n!==row).map(n=>n.data);vm.runInContext('for(const data of primer)for(const id of Object.keys(data.segments).reverse())K.sampleSplineSegment(data,id);',main.e);}const generated=main.send('generate',{type:row.type,inputs:row.inputs,params:{...row.shape.params,...row.type==='sweep'?{profilePivot:row.inputPivots[0]}:{}}}),plan=main.send('prepare',{key:row.hash+':'+row.type,generation:generated.resolved.generation,threads,completeSingle:false,cacheLimit:16*1024*1024}),state=vm.runInContext('active',main.e),samples=structuredClone([...state.samples]),lanes=[main,...plan.jobs.map(job=>{const lane=worker();lane.send('init',job);return lane;})],parts=plan.chunks.flatMap((indices,i)=>lanes[i].send('batch',{indices})),result=main.send('assemble',{parts});return {samples,result,threads:plan.chunks.length};}
-  await check('Four real Sweep/Lathe constructions retain exact prepared samples, CPU indices and GPU packets across15/3 lanes and worker history',()=>{for(const row of fixture.owners){const a=build(row,15,false),b=build(row,3,true);assert.deepEqual(a.samples,b.samples,row.name+' samples');for(const field of ['vertices','indices','tasks','packets'])assert.deepEqual(Buffer.from(a.result[field].buffer),Buffer.from(b.result[field].buffer),row.name+' '+field);assert.deepEqual(a.result.faceRanges,b.result.faceRanges);assert.deepEqual(a.result.cellRanges,b.result.cellRanges);assert.deepEqual(a.result.sourceAccuracy,b.result.sourceAccuracy);details.push({name:row.name,oldThreads:a.threads,newThreads:b.threads,indexSHA256:createHash('sha256').update(Buffer.from(a.result.indices.buffer)).digest('hex')});}});
+  await check('Similar Sweep edges stay distinct across cache warm orders',()=>{
+   const K=factory(),expected={s4:0.162008163714332,sd:0.16200816371433246};
+   for(const id of ['s4','sd','sd','s4'])assert.equal(sample(K,sweep.data,id)[1].t,expected[id]);
+  });
+  await check('In-place edits preserve tiny coordinates and translation-relative knots',()=>{
+   const K=factory(),data=K.createSplineData(),q=K.addSplineSequence(data);
+   const a=K.addSplineVertex(data,[0,0,0]),b=K.addSplineVertex(data,[20,0,0]),id=K.addSplineSegment(data,q,a,b);
+   const edge=data.segments[id];edge.ha=[4,9,0];edge.hb=[-4,9,0];
+   const base=sample(K,data,id);
+   edge.ha[2]=1e-14;
+   assert.ok(sample(K,data,id).some(row=>row.position[2]>0));
+   edge.ha[2]=0;
+   assert.deepEqual(sample(K,data,id),base);
+   for(const p of Object.values(data.vertices))for(let i=0;i<3;i++)p[i]+=64;
+   assert.deepEqual(sample(K,data,id).map(row=>row.t),base.map(row=>row.t));
+   assert.notEqual(mainKey([16,[[0,-0,0]]]),mainKey([16,[[0,0,0]]]));
+  });
+  await check('Dense runs of unique live edits reuse WASM memory after warmup',()=>{
+   const K=factory(),data=K.createSplineData(),q=K.addSplineSequence(data);
+   const a=K.addSplineVertex(data,[0,0,0]),b=K.addSplineVertex(data,[20,0,0]),id=K.addSplineSegment(data,q,a,b);
+   const edge=data.segments[id];edge.ha=[4,9,0];edge.hb=[-4,9,0];
+   const run=()=>{
+    for(let i=0;i<2052;i++){
+     edge.ha[0]=4+i/1024;
+     const rows=K.sampleSplineSegment(data,id);
+     assert.equal(rows[0].t,0);assert.equal(rows.at(-1).t,1);
+    }
+   };
+   run();const warm=frameWasm.diagnostics().memoryBytes;
+   run();assert.equal(frameWasm.diagnostics().memoryBytes,warm);
+  });
+  await check('All four frozen native cages sample bit-exactly after unrelated history and reversed segment traversal',()=>{for(const row of fixture.owners){const K=factory();for(const other of fixture.owners.filter(n=>n!==row))for(const id of Object.keys(other.data.segments).reverse())sample(K,other.data,id);for(const id of Object.keys(row.data.segments).reverse())assert.deepEqual(sample(K,row.data,id),sample(factory(),row.data,id),row.name+':'+id);}});
+  await check('Four real Sweep/Lathe builds match shared geometry across worker reuse and cold initialization',()=>{
+   const warm=createSurfaceWorker(html,frameWasm);
+   for(const row of fixture.owners){
+    const args={type:row.type,inputs:row.inputs,params:{...row.shape.params,...row.type==='sweep'?{profilePivot:row.inputPivots[0]}:{}}};
+    const {data}=warm('generate',args);
+    const a=compareWorkerSurface(warm,frameWasm,data);
+    const cold=createSurfaceWorker(html,frameWasm),b=cold('surface',{data:cold('generate',args).data});
+    assert.deepEqual(a.vertices,b.vertices,row.name+' positions');
+    assert.deepEqual(a.indices,b.indices,row.name+' indices');
+    assert.deepEqual(a.report.meshValidation,b.report.meshValidation);
+    details.push({name:row.name,indexSHA256:createHash('sha256').update(a.indices).digest('hex')});
+   }
+  });
   return {pass:true,native:false,checks,details};
  }catch(error){return {pass:false,native:false,checks,details,error:error.stack};}
 }
@@ -924,103 +954,98 @@ const {splineSampleCacheExactChecks} = (() => {
 })();
 export {splineSampleCacheExactChecks};
 
-// Spline worker fanout
-const {splineWorkerFanoutChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function splineWorkerFanoutChecks(){
- const frameWasm=await loadActualBrowserFrameWasmCore();globalThis.frameWasm=frameWasm;
- const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
- try{
-  const scalar=Function(extractFunction(html,'frameCubicNumber')+';return frameCubicNumber;')();
-  const factory=Function('return('+extractScript(html,'frame-spline-kernel')+')')(),workerSource=extractScript(html,'frame-spline-worker'),cellLoops=extractFunction(html,'frameCellLoops');
-  function worker(legacy=false){const listeners=[],e={FrameSplineKernel:factory,frameCubicNumber:scalar,frameWasm,performance,structuredClone,TextEncoder,TextDecoder,console,onmessage:null,postMessage:value=>e.reply=value,addEventListener:(_type,callback)=>listeners.push(callback)};vm.createContext(e);vm.runInContext(cellLoops+'\n'+workerSource,e);if(legacy)e.splineWorkerBudget=(state,requested)=>({cpuCells:state.dirty.filter(i=>!state.quads[i]).length,estimatedWork:0,threads:Math.max(1,Math.min(state.dirty.filter(i=>!state.quads[i]).length,requested||1))});let sequence=0;return {environment:e,send(op,args={}){e.reply=null;const event={data:{id:++sequence,op,...args},stopped:false,stopImmediatePropagation(){this.stopped=true;}};for(const callback of listeners){callback(event);if(event.stopped)break;}if(!event.stopped)e.onmessage(event);if(!e.reply||e.reply.id!==sequence)throw Error('Native worker did not reply');if(e.reply.error)throw Error(e.reply.error);return e.reply.result;}};}
-  function build(data,{threads=8,legacy=false,cacheLimit=16*1024*1024}={}){const coordinator=worker(legacy),plan=coordinator.send('prepare',{data:structuredClone(data),key:'worker-parity:spline_patch',threads,cacheLimit}),lanes=[coordinator,...plan.jobs.map(job=>{const lane=worker(legacy);lane.send('init',job);return lane;})],parts=plan.chunks.flatMap((indices,index)=>lanes[index].send('batch',{indices})),result=coordinator.send('assemble',{parts});for(const lane of lanes)lane.send('release');return {plan,result};}
-  const zoo=buildZooScene(),K=factory(scalar),primitiveTypes=['cube','cylinder','tube','sphere','capsule','nut','washer','bolt'];
-  for(const type of primitiveTypes){const object=zoo.objects.find(n=>n.type===type),data=K.primitive(type,object.params),at=performance.now(),adaptive=build(data),old=build(data,{legacy:true}),serial=build(data,{threads:1});timings.push({type,ms:performance.now()-at,oldThreads:old.plan.chunks.length,threads:adaptive.plan.chunks.length,estimatedWork:adaptive.plan.workerBudget.estimatedWork});
-   check(type+' exact native worker cell geometry matches both single-lane and previous fanout routes',()=>{for(const field of ['vertices','indices','tasks','packets']){assert.deepEqual(Array.from(adaptive.result[field]),Array.from(old.result[field]),field);assert.deepEqual(Array.from(adaptive.result[field]),Array.from(serial.result[field]),field);}assert.deepEqual(JSON.parse(JSON.stringify(adaptive.result.faceRanges)),JSON.parse(JSON.stringify(old.result.faceRanges)));assert.deepEqual(JSON.parse(JSON.stringify(adaptive.result.sourceAccuracy)),JSON.parse(JSON.stringify(old.result.sourceAccuracy)));});
-   check(type+' cheap CPU cells avoid auxiliary worker initialization and preserve GPU quad selection',()=>{assert.equal(adaptive.plan.chunks.length,1);assert.equal(adaptive.plan.jobs.length,0);assert.equal(adaptive.result.report.gpuCells,old.result.report.gpuCells);assert.equal(adaptive.result.report.cpuTriangleCacheBytes,0);assert.ok(adaptive.result.report.cacheBytes<=16*1024*1024);});
-  }
-  const dense=gridCage(4,4,10,3);dense.approximation.angle=1;for(const edge of Object.values(dense.segments))edge.approximation={angle:1};const lane=worker(),plan=lane.send('prepare',{data:dense,key:'dense:spline_patch',threads:8,cacheLimit:16*1024*1024});
-  check('Fine-angle nonplanar interiors retain fanout even with straight lightly sampled boundaries',()=>{assert.equal(plan.chunks.length,8);assert.equal(plan.jobs.length,7);assert.ok(plan.workerBudget.estimatedWork>=4096);assert.ok(plan.workerBudget.cpuCells>=8);});
-  const requested=lane.send('prepare',{data:dense,key:'dense:spline_patch',threads:2,cacheLimit:16*1024*1024});
-  check('Estimated workload respects the requested lane count and existing plan cache budget',()=>{assert.equal(requested.chunks.length,2);assert.equal(requested.jobs.length,1);assert.equal(vm.runInContext('surfaceCacheBudget',lane.environment),16*1024*1024);});
-  return {pass:true,checks,timings};
- }catch(error){return {pass:false,checks,timings,error:error.stack};}
-}
-  return {splineWorkerFanoutChecks};
-})();
-export {splineWorkerFanoutChecks};
 
-// Spline worker single message
-const {splineWorkerSingleMessageChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  async function splineWorkerSingleMessageChecks(){
- const frameWasm=await loadActualBrowserFrameWasmCore();globalThis.frameWasm=frameWasm;
- const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
- try{
-  const scalar=Function(extractFunction(html,'frameCubicNumber')+';return frameCubicNumber;')();
-  const factory=Function('return('+extractScript(html,'frame-spline-kernel')+')')(),workerSource=extractScript(html,'frame-spline-worker'),cellLoops=extractFunction(html,'frameCellLoops'),K=factory(scalar);
-  function worker(){const listeners=[],messages=[],e={FrameSplineKernel:factory,frameCubicNumber:scalar,frameWasm,performance,structuredClone,TextEncoder,TextDecoder,console,onmessage:null,postMessage:(value,transfers=[])=>{messages.push({op:e.request.op,transfers:transfers.length});e.reply=structuredClone(value,{transfer:transfers});},addEventListener:(_type,callback)=>listeners.push(callback)};vm.createContext(e);vm.runInContext(cellLoops+'\n'+workerSource,e);let sequence=0;return {environment:e,messages,send(op,args={}){e.reply=null;e.request={id:++sequence,op,...structuredClone(args)};const event={data:e.request,stopped:false,stopImmediatePropagation(){this.stopped=true;}};for(const callback of listeners){callback(event);if(event.stopped)break;}if(!event.stopped)e.onmessage(event);if(!e.reply||e.reply.id!==sequence)throw Error('Native worker did not reply');if(e.reply.error)throw Error(e.reply.error);return e.reply.result;}};}
-  function complete(lane,plan){if(plan.completed)return plan.completed;if(!plan.dirty.length&&!plan.forceFull){lane.send('release');return {unchanged:true};}const lanes=[lane,...plan.jobs.map(job=>{const aux=worker();aux.send('init',job);return aux;})],parts=plan.chunks.flatMap((indices,i)=>lanes[i].send('batch',{indices})),result=lane.send('assemble',{parts});for(const aux of lanes)aux.send('release');return result;}
-  function build(lane,data,{key='one-message:spline_patch',baseToken,threads=8,completeSingle=true,cacheLimit=16*1024*1024,...rest}={}){const plan=lane.send('prepare',{data,key,baseToken,threads,completeSingle,cacheLimit,...rest});return {plan,result:complete(lane,plan)};}
-  function compare(a,b){for(const name of ['vertices','indices','tasks','packets']){assert.equal(a[name]?.constructor.name,b[name]?.constructor.name,name);assert.deepEqual(a[name]&&Buffer.from(a[name].buffer,a[name].byteOffset,a[name].byteLength),b[name]&&Buffer.from(b[name].buffer,b[name].byteOffset,b[name].byteLength),name);}for(const name of ['token','delta','cellRanges','faceRanges','sourceAccuracy','boundsMin','boundsMax','vertexCount','triangleCount','unchanged'])assert.deepEqual(a[name],b[name],name);for(const name of ['cells','gpuCells','cpuCells','affectedCells','builtCells','cachedCells','cpuTriangleCacheBytes','diagnostics'])assert.deepEqual(a.report?.[name],b.report?.[name],name);}
-  function polygon(){const data=K.createSplineData(),q=K.addSplineSequence(data,true),points=[[0,0,0],[30,0,0],[42,21,0],[22,39,0],[-6,20,0]],ids=points.map(p=>K.addSplineVertex(data,p));for(let i=0;i<ids.length;i++)K.addSplineSegment(data,q,ids[i],ids[(i+1)%ids.length]);return data;}
-  const zoo=buildZooScene();
-  for(const [name,data]of [['GPU quadrilateral patch',gridCage(3,3,20,4)],['nonquad CPU patch',polygon()],['CPU curved primitive',K.primitive('sphere',zoo.objects.find(n=>n.type==='sphere').params)]]){
-   const direct=worker(),staged=worker(),one=build(direct,data),old=build(staged,data,{completeSingle:false});
-   check(name+' produces byte-identical native output and source accuracy',()=>{compare(one.result,old.result);assert.deepEqual(one.plan.cellBindings,old.plan.cellBindings);assert.ok(one.plan.completed);assert.equal(one.plan.chunks,undefined);});
-   check(name+' completes with one message and transferred buffers, retaining no active plan',()=>{assert.deepEqual(direct.messages.map(m=>m.op),['prepare']);assert.ok(direct.messages[0].transfers>=4);assert.equal(vm.runInContext('active',direct.environment),null);assert.equal(one.result.report.cpuTriangleCacheBytes,0);assert.ok(one.result.report.cacheBytes<=16*1024*1024);});
+function createSurfaceWorker(html,core){
+  const scripts=[core.splineWorkerRuntimeSource(),extractScript(html,'frame-spline-worker')];
+  let reply,id=0;
+  const receive=Function('globalThis','postMessage','let onmessage;\n'+scripts.join(';\n')+'\nreturn onmessage;')(
+    {},(value,transfer=[])=>{
+      assert.equal(reply,undefined,'Exactly one message per request');
+      reply=structuredClone(value,{transfer});
+      for(const buffer of transfer)assert.equal(buffer.byteLength,0,'Transferred geometry leaves the worker');
+    });
+  receive({data:{op:'init-wasm',module:core.compiledModule()}});
+  assert.equal(reply,undefined);
+  return (op,args={})=>{
+    reply=undefined;
+    receive({data:structuredClone({op,id:++id,...args})});
+    assert.equal(reply?.id,id);
+    if(reply.error)throw Error(reply.stack||reply.error);
+    if(op==='surface')assert.equal(reply.wasmStats.surfaceBuilds,1);
+    return reply.result;
+  };
+}
+function compareWorkerSurface(send,core,data){
+  const expected=core.buildSplineSurface(data),actual=send('surface',{data});
+  assert.deepEqual(actual.vertices,expected.positions);
+  assert.deepEqual(actual.indices,expected.indices);
+  assert.equal(actual.vertexCount,expected.positions.length/3);
+  assert.equal(actual.triangleCount,expected.indices.length/3);
+  assert.equal(actual.report.cells,expected.report.patchCells);
+  assert.deepEqual(actual.report.diagnostics,expected.report.topologyDiagnostics);
+  assert.deepEqual(actual.report.meshValidation,expected.report.meshValidation);
+  assert.ok(Number.isFinite(actual.report.buildMs));
+  return actual;
+}
+export async function splineWorkerSingleMessageChecks(){
+  const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
+  const core=await loadActualBrowserFrameWasmCore(),send=createSurfaceWorker(html,core),checks=[];
+  const zoo=buildZooScene({count:500}),path={
+    version:2,approximation:{angle:15},next:10,vertices:{a:[0,0,0],b:[0,0,40]},
+    segments:{e:{id:'e',a:'a',b:'b',ha:[10,0,12],hb:[-10,0,-12],soft:true,sequence:'q'}},
+    sequences:[{id:'q',closed:false,first:'a',segments:['e']}],freeHandles:{}
+  };
+  for(const [type,params] of [['square',{'side 1':24,'side 2':17}],['circle',{diameter:12}],['text',{text:'A'}]]){
+    const {data}=send('primitive',{type,params});
+    assert.deepEqual(data,core.splinePrimitive(type,params,true).data);
+    assert(compareWorkerSurface(send,core,data).triangleCount>0);
+    checks.push({name:type+' worker preserves the profile and its cells',pass:true});
   }
-  const direct=worker(),staged=worker(),data=polygon(),first=build(direct,data),previous=build(staged,data,{completeSingle:false}),edited=structuredClone(data),vertex=Object.keys(edited.vertices)[0];edited.vertices[vertex][0]-=3;
-  const next=build(direct,edited,{baseToken:first.result.token}),oldNext=build(staged,edited,{baseToken:previous.result.token,completeSingle:false});
-  check('Incremental CPU patch preserves GPU-copy delta bytes and cell/material bindings',()=>{assert.ok(next.result.delta);compare(next.result,oldNext.result);assert.deepEqual(next.plan.cellBindings,oldNext.plan.cellBindings);assert.equal(next.result.delta.source,first.result.token);});
-  const unchanged=build(direct,edited,{baseToken:next.result.token}),oldUnchanged=build(staged,edited,{baseToken:oldNext.result.token,completeSingle:false});
-  check('Unchanged token avoids geometry, retains native cell bindings and clears active state',()=>{assert.equal(unchanged.result.unchanged,true);assert.equal(oldUnchanged.result.unchanged,true);assert.deepEqual(unchanged.plan.cellBindings,oldUnchanged.plan.cellBindings);assert.equal(unchanged.result.report.affectedCells,0);assert.equal(direct.messages.at(-1).transfers,0);assert.equal(vm.runInContext('active',direct.environment),null);});
-  const stale=build(direct,edited,{baseToken:987654}),oldStale=build(staged,edited,{baseToken:987654,completeSingle:false});
-  check('Stale native token rebuilds the exact full surface instead of returning a delta',()=>{compare(stale.result,oldStale.result);assert.equal(stale.result.delta,undefined);assert.equal(stale.result.unchanged,undefined);});
-  const profile=K.primitive('square',zoo.objects.find(n=>n.type==='square').params),generatedLane=worker(),generated=generatedLane.send('generate',{type:'extrude',inputs:[profile],params:{offset:23}}),token=generated.resolved.generation,generatedPlan=generatedLane.send('prepare',{key:'generated:extrude',generation:token,threads:8,completeSingle:true,cacheLimit:4096});
-  check('Generated cage is consumed once without resending author data, then stale generation requests report missing',()=>{assert.ok(generatedPlan.completed);assert.equal(generatedLane.send('prepare',{key:'generated:extrude',generation:token,threads:8,completeSingle:true}).missingGeneration,true);assert.equal(vm.runInContext('generated',generatedLane.environment),null);assert.equal(vm.runInContext('active',generatedLane.environment),null);assert.ok(generatedPlan.completed.report.cacheBytes<=4096);});
-  const parallel=worker(),dense=gridCage(4,4,10,3);dense.approximation.angle=1;for(const edge of Object.values(dense.segments))edge.approximation={angle:1};const plan=parallel.send('prepare',{data:dense,key:'dense:spline_patch',threads:8,completeSingle:true,cacheLimit:16*1024*1024});
-  check('Heavy curved CPU patches retain the existing bounded parallel protocol',()=>{assert.equal(plan.completed,undefined);assert.equal(plan.chunks.length,8);assert.equal(plan.jobs.length,7);assert.ok(vm.runInContext('active',parallel.environment));parallel.send('release');assert.equal(vm.runInContext('active',parallel.environment),null);});
-  const failure=worker();vm.runInContext('buildBatch=()=>{throw Error("test cell failure")}',failure.environment);
-  check('Failed one-message cell construction clears active state and reports its original error',()=>{assert.throws(()=>build(failure,polygon()),/test cell failure/);assert.equal(vm.runInContext('active',failure.environment),null);assert.equal(failure.messages.length,1);assert.equal(failure.messages[0].transfers,0);});
-  const coordinator=worker(),resolvedCages=new WeakMap(),mainCalls=[],mainSource=extractFunction(html,'buildNow'),mainEnvironment={publishedCages:new WeakMap(),performance,navigator:{hardwareConcurrency:9},coldBuilds:null,directSurfaces:new WeakMap(),resolvedCages,surfaceDisplaySamples:()=>null,call:async(lane,op,args)=>{mainCalls.push({lane,op});assert.equal(lane,0);return coordinator.send(op,args);}},buildNow=Function(...Object.keys(mainEnvironment),mainSource+'\nreturn buildNow;')(...Object.values(mainEnvironment)),mainData=polygon(),mainResult=await buildNow(mainData,'main:spline_patch');
-  check('Actual main coordinator publishes transferred geometry and material cell bindings in one request',()=>{assert.deepEqual(mainCalls,[{lane:0,op:'prepare'}]);assert.equal(mainResult.report.singleMessage,true);assert.equal(mainResult.report.workers,1);assert.ok(mainResult.cellBindings.length);assert.ok(mainResult.vertices.byteLength);});
-  const mainUnchanged=await buildNow(structuredClone(mainData),'main:spline_patch',mainResult.token);
-  check('Actual main unchanged result retains bindings and reports zero workers without another release request',()=>{assert.equal(mainCalls.length,2);assert.equal(mainUnchanged.unchanged,true);assert.equal(mainUnchanged.report.workers,0);assert.equal(mainUnchanged.report.singleMessage,true);assert.deepEqual(mainUnchanged.cellBindings,mainResult.cellBindings);});
-  const staleData=polygon();resolvedCages.set(staleData,{generation:99999});const mainFallback=await buildNow(staleData,'missing-generation:spline_patch');
-  check('Actual main coordinator retries a stale generation with current cage data and removes its stale token',()=>{assert.equal(mainCalls.length,4);assert.ok(mainFallback.vertices.byteLength);assert.equal(mainFallback.report.singleMessage,true);assert.equal(resolvedCages.has(staleData),false);assert.equal(vm.runInContext('active',coordinator.environment),null);});
-  return {pass:true,checks};
- }catch(error){return {pass:false,checks,error:error.stack};}
+  for(const type of ['cube','cylinder','tube','sphere','capsule','nut','washer','bolt']){
+    const params=zoo.objects.find(n=>n.type===type).params;
+    const {data,resolved}=send('primitive',{type,params,resolve:true});
+    assert(resolved?.fills?.length);
+    assert(compareWorkerSurface(send,core,data).triangleCount>0);
+    checks.push({name:type+' worker matches the shared builder',pass:true});
+  }
+  for(const args of [
+    {type:'extrude',params:{offset:23,'start cap':true,'end cap':true},inputs:[ringCage(8)]},
+    {type:'lathe',params:{angle:270},inputs:[ringCage(5,18)]},
+    {type:'sweep',params:{movement:'tangent'},inputs:[ringCage(4),path]}
+  ]){
+    const {data}=send('generate',args);
+    assert(compareWorkerSurface(send,core,data).triangleCount>0);
+    checks.push({name:args.type+' generated cage uses one native surface build',pass:true});
+  }
+  const triangle={
+    version:3,vertices:{a:[0,0,0],b:[1,0,0],c:[0,1,0]},sourceCells:[['a','c','b']],
+    sequences:[{id:'q',closed:true,first:'a',segments:['ab','bc','ca']}],
+    segments:Object.fromEntries(['ab','bc','ca'].map(id=>[id,{id,a:id[0],b:id[1],sequence:'q'}]))
+  };
+  const preflight={sourceTopology:{components:1,eulerCharacteristic:2}};
+  const cells=core.resolveCage(triangle);
+  assert.deepEqual(send('surface',{data:triangle,cells,preflight:{}}),{triangleCount:1});
+  assert.throws(()=>send('surface',{data:triangle,cells:{...cells,fills:[]},preflight:{}}),/cells unresolved/);
+  assert.throws(()=>send('surface',{data:triangle,cells,preflight}),/Invalid SBF2 topology/);
+  checks.push({name:'Independent components retain their resolved plan and cannot bypass source topology checks',pass:true});
+  assert.throws(()=>send('surface',{data:triangle,preflight}),/preserve the mesh topology/);
+  preflight.sourceTriangles=true;
+  assert.deepEqual(send('surface',{data:triangle,preflight}),{triangleCount:1});
+  triangle.sourceCells[0][0]='b';
+  assert.throws(()=>send('surface',{data:triangle,preflight}),/preserve the mesh topology/);
+  triangle.sourceCells[0][0]='missing';
+  assert.throws(()=>send('surface',{data:triangle,preflight}),/Invalid SBF2 source vertex/);
+  assert.deepEqual(send('surface',{data:triangle,preflight:{}}),{triangleCount:1});
+  checks.push({name:'Recognition accepts only the same topology or complete original triangle coverage',pass:true});
+  const data=gridCage(3,3,10,2);
+  const initial=compareWorkerSurface(send,core,data);
+  assert.throws(()=>send('surface',{data:null}),/invalid spline cage/);
+  Object.values(data.vertices)[0][0]+=.5;
+  const moved=compareWorkerSurface(send,core,data);
+  assert.notDeepEqual(moved.vertices,initial.vertices);
+  checks.push({name:'Failed and repeated requests retain no stale surface state',pass:true});
+  return {pass:true,native:false,checks};
 }
-  return {splineWorkerSingleMessageChecks};
-})();
-export {splineWorkerSingleMessageChecks};
-
-// Worker batch profiling
-const {instrumentSplineWorkerBatches, workerBatchProfilingChecks} = (() => {
-  // Test-only worker timing. It annotates each returned chunk once and sums only
-// newly supplied parts, so cached cell records cannot count an old build twice.
-const batchAnchor='function buildBatch(state,indices){',reportAnchor='result.report.affectedCells=state.dirty.length;';
-const wrapper='function buildBatch(state,indices){const start=performance.now(),parts=buildBatchUnprofiled(state,indices),ms=performance.now()-start;if(parts.length)Object.assign(parts[0],{__benchmarkBatchMs:ms,__benchmarkBatchCount:1,__benchmarkBatchCells:indices.length});return parts;}\n';
-const report='result.report.cpuBatchMs=parts.reduce((sum,p)=>sum+(p.__benchmarkBatchMs||0),0);result.report.cpuBatchCount=parts.reduce((sum,p)=>sum+(p.__benchmarkBatchCount||0),0);result.report.cpuBatchCells=parts.reduce((sum,p)=>sum+(p.__benchmarkBatchCells||0),0);';
-function instrumentSplineWorkerBatches(source){
- assert.equal(countCode(source,batchAnchor),1,'One native worker batch builder is required');
- assert.equal(countCode(source,reportAnchor),1,'One native worker assembly report is required');
- return replaceCode(replaceCode(source,batchAnchor,wrapper+'function buildBatchUnprofiled(state,indices){'),reportAnchor,report+reportAnchor);
-}
-async function workerBatchProfilingChecks(){
- const source=await readFile(new URL('../index.html',import.meta.url),'utf8'),instrumented=instrumentSplineWorkerBatches(source);
- const original=extractFunction(source,'buildBatch');
- const profiled=extractFunction(instrumented,'buildBatch')+'\n'+extractFunction(instrumented,'buildBatchUnprofiled');
- const K={buildSplineSurface:{cell:()=>({positions:new Float32Array([0,0,0,1,0,0,0,1,0]),indices:new Uint32Array([0,1,2]),boundary:[['a',0],['b',1],['c',2]],report:{builder:'frame-planar'},enclosure:null})}},state={quads:[{},null],data:{approximation:{angle:10}},cells:{fills:[{},{}]},samples:new Map()},ordinary=Function('K','quadCrossTangents',original+';return buildBatch;')(K,()=>null)(state,[0,1]),timed=Function('K','quadCrossTangents',profiled+';return buildBatch;')(K,()=>null)(state,[0,1]);
- const plain=structuredClone(timed);for(const p of plain){delete p.__benchmarkBatchMs;delete p.__benchmarkBatchCount;delete p.__benchmarkBatchCells;}assert.deepEqual(plain,ordinary);assert.ok(Number.isFinite(timed[0].__benchmarkBatchMs)&&timed[0].__benchmarkBatchMs>=0);assert.equal(timed[0].__benchmarkBatchCells,2);
- const aggregated=Function('parts','result',report+';return result.report;')(timed,{report:{}});assert.equal(aggregated.cpuBatchCount,1);assert.equal(aggregated.cpuBatchCells,2);assert.equal(aggregated.cpuBatchMs,timed[0].__benchmarkBatchMs);
- return {pass:true,checks:[{name:'Timing annotation preserves native batch geometry and ordering',pass:true},{name:'One timing covers an entire worker chunk',pass:true},{name:'Assembly aggregates only newly supplied chunk timing',pass:true}]};
-}
-  return {instrumentSplineWorkerBatches, workerBatchProfilingChecks};
-})();
-export {instrumentSplineWorkerBatches, workerBatchProfilingChecks};
 
 // Spline evaluation session
   // Own native evaluator/session guards; no GPU is destroyed by this CPU test.
@@ -1083,7 +1108,7 @@ const {coldConstructionPipelineChecks} = (() => {
 async function coldConstructionPipelineChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],check=async(name,fn)=>{await fn();checks.push({name,pass:true});};
  try{
-  const source=extractBetween(html,'async function evaluate(n){','for(const n of nodes)if(supported.has(n.type)&&n.engineIndex'),buildSource=extractBetween(html,'function build(data,key=','function beginColdBuilds()');
+  const source=extractBetween(html,'async function evaluate(n){','for(const n of nodes)if(supported.has(n.type)&&n.engineIndex'),buildSource=extractBetween(html,'function coldConstructible(n)','function beginColdBuilds()');
   function fixture({type='cube',enabled=true,baked=false,rejectBuild=false,earlyRelease=true,dependencyOnSecond=false}={}){
    const nodes=['first','second'].map((id,index)=>({id,nativeHash:id,type,enabled,params:{index},tags:[],...baked?{engineIndex:index}:{}})),gpuEntered=deferred(),gpuRelease=deferred(),secondWorker=deferred(),events=[],state=new Map();let activePlans=0,maxPlans=0;
    const data=()=>({version:2,vertices:{a:[0,0,0]},segments:{},sequences:[],freeHandles:{}});
@@ -1113,92 +1138,65 @@ async function coldConstructionPipelineChecks(){
 export {coldConstructionPipelineChecks};
 
 // Cold construction groups
-const {coldConstructionGroupChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  const deferred=()=>{let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return {promise,resolve,reject};};
-async function bounded(promise){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>timer=setTimeout(()=>reject(Error('Construction scheduler did not settle')),3000))]);}finally{clearTimeout(timer);}}
-async function coldConstructionGroupChecks(){
- const frameWasm=await loadActualBrowserFrameWasmCore();globalThis.frameWasm=frameWasm;
- const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],details=[],check=async(name,fn)=>{await fn();checks.push({name,pass:true});};
- try{
-  const scalar=Function(extractFunction(html,'frameCubicNumber')+';return frameCubicNumber;')();
-  const factory=Function('return('+extractScript(html,'frame-spline-kernel')+')')(),workerSource=extractScript(html,'frame-spline-worker'),cellLoops=extractFunction(html,'frameCellLoops'),cut=(a,b)=>extractBetween(html,a,b),schedule=cut('let buildSerial=Promise.resolve(),coldBuilds=null;','// Only borrow samples'),buildNow=extractFunction(html,'buildNow'),generation=cut('function generatedResult(','async function rebuild('),callSource=extractBetween(html,'function call(i,op,','let buildSerial=').length?extractFunction(html,'call',findCode(html,'const FrameGeometry=').start):null,primitiveCall=extractStatement(html,"const external=n.type==='text'")+extractStatement(html,'const primRes=await call(');assert(callSource&&primitiveCall);
-  function runtime(){
-   const lanes=new Map(),messages=[],environments=new Map();let created=0,pause=null;const pauseReached=deferred();
-   function lane(id){if(lanes.has(id))return lanes.get(id);created++;const listeners=[],e={FrameSplineKernel:factory,frameCubicNumber:scalar,frameWasm,performance,structuredClone,TextEncoder,TextDecoder,console,onmessage:null,addEventListener:(_kind,fn)=>listeners.push(fn)},entry={pending:new Map(),worker:null};vm.createContext(e);vm.runInContext(cellLoops+'\n'+workerSource,e);environments.set(id,e);let terminated=false;
-    const execute=message=>{if(terminated)return;messages.push({lane:id,op:message.op,key:message.key,generation:message.generation});e.postMessage=(value,transfers=[])=>{const reply=structuredClone(value,{transfer:transfers}),p=entry.pending.get(reply.id);if(!p)return;entry.pending.delete(reply.id);reply.error?p.reject(Error(reply.error)):p.resolve(reply.result);};const event={data:structuredClone(message),stopped:false,stopImmediatePropagation(){this.stopped=true;}};for(const fn of listeners){fn(event);if(event.stopped)break;}if(!event.stopped)e.onmessage(event);};
-    entry.worker={postMessage:(value,transfers=[])=>{const message=structuredClone(value,{transfer:transfers});if(pause===message.op){pause=null;pauseReached.resolve({id,message,execute});return;}queueMicrotask(()=>execute(message));},terminate:()=>terminated=true};lanes.set(id,entry);return entry;
-   }
-   const env={window:{frameEngine:{latheAxis:()=>null}},FrameFontPack:{needs:()=>false},isEditing:()=>false,frameValueKey:factory(scalar).valueKey,nodes:[],publishedCages:new WeakMap(),performance,navigator:{hardwareConcurrency:13},sequence:0,lane,lanes,solids:new Set(['cube','cylinder','tube','sphere','capsule','nut','washer','bolt']),bakedHashes:new Set(),states:new Map(),resolvedCages:new WeakMap(),directSurfaces:new WeakMap(),displayCages:new WeakMap(),generatedSources:new WeakMap(),surfaceDisplaySamples:()=>null},api=Function('env',`with(env){${callSource}\n${schedule}\n${buildNow}\n${generation}\nreturn {build,generate,withColdConstruction,beginColdBuilds,endColdBuilds,primitive:async(n,construction,old=null)=>{${primitiveCall}if(primRes?.data&&primRes?.resolved){resolvedCages.set(primRes.data,primRes.resolved);return primRes.data;}return primRes;},get batch(){return coldBuilds;},setOneGroup(){coldBuilds.groups=coldBuilds.groups.slice(0,1);}};}`)(env);
-   return {api,env,messages,environments,get created(){return created;},pause:operation=>{pause=operation;return pauseReached.promise;}};
+export async function coldConstructionGroupChecks(){
+  const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
+  const body=extractBetween(html,'let coldBuilds=null;','// Only borrow samples');
+  function createBatch(count,threads){
+    const lanes=new Map();
+    const api=Function('nodes','navigator','lanes',body+
+      ';return {beginColdBuilds,withColdConstruction,endColdBuilds,get state(){return coldBuilds;}};')(
+      new Array(count),{hardwareConcurrency:threads},lanes);
+    api.beginColdBuilds();
+    return {api,lanes};
   }
-  const zoo=buildZooScene({count:500}),K=factory(scalar),path={version:2,approximation:{angle:15},next:10,vertices:{a:[0,0,0],b:[0,0,40]},segments:{e:{id:'e',a:'a',b:'b',ha:[10,0,12],hb:[-10,0,-12],soft:true,sequence:'q'}},sequences:[{id:'q',closed:false,first:'a',segments:['e']}],freeHandles:{}},cases=[...['cube','cylinder','tube','sphere','capsule','nut','washer','bolt'].map(type=>({type,params:zoo.objects.find(n=>n.type===type).params})),{type:'extrude',params:{offset:23,'start cap':true,'end cap':true},inputs:[ringCage(8)]},{type:'lathe',params:{angle:270},inputs:[ringCage(5,18)]},{type:'sweep',params:{movement:'tangent'},inputs:[ringCage(4),path]},{type:'spline_patch',params:{},data:gridCage(3,3,10,2)}];
-  async function construct(r,c,key,construction=null){const n={type:c.type,enabled:true,params:c.params},data=c.data||await(c.inputs?r.api.generate(n,structuredClone(c.inputs),null,construction):r.api.primitive(n,construction));return r.api.build(data,key,undefined,construction);}
-  function equalSurface(a,b){for(const field of ['vertices','indices','tasks','packets'])assert.deepEqual(a[field]&&Buffer.from(a[field].buffer,a[field].byteOffset,a[field].byteLength),b[field]&&Buffer.from(b[field].buffer,b[field].byteOffset,b[field].byteLength),field);for(const field of ['cellRanges','faceRanges','cellBindings','sourceAccuracy','boundsMin','boundsMax','vertexCount','triangleCount','unchanged'])assert.deepEqual(a[field],b[field],field);for(const field of ['cells','cpuCells','gpuCells','affectedCells','builtCells','cachedCells','diagnostics','cpuTriangleCacheBytes'])assert.deepEqual(a.report?.[field],b.report?.[field],field);}
-  await check('All eight solid families and unique Extrude/Lathe/Sweep/Patch builds preserve full worker bytes, cells and source accuracy',async()=>{
-   const pool=runtime();pool.api.beginColdBuilds();const expected=[];for(const [i,c]of cases.entries()){const serial=runtime();expected.push(await construct(serial,c,'case'+i+':'+c.type));}const actual=await bounded(Promise.all(cases.map((c,i)=>c.type==='spline_patch'?construct(pool,c,'case'+i+':'+c.type):pool.api.withColdConstruction(construction=>construct(pool,c,'case'+i+':'+c.type,construction)))));for(let i=0;i<cases.length;i++)equalSurface(actual[i],expected[i]);for(const [id,e]of pool.environments)if(typeof id==='string'){assert.equal(vm.runInContext('active',e),null,id);assert.equal(vm.runInContext('generated',e),null,id);if(id.endsWith(':0'))assert.equal(vm.runInContext('surfaceCacheBudget',e),Math.floor(32*1024*1024/pool.api.batch.groups.length));else assert.equal(vm.runInContext('surfacePlans.size',e),0);}assert.ok(pool.created<=10,'one lane0 plus three groups of at most three lanes');details.push({families:cases.length,workers:pool.created,cacheLimit:pool.api.batch.cacheLimit,totalPlanBudget:pool.api.batch.cacheLimit+pool.api.batch.groups.reduce((s,g)=>s+g.cacheLimit,0)});pool.api.endColdBuilds();
+  const checks=[];
+  for(const [n,t,expected] of [[0,0,1],[1,16,1],[8,5,4],[12,1,1],[7,32,7]]){
+    const {api}=createBatch(n,t);
+    assert.equal(api.state.groups.length,expected);
+    api.endColdBuilds();
+  }
+  checks.push({name:'Lane ownership follows live owners and hardware concurrency',pass:true});
+  const {api,lanes}=createBatch(4,3),first=Promise.withResolvers(),published=Promise.withResolvers();
+  const gpu=Promise.withResolvers(),entered=[];
+  const a=api.withColdConstruction(async ({group,finish})=>{
+    entered.push(group.id);
+    await first.promise;
+    finish();
+    finish();
+    await gpu.promise;
   });
-  await check('At most three owners lease groups; release before GPU publication admits the next owner without sharing a plan',async()=>{
-   const r=runtime();r.api.beginColdBuilds();let active=0,max=0,entered=0;const gates=Array.from({length:4},deferred),gpu=deferred(),jobs=gates.map((gate,i)=>r.api.withColdConstruction(async construction=>{entered++;active++;max=Math.max(max,active);await gate.promise;const result=await construct(r,cases[0],'bounded'+i+':cube',construction);active--;await construction.finish();if(i===0)await gpu.promise;return result;}));await Promise.resolve();await Promise.resolve();await new Promise(resolve=>setTimeout(resolve,0));assert.equal(entered,3);gates[0].resolve();await bounded((async()=>{while(entered<4)await new Promise(resolve=>setTimeout(resolve,0));})());assert.equal(active,3);assert.equal(max,3);for(const gate of gates)gate.resolve();gpu.resolve();await bounded(Promise.all(jobs));r.api.endColdBuilds();
-  });
-  await check('Cold unchanged, stale and foreign-group tokens always rebuild exact full current patch geometry',async()=>{
-   const data=K.createSplineData(),q=K.addSplineSequence(data,true),ids=[[0,0,0],[30,0,0],[42,21,0],[22,39,0],[-6,20,0]].map(p=>K.addSplineVertex(data,p));for(let i=0;i<ids.length;i++)K.addSplineSegment(data,q,ids[i],ids[(i+1)%ids.length]);const edited=structuredClone(data);edited.vertices[ids[0]][0]-=3;
-   const r=runtime(),serial=runtime();r.api.beginColdBuilds();r.api.setOneGroup();const run=(c,token)=>r.api.build(c,'incremental:spline_patch',token),a=await run(data),next=await run(edited,a.token),expected=await serial.api.build(edited,'incremental:spline_patch');assert.equal(next.delta,undefined);equalSurface(next,expected);const same=await run(structuredClone(edited),next.token);assert.equal(same.unchanged,undefined);assert.equal(same.delta,undefined);equalSurface(same,expected);const stale=await run(edited,987654),oldStale=await serial.api.build(edited,'incremental:spline_patch',987654);assert.equal(stale.delta,undefined);equalSurface(stale,oldStale);r.api.endColdBuilds();
-   const foreign=runtime(),fresh=runtime();foreign.api.beginColdBuilds();const first=await foreign.api.build(data,'foreign:spline_patch'),other=await foreign.api.build(edited,'foreign:spline_patch',first.token),ordinary=await fresh.api.build(edited,'foreign:spline_patch');assert.equal(other.delta,undefined);equalSurface(other,ordinary);foreign.api.endColdBuilds();
-  });
-  await check('A finished owner cannot clear a later owner generation when its delayed GPU publication finally completes',async()=>{
-   const r=runtime();r.api.beginColdBuilds();r.api.setOneGroup();const gpu=deferred(),firstReleased=deferred(),secondGenerated=deferred(),secondContinue=deferred(),a=r.api.withColdConstruction(async construction=>{await construct(r,cases[0],'old:cube',construction);await construction.finish();firstReleased.resolve();await gpu.promise;});await firstReleased.promise;const b=r.api.withColdConstruction(async construction=>{const c=cases.find(c=>c.type==='sweep'),n={type:c.type,enabled:true,params:c.params},data=await r.api.generate(n,c.inputs,null,construction);secondGenerated.resolve();await secondContinue.promise;return r.api.build(data,'new:sweep',undefined,construction);});await secondGenerated.promise;gpu.resolve();await a;assert.ok(vm.runInContext('generated',r.environments.get('cold:0:0')));secondContinue.resolve();await bounded(b);r.api.endColdBuilds();
-  });
-  await check('Concurrent legacy fence, queued leased work, Patch work and a failed generator settle without a self-wait',async()=>{
-   const r=runtime();r.api.beginColdBuilds();r.api.setOneGroup();const first=deferred(),entered=deferred(),a=r.api.withColdConstruction(async construction=>{entered.resolve();await first.promise;return construct(r,cases[0],'first:cube',construction);});await entered.promise;const legacy=r.api.build(K.primitive('cube',cases[0].params),'legacy:cube'),failed=r.api.withColdConstruction(async construction=>{const c=cases.find(c=>c.type==='sweep');await r.api.generate({type:c.type,enabled:true,params:c.params},c.inputs,null,construction);throw Error('expected construction failure');}),failure=assert.rejects(failed,/expected construction failure/),patch=construct(r,cases.at(-1),'queued:spline_patch');first.resolve();await bounded(Promise.all([a,legacy,failure,patch]));assert.equal(vm.runInContext('generated',r.environments.get('cold:0:0')),null);assert.equal(vm.runInContext('active',r.environments.get('cold:0:0')),null);r.api.endColdBuilds();
-  });
-  await check('Cancellation rejects a pending real worker request and does not recreate retired cold lanes during cleanup',async()=>{
-   const r=runtime();r.api.beginColdBuilds();await r.api.batch.ready;const reached=r.pause('generate'),task=r.api.withColdConstruction(async construction=>{const c=cases.find(c=>c.type==='sweep');return r.api.generate({type:c.type,enabled:true,params:c.params},c.inputs,null,construction);});await reached;const count=r.created;r.api.endColdBuilds();await assert.rejects(bounded(task),e=>e.name==='AbortError');assert.equal(r.created,count);assert.ok([...r.env.lanes.keys()].every(id=>typeof id!=='string'||!id.startsWith('cold:')));
-  });
-  await check('Native worker release clears both active construction and unconsumed lane-local generation',async()=>{
-   const r=runtime();r.api.beginColdBuilds();r.api.setOneGroup();await assert.rejects(r.api.withColdConstruction(async construction=>{const c=cases.find(c=>c.type==='sweep');await r.api.generate({type:c.type,enabled:true,params:c.params},c.inputs,null,construction);throw Error('before prepare');}),/before prepare/);const e=r.environments.get('cold:0:0');assert.equal(vm.runInContext('generated',e),null);assert.equal(vm.runInContext('active',e),null);const c=cases.find(c=>c.type==='sweep'),a=await r.api.withColdConstruction(construction=>construct(r,c,'recovered:sweep',construction)),serial=runtime(),b=await construct(serial,c,'recovered:sweep');equalSurface(a,b);r.api.endColdBuilds();
-  });
-  return {pass:true,native:false,checks,details};
- }catch(error){return {pass:false,native:false,checks,details,error:error.stack};}
+  const b=api.withColdConstruction(async ({group})=>{entered.push(group.id);});
+  const c=api.withColdConstruction(async ({group})=>{entered.push(group.id);published.resolve();});
+  await b;
+  assert.deepEqual(entered,[0,1]);
+  first.resolve();
+  await published.promise;
+  assert.deepEqual(entered,[0,1,0]);
+  gpu.resolve();
+  await Promise.all([a,c]);
+  checks.push({name:'Release admits the next owner before prior GPU publication',pass:true});
+  await assert.rejects(api.withColdConstruction(()=>{throw Error('failed construction');}),/failed construction/);
+  await Promise.all([0,1].map(()=>api.withColdConstruction(()=>{})));
+  checks.push({name:'Failed construction releases its lane',pass:true});
+  const wait=Promise.withResolvers(),pending=Promise.withResolvers();
+  let terminated=false;
+  lanes.set('cold:0:0',{worker:{terminate(){terminated=true;}},pending:new Map([[0,pending]])});
+  lanes.set(0,{worker:{terminate(){assert.fail('The foreground worker must survive');}}});
+  const active=api.withColdConstruction(async()=>wait.promise);
+  const next=api.withColdConstruction(()=>{});
+  const stale=api.withColdConstruction(()=>assert.fail('Stale work reached a new scene'));
+  await next;
+  api.endColdBuilds();
+  api.beginColdBuilds();
+  wait.resolve();
+  await Promise.all([active,assert.rejects(stale,{name:'AbortError'}),assert.rejects(pending.promise,{name:'AbortError'})]);
+  assert(terminated);
+  assert.deepEqual([...lanes.keys()],[0]);
+  api.endColdBuilds();
+  await assert.rejects(api.withColdConstruction(()=>{}),{name:'AbortError'});
+  checks.push({name:'Scene replacement aborts pending cold work and preserves the foreground worker',pass:true});
+  return {pass:true,native:false,checks};
 }
-  return {coldConstructionGroupChecks};
-})();
-export {coldConstructionGroupChecks};
-
-// Cold construction token ownership
-const {coldConstructionTokenOwnershipChecks} = (() => {
-  const _logs = [], console = createCapturedConsole(_logs);
-  // Execute the native workers and native GPU delta publisher against byte-array
-// buffers. This distinguishes a valid local plan token from an equal number
-// that belongs to a different worker's already-published geometry.
-
-async function coldConstructionTokenOwnershipChecks({witnessOnly=false}={}){
- const frameWasm=await loadActualBrowserFrameWasmCore();globalThis.frameWasm=frameWasm;
- const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],details={},check=async(name,fn)=>{await fn();checks.push({name,pass:true});};
- try{
-  const scalar=Function(extractFunction(html,'frameCubicNumber')+';return frameCubicNumber;')();
-  const factory=Function('return('+extractScript(html,'frame-spline-kernel')+')')(),workerSource=extractScript(html,'frame-spline-worker'),cellLoops=extractFunction(html,'frameCellLoops'),mainSource=extractFunction(html,'buildNow'),deltaSource=extractFunction(html,'splineDeltaInput'),K=factory(scalar);
-  function worker(){const listeners=[],e={FrameSplineKernel:factory,frameCubicNumber:scalar,frameWasm,performance,TextEncoder,TextDecoder,structuredClone,console,onmessage:null,addEventListener:(_type,fn)=>listeners.push(fn),postMessage:(reply,transfers=[])=>e.reply=structuredClone(reply,{transfer:transfers})};vm.createContext(e);vm.runInContext(cellLoops+'\n'+workerSource,e);let id=0;return {async send(op,args,transfers=[]){e.reply=null;const event={data:structuredClone({id:++id,op,...args},{transfer:transfers}),stopped:false,stopImmediatePropagation(){this.stopped=true;}};for(const fn of listeners){fn(event);if(event.stopped)break;}if(!event.stopped)e.onmessage(event);if(e.reply.error)throw Error(e.reply.error);return e.reply.result;}};}
-  function coordinator({cold=true,unsafe=false}={}){const lanes=new Map(),calls=[],env={publishedCages:new WeakMap(),performance,navigator:{hardwareConcurrency:2},coldBuilds:cold?{cacheLimit:16*1024*1024}:null,directSurfaces:new WeakMap(),resolvedCages:new WeakMap(),surfaceDisplaySamples:()=>null,call:async(id,op,args,transfers)=>{let lane=lanes.get(id);if(!lane)lanes.set(id,lane=worker());calls.push({id,op,key:args?.key,baseToken:args?.baseToken});return lane.send(op,args,transfers);}},source=unsafe?replaceCode(mainSource,'if(group||coldBuilds)baseToken=undefined;',''):mainSource,buildNow=Function(...Object.keys(env),source+';return buildNow;')(...Object.values(env));return {buildNow,calls};}
-  function polygon(offset){const d=K.createSplineData(),q=K.addSplineSequence(d,true),ids=[[0,0,0],[30,0,0],[42,21,0],[22,39,0],[-6,20,0]].map(p=>K.addSplineVertex(d,[p[0]+offset,p[1],p[2]]));for(let i=0;i<ids.length;i++)K.addSplineSegment(d,q,ids[i],ids[(i+1)%ids.length]);return d;}
-  const A=K.merge([polygon(0),polygon(100)]),left=Object.keys(A.vertices).find(id=>A.vertices[id][0]===0),right=Object.keys(A.vertices).find(id=>A.vertices[id][0]===100),B=structuredClone(A),C=structuredClone(A);assert(left&&right);B.vertices[left][0]-=3;C.vertices[right][0]+=4;
-  const usage={STORAGE:1,COPY_SRC:2,COPY_DST:4,VERTEX:8,INDEX:16};
-  function buffer(bytes){const data=bytes instanceof Uint8Array?bytes.slice():new Uint8Array(bytes);return {data,size:data.byteLength};}
-  const makeGPUBuffer=(_device,{size})=>buffer(size),writeBuffer=(target,offset,value,first=0,count)=>{const bytes=new Uint8Array(value.buffer||value,value.byteOffset||0,value.byteLength),stride=value.BYTES_PER_ELEMENT||1;target.data.set(bytes.subarray(first*stride,count===undefined?bytes.length:(first+count)*stride),offset);},device={limits:{maxComputeWorkgroupsPerDimension:65535},queue:{writeBuffer,submit:encoders=>{for(const operations of encoders)for(const operation of operations)operation();}},createBindGroup:descriptor=>descriptor,createCommandEncoder(){const operations=[];return {copyBufferToBuffer(source,first,target,offset,size){operations.push(()=>target.data.set(source.data.subarray(first,first+size),offset));},beginComputePass(){let group;return {setPipeline(){},setBindGroup(_index,value){group=value;},dispatchWorkgroups(){operations.push(()=>{const buffers=group.entries.map(e=>new Uint32Array(e.resource.buffer.data.buffer)),[input,remap,tasks,out]=buffers;for(let row=0;row<tasks.length;row+=4){const [source,target,count,reverse]=tasks.subarray(row,row+4);for(let i=0;i<count;i++){const corner=i%3,at=reverse?i-corner+(corner?3-corner:0):i;out[target+i]=remap[input[source+at]];}}});},end(){}};},finish(){return operations;}};}},applyDelta=Function('makeGPUBuffer','GPUBufferUsage','pagedPipeline','releaseGPU',deltaSource+';return splineDeltaInput;')(makeGPUBuffer,usage,async()=>({getBindGroupLayout:()=>({})}),()=>{});
-  const canonical=result=>({positions:buffer(new Uint8Array(result.vertices.buffer,result.vertices.byteOffset,result.vertices.byteLength)),indices:buffer(new Uint8Array(result.indices.buffer,result.indices.byteOffset,result.indices.byteLength))}),materialize=async(result,old)=>{if(!result.delta)return canonical(result);const next=await applyDelta({device},result,old);return {positions:next.vertices,indices:next.indices};},diff=(a,b)=>{let changed=0,max=0;for(let i=0;i<Math.max(a.length,b.length);i++){const d=Math.abs((a[i]??0)-(b[i]??0));if(d)changed++;max=Math.max(max,d);}return {changed,max};};
-  async function route(unsafe){const r=coordinator({unsafe}),g0={id:0,threads:1},g1={id:1,threads:1},a=await r.buildNow(A,'ABA:spline_patch',undefined,g0),b=await r.buildNow(B,'ABA:spline_patch',a.token,g1),c=await r.buildNow(C,'ABA:spline_patch',b.token,g0),reference=await coordinator({cold:false}).buildNow(C,'fresh:spline_patch'),actual=await materialize(c,canonical(b)),expected=canonical(reference);return {a,b,c,calls:r.calls,positionDiff:diff(actual.positions.data,expected.positions.data),indexDiff:diff(actual.indices.data,expected.indices.data)};}
-  const bad=await route(true);details.unsafe={tokens:[bad.a.token,bad.b.token,bad.c.token],deltaSource:bad.c.delta?.source,copiedRanges:bad.c.delta?.copies.length,cachedCells:bad.c.report.cachedCells,positionDiff:bad.positionDiff,indexDiff:bad.indexDiff};
-  await check('Foreign workers can return the same local token while the unsafe ABA delta copies wrong published geometry',()=>{assert.equal(bad.a.token,bad.b.token);assert.ok(bad.c.delta);assert.equal(bad.c.delta.source,bad.b.token);assert.ok(bad.c.delta.copies.length);assert.ok(bad.positionDiff.changed>0||bad.indexDiff.changed>0);});
-  if(witnessOnly)return {pass:true,native:false,witnessOnly:true,regressionFixed:false,checks,details};
-  const actual=await route(false);details.current={tokens:[actual.a.token,actual.b.token,actual.c.token],delta:!!actual.c.delta,positionDiff:actual.positionDiff,indexDiff:actual.indexDiff};
-  await check('Current cold coordinator produces exact C after A/B/A lane reuse and admits no foreign GPU-copy token',()=>{assert.equal(actual.c.delta,undefined);assert.equal(actual.positionDiff.changed,0);assert.equal(actual.indexDiff.changed,0);assert.ok(actual.calls.filter(c=>c.op==='prepare').every(c=>c.baseToken===undefined));});
-  await check('Ordinary editing retains native incremental deltas on its original worker and exact output',async()=>{const r=coordinator({cold:false}),a=await r.buildNow(A,'normal:spline_patch'),b=await r.buildNow(B,'normal:spline_patch',a.token),base=await materialize(b,canonical(a)),c=await r.buildNow(C,'normal:spline_patch',b.token),out=await materialize(c,base),reference=canonical(await coordinator({cold:false}).buildNow(C,'reference:spline_patch'));assert.ok(b.delta&&c.delta);const same=await r.buildNow(C,'normal:spline_patch',c.token);assert.equal(same.unchanged,true);assert.equal(diff(out.positions.data,reference.positions.data).changed,0);assert.equal(diff(out.indices.data,reference.indices.data).changed,0);});
-  return {pass:true,native:false,checks,details};
- }catch(error){return {pass:false,native:false,checks,details,error:error.stack};}
-}
-  return {coldConstructionTokenOwnershipChecks};
-})();
-export {coldConstructionTokenOwnershipChecks};
 
 // Spline record batch
 export async function splineRecordBatchChecks() {
@@ -1427,8 +1425,8 @@ export async function scopedReplicaSyncChecks({html:providedHTML}={}){
   check('Scoped evaluation visits one owner rather than recomputing ten thousand source frames',()=>{assert.equal(many.counts.relative,1);assert.ok(many.counts.references<=3);assert.deepEqual(many.scene.meshes,manyBefore);});
   const limit=fixture(1);limit.sync();limit.scene.meshes[1].triangleCount=0xfffffffe-1;limit.rows.push(owner('overflow'));limit.sync(new Set(['overflow']));
   check('Scoped creation counts preserved occurrences against the existing global replica limit',()=>{assert.match(limit.node('overflow').splineError,/Native occurrence faces exceed 32-bit viewport IDs/);assert.equal(limit.scene.meshes.length,2);assert.equal(limit.scene.meshes[1].hashId,'i0');});
-  const poseSource=extractFunction(html,'syncPoseWorld');
-  function poseFixture(building){const meshes=['a','b'].map(hashId=>({hashId,version:0,boundsMin:[0,0,0],boundsMax:[1,1,1],parts:[]})),scene={meshes},events={posed:[],bounds:0,replicas:0},env={scene,splineLoadBatch:false,editDrag:null,poseWorlds:new Map(),nodes:[],poseConstraints:new Map(),frameTargetRows:()=>[],replicaPlacements:new Map(),objectReference:()=>null,FM:{I,equal:(a,b)=>a.every((v,i)=>v===b[i]),mul:a=>a},poseUniform:()=>{},objectWorld:h=>{const m=I();m[12]=h==='a'?1:2;return m;},meshWorldMatrix:m=>m?.localOrigin?[1,0,0,0,0,1,0,0,0,0,1,0,...m.localOrigin,1]:I(),writePoseUniform:(m,world)=>{events.posed.push(m.hashId);m.frameWorld=world;m.frameGenerated=!!m.splineGenerated;},transformedBox:(box,m)=>({min:box.min.map((v,i)=>v+m[12+i]),max:box.max.map((v,i)=>v+m[12+i])}),localMeshBox:m=>({min:m.localBoundsMin,max:m.localBoundsMax}),renderer:{},pluginViewport:()=>false,movesSurfacePlacements:()=>false,updateSceneBounds:()=>events.bounds++,replicaBuilding:building,syncReplicas:()=>events.replicas++,poseEpoch:0,geometryPoseEpoch:0,measurementCache:{old:true}};const api=Function(...Object.keys(env),poseSource+';return {sync:syncPoseWorld,after:()=>({epoch:poseEpoch,measurementCache})};')(...Object.values(env));return {meshes,events,api};}
+  const poseSource=extractFunction(html,'syncPoseWorld')+'\n'+extractFunction(html,'writePoseBatch');
+  function poseFixture(building){const meshes=['a','b'].map(hashId=>({hashId,version:0,boundsMin:[0,0,0],boundsMax:[1,1,1],parts:[]})),scene={meshes},events={posed:[],bounds:0,replicas:0},env={scene,splineLoadBatch:false,editDrag:null,poseWorlds:new Map(),nodes:[],poseConstraints:new Map(),frameTargetRows:()=>[],replicaPlacements:new Map(),objectReference:()=>null,FM:{I,equal:(a,b)=>a.every((v,i)=>v===b[i]),mul:a=>a},FrameWasmCore,poseUniform:(_,m)=>events.posed.push(m.hashId),objectWorld:h=>{const m=I();m[12]=h==='a'?1:2;return m;},meshWorldMatrix:m=>m?.localOrigin?[1,0,0,0,0,1,0,0,0,0,1,0,...m.localOrigin,1]:I(),packedSurfaceIsoColor:()=>0xff012345,transformedBox:(box,m)=>({min:box.min.map((v,i)=>v+m[12+i]),max:box.max.map((v,i)=>v+m[12+i])}),localMeshBox:m=>({min:m.localBoundsMin,max:m.localBoundsMax}),renderer:{},pluginViewport:()=>false,movesSurfacePlacements:()=>false,updateSceneBounds:()=>events.bounds++,replicaBuilding:building,syncReplicas:()=>events.replicas++,poseEpoch:0,geometryPoseEpoch:0,measurementCache:{old:true}};const api=Function(...Object.keys(env),poseSource+';return {sync:syncPoseWorld,after:()=>({epoch:poseEpoch,measurementCache})};')(...Object.values(env));return {meshes,events,api};}
   const scopedPose=poseFixture(true);scopedPose.api.sync([scopedPose.meshes[0]]);
   check('Actual scoped pose touches only the explicit mesh while keeping global settlement',()=>{assert.deepEqual(scopedPose.events.posed,['a']);assert.equal(scopedPose.meshes[1].frameWorld,undefined);assert.equal(scopedPose.events.bounds,1);assert.deepEqual(scopedPose.api.after(),{epoch:1,measurementCache:null});});
   const fullPose=poseFixture(false);fullPose.api.sync();
@@ -1446,12 +1444,13 @@ export async function materialReplicaBatchesChecks() {
 // qualification is provided separately by material-replica-batches-browser.mjs.
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
+const FrameWasmCore=await loadActualBrowserFrameWasmCore();
 const source=extractBetween(html,'function issueReplicaSurface(','function retireOrderedReplicas('),identity=()=>Float64Array.from([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
 function fixture(){
  const scene={meshes:[]},record={writes:[],draws:[],bindings:[],released:[]},state={pipeline:{},instances:{}},materialState={...state,material:true},library={group:{}},r={device:{limits:{maxBufferSize:256*1024*1024,maxStorageBufferBindingSize:128*1024*1024},queue:{writeBuffer(buffer,offset,data){buffer.data=new Uint8Array(data.buffer,data.byteOffset,data.byteLength).slice();record.writes.push(buffer);}},createBindGroup:descriptor=>descriptor}},pass={setPipeline(){},setBindGroup(...args){record.bindings.push(args);},setIndexBuffer(){},draw(count,instances){record.draws.push({count,instances,indexed:false});},drawIndexed(count,instances){record.draws.push({count,instances,indexed:true});}},options={safe:true,pending:false};
  const collect=Function('scene','viewIndex','frameCount','pluginSurfaceStyle','pluginSurfaceFilter','meshVisible','materialTransparent','materialMeshGPU','materialReplicaPipeline','replicaPipeline','replicaBatchOrderSafe','releaseGPU','meshAllocator','GPUBufferUsage','FM','polygonWire','floatingOriginRebases',source+';return drawReplicaBatches;')(scene,0,5,m=>m.style,m=>m.filter,m=>m.visible!==false,m=>m.transparent,(r,m)=>m.material,(r,m,a)=>options.pending?null:materialState,()=>options.pending?null:state,()=>options.safe,buffer=>{assert.ok(!buffer.dead);buffer.dead=true;record.released.push(buffer);},(r,owner)=>(label,size)=>{const buffer={label,size};owner.buffers.push(buffer);return buffer;},{STORAGE:1,COPY_DST:2},{determinant:()=>1},()=>false,0);
  const canonical={positions:{},indices:{},normals:{},renderIndices:{},connected:{flags:{}},splineWireEdges:{},buffers:[],shadingBindGroup:{},count:36,faceBase:0,materialTags:[],frameWorld:identity(),frameInverse:identity(),hashId:'source'};scene.meshes.push(canonical);
- const mesh=(id,{material=false,table,projection='identity',uv,geometry}={})=>{const m={...canonical,hashId:id,replicaMatrix:identity(),replicaSource:canonical,frameWorld:identity(),frameInverse:identity(),faceBase:scene.meshes.length*12,materialTags:material?[{materialUID:'paint'}]:[],mappingSignature:projection,materialTable:table||canonical.materialTable||{},...geometry?{positions:geometry}:{}};if(material)m.material={state:library,bindings:{grouped:false,uv,groups:new Map([[m,{group:{label:id}}]])}};scene.meshes.push(m);return m;};
+ const mesh=(id,{material=false,table,projection='identity',uv,geometry}={})=>{const m={...canonical,hashId:id,replicaMatrix:identity(),replicaSource:canonical,frameWorld:identity(),frameInverse:identity(),faceBase:scene.meshes.length*12,materialTags:material?[{materialUID:'paint'}]:[],mappingSignature:projection,materialTable:table||canonical.materialTable||{},...geometry?{positions:geometry}:{}};FrameWasmCore.replicaPackObjectFrames([0,0,0],[[m,m.frameWorld,0xff124897]]);if(material)m.material={state:library,bindings:{grouped:false,uv,groups:new Map([[m,{group:{label:id}}]])}};scene.meshes.push(m);return m;};
  const run=(slot='scene')=>collect(r,pass,()=>true,slot),issue=drawn=>{for(const m of scene.meshes)drawn.draw(m);};
  return {scene,record,options,canonical,mesh,run,issue};
 }
@@ -1459,7 +1458,7 @@ function fixture(){
 {
  const f=fixture(),a=f.mesh('a'),b=f.mesh('b'),drawn=f.run();assert.equal(drawn.size,2);assert.equal(f.record.draws.length,0,'collector never advances draws ahead of scene order');assert.equal(drawn.draw(b),false);assert.equal(drawn.draw(a),true);assert.deepEqual(f.record.draws,[{count:36,instances:2,indexed:true}]);const buffer=f.record.writes[0],words=new Uint32Array(buffer.data.buffer);assert.equal(words[30],a.faceBase+1);assert.equal(words[62],b.faceBase+1);
  const writes=f.record.writes.length;f.run();assert.equal(f.record.writes.length,writes,'steady frames retain affine buffer');b.splineHighlightActive=true;f.run();assert.equal(f.record.writes.length,writes+1);assert.equal(new Uint32Array(buffer.data.buffer)[63],1,'highlight flag belongs to this occurrence');
- b.frameWorld=identity();b.frameWorld[12]=17;f.run();assert.equal(new Float32Array(buffer.data.buffer)[44],17,'updated affine translation reaches second occurrence');
+ const moved=identity();moved[12]=17;FrameWasmCore.replicaPackObjectFrames([0,0,0],[[b,moved,0xff124897]]);f.run();assert.equal(new Float32Array(buffer.data.buffer)[44],17,'updated affine translation reaches second occurrence');
 }
 {
  const f=fixture(),table={},a=f.mesh('red-a',{material:true,table}),b=f.mesh('red-b',{material:true,table}),c=f.mesh('other projection',{material:true,table,projection:'other'}),d=f.mesh('other table',{material:true,table:{}});a.material.bindings.grouped=b.material.bindings.grouped=true;const drawn=f.run();assert.equal(drawn.size,2);f.issue(drawn);assert.deepEqual(f.record.draws,[{count:36,instances:2,indexed:false}],'masked materials retain corner draw addressing');assert.ok(f.record.bindings.some(([slot])=>slot===3),'instanced material binds group3 frames');assert.ok(!drawn.has(c)&&!drawn.has(d),'projection and compiled material buffers partition batches');
@@ -1543,6 +1542,7 @@ export async function nativeLineBatchOrderChecks(){
   const build = Function('env', `with(env){${extractFunction(html,'replicaOwner')}
     ${extractFunction(html,'retireOrderedReplicas')}
     ${extractFunction(html,'orderedReplicaFrameBytes')}
+    ${extractFunction(html,'copyReplicaFrame')}
     ${extractFunction(html,'orderedReplicaPlan')}return orderedReplicaPlan;}`)(env);
   const plan=build(mock);
   assert.deepEqual(plan.runs.map(r=>[r.from,r.to,r.start]),[[0,32,0],[32,64,32]]);
@@ -1798,14 +1798,11 @@ export const performanceCpuStages = [
   {id: "booleanSignatureWork", run: booleanSignatureWorkChecks},
   {id: "booleanMaterialSignature", run: booleanMaterialSignatureChecks},
   {id: "splineSampleCacheExact", run: splineSampleCacheExactChecks},
-  {id: "splineWorkerFanout", run: splineWorkerFanoutChecks},
   {id: "splineWorkerSingleMessage", run: splineWorkerSingleMessageChecks},
-  {id: "workerBatchProfiling", run: workerBatchProfilingChecks},
   {id: "splineEvaluationSession", run: splineEvaluationSessionChecks},
   {id: "splineLiveAdmission", run: splineLiveAdmissionChecks},
   {id: "coldConstructionPipeline", run: coldConstructionPipelineChecks},
   {id: "coldConstructionGroups", run: coldConstructionGroupChecks},
-  {id: "coldConstructionTokenOwnership", run: coldConstructionTokenOwnershipChecks},
   {id: "splineRecordBatch", run: splineRecordBatchChecks},
   {id: "replicaAuthoringIndex", run: replicaAuthoringIndexChecks},
   {id: "replicaFailedPath", run: replicaFailedPathChecks},

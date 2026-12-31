@@ -8,7 +8,7 @@ import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {textureHistoryFixture} from './materials-uv-cpu.mjs';
-import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
+import {loadActualBrowserFrameWasmCore,freshBrowserCore} from './wasm-browser-core.mjs';
 import {printSuiteResult} from './test-policy.mjs';
 import {
   extractBetween,
@@ -643,7 +643,7 @@ function affineChecks() {
       FM.mul(world(parent(hash)), locals.get(hash)) : locals.get(hash)) || FM.I();
     const context = load(fmSource + line('    function objectLocal(') + line('    function transformParent(') +
       take('    function objectRelativeFrame(', '    function splineInFrame(') +
-      take('    function splineOccurrenceFrame(', '    function instanceCreationFrame('), {
+      take('    function splineOccurrenceInFrame(', '    function instanceCreationFrame('), {
       nativeValue, poseObjects: () => objects, poseRecordCache: {}, poseConstraints: constraints,
       frameNodeByHash: hash => ({type: types.get(hash)}),
       objectWorld: hash => { calls.push(hash); return world(hash); },
@@ -655,7 +655,7 @@ function affineChecks() {
       return hash;
     };
     return {locals, parents, types, pivots, refs, overrides, constraints, calls, add, world, context,
-      relative: run(context, 'objectRelativeFrame'), occurrence: run(context, 'splineOccurrenceFrame'),
+      relative: run(context, 'objectRelativeFrame'), occurrence: run(context, 'objectRelativeFrame'),
       occurrencePivot: run(context, 'splineOccurrencePivot')};
   }
   check('Relative frames match full affine world mapping on both sides of the LCA', () => {
@@ -912,12 +912,13 @@ function historyChecks() {
   const budget = vm.runInNewContext(budgetExpression, {frameHistoryBudget: desktop});
   const no = () => {};
   const retireMetadata = line('    const morphStates=') + line('function releaseMorphState(') + line('    function releaseMetadataAction(');
-  function uiFixture() {
+  async function uiFixture() {
+    const frameWasm = await freshBrowserCore();
     // The existing fixture executes the actual binary HASH codec, snapshot,
     // checkpoint, restore and session-driven lease helpers; only DOM/native transports are inert.
     const e = textureHistoryFixture(html);
-    const sess = frameWasm.editorSessionCreate();
-    frameWasm.editorSessionHistory(sess, 0, {
+    const sess = frameWasm.editorSession();
+    frameWasm.editorSessionHistory(sess,0, {
       totalLimit: desktop.bytes, uiLimit: desktop.uiBytes, uiSlot: desktop.uiSlot,
       hysteresisDenom: 0, exactHostLeaseBytes: true
     });
@@ -979,9 +980,9 @@ function historyChecks() {
     assert.deepEqual({...historyBudget(2, 4096 * MiB)}, {bytes: 256 * MiB, uiBytes: 64 * MiB, uiSlot: 192});
     assert.deepEqual({...historyBudget(8, 768 * MiB)}, {bytes: 256 * MiB, uiBytes: 64 * MiB, uiSlot: 192});
   });
-  check('History constants follow the budget overall, for UI snapshots and metadata actions', () => {
+  check('History constants follow the budget overall, for UI snapshots and metadata actions', async () => {
     assert.equal(budget, desktop.bytes);
-    const e = uiFixture();
+    const e = await uiFixture();
     const pushUi = byteLength => {
       const sz = byteLength + desktop.uiSlot;
       const id = e.frameSessionHistory(3, {kind: 1, approxBytes: sz, uiBytes: sz, flags: 2, label: 'UI'}).leaseId;
@@ -1005,8 +1006,8 @@ function historyChecks() {
     assert.equal(e.frameSessionHistory(2).undoDepth, 1503);
     assert.ok(e.undoBytes > 1501 * 256);
   });
-  check('Deep metadata charges nested rows and each shared buffer exactly once', () => {
-    const e = uiFixture();
+  check('Deep metadata charges nested rows and each shared buffer exactly once', async () => {
+    const e = await uiFixture();
     let payload = run(e, '(() => {const data=new Uint8Array(30000); return {a:data,b:data.subarray(2),c:new Map([[data,new Set([data])]])};})()');
     const data = payload.a;
     const action = {before: payload};
@@ -1021,8 +1022,8 @@ function historyChecks() {
     e.releaseMetadataAction(action);
     assert.equal(e.undoBytes, 0);
   });
-  check('UI trimming counts Redo snapshots, plugin leases and pending GPU reservations', () => {
-    const e = uiFixture(), s = budget / (256 * MiB);
+  check('UI trimming counts Redo snapshots, plugin leases and pending GPU reservations', async () => {
+    const e = await uiFixture(), s = budget / (256 * MiB);
     e.undoBytes = 200 * s * MiB;
     e.undoReservedBytes = 16 * s * MiB;
     e.FramePluginRecords.bytes = () => 8 * s * MiB;
@@ -1053,8 +1054,8 @@ function historyChecks() {
     assert.equal(e.undoReservedBytes + e.window.frameUIUndoBytes(), budget);
     assert.ok(a > 0);
   });
-  check('UI byte pressure retires a whole mixed entry and keeps newer steps', () => {
-    const e = uiFixture();
+  check('UI byte pressure retires a whole mixed entry and keeps newer steps', async () => {
+    const e = await uiFixture();
     e.frameSessionHistory(17, {calls: 4, extraReserve: 0});
     const a = e.frameSessionHistory(3, {kind: 1, approxBytes: desktop.uiBytes, uiBytes: desktop.uiBytes, flags: 2, label: 'UI'}).leaseId;
     const b = e.frameSessionHistory(3, {kind: 3, approxBytes: 32, uiBytes: 0, flags: 2, label: 'Position'}).leaseId;
@@ -1085,8 +1086,8 @@ function historyChecks() {
     assert.equal(e.undoBytes, 8);
     assert.equal(e.window.frameUIUndoBytes(), desktop.uiSlot + 1);
   });
-  check('Redo eviction releases both metadata and archived geometry charges exactly once', () => {
-    const e = uiFixture();
+  check('Redo eviction releases both metadata and archived geometry charges exactly once', async () => {
+    const e = await uiFixture();
     const firstSz = desktop.uiSlot + 1;
     const first = e.frameSessionHistory(3, {kind: 1, approxBytes: firstSz, uiBytes: firstSz, flags: 2, label: 'UI'}).leaseId;
     e.frameHostLeases.set(first, {id: first, kind: 1, uiSnapshot: {byteLength: 1}, bytes: firstSz, uiBytes: firstSz});
@@ -1112,8 +1113,8 @@ function historyChecks() {
     assert.equal(action.metadataBytes, 0);
     assert.equal(e.undoBytes, 0);
   });
-  check('UI reservation evicts old geometry first and releases the retired RAM reference', () => {
-    const s = budget / (256 * MiB), e = uiFixture(), old = {bytes: 32 * s * MiB, ram: [{}]};
+  check('UI reservation evicts old geometry first and releases the retired RAM reference', async () => {
+    const s = budget / (256 * MiB), e = await uiFixture(), old = {bytes: 32 * s * MiB, ram: [{}]};
     const oldId = e.frameSessionHistory(3, {kind: 5, approxBytes: 32 * s * MiB, uiBytes: 0, flags: 2, label: 'Geometry'}).leaseId;
     e.frameHostLeases.set(oldId, {id: oldId, kind: 5, geometry: old, bytes: 32 * s * MiB, uiBytes: 0});
     e.undoBytes = 240 * s * MiB;
@@ -1124,8 +1125,8 @@ function historyChecks() {
     assert.equal(e.frameHostLeases.has(oldId), false);
     assert.equal(old.discarded, true);
   });
-  check('Native metadata retirement releases archives and only detached held meshes', () => {
-    const e = uiFixture(), live = {hashId:'A'}, detached = {hashId:'B'}, replaced = {hashId:'A'};
+  check('Native metadata retirement releases archives and only detached held meshes', async () => {
+    const e = await uiFixture(), live = {hashId:'A'}, detached = {hashId:'B'}, replaced = {hashId:'A'};
     e.scene.meshes = [live]; e.undoBytes = 48;
     const states = run(e, 'morphStates'), released = [];
     e.releaseGPU = item => released.push(item);
@@ -1140,8 +1141,8 @@ function historyChecks() {
     assert.deepEqual(released, ['B']);
     assert.equal(e.undoBytes, 0, 'Idempotent retirement does not underflow accounting');
   });
-  bug('W3C-H3', 'RAM admission must charge retained affine TransformBatch history payloads', () => {
-    const e = uiFixture(), owner = e.object(1, 0);
+  bug('W3C-H3', 'RAM admission must charge retained affine TransformBatch history payloads', async () => {
+    const e = await uiFixture(), owner = e.object(1, 0);
     run(e, take('    const FM=', '\n    const CAMERA_RELATIVE_WGSL=') +
       line('    function snapshotFrames(') + line('    function commitFrames('));
     const FM = run(e, 'FM');
@@ -1163,8 +1164,8 @@ function historyChecks() {
     assert.ok(e.frameSessionHistory(2).historyBytes >= typedBytes && e.undoBytes >= typedBytes,
       'W3C-H3: retained affine metadata consumes RAM in SceneStore');
   });
-  check('A UI edit clears both Redo branches and releases their retained geometry', () => {
-    const e = uiFixture(); e.object(1, 0).name = 'before';
+  check('A UI edit clears both Redo branches and releases their retained geometry', async () => {
+    const e = await uiFixture(); e.object(1, 0).name = 'before';
     e.commit(() => { e.nodes[0].name = 'one'; });
     const record = {bytes: 24, ram: [{}]};
     const gId = e.frameSessionHistory(3, {kind: 5, approxBytes: 24, uiBytes: 0, flags: 2, label: 'Geometry'}).leaseId;
@@ -1183,7 +1184,7 @@ function historyChecks() {
     assert.equal(record.discarded, true);
   });
   check('A no-op UI checkpoint preserves both Redo branches and sequence counters', async () => {
-    const e = uiFixture(); e.object(1, 0).name = 'before';
+    const e = await uiFixture(); e.object(1, 0).name = 'before';
     e.commit(() => { e.nodes[0].name = 'one'; });
     await e.frameUndoUI(true);
     const oldRedo = e.uiIds(0)[0];
@@ -1193,8 +1194,8 @@ function historyChecks() {
     assert.deepEqual(e.uiIds(0), [oldRedo]);
     assert.equal(e.frameSessionHistory(2).lastSerial, sequence);
   });
-  check('Navigation-only native frames do not create a UI checkpoint', () => {
-    const e = uiFixture(); const camera = e.object(1, 0, 'render');
+  check('Navigation-only native frames do not create a UI checkpoint', async () => {
+    const e = await uiFixture(); const camera = e.object(1, 0, 'render');
     e.frames = [{hash: camera.nativeHash, navigation: 1, matrix: [1, 2, 3]}];
     const before = e.snapshot();
     e.frames[0].matrix = [7, 8, 9]; e.frames[0].navigation++;
@@ -1202,7 +1203,7 @@ function historyChecks() {
     assert.equal(e.undoDepth(), 0);
   });
   check('Unrelated UI Undo/Redo preserves the live playhead and evaluates at that frame', async () => {
-    const e = uiFixture(); e.object(1, 0).name = 'before';
+    const e = await uiFixture(); e.object(1, 0).name = 'before';
     e.timelineFrame = 12;
     e.commit(() => { e.nodes[0].name = 'after'; });
     e.timelineFrame = 87;
@@ -1214,7 +1215,7 @@ function historyChecks() {
     assert.deepEqual(e.evaluations, [87, 91]);
   });
   check('An authored timeline edit restores frame/total while unrelated edits do not', async () => {
-    const e = uiFixture(); e.object(1, 0);
+    const e = await uiFixture(); e.object(1, 0);
     e.timelineFrame = 15; e.timelineTotal = 120;
     e.commit(() => { e.timelineFrame = 70; e.timelineTotal = 80; });
     const saved = e.FrameHash.openSnapshot(e.frameHostLeases.get(e.uiIds(1)[0]).uiSnapshot);
@@ -1226,7 +1227,7 @@ function historyChecks() {
     assert.equal(e.timelineFrame, 79); assert.equal(e.timelineTotal, 80);
   });
   check('Unrelated UI history preserves camera navigation through Undo and Redo', async () => {
-    const e = uiFixture(), camera = e.object(1, 0, 'render'), mesh = e.object(2, 0);
+    const e = await uiFixture(), camera = e.object(1, 0, 'render'), mesh = e.object(2, 0);
     camera.name = 'Camera'; mesh.name = 'before';
     e.frames = [{hash: camera.nativeHash, matrix: [1, 0, 0, 1], navigation: 0}];
     e.commit(() => { mesh.name = 'after'; });
@@ -1238,7 +1239,7 @@ function historyChecks() {
     assert.deepEqual(e.frames[0].matrix, [7, 8, 9, 1]);
   });
   check('Authored camera transform history restores the camera instead of preserving it', async () => {
-    const e = uiFixture(), camera = e.object(1, 0, 'render');
+    const e = await uiFixture(), camera = e.object(1, 0, 'render');
     e.frames = [{hash: camera.nativeHash, matrix: [1, 2, 3], navigation: 0}];
     e.commit(() => { camera.name = 'authored'; e.frames[0].matrix = [9, 8, 7]; });
     await e.frameUndoUI(true);
@@ -1247,7 +1248,7 @@ function historyChecks() {
     assert.deepEqual(e.frames[0].matrix, [9, 8, 7]);
   });
   check('History validates author data before moving either UI stack', async () => {
-    const e = uiFixture(); e.object(1, 0).name = 'before';
+    const e = await uiFixture(); e.object(1, 0).name = 'before';
     e.commit(() => { e.nodes[0].name = 'after'; });
     const id = e.uiIds(1)[0], target = e.frameHostLeases.get(id).uiSnapshot;
     e.FrameAuthorData.preflightHistory = () => { throw Error('reservation preflight'); };
@@ -1258,7 +1259,7 @@ function historyChecks() {
     assert.equal(e.nodes[0].name, 'after');
   });
   check('UI restore returns component identity, pivot and mode through the native boundary', async () => {
-    const e = uiFixture(), owner = e.object(1, 0), calls = [];
+    const e = await uiFixture(), owner = e.object(1, 0), calls = [];
     e.window.frameEngine.restoreComponents = value => calls.push(plain(value));
     const before = e.FrameHash.openSnapshot(e.snapshot());
     before.nativeComponents = {mode: 'vertex', area: 'viewport', pivot: [1, 2, 3],
@@ -1271,10 +1272,11 @@ function historyChecks() {
     assert.equal(e.frameUITransaction, 0);
   });
 
-  function memoryFixture() {
+  async function memoryFixture() {
+    const frameWasm = await freshBrowserCore();
     const released = [], stats = {copies: 0, submits: 0, restored: 0, draws: 0};
-    const sess = frameWasm.editorSessionCreate();
-    frameWasm.editorSessionHistory(sess, 0, {
+    const sess = frameWasm.editorSession();
+    frameWasm.editorSessionHistory(sess,0, {
       totalLimit: budget, uiLimit: desktop.uiBytes, uiSlot: desktop.uiSlot,
       hysteresisDenom: 0, exactHostLeaseBytes: true
     });
@@ -1290,7 +1292,7 @@ function historyChecks() {
     };
     const gpu = {device};
     let e;
-    const globals = {RAM_UNDO_LIMIT: budget, frameHistoryBudget: desktop,
+    const globals = {frameWasm, FrameWasmCore:frameWasm, RAM_UNDO_LIMIT: budget, frameHistoryBudget: desktop,
       window: {frameUIUndoBytes: () => 0}, renderer: gpu, scene: {meshes: []},
       frameHostLeases: leases, frameBatchContext: null, stagedGpuRecord: null, activeGpuLeaseId: 0,
       undoBytes: 0, undoReservedBytes: 0, activity: 0, archiveTask: null, capturingRedo: false,
@@ -1326,7 +1328,7 @@ function historyChecks() {
     return e;
   }
   check('Oversized geometry snapshots remain GPU-owned without allocating RAM', async () => {
-    const e = memoryFixture(), record = e.record();
+    const e = await memoryFixture(), record = e.record();
     record.bytes = budget + 1; e.installGpuLease(record);
     assert.equal(await e.archiveUndo(false), false);
     assert.equal(e.activeGpuRecord(), record); assert.equal(record.ramBlocked, true);
@@ -1334,7 +1336,7 @@ function historyChecks() {
     assert.equal(e.stats.copies, 0); assert.equal(e.released.length, 0);
   });
   check('Geometry offload reserves bytes before awaiting readback and publishes exact bytes', async () => {
-    const e = memoryFixture(), record = e.record(16);
+    const e = await memoryFixture(), record = e.record(16);
     record.buffers[0].buffer.bytes.set(Array.from({length: 16}, (_, i) => i * 7));
     const expected = [...record.buffers[0].buffer.bytes];
     let resume;
@@ -1354,7 +1356,7 @@ function historyChecks() {
     assert.equal(record.buffers[0].buffer, null); assert.equal(e.released.length, 1);
   });
   check('Interrupted geometry offload retains its reservation and cancellation releases it once', async () => {
-    const e = memoryFixture(), record = e.record(16); let idleCalls = 0;
+    const e = await memoryFixture(), record = e.record(16); let idleCalls = 0;
     e.isIdle = () => ++idleCalls === 1;
     e.installGpuLease(record);
     assert.equal(await e.archiveUndo(true), false);
@@ -1365,14 +1367,14 @@ function historyChecks() {
     assert.equal(record.ram, null); assert.equal(e.released.length, 1);
   });
   check('Offload with no room keeps GPU ownership and does not over-allocate', async () => {
-    const e = memoryFixture(), record = e.record(16);
+    const e = await memoryFixture(), record = e.record(16);
     e.installGpuLease(record); e.undoReservedBytes = budget - 8;
     await assert.rejects(e.archiveUndo(false), /reservation exceeds its budget/);
     assert.equal(e.activeGpuRecord(), record); assert.equal(record.ram, undefined);
     assert.equal(e.undoReservedBytes, budget - 8); assert.equal(e.released.length, 0);
   });
-  check('Redo branch release retires archives, geometry and UI Redo together', () => {
-    const e = memoryFixture(), record = e.record(16), detached = {};
+  check('Redo branch release retires archives, geometry and UI Redo together', async () => {
+    const e = await memoryFixture(), record = e.record(16), detached = {};
     record.ram = [new Uint8Array(16)];
     const gId = e.frameSessionHistory(3, {kind: 5, approxBytes: 16, uiBytes: 0, flags: 2, label: 'Geometry'}).leaseId;
     e.frameHostLeases.set(gId, {id: gId, kind: 5, geometry: record, bytes: 16, uiBytes: 0});
@@ -1392,7 +1394,7 @@ function historyChecks() {
     assert.deepEqual(disposed, [detached]);
   });
   bug('W3C-H2', 'Pending Redo readback must reserve RAM before admitting another UI snapshot', async () => {
-    const e = memoryFixture(), record = e.record(16); let resume, uiBytes = 0;
+    const e = await memoryFixture(), record = e.record(16); let resume, uiBytes = 0;
     const copyId = e.frameSessionHistory(3, {kind: 4, approxBytes: budget - 16, uiBytes: 0, flags: 2, label: 'Copy'}).leaseId;
     e.frameHostLeases.set(copyId, {id: copyId, kind: 4, metadata: {copy: true, archive: [{}], archiveBytes: budget - 16}, bytes: budget - 16, uiBytes: 0});
     e.undoBytes = budget - 16;
@@ -1418,7 +1420,7 @@ function historyChecks() {
       take('    async function endTransform(s){', "    FrameViewWindows.onWindow('keydown',event=>"));
   }
   async function cancelledPolygonGesture(cancel, seedRedo = true) {
-    const e = memoryFixture(); installEndTransform(e);
+    const e = await memoryFixture(); installEndTransform(e);
     const mesh = {hashId: 'mesh', positions: e.buffer(16), normals: e.buffer(16),
       renderIndices: e.buffer(16), normalCount: 0};
     if (seedRedo) {
@@ -1544,7 +1546,8 @@ function historyChecks() {
       ['meta','ui','geometry'],['meta','geometry','ui'],
       ['geometry','ui','meta'],['geometry','meta','ui']];
     for (const order of permutations) {
-      const sess = frameWasm.editorSessionCreate();
+      const frameWasm = await freshBrowserCore();
+      const sess = frameWasm.editorSession();
       const leases = new Map();
       const hist = (op, opts) => frameWasm.editorSessionHistory(sess, op, opts);
       hist(0, {totalLimit: budget, uiLimit: desktop.uiBytes, uiSlot: desktop.uiSlot, hysteresisDenom: 0, exactHostLeaseBytes: true});
@@ -1564,7 +1567,7 @@ function historyChecks() {
         FramePluginRecords: {bytes: () => 0}, RAM_UNDO_LIMIT: budget, undoBytes: 0, undoReservedBytes: 0,
         selectionQueue: Promise.resolve(), activeGpuLeaseId: seq.geometry,
         activeGpuRecord: () => e.activeGpuLeaseId ? leases.get(e.activeGpuLeaseId)?.geometry || null : null,
-        editDrag: null, gizmoSession: null, editFinishing: false, undoBusy: false,
+        editDrag: null, gizmoSession: null, editFinishing: false, undoBusy: false, nativeIOBusy: false,
         button: {disabled: false}, coreNumeric: null, lazyTask: null, renderer,
         FrameAuthorData: {reset: no}, archiveTask: null, appearanceRestorePin: null, window: {},
         frameApplyUiLease: async (lease, back) => { trace.push((back ? '-' : '+') + 'ui'); return {leaseId: lease.id, approxBytes: 0, uiBytes: 0, kind: 1, flags: 2}; },
@@ -1612,7 +1615,7 @@ function historyChecks() {
         for (let i = 0; i < 3; i++) await e.redoEdit();
         assert.deepEqual(trace.slice(3), order.map(kind => '+' + kind));
         assert.equal(e.undoBusy, false);
-      } finally { frameWasm.editorSessionDestroy(sess); }
+      } finally { frameWasm.editorSessionHistory(sess,8); }
     }
   });
   check('Static history wiring uses shared admission and in-memory typed snapshots without disk archives', () => {
@@ -1672,11 +1675,11 @@ function gestureRenderChecks() {
         assert.equal(buttons.get('btnSnap').ariaPressed, String(c.snapping));
       }
     }
-    const api = line("register('view.set'");
+    const api = line('const runViewSet =');
     const {properties}=extractCommandCatalog(html).catalog['view.set'][2];
     assert.equal(properties.snap.type,'boolean');
     assert.equal(properties.quantize.type,'boolean');
-    assert.ok(hasCode(api, 'setTransformOptions(a)'));
+    assert.ok(hasCode(api, 'publishTransformOptions(a)'));
   });
 
   check('Gizmo triangle picking clips to its view and resolves authored reverse draw order', () => {

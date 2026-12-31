@@ -1,13 +1,7 @@
-// Compare the current pair with the reviewed, uninstrumented U2.2e sample.
+// Compare two matched releases measured with the same test code and hardware.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {isMainModule} from './test-policy.mjs';
-
-const reviewedHostSource='2aee16db226060132c5fa48f85a13ee082dc4741e472e84fcfe7040394b15f15';
-
-const reviewedReplaySource='fdf48620dd33947f7a69643fba12f99791bf05ba758c96a17ff0913fe2c6ea43';
-const formerDesktopCamera='f706c9ec1ca6b1308f4293abf2970df8cfd8a19f446771541cfbd43fa2932813';
-const sharedPerspective='ed3733e717ffb66f8c668c94e3fd57fadb01e37ffaa119a5e3b1397790d17379';
 
 function series(report) {
   const groups=new Map();
@@ -32,18 +26,7 @@ function latency(samples) {
 
 export function compare(baseline,run) {
   assert.deepEqual(run.machine,baseline.machine,'Hardware, OS, driver or Node changed');
-  const sources={...baseline.sources};
-  // U2.3g pins the old and new default camera independently of the operation
-  // results. The replay inputs, measurement loops and counters are unchanged.
-  const hosts='ungroup-baseline-hosts.mjs';
-  const replay='ungroup-baseline.mjs';
-  const sharedView=run.sources[replay]===reviewedReplaySource && run.sources[hosts]===reviewedHostSource;
-  if (sharedView && sources[replay]==='7020c884cc4cf8baef88eced5c1fbf34ef3bef894deb3abd6d2e41c78d578ff6')
-    sources[replay]=reviewedReplaySource;
-  if (sources[hosts]==='50d6537c28db07b835ca07783251824727d7ec19fbc6c51059434e271f00404b' &&
-      run.sources[hosts]===reviewedHostSource)
-    sources[hosts]=run.sources[hosts];
-  assert.deepEqual(run.sources,sources,'Review changed fixtures or test harness first');
+  assert.deepEqual(run.sources,baseline.sources,'Review changed fixtures or test harness first');
   assert.equal(run.warmup,baseline.warmup);
   assert.equal(run.samples,baseline.samples);
   const before=series(baseline),after=series(run);
@@ -56,10 +39,7 @@ export function compare(baseline,run) {
     assert.equal(current.length,prior.length);
     for (const [i,s] of current.entries()) {
       assert.deepEqual(s.adapter,prior[i].adapter);
-      const expected={...prior[i].fixture};
-      if (sharedView && name.startsWith('desktop.') && expected.camera===formerDesktopCamera)
-        expected.camera=sharedPerspective;
-      assert.deepEqual(s.fixture,expected,name+' replay differs');
+      assert.deepEqual(s.fixture,prior[i].fixture,name+' replay differs');
       assert.equal(s.samples.length,prior[i].samples.length);
     }
     // Flag a sustained shift beyond both reference launches. The observed
@@ -76,27 +56,25 @@ export function compare(baseline,run) {
 
 if (isMainModule(import.meta.url)) {
   const json=path=>JSON.parse(readFileSync(new URL(path,import.meta.url),'utf8'));
-  const baseline=json('../native/evidence/U2.2e.json').measurements[0].report;
   if (process.argv.includes('--self-test')) {
+    const baseline={machine:{gpu:'same'},sources:{'native-test-harness.mjs':'tested'},samples:3,warmup:1,
+      runs:['desktop','web','web','desktop'].map(backend=>({build:'current',backend,adapter:{backend},
+        blocks:{expanded:{fixture:{camera:'startup',order:['B','A'],state:'ok'},raw:{explicit:[1,3,2]}}}}))};
     const control=structuredClone(baseline);
     const blocks=control.runs.filter(r=>r.build==='current' && r.backend==='web').map(r=>r.blocks.expanded);
     assert.deepEqual(compare(baseline,control).review,[]);
     const changed=structuredClone(control);
     changed.sources['native-test-harness.mjs']='unreviewed';
     assert.throws(()=>compare(baseline,changed),/test harness/);
+    const wrongCamera=structuredClone(baseline);
+    wrongCamera.runs[0].blocks.expanded.fixture.camera='corrupt';
+    assert.throws(()=>compare(baseline,wrongCamera),/replay differs/);
     const ordered=structuredClone(baseline);
-    ordered.sources['ungroup-baseline-hosts.mjs']=reviewedHostSource;
-    assert.deepEqual(compare(baseline,ordered).review,[]);
-    const corrected=structuredClone(ordered);
-    corrected.sources['ungroup-baseline.mjs']=reviewedReplaySource;
-    assert.throws(()=>compare(baseline,corrected),/replay differs/);
-    for(const r of corrected.runs.filter(r=>r.backend==='desktop'&&r.build==='current'))
-      for(const b of Object.values(r.blocks))b.fixture.camera=sharedPerspective;
-    assert.deepEqual(compare(baseline,corrected).review,[]);
-    corrected.runs.find(r=>r.build==='current'&&r.backend==='desktop').blocks.common.fixture.camera='corrupt';
-    assert.throws(()=>compare(baseline,corrected),/replay differs/);
-    ordered.runs.find(r=>r.build==='current'&&r.backend==='desktop').blocks.expanded.fixture.order=['A','B'];
+    ordered.runs[0].blocks.expanded.fixture.order=['A','B'];
     assert.throws(()=>compare(baseline,ordered),/replay differs/);
+    const missing=structuredClone(baseline);
+    missing.runs.pop();
+    assert.throws(()=>compare(baseline,missing));
     blocks[0].raw.explicit.fill(1000);
     assert.deepEqual(compare(baseline,control).review,[]);
     blocks[1].raw.explicit.fill(1000);
@@ -109,9 +87,12 @@ if (isMainModule(import.meta.url)) {
     process.exit(0);
   }
   const report=json('./results/unified-core/ungroup-baseline.json');
-  const result=compare(baseline,report);
   const accepted=report.runs.filter(run=>run.build==='accepted');
-  const paired=accepted.length ? compare({...report,runs:accepted.map(r=>({...r,build:'current'}))},report) : null;
-  console.log(JSON.stringify({historical:result,paired},null,2));
-  if (result.review.length || paired?.review.length) process.exitCode=1;
+  const path=process.argv.find(arg=>arg.startsWith('--reference='))?.slice('--reference='.length);
+  assert.ok(path || accepted.length,'Measure with FRAME_BASELINE_DIR or supply --reference=<report.json>');
+  const baseline=path?JSON.parse(readFileSync(path,'utf8')):
+    {...report,runs:accepted.map(r=>({...r,build:'current'}))};
+  const result=compare(baseline,report);
+  console.log(JSON.stringify(result,null,2));
+  if(result.review.length)process.exitCode=1;
 }

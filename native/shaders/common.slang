@@ -385,16 +385,6 @@ inline bool isOccludedByHiZ(float3 centerCamRel, float radius, float4x4 viewMat,
     return testZ < minDepth;
 }
 
-inline float3 hashColor(uint seed) {
-    uint h = seed * 747796405u + 2891336453u;
-    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
-    h = (h >> 22u) ^ h;
-    float r = float(h & 0xFFu) / 255.0f;
-    float g = float((h >> 8u) & 0xFFu) / 255.0f;
-    float b = float((h >> 16u) & 0xFFu) / 255.0f;
-    return lerp(float3(0.25f, 0.25f, 0.25f), float3(0.95f, 0.95f, 0.95f), float3(r, g, b));
-}
-
 // Interleaved Gradient Noise & 8-bit anti-banding dither (delegated to shared/frame_viewport_math.slang).
 inline float3 applyDisplayDither8(float3 col, uint2 px) {
     return frameApplyDisplayDither8(col, px);

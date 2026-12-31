@@ -42,15 +42,8 @@ bool importGlbBytes(std::span<const u8> bytes,
                     JobSystem& jobs,
                     MeshImportResult& outResult,
                     bool merge = false,
-                    std::string* outError = nullptr);
-
-bool loadGlbFile(const std::filesystem::path& path,
-                 SceneStore& scene,
-                 std::vector<CanonicalMesh>& meshes,
-                 JobSystem& jobs,
-                 MeshImportResult& outResult,
-                 bool merge = false,
-                 std::string* outError = nullptr);
+                    std::string* outError = nullptr,
+                     const ImportFiles* files = nullptr);
 
 struct GltfImageSource {
     std::function<bool(const TextureAssetRecord&, std::vector<u8>&, u32&, u32&)> decode;

@@ -1,4 +1,7 @@
+#include "io/field_reader.hpp"
 #include "io/web_io.hpp"
+#include "io/uri.hpp"
+#include "core/text_encoding.hpp"
 
 #include "geometry/spline_authoring.hpp"
 #include "io/gzip_codec.hpp"
@@ -25,115 +28,40 @@ namespace {
 
 constexpr f64 kF32MaxD = 3.402823466e38;
 
-inline u16 readU16LE(const u8* p) {
-    u16 v = 0;
-    std::memcpy(&v, p, 2);
-    return v;
-}
-inline u32 readU32LE(const u8* p) {
-    u32 v = 0;
-    std::memcpy(&v, p, 4);
-    return v;
-}
-inline u64 readU64LE(const u8* p) {
-    return static_cast<u64>(readU32LE(p)) | (static_cast<u64>(readU32LE(p + 4)) << 32);
-}
-
-inline bool isAsciiSpace(char c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
-}
-
-inline char toLowerAscii(char c) {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
-}
-
 std::string toLowerCopy(std::string_view s) {
     std::string out(s.size(), '\0');
     for (size_t i = 0; i < s.size(); ++i) out[i] = toLowerAscii(s[i]);
     return out;
 }
 
-bool equalsIgnoreCase(std::string_view a, std::string_view b) {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (toLowerAscii(a[i]) != toLowerAscii(b[i])) return false;
-    }
+// Consume one SVG external-ID declaration without fetching the DTD. Internal
+// subsets, entities and subsequent declarations are outside this grammar.
+bool skipSvgDoctype(std::string_view xml, size_t& pos) {
+    size_t at = pos;
+    const auto take = [&](std::string_view token) {
+        if (!equalsIgnoreCase(xml.substr(at, token.size()), token)) return false;
+        at += token.size();
+        return true;
+    };
+    const auto spaces = [&]() {
+        const auto start = at;
+        while (at < xml.size() && isAsciiSpace(xml[at])) ++at;
+        return start != at;
+    };
+    const auto quoted = [&]() {
+        if (!spaces() || at == xml.size() || xml[at] != '"') return false;
+        const auto end = xml.find('"', at + 1);
+        if (end == xml.npos) return false;
+        at = end + 1;
+        return true;
+    };
+    if (!take("<!DOCTYPE") || !spaces() || !take("svg") || !spaces()) return false;
+    const bool isPublic = take("PUBLIC");
+    if ((!isPublic && !take("SYSTEM")) || !quoted() || (isPublic && !quoted())) return false;
+    spaces();
+    if (!take(">")) return false;
+    pos = at;
     return true;
-}
-
-std::string_view trimAscii(std::string_view s) {
-    size_t a = 0;
-    while (a < s.size() && isAsciiSpace(s[a])) ++a;
-    size_t b = s.size();
-    while (b > a && isAsciiSpace(s[b - 1])) --b;
-    return s.substr(a, b - a);
-}
-
-bool isValidUtf8(std::span<const u8> bytes) {
-    size_t i = 0;
-    const size_t n = bytes.size();
-    while (i < n) {
-        const u8 b0 = bytes[i];
-        if (b0 < 0x80u) {
-            ++i;
-            continue;
-        }
-        if (b0 < 0xC2u || b0 > 0xF4u) return false;
-        if (b0 < 0xE0u) {
-            if (i + 1 >= n) return false;
-            if ((bytes[i + 1] & 0xC0u) != 0x80u) return false;
-            i += 2;
-        } else if (b0 < 0xF0u) {
-            if (i + 2 >= n) return false;
-            const u8 b1 = bytes[i + 1], b2 = bytes[i + 2];
-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
-            if (b0 == 0xE0u && b1 < 0xA0u) return false; // overlong
-            if (b0 == 0xEDu && b1 >= 0xA0u) return false; // UTF-16 surrogates
-            i += 3;
-        } else {
-            if (i + 3 >= n) return false;
-            const u8 b1 = bytes[i + 1], b2 = bytes[i + 2], b3 = bytes[i + 3];
-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
-            if (b0 == 0xF0u && b1 < 0x90u) return false; // overlong
-            if (b0 == 0xF4u && b1 > 0x8Fu) return false; // > U+10FFFF
-            i += 4;
-        }
-    }
-    return true;
-}
-
-void appendUtf8Codepoint(std::string& out, u32 cp) {
-    if (cp <= 0x7Fu) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp <= 0x7FFu) {
-        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else if (cp <= 0xFFFFu) {
-        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else if (cp <= 0x10FFFFu) {
-        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    }
-}
-
-bool containsCaseInsensitive(std::string_view hay, std::string_view needle) {
-    if (needle.empty()) return true;
-    if (needle.size() > hay.size()) return false;
-    for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
-        bool ok = true;
-        for (size_t j = 0; j < needle.size(); ++j) {
-            if (toLowerAscii(hay[i + j]) != toLowerAscii(needle[j])) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) return true;
-    }
-    return false;
 }
 
 // =============================================================================
@@ -239,7 +167,7 @@ bool decodeXmlAttrEntities(std::string_view raw, std::string& out) {
                 ok = (r.ec == std::errc{} && r.ptr == ent.data() + ent.size());
             }
             if (!ok || cp == 0 || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
-            appendUtf8Codepoint(out, cp);
+            unicode::appendCodePoint(out, cp);
         } else {
             return false;
         }
@@ -255,19 +183,17 @@ bool isXmlNameChar(unsigned char c) {
     return isXmlNameStart(c) || (c >= '0' && c <= '9') || c == '-' || c == '.';
 }
 
-bool parseXmlDom(std::span<const u8> bytes, XmlDoc& doc, std::string* outError) {
+bool parseXmlDom(std::span<const u8> bytes, XmlDoc& doc, std::string* outError, bool svg = false) {
     doc = XmlDoc{};
     auto fail = [&](const char* msg) {
         if (outError) *outError = msg;
         return false;
     };
-    if (!isValidUtf8(bytes)) return fail("Invalid UTF-8 in package XML");
     std::string_view xml(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    if (unicode::validUtf8Prefix(xml) != xml.size())
+        return fail(svg ? "Invalid UTF-8 in SVG" : "Invalid UTF-8 in package XML");
     if (xml.starts_with("\xEF\xBB\xBF")) xml.remove_prefix(3);
-    if (containsCaseInsensitive(xml, "<!DOCTYPE") || containsCaseInsensitive(xml, "<!ENTITY")) {
-        return fail("Unsupported XML declaration");
-    }
-
+    bool allowDoctype = svg;
     std::vector<u32> stack;
     size_t pos = 0;
     const size_t n = xml.size();
@@ -311,6 +237,10 @@ bool parseXmlDom(std::span<const u8> bytes, XmlDoc& doc, std::string* outError) 
             continue;
         }
         if (pos + 1 < n && xml[pos + 1] == '!') {
+            if (allowDoctype && doc.root < 0 && skipSvgDoctype(xml, pos)) {
+                allowDoctype = false;
+                continue;
+            }
             return fail("Unsupported XML declaration");
         }
         if (pos + 1 < n && xml[pos + 1] == '/') {
@@ -477,101 +407,11 @@ constexpr std::string_view kSvgNs      = "http://www.w3.org/2000/svg";
 constexpr std::string_view kXlinkNs    = "http://www.w3.org/1999/xlink";
 constexpr std::string_view kInkscapeNs = "http://www.inkscape.org/namespaces/inkscape";
 
-// Strips a single safe `<!DOCTYPE svg (PUBLIC "..." "..." | SYSTEM "...")>` declaration (case-insensitive).
-std::string stripSafeSvgDoctype(std::string_view text) {
-    size_t pos = 0;
-    while (pos + 10 < text.size()) {
-        const size_t lt = text.find('<', pos);
-        if (lt == std::string_view::npos) break;
-        if (lt + 10 <= text.size() && equalsIgnoreCase(text.substr(lt, 9), "<!DOCTYPE")) {
-            size_t p = lt + 9;
-            const size_t ws1 = p;
-            while (p < text.size() && isAsciiSpace(text[p])) ++p;
-            if (p > ws1 && p + 3 <= text.size() && equalsIgnoreCase(text.substr(p, 3), "svg")) {
-                p += 3;
-                const size_t ws2 = p;
-                while (p < text.size() && isAsciiSpace(text[p])) ++p;
-                auto skipQuoted = [&]() -> bool {
-                    if (p >= text.size() || text[p] != '"') return false;
-                    const size_t end = text.find('"', p + 1);
-                    if (end == std::string_view::npos) return false;
-                    p = end + 1;
-                    return true;
-                };
-                bool matched = false;
-                if (p > ws2 && p + 6 <= text.size() && equalsIgnoreCase(text.substr(p, 6), "PUBLIC")) {
-                    p += 6;
-                    const size_t w = p;
-                    while (p < text.size() && isAsciiSpace(text[p])) ++p;
-                    if (p > w && skipQuoted()) {
-                        const size_t w2 = p;
-                        while (p < text.size() && isAsciiSpace(text[p])) ++p;
-                        if (p > w2 && skipQuoted()) matched = true;
-                    }
-                } else if (p > ws2 && p + 6 <= text.size() && equalsIgnoreCase(text.substr(p, 6), "SYSTEM")) {
-                    p += 6;
-                    const size_t w = p;
-                    while (p < text.size() && isAsciiSpace(text[p])) ++p;
-                    if (p > w && skipQuoted()) matched = true;
-                }
-                if (matched) {
-                    while (p < text.size() && isAsciiSpace(text[p])) ++p;
-                    if (p < text.size() && text[p] == '>') {
-                        std::string out;
-                        out.reserve(text.size() - (p + 1 - lt));
-                        out.append(text.substr(0, lt));
-                        out.append(text.substr(p + 1));
-                        return out;
-                    }
-                }
-            }
-        }
-        pos = lt + 1;
-    }
-    return std::string(text);
-}
-
-// Strict SVG number grammar: [+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?
 bool matchSvgNumber(std::string_view src, size_t at, size_t& outEnd, f64& outVal) {
-    const size_t n = src.size();
-    size_t i = at;
-    if (i < n && (src[i] == '+' || src[i] == '-')) ++i;
-    const size_t d1Start = i;
-    while (i < n && src[i] >= '0' && src[i] <= '9') ++i;
-    const bool hasInt = (i > d1Start);
-    bool hasFrac = false;
-    if (i < n && src[i] == '.') {
-        ++i;
-        const size_t d2Start = i;
-        while (i < n && src[i] >= '0' && src[i] <= '9') ++i;
-        hasFrac = (i > d2Start);
-    }
-    if (!hasInt && !hasFrac) return false;
-    if (i < n && (src[i] == 'e' || src[i] == 'E')) {
-        size_t ePos = i + 1;
-        if (ePos < n && (src[ePos] == '+' || src[ePos] == '-')) ++ePos;
-        const size_t eDigits = ePos;
-        while (ePos < n && src[ePos] >= '0' && src[ePos] <= '9') ++ePos;
-        if (ePos > eDigits) i = ePos;
-    }
-    // Parse exact matched substring via null-terminated stack buffer (or string for huge tokens).
-    const size_t len = i - at;
-    f64 val = 0.0;
-    if (len < 128) {
-        char buf[128];
-        std::memcpy(buf, src.data() + at, len);
-        buf[len] = '\0';
-        char* endPtr = nullptr;
-        val = std::strtod(buf, &endPtr);
-        if (endPtr != buf + len || !std::isfinite(val)) return false;
-    } else {
-        std::string tmp(src.data() + at, len);
-        char* endPtr = nullptr;
-        val = std::strtod(tmp.c_str(), &endPtr);
-        if (endPtr != tmp.c_str() + len || !std::isfinite(val)) return false;
-    }
-    outEnd = i;
-    outVal = val;
+    if (at >= src.size()) return false;
+    const auto* next = readSignedDecimal(src.data() + at, src.data() + src.size(), outVal);
+    if (!next) return false;
+    outEnd = static_cast<size_t>(next - src.data());
     return true;
 }
 
@@ -1043,16 +883,8 @@ bool decodeSvgWeb(std::span<const u8> bytes,
         if (outError) *outError = msg;
         return false;
     };
-    if (!isValidUtf8(bytes)) return fail("Invalid UTF-8 in SVG");
-
-    std::string_view rawView(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    const std::string cleaned = stripSafeSvgDoctype(rawView);
-
     XmlDoc doc{};
-    if (!parseXmlDom(std::span<const u8>(reinterpret_cast<const u8*>(cleaned.data()), cleaned.size()),
-                     doc, outError)) {
-        return false;
-    }
+    if (!parseXmlDom(bytes, doc, outError, true)) return false;
 
     const XmlNode& root = doc.nodes[static_cast<size_t>(doc.root)];
     const bool nsOk = options.strictNamespace
@@ -1408,30 +1240,6 @@ constexpr std::string_view k3mfProdNS = "http://schemas.microsoft.com/3dmanufact
 constexpr std::string_view k3mfMatNS  = "http://schemas.microsoft.com/3dmanufacturing/material/2015/02";
 constexpr std::string_view k3mfRelTyp = "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel";
 
-bool decodePercentPath(std::string_view in, std::string& out) {
-    out.clear();
-    out.reserve(in.size());
-    auto hexVal = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-        return -1;
-    };
-    for (size_t i = 0; i < in.size(); ++i) {
-        if (in[i] == '%') {
-            if (i + 2 >= in.size()) return false;
-            const int hi = hexVal(in[i + 1]);
-            const int lo = hexVal(in[i + 2]);
-            if (hi < 0 || lo < 0) return false;
-            out.push_back(static_cast<char>((hi << 4) | lo));
-            i += 2;
-        } else {
-            out.push_back(in[i]);
-        }
-    }
-    return isValidUtf8(std::span<const u8>(reinterpret_cast<const u8*>(out.data()), out.size()));
-}
-
 bool normalizePackagePath(std::string_view path, std::string_view base, std::string& out, std::string* outError) {
     auto fail = [&](const char* msg) {
         if (outError) *outError = msg;
@@ -1450,36 +1258,32 @@ bool normalizePackagePath(std::string_view path, std::string_view base, std::str
         if (k < path.size() && path[k] == ':') return fail("Invalid package path");
     }
     std::string decoded;
-    if (!decodePercentPath(path, decoded)) return fail("Invalid package path");
-    std::string combined = (!path.empty() && path[0] == '/') ? decoded : (std::string(base) + decoded);
-    for (char& c : combined) {
-        if (c == '\\') c = '/';
-    }
-    std::vector<std::string> parts;
+    if (!decodeUriComponent(path, decoded) || decoded.find('\0') != decoded.npos ||
+        unicode::validUtf8Prefix(decoded) != decoded.size()) return fail("Invalid package path");
+    // Canonicalize URI components only at entry. Re-decoding during a ZIP
+    // lookup would misinterpret literal percent signs in the model name.
+    out.assign(path.starts_with('/') ? std::string_view{} : base);
+    if (out.ends_with('/')) out.pop_back();
     size_t pos = 0;
-    while (pos <= combined.size()) {
-        size_t slash = combined.find('/', pos);
-        if (slash == std::string::npos) slash = combined.size();
-        const std::string_view seg(combined.data() + pos, slash - pos);
-        pos = slash + 1;
-        if (seg.empty() || seg == ".") continue;
-        if (seg == "..") {
-            if (parts.empty()) return fail("Package path escapes root");
-            parts.pop_back();
+    while (pos < decoded.size()) {
+        size_t end = decoded.find_first_of("/\\", pos);
+        if (end == decoded.npos) end = decoded.size();
+        const auto part = std::string_view(decoded).substr(pos, end - pos);
+        pos = end + 1;
+        if (part.empty() || part == ".") continue;
+        if (part == "..") {
+            if (out.empty()) return fail("Package path escapes root");
+            const auto slash = out.rfind('/');
+            out.resize(slash == out.npos ? 0 : slash);
         } else {
-            parts.emplace_back(seg);
+            if (!out.empty()) out.push_back('/');
+            for (const char c : part) out.push_back(toLowerAscii(c));
         }
-    }
-    out.clear();
-    for (size_t i = 0; i < parts.size(); ++i) {
-        if (i) out.push_back('/');
-        out.append(parts[i]);
     }
     return true;
 }
 
 struct ZipEntryMeta {
-    std::string path;
     u16         flags  = 0;
     u16         method = 0;
     u32         crc    = 0;
@@ -1506,20 +1310,20 @@ struct ZipReader {
         const size_t minOff = bytes.size() > 65557 ? bytes.size() - 65557 : 0;
         size_t eocd = std::string::npos;
         for (size_t p = bytes.size() - 22;; --p) {
-            if (readU32LE(bytes.data() + p) == 0x06054B50u &&
-                p + 22u + readU16LE(bytes.data() + p + 20) == bytes.size()) {
+            if (loadField<u32>(bytes.data() + p) == 0x06054B50u &&
+                p + 22u + loadField<u16>(bytes.data() + p + 20) == bytes.size()) {
                 eocd = p;
                 break;
             }
             if (p == minOff) break;
         }
         if (eocd == std::string::npos) return fail("Invalid ZIP directory");
-        const u16 diskNo      = readU16LE(bytes.data() + eocd + 4);
-        const u16 cdDiskNo    = readU16LE(bytes.data() + eocd + 6);
-        const u16 diskEntries = readU16LE(bytes.data() + eocd + 8);
-        const u16 totalEnt    = readU16LE(bytes.data() + eocd + 10);
-        const u32 size32      = readU32LE(bytes.data() + eocd + 12);
-        const u32 start32     = readU32LE(bytes.data() + eocd + 16);
+        const u16 diskNo      = loadField<u16>(bytes.data() + eocd + 4);
+        const u16 cdDiskNo    = loadField<u16>(bytes.data() + eocd + 6);
+        const u16 diskEntries = loadField<u16>(bytes.data() + eocd + 8);
+        const u16 totalEnt    = loadField<u16>(bytes.data() + eocd + 10);
+        const u32 size32      = loadField<u32>(bytes.data() + eocd + 12);
+        const u32 start32     = loadField<u32>(bytes.data() + eocd + 16);
         if (diskNo != 0 || cdDiskNo != 0 || diskEntries != totalEnt) return fail("Invalid ZIP directory");
 
         u64 count = totalEnt;
@@ -1528,23 +1332,23 @@ struct ZipReader {
         u64 directoryEnd = eocd;
 
         if (count == 65535u || cdSize == 0xFFFFFFFFu || start == 0xFFFFFFFFu) {
-            if (eocd < 20 || readU32LE(bytes.data() + eocd - 20) != 0x07064B50u ||
-                readU32LE(bytes.data() + eocd - 16) != 0u ||
-                readU32LE(bytes.data() + eocd - 4) != 1u) {
+            if (eocd < 20 || loadField<u32>(bytes.data() + eocd - 20) != 0x07064B50u ||
+                loadField<u32>(bytes.data() + eocd - 16) != 0u ||
+                loadField<u32>(bytes.data() + eocd - 4) != 1u) {
                 return fail("Invalid ZIP64 locator");
             }
-            const u64 z64Off = readU64LE(bytes.data() + eocd - 12);
+            const u64 z64Off = loadField<u64>(bytes.data() + eocd - 12);
             if (z64Off > bytes.size() || bytes.size() - z64Off < 56) return fail("Invalid ZIP64 directory");
             const u8* z = bytes.data() + z64Off;
-            if (readU32LE(z) != 0x06064B50u || readU64LE(z + 4) < 44u ||
-                readU32LE(z + 16) != 0u || readU32LE(z + 20) != 0u ||
-                readU64LE(z + 24) != readU64LE(z + 32)) {
+            if (loadField<u32>(z) != 0x06064B50u || loadField<u64>(z + 4) < 44u ||
+                loadField<u32>(z + 16) != 0u || loadField<u32>(z + 20) != 0u ||
+                loadField<u64>(z + 24) != loadField<u64>(z + 32)) {
                 return fail("Invalid ZIP64 directory");
             }
             directoryEnd = z64Off;
-            count        = readU64LE(z + 32);
-            cdSize       = readU64LE(z + 40);
-            start        = readU64LE(z + 48);
+            count        = loadField<u64>(z + 32);
+            cdSize       = loadField<u64>(z + 40);
+            start        = loadField<u64>(z + 48);
         }
 
         if (start > directoryEnd || cdSize > directoryEnd - start || count > cdSize / 46) {
@@ -1555,19 +1359,19 @@ struct ZipReader {
         size_t at = static_cast<size_t>(start);
         const size_t cdEnd = static_cast<size_t>(start + cdSize);
         for (u64 i = 0; i < count; ++i) {
-            if (cdEnd - at < 46u || readU32LE(bytes.data() + at) != 0x02014B50u) {
+            if (cdEnd - at < 46u || loadField<u32>(bytes.data() + at) != 0x02014B50u) {
                 return fail("Invalid ZIP entry");
             }
-            const u16 flags   = readU16LE(bytes.data() + at + 8);
-            const u16 method  = readU16LE(bytes.data() + at + 10);
-            const u32 crc     = readU32LE(bytes.data() + at + 16);
-            u64 packed        = readU32LE(bytes.data() + at + 20);
-            u64 length        = readU32LE(bytes.data() + at + 24);
-            const u16 nLen    = readU16LE(bytes.data() + at + 28);
-            const u16 xLen    = readU16LE(bytes.data() + at + 30);
-            const u16 cLen    = readU16LE(bytes.data() + at + 32);
-            const u16 dStart  = readU16LE(bytes.data() + at + 34);
-            u64 offset        = readU32LE(bytes.data() + at + 42);
+            const u16 flags   = loadField<u16>(bytes.data() + at + 8);
+            const u16 method  = loadField<u16>(bytes.data() + at + 10);
+            const u32 crc     = loadField<u32>(bytes.data() + at + 16);
+            u64 packed        = loadField<u32>(bytes.data() + at + 20);
+            u64 length        = loadField<u32>(bytes.data() + at + 24);
+            const u16 nLen    = loadField<u16>(bytes.data() + at + 28);
+            const u16 xLen    = loadField<u16>(bytes.data() + at + 30);
+            const u16 cLen    = loadField<u16>(bytes.data() + at + 32);
+            const u16 dStart  = loadField<u16>(bytes.data() + at + 34);
+            u64 offset        = loadField<u32>(bytes.data() + at + 42);
             if (static_cast<size_t>(nLen) + xLen + cLen > cdEnd - at - 46u) {
                 return fail("Truncated ZIP directory entry");
             }
@@ -1577,15 +1381,15 @@ struct ZipReader {
                 const size_t xEnd = p + xLen;
                 while (p < xEnd) {
                     if (xEnd - p < 4u) return fail("Invalid ZIP extra field");
-                    const u16 id = readU16LE(bytes.data() + p);
-                    const u16 sz = readU16LE(bytes.data() + p + 2);
+                    const u16 id = loadField<u16>(bytes.data() + p);
+                    const u16 sz = loadField<u16>(bytes.data() + p + 2);
                     const size_t lim = p + 4u + sz;
                     if (lim > xEnd) return fail("Invalid ZIP extra extent");
                     if (id == 1u) {
                         size_t q = p + 4u;
                         auto next64 = [&](u64& dst) -> bool {
                             if (lim - q < 8u) return false;
-                            dst = readU64LE(bytes.data() + q);
+                            dst = loadField<u64>(bytes.data() + q);
                             q += 8u;
                             return true;
                         };
@@ -1605,55 +1409,50 @@ struct ZipReader {
                 return fail("Unsupported or truncated ZIP entry");
             }
             const auto nameSpan = bytes.subspan(at + 46u, nLen);
-            if (!isValidUtf8(nameSpan)) return fail("Invalid UTF-8 ZIP part name");
             std::string norm;
             if (!normalizePackagePath(std::string_view(reinterpret_cast<const char*>(nameSpan.data()), nameSpan.size()),
                                       "", norm, outError)) {
                 return false;
             }
-            const std::string key = toLowerCopy(norm);
-            if (entries.contains(key)) return fail("Duplicate ZIP part");
-            entries.emplace(key, ZipEntryMeta{std::move(norm), flags, method, crc, packed, length, offset});
+            if (!entries.emplace(std::move(norm), ZipEntryMeta{flags, method, crc, packed, length, offset}).second)
+                return fail("Duplicate ZIP part");
             at += 46u + nLen + xLen + cLen;
         }
         if (at != cdEnd) return fail("Invalid ZIP directory extent");
         return true;
     }
 
-    bool read(std::string_view path, std::vector<u8>& outData, std::string* outError) {
+    bool read(const std::string& path, std::vector<u8>& outData, std::string* outError) {
         outData.clear();
         auto fail = [&](const char* msg) {
             if (outError) *outError = msg;
             return false;
         };
-        std::string norm;
-        if (!normalizePackagePath(path, "", norm, outError)) return false;
-        auto it = entries.find(toLowerCopy(norm));
+        auto it = entries.find(path);
         if (it == entries.end()) {
-            if (outError) *outError = "Missing package part: " + norm;
+            if (outError) *outError = "Missing package part: " + path;
             return false;
         }
         const ZipEntryMeta& e = it->second;
-        if (!decoded.take(e.length)) return fail("Package decoded data limit");
+        if (!decoded.take(e.length)) return fail("Package expansion exceeds available memory");
 
         const size_t off = static_cast<size_t>(e.offset);
-        if (cdStart - e.offset < 30u || readU32LE(bytes.data() + off) != 0x04034B50u ||
-            readU16LE(bytes.data() + off + 8) != e.method ||
-            readU16LE(bytes.data() + off + 6) != e.flags) {
+        if (cdStart - e.offset < 30u || loadField<u32>(bytes.data() + off) != 0x04034B50u ||
+            loadField<u16>(bytes.data() + off + 8) != e.method ||
+            loadField<u16>(bytes.data() + off + 6) != e.flags) {
             return fail("Invalid ZIP local header");
         }
-        const u16 lName = readU16LE(bytes.data() + off + 26);
-        const u16 lExtra = readU16LE(bytes.data() + off + 28);
+        const u16 lName = loadField<u16>(bytes.data() + off + 26);
+        const u16 lExtra = loadField<u16>(bytes.data() + off + 28);
         const u64 dataFirst = e.offset + 30u + lName + lExtra;
         if (dataFirst > cdStart || e.packed > cdStart - dataFirst) return fail("Invalid ZIP local part");
         const auto localNameSpan = bytes.subspan(off + 30u, lName);
-        if (!isValidUtf8(localNameSpan)) return fail("Invalid ZIP local part");
         std::string localNorm;
         if (!normalizePackagePath(std::string_view(reinterpret_cast<const char*>(localNameSpan.data()), localNameSpan.size()),
                                   "", localNorm, outError)) {
             return false;
         }
-        if (toLowerCopy(localNorm) != toLowerCopy(e.path)) return fail("Invalid ZIP local part");
+        if (localNorm != path) return fail("Invalid ZIP local part");
 
         const auto packedSpan = bytes.subspan(static_cast<size_t>(dataFirst), static_cast<size_t>(e.packed));
         if (e.method == 8u) {
@@ -1680,13 +1479,7 @@ std::vector<u32> xmlChildrenNS(const XmlDoc& doc, u32 nodeIdx, std::string_view 
 
 bool parse3mfNumber(const XmlNode& node, std::string_view attr, f64& out) {
     const std::string* p = node.findAttr(attr);
-    if (!p) return false;
-    std::string_view s = trimAscii(*p);
-    if (s.empty()) return false;
-    std::string tmp(s);
-    char* end = nullptr;
-    out = std::strtod(tmp.c_str(), &end);
-    return end == tmp.c_str() + tmp.size() && std::isfinite(out);
+    return p && parseFieldDecimal(trimAscii(*p), out);
 }
 
 bool parse3mfId(const XmlNode& node, std::string_view attr, i32& out) {
@@ -1712,25 +1505,15 @@ std::array<f64, 16> mul4x4(const std::array<f64, 16>& a, const std::array<f64, 1
 bool parse3mfTransformAttr(const XmlNode& node, f64 units, std::array<f64, 12>& outPacked, std::string* outError) {
     std::array<f64, 16> m = {1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1};
     if (const std::string* text = node.findAttr("transform")) {
-        std::string_view sv = trimAscii(*text);
-        std::vector<f64> a;
-        size_t pos = 0;
-        while (pos < sv.size()) {
-            while (pos < sv.size() && isAsciiSpace(sv[pos])) ++pos;
-            const size_t s = pos;
-            while (pos < sv.size() && !isAsciiSpace(sv[pos])) ++pos;
-            if (pos > s) {
-                std::string tok(sv.substr(s, pos - s));
-                char* end = nullptr;
-                const f64 v = std::strtod(tok.c_str(), &end);
-                if (end != tok.c_str() + tok.size() || !std::isfinite(v)) {
-                    if (outError) *outError = "Invalid 3MF transform";
-                    return false;
-                }
-                a.push_back(v);
+        std::string_view sv = *text;
+        std::array<f64, 12> a;
+        for (auto& value : a) {
+            if (!parseFieldDecimal(nextField(sv), value)) {
+                if (outError) *outError = "Invalid 3MF transform";
+                return false;
             }
         }
-        if (a.size() != 12) {
+        if (!nextField(sv).empty()) {
             if (outError) *outError = "Invalid 3MF transform";
             return false;
         }
@@ -1766,15 +1549,9 @@ bool parse3mfTransformAttr(const XmlNode& node, f64 units, std::array<f64, 12>& 
 
 bool parse3mfHexColor(std::string_view name, std::string_view hex, ThreeMfMaterial& outMat) {
     if ((hex.size() != 7 && hex.size() != 9) || hex[0] != '#') return false;
-    auto hv = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-        return -1;
-    };
     int d[8]{};
     for (size_t i = 1; i < hex.size(); ++i) {
-        d[i - 1] = hv(hex[i]);
+        d[i - 1] = unicode::hexDigit(hex[i]);
         if (d[i - 1] < 0) return false;
     }
     const u8 r8 = static_cast<u8>((d[0] << 4) | d[1]);
@@ -1851,30 +1628,18 @@ bool decode3mfWeb(std::span<const u8> bytes,
         std::unordered_map<i32, i32>                    meshCache;
     };
     std::unordered_map<std::string, LoadedModel> models;
-    std::unordered_set<std::string> loading;
 
     auto loadModel = [&](const std::string& path, LoadedModel*& outModel) -> bool {
         if (auto it = models.find(path); it != models.end()) {
             outModel = &it->second;
             return true;
         }
-        if (loading.contains(path)) return fail("Cyclic 3MF parts");
-        loading.insert(path);
-
         std::vector<u8> xmlBytes;
-        if (!zip.read(path, xmlBytes, outError)) {
-            loading.erase(path);
-            return false;
-        }
         LoadedModel m{};
         m.path = path;
-        if (!parseXmlDom(xmlBytes, m.doc, outError)) {
-            loading.erase(path);
-            return false;
-        }
+        if (!zip.read(path, xmlBytes, outError) || !parseXmlDom(xmlBytes, m.doc, outError)) return false;
         const XmlNode& root = m.doc.nodes[static_cast<size_t>(m.doc.root)];
         if (root.localName != "model" || root.nsUri != k3mfCoreNS) {
-            loading.erase(path);
             return fail("Invalid 3MF model namespace");
         }
         if (const std::string* reqExt = root.findAttr("requiredextensions")) {
@@ -1889,7 +1654,6 @@ bool decode3mfWeb(std::span<const u8> bytes,
                     std::string uri;
                     if (!m.doc.lookupNamespace(m.doc.root, prefix, uri) ||
                         (uri != k3mfCoreNS && uri != k3mfProdNS && uri != k3mfMatNS)) {
-                        loading.erase(path);
                         if (outError) *outError = "Unsupported required 3MF extension: " + std::string(prefix);
                         return false;
                     }
@@ -1905,13 +1669,11 @@ bool decode3mfWeb(std::span<const u8> bytes,
         else if (unitStr == "foot") m.units = 304.8;
         else if (unitStr == "meter") m.units = 1000.0;
         else {
-            loading.erase(path);
             return fail("Unsupported 3MF unit");
         }
 
         const auto resNodes = xmlChildrenNS(m.doc, static_cast<u32>(m.doc.root), "resources");
         if (resNodes.size() != 1u) {
-            loading.erase(path);
             return fail("Invalid 3MF resources");
         }
         std::unordered_set<i32> allIds;
@@ -1920,7 +1682,6 @@ bool decode3mfWeb(std::span<const u8> bytes,
             if (!e.hasAttr("id")) continue;
             i32 key = 0;
             if (!parse3mfId(e, "id", key) || key == 0 || allIds.contains(key)) {
-                loading.erase(path);
                 return fail("Duplicate 3MF resource");
             }
             allIds.insert(key);
@@ -1961,7 +1722,6 @@ bool decode3mfWeb(std::span<const u8> bytes,
         }
 
         auto [it, _] = models.emplace(path, std::move(m));
-        loading.erase(path);
         outModel = &it->second;
         return true;
     };

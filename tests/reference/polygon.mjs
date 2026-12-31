@@ -45,7 +45,7 @@ export function FramePolygonKernel(d){
     const sourceFaces=new Int32Array(count);
     if(count===fTotal){
       for(let f=0;f<fTotal;f++)sourceFaces[f]=f;
-      return {vertices:p,indices:ix,uv,sourceFaces,vertexCount:vTotal,triangleCount:count,nativeExact:true};
+      return {vertices:p,indices:ix,uv,sourceFaces,vertexCount:vTotal,triangleCount:count};
     }
     const remap=new Uint32Array(vTotal);let vertexCount=0;
     for(let i=0;i<vTotal;i++)if(used[i])remap[i]=vertexCount++;
@@ -60,7 +60,7 @@ export function FramePolygonKernel(d){
       if(uv){const f6=f*6,j6=j*6;for(let k=0;k<6;k++)nextUV[j6+k]=uv[f6+k];}
       j++;
     }
-    return {vertices,indices,uv:nextUV,sourceFaces,vertexCount,triangleCount:count,nativeExact:true};
+    return {vertices,indices,uv:nextUV,sourceFaces,vertexCount,triangleCount:count};
   }
   if(d.op==='soft'){
     const p=d.vertices,ix=d.indices,vCount=(p.length/3)|0;
@@ -249,7 +249,6 @@ export function FramePolygonKernel(d){
       sourceFaces:sources.length===fLen?sources:sources.slice(0,fLen),
       vertexCount:vLen,
       triangleCount:fLen,
-      nativeExact:true,
       createdVertex:v
     };
   }
@@ -961,7 +960,6 @@ export function FramePolygonKernel(d){
     sourceFaces:sources.length===fLen?sources:sources.slice(0,fLen),
     vertexCount:vLen,
     triangleCount:fLen,
-    nativeExact:true,
     createdVertex:d.createdVertex
   };
 }

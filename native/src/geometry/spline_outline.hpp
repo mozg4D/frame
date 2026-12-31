@@ -10,7 +10,7 @@
 
 namespace frame::spline_outline {
 
-// Exact 16-point Gauss-Legendre nodes & weights on [0, 1] matching index.html X.gauss.
+// Shared 16-point Gauss-Legendre nodes and weights on [0, 1].
 inline constexpr std::array<std::array<f64, 2>, 16> kGauss16 = {{
     {{0.005299532504175, 0.013576229705877}}, {{0.027712488463384, 0.031126761969324}},
     {{0.067184398806084, 0.047579255841246}}, {{0.122297795822499, 0.062314485627767}},

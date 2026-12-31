@@ -1,7 +1,7 @@
 // Standalone portable C++23 geometry contract suite. No CMake registration required.
 // Build/run instructions and intentionally active discrepancies: work/pro-w1b-geometry-tools.md.
 // All checks stay active under NDEBUG; a failing case does not suppress later cases.
-#include "geometry/cad_generators.hpp"
+#include "tests/generator_fixture.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "geometry/mesh_unite.hpp"
@@ -314,7 +314,7 @@ void addMeshTests(Suite& suite) {
     });
     suite.add("mesh/face_extrude_perimeter_materials_closed_volume",[](Test& t) {
         auto m=boxMesh(); m.materialPalette={701,702}; m.triMaterialIds.assign(12,0);
-        m.triMaterialIds[2]=1; m.triMaterialIds[3]=2;
+        m.triMaterialIds.set(2,1); m.triMaterialIds.set(3,2);
         ComponentSelection sel; sel.faces={2,3};
         NEAR(extrudeSelectedFaces(m,sel,.5f),8,0);
         assertClosed(t,m); NEAR(meshFacts(m).vertices,12,0); NEAR(meshFacts(m).faces,20,0); NEAR(meshFacts(m).euler,2,0);
@@ -325,8 +325,10 @@ void addMeshTests(Suite& suite) {
             CHECK((a.x==b.x && b.x==c.x && (a.x==0 || a.x==1)) ||
                   (a.y==b.y && b.y==c.y && (a.y==0 || a.y==1)));
         }
-        NEAR(std::count(m.triMaterialIds.begin(),m.triMaterialIds.end(),1),5,0);
-        NEAR(std::count(m.triMaterialIds.begin(),m.triMaterialIds.end(),2),5,0);
+        m.triMaterialIds.visit([&](const auto& slots) {
+            NEAR(std::count(slots.begin(),slots.end(),1u),5,0);
+            NEAR(std::count(slots.begin(),slots.end(),2u),5,0);
+        });
         for(u32 f:sel.faces) for(size_t c=0;c<3;++c) NEAR(m.positions[m.indices[f*3+c]].z,1.5,0);
     });
     suite.add("mesh/face_extrude_custom_oblique_volume_and_area",[](Test& t) {
@@ -372,7 +374,7 @@ void addMeshTests(Suite& suite) {
     });
     suite.add("mesh/close_hole_open_box_exact_cap",[](Test& t) {
         auto m=meshTestDecorate(boxMesh({-2,-3,-4},{0,0,0}));
-        m.indices.erase(m.indices.begin()+6,m.indices.begin()+12); m.triMaterialIds.erase(m.triMaterialIds.begin()+2,m.triMaterialIds.begin()+4);
+        m.indices.erase(m.indices.begin()+6,m.indices.begin()+12); m.triMaterialIds.visit([](auto& v){ v.erase(v.begin()+2,v.begin()+4); });
         const auto before=m; const auto seed=meshTestEdgeAt(t,m,{-2,-3,0},{0,-3,0});
         NEAR(meshFacts(m).boundaryEdges,4,0); NEAR(closeBoundaryHole(m,seed),2,0);
         assertClosed(t,m); NEAR(signedVolume(m),24,1e-12); NEAR(surfaceArea(m),52,1e-12);
@@ -410,7 +412,7 @@ void addMeshTests(Suite& suite) {
     });
     suite.add("mesh/connect_reflection_nonuniform_uv_and_material_palettes",[](Test& t) {
         auto a=meshTestDecorate(boxMesh()),b=a; a.materialPalette={101,102}; b.materialPalette={102,103};
-        for(size_t f=0;f<12;++f) { a.triMaterialIds[f]=static_cast<u16>(f%3); b.triMaterialIds[f]=static_cast<u16>((f+1)%3); }
+        for(size_t f=0;f<12;++f) { a.triMaterialIds.set(f,static_cast<u32>(f%3)); b.triMaterialIds.set(f,static_cast<u32>((f+1)%3)); }
         const Mat4d reflected=Mat4d::mul(Mat4d::translation({5,0,0}),Mat4d::scale({-2,1.5,.5}));
         REQUIRE(reflected.determinant3x3()<0);
         std::array<ConnectSource,2> src{{{&a,Mat4d::identity(),501},{&b,reflected,502}}}; CanonicalMesh out;
@@ -1517,13 +1519,15 @@ void cadAppendCage(SplineCageData& target, SplineCageData source) {
 SplineCageData cadSquareProfile(double side, double holeRadius=0) {
     const double h=side/2;
     auto profile=lineCage({{-h,-h,0},{h,-h,0},{h,h,0},{-h,h,0}},true);
+    profile.approxAngle=2;
     if (holeRadius>0) cadAppendCage(profile,circleCage(holeRadius));
     return profile;
 }
 void cadAssertAttributes(Test& t, const CanonicalMesh& mesh) {
     CHECK(finiteMesh(mesh));
-    CHECK(mesh.hasAuthoredUv);
-    CHECK(mesh.uvs.size()==mesh.positions.size());
+    CHECK(!mesh.hasAuthoredUv);
+    CHECK(mesh.uvs.empty() || mesh.uvs.size()==mesh.positions.size());
+    CHECK(mesh.triEdgeFlags.size()==mesh.indices.size()/3);
     CHECK(mesh.normals.size()==mesh.positions.size());
     double normalLengthError=0;
     for (const Vec3f n:mesh.normals)
@@ -1560,16 +1564,21 @@ void cadAssertRingRadius(Test& t, const CanonicalMesh& mesh, double z, double ra
     // The four-cubic circle has <= 2.73e-4 relative radial error.
     NEAR(maxError,0,2.8e-4*radius+2e-6);
 }
+SplineCageData cadCircle(double radius, u8 axis=2) {
+    auto profile=circleCage(radius,axis);
+    profile.approxAngle=2;
+    return profile;
+}
 void addCadTests(Suite& suite) {
     suite.add("cad/extrude_square_circular_hole_volume_area_normals",[](Test& t) {
         constexpr double side=4,r=0.6,depth=2.5;
-        cad::ExtrudeParams p; p.depth=depth; p.bevelSize=0; p.subdivPerCurve=48;
+        cad::ExtrudeParams p; p.depth=depth; p.bevelSize=0;
         CanonicalMesh out;
-        REQUIRE(cad::generateExtrude(cadSquareProfile(side,r),p,out));
+        REQUIRE(test::generatorMesh({.extrude=p},{cadSquareProfile(side,r)},out));
         assertClosed(t,out); cadAssertAttributes(t,out);
         CHECK(meshFacts(out).euler==0); // One through hole: genus one.
         const double area=side*side-testPi*r*r;
-        // Cubic-circle radial error and chord area error at 48 samples/quarter
+        // Cubic-circle radial error and chord area error at 2 degrees
         // together are below 0.1% of the circular contribution.
         NEAR(signedVolume(out),area*depth,0.001*testPi*r*r*depth);
         NEAR(surfaceArea(out),2*area+(4*side+2*testPi*r)*depth,0.004);
@@ -1585,24 +1594,30 @@ void addCadTests(Suite& suite) {
         NEAR(badCapNormals,0,0); NEAR(badHoleNormals,0,0); NEAR(badOuterNormals,0,0);
     });
     for (int direction=0;direction<3;++direction) {
-        const std::array<std::string,3> labels{"negative_depth","oblique_custom_direction","reversed_custom_direction"};
+        const std::array<std::string,3> labels{"negative_depth","oblique_profile","reversed_profile"};
         suite.add("cad/extrude_hole_"+labels[direction],[direction](Test& t) {
             constexpr double side=4,r=0.6;
-            cad::ExtrudeParams p; p.depth=2.5; p.bevelSize=0; p.subdivPerCurve=48;
-            double normalFraction=1;
-            if (direction==0) p.depth=-2.5;
-            if (direction==1) { p.hasCustomDir=true; p.customDir={1,2,2}; normalFraction=2.0/3; }
-            if (direction==2) { p.hasCustomDir=true; p.customDir={0,0,-1}; }
+            cad::ExtrudeParams p; p.depth=2.5; p.bevelSize=0;
+            if (direction==0) p.depth=-p.depth;
+            auto profile=cadSquareProfile(side,r);
+            const auto rotation=Mat4d::rotationX(direction==1?0.7:direction==2?testPi:0.);
+            const auto normal=rotation.transformVector({0,0,1});
+            for (auto& v:profile.vertices) v.pos=rotation.transformPoint(v.pos);
+            for (auto& s:profile.segments) {
+                s.ha=rotation.transformVector(s.ha);
+                s.hb=rotation.transformVector(s.hb);
+            }
             CanonicalMesh out;
-            REQUIRE(cad::generateExtrude(cadSquareProfile(side,r),p,out));
+            REQUIRE(test::generatorMesh({.extrude=p},{profile},out));
             assertClosed(t,out); cadAssertAttributes(t,out);
-            const double expected=(side*side-testPi*r*r)*std::abs(p.depth)*normalFraction;
-            NEAR(signedVolume(out),expected,0.001*testPi*r*r*std::abs(p.depth)*normalFraction);
-            // Oblique extrusion preserves cap planes; physical height is the
-            // normal projection of the normalized custom direction.
-            double minZ=std::numeric_limits<double>::infinity(),maxZ=-minZ;
-            for (const auto v:out.positions) { minZ=std::min(minZ,static_cast<double>(v.z)); maxZ=std::max(maxZ,static_cast<double>(v.z)); }
-            NEAR(maxZ-minZ,std::abs(p.depth)*normalFraction,2e-6);
+            const double expected=(side*side-testPi*r*r)*std::abs(p.depth);
+            NEAR(signedVolume(out),expected,0.001*testPi*r*r*std::abs(p.depth));
+            double lo=std::numeric_limits<double>::infinity(),hi=-lo;
+            for (const auto v:out.positions) {
+                const auto h=dot(d3(v),normal);
+                lo=std::min(lo,h); hi=std::max(hi,h);
+            }
+            NEAR(hi-lo,std::abs(p.depth),2e-6);
         });
     }
     for (bool startRound:{false,true}) for (bool endRound:{false,true}) {
@@ -1611,15 +1626,15 @@ void addCadTests(Suite& suite) {
             constexpr double side=4,depth=3,start=0.15,end=0.35;
             cad::ExtrudeParams p; p.depth=depth; p.bevelSize=0.9;
             p.startBevelSize=start; p.endBevelSize=end;
-            p.startBevelRound=startRound; p.endBevelRound=endRound; p.bevelSegments=8;
+            p.startBevelRound=startRound; p.endBevelRound=endRound;
             CanonicalMesh out;
-            REQUIRE(cad::generateExtrude(cadSquareProfile(side),p,out));
+            REQUIRE(test::generatorMesh({.extrude=p},{cadSquareProfile(side)},out));
             assertClosed(t,out); cadAssertAttributes(t,out); CHECK(meshFacts(out).euler==2);
             cadAssertCapSize(t,out,0,side/2-start); cadAssertCapSize(t,out,depth,side/2-end);
             const double expected=side*side*depth-cadFilletDeficit(side,0,start,startRound)-cadFilletDeficit(side,0,end,endRound);
-            // Eight chords approximate each quarter circle. The integrated
-            // inset error is exactly the circle-sector area minus its eight
-            // inscribed triangles: b^2 * (pi/4 - 4*sin(pi/16)). Multiplying
+            // A conservative eight-chord error bound for each fillet is
+            // the difference between a circular sector and its inscribed
+            // triangles, b^2 * (pi/4 - 4*sin(pi/16)). Multiplying
             // by |dA/d(inset)| <= 4S bounds the resulting volume deficit.
             const double integratedInsetError=testPi/4-4*std::sin(testPi/16);
             const double tolerance=4*side*integratedInsetError*((startRound?start*start:0)+(endRound?end*end:0))+2e-5;
@@ -1630,9 +1645,9 @@ void addCadTests(Suite& suite) {
         constexpr double side=4,r=0.6,depth=3,start=0.15,end=0.35;
         cad::ExtrudeParams p; p.depth=depth; p.bevelSize=0;
         p.startBevelSize=start; p.endBevelSize=end;
-        p.startBevelRound=true; p.endBevelRound=false; p.bevelSegments=8; p.subdivPerCurve=48;
+        p.startBevelRound=true; p.endBevelRound=false;
         CanonicalMesh out;
-        REQUIRE(cad::generateExtrude(cadSquareProfile(side,r),p,out));
+        REQUIRE(test::generatorMesh({.extrude=p},{cadSquareProfile(side,r)},out));
         assertClosed(t,out); cadAssertAttributes(t,out); CHECK(meshFacts(out).euler==0);
         cadAssertCapSize(t,out,0,side/2-start); cadAssertCapSize(t,out,depth,side/2-end);
         const double expected=(side*side-testPi*r*r)*depth-cadFilletDeficit(side,r,start,true)-cadFilletDeficit(side,r,end,false);
@@ -1643,7 +1658,7 @@ void addCadTests(Suite& suite) {
         cad::ExtrudeParams p; p.depth=3; p.capStart=false; p.startBevelSize=0.8;
         p.endBevelSize=0.2; p.endBevelRound=false;
         CanonicalMesh out;
-        REQUIRE(cad::generateExtrude(cadSquareProfile(4),p,out));
+        REQUIRE(test::generatorMesh({.extrude=p},{cadSquareProfile(4)},out));
         cadAssertAttributes(t,out);
         const auto facts=meshFacts(out);
         NEAR(facts.boundaryEdges,4,0); NEAR(facts.nonManifoldEdges,0,0);
@@ -1660,22 +1675,22 @@ void addCadTests(Suite& suite) {
                 if (axis==1) return {radius,height,0};
                 return {radius,0,height};
             };
-            const auto profile=lineCage({profilePoint(0,0),profilePoint(r,0),profilePoint(r,h),profilePoint(0,h)},true);
-            cad::LatheParams p; p.axis=axis; p.angleDeg=angle; p.segments=96; p.capEnds=true;
+            auto profile=lineCage({profilePoint(0,0),profilePoint(r,0),profilePoint(r,h),profilePoint(0,h)},true);
+            profile.approxAngle=2;
+            const auto pivot=axis==0?Mat4d::rotationZ(-testPi/2):axis==1?Mat4d::identity():Mat4d::rotationX(testPi/2);
             CanonicalMesh out;
-            REQUIRE(cad::generateLathe(profile,p,out));
+            REQUIRE(test::generatorMesh({.type=SplineShapeType::Lathe,.lathe={.angleDeg=angle},.latheAxis=pivot},
+                                        {profile},out));
             assertClosed(t,out); cadAssertAttributes(t,out);
             const auto facts=meshFacts(out); NEAR(facts.euler,2,0);
             const bool full=angle==360;
-            NEAR(facts.vertices,2+2*(p.segments+(full?0:1)),0);
-            NEAR(out.indices.size()/3,4*p.segments+(full?0:4),0);
-            // Exact volume of the inscribed polygonal cylindrical sector,
-            // independently obtained as N triangular prisms.
-            const double theta=angle*testPi/180;
-            const double polygonVolume=0.5*p.segments*r*r*h*std::sin(theta/p.segments);
-            NEAR(signedVolume(out),polygonVolume,polygonVolume*2e-6);
-            const double smoothVolume=0.5*theta*r*r*h;
-            NEAR(signedVolume(out),smoothVolume,smoothVolume*theta*theta/(6*p.segments*p.segments)+2e-5);
+            const auto segments=std::lround(angle/profile.approxAngle);
+            NEAR(facts.vertices,2+2*(segments+(full?0:1)),0);
+            NEAR(out.indices.size()/3,4*segments+(full?0:4),0);
+            // A cubic quadrant is accurate to 2.73e-4 in radius. At 2
+            // degrees the additional chord area error is below 2.1e-4.
+            const double smoothVolume=angle*testPi/360*r*r*h;
+            NEAR(signedVolume(out),smoothVolume,smoothVolume*0.001);
             std::set<std::tuple<float,float,float>> poles;
             for (const auto v:out.positions) {
                 const double radius=axis==0?std::hypot(v.y,v.z):axis==1?std::hypot(v.x,v.z):std::hypot(v.x,v.y);
@@ -1684,113 +1699,113 @@ void addCadTests(Suite& suite) {
             NEAR(poles.size(),2,0);
         });
     }
-    suite.add("cad/lathe_partial_caps_disabled_has_two_open_cuts",[](Test& t) {
-        auto profile=lineCage({{0,0,0},{1,0,0},{1,2,0},{0,2,0}},true);
-        cad::LatheParams p; p.axis=1; p.angleDeg=90; p.segments=32; p.capEnds=false;
+    suite.add("cad/lathe_quarter_open_profile_has_two_open_cuts",[](Test& t) {
+        auto profile=lineCage({{1,0,0},{1,2,0}});
+        profile.approxAngle=2;
         CanonicalMesh out;
-        REQUIRE(cad::generateLathe(profile,p,out));
+        REQUIRE(test::generatorMesh({.type=SplineShapeType::Lathe,.lathe={.angleDeg=90}}, {profile},out));
+        NEAR(surfaceArea(out),testPi,0.001*testPi);
         cadAssertAttributes(t,out);
         const auto facts=meshFacts(out);
-        NEAR(facts.boundaryEdges,6,0); NEAR(facts.nonManifoldEdges,0,0);
+        NEAR(facts.boundaryEdges,2+2*45,0); NEAR(facts.nonManifoldEdges,0,0);
         NEAR(facts.misorientedEdges,0,0); NEAR(facts.degenerateFaces,0,0);
     });
     suite.add("cad/sweep_circle_straight_cylinder",[](Test& t) {
         constexpr double r=0.4,h=3,cx=0.3,cy=-0.4;
-        cad::SweepParams p; p.profileSubdiv=48;
+        auto profile=cadCircle(r);
+        for (auto& v:profile.vertices) v.pos=v.pos+Vec3d{cx,cy,0};
         CanonicalMesh out;
-        REQUIRE(cad::generateSweep(circleCage(r),lineCage({{cx,cy,0},{cx,cy,h}}),p,out));
+        REQUIRE(test::generatorMesh({.type=SplineShapeType::Sweep},
+                                   {profile,lineCage({{cx,cy,0},{cx,cy,h}})},out));
         assertClosed(t,out); cadAssertAttributes(t,out); CHECK(meshFacts(out).euler==2);
         NEAR(signedVolume(out),testPi*r*r*h,0.001*testPi*r*r*h);
         NEAR(surfaceArea(out),2*testPi*r*(h+r),0.002*2*testPi*r*(h+r));
         cadAssertRingRadius(t,out,0,r,cx,cy); cadAssertRingRadius(t,out,h,r,cx,cy);
     });
-    suite.add("cad/sweep_circle_straight_taper_analytic_frustum",[](Test& t) {
+    suite.add("cad/lathe_taper_analytic_frustum",[](Test& t) {
         constexpr double r=0.4,h=3,s0=0.7,s1=1.6;
-        cad::SweepParams p; p.profileSubdiv=48; p.scaleStart=s0; p.scaleEnd=s1;
+        auto profile=lineCage({{0,0,0},{r*s0,0,0},{r*s1,0,h},{0,0,h}},true);
+        profile.approxAngle=2;
         CanonicalMesh out;
-        REQUIRE(cad::generateSweep(circleCage(r),lineCage({{0,0,0},{0,0,h}}),p,out));
+        REQUIRE(test::generatorMesh({.type=SplineShapeType::Lathe,.latheAxis=Mat4d::rotationX(testPi/2)},
+                                    {profile},out));
         assertClosed(t,out); cadAssertAttributes(t,out);
         const double expected=testPi*r*r*h*(s0*s0+s0*s1+s1*s1)/3;
         NEAR(signedVolume(out),expected,0.001*expected);
         const double ra=r*s0,rb=r*s1;
         const double area=testPi*(ra+rb)*std::hypot(h,rb-ra)+testPi*(ra*ra+rb*rb);
         NEAR(surfaceArea(out),area,0.002*area);
-        cadAssertRingRadius(t,out,0,ra); cadAssertRingRadius(t,out,h,rb);
-    });
-    suite.add("cad/sweep_circle_dense_straight_twist_and_taper",[](Test& t) {
-        constexpr double r=0.4,h=3,s0=1,s1=0.55;
-        std::vector<Vec3d> knots;
-        // 128 authored spans bound the full-turn chord/diagonal error well
-        // below the 0.3% volume budget; zero-handle spans are not resampled.
-        for (int i=0;i<=128;++i) knots.push_back({0,0,h*i/128});
-        cad::SweepParams p; p.profileSubdiv=24; p.scaleStart=s0; p.scaleEnd=s1; p.twistDeg=360;
-        CanonicalMesh out;
-        REQUIRE(cad::generateSweep(circleCage(r),lineCage(knots),p,out));
-        assertClosed(t,out); cadAssertAttributes(t,out);
-        const double expected=testPi*r*r*h*(s0*s0+s0*s1+s1*s1)/3;
-        NEAR(signedVolume(out),expected,0.003*expected);
-        double radialError=0;
-        for (const auto v:out.positions) {
-            const double wanted=r*(s0+(s1-s0)*v.z/h);
-            radialError=std::max(radialError,std::abs(std::hypot(v.x,v.y)-wanted));
+        for (const auto& v:out.positions) {
+            const double radius=std::hypot(v.x,v.y);
+            if (radius>1e-6) NEAR(radius,std::abs(v.z)<1e-6?ra:rb,2.8e-4*rb+2e-6);
         }
-        NEAR(radialError,0,2.8e-4*r+2e-6);
-        cadAssertRingRadius(t,out,0,r*s0); cadAssertRingRadius(t,out,h,r*s1);
     });
-    suite.add("cad/sweep_circle_single_straight_span_twist_preserves_volume",[](Test& t) {
+    suite.add("cad/sweep_circle_dense_straight_path",[](Test& t) {
         constexpr double r=0.4,h=3;
-        cad::SweepParams p; p.profileSubdiv=48; p.pathSubdiv=64; p.twistDeg=180;
+        std::vector<Vec3d> knots;
+        for (int i=0;i<=128;++i) knots.push_back({0,0,h*i/128});
         CanonicalMesh out;
-        REQUIRE(cad::generateSweep(circleCage(r),lineCage({{0,0,0},{0,0,h}}),p,out));
+        REQUIRE(test::generatorMesh({.type=SplineShapeType::Sweep},{cadCircle(r),lineCage(knots)},out));
         assertClosed(t,out); cadAssertAttributes(t,out);
-        // Rotating a circular cross-section cannot change the solid cylinder.
-        // This assertion intentionally catches a twist undersampled to two rings.
-        NEAR(signedVolume(out),testPi*r*r*h,0.002*testPi*r*r*h);
+        NEAR(signedVolume(out),testPi*r*r*h,0.001*testPi*r*r*h);
+        double radialError=0;
+        for (const auto v:out.positions)
+            radialError=std::max(radialError,std::abs(std::hypot(v.x,v.y)-r));
+        NEAR(radialError,0,2.8e-4*r+2e-6);
+        cadAssertRingRadius(t,out,0,r); cadAssertRingRadius(t,out,h,r);
+    });
+    suite.add("cad/sweep_circle_oblique_tangent_and_parallel",[](Test& t) {
+        constexpr double r=0.4,h=3,dx=1;
+        const auto path=lineCage({{0,0,0},{dx,0,h}});
+        for (const bool parallel:{false,true}) {
+            CanonicalMesh out;
+            REQUIRE(test::generatorMesh({.type=SplineShapeType::Sweep,.sweep={.parallelMovement=parallel}},
+                                        {cadCircle(r),path},out));
+            assertClosed(t,out); cadAssertAttributes(t,out);
+            const double expected=testPi*r*r*(parallel?h:std::hypot(h,dx));
+            NEAR(signedVolume(out),expected,0.001*expected);
+        }
     });
     suite.add("cad/sweep_circle_quarter_arc_volume",[](Test& t) {
         constexpr double major=3,minor=0.25;
         const double k=4*(std::sqrt(2.0)-1)/3;
-        auto path=lineCage({{major,0,0},{0,major,0}});
-        path.segments[0].ha={0,k*major,0}; path.segments[0].hb={k*major,0,0};
-        cad::SweepParams p; p.profileSubdiv=48; p.pathSubdiv=64;
+        auto path=lineCage({{major,0,0},{0,0,major}});
+        path.segments[0].ha={0,0,k*major}; path.segments[0].hb={k*major,0,0};
+        path.approxAngle=2;
         CanonicalMesh out;
-        REQUIRE(cad::generateSweep(circleCage(minor),path,p,out));
+        auto section=cadCircle(minor);
+        for (auto& v:section.vertices) v.pos.x+=major; // Center of section on the first path endpoint.
+        REQUIRE(test::generatorMesh({.type=SplineShapeType::Sweep},{section,path},out));
         assertClosed(t,out); cadAssertAttributes(t,out); CHECK(meshFacts(out).euler==2);
         const double expected=testPi*minor*minor*(testPi*major/2);
         NEAR(signedVolume(out),expected,0.003*expected);
         // Points lie on the quarter-torus tube to cubic-circle and endpoint
-        // chord-tangent accuracy; this is independent of the RMF implementation.
+        // chord-tangent accuracy, independent of the surface evaluator.
         double maxTubeError=0;
         for (const auto v:out.positions) {
-            const double tubeRadius=std::hypot(std::hypot(v.x,v.y)-major,v.z);
+            const double tubeRadius=std::hypot(std::hypot(v.x,v.z)-major,v.y);
             maxTubeError=std::max(maxTubeError,std::abs(tubeRadius-minor));
         }
         NEAR(maxTubeError,0,0.002*major);
     });
-    for (bool tapered:{false,true}) {
-        suite.add(std::string("cad/sweep_closed_circle_full_twist_")+(tapered?"tapered":"uniform"),[tapered](Test& t) {
+    for (bool reversed:{false,true}) {
+        suite.add(std::string("cad/sweep_closed_circle_")+(reversed?"reversed":"direct"),[reversed](Test& t) {
             constexpr double major=3,minor=0.25;
-            cad::SweepParams p; p.profileSubdiv=24; p.pathSubdiv=48; p.twistDeg=360;
-            p.scaleStart=1; p.scaleEnd=tapered?0.6:1;
+            const auto section=cadCircle(minor);
+            const auto path=cadCircle(major,1);
             CanonicalMesh out;
-            REQUIRE(cad::generateSweep(circleCage(minor),circleCage(major),p,out));
+            REQUIRE(test::generatorMesh({.type=SplineShapeType::Sweep},
+                                        {reversed?path:section,reversed?section:path},out));
             assertClosed(t,out); cadAssertAttributes(t,out); CHECK(meshFacts(out).euler==0);
-            const double baseVolume=2*testPi*testPi*major*minor*minor;
-            const double a=p.scaleStart,b=p.scaleEnd;
-            const double expected=baseVolume*(a*a+a*b+b*b)/3;
-            // The final closed-path span returns from scaleEnd to scaleStart.
-            // Its entire volume discrepancy is bounded by one of 192 spans;
-            // the remaining 0.3% covers cubic-circle and chord approximation.
-            const double tolerance=baseVolume*(0.003+(tapered?std::abs(a*a-b*b)/192:0));
-            NEAR(signedVolume(out),expected,tolerance);
-            if (!tapered) NEAR(surfaceArea(out),4*testPi*testPi*major*minor,0.005*4*testPi*testPi*major*minor);
-            double minRadius=std::numeric_limits<double>::infinity(),maxRadius=0;
+            const double expected=2*testPi*testPi*major*minor*minor;
+            NEAR(signedVolume(out),expected,0.003*expected);
+            NEAR(surfaceArea(out),4*testPi*testPi*major*minor,0.005*4*testPi*testPi*major*minor);
+            double radialError=0;
             for (const auto v:out.positions) {
-                const double radius=std::hypot(std::hypot(v.x,v.y)-major,v.z);
-                minRadius=std::min(minRadius,radius); maxRadius=std::max(maxRadius,radius);
+                const double radius=std::hypot(std::hypot(v.x,v.z)-major,v.y);
+                radialError=std::max(radialError,std::abs(radius-minor));
             }
-            CHECK(minRadius>=minor*std::min(a,b)-0.002*major);
-            CHECK(maxRadius<=minor*std::max(a,b)+0.002*major);
+            NEAR(radialError,0,0.002*major);
         });
     }
 }

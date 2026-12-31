@@ -80,7 +80,6 @@ std::string payloadKey(std::string_view sid, std::string_view reqId) {
 
 void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
     const std::shared_ptr<FrameAiSessionState>& state) {
-    auto readDouble = makeReadDouble();
 
     // =========================================================================
     // 13. Full Canonical Collaboration Coordination (`collab.*`, backed by collab::CollabStore)
@@ -123,8 +122,6 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         const bool replaced = observed[0] != state->fieldObservedRevisions[0];
         state->fieldObservedRevisions = observed;
         state->fieldObservedReplayRev = replay;
-        if (state->typedFieldCasGeneration >= 9007199254740991ull) state->typedFieldCasExhausted = true;
-        else ++state->typedFieldCasGeneration;
         if (replaced || replayed || state->fieldCasGeneration >= 9007199254740990ull) {
             state->collabDocEpoch = scene.allocateFreshGuid().toHex();
             state->fieldCasGeneration = 0;
@@ -237,9 +234,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         return formatCollabReceipt(r, sid, reqId, payload, include, false);
     };
 
-    bus.registerCommand(
-        {"collab.join", std::string(publicCommand("collab.join")->description),
-         {{"name", ArgType::String, true}, {"task", ArgType::String, false}, {"ttlSeconds", ArgType::Int, false}}},
+    bus.registerCommand(Operation::CollabJoin,
         [&scene, state, nowMs, currentDocStamp, pruneEvicted, collabStatePrefix, formatParticipant](const CommandArgs& args) -> CommandResult {
             const std::string& name = *CommandBus::getArg<std::string>(args, "name");
             const std::string task = CommandBus::getArg<std::string>(args, "task") ? *CommandBus::getArg<std::string>(args, "task") : "";
@@ -257,10 +252,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return CommandResult::data(std::move(root));
         });
 
-    bus.registerCommand(
-        {"collab.update", std::string(publicCommand("collab.update")->description),
-         {{"session", ArgType::String, true}, {"name", ArgType::String, false},
-          {"task", ArgType::String, false}, {"ttlSeconds", ArgType::Int, false}}},
+    bus.registerCommand(Operation::CollabUpdate,
         [state, nowMs, currentDocStamp, pruneEvicted, collabStatePrefix, formatParticipant](const CommandArgs& args) -> CommandResult {
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
             const auto* nArg = CommandBus::getArg<std::string>(args, "name");
@@ -282,9 +274,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return CommandResult::data(std::move(root));
         });
 
-    bus.registerCommand(
-        {"collab.leave", std::string(publicCommand("collab.leave")->description),
-         {{"session", ArgType::String, true}}},
+    bus.registerCommand(Operation::CollabLeave,
         [state, nowMs, currentDocStamp, pruneEvicted](const CommandArgs& args) -> CommandResult {
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
             std::vector<collab::RetainedKey> evicted;
@@ -293,9 +283,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return CommandResult::fields({{"left", existed}});
         });
 
-    bus.registerCommand(
-        {"collab.participants", std::string(publicCommand("collab.participants")->description),
-         {{"offset", ArgType::Int, false}, {"limit", ArgType::Int, false}}},
+    bus.registerCommand(Operation::CollabParticipants,
         [state, nowMs, currentDocStamp, pruneEvicted, collabStatePrefix, formatParticipant](const CommandArgs& args) -> CommandResult {
             std::vector<collab::RetainedKey> evicted;
             auto page = state->collabStore.participants(
@@ -314,10 +302,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return result;
         });
 
-    bus.registerCommand(
-        {"collab.claims", std::string(publicCommand("collab.claims")->description),
-         {{"offset", ArgType::Int, false}, {"limit", ArgType::Int, false}, {"session", ArgType::String, false},
-          {"ids", ArgType::Any, false}, {"descendants", ArgType::Bool, false}}},
+    bus.registerCommand(Operation::CollabClaims,
         [state, nowMs, currentDocStamp, collectOwners, readIdStrings, pruneEvicted, collabStatePrefix, formatClaim](const CommandArgs& args) -> CommandResult {
             const std::string filterSess = CommandBus::getArg<std::string>(args, "session") ? *CommandBus::getArg<std::string>(args, "session") : "";
             const bool desc = CommandBus::getArg<bool>(args, "descendants") ? *CommandBus::getArg<bool>(args, "descendants") : true;
@@ -348,10 +333,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return result;
         });
 
-    bus.registerCommand(
-        {"collab.claim", std::string(publicCommand("collab.claim")->description),
-         {{"session", ArgType::String, true}, {"ids", ArgType::Any, true},
-          {"task", ArgType::String, false}, {"descendants", ArgType::Bool, false}}},
+    bus.registerCommand(Operation::CollabClaim,
         [&scene, state, nowMs, currentDocStamp, collectOwners, readIdStrings, pruneEvicted, formatClaim](const CommandArgs& args) -> CommandResult {
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
             const auto* taskArg = CommandBus::getArg<std::string>(args, "task");
@@ -378,9 +360,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return result;
         });
 
-    bus.registerCommand(
-        {"collab.release", std::string(publicCommand("collab.release")->description),
-         {{"session", ArgType::String, true}, {"claim", ArgType::String, false}}},
+    bus.registerCommand(Operation::CollabRelease,
         [state, nowMs, currentDocStamp, pruneEvicted](const CommandArgs& args) -> CommandResult {
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
             const std::string targetClaim = CommandBus::getArg<std::string>(args, "claim") ? *CommandBus::getArg<std::string>(args, "claim") : "";
@@ -394,9 +374,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return CommandResult::fields({{"released", reply::list(released)}});
         });
 
-    bus.registerCommand(
-        {"collab.message", std::string(publicCommand("collab.message")->description),
-         {{"session", ArgType::String, true}, {"to", ArgType::String, false}, {"text", ArgType::String, true}}},
+    bus.registerCommand(Operation::CollabMessage,
         [state, nowMs, currentDocStamp, pruneEvicted](const CommandArgs& args) -> CommandResult {
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
             const std::string& text = *CommandBus::getArg<std::string>(args, "text");
@@ -411,10 +389,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return CommandResult::fields({{"cursor", msgCursor}, {"delivered", true}});
         });
 
-    bus.registerCommand(
-        {"collab.events", std::string(publicCommand("collab.events")->description),
-         {{"session", ArgType::String, false}, {"stream", ArgType::String, false},
-          {"after", ArgType::Int, false}, {"limit", ArgType::Int, false}}},
+    bus.registerCommand(Operation::CollabEvents,
         [state, nowMs, currentDocStamp, pruneEvicted, collabStatePrefix](const CommandArgs& args) -> CommandResult {
             const std::string sess = CommandBus::getArg<std::string>(args, "session") ? *CommandBus::getArg<std::string>(args, "session") : "";
             const std::string reqStream = CommandBus::getArg<std::string>(args, "stream") ? *CommandBus::getArg<std::string>(args, "stream") : "";
@@ -440,10 +415,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return result;
         });
 
-    bus.registerCommand(
-        {"collab.run", std::string(publicCommand("collab.run")->description),
-         {{"session", ArgType::String, true}, {"requestId", ArgType::String, true}, {"name", ArgType::String, true},
-          {"args", ArgType::Any, false}, {"document", ArgType::String, false}, {"expected", ArgType::Any, false}}},
+    bus.registerCommand(Operation::CollabRun,
         [&bus, &scene, state, nowMs, currentDocStamp, pruneEvicted, formatReceipt](const CommandArgs& args) -> CommandResult {
             const std::string& sid   = *CommandBus::getArg<std::string>(args, "session");
             const std::string& reqId = *CommandBus::getArg<std::string>(args, "requestId");
@@ -522,8 +494,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             }
 
             const std::string_view errCodeView = status.errorCode ? std::string_view(status.errorCode) : std::string_view{};
-            const size_t payBytes = captured ? captured->freeze(collab::kHistoryBytes)
-                : (sizeof(collab::RequestRecord) + status.errorMessage.size() + errCodeView.size());
+            const size_t payBytes = collabReplyBytes(captured.get(), errCodeView, status.errorMessage);
             evicted.clear();
             bool retained = false;
             const auto rec = state->collabStore.finishRun(
@@ -537,9 +508,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return formatReceipt(rec, sid, reqId, captured, true);
         });
 
-    bus.registerCommand(
-        {"collab.request", std::string(publicCommand("collab.request")->description),
-         {{"session", ArgType::String, true}, {"requestId", ArgType::String, true}, {"includeResult", ArgType::Bool, false}}},
+    bus.registerCommand(Operation::CollabRequest,
         [state, nowMs, currentDocStamp, pruneEvicted, formatReceipt](const CommandArgs& args) -> CommandResult {
             const std::string& sid   = *CommandBus::getArg<std::string>(args, "session");
             const std::string& reqId = *CommandBus::getArg<std::string>(args, "requestId");
@@ -561,15 +530,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     // =========================================================================
-    // 14. Canonical Web FrameFields (`fields.read/readBatch/write/list`) & AuthorData (`authorData.get/inspect/replace`)
-    //     Preserves legacy native parameter forms while conforming to canonical Web CAS + Undo contracts.
+    // Owner fields and author records share the document epoch and replay journal.
     // =========================================================================
-
-    auto typedFieldRevision = [state, fieldGeneration]() -> std::optional<u64> {
-        fieldGeneration();
-        if (state->typedFieldCasExhausted) return std::nullopt;
-        return state->typedFieldCasGeneration;
-    };
 
     auto resolveOwnerEntity = [&scene](const std::string& token, EntityId& outId, Guid128& outGuid, bool& outIsScene) -> bool {
         outId = EntityId::invalid();
@@ -772,122 +734,75 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         };
     };
 
-    bus.registerCommand(
-        {"fields.list", "List canonical owner fields, or native typed fields when owner is omitted",
-         {{"owner", ArgType::String, false}, {"entity", ArgType::EntityId, false}}},
-        [&scene, meshes, state, syncCollab, fieldGeneration, fieldRow, describeFields, typedFieldRevision](const CommandArgs& args) -> CommandResult {
+    bus.registerCommand(Operation::FieldsList,
+        [&scene, meshes, state, syncCollab, fieldGeneration, fieldRow, describeFields](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, HostEffectKind::PluginRuntimeOp, "fieldsList", args);
+                return suspendHostCommand(*state, scene, args);
             }
             syncCollab();
-            if (const auto* owner = CommandBus::getArg<std::string>(args, "owner")) {
-                if (!author_rules::isValidHex32(*owner)) {
-                    return {false, "Canonical native owner hash required", {}, "INVALID_ARGUMENT"};
-                }
-                const auto guid = Guid128::fromHex(*owner);
-                const EntityId id = guid ? scene.findByGuid(*guid) : EntityId::invalid();
-                if (!id.isValid() || !scene.isAlive(id)) {
-                    return {false, "Native owner is missing", {}, "NOT_FOUND"};
-                }
-                const u64 curRev = fieldGeneration();
-                const f64 obsFrame = scene.animation().timeline().currentFrame;
-                const std::string typeName = canonicalObjectType(scene, id);
-                const bool isIgnoredPlugin = pluginAuthoring(scene, id).has_value();
-
-                auto out = reply::object(2);
-                reply::field(out, "owner", *owner);
-                auto& fieldsOut = reply::field(out, "fields", reply::array());
-                const auto describe = describeFields(curRev, obsFrame);
-                auto append = [&](std::string fid) {
-                    const auto row = fieldRow(id, *owner, std::move(fid));
-                    if (row.observed.cls.supported) describe(row, fieldsOut.arrayVal.emplace_back());
-                };
-                append("name");
-                append("visible");
-                if (!isIgnoredPlugin) {
-                    for (const auto& spec : fields::nativeParamsForType(typeName))
-                        append("param:" + std::string(spec.key));
-                }
-                return CommandResult::data(std::move(out));
-            } else {
-                Guid128 ownerGuid{};
-                if (const auto* id = CommandBus::getArg<EntityId>(args, "entity")) {
-                    if (!scene.isAlive(*id)) return {false, "Unknown FrameField owner", {}, "NOT_FOUND"};
-                    ownerGuid = scene.guids()[scene.toDense(*id)];
-                }
-                auto fList = scene.fields().list(ownerGuid);
-                std::sort(fList.begin(), fList.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
-                const auto revision = typedFieldRevision();
-                if (!revision) return {false, "Legacy FrameField CAS revision capacity exhausted"};
-                auto out = reply::array(fList.size());
-                for (const auto& entry : fList) {
-                    auto& row = reply::item(out, reply::object(3));
-                    reply::field(row, "name", entry.name);
-                    reply::field(row, "kind", entry.kind);
-                    reply::field(row, "rev", *revision);
-                }
-                return CommandResult::data(std::move(out));
+            const auto* owner = CommandBus::getArg<std::string>(args, "owner");
+            if (!author_rules::isValidHex32(*owner)) {
+                return {false, "Canonical native owner hash required", {}, "INVALID_ARGUMENT"};
             }
+            const auto guid = Guid128::fromHex(*owner);
+            const EntityId id = guid ? scene.findByGuid(*guid) : EntityId::invalid();
+            if (!id.isValid() || !scene.isAlive(id)) {
+                return {false, "Native owner is missing", {}, "NOT_FOUND"};
+            }
+            const u64 curRev = fieldGeneration();
+            const f64 obsFrame = scene.animation().timeline().currentFrame;
+            const std::string typeName = canonicalObjectType(scene, id);
+            const bool isIgnoredPlugin = pluginAuthoring(scene, id).has_value();
+
+            auto out = reply::object(2);
+            reply::field(out, "owner", *owner);
+            auto& fieldsOut = reply::field(out, "fields", reply::array());
+            const auto describe = describeFields(curRev, obsFrame);
+            auto append = [&](std::string fid) {
+                const auto row = fieldRow(id, *owner, std::move(fid));
+                if (row.observed.cls.supported) describe(row, fieldsOut.arrayVal.emplace_back());
+            };
+            append("name");
+            append("visible");
+            if (!isIgnoredPlugin) {
+                for (const auto& spec : fields::nativeParamsForType(typeName))
+                    append("param:" + std::string(spec.key));
+            }
+            return CommandResult::data(std::move(out));
         });
 
-    bus.registerCommand(
-        {"fields.read", "Read a native metadata/parameter field (Web canonical owner+field or legacy typed name)",
-         {{"owner", ArgType::String, false}, {"field", ArgType::String, false},
-          {"name", ArgType::String, false}, {"entity", ArgType::EntityId, false}}},
-        [&scene, meshes, state, syncCollab, fieldGeneration, fieldRow, describeFields, typedFieldRevision](const CommandArgs& args) -> CommandResult {
+    bus.registerCommand(Operation::FieldsRead,
+        [&scene, meshes, state, syncCollab, fieldGeneration, fieldRow, describeFields](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, HostEffectKind::PluginRuntimeOp, "fieldsRead", args);
+                return suspendHostCommand(*state, scene, args);
             }
             syncCollab();
             const auto* owner = CommandBus::getArg<std::string>(args, "owner");
             const auto* field = CommandBus::getArg<std::string>(args, "field");
-            if (owner || field) {
-                if (!owner || !field) return {false, "Provide both owner and field", {}, "INVALID_ARGUMENT"};
-                if (!author_rules::isValidHex32(*owner)) {
-                    return {false, "Canonical native owner hash required", {}, "INVALID_ARGUMENT"};
-                }
-                // Single reads resolve the owner before field classification.
-                // Batch reads validate item shape first as a separate contract.
-                const auto guid = Guid128::fromHex(*owner);
-                const EntityId eid = guid ? scene.findByGuid(*guid) : EntityId::invalid();
-                if (!eid.isValid() || !scene.isAlive(eid)) {
-                    return {false, "Native owner is missing", {}, "NOT_FOUND"};
-                }
-                const u64 curRev = fieldGeneration();
-                const f64 obsFrame = scene.animation().timeline().currentFrame;
-                const auto row = fieldRow(eid, *owner, *field);
-                if (!row.observed.cls.supported) return {false, "Unsupported native field", {}, "UNSUPPORTED"};
-                FrameValue out;
-                describeFields(curRev, obsFrame)(row, out);
-                return CommandResult::data(std::move(out));
+            if (!owner || !field) return {false, "Provide both owner and field", {}, "INVALID_ARGUMENT"};
+            if (!author_rules::isValidHex32(*owner)) {
+                return {false, "Canonical native owner hash required", {}, "INVALID_ARGUMENT"};
             }
-            const auto* nm = CommandBus::getArg<std::string>(args, "name");
-            if (!nm) return {false, "Provide owner+field or name", {}, "INVALID_ARGUMENT"};
-            Guid128 ownerG{};
-            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) {
-                if (!scene.isAlive(*e)) return {false, "Unknown FrameField owner", {}, "NOT_FOUND"};
-                ownerG = scene.guids()[scene.toDense(*e)];
+            // Single reads resolve the owner before field classification.
+            // Batch reads validate item shape first as a separate contract.
+            const auto guid = Guid128::fromHex(*owner);
+            const EntityId eid = guid ? scene.findByGuid(*guid) : EntityId::invalid();
+            if (!eid.isValid() || !scene.isAlive(eid)) {
+                return {false, "Native owner is missing", {}, "NOT_FOUND"};
             }
-            const auto* fe = scene.fields().read(ownerG, *nm);
-            if (!fe) return {false, "FrameField not found: " + *nm, {}, "NOT_FOUND"};
-            const auto revision = typedFieldRevision();
-            if (!revision) return {false, "Legacy FrameField CAS revision capacity exhausted"};
-            auto out = reply::object(4);
-            reply::field(out, "name", fe->name);
-            reply::field(out, "kind", fe->kind);
-            reply::field(out, "rev", *revision);
-            if (fe->kind == "number") reply::field(out, "value", fe->numVal);
-            else if (fe->kind == "bool" || fe->kind == "boolean") reply::field(out, "value", fe->boolVal);
-            else reply::field(out, "value", fe->strVal);
+            const u64 curRev = fieldGeneration();
+            const f64 obsFrame = scene.animation().timeline().currentFrame;
+            const auto row = fieldRow(eid, *owner, *field);
+            if (!row.observed.cls.supported) return {false, "Unsupported native field", {}, "UNSUPPORTED"};
+            FrameValue out;
+            describeFields(curRev, obsFrame)(row, out);
             return CommandResult::data(std::move(out));
         });
 
-    bus.registerCommand(
-        {"fields.readBatch", "Read ordered native fields in one synchronous epoch observation",
-         {{"reads", ArgType::Any, true}, {"epoch", ArgType::String, false}}},
+    bus.registerCommand(Operation::FieldsReadBatch,
         [&scene, meshes, state, syncCollab, fieldGeneration, fieldRow, describeFields](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, HostEffectKind::PluginRuntimeOp, "fieldsReadBatch", args);
+                return suspendHostCommand(*state, scene, args);
             }
             syncCollab();
             const ValueArgument readsInput{args, "reads"};
@@ -930,519 +845,447 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return result;
         });
 
-    bus.registerCommand(
-        {"fields.write", "Atomically write native metadata/parameter fields with CAS + 1 Undo (or legacy typed FrameField)",
-         {{"writes", ArgType::Any, false}, {"name", ArgType::String, false}, {"kind", ArgType::String, false},
-          {"numValue", ArgType::Double, false}, {"boolValue", ArgType::Bool, false},
-          {"value", ArgType::String, false}, {"entity", ArgType::EntityId, false},
-          {"expectedRevision", ArgType::Int, false}}},
-        [&scene, meshes, state, readDouble, syncCollab, observeField, fieldRow, describeFields, typedFieldRevision, fieldGeneration, observeFieldRevisions, valueMatchesEnum](const CommandArgs& args) -> CommandResult {
+    bus.registerCommand(Operation::FieldsWrite,
+        [&scene, meshes, state, syncCollab, observeField, fieldRow, describeFields, fieldGeneration, observeFieldRevisions, valueMatchesEnum](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, HostEffectKind::PluginRuntimeOp, "fieldsWrite", args);
+                return suspendHostCommand(*state, scene, args);
             }
             syncCollab();
-            if (args.contains("writes")) {
-                const ValueArgument writesInput{args, "writes"};
-                if (!writesInput) return {false, "Invalid field write batch", {}, "INVALID_ARGUMENT"};
-                const auto& arr = writesInput.value();
-                if (arr.kind != FrameValue::Kind::Array ||
-                    arr.arrayVal.empty()) {
-                    return {false, "Invalid field write batch", {}, "INVALID_ARGUMENT"};
+            const ValueArgument writesInput{args, "writes"};
+            if (!writesInput) return {false, "Invalid field write batch", {}, "INVALID_ARGUMENT"};
+            const auto& arr = writesInput.value();
+            if (arr.kind != FrameValue::Kind::Array ||
+                arr.arrayVal.empty()) {
+                return {false, "Invalid field write batch", {}, "INVALID_ARGUMENT"};
+            }
+            struct OwnerBag {
+                Guid128 guid{};
+                std::optional<parametric::ParamSolidDesc> beforeSolid, afterSolid;
+                std::optional<SplinePatchParams> beforePatch, afterPatch;
+                std::optional<cad::UniteParams> beforeUnite, afterUnite;
+                std::optional<plants::PlantParams> beforePlant, afterPlant;
+                std::optional<CameraParams> beforeCamera, afterCamera;
+                std::optional<StockAssetParams> beforeStock, afterStock;
+                std::vector<std::pair<Guid128, std::pair<u32, f64>>> beforeMeshCrease, afterMeshCrease;
+                bool touchedParams = false, touchedMeshCrease = false;
+                bool capturedParams = false;
+
+                bool changed() const { return touchedParams; }
+                u64 nestedBytes() const {
+                    using namespace store_detail;
+                    u64 bytes = vectorHeapBytes(beforeMeshCrease) + vectorHeapBytes(afterMeshCrease);
+                    if (beforeSolid) bytes += solidHeapBytes(*beforeSolid) + solidHeapBytes(*afterSolid);
+                    if (beforePatch) bytes += patchUvHeapBytes(beforePatch->patchUV) + patchUvHeapBytes(afterPatch->patchUV);
+                    if (beforePlant) bytes += plantHeapBytes(*beforePlant) + plantHeapBytes(*afterPlant);
+                    if (beforeCamera) bytes += cameraHeapBytes(*beforeCamera) + cameraHeapBytes(*afterCamera);
+                    if (beforeStock) bytes += stockAssetHeapBytes(*beforeStock) + stockAssetHeapBytes(*afterStock);
+                    return bytes;
                 }
-                struct OwnerBag {
-                    Guid128 guid{};
-                    std::optional<parametric::ParamSolidDesc> beforeSolid, afterSolid;
-                    std::optional<SplinePatchParams> beforePatch, afterPatch;
-                    std::optional<cad::UniteParams> beforeUnite, afterUnite;
-                    std::optional<plants::PlantParams> beforePlant, afterPlant;
-                    std::optional<CameraParams> beforeCamera, afterCamera;
-                    std::optional<StockAssetParams> beforeStock, afterStock;
-                    std::vector<std::pair<Guid128, std::pair<u32, f64>>> beforeMeshCrease, afterMeshCrease;
-                    bool touchedParams = false, touchedMeshCrease = false;
-                    bool capturedParams = false;
+            };
+            // Borrow the parsed request for the duration of this synchronous command.
+            struct WriteRef {
+                EntityId eid;
+                const FrameValue* owner;
+                const FrameValue* field;
+                const FrameValue* value;
+            };
+            const u64 curRev = fieldGeneration();
+            std::vector<fields::FieldWriteCheckRow> checkRows;
+            checkRows.reserve(arr.arrayVal.size());
+            std::vector<WriteRef> refs;
+            refs.reserve(arr.arrayVal.size());
+            std::unordered_set<std::string> uniqueTargets;
+            std::unordered_map<Guid128, OwnerBag, Guid128Hash> bags;
+            std::vector<Guid128> bagOrder;
 
-                    bool changed() const { return touchedParams; }
-                    u64 nestedBytes() const {
-                        using namespace store_detail;
-                        u64 bytes = vectorHeapBytes(beforeMeshCrease) + vectorHeapBytes(afterMeshCrease);
-                        if (beforeSolid) bytes += solidHeapBytes(*beforeSolid) + solidHeapBytes(*afterSolid);
-                        if (beforePatch) bytes += patchUvHeapBytes(beforePatch->patchUV) + patchUvHeapBytes(afterPatch->patchUV);
-                        if (beforePlant) bytes += plantHeapBytes(*beforePlant) + plantHeapBytes(*afterPlant);
-                        if (beforeCamera) bytes += cameraHeapBytes(*beforeCamera) + cameraHeapBytes(*afterCamera);
-                        if (beforeStock) bytes += stockAssetHeapBytes(*beforeStock) + stockAssetHeapBytes(*afterStock);
-                        return bytes;
-                    }
-                };
-                // Borrow the parsed request for the duration of this synchronous command.
-                struct WriteRef {
-                    EntityId eid;
-                    const FrameValue* owner;
-                    const FrameValue* field;
-                    const FrameValue* value;
-                };
-                const u64 curRev = fieldGeneration();
-                std::vector<fields::FieldWriteCheckRow> checkRows;
-                checkRows.reserve(arr.arrayVal.size());
-                std::vector<WriteRef> refs;
-                refs.reserve(arr.arrayVal.size());
-                std::unordered_set<std::string> uniqueTargets;
-                std::unordered_map<Guid128, OwnerBag, Guid128Hash> bags;
-                std::vector<Guid128> bagOrder;
+            auto getBag = [&](const WriteRef& ref) -> OwnerBag& {
+                const EntityId eid = ref.eid;
+                const u32 sl = scene.toDense(eid);
+                const Guid128 guid = scene.guids()[sl];
+                auto [it, inserted] = bags.try_emplace(guid);
+                OwnerBag& b = it->second;
+                if (inserted) {
+                    b.guid = guid;
+                    bagOrder.push_back(guid);
+                }
+                // Metadata uses the portable PropertyBatch path without snapshotting params.
+                if (!b.capturedParams) {
+                    b.capturedParams = true;
+                    if (const auto* ps = scene.paramSolidDesc(eid)) { b.beforeSolid = *ps; b.afterSolid = *ps; }
+                    if (const auto* sp = scene.splinePatchParams(eid)) { b.beforePatch = *sp; b.afterPatch = *sp; }
+                    if (const auto* up = scene.uniteParams(eid)) { b.beforeUnite = *up; b.afterUnite = *up; }
+                    if (const auto* pl = scene.plantParams(eid)) { b.beforePlant = *pl; b.afterPlant = *pl; }
+                    if (const auto* cp = scene.cameraParams(eid)) { b.beforeCamera = *cp; b.afterCamera = *cp; }
+                    if (const auto* sa = scene.stockAssetParams(eid)) { b.beforeStock = *sa; b.afterStock = *sa; }
+                }
+                return b;
+            };
 
-                auto getBag = [&](const WriteRef& ref) -> OwnerBag& {
-                    const EntityId eid = ref.eid;
-                    const u32 sl = scene.toDense(eid);
-                    const Guid128 guid = scene.guids()[sl];
-                    auto [it, inserted] = bags.try_emplace(guid);
-                    OwnerBag& b = it->second;
-                    if (inserted) {
-                        b.guid = guid;
-                        bagOrder.push_back(guid);
-                    }
-                    // Metadata uses the portable PropertyBatch path without snapshotting params.
-                    if (!b.capturedParams) {
-                        b.capturedParams = true;
-                        if (const auto* ps = scene.paramSolidDesc(eid)) { b.beforeSolid = *ps; b.afterSolid = *ps; }
-                        if (const auto* sp = scene.splinePatchParams(eid)) { b.beforePatch = *sp; b.afterPatch = *sp; }
-                        if (const auto* up = scene.uniteParams(eid)) { b.beforeUnite = *up; b.afterUnite = *up; }
-                        if (const auto* pl = scene.plantParams(eid)) { b.beforePlant = *pl; b.afterPlant = *pl; }
-                        if (const auto* cp = scene.cameraParams(eid)) { b.beforeCamera = *cp; b.afterCamera = *cp; }
-                        if (const auto* sa = scene.stockAssetParams(eid)) { b.beforeStock = *sa; b.afterStock = *sa; }
-                    }
-                    return b;
-                };
-
-                for (const auto& item : arr.arrayVal) {
-                    fields::FieldWriteCheckRow row{};
-                    if (!commandKeys(item, {"owner", "field", "value", "epoch", "revision"})) {
-                        row.flags = fields::kWriteFlagOwnerInvalid;
-                        checkRows.push_back(row);
-                        continue;
-                    }
-                    const FrameValue* ow = item.findKey("owner");
-                    const FrameValue* fl = item.findKey("field");
-                    const FrameValue* vl = item.findKey("value");
-                    const FrameValue* ep = item.findKey("epoch");
-                    const FrameValue* rv = item.findKey("revision");
-                    const bool ownerOk = ow && ow->kind == FrameValue::Kind::String && author_rules::isValidHex32(ow->strVal);
-                    const bool fieldOk = fl && fl->kind == FrameValue::Kind::String && fields::validateFieldIdUtf8(fl->strVal);
-                    if (!ownerOk) row.flags |= fields::kWriteFlagOwnerInvalid;
-                    if (!fieldOk) row.flags |= fields::kWriteFlagFieldInvalid;
-                    if (!vl || !ep || ep->kind != FrameValue::Kind::String || !rv || rv->kind != FrameValue::Kind::Double ||
-                        std::trunc(rv->dblVal) != rv->dblVal || rv->dblVal < 0.0 || rv->dblVal >= 9007199254740991.0) {
-                        row.flags |= fields::kWriteFlagOwnerInvalid;
-                        checkRows.push_back(row);
-                        continue;
-                    }
-                    if (ownerOk && fieldOk) {
-                        const std::string tkey = ow->strVal + ":" + fl->strVal;
-                        if (!uniqueTargets.insert(tkey).second) row.flags |= fields::kWriteFlagDuplicate;
-                    }
-                    EntityId eid{};
-                    if (ownerOk) {
-                        if (auto g = Guid128::fromHex(ow->strVal)) eid = scene.findByGuid(*g);
-                        if (!eid.isValid() || !scene.isAlive(eid)) row.flags |= fields::kWriteFlagMissingOwner;
-                    }
-                    if (ownerOk && fieldOk && eid.isValid() && scene.isAlive(eid)) {
-                        refs.push_back({eid, ow, fl, vl});
-                        const auto obs = observeField(eid, fl->strVal);
-                        if (!obs.cls.supported) {
-                            row.flags |= fields::kWriteFlagUnsupported;
-                        } else {
-                            if (obs.cls.isReadWrite) row.flags |= fields::kWriteFlagReadWrite;
-                            if (!obs.cls.unavailableReason.empty()) row.flags |= fields::kWriteFlagAnimated;
-                            if (ep->strVal == state->collabDocEpoch) row.flags |= fields::kWriteFlagEpochMatch;
-                            if (obs.cls.isReadWrite && static_cast<u64>(rv->dblVal) == curRev) row.flags |= fields::kWriteFlagRevisionMatch;
-                            if (obs.cls.isMetadata) {
-                                row.flags |= fields::kWriteFlagIsMetadata;
-                                if (fl->strVal == "name") {
-                                    row.flags |= fields::kWriteFlagIsName;
-                                    row.valueKind = static_cast<u32>(fields::ValueKind::String);
-                                    if (vl->kind == FrameValue::Kind::String) {
-                                        row.flags |= fields::kWriteFlagTypeOk;
-                                        if (fields::validateNativeNameUtf8(vl->strVal)) row.flags |= fields::kWriteFlagValueValid;
-                                    }
-                                } else {
-                                    row.valueKind = static_cast<u32>(fields::ValueKind::Boolean);
-                                    if (vl->kind == FrameValue::Kind::Bool) row.flags |= fields::kWriteFlagTypeOk | fields::kWriteFlagValueValid;
+            for (const auto& item : arr.arrayVal) {
+                fields::FieldWriteCheckRow row{};
+                if (!commandKeys(item, {"owner", "field", "value", "epoch", "revision"})) {
+                    row.flags = fields::kWriteFlagOwnerInvalid;
+                    checkRows.push_back(row);
+                    continue;
+                }
+                const FrameValue* ow = item.findKey("owner");
+                const FrameValue* fl = item.findKey("field");
+                const FrameValue* vl = item.findKey("value");
+                const FrameValue* ep = item.findKey("epoch");
+                const FrameValue* rv = item.findKey("revision");
+                const bool ownerOk = ow && ow->kind == FrameValue::Kind::String && author_rules::isValidHex32(ow->strVal);
+                const bool fieldOk = fl && fl->kind == FrameValue::Kind::String && fields::validateFieldIdUtf8(fl->strVal);
+                if (!ownerOk) row.flags |= fields::kWriteFlagOwnerInvalid;
+                if (!fieldOk) row.flags |= fields::kWriteFlagFieldInvalid;
+                if (!vl || !ep || ep->kind != FrameValue::Kind::String || !rv || rv->kind != FrameValue::Kind::Double ||
+                    std::trunc(rv->dblVal) != rv->dblVal || rv->dblVal < 0.0 || rv->dblVal >= 9007199254740991.0) {
+                    row.flags |= fields::kWriteFlagOwnerInvalid;
+                    checkRows.push_back(row);
+                    continue;
+                }
+                if (ownerOk && fieldOk) {
+                    const std::string tkey = ow->strVal + ":" + fl->strVal;
+                    if (!uniqueTargets.insert(tkey).second) row.flags |= fields::kWriteFlagDuplicate;
+                }
+                EntityId eid{};
+                if (ownerOk) {
+                    if (auto g = Guid128::fromHex(ow->strVal)) eid = scene.findByGuid(*g);
+                    if (!eid.isValid() || !scene.isAlive(eid)) row.flags |= fields::kWriteFlagMissingOwner;
+                }
+                if (ownerOk && fieldOk && eid.isValid() && scene.isAlive(eid)) {
+                    refs.push_back({eid, ow, fl, vl});
+                    const auto obs = observeField(eid, fl->strVal);
+                    if (!obs.cls.supported) {
+                        row.flags |= fields::kWriteFlagUnsupported;
+                    } else {
+                        if (obs.cls.isReadWrite) row.flags |= fields::kWriteFlagReadWrite;
+                        if (!obs.cls.unavailableReason.empty()) row.flags |= fields::kWriteFlagAnimated;
+                        if (ep->strVal == state->collabDocEpoch) row.flags |= fields::kWriteFlagEpochMatch;
+                        if (obs.cls.isReadWrite && static_cast<u64>(rv->dblVal) == curRev) row.flags |= fields::kWriteFlagRevisionMatch;
+                        if (obs.cls.isMetadata) {
+                            row.flags |= fields::kWriteFlagIsMetadata;
+                            if (fl->strVal == "name") {
+                                row.flags |= fields::kWriteFlagIsName;
+                                row.valueKind = static_cast<u32>(fields::ValueKind::String);
+                                if (vl->kind == FrameValue::Kind::String) {
+                                    row.flags |= fields::kWriteFlagTypeOk;
+                                    if (fields::validateNativeNameUtf8(vl->strVal)) row.flags |= fields::kWriteFlagValueValid;
                                 }
                             } else {
-                                const auto& spec = *obs.cls.spec;
-                                if (obs.availability == "available") row.flags |= fields::kWriteFlagValueAvail;
-                                if (!obs.choices.empty()) {
-                                    row.valueKind = static_cast<u32>(fields::ValueKind::Enum);
-                                    if (vl->kind == FrameValue::Kind::String) {
-                                        row.flags |= fields::kWriteFlagTypeOk;
-                                        if (valueMatchesEnum(*vl, obs.choices)) row.flags |= fields::kWriteFlagEnumOk;
-                                    }
-                                } else if (spec.kind == fields::ValueKind::Number) {
-                                    row.valueKind = static_cast<u32>(fields::ValueKind::Number);
-                                    if (vl->kind == FrameValue::Kind::Double && std::isfinite(vl->dblVal)) {
-                                        row.flags |= fields::kWriteFlagTypeOk;
-                                        row.numValue = vl->dblVal;
-                                    }
-                                    if ((spec.flags & fields::kFieldHasMin) != 0u) { row.flags |= fields::kWriteFlagHasMin; row.minVal = spec.minVal; }
-                                    if ((spec.flags & fields::kFieldHasMax) != 0u) { row.flags |= fields::kWriteFlagHasMax; row.maxVal = spec.maxVal; }
-                                    if ((spec.flags & fields::kFieldIsInteger) != 0u) row.flags |= fields::kWriteFlagIsInteger;
-                                } else if (spec.kind == fields::ValueKind::Boolean) {
-                                    row.valueKind = static_cast<u32>(fields::ValueKind::Boolean);
-                                    if (vl->kind == FrameValue::Kind::Bool) row.flags |= fields::kWriteFlagTypeOk | fields::kWriteFlagValueValid;
-                                } else if (spec.kind == fields::ValueKind::String) {
-                                    row.valueKind = static_cast<u32>(fields::ValueKind::String);
-                                    if (vl->kind == FrameValue::Kind::String) {
-                                        row.flags |= fields::kWriteFlagTypeOk;
-                                        if (fields::validateParamStringUtf8(vl->strVal)) row.flags |= fields::kWriteFlagParamStringOk;
-                                    }
+                                row.valueKind = static_cast<u32>(fields::ValueKind::Boolean);
+                                if (vl->kind == FrameValue::Kind::Bool) row.flags |= fields::kWriteFlagTypeOk | fields::kWriteFlagValueValid;
+                            }
+                        } else {
+                            const auto& spec = *obs.cls.spec;
+                            if (obs.availability == "available") row.flags |= fields::kWriteFlagValueAvail;
+                            if (!obs.choices.empty()) {
+                                row.valueKind = static_cast<u32>(fields::ValueKind::Enum);
+                                if (vl->kind == FrameValue::Kind::String) {
+                                    row.flags |= fields::kWriteFlagTypeOk;
+                                    if (valueMatchesEnum(*vl, obs.choices)) row.flags |= fields::kWriteFlagEnumOk;
+                                }
+                            } else if (spec.kind == fields::ValueKind::Number) {
+                                row.valueKind = static_cast<u32>(fields::ValueKind::Number);
+                                if (vl->kind == FrameValue::Kind::Double && std::isfinite(vl->dblVal)) {
+                                    row.flags |= fields::kWriteFlagTypeOk;
+                                    row.numValue = vl->dblVal;
+                                }
+                                if ((spec.flags & fields::kFieldHasMin) != 0u) { row.flags |= fields::kWriteFlagHasMin; row.minVal = spec.minVal; }
+                                if ((spec.flags & fields::kFieldHasMax) != 0u) { row.flags |= fields::kWriteFlagHasMax; row.maxVal = spec.maxVal; }
+                                if ((spec.flags & fields::kFieldIsInteger) != 0u) row.flags |= fields::kWriteFlagIsInteger;
+                            } else if (spec.kind == fields::ValueKind::Boolean) {
+                                row.valueKind = static_cast<u32>(fields::ValueKind::Boolean);
+                                if (vl->kind == FrameValue::Kind::Bool) row.flags |= fields::kWriteFlagTypeOk | fields::kWriteFlagValueValid;
+                            } else if (spec.kind == fields::ValueKind::String) {
+                                row.valueKind = static_cast<u32>(fields::ValueKind::String);
+                                if (vl->kind == FrameValue::Kind::String) {
+                                    row.flags |= fields::kWriteFlagTypeOk;
+                                    if (fields::validateParamStringUtf8(vl->strVal)) row.flags |= fields::kWriteFlagParamStringOk;
                                 }
                             }
                         }
                     }
-                    checkRows.push_back(row);
                 }
+                checkRows.push_back(row);
+            }
 
-                u32 failedIdx = 0u;
-                const auto verdict = fields::validateWriteBatch(checkRows, failedIdx);
-                if (verdict != fields::FieldStatus::Ok) {
-                    std::string errMsg = fields::statusErrorMessage(verdict);
-                    if (failedIdx < arr.arrayVal.size()) {
-                        const auto& fItem = arr.arrayVal[failedIdx];
-                        const FrameValue* ow = fItem.findKey("owner");
-                        const FrameValue* fl = fItem.findKey("field");
-                        const std::string fName = (fl && fl->kind == FrameValue::Kind::String) ? fl->strVal : "";
-                        const std::string pKey = fName.starts_with("param:") ? fName.substr(6) : fName;
-                        if (verdict == fields::FieldStatus::InvalidArgument && ow && ow->kind == FrameValue::Kind::String &&
-                            !author_rules::isValidHex32(ow->strVal)) {
-                            errMsg = "Invalid canonical owner hash";
-                        } else if (verdict == fields::FieldStatus::TypeMismatch) {
-                            errMsg = (fName == "name" || fName == "visible") ? ("Invalid native " + fName) : ("Invalid parameter " + pKey);
-                        } else if (verdict == fields::FieldStatus::OutOfRange || verdict == fields::FieldStatus::NotInteger) {
-                            errMsg = "Parameter outside declared range: " + pKey;
-                        } else if (verdict == fields::FieldStatus::InvalidEnum || verdict == fields::FieldStatus::InvalidParamString) {
-                            errMsg = "Invalid parameter " + pKey;
-                        }
+            u32 failedIdx = 0u;
+            const auto verdict = fields::validateWriteBatch(checkRows, failedIdx);
+            if (verdict != fields::FieldStatus::Ok) {
+                std::string errMsg = fields::statusErrorMessage(verdict);
+                if (failedIdx < arr.arrayVal.size()) {
+                    const auto& fItem = arr.arrayVal[failedIdx];
+                    const FrameValue* ow = fItem.findKey("owner");
+                    const FrameValue* fl = fItem.findKey("field");
+                    const std::string fName = (fl && fl->kind == FrameValue::Kind::String) ? fl->strVal : "";
+                    const std::string pKey = fName.starts_with("param:") ? fName.substr(6) : fName;
+                    if (verdict == fields::FieldStatus::InvalidArgument && ow && ow->kind == FrameValue::Kind::String &&
+                        !author_rules::isValidHex32(ow->strVal)) {
+                        errMsg = "Invalid canonical owner hash";
+                    } else if (verdict == fields::FieldStatus::TypeMismatch) {
+                        errMsg = (fName == "name" || fName == "visible") ? ("Invalid native " + fName) : ("Invalid parameter " + pKey);
+                    } else if (verdict == fields::FieldStatus::OutOfRange || verdict == fields::FieldStatus::NotInteger) {
+                        errMsg = "Parameter outside declared range: " + pKey;
+                    } else if (verdict == fields::FieldStatus::InvalidEnum || verdict == fields::FieldStatus::InvalidParamString) {
+                        errMsg = "Invalid parameter " + pKey;
                     }
-                    return {false, errMsg, {}, fields::statusErrorCode(verdict)};
                 }
-                // Stage only validated rows. In particular, never convert a rejected
-                // out-of-range double to u32, even in a temporary owner snapshot.
-                // Apply a tree preset before its sibling fields in either input order.
-                for (const auto& ref : refs) {
-                    if (ref.field->strVal != "param:type" || !scene.plantParams(ref.eid)) continue;
+                return {false, errMsg, {}, fields::statusErrorCode(verdict)};
+            }
+            // Stage only validated rows. In particular, never convert a rejected
+            // out-of-range double to u32, even in a temporary owner snapshot.
+            // Apply a tree preset before its sibling fields in either input order.
+            for (const auto& ref : refs) {
+                if (ref.field->strVal != "param:type" || !scene.plantParams(ref.eid)) continue;
+                OwnerBag& bag = getBag(ref);
+                bag.touchedParams |= setPlantProperty(*bag.afterPlant, "type", *ref.value);
+            }
+
+            std::vector<SceneStore::PropertyUpdate> propUpdates;
+            for (const auto& ref : refs) {
+                const FrameValue* fl = ref.field;
+                const FrameValue* vl = ref.value;
+                if (fl->strVal == "name" && vl->kind == FrameValue::Kind::String) {
+                    propUpdates.push_back({ref.eid, vl->strVal, {}, {}});
+                } else if (fl->strVal == "visible" && vl->kind == FrameValue::Kind::Bool) {
+                    propUpdates.push_back({ref.eid, {}, vl->boolVal, {}});
+                } else if (fl->strVal.starts_with("param:")) {
                     OwnerBag& bag = getBag(ref);
-                    bag.touchedParams |= setPlantProperty(*bag.afterPlant, "type", *ref.value);
+                    const std::string_view pName = std::string_view(fl->strVal).substr(6);
+                    if (pName == "crease angle") {
+                        const f64 target = vl->dblVal;
+                        if (bag.afterStock || bag.afterPlant) {
+                            f64& authored = bag.afterStock ? bag.afterStock->creaseAngleDeg : bag.afterPlant->creaseAngleDeg;
+                            if (authored == target) continue;
+                            authored = target;
+                            bag.touchedParams = true;
+                        }
+                        // Snapshot only angle changes. Other fields must not capture
+                        // or rebind generated mesh slots when their history replays.
+                        auto capture = [&](EntityId id) {
+                            const u32 slot = scene.toDense(id);
+                            const u32 mi = scene.meshIndices()[slot];
+                            f64 curAngle = 0.0;
+                            if (meshes) {
+                                if (mi >= meshes->size()) return;
+                                curAngle = (*meshes)[mi].creaseAngleDeg;
+                            } else {
+                                HostMeshMeta meta{};
+                                if (!scene.resolveMeshMeta(mi, meta)) return;
+                                curAngle = meta.creaseAngleDeg;
+                            }
+                            if (curAngle == target) return;
+                            const Guid128 guid = scene.guids()[slot];
+                            bag.beforeMeshCrease.push_back({guid, {mi, curAngle}});
+                            bag.afterMeshCrease.push_back({guid, {mi, target}});
+                            bag.touchedParams = bag.touchedMeshCrease = true;
+                        };
+                        if (bag.afterStock) {
+                            // subtreeOf already includes the root.
+                            for (EntityId id : scene.subtreeOf(ref.eid)) capture(id);
+                        } else capture(ref.eid);
+                    } else if (bag.afterSolid && bag.afterSolid->shape == SplineShapeType::Cube && vl->kind == FrameValue::Kind::Double) {
+                        const f64 mm = (vl->dblVal == 0.0) ? 0.0 : vl->dblVal;
+                        const f64 metersVal = mm * 0.001;
+                        auto& ns = *bag.afterSolid;
+                        if (pName == "size x" && ns.exactSizeX.resolve(ns.sizeX, 1000.0) != mm) {
+                            ns.sizeX = metersVal; ns.exactSizeX.record(mm, ns.sizeX); bag.touchedParams = true;
+                        } else if (pName == "size y" && ns.exactSizeY.resolve(ns.sizeY, 1000.0) != mm) {
+                            ns.sizeY = metersVal; ns.exactSizeY.record(mm, ns.sizeY); bag.touchedParams = true;
+                        } else if (pName == "size z" && ns.exactSizeZ.resolve(ns.sizeZ, 1000.0) != mm) {
+                            ns.sizeZ = metersVal; ns.exactSizeZ.record(mm, ns.sizeZ); bag.touchedParams = true;
+                        }
+                    } else if (bag.afterPatch) {
+                        auto& np = *bag.afterPatch;
+                        if (pName == "mode" && vl->kind == FrameValue::Kind::String) {
+                            const auto m = (vl->strVal == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad;
+                            if (np.mode != m) { np.mode = m; bag.touchedParams = true; }
+                        } else if (pName == "subdivision" && vl->kind == FrameValue::Kind::Double) {
+                            const u32 s = static_cast<u32>(vl->dblVal);
+                            if (np.subdiv != s) { np.subdiv = s; bag.touchedParams = true; }
+                        } else if (pName == "auto lod" && vl->kind == FrameValue::Kind::Bool) {
+                            if (np.autoLod != vl->boolVal) { np.autoLod = vl->boolVal; bag.touchedParams = true; }
+                        }
+                    } else if (bag.afterUnite) {
+                        auto& nu = *bag.afterUnite;
+                        if (pName == "resolution" && vl->kind == FrameValue::Kind::Double) {
+                            const u32 r = static_cast<u32>(vl->dblVal);
+                            if (nu.resolution != r) { nu.resolution = r; bag.touchedParams = true; }
+                        } else if (pName == "smoothing" && vl->kind == FrameValue::Kind::Double) {
+                            if (nu.smoothingMm != vl->dblVal) { nu.smoothingMm = vl->dblVal; bag.touchedParams = true; }
+                        } else if (pName == "optimize" && vl->kind == FrameValue::Kind::Double) {
+                            const u32 op = static_cast<u32>(vl->dblVal);
+                            if (nu.optimize != op) { nu.optimize = op; bag.touchedParams = true; }
+                        } else if (pName == "fast" && vl->kind == FrameValue::Kind::Bool) {
+                            if (nu.fast != vl->boolVal) { nu.fast = vl->boolVal; bag.touchedParams = true; }
+                        }
+                    } else if (bag.afterCamera && pName == "samples" && vl->kind == FrameValue::Kind::Double) {
+                        const u32 smp = static_cast<u32>(vl->dblVal);
+                        if (bag.afterCamera->samples != smp) { bag.afterCamera->samples = smp; bag.touchedParams = true; }
+                    } else if (bag.afterPlant && pName != "type") {
+                        bag.touchedParams |= setPlantProperty(*bag.afterPlant, pName, *vl);
+                    }
                 }
-
-                std::vector<SceneStore::PropertyUpdate> propUpdates;
-                for (const auto& ref : refs) {
-                    const FrameValue* fl = ref.field;
-                    const FrameValue* vl = ref.value;
-                    if (fl->strVal == "name" && vl->kind == FrameValue::Kind::String) {
-                        propUpdates.push_back({ref.eid, vl->strVal, {}, {}});
-                    } else if (fl->strVal == "visible" && vl->kind == FrameValue::Kind::Bool) {
-                        propUpdates.push_back({ref.eid, {}, vl->boolVal, {}});
-                    } else if (fl->strVal.starts_with("param:")) {
-                        OwnerBag& bag = getBag(ref);
-                        const std::string_view pName = std::string_view(fl->strVal).substr(6);
-                        if (pName == "crease angle") {
-                            const f64 target = vl->dblVal;
-                            if (bag.afterStock || bag.afterPlant) {
-                                f64& authored = bag.afterStock ? bag.afterStock->creaseAngleDeg : bag.afterPlant->creaseAngleDeg;
-                                if (authored == target) continue;
-                                authored = target;
-                                bag.touchedParams = true;
-                            }
-                            // Snapshot only angle changes. Other fields must not capture
-                            // or rebind generated mesh slots when their history replays.
-                            auto capture = [&](EntityId id) {
-                                const u32 slot = scene.toDense(id);
-                                const u32 mi = scene.meshIndices()[slot];
-                                f64 curAngle = 0.0;
-                                if (meshes) {
-                                    if (mi >= meshes->size()) return;
-                                    curAngle = (*meshes)[mi].creaseAngleDeg;
-                                } else {
-                                    HostMeshMeta meta{};
-                                    if (!scene.resolveMeshMeta(mi, meta)) return;
-                                    curAngle = meta.creaseAngleDeg;
-                                }
-                                if (curAngle == target) return;
-                                const Guid128 guid = scene.guids()[slot];
-                                bag.beforeMeshCrease.push_back({guid, {mi, curAngle}});
-                                bag.afterMeshCrease.push_back({guid, {mi, target}});
-                                bag.touchedParams = bag.touchedMeshCrease = true;
-                            };
-                            if (bag.afterStock) {
-                                // subtreeOf already includes the root.
-                                for (EntityId id : scene.subtreeOf(ref.eid)) capture(id);
-                            } else capture(ref.eid);
-                        } else if (bag.afterSolid && bag.afterSolid->shape == SplineShapeType::Cube && vl->kind == FrameValue::Kind::Double) {
-                            const f64 mm = (vl->dblVal == 0.0) ? 0.0 : vl->dblVal;
-                            const f64 metersVal = mm * 0.001;
-                            auto& ns = *bag.afterSolid;
-                            if (pName == "size x" && ns.exactSizeX.resolve(ns.sizeX, 1000.0) != mm) {
-                                ns.sizeX = metersVal; ns.exactSizeX.record(mm, ns.sizeX); bag.touchedParams = true;
-                            } else if (pName == "size y" && ns.exactSizeY.resolve(ns.sizeY, 1000.0) != mm) {
-                                ns.sizeY = metersVal; ns.exactSizeY.record(mm, ns.sizeY); bag.touchedParams = true;
-                            } else if (pName == "size z" && ns.exactSizeZ.resolve(ns.sizeZ, 1000.0) != mm) {
-                                ns.sizeZ = metersVal; ns.exactSizeZ.record(mm, ns.sizeZ); bag.touchedParams = true;
-                            }
-                        } else if (bag.afterPatch) {
-                            auto& np = *bag.afterPatch;
-                            if (pName == "mode" && vl->kind == FrameValue::Kind::String) {
-                                const auto m = (vl->strVal == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad;
-                                if (np.mode != m) { np.mode = m; bag.touchedParams = true; }
-                            } else if (pName == "subdivision" && vl->kind == FrameValue::Kind::Double) {
-                                const u32 s = static_cast<u32>(vl->dblVal);
-                                if (np.subdiv != s) { np.subdiv = s; bag.touchedParams = true; }
-                            } else if (pName == "auto lod" && vl->kind == FrameValue::Kind::Bool) {
-                                if (np.autoLod != vl->boolVal) { np.autoLod = vl->boolVal; bag.touchedParams = true; }
-                            }
-                        } else if (bag.afterUnite) {
-                            auto& nu = *bag.afterUnite;
-                            if (pName == "resolution" && vl->kind == FrameValue::Kind::Double) {
-                                const u32 r = static_cast<u32>(vl->dblVal);
-                                if (nu.resolution != r) { nu.resolution = r; bag.touchedParams = true; }
-                            } else if (pName == "smoothing" && vl->kind == FrameValue::Kind::Double) {
-                                if (nu.smoothingMm != vl->dblVal) { nu.smoothingMm = vl->dblVal; bag.touchedParams = true; }
-                            } else if (pName == "optimize" && vl->kind == FrameValue::Kind::Double) {
-                                const u32 op = static_cast<u32>(vl->dblVal);
-                                if (nu.optimize != op) { nu.optimize = op; bag.touchedParams = true; }
-                            } else if (pName == "fast" && vl->kind == FrameValue::Kind::Bool) {
-                                if (nu.fast != vl->boolVal) { nu.fast = vl->boolVal; bag.touchedParams = true; }
-                            }
-                        } else if (bag.afterCamera && pName == "samples" && vl->kind == FrameValue::Kind::Double) {
-                            const u32 smp = static_cast<u32>(vl->dblVal);
-                            if (bag.afterCamera->samples != smp) { bag.afterCamera->samples = smp; bag.touchedParams = true; }
-                        } else if (bag.afterPlant && pName != "type") {
-                            bag.touchedParams |= setPlantProperty(*bag.afterPlant, pName, *vl);
+            }
+            // Validate the combined write before touching any owner.
+            for (const auto& g : bagOrder) {
+                const auto& b = bags.at(g);
+                if (b.touchedParams && b.afterPlant && !plants::plantExpansionFits(*b.afterPlant))
+                    return {false, "Plant exceeds geometry precision or memory capacity", {}, "INVALID_ARGUMENT"};
+                if (b.touchedParams && b.afterUnite && b.afterUnite->resolution != b.beforeUnite->resolution &&
+                    !scene.uniteResolutionFits(b.afterUnite->resolution, scene.findByGuid(b.guid)))
+                    return {false, "Unite exceeds grid precision or memory capacity", {}, "INVALID_ARGUMENT"};
+                if (b.touchedParams && b.afterPatch && b.afterPatch->mode == SplinePatchMode::Organic &&
+                    (b.beforePatch->mode != b.afterPatch->mode || b.beforePatch->subdiv != b.afterPatch->subdiv) &&
+                    !scene.organicPatchFits(b.afterPatch->subdiv, scene.findByGuid(b.guid), b.afterPatch->hasPatchUV))
+                    return {false, "Organic subdivision exceeds index or memory capacity", {}, "INVALID_ARGUMENT"};
+                if (b.touchedParams && b.afterSolid && b.afterSolid->shape == SplineShapeType::Cube) {
+                    for (f64 dimM : {b.afterSolid->sizeX, b.afterSolid->sizeY, b.afterSolid->sizeZ}) {
+                        if (!std::isfinite(dimM) || !std::isfinite(static_cast<f32>(dimM))) {
+                            return {false, "Dimension parameter exceeds Float32 geometry range", {}, "INVALID_ARGUMENT"};
                         }
                     }
                 }
-                // Validate the combined write before touching any owner.
-                for (const auto& g : bagOrder) {
-                    const auto& b = bags.at(g);
-                    if (b.touchedParams && b.afterPlant && !plants::plantExpansionFits(*b.afterPlant))
-                        return {false, "Plant exceeds geometry precision or memory capacity", {}, "INVALID_ARGUMENT"};
-                    if (b.touchedParams && b.afterUnite && b.afterUnite->resolution != b.beforeUnite->resolution &&
-                        !scene.uniteResolutionFits(b.afterUnite->resolution, scene.findByGuid(b.guid)))
-                        return {false, "Unite exceeds grid precision or memory capacity", {}, "INVALID_ARGUMENT"};
-                    if (b.touchedParams && b.afterPatch && b.afterPatch->mode == SplinePatchMode::Organic &&
-                        (b.beforePatch->mode != b.afterPatch->mode || b.beforePatch->subdiv != b.afterPatch->subdiv) &&
-                        !scene.organicPatchFits(b.afterPatch->subdiv, scene.findByGuid(b.guid), b.afterPatch->hasPatchUV))
-                        return {false, "Organic subdivision exceeds index or memory capacity", {}, "INVALID_ARGUMENT"};
-                    if (b.touchedParams && b.afterSolid && b.afterSolid->shape == SplineShapeType::Cube) {
-                        for (f64 dimM : {b.afterSolid->sizeX, b.afterSolid->sizeY, b.afterSolid->sizeZ}) {
-                            if (!std::isfinite(dimM) || !std::isfinite(static_cast<f32>(dimM))) {
-                                return {false, "Dimension parameter exceeds Float32 geometry range", {}, "INVALID_ARGUMENT"};
-                            }
-                        }
-                    }
-                }
+            }
 
-                size_t changedCount = 0;
-                for (const auto& g : bagOrder) if (bags.at(g).changed()) ++changedCount;
-                HistoryEntry entry{};
-                entry.label = "Fields Write";
-                if (!propUpdates.empty()) {
-                    if (!scene.applyProperties(propUpdates, entry))
-                        return {false, "Invalid native name", {}, "INVALID_ARGUMENT"};
-                }
-                bool touchedMeshCrease = false;
-                if (changedCount) {
-                    // Allocate COW mesh slots upfront for any shared crease-angle owners.
-                    std::vector<u32> creaseMeshLeases;
-                    if (meshes) {
-                        for (const auto& g : bagOrder) {
-                            auto& b = bags.at(g);
-                            for (size_t ci = 0u; ci < b.afterMeshCrease.size(); ++ci) {
-                                const EntityId meid = scene.findByGuid(b.afterMeshCrease[ci].first);
-                                if (!meid.isValid() || !scene.isAlive(meid)) continue;
-                                const u32 curMi = scene.meshIndices()[scene.toDense(meid)];
-                                if (curMi >= meshes->size()) continue;
-                                // Deleted siblings still own their slots through history.
-                                creaseMeshLeases.push_back(curMi);
-                                if (isMeshSlotShared(scene, meid, curMi)) {
-                                    const u32 newMi = static_cast<u32>(meshes->size());
-                                    meshes->push_back((*meshes)[curMi]);
-                                    b.afterMeshCrease[ci].second.first = newMi;
-                                    creaseMeshLeases.push_back(newMi);
-                                }
-                            }
-                        }
-                    }
-
-                    std::vector<OwnerBag> changedBags;
-                    changedBags.reserve(changedCount);
+            size_t changedCount = 0;
+            for (const auto& g : bagOrder) if (bags.at(g).changed()) ++changedCount;
+            HistoryEntry entry{};
+            entry.label = "Fields Write";
+            if (!propUpdates.empty()) {
+                if (!scene.applyProperties(propUpdates, entry))
+                    return {false, "Invalid native name", {}, "INVALID_ARGUMENT"};
+            }
+            bool touchedMeshCrease = false;
+            if (changedCount) {
+                // Allocate COW mesh slots upfront for any shared crease-angle owners.
+                std::vector<u32> creaseMeshLeases;
+                if (meshes) {
                     for (const auto& g : bagOrder) {
                         auto& b = bags.at(g);
-                        if (b.changed()) changedBags.push_back(std::move(b));
-                    }
-
-                    auto applyBags = [meshes, state](SceneStore& targetScene, const std::vector<OwnerBag>& items, bool forward) {
-                        bool cadDirty = false;
-                        for (const auto& b : items) {
-                            const EntityId eid = targetScene.findByGuid(b.guid);
-                            if (!eid.isValid() || !targetScene.isAlive(eid)) continue;
-                            if (b.touchedParams) {
-                                if (b.beforeSolid && b.afterSolid) {
-                                    targetScene.setParamSolidDesc(eid, forward ? *b.afterSolid : *b.beforeSolid, false);
-                                    cadDirty = true;
-                                }
-                                if (b.beforePatch && b.afterPatch) {
-                                    targetScene.setSplinePatchParams(eid, forward ? *b.afterPatch : *b.beforePatch, false);
-                                    cadDirty = true;
-                                }
-                                if (b.beforeUnite && b.afterUnite) {
-                                    targetScene.setUniteParams(eid, forward ? *b.afterUnite : *b.beforeUnite, false);
-                                    cadDirty = true;
-                                }
-                                if (b.beforePlant && b.afterPlant) {
-                                    targetScene.setPlantParams(eid, forward ? *b.afterPlant : *b.beforePlant, false);
-                                    cadDirty = true;
-                                }
-                                if (b.beforeCamera && b.afterCamera) {
-                                    targetScene.setCameraParams(eid, forward ? *b.afterCamera : *b.beforeCamera, false);
-                                }
-                                if (b.beforeStock && b.afterStock) {
-                                    targetScene.setStockAssetParams(eid, forward ? *b.afterStock : *b.beforeStock, false);
-                                }
-                                if (meshes) {
-                                    const auto& vec = forward ? b.afterMeshCrease : b.beforeMeshCrease;
-                                    for (size_t ci = 0u; ci < vec.size(); ++ci) {
-                                        const auto& [mg, pairVal] = vec[ci];
-                                        const u32 targetMi = pairVal.first;
-                                        const f64 targetAng = pairVal.second;
-                                        if (targetMi >= meshes->size()) continue;
-                                        const EntityId meid = targetScene.findByGuid(mg);
-                                        if (meid.isValid() && targetScene.isAlive(meid)) {
-                                            if (targetScene.meshIndices()[targetScene.toDense(meid)] != targetMi) {
-                                                targetScene.setMeshIndex(meid, targetMi, (*meshes)[targetMi].sphere);
-                                            }
-                                        }
-                                        if ((*meshes)[targetMi].creaseAngleDeg != targetAng) {
-                                            (*meshes)[targetMi].setPolygonCreaseAngle(targetAng);
-                                        }
-                                    }
-                                } else {
-                                    const auto& vec = forward ? b.afterMeshCrease : b.beforeMeshCrease;
-                                    for (size_t ci = 0u; ci < vec.size(); ++ci) {
-                                        const auto& [mg, pairVal] = vec[ci];
-                                        const u32 targetMi = pairVal.first;
-                                        const f64 targetAng = pairVal.second;
-                                        HostMeshMeta meta{};
-                                        if (!targetScene.resolveMeshMeta(targetMi, meta)) continue;
-                                        if (meta.creaseAngleDeg != targetAng) {
-                                            meta.creaseAngleDeg = targetAng;
-                                            targetScene.setHostMeshMeta(targetMi, meta);
-                                            if (state && state->effects) {
-                                                state->effects->emitPostEffect(HostEffectKind::MeshSetCreaseAngle, reply::record({
-                                                    {"id", mg.toHex()}, {"meshIndex", targetMi}, {"creaseAngleDeg", targetAng}
-                                                }));
-                                            }
-                                        }
-                                    }
-                                }
+                        for (size_t ci = 0u; ci < b.afterMeshCrease.size(); ++ci) {
+                            const EntityId meid = scene.findByGuid(b.afterMeshCrease[ci].first);
+                            if (!meid.isValid() || !scene.isAlive(meid)) continue;
+                            const u32 curMi = scene.meshIndices()[scene.toDense(meid)];
+                            if (curMi >= meshes->size()) continue;
+                            // Deleted siblings still own their slots through history.
+                            creaseMeshLeases.push_back(curMi);
+                            if (isMeshSlotShared(scene, meid, curMi)) {
+                                const u32 newMi = static_cast<u32>(meshes->size());
+                                meshes->push_back((*meshes)[curMi]);
+                                b.afterMeshCrease[ci].second.first = newMi;
+                                creaseMeshLeases.push_back(newMi);
                             }
                         }
-                        if (cadDirty) {
-                            targetScene.markCadDirty();
+                    }
+                }
+
+                std::vector<OwnerBag> changedBags;
+                changedBags.reserve(changedCount);
+                for (const auto& g : bagOrder) {
+                    auto& b = bags.at(g);
+                    if (b.changed()) changedBags.push_back(std::move(b));
+                }
+
+                auto applyBags = [meshes, state](SceneStore& targetScene, const std::vector<OwnerBag>& items, bool forward) {
+                    bool cadDirty = false;
+                    for (const auto& b : items) {
+                        const EntityId eid = targetScene.findByGuid(b.guid);
+                        if (!eid.isValid() || !targetScene.isAlive(eid)) continue;
+                        if (b.touchedParams) {
+                            if (b.beforeSolid && b.afterSolid) {
+                                targetScene.setParamSolidDesc(eid, forward ? *b.afterSolid : *b.beforeSolid, false);
+                                cadDirty = true;
+                            }
+                            if (b.beforePatch && b.afterPatch) {
+                                targetScene.setSplinePatchParams(eid, forward ? *b.afterPatch : *b.beforePatch, false);
+                                cadDirty = true;
+                            }
+                            if (b.beforeUnite && b.afterUnite) {
+                                targetScene.setUniteParams(eid, forward ? *b.afterUnite : *b.beforeUnite, false);
+                                cadDirty = true;
+                            }
+                            if (b.beforePlant && b.afterPlant) {
+                                targetScene.setPlantParams(eid, forward ? *b.afterPlant : *b.beforePlant, false);
+                                cadDirty = true;
+                            }
+                            if (b.beforeCamera && b.afterCamera) {
+                                targetScene.setCameraParams(eid, forward ? *b.afterCamera : *b.beforeCamera, false);
+                            }
+                            if (b.beforeStock && b.afterStock) {
+                                targetScene.setStockAssetParams(eid, forward ? *b.afterStock : *b.beforeStock, false);
+                            }
                             if (meshes) {
-                                targetScene.publishCad(*meshes);
+                                const auto& vec = forward ? b.afterMeshCrease : b.beforeMeshCrease;
+                                for (size_t ci = 0u; ci < vec.size(); ++ci) {
+                                    const auto& [mg, pairVal] = vec[ci];
+                                    const u32 targetMi = pairVal.first;
+                                    const f64 targetAng = pairVal.second;
+                                    if (targetMi >= meshes->size()) continue;
+                                    const EntityId meid = targetScene.findByGuid(mg);
+                                    if (meid.isValid() && targetScene.isAlive(meid)) {
+                                        if (targetScene.meshIndices()[targetScene.toDense(meid)] != targetMi) {
+                                            targetScene.setMeshIndex(meid, targetMi, (*meshes)[targetMi].sphere);
+                                        }
+                                    }
+                                    if ((*meshes)[targetMi].creaseAngleDeg != targetAng) {
+                                        (*meshes)[targetMi].setPolygonCreaseAngle(targetAng);
+                                    }
+                                }
+                            } else {
+                                const auto& vec = forward ? b.afterMeshCrease : b.beforeMeshCrease;
+                                for (size_t ci = 0u; ci < vec.size(); ++ci) {
+                                    const auto& [mg, pairVal] = vec[ci];
+                                    const u32 targetMi = pairVal.first;
+                                    const f64 targetAng = pairVal.second;
+                                    HostMeshMeta meta{};
+                                    if (!targetScene.resolveMeshMeta(targetMi, meta)) continue;
+                                    if (meta.creaseAngleDeg != targetAng) {
+                                        meta.creaseAngleDeg = targetAng;
+                                        targetScene.setHostMeshMeta(targetMi, meta);
+                                    }
+                                }
                             }
                         }
-                    };
-
-                    // Both callbacks use one immutable snapshot. The default callback
-                    // allowance covers the shared handle, not its vector or nested data.
-                    const auto items = std::make_shared<const std::vector<OwnerBag>>(std::move(changedBags));
-                    HistoryCustomOp op{};
-                    op.approxBytes += store_detail::vectorHeapBytes(*items);
-                    for (const auto& b : *items) op.approxBytes += b.nestedBytes();
-                    op.meshLeases = std::move(creaseMeshLeases);
-                    op.sceneUndoFn = [applyBags, items](SceneStore& self) { applyBags(self, *items, false); };
-                    op.sceneRedoFn = [applyBags, items](SceneStore& self) { applyBags(self, *items, true); };
-                    for (const auto& b : *items) {
-                        if (b.touchedMeshCrease) { touchedMeshCrease = true; break; }
                     }
-                    entry.ops.emplace_back(std::move(op));
-                    applyBags(scene, *items, true);
-                }
-                if (!entry.ops.empty()) scene.commitHistory(std::move(entry));
-                if (touchedMeshCrease && observeFieldRevisions() == state->fieldObservedRevisions) {
-                    state->fieldObservedReplayRev = scene.historyReplayRevision();
-                    ++state->fieldCasGeneration;
-                }
+                    if (cadDirty) {
+                        targetScene.markCadDirty();
+                        if (meshes) {
+                            targetScene.publishCad(*meshes);
+                        }
+                    }
+                };
 
-                const u64 postRev = fieldGeneration();
-                const f64 postFrame = scene.animation().timeline().currentFrame;
-                std::vector<FieldRow> rows;
-                rows.reserve(refs.size());
-                for (const auto& ref : refs)
-                    rows.push_back(fieldRow(ref.eid, ref.owner->strVal, ref.field->strVal));
-                auto result = CommandResult::data(reply::array());
-                result.value->bind(result.value->root, {}, std::move(rows), describeFields(postRev, postFrame));
-                return result;
+                // Both callbacks use one immutable snapshot. The default callback
+                // allowance covers the shared handle, not its vector or nested data.
+                const auto items = std::make_shared<const std::vector<OwnerBag>>(std::move(changedBags));
+                HistoryCustomOp op{};
+                op.approxBytes += store_detail::vectorHeapBytes(*items);
+                for (const auto& b : *items) op.approxBytes += b.nestedBytes();
+                op.meshLeases = std::move(creaseMeshLeases);
+                op.sceneUndoFn = [applyBags, items](SceneStore& self) { applyBags(self, *items, false); };
+                op.sceneRedoFn = [applyBags, items](SceneStore& self) { applyBags(self, *items, true); };
+                for (const auto& b : *items) {
+                    if (b.touchedMeshCrease) { touchedMeshCrease = true; break; }
+                }
+                entry.ops.emplace_back(std::move(op));
+                applyBags(scene, *items, true);
+            }
+            if (!entry.ops.empty()) scene.commitHistory(std::move(entry));
+            if (touchedMeshCrease && observeFieldRevisions() == state->fieldObservedRevisions) {
+                state->fieldObservedReplayRev = scene.historyReplayRevision();
+                ++state->fieldCasGeneration;
             }
 
-            // Legacy native FrameFieldsStore path (used by native-specific/field-CAS/*)
-            const auto* nm = CommandBus::getArg<std::string>(args, "name");
-            if (!nm) return {false, "Provide writes array or name"};
-            Guid128 ownerG{};
-            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) {
-                if (!scene.isAlive(*e)) return {false, "Unknown FrameField owner"};
-                ownerG = scene.guids()[scene.toDense(*e)];
-            }
-            FrameFieldEntry fe{};
-            fe.name = *nm;
-            if (const auto* k = CommandBus::getArg<std::string>(args, "kind")) fe.kind = *k;
-            else if (args.contains("numValue")) fe.kind = "number";
-            else if (args.contains("boolValue")) fe.kind = "bool";
-            else fe.kind = "string";
-            if (args.contains("numValue")) fe.numVal = readDouble(args, "numValue", 0.0);
-            if (const auto* b = CommandBus::getArg<bool>(args, "boolValue")) fe.boolVal = *b;
-            if (const auto* s = CommandBus::getArg<std::string>(args, "value")) fe.strVal = *s;
-            if (fe.kind != "number" && fe.kind != "bool" && fe.kind != "boolean" && fe.kind != "string" && fe.kind != "json") {
-                return {false, "Unsupported FrameField kind"};
-            }
-            if (!std::isfinite(fe.numVal)) return {false, "FrameField number must be finite"};
-            if (const auto* r = CommandBus::getArg<i64>(args, "expectedRevision");
-                r && (*r < 0 || *r > 9007199254740991ll)) {
-                return {false, "FrameField expectedRevision must be a nonnegative safe integer"};
-            }
-            const bool hasExpRev = args.contains("expectedRevision");
-            const u64 expRev = CommandBus::getArg<i64>(args, "expectedRevision")
-                                   ? static_cast<u64>(std::max<i64>(0, *CommandBus::getArg<i64>(args, "expectedRevision")))
-                                   : 0ull;
-            const auto* old = scene.fields().read(ownerG, *nm);
-            const std::optional<FrameFieldEntry> before = old ? std::optional<FrameFieldEntry>(*old) : std::nullopt;
-            const auto currentRevision = typedFieldRevision();
-            if (!currentRevision) return {false, "Legacy FrameField CAS revision capacity exhausted"};
-            if (hasExpRev && ((expRev == 0ull && before.has_value()) ||
-                              (expRev > 0ull && (!before || *currentRevision != expRev)))) {
-                return {false, "FrameField CAS revision mismatch"};
-            }
-            if (before && before->kind == fe.kind && before->numVal == fe.numVal &&
-                before->boolVal == fe.boolVal && before->strVal == fe.strVal) return {true, "FrameField unchanged"};
-            if (*currentRevision >= 9007199254740991ull) return {false, "Legacy FrameField CAS revision capacity exhausted"};
-            std::string err;
-            if (!scene.fields().write(ownerG, std::move(fe), 0, &err)) return {false, err};
-            typedFieldRevision();
-            const FrameFieldEntry after = *scene.fields().read(ownerG, *nm);
-            HistoryCustomOp op{};
-            op.approxBytes = sizeof(FrameFieldEntry) * 2u + after.name.size() + after.kind.size() + after.strVal.size() +
-                             (before ? before->name.size() + before->kind.size() + before->strVal.size() : 0u);
-            const SceneStore* origScenePtr = &scene;
-            op.sceneUndoFn = [origScenePtr, ownerG, name = *nm, before, typedFieldRevision](SceneStore& self) {
-                if (before) self.fields().write(ownerG, *before);
-                else self.fields().remove(ownerG, name);
-                if (&self == origScenePtr) typedFieldRevision();
-            };
-            op.sceneRedoFn = [origScenePtr, ownerG, after, typedFieldRevision](SceneStore& self) {
-                self.fields().write(ownerG, after);
-                if (&self == origScenePtr) typedFieldRevision();
-            };
-            scene.commitHistory(HistoryEntry{"Write FrameField", {std::move(op)}});
-            return {true, "FrameField saved"};
+            const u64 postRev = fieldGeneration();
+            const f64 postFrame = scene.animation().timeline().currentFrame;
+            std::vector<FieldRow> rows;
+            rows.reserve(refs.size());
+            for (const auto& ref : refs)
+                rows.push_back(fieldRow(ref.eid, ref.owner->strVal, ref.field->strVal));
+            auto result = CommandResult::data(reply::array());
+            result.value->bind(result.value->root, {}, std::move(rows), describeFields(postRev, postFrame));
+            return result;
         });
 
     auto commitAuthorEnvelope = [&scene](Guid128 owner, AuthorEnvelope after) {
@@ -1552,9 +1395,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         return {true, ""};
     };
 
-    bus.registerCommand(
-        {"authorData.get", "Read inert scene/object author records without activating plugins",
-         {{"owner", ArgType::String, true}}},
+    bus.registerCommand(Operation::AuthorDataGet,
         [state, syncCollab, resolveAuthorOwnerStrict, serializeAuthorEnvelope](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const std::string& ow = *CommandBus::getArg<std::string>(args, "owner");
@@ -1565,9 +1406,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
         });
 
-    bus.registerCommand(
-        {"authorData.inspect", "Inspect inert author records and typed reference availability",
-         {{"owner", ArgType::String, true}}},
+    bus.registerCommand(Operation::AuthorDataInspect,
         [syncCollab, resolveAuthorOwnerStrict, serializeAuthorEnvelope](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const std::string& ow = *CommandBus::getArg<std::string>(args, "owner");
@@ -1578,12 +1417,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid, true);
         });
 
-    bus.registerCommand(
-        {"authorData.replace", "Atomically replace author records with CAS + 1 Undo (or legacy single record replace)",
-         {{"owner", ArgType::String, false}, {"expected", ArgType::Any, false}, {"records", ArgType::Any, false},
-          {"id", ArgType::String, false}, {"payload", ArgType::String, false},
-          {"kind", ArgType::String, false}, {"format", ArgType::String, false},
-          {"entity", ArgType::EntityId, false}, {"expectedRevision", ArgType::Int, false}}},
+    bus.registerCommand(Operation::AuthorDataReplace,
         [&scene, meshes, state, syncCollab, resolveAuthorOwnerStrict, serializeAuthorEnvelope,
          commitAuthorEnvelope](const CommandArgs& args) -> CommandResult {
             syncCollab();
@@ -1591,106 +1425,57 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const auto* owStr   = CommandBus::getArg<std::string>(args, "owner");
             const ValueArgument expectedInput{args, "expected"};
             const ValueArgument recordsInput{args, "records"};
-            if (owStr && expectedInput && recordsInput) {
-                const auto& expJ = expectedInput.value();
-                auto* records = recordsInput.request();
-                if (expJ.kind != FrameValue::Kind::Object ||
-                    !commandKeys(expJ, {"epoch", "revision"})) {
-                    return {false, "expected must be an object with epoch and revision", {}, "INVALID_ARGUMENT"};
-                }
-                const FrameValue* ep = expJ.findKey("epoch");
-                const FrameValue* rv = expJ.findKey("revision");
-                if (!ep || ep->kind != FrameValue::Kind::String || !rv || rv->kind != FrameValue::Kind::Double ||
-                    std::trunc(rv->dblVal) != rv->dblVal || rv->dblVal < 0.0 || rv->dblVal >= 9007199254740991.0) {
-                    return {false, "expected requires string epoch and integer revision", {}, "INVALID_ARGUMENT"};
-                }
-                if (!records || records->kind != FrameValue::Kind::Array) {
-                    return {false, "records must be an array", {}, "INVALID_ARGUMENT"};
-                }
-                if (ep->strVal != state->collabDocEpoch) {
-                    return {false, "Author data epoch changed", {}, "CONFLICT"};
-                }
-                EntityId eid{};
-                Guid128 guid{};
-                bool isScene = false;
-                if (auto chk = resolveAuthorOwnerStrict(*owStr, eid, guid, isScene); !chk.ok) return chk;
-                const AuthorEnvelope* curPtr = scene.authorData().find(guid);
-                const AuthorEnvelope& beforeEnv = curPtr ? *curPtr : emptyEnvelope;
-                const hash::FrameValue prevFv = author::authorEnvelopeValue(beforeEnv);
-                normalizeAuthorNumbers(*records);
-                static const std::vector<std::string> kEmptyAlloc{};
-                const auto ait = state->hostExtraAuthorAllocated.find(guid);
-                const auto& extraAlloc = (ait != state->hostExtraAuthorAllocated.end()) ? ait->second : kEmptyAlloc;
-                const auto plan = author::planAuthorReplace(
-                    prevFv, extraAlloc, state->collabDocEpoch, ep->strVal,
-                    static_cast<u64>(rv->dblVal), *records);
-                if (plan.status != author::AuthorStatus::Ok) {
-                    const char* code = author::statusErrorCode(plan.status);
-                    return {false, plan.error, {}, code ? code : "INVALID_ARGUMENT"};
-                }
-                const std::string ownerTok = isScene ? "scene" : guid.toHex();
-                if (!plan.changed) return serializeAuthorEnvelope(ownerTok, guid);
-                AuthorEnvelope afterEnv = author::authorEnvelopeFromValue(plan.nextEnvelope);
-                std::string validationError;
-                if (const auto status = author::preflightAuthorLedger(scene.authorData(), guid, &afterEnv, {}, validationError);
-                    status != author::AuthorStatus::Ok) return {false, validationError, {}, author::statusErrorCode(status)};
-                if (!meshes && state->effects) {
-                    auto fxRes = suspendForHostEffect(*state, HostEffectKind::PluginRuntimeOp,
-                        reply::record({{"op", "authorCommit"}, {"owner", ownerTok}, {"data", plan.nextEnvelope}}));
-                    if (!fxRes.ok) return fxRes;
-                    scene.publishAuthorChange(nullptr, guid, std::move(afterEnv));
-                    return serializeAuthorEnvelope(ownerTok, guid);
-                }
-                commitAuthorEnvelope(guid, std::move(afterEnv));
+            if (!owStr || !expectedInput || !recordsInput) return {false, "Invalid author record batch", {}, "INVALID_ARGUMENT"};
+            const auto& expJ = expectedInput.value();
+            auto* records = recordsInput.request();
+            if (expJ.kind != FrameValue::Kind::Object ||
+                !commandKeys(expJ, {"epoch", "revision"})) {
+                return {false, "expected must be an object with epoch and revision", {}, "INVALID_ARGUMENT"};
+            }
+            const FrameValue* ep = expJ.findKey("epoch");
+            const FrameValue* rv = expJ.findKey("revision");
+            if (!ep || ep->kind != FrameValue::Kind::String || !rv || rv->kind != FrameValue::Kind::Double ||
+                std::trunc(rv->dblVal) != rv->dblVal || rv->dblVal < 0.0 || rv->dblVal >= 9007199254740991.0) {
+                return {false, "expected requires string epoch and integer revision", {}, "INVALID_ARGUMENT"};
+            }
+            if (!records || records->kind != FrameValue::Kind::Array) {
+                return {false, "records must be an array", {}, "INVALID_ARGUMENT"};
+            }
+            if (ep->strVal != state->collabDocEpoch) {
+                return {false, "Author data epoch changed", {}, "CONFLICT"};
+            }
+            EntityId eid{};
+            Guid128 guid{};
+            bool isScene = false;
+            if (auto chk = resolveAuthorOwnerStrict(*owStr, eid, guid, isScene); !chk.ok) return chk;
+            const AuthorEnvelope* curPtr = scene.authorData().find(guid);
+            const AuthorEnvelope& beforeEnv = curPtr ? *curPtr : emptyEnvelope;
+            const hash::FrameValue prevFv = author::authorEnvelopeValue(beforeEnv);
+            normalizeAuthorNumbers(*records);
+            static const std::vector<std::string> kEmptyAlloc{};
+            const auto ait = state->hostExtraAuthorAllocated.find(guid);
+            const auto& extraAlloc = (ait != state->hostExtraAuthorAllocated.end()) ? ait->second : kEmptyAlloc;
+            const auto plan = author::planAuthorReplace(
+                prevFv, extraAlloc, state->collabDocEpoch, ep->strVal,
+                static_cast<u64>(rv->dblVal), *records);
+            if (plan.status != author::AuthorStatus::Ok) {
+                const char* code = author::statusErrorCode(plan.status);
+                return {false, plan.error, {}, code ? code : "INVALID_ARGUMENT"};
+            }
+            const std::string ownerTok = isScene ? "scene" : guid.toHex();
+            if (!plan.changed) return serializeAuthorEnvelope(ownerTok, guid);
+            AuthorEnvelope afterEnv = author::authorEnvelopeFromValue(plan.nextEnvelope);
+            std::string validationError;
+            if (const auto status = author::preflightAuthorLedger(scene.authorData(), guid, &afterEnv, {}, validationError);
+                status != author::AuthorStatus::Ok) return {false, validationError, {}, author::statusErrorCode(status)};
+            if (!meshes && state->effects) {
+                auto fxRes = suspendForHostEffect(*state, reply::record({{"owner", ownerTok}, {"data", plan.nextEnvelope}}));
+                if (!fxRes.ok) return fxRes;
+                scene.publishAuthorChange(nullptr, guid, std::move(afterEnv));
                 return serializeAuthorEnvelope(ownerTok, guid);
             }
-
-            // Legacy single-record replace path (command_bus.cpp compatibility)
-            const auto* rid = CommandBus::getArg<std::string>(args, "id");
-            const auto* rpl = CommandBus::getArg<std::string>(args, "payload");
-            if (!rid || !rpl) return {false, "Provide owner+expected+records or id+payload"};
-            Guid128 ownerG{};
-            if (const auto* eid = CommandBus::getArg<EntityId>(args, "entity")) {
-                if (!scene.isAlive(*eid)) return {false, "Unknown authorData owner"};
-                ownerG = scene.guids()[scene.toDense(*eid)];
-            }
-            AuthorRecord rec{};
-            rec.id      = *rid;
-            rec.payload = *rpl;
-            if (const auto* k = CommandBus::getArg<std::string>(args, "kind")) rec.kind = *k;
-            if (const auto* f = CommandBus::getArg<std::string>(args, "format")) rec.format = *f;
-            if (rec.format == "application/json") {
-                FrameValue legacyPayload{};
-                std::string error;
-                if (!decodeArgumentText(rec.payload, legacyPayload)) return {false, "Legacy author JSON payload is malformed"};
-                if (!validAuthorValue(legacyPayload, error)) return {false, error};
-            }
-            const auto* expRevArg = CommandBus::getArg<i64>(args, "expectedRevision");
-            if (expRevArg && *expRevArg < 0) {
-                return {false, "AuthorData expectedRevision must be nonnegative"};
-            }
-            const auto* before = scene.authorData().find(ownerG);
-            const AuthorEnvelope& beforeEnv = before ? *before : emptyEnvelope;
-            if (expRevArg && static_cast<u64>(*expRevArg) != beforeEnv.revision) return {false, "CAS revision mismatch"};
-            if (!author_rules::isValidAuthorRecordId(rec.id)) return {false, "Invalid authorData record id"};
-            if (beforeEnv.retired.contains(rec.id)) {
-                return {false, "Record id is permanently retired in this document"};
-            }
-            const auto old = beforeEnv.records.find(rec.id);
-            if (old != beforeEnv.records.end() && old->second.kind == rec.kind && old->second.format == rec.format && old->second.payload == rec.payload) {
-                return {true, "AuthorData unchanged"};
-            }
-            AuthorEnvelope afterEnv = beforeEnv;
-            rec.ordinal = afterEnv.ordinalForWrite(rec.id);
-            rec.revision = ++afterEnv.revision;
-            afterEnv.records[rec.id] = std::move(rec);
-            std::string err;
-            if (const auto status = author::preflightAuthorTransition(beforeEnv, afterEnv, err);
-                status != author::AuthorStatus::Ok) return {false, err, {}, author::statusErrorCode(status)};
-            if (const auto status = author::preflightAuthorLedger(scene.authorData(), ownerG, &afterEnv, {}, err);
-                status != author::AuthorStatus::Ok) return {false, err, {}, author::statusErrorCode(status)};
-            commitAuthorEnvelope(ownerG, std::move(afterEnv));
-            return {true, "AuthorData saved"};
+            commitAuthorEnvelope(guid, std::move(afterEnv));
+            return serializeAuthorEnvelope(ownerTok, guid);
         });
 
     // =========================================================================
@@ -1708,13 +1493,11 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         const auto* rt = state->viewport.programs.get();
         return (rt && rt->isAvailable && rt->isAvailable()) ? rt : nullptr;
     };
-    auto suspendProgram = [&scene, state](std::string_view op, const CommandArgs& args) -> CommandResult {
-        return suspendForHostEffect(*state, HostEffectKind::ProgramRuntimeOp,
-            reply::record({{"op", op}, {"args", commandArgsToFrameValue(scene, args)}}));
+    auto suspendProgram = [&scene, state](const CommandArgs& args) -> CommandResult {
+        return suspendHostCommand(*state, scene, args);
     };
 
-    bus.registerCommand(
-        {"programs.describe", "Describe Scene Control execution and native host capabilities without running source", {}},
+    bus.registerCommand(Operation::ProgramsDescribe,
         [hostPrograms, state, suspendProgram](const CommandArgs& args) -> CommandResult {
             if (const auto* rt = hostPrograms()) {
                 const bool inlineMode = rt->isPlayerInline && rt->isPlayerInline();
@@ -1743,7 +1526,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     {"lifecycle", reply::record({{"hooks", "ctx.lifecycle.{onHistory, onBeforeSave, onFrame}(fn) or activate return hooks"}})},
                     {"sourceExecution", true}});
             }
-            if (state->effects) return suspendProgram("describe", args);
+            if (state->effects) return suspendProgram(args);
             return CommandResult::fields({{"format", "frame.scene-control"}, {"version", 1},
                 {"declarative", reply::record({{"available", true}, {"widgets", reply::list(std::array{"slider", "toggle", "button"})}})},
                 {"managed", reply::record({{"available", false}, {"reason", "No JavaScript/Worker runtime is attached"}})},
@@ -1751,17 +1534,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 {"sourceExecution", false}});
         });
 
-    std::vector<CommandParamSchema> surfaceParams = {{"action", ArgType::String, false}, {"id", ArgType::String, false},
-          {"mode", ArgType::String, false}, {"anchor", ArgType::String, false},
-          {"x", ArgType::Any, false}, {"y", ArgType::Any, false}, {"right", ArgType::Any, false}, {"bottom", ArgType::Any, false},
-          {"width", ArgType::Any, false}, {"height", ArgType::Any, false},
-          {"minWidth", ArgType::Any, false}, {"minHeight", ArgType::Any, false},
-          {"maxWidth", ArgType::Any, false}, {"maxHeight", ArgType::Any, false},
-          {"zIndex", ArgType::Any, false}, {"visible", ArgType::Bool, false},
-          {"title", ArgType::String, false}, {"resizable", ArgType::Bool, false}, {"background", ArgType::String, false}};
-
-    bus.registerCommand(
-        {"programs.panel", "Inspect, open, focus, close or configure Scene Control panel or surface", surfaceParams},
+    bus.registerCommand(Operation::ProgramsPanel,
         [hostPrograms, state, suspendProgram](const CommandArgs& args) -> CommandResult {
             const auto* actP = CommandBus::getArg<std::string>(args, "action");
             const std::string act = (actP && !actP->empty()) ? *actP : "inspect";
@@ -1773,7 +1546,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             }
             const auto* rt = hostPrograms();
             if (!rt) {
-                if (state->effects) return suspendProgram("panel", args);
+                if (state->effects) return suspendProgram(args);
                 if (act == "inspect")
                     return CommandResult::fields({{"available", false}, {"open", false}, {"panels", 0}, {"mode", "auto"},
                         {"fullscreen", false}, {"surfaces", reply::array()}, {"reason", "No Scene Control panel host is attached"}});
@@ -1803,9 +1576,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return rt->requestCommand("panel", args, 6000u);
         });
 
-    surfaceParams.insert(surfaceParams.begin() + 2, {"enabled", ArgType::Bool, false});
-    bus.registerCommand(
-        {"programs.surfaces", "Manage unlimited Scene Control inline overlays and external windows", std::move(surfaceParams)},
+    bus.registerCommand(Operation::ProgramsSurfaces,
         [hostPrograms, state, suspendProgram](const CommandArgs& args) -> CommandResult {
             const auto* actP = CommandBus::getArg<std::string>(args, "action");
             const std::string act = (actP && !actP->empty()) ? *actP : "list";
@@ -1818,7 +1589,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         scene_control::ControlStatus::Ok) {
                         return {false, cmdErr, {}, "INVALID_ARGUMENT"};
                     }
-                    return suspendProgram("surfaces", args);
+                    return suspendProgram(args);
                 }
                 if (act == "list")
                     return CommandResult::fields({{"available", false}, {"fullscreen", false}, {"surfaces", reply::array()},
@@ -1865,7 +1636,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         return [hostPrograms, hasAnyProgram, state, suspendProgram, op, timeoutMs](const CommandArgs& args) -> CommandResult {
             const auto* rt = hostPrograms();
             if (!rt) {
-                if (state->effects) return suspendProgram(op, args);
+                if (state->effects) return suspendProgram(args);
                 if (op == "status") {
                     return CommandResult::fields({{"available", false}, {"runtime", "unavailable"},
                         {"instances", reply::array()}, {"contexts", reply::array()},
@@ -1888,28 +1659,13 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         };
     };
 
-    bus.registerCommand(
-        {"programs.status", "Inspect managed Scene Control runtime availability without executing source",
-         {{"owner", ArgType::String, false}, {"id", ArgType::String, false}}}, makeProgramHandler("status", 6000u));
-    bus.registerCommand(
-        {"programs.start", "Managed Scene Control lifecycle (requires an attached JavaScript/Worker runtime)",
-         {{"owner", ArgType::String, true}, {"id", ArgType::String, true}}}, makeProgramHandler("start", 8000u));
-    bus.registerCommand(
-        {"programs.stop", "Managed Scene Control lifecycle (requires an attached JavaScript/Worker runtime)",
-         {{"owner", ArgType::String, true}, {"id", ArgType::String, true}}}, makeProgramHandler("stop", 8000u));
-    bus.registerCommand(
-        {"programs.restart", "Managed Scene Control lifecycle (requires an attached JavaScript/Worker runtime)",
-         {{"owner", ArgType::String, true}, {"id", ArgType::String, true}}}, makeProgramHandler("restart", 8000u));
-    bus.registerCommand(
-        {"programs.invoke", "Invoke a managed program method (requires an attached JavaScript/Worker runtime)",
-         {{"owner", ArgType::String, true}, {"id", ArgType::String, true},
-          {"method", ArgType::String, true}, {"args", ArgType::Any, false}}}, makeProgramHandler("invoke", 8000u));
-    bus.registerCommand(
-        {"programs.job", "Read a managed program job (requires an attached JavaScript/Worker runtime)",
-         {{"jobId", ArgType::String, true}}}, makeProgramHandler("job", 5000u));
-    bus.registerCommand(
-        {"programs.terminateContext", "Terminate a managed Worker (requires an attached JavaScript/Worker runtime)",
-         {{"context", ArgType::String, true}}}, makeProgramHandler("terminateContext", 5000u));
+    bus.registerCommand(Operation::ProgramsStatus, makeProgramHandler("status", 6000u));
+    bus.registerCommand(Operation::ProgramsStart, makeProgramHandler("start", 8000u));
+    bus.registerCommand(Operation::ProgramsStop, makeProgramHandler("stop", 8000u));
+    bus.registerCommand(Operation::ProgramsRestart, makeProgramHandler("restart", 8000u));
+    bus.registerCommand(Operation::ProgramsInvoke, makeProgramHandler("invoke", 8000u));
+    bus.registerCommand(Operation::ProgramsJob, makeProgramHandler("job", 5000u));
+    bus.registerCommand(Operation::ProgramsTerminateContext, makeProgramHandler("terminateContext", 5000u));
 }
 
 } // namespace frame::editor::ai_detail

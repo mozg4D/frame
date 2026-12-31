@@ -127,7 +127,7 @@ while (at < controls.length) {
   const count = controls.readUInt32LE(at+12);
   at += 16;
   for (let i=0;i<count;i++) at += 4 + 73*controls.readUInt32LE(at);
-  const profile = core.splinePrimitive('text',{text});
+  const profile = core.splinePrimitive('text',{text}).data;
   assert.equal(profile.sequences.length,count,text);
   total++;
   if (count) {
@@ -146,7 +146,7 @@ const html = readFileSync(new URL('../../index.html',import.meta.url),'utf8');
 const kernel = html.match(/<script id="frame-spline-kernel" type="text\/plain">([\s\S]*?)<\/script>/)[1];
 const K = Function('return ('+kernel.trim()+')')()();
 for (const offset of [-13, 13]) {
-  const profile = core.splinePrimitive('text',{text:'.'.repeat(512)});
+  const profile = core.splinePrimitive('text',{text:'.'.repeat(512)}).data;
   const dense = K.extrusionCage(profile,{},[0,0,offset]);
   const rings = core.translatedRingCells(dense);
   assert.ok(rings?.diagnostics?.translatedRings,'dense dot fast path');

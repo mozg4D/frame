@@ -249,26 +249,16 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
         return;
     }
 
-    if (mode == 2u) {
-        mat.base         = hashColor(instIdx * 131u + localMeshlet + 17u);
-        mat.rough        = 0.45f;
-        mat.metal        = 0.05f;
-        mat.transmission = 0.0f;
-        mat.sss          = 0.0f;
-        emissive         = float3(0, 0, 0);
-        ao               = 1.0f;
-    }
-
     float3 col = evalViewportColor(mat, posGpu, worldN, V, ao, emissive);
 
     // Uniform-gated curvature branch: skipped across the entire wave on ordinary 500k Solid/Wire frames!
-    if (mode == 4u || (gFrame.bindless3.w & kFrameFlagHasActiveCurv) != 0u) {
+    if ((gFrame.bindless3.w & kFrameFlagHasActiveCurv) != 0u) {
         bool entCurvBend  = (inst.flagsAndMaterial & kEntityCurvatureBend) != 0u;
         bool entCurvGauss = (inst.flagsAndMaterial & kEntityCurvatureGaussian) != 0u;
         bool triCurvAllowed = ((mesh.lod1CountAndFlags & kMeshHasCurvatureMaskFlag) == 0u) ||
                               ((packedTri & kTriCurvatureMaskBit) != 0u);
-        if (mode == 4u || ((mode == 0u || mode == 1u || mode == 8u) && (entCurvBend || entCurvGauss) && triCurvAllowed)) {
-            col = evalCurvatureColor(v0.pos, v1.pos, v2.pos, n0, n1, n2, inst, mesh, worldN, V, entCurvGauss && mode != 4u);
+        if ((mode == 0u || mode == 1u || mode == 8u) && (entCurvBend || entCurvGauss) && triCurvAllowed) {
+            col = evalCurvatureColor(v0.pos, v1.pos, v2.pos, n0, n1, n2, inst, mesh, worldN, V, entCurvGauss);
         }
     }
 
@@ -297,8 +287,6 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
             if ((v0.edgeFlags & v1.edgeFlags) == 0u) distPx.z = 2.0f;
         }
         col = applyPlainWireStroke(col, mat.base, distPx, span);
-    } else if (mode == 3u) {
-        col = float3(abs(motionUv) * 25.0f, 0.08f);
     }
 
     col = applyDisplayDither8(blendWorldGrid(col, pixelCenter, depthRevZ), px);

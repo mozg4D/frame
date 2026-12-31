@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -82,6 +83,18 @@ struct BitReader {
     int       nbits = 0;
 
     void fill(int need) {
+        if (nbits >= need) return;
+        // A code requests at most 15 bits. A word fits even with the
+        // partial code, and the stored-block reader drains any lookahead.
+        if (size - pos >= sizeof(u32)) {
+            u32 word;
+            std::memcpy(&word, data + pos, sizeof(word));
+            if constexpr (std::endian::native == std::endian::big) word = std::byteswap(word);
+            bits |= static_cast<u64>(word) << nbits;
+            nbits += 32;
+            pos += sizeof(word);
+            return;
+        }
         while (nbits < need && pos < size) {
             bits |= static_cast<u64>(data[pos++]) << nbits;
             nbits += 8;
@@ -128,6 +141,17 @@ struct BitReader {
         return (size - pos) + static_cast<size_t>(nbits / 8);
     }
 };
+
+// Prefix entries and fixed Huffman symbols use at most nine bits.
+constexpr u32 reverseCode(u32 code, int length) {
+    static constexpr auto reversed = [] {
+        std::array<u8, 256> r{};
+        for (unsigned i = 1; i < r.size(); ++i)
+            r[i] = static_cast<u8>((r[i >> 1] >> 1) | ((i & 1u) << 7));
+        return r;
+    }();
+    return (reversed[code >> 1] | ((code & 1u) << 8)) >> (9 - length);
+}
 
 struct HuffmanTree {
     static constexpr int kMaxBits = 15;
@@ -180,8 +204,7 @@ struct HuffmanTree {
         for (int len = 1; len <= kPrefixBits; ++len) {
             code <<= 1;
             for (unsigned j=0;j<counts[len];++j,++code) {
-                unsigned k=0;
-                for (int b=0;b<len;++b) k=(k<<1)|((code>>b)&1u);
+                unsigned k = reverseCode(code, len);
                 const auto entry=static_cast<u16>((symbols[index++]<<4)|len);
                 for (;k<prefix.size();k+=1u<<len) prefix[k]=entry;
             }
@@ -258,7 +281,7 @@ bool inflateBlockHuffman(BitReader& br,
                          std::vector<u8>& out,
                          u64 maxDecodedBytes,
                          std::string* outError,
-                         GzipWindow* window = nullptr) {
+                         GzipWindow* window) {
     for (;;) {
         if (window && !window->flush(out)) return false;
         u16 sym = 0;
@@ -268,7 +291,7 @@ bool inflateBlockHuffman(BitReader& br,
         }
         if (sym < 256) {
             if (!canAppend(out, 1, maxDecodedBytes, window ? window->emitted : 0)) {
-                if (outError) *outError = "Decoded gzip exceeds limit";
+                if (outError) *outError = "Deflate output exceeds available storage";
                 return false;
             }
             out.push_back(static_cast<u8>(sym));
@@ -303,13 +326,26 @@ bool inflateBlockHuffman(BitReader& br,
                 return false;
             }
             if (!canAppend(out, length, maxDecodedBytes, window ? window->emitted : 0)) {
-                if (outError) *outError = "Decoded gzip exceeds limit";
+                if (outError) *outError = "Deflate output exceeds available storage";
                 return false;
             }
             const size_t start = out.size();
             out.resize(start + length);
-            for (u32 i = 0; i < length; ++i) {
-                out[start + i] = out[start + i - distance];
+            u8* dst = out.data() + start;
+            if (length < sizeof(u64)) {
+                for (u32 i = 0; i < length; ++i) dst[i] = (dst - distance)[i];
+            } else if (distance == 1) {
+                std::memset(dst, dst[-1], length);
+            } else {
+                // An overlapping run repeats its first distance bytes. Copy
+                // only disjoint ranges, doubling the initialized prefix.
+                u32 copied = std::min(distance, length);
+                std::memcpy(dst, dst - distance, copied);
+                while (copied < length) {
+                    const u32 next = std::min(copied, length - copied);
+                    std::memcpy(dst + copied, dst, next);
+                    copied += next;
+                }
             }
         }
     }
@@ -330,14 +366,6 @@ struct BitWriter {
         }
     }
 
-    void writeBitsReversed(u32 code, int len) {
-        u32 rev = 0;
-        for (int i = 0; i < len; ++i) {
-            rev = (rev << 1) | ((code >> i) & 1u);
-        }
-        writeBits(rev, len);
-    }
-
     void flushByte() {
         if (nbits > 0) {
             out.push_back(static_cast<u8>(bits & 0xFFu));
@@ -348,32 +376,38 @@ struct BitWriter {
 };
 
 void writeFixedLitLen(BitWriter& bw, u32 sym) {
-    if (sym <= 143) {
-        bw.writeBitsReversed(0x30u + sym, 8);
-    } else if (sym <= 255) {
-        bw.writeBitsReversed(0x190u + (sym - 144u), 9);
-    } else if (sym <= 279) {
-        bw.writeBitsReversed(sym - 256u, 7);
-    } else {
-        bw.writeBitsReversed(0xC0u + (sym - 280u), 8);
-    }
+    static constexpr auto codes = [] {
+        std::array<u16, 288> table{};
+        for (u32 i = 0; i < table.size(); ++i) {
+            const int len = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
+            const u32 code = i < 144 ? 0x30 + i : i < 256 ? 0x190 + i - 144 : i < 280 ? i - 256 : 0xC0 + i - 280;
+            table[i] = static_cast<u16>((reverseCode(code, len) << 4) | len);
+        }
+        return table;
+    }();
+    const u16 item = codes[sym];
+    bw.writeBits(item >> 4, item & 15);
 }
 
 void writeFixedMatch(BitWriter& bw, u32 length, u32 distance) {
-    // Length symbol 257..285
-    u32 li = 0;
-    while (li + 1 < kLenBase.size() && kLenBase[li + 1] <= length) ++li;
+    static constexpr auto lengths = [] {
+        std::array<u8, 259> table{};
+        for (u32 i = 3, j = 0; i < table.size(); ++i) {
+            if (j + 1 < kLenBase.size() && kLenBase[j + 1] <= i) ++j;
+            table[i] = static_cast<u8>(j);
+        }
+        return table;
+    }();
+    const u32 li = lengths[length];
     writeFixedLitLen(bw, 257u + li);
-    if (kLenExtra[li] > 0) {
-        bw.writeBits(length - kLenBase[li], kLenExtra[li]);
-    }
-    // Distance symbol 0..29 (5-bit MSB-first fixed code)
-    u32 di = 0;
-    while (di + 1 < kDistBase.size() && kDistBase[di + 1] <= distance) ++di;
-    bw.writeBitsReversed(di, 5);
-    if (kDistExtra[di] > 0) {
-        bw.writeBits(distance - kDistBase[di], kDistExtra[di]);
-    }
+    if (kLenExtra[li]) bw.writeBits(length - kLenBase[li], kLenExtra[li]);
+
+    // Distance symbols after 0..3 split each power-of-two range in two.
+    const u32 d = distance - 1;
+    const u32 power = std::bit_width(d) - 1u;
+    const u32 di = d < 4 ? d : 2 * power + ((d >> (power - 1)) & 1u);
+    bw.writeBits(reverseCode(di, 5), 5);
+    if (kDistExtra[di]) bw.writeBits(distance - kDistBase[di], kDistExtra[di]);
 }
 
 void appendU32LE(std::vector<u8>& out, u32 v) {
@@ -387,6 +421,141 @@ void appendU32LE(std::vector<u8>& out, u32 v) {
 
 u32 crc32(std::span<const u8> data) {
     return ~updateCrc(~0u, data);
+}
+
+static bool decodeDeflate(std::span<const u8> input, std::vector<u8>& out, u64 maxDecodedBytes,
+                          std::string* outError, GzipWindow* window) {
+    BitReader br{input.data(), input.size(), 0, 0, 0};
+
+    HuffmanTree fixedLitLen{};
+    HuffmanTree fixedDist{};
+    bool fixedReady = false;
+
+    for (;;) {
+        if (window && !window->flush(out)) return false;
+        u32 bfinal = 0, btype = 0;
+        if (!br.readBits(1, bfinal) || !br.readBits(2, btype)) {
+            if (outError) *outError = "Truncated deflate block header";
+            return false;
+        }
+        if (btype == 0) {
+            u8 hdr[4]{};
+            if (!br.readAlignedBytes(hdr, 4)) {
+                if (outError) *outError = "Truncated stored deflate block";
+                return false;
+            }
+            const u16 len  = static_cast<u16>(hdr[0] | (hdr[1] << 8));
+            const u16 nlen = static_cast<u16>(hdr[2] | (hdr[3] << 8));
+            if (static_cast<u16>(~len) != nlen) {
+                if (outError) *outError = "Corrupt stored deflate length";
+                return false;
+            }
+            if (!canAppend(out, len, maxDecodedBytes, window ? window->emitted : 0)) {
+                if (outError) *outError = "Deflate output exceeds available storage";
+                return false;
+            }
+            if (len > br.remainingBytes()) { if (outError) *outError = "Truncated stored deflate data"; return false; }
+            const size_t start = out.size();
+            out.resize(start + len);
+            if (len > 0 && !br.readAlignedBytes(out.data() + start, len)) {
+                if (outError) *outError = "Truncated stored deflate data";
+                return false;
+            }
+        } else if (btype == 1) {
+            if (!fixedReady) {
+                buildFixedTrees(fixedLitLen, fixedDist);
+                fixedReady = true;
+            }
+            if (!inflateBlockHuffman(br, fixedLitLen, fixedDist, out, maxDecodedBytes, outError, window)) {
+                return false;
+            }
+        } else if (btype == 2) {
+            u32 hlit = 0, hdist = 0, hclen = 0;
+            if (!br.readBits(5, hlit) || !br.readBits(5, hdist) || !br.readBits(4, hclen)) {
+                if (outError) *outError = "Truncated dynamic Huffman header";
+                return false;
+            }
+            const u32 numLit  = hlit + 257u;
+            const u32 numDist = hdist + 1u;
+            const u32 numCode = hclen + 4u;
+            if (numLit > 286u || numDist > 32u) {
+                if (outError) *outError = "Invalid dynamic Huffman counts";
+                return false;
+            }
+
+            std::array<u8, 19> codeLens{};
+            for (u32 i = 0; i < numCode; ++i) {
+                u32 v = 0;
+                if (!br.readBits(3, v)) {
+                    if (outError) *outError = "Truncated dynamic Huffman code lengths";
+                    return false;
+                }
+                codeLens[kCodeLenOrder[i]] = static_cast<u8>(v);
+            }
+            HuffmanTree codeTree{};
+            if (!codeTree.build(codeLens, true)) {
+                if (outError) *outError = "Invalid dynamic Huffman code-length tree";
+                return false;
+            }
+
+            std::array<u8, 286u + 32u> allLens{};
+            u32 idx = 0;
+            while (idx < numLit + numDist) {
+                u16 sym = 0;
+                if (!codeTree.decode(br, sym)) {
+                    if (outError) *outError = "Invalid dynamic Huffman length code";
+                    return false;
+                }
+                if (sym < 16) {
+                    allLens[idx++] = static_cast<u8>(sym);
+                } else {
+                    u8 repeatVal = 0;
+                    u32 repeatCnt = 0;
+                    u32 extra = 0;
+                    if (sym == 16) {
+                        if (idx == 0 || !br.readBits(2, extra)) return false;
+                        repeatVal = allLens[idx - 1];
+                        repeatCnt = 3u + extra;
+                    } else if (sym == 17) {
+                        if (!br.readBits(3, extra)) return false;
+                        repeatVal = 0;
+                        repeatCnt = 3u + extra;
+                    } else if (sym == 18) {
+                        if (!br.readBits(7, extra)) return false;
+                        repeatVal = 0;
+                        repeatCnt = 11u + extra;
+                    } else {
+                        return false;
+                    }
+                    if (idx + repeatCnt > numLit + numDist) {
+                        if (outError) *outError = "Dynamic Huffman repeat overflow";
+                        return false;
+                    }
+                    for (u32 r = 0; r < repeatCnt; ++r) allLens[idx++] = repeatVal;
+                }
+            }
+
+            if (allLens[256] == 0) { if (outError) *outError = "Deflate tree has no end-of-block code"; return false; }
+            HuffmanTree dynLitLen{};
+            HuffmanTree dynDist{};
+            if (!dynLitLen.build(std::span<const u8>(allLens.data(), numLit)) ||
+                !dynDist.build(std::span<const u8>(allLens.data() + numLit, numDist))) {
+                if (outError) *outError = "Invalid dynamic Huffman lit/dist tree";
+                return false;
+            }
+            if (!inflateBlockHuffman(br, dynLitLen, dynDist, out, maxDecodedBytes, outError, window)) {
+                return false;
+            }
+        } else {
+            if (outError) *outError = "Invalid deflate block type 3";
+            return false;
+        }
+        if (bfinal) break;
+    }
+
+    br.alignToByte();
+    if (br.remainingBytes() != 0) { if (outError) *outError = "Trailing deflate data"; return false; }
+    return true;
 }
 
 static bool decodeGzip(std::span<const u8> input, std::vector<u8>& out, u64 maxDecodedBytes,
@@ -443,7 +612,7 @@ static bool decodeGzip(std::span<const u8> input, std::vector<u8>& out, u64 maxD
         (static_cast<u32>(input[input.size() - 5]) << 24);
 
     if (maxDecodedBytes && expectedIsize > maxDecodedBytes) {
-        if (outError) *outError = "Decoded gzip exceeds limit";
+        if (outError) *outError = "Deflate output exceeds available storage";
         return false;
     }
     // ISIZE is untrusted and modulo 2^32: never reserve its claimed output.
@@ -451,136 +620,7 @@ static bool decodeGzip(std::span<const u8> input, std::vector<u8>& out, u64 maxD
     const size_t reserveHint = std::min<size_t>(input.size(), 64u * 1024u);
     out.reserve(std::min<size_t>(expectedIsize, reserveHint));
 
-    BitReader br{input.data() + at, input.size() - at - 8, 0, 0, 0};
-
-    HuffmanTree fixedLitLen{};
-    HuffmanTree fixedDist{};
-    bool fixedReady = false;
-
-    for (;;) {
-        if (window && !window->flush(out)) return false;
-        u32 bfinal = 0, btype = 0;
-        if (!br.readBits(1, bfinal) || !br.readBits(2, btype)) {
-            if (outError) *outError = "Truncated deflate block header";
-            return false;
-        }
-        if (btype == 0) {
-            u8 hdr[4]{};
-            if (!br.readAlignedBytes(hdr, 4)) {
-                if (outError) *outError = "Truncated stored deflate block";
-                return false;
-            }
-            const u16 len  = static_cast<u16>(hdr[0] | (hdr[1] << 8));
-            const u16 nlen = static_cast<u16>(hdr[2] | (hdr[3] << 8));
-            if (static_cast<u16>(~len) != nlen) {
-                if (outError) *outError = "Corrupt stored deflate length";
-                return false;
-            }
-            if (!canAppend(out, len, maxDecodedBytes, window ? window->emitted : 0)) {
-                if (outError) *outError = "Decoded gzip exceeds limit";
-                return false;
-            }
-            if (len > br.remainingBytes()) { if (outError) *outError = "Truncated stored deflate data"; return false; }
-            const size_t start = out.size();
-            out.resize(start + len);
-            if (len > 0 && !br.readAlignedBytes(out.data() + start, len)) {
-                if (outError) *outError = "Truncated stored deflate data";
-                return false;
-            }
-        } else if (btype == 1) {
-            if (!fixedReady) {
-                buildFixedTrees(fixedLitLen, fixedDist);
-                fixedReady = true;
-            }
-            if (!inflateBlockHuffman(br, fixedLitLen, fixedDist, out, maxDecodedBytes, outError, window)) {
-                return false;
-            }
-        } else if (btype == 2) {
-            u32 hlit = 0, hdist = 0, hclen = 0;
-            if (!br.readBits(5, hlit) || !br.readBits(5, hdist) || !br.readBits(4, hclen)) {
-                if (outError) *outError = "Truncated dynamic Huffman header";
-                return false;
-            }
-            const u32 numLit  = hlit + 257u;
-            const u32 numDist = hdist + 1u;
-            const u32 numCode = hclen + 4u;
-            if (numLit > 286u || numDist > 32u) {
-                if (outError) *outError = "Invalid dynamic Huffman counts";
-                return false;
-            }
-
-            std::array<u8, 19> codeLens{};
-            for (u32 i = 0; i < numCode; ++i) {
-                u32 v = 0;
-                if (!br.readBits(3, v)) {
-                    if (outError) *outError = "Truncated dynamic Huffman code lengths";
-                    return false;
-                }
-                codeLens[kCodeLenOrder[i]] = static_cast<u8>(v);
-            }
-            HuffmanTree codeTree{};
-            if (!codeTree.build(codeLens, true)) {
-                if (outError) *outError = "Invalid dynamic Huffman code-length tree";
-                return false;
-            }
-
-            std::vector<u8> allLens(numLit + numDist, 0);
-            u32 idx = 0;
-            while (idx < numLit + numDist) {
-                u16 sym = 0;
-                if (!codeTree.decode(br, sym)) {
-                    if (outError) *outError = "Invalid dynamic Huffman length code";
-                    return false;
-                }
-                if (sym < 16) {
-                    allLens[idx++] = static_cast<u8>(sym);
-                } else {
-                    u8 repeatVal = 0;
-                    u32 repeatCnt = 0;
-                    u32 extra = 0;
-                    if (sym == 16) {
-                        if (idx == 0 || !br.readBits(2, extra)) return false;
-                        repeatVal = allLens[idx - 1];
-                        repeatCnt = 3u + extra;
-                    } else if (sym == 17) {
-                        if (!br.readBits(3, extra)) return false;
-                        repeatVal = 0;
-                        repeatCnt = 3u + extra;
-                    } else if (sym == 18) {
-                        if (!br.readBits(7, extra)) return false;
-                        repeatVal = 0;
-                        repeatCnt = 11u + extra;
-                    } else {
-                        return false;
-                    }
-                    if (idx + repeatCnt > numLit + numDist) {
-                        if (outError) *outError = "Dynamic Huffman repeat overflow";
-                        return false;
-                    }
-                    for (u32 r = 0; r < repeatCnt; ++r) allLens[idx++] = repeatVal;
-                }
-            }
-
-            if (allLens[256] == 0) { if (outError) *outError = "Deflate tree has no end-of-block code"; return false; }
-            HuffmanTree dynLitLen{};
-            HuffmanTree dynDist{};
-            if (!dynLitLen.build(std::span<const u8>(allLens.data(), numLit)) ||
-                !dynDist.build(std::span<const u8>(allLens.data() + numLit, numDist))) {
-                if (outError) *outError = "Invalid dynamic Huffman lit/dist tree";
-                return false;
-            }
-            if (!inflateBlockHuffman(br, dynLitLen, dynDist, out, maxDecodedBytes, outError, window)) {
-                return false;
-            }
-        } else {
-            if (outError) *outError = "Invalid deflate block type 3";
-            return false;
-        }
-        if (bfinal) break;
-    }
-
-    br.alignToByte();
-    if (br.remainingBytes() != 0) { if (outError) *outError = "Trailing gzip deflate data"; return false; }
+    if (!decodeDeflate(input.subspan(at, payloadEnd - at), out, maxDecodedBytes, outError, window)) return false;
     if (window && !window->flush(out, true)) return false;
     const u32 actualCrc = window ? ~window->crc : crc32(out);
     if (actualCrc != expectedCrc) {
@@ -613,7 +653,9 @@ static void fixedBlock(std::span<const u8> input, BitWriter& bw, bool last) {
     constexpr u32 kHashSize = 1u << kHashBits;
     constexpr u32 kMaxWindow = 32768u;
     constexpr u32 kMaxMatch  = 258u;
-    std::vector<i32> head(kHashSize, -1);
+    // Deflate distances fit in a 32 KiB window. Subtract modulo 2^32,
+    // but index the input at full host width even after 4 GiB.
+    std::vector<u32> head(kHashSize, UINT32_MAX);
 
     auto hash3 = [&](size_t p) -> u32 {
         const u32 v = static_cast<u32>(input[p]) |
@@ -627,22 +669,17 @@ static void fixedBlock(std::span<const u8> input, BitWriter& bw, bool last) {
     while (i < n) {
         u32 bestLen  = 0;
         u32 bestDist = 0;
-        if (i + 3 <= n) {
+        if (n - i >= 3) {
             const u32 h = hash3(i);
-            const i32 prev = head[h];
-            head[h] = static_cast<i32>(i);
-            if (prev >= 0) {
-                const u32 dist = static_cast<u32>(i - static_cast<size_t>(prev));
-                if (dist > 0 && dist <= kMaxWindow) {
-                    const u32 maxL = static_cast<u32>(std::min<size_t>(kMaxMatch, n - i));
-                    u32 len = 0;
-                    while (len < maxL && input[static_cast<size_t>(prev) + len] == input[i + len]) {
-                        ++len;
-                    }
-                    if (len >= 3) {
-                        bestLen  = len;
-                        bestDist = dist;
-                    }
+            const u32 dist = static_cast<u32>(i) - head[h];
+            head[h] = static_cast<u32>(i);
+            if (dist && dist <= kMaxWindow && dist <= i) {
+                const u32 maxL = static_cast<u32>(std::min<size_t>(kMaxMatch, n - i));
+                u32 len = 0;
+                while (len < maxL && input[i - dist + len] == input[i + len]) ++len;
+                if (len >= 3) {
+                    bestLen  = len;
+                    bestDist = dist;
                 }
             }
         }
@@ -650,7 +687,7 @@ static void fixedBlock(std::span<const u8> input, BitWriter& bw, bool last) {
             writeFixedMatch(bw, bestLen, bestDist);
             const size_t end = std::min(i + bestLen, n >= 3 ? n - 2 : 0);
             for (size_t k = i + 1; k < end; ++k) {
-                head[hash3(k)] = static_cast<i32>(k);
+                head[hash3(k)] = static_cast<u32>(k);
             }
             i += bestLen;
         } else {
@@ -739,15 +776,8 @@ std::vector<u8> encodeRgbaPng(u32 w, u32 h, std::span<const u8> rgba, bool compr
     return out;
 }
 
-bool gzipCompress(std::span<const u8> input, std::vector<u8>& out) {
-    out.clear();
-    out.reserve(input.size() / 2 + 64);
-
-    // RFC 1952 10-byte gzip header
-    static constexpr u8 kGzipHeader[10] = {0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF};
-    out.insert(out.end(), std::begin(kGzipHeader), std::end(kGzipHeader));
-
-    // Write into the final buffer. Roll back to the header if stored blocks are smaller.
+static void appendDeflate(std::span<const u8> input, std::vector<u8>& out) {
+    // Write into the final buffer. Roll back to the start if stored blocks are smaller.
     const size_t start = out.size();
     BitWriter writer{out};
     fixedBlock(input, writer, true);
@@ -761,101 +791,35 @@ bool gzipCompress(std::span<const u8> input, std::vector<u8>& out) {
             storedBlock(input.subspan(at, chunk), out, at + chunk == input.size());
         }
     }
+}
 
+bool gzipCompress(std::span<const u8> input, std::vector<u8>& out) {
+    out.clear();
+    out.reserve(input.size() / 2 + 64);
+
+    // RFC 1952 10-byte gzip header
+    static constexpr u8 kGzipHeader[10] = {0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF};
+    out.insert(out.end(), std::begin(kGzipHeader), std::end(kGzipHeader));
+    appendDeflate(input, out);
     appendU32LE(out, crc32(input));
-    appendU32LE(out, static_cast<u32>(input.size() & 0xFFFFFFFFu));
+    appendU32LE(out, static_cast<u32>(input.size()));
     return true;
 }
 
-bool rawDeflateDecompress(std::span<const u8> input,
-                          std::vector<u8>& out,
-                          u64 maxDecodedBytes,
-                          std::string* outError) {
-    return checkedDecode(out, outError, [&]() -> bool {
-    out.clear();
-    BitReader br{input.data(), input.size(), 0, 0, 0};
-    HuffmanTree fixedLitLen{};
-    HuffmanTree fixedDist{};
-    bool fixedReady = false;
-
-    for (;;) {
-        u32 bfinal = 0, btype = 0;
-        if (!br.readBits(1, bfinal) || !br.readBits(2, btype)) {
-            if (outError) *outError = "Truncated raw deflate header";
-            return false;
-        }
-        if (btype == 0) {
-            u8 hdr[4]{};
-            if (!br.readAlignedBytes(hdr, 4)) return false;
-            const u16 len  = static_cast<u16>(hdr[0] | (hdr[1] << 8));
-            const u16 nlen = static_cast<u16>(hdr[2] | (hdr[3] << 8));
-            if (static_cast<u16>(~len) != nlen) return false;
-            if (!canAppend(out, len, maxDecodedBytes)) return false;
-            if (len > br.remainingBytes()) { if (outError) *outError = "Truncated stored deflate data"; return false; }
-            const size_t start = out.size();
-            out.resize(start + len);
-            if (len > 0 && !br.readAlignedBytes(out.data() + start, len)) return false;
-        } else if (btype == 1) {
-            if (!fixedReady) { buildFixedTrees(fixedLitLen, fixedDist); fixedReady = true; }
-            if (!inflateBlockHuffman(br, fixedLitLen, fixedDist, out, maxDecodedBytes, outError)) return false;
-        } else if (btype == 2) {
-            u32 hlit = 0, hdist = 0, hclen = 0;
-            if (!br.readBits(5, hlit) || !br.readBits(5, hdist) || !br.readBits(4, hclen)) return false;
-            const u32 numLit = hlit + 257u, numDist = hdist + 1u, numCode = hclen + 4u;
-            if (numLit > 286u || numDist > 32u) return false;
-            std::array<u8, 19> codeLens{};
-            for (u32 i = 0; i < numCode; ++i) {
-                u32 v = 0;
-                if (!br.readBits(3, v)) return false;
-                codeLens[kCodeLenOrder[i]] = static_cast<u8>(v);
-            }
-            HuffmanTree codeTree{};
-            if (!codeTree.build(codeLens, true)) return false;
-            std::vector<u8> allLens(numLit + numDist, 0);
-            u32 idx = 0;
-            while (idx < numLit + numDist) {
-                u16 sym = 0;
-                if (!codeTree.decode(br, sym)) return false;
-                if (sym < 16) allLens[idx++] = static_cast<u8>(sym);
-                else if (sym == 16) {
-                    if (idx == 0) return false;
-                    u32 rep = 0; if (!br.readBits(2, rep)) return false;
-                    rep += 3; const u8 prev = allLens[idx - 1];
-                    if (rep > allLens.size()-idx) return false;
-                    while (rep-- > 0) allLens[idx++] = prev;
-                } else if (sym == 17) {
-                    u32 rep = 0; if (!br.readBits(3, rep)) return false;
-                    rep += 3;
-                    if (rep > allLens.size()-idx) return false;
-                    while (rep-- > 0) allLens[idx++] = 0;
-                } else if (sym == 18) {
-                    u32 rep = 0; if (!br.readBits(7, rep)) return false;
-                    rep += 11;
-                    if (rep > allLens.size()-idx) return false;
-                    while (rep-- > 0) allLens[idx++] = 0;
-                } else return false;
-            }
-            if (!allLens[256]) return false;
-            HuffmanTree dynLitLen{}, dynDist{};
-            if (!dynLitLen.build(std::span<const u8>(allLens.data(), numLit)) ||
-                !dynDist.build(std::span<const u8>(allLens.data() + numLit, numDist))) return false;
-            if (!inflateBlockHuffman(br, dynLitLen, dynDist, out, maxDecodedBytes, outError)) return false;
-        } else {
-            return false;
-        }
-        if (bfinal) break;
-    }
-    br.alignToByte();
-    if (br.remainingBytes()) return false;
-    return true;
+bool rawDeflateDecompress(std::span<const u8> input, std::vector<u8>& out, u64 maxDecodedBytes, std::string* outError) {
+    return checkedDecode(out, outError, [&] {
+        out.clear();
+        return decodeDeflate(input, out, maxDecodedBytes, outError, nullptr);
     });
 }
 
-bool rawDeflateCompress(std::span<const u8> input, std::vector<u8>& out) {
-    std::vector<u8> gz;
-    if (!gzipCompress(input, gz) || gz.size() < 18) return false;
-    out.assign(gz.begin() + 10, gz.end() - 8);
-    return true;
+void DeflateStream::append(std::span<const u8> input, bool last, std::vector<u8>& out) {
+    BitWriter writer{out, bits_, count_};
+    fixedBlock(input, writer, last);
+    if (last) writer.flushByte();
+    bits_ = writer.bits;
+    count_ = writer.nbits;
+    crc_ = updateCrc(crc_, input);
 }
 
 } // namespace frame::io

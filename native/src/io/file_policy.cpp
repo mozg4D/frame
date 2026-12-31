@@ -2,26 +2,18 @@
 #include "scene/scene_data.hpp"
 
 #include "core/frame_value.hpp"
+#include "editor/plugin_contract.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <limits>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace frame::io::policy {
 
 namespace {
-
-inline constexpr std::array<std::string_view, 12> kModelExts = {
-    ".hash", ".stl", ".obj", ".gltf", ".glb", ".ply",
-    ".vtk",  ".3mf", ".svg", ".step", ".stp", ".dxf",
-};
-
-inline constexpr std::array<std::string_view, 14> kExportFormats = {
-    "hash", "stl", "obj", "glb", "gltf", "ply", "vtk",
-    "3mf",  "step", "stp", "svg", "dxf", "html", "exe",
-};
 
 inline std::string toLowerAscii(std::string_view s) {
     std::string out;
@@ -47,19 +39,6 @@ bool isReservedWindowsDevice(std::string_view seg) noexcept {
         return true;
     }
     return false;
-}
-
-bool isValidPluginId(std::string_view s) noexcept {
-    if (s.empty()) return false;
-    const auto isAlnumLower = [](unsigned char c) {
-        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
-    };
-    if (!isAlnumLower(static_cast<unsigned char>(s[0]))) return false;
-    for (size_t i = 1; i < s.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        if (!isAlnumLower(c) && c != '-') return false;
-    }
-    return true;
 }
 
 bool hasControlOrBackslash(std::string_view s) noexcept {
@@ -100,17 +79,21 @@ const char* fileErrorCode(FileError err) noexcept {
     return "INVALID_ARGUMENT";
 }
 
-bool isSupportedModelExtension(std::string_view filename) noexcept {
-    if (filename.empty()) return false;
-    const size_t cut = filename.find_first_of("?#");
-    if (cut != std::string_view::npos) filename = filename.substr(0, cut);
-    const size_t dot = filename.rfind('.');
-    if (dot == std::string_view::npos) return false;
-    const std::string ext = toLowerAscii(filename.substr(dot));
-    for (std::string_view ok : kModelExts) {
-        if (ext == ok) return true;
+std::string_view modelParser(std::string_view filename) noexcept {
+    filename = filename.substr(0, filename.find_first_of("?#"));
+    const auto dot = filename.rfind('.');
+    if (dot == std::string_view::npos) return {};
+    const auto ext = filename.substr(dot);
+    for (auto candidate : modelExtensions) {
+        if (ext.size() != candidate.size() ||
+            !std::equal(ext.begin(), ext.end(), candidate.begin(), [](unsigned char a, char b) {
+                return std::tolower(a) == b;
+            })) continue;
+        if (candidate == ".glb") return "gltf";
+        if (candidate == ".stp") return "step";
+        return candidate.substr(1);
     }
-    return false;
+    return {};
 }
 
 FileError normalizeContainedRelativePath(std::string_view rel,
@@ -207,12 +190,16 @@ FileError validateFileGraphCycles(u32 nodeCount,
                                   std::span<const std::pair<u32, u32>> edges,
                                   std::string* outError) {
     if (edges.empty()) return FileError::Ok;
-    if (nodeCount > (1u << 22)) {
-        if (outError) *outError = "File graph node count exceeds safe limit";
-        return FileError::InvalidArgument;
-    }
-    std::vector<std::vector<u32>> adj(nodeCount);
-    for (const auto& [u, v] : edges) {
+    // A declared ID range can be sparse. Only nodes with outgoing edges
+    // participate in cycle detection. Keep one link per supplied edge.
+    struct Node {
+        size_t head = SIZE_MAX;
+        bool active = false;
+    };
+    std::unordered_map<u32, Node> sources;
+    std::vector<size_t> next(edges.size());
+    for (size_t i = 0; i < edges.size(); ++i) {
+        const auto [u, v] = edges[i];
         if (u >= nodeCount || v >= nodeCount) {
             if (outError) *outError = "File graph edge out of range";
             return FileError::InvalidArgument;
@@ -221,31 +208,33 @@ FileError validateFileGraphCycles(u32 nodeCount,
             if (outError) *outError = "Cyclic linked file reference";
             return FileError::CyclicDependency;
         }
-        adj[u].push_back(v);
+        auto& head = sources[u].head;
+        next[i] = head;
+        head = i;
     }
 
-    // Iterative 3-color DFS (0=unvisited, 1=on-stack, 2=done).
-    std::vector<u8> color(nodeCount, 0u);
-    std::vector<std::pair<u32, size_t>> stack;
-    for (u32 start = 0u; start < nodeCount; ++start) {
-        if (color[start] != 0u) continue;
-        color[start] = 1u;
-        stack.emplace_back(start, 0u);
+    std::vector<Node*> stack;
+    for (auto& [_, start] : sources) {
+        if (start.head == SIZE_MAX) continue;
+        start.active = true;
+        stack.push_back(&start);
         while (!stack.empty()) {
-            auto& [u, idx] = stack.back();
-            if (idx < adj[u].size()) {
-                const u32 v = adj[u][idx++];
-                if (color[v] == 1u) {
-                    if (outError) *outError = "Cyclic linked file reference";
-                    return FileError::CyclicDependency;
-                }
-                if (color[v] == 0u) {
-                    color[v] = 1u;
-                    stack.emplace_back(v, 0u);
-                }
-            } else {
-                color[u] = 2u;
+            Node& node = *stack.back();
+            if (node.head == SIZE_MAX) {
+                node.active = false;
                 stack.pop_back();
+                continue;
+            }
+            const auto child = sources.find(edges[node.head].second);
+            node.head = next[node.head];
+            if (child == sources.end()) continue;
+            if (child->second.active) {
+                if (outError) *outError = "Cyclic linked file reference";
+                return FileError::CyclicDependency;
+            }
+            if (child->second.head != SIZE_MAX) {
+                child->second.active = true;
+                stack.push_back(&child->second);
             }
         }
     }
@@ -261,11 +250,8 @@ FileError validateExportRequest(std::string_view format,
                                 std::string* outError) {
     if (!format.empty() && format[0] == '.') format.remove_prefix(1u);
     const std::string fmt = format.empty() ? std::string("hash") : toLowerAscii(format);
-    bool fmtOk = false;
-    for (std::string_view f : kExportFormats) {
-        if (fmt == f) { fmtOk = true; break; }
-    }
-    if (!fmtOk) {
+    if (fmt != "html" && fmt != "exe" &&
+        std::ranges::none_of(modelExtensions, [&](auto ext) { return ext.substr(1) == fmt; })) {
         if (outError) *outError = "Unsupported export format: " + fmt;
         return FileError::UnsupportedExtension;
     }
@@ -406,7 +392,7 @@ FileError parsePlayerAssetsRecords(std::span<const PlayerAssetsRecordRef> record
                     }
                     if (resSet.insert(item.strVal).second) out.resources.push_back(item.strVal);
                 } else if (key == "plugins") {
-                    if (!isValidPluginId(item.strVal)) {
+                    if (!editor::plugin::isValidPluginId(item.strVal)) {
                         if (outError) *outError = "Invalid Player plugins: " + std::string(rec.name);
                         return FileError::InvalidPlayerAssets;
                     }

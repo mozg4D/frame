@@ -1,4 +1,5 @@
 #include "geometry/procedural_plants.hpp"
+#include "core/rounding.hpp"
 #include "io/gzip_codec.hpp"
 #include "core/expansion_budget.hpp"
 
@@ -23,7 +24,7 @@ const f64 kGolden = kPiD * (3.0 - std::sqrt(5.0));
 const f64 kCreaseMinCos = std::cos(43.8 * kPiD / 180.0);
 constexpr u32 kFoliageSize = 384u;
 
-inline int jsRound(f64 x) { return static_cast<int>(std::floor(x + 0.5)); }
+inline int roundInt(f64 x) { return static_cast<int>(roundTiesUp(x)); }
 
 inline f64 sat(f64 x) { return std::clamp(x, 0.0, 1.0); }
 inline f32 satF(f32 x) { return std::clamp(x, 0.0f, 1.0f); }
@@ -1367,9 +1368,9 @@ void buildBarkRgbaPixels(std::vector<u8>& color, std::vector<u8>& normal) {
             const f64 ny = 0.55 * (atH(x, y - 1) - atH(x, y + 1));
             const f64 inv = 1.0 / std::hypot(nx, ny, 1.0);
             const size_t o = static_cast<size_t>(y * static_cast<i32>(size) + x) * 4u;
-            normal[o + 0] = static_cast<u8>(std::clamp(jsRound((0.5 + 0.5 * nx * inv) * 255.0), 0, 255));
-            normal[o + 1] = static_cast<u8>(std::clamp(jsRound((0.5 + 0.5 * ny * inv) * 255.0), 0, 255));
-            normal[o + 2] = static_cast<u8>(std::clamp(jsRound((0.5 + 0.5 * inv) * 255.0), 0, 255));
+            normal[o + 0] = static_cast<u8>(std::clamp(roundInt((0.5 + 0.5 * nx * inv) * 255.0), 0, 255));
+            normal[o + 1] = static_cast<u8>(std::clamp(roundInt((0.5 + 0.5 * ny * inv) * 255.0), 0, 255));
+            normal[o + 2] = static_cast<u8>(std::clamp(roundInt((0.5 + 0.5 * inv) * 255.0), 0, 255));
             normal[o + 3] = 255u;
         }
     }
@@ -1624,18 +1625,18 @@ struct PlantPlan {
                 cards = n * 24;
             } else {
                 if (broad > 0.025) {
-                    limbs = std::max(1, jsRound((5.0 + 8.0 * b) * broad / (1.0 + 0.52 * (n - 1))));
+                    limbs = std::max(1, roundInt((5.0 + 8.0 * b) * broad / (1.0 + 0.52 * (n - 1))));
                     const u64 forks = n <= 2 ? n * ((limbs + 1) / 2) : (limbs > 1 ? 1 : 0);
                     rings += n * limbs * 4 + forks * 3;
                     cards += n * (limbs * (12 + 4) + 11 + 5 + 6) + forks * 5;
                 }
                 if (pine > 0.025 && p.preset == PlantPreset::Pine) {
-                    tiers = jsRound(4.0 + 4.0 * b);
+                    tiers = roundInt(4.0 + 4.0 * b);
                     rings += n * tiers * 6 * 3;
                     cards += n * (tiers * 6 * 4 + 6);
                 } else if (pine > 0.025) {
-                    tiers = std::max(2, jsRound((6.0 + 8.0 * b) * pine / (1.0 + 0.25 * (n - 1))));
-                    const int rays = std::max(3, jsRound((4.0 + 3.5 * b) / (1.0 + 0.13 * (n - 1))));
+                    tiers = std::max(2, roundInt((6.0 + 8.0 * b) * pine / (1.0 + 0.25 * (n - 1))));
+                    const int rays = std::max(3, roundInt((4.0 + 3.5 * b) / (1.0 + 0.13 * (n - 1))));
                     cards += n * (tiers * rays * 3 + 8);
                 }
             }
@@ -1902,7 +1903,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
                     }
                     appendSleeve(limbPath, limbR);
 
-                    const int sprays = jsRound((5.0 + 7.0 * branchiness) * (0.79 + 0.21 * multi));
+                    const int sprays = roundInt((5.0 + 7.0 * branchiness) * (0.79 + 0.21 * multi));
                     for (int j = 0; j < sprays; ++j) {
                         const u32 bud = limb + j + 10;
                         const f64 f = (static_cast<f64>(j) + 0.38 + 0.28 * rand(bud, 1)) / sprays;
@@ -1937,7 +1938,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
                         }
                     }
                 }
-                const int apex = jsRound((5.0 + 6.0 * branchiness) * broad * (0.44 + 0.56 * multi));
+                const int apex = roundInt((5.0 + 6.0 * branchiness) * broad * (0.44 + 0.56 * multi));
                 for (int j = 0; j < apex; ++j) {
                     const u32 bud = id + 760 + j;
                     const f64 a = phase + j * kGolden;
@@ -1946,7 +1947,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
                             0.47, bud, rand(bud, 3) < 0.5 ? 0 : 1, 0.84);
                 }
                 if (nTrunks > 1 && stem > 0) {
-                    const int cIn = jsRound((3.0 + 2.0 * branchiness) * broad);
+                    const int cIn = roundInt((3.0 + 2.0 * branchiness) * broad);
                     for (int j = 0; j < cIn; ++j) {
                         const u32 bud = id + 840 + j;
                         const f64 t = 0.47 + 0.089 * j;
@@ -1955,7 +1956,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
                     }
                 }
                 if (nTrunks > 1) {
-                    const int cLow = jsRound((4.0 + 2.0 * branchiness) * broad);
+                    const int cLow = roundInt((4.0 + 2.0 * branchiness) * broad);
                     for (int j = 0; j < cLow; ++j) {
                         const u32 bud = id + 820 + j;
                         const f64 at = lerpD(0.09, 0.55, (j + 0.4) / 6.0);
@@ -1972,7 +1973,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
                     const f64 q = static_cast<f64>(i) / std::max(tiers - 1, 1);
                     const u32 tier = id + 1200 + i * 90;
                     const f64 level = lerpD(crownBase, 0.94, q);
-                    const int rays = jsRound(lerpD(4.8, 3.4, q) + rand(tier, 1));
+                    const int rays = roundInt(lerpD(4.8, 3.4, q) + rand(tier, 1));
                     for (int j = 0; j < rays; ++j) {
                         const u32 bud = tier + j * 12;
                         const f64 angle = phase + i * kGolden + kTau * (j + 0.34 * (rand(bud, 1) - 0.5)) / rays;
@@ -2021,7 +2022,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
                     const f64 t = lerpD(spruce ? 0.155 : 0.44, 0.989, q);
                     const f64 mature = spruce ? easeD(0.0, 0.90, visible - i) : easeD(0.02 + 0.29 * t, 0.30 + 0.40 * t, age);
                     if (mature < 0.045) continue;
-                    const int rays = std::max(3, jsRound((4.0 + 3.5 * branchiness - q * 2.0 + (spruce ? 1.4 * q * q : 0.0)) / (1.0 + 0.13 * (nTrunks - 1))));
+                    const int rays = std::max(3, roundInt((4.0 + 3.5 * branchiness - q * 2.0 + (spruce ? 1.4 * q * q : 0.0)) / (1.0 + 0.13 * (nTrunks - 1))));
                     for (int j = 0; j < rays; ++j) {
                         const u32 bud = tier + 3 * j;
                         const f64 at = t + (rand(bud, 0) - 0.5) * 0.049;
@@ -2260,7 +2261,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
             const size_t last = s.points.size() - 1u;
             std::vector<size_t> steps;
             if (last >= 5u) {
-                steps = {0u, static_cast<size_t>(jsRound(static_cast<f64>(last) * 0.5)), last};
+                steps = {0u, static_cast<size_t>(roundInt(static_cast<f64>(last) * 0.5)), last};
             } else {
                 steps = {0u, last};
             }

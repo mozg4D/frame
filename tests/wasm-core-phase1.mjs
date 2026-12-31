@@ -1,5 +1,6 @@
-// Phase 1 standalone WASM core verification & benchmark suite (zero edits to index.html / native/build).
-// Runs in Node.js (V8 WebAssembly engine — identical JIT/SIMD128 tier to Chrome PWA).
+// CPU verification of the embedded WASM and the production Boolean worker.
+import {embeddedCore} from '../tools/embedded-core.mjs';
+import {validatedBooleanVolume} from './wasm-browser-core.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -74,93 +75,65 @@ function makeSphereMesh(radius, rings = 20, segs = 32) {
     return { positions: new Float32Array(pos), indices: new Uint32Array(idx) };
 }
 
-function assertMeshValid(m, label) {
-    assert(m.vertexCount > 0 && m.triCount > 0, `${label}: empty mesh`);
-    assert.equal(m.positions.length, m.vertexCount * 3, `${label}: pos length`);
-    assert.equal(m.normals.length, m.vertexCount * 3, `${label}: norm length`);
-    assert.equal(m.indices.length, m.triCount * 3, `${label}: idx length`);
-    for (let i = 0; i < m.positions.length; ++i) {
-        assert(Number.isFinite(m.positions[i]), `${label}: non-finite pos[${i}]`);
-    }
-    for (let i = 0; i < m.indices.length; ++i) {
-        assert(m.indices[i] < m.vertexCount, `${label}: out-of-range idx[${i}]=${m.indices[i]}`);
-    }
-}
-
-function measureMs(fn) {
-    const t0 = performance.now();
-    const res = fn();
-    return { res, ms: performance.now() - t0 };
+async function measureBoolean(core, op, a, b) {
+    const started = performance.now();
+    const mesh = await core.booleanRun(op, a, b);
+    const ms = performance.now() - started;
+    assert(mesh.report.trusted && mesh.report.watertight);
+    return {volume:validatedBooleanVolume(mesh), triangles:mesh.indices.length/3, heap:mesh.wasmHeapBytes, ms};
 }
 
 export async function runSuiteForProfile(profileName) {
     console.log(`\n==================== Profile: ${profileName} ====================`);
     const shipped = profileName === 'shipped';
-    const geomPath = shipped ? path.join(ROOT, 'wasm/frame-core.wasm') : path.join(ROOT, 'native/out', profileName, 'frame_geometry_wasm.wasm');
-    const ioPath   = shipped ? geomPath : path.join(ROOT, 'native/out', profileName, 'frame_core_io_wasm.wasm');
-    const geomBytes = fs.readFileSync(geomPath);
-    const ioBytes   = fs.readFileSync(ioPath);
-
-    const tCompile0 = performance.now();
-    const geom = await loadFrameWasm(geomBytes);
-    const geomLoadMs = performance.now() - tCompile0;
-
-    const tCompile1 = performance.now();
-    const coreIo = await loadFrameWasm(ioBytes);
-    const ioLoadMs = performance.now() - tCompile1;
-
-    assert.equal(geom.abiVersion(), 1);
-    assert.equal(coreIo.abiVersion(), 1);
-    console.log(`Load+instantiate: geometry=${geomLoadMs.toFixed(1)}ms, core_io=${ioLoadMs.toFixed(1)}ms`);
+    const ioBytes = shipped ? embeddedCore(fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8')) :
+        fs.readFileSync(path.join(ROOT, 'native/out', profileName, 'frame_core_io_wasm.wasm'));
+    const tCompile = performance.now();
+    const core = await loadFrameWasm(ioBytes);
+    const loadMs = performance.now() - tCompile;
+    assert.equal(core.abiVersion(), 1);
+    console.log(`Core load and instantiation took ${loadMs.toFixed(1)}ms`);
 
     // 1. Boolean CSG (Union / Subtract / Intersect)
     const boxA = makeBoxMesh(1, 1, 1, 0, 0, 0);
     const boxB = makeBoxMesh(1, 1, 1, 0.5, 0, 0);
-    const bSub = measureMs(() => geom.boolean(boxA, boxB, WasmBooleanOp.SUBTRACT));
-    const bUni = measureMs(() => geom.boolean(boxA, boxB, WasmBooleanOp.UNION));
-    const bInt = measureMs(() => geom.boolean(boxA, boxB, WasmBooleanOp.INTERSECT));
-    assertMeshValid(bSub.res, 'Boolean Subtract');
-    assertMeshValid(bUni.res, 'Boolean Union');
-    assertMeshValid(bInt.res, 'Boolean Intersect');
-    assert(Math.abs(bSub.res.signedVolume - 0.5) < 1e-3, `Subtract vol=${bSub.res.signedVolume}`);
-    assert(Math.abs(bUni.res.signedVolume - 1.5) < 1e-3, `Union vol=${bUni.res.signedVolume}`);
-    assert(Math.abs(bInt.res.signedVolume - 0.5) < 1e-3, `Intersect vol=${bInt.res.signedVolume}`);
+    const bSub = await measureBoolean(core, WasmBooleanOp.SUBTRACT, boxA, boxB);
+    const bUni = await measureBoolean(core, WasmBooleanOp.UNION, boxA, boxB);
+    const bInt = await measureBoolean(core, WasmBooleanOp.INTERSECT, boxA, boxB);
+    assert(Math.abs(bSub.volume - 0.5) < 1e-3, `Subtract vol=${bSub.volume}`);
+    assert(Math.abs(bUni.volume - 1.5) < 1e-3, `Union vol=${bUni.volume}`);
+    assert(Math.abs(bInt.volume - 0.5) < 1e-3, `Intersect vol=${bInt.volume}`);
 
     // Dense sphere-sphere CSG benchmark (2 x ~1280 tris)
     const sphA = makeSphereMesh(1.0, 20, 32);
     const sphB = makeSphereMesh(0.85, 20, 32);
-    const sphBool = measureMs(() => geom.boolean(
+    const sphBool = await measureBoolean(core, WasmBooleanOp.SUBTRACT,
         { ...sphA, matrix: makeIdentityMat4() },
-        { ...sphB, matrix: makeTranslateMat4(0.6, 0.1, 0.0) },
-        WasmBooleanOp.SUBTRACT
-    ));
-    assertMeshValid(sphBool.res, 'Sphere CSG Subtract');
-    console.log(`Boolean: box Sub/Uni/Int vols=[${bSub.res.signedVolume.toFixed(3)}, ${bUni.res.signedVolume.toFixed(3)}, ${bInt.res.signedVolume.toFixed(3)}] | sphere(${sphA.indices.length/3}+${sphB.indices.length/3} tris)->${sphBool.res.triCount} tris in ${sphBool.ms.toFixed(2)}ms`);
+        { ...sphB, matrix: makeTranslateMat4(0.6, 0.1, 0.0) }
+    );
+    console.log(`Boolean: box Sub/Uni/Int vols=[${bSub.volume.toFixed(3)}, ${bUni.volume.toFixed(3)}, ${bInt.volume.toFixed(3)}] | sphere(${sphA.indices.length/3}+${sphB.indices.length/3} tris)->${sphBool.triangles} tris in ${sphBool.ms.toFixed(2)}ms`);
 
     // 2. Memory Leak Stability Check (50 iterations)
-    const memBefore = geom.memory.buffer.byteLength;
+    const memBefore = sphBool.heap;
+    let memAfter;
     for (let k = 0; k < 50; ++k) {
-        const r = geom.boolean(boxA, boxB, WasmBooleanOp.SUBTRACT);
-        assert(r.triCount > 0);
+        const r = await measureBoolean(core, WasmBooleanOp.SUBTRACT, boxA, boxB);
+        memAfter = r.heap;
+        assert.equal(memAfter, memBefore, 'The Boolean worker heap grew on a repeated operation');
     }
-    const memAfter = geom.memory.buffer.byteLength;
-    assert.equal(memAfter, memBefore, `WASM linear memory grew during 50 repeated ops: ${memBefore} -> ${memAfter}`);
     console.log(`Memory stability (50x Boolean): ${(memAfter / (1024 * 1024)).toFixed(1)} MiB (0 bytes growth)`);
 
-    const geomBrKB = +(zlib.brotliCompressSync(geomBytes, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } }).length / 1024).toFixed(1);
     const ioBrKB   = +(zlib.brotliCompressSync(ioBytes, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } }).length / 1024).toFixed(1);
 
     return {
         profile: profileName,
-        artifactKind: shipped ? 'committed-WASM-artifact' : 'local-build',
+        artifactKind: shipped ? 'embedded-WASM' : 'local-build',
         // A prebuilt artifact is not evidence that current C++ sources were rebuilt.
         nativeSourceRebuilt: false,
-        geometrySHA256: createHash('sha256').update(geomBytes).digest('hex'),
         ioSHA256: createHash('sha256').update(ioBytes).digest('hex'),
-        geomRawKB: +(geomBytes.length / 1024).toFixed(1),
-        geomBrKB,
         ioRawKB: +(ioBytes.length / 1024).toFixed(1),
         ioBrKB,
+        loadMs,
         sphBoolMs: +sphBool.ms.toFixed(1),
     };
 }

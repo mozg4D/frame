@@ -18,7 +18,7 @@ using namespace argument;
 constexpr Rule text{.type = Type::String};
 constexpr Rule names{.type = Type::Array, .item = &text};
 constexpr Property ungroupInputFields[] = {
-    {"ids", &names},
+    {"ids", &names, false, Binding::Entities},
 };
 constexpr Rule ungroupInput{.type = Type::Object, .properties = ungroupInputFields};
 
@@ -38,18 +38,18 @@ constexpr Rule batchInput{.type = Type::Object, .properties = batchInputFields};
 
 constexpr Rule requiredNames{.type = Type::Array, .minCount = 1, .item = &text};
 constexpr Property groupInputFields[] = {
-    {"ids", &requiredNames, true},
+    {"ids", &requiredNames, true, Binding::Entities},
 };
 constexpr Rule groupInput{.type = Type::Object, .properties = groupInputFields};
 
 constexpr Property createInputFields[] = {
-    {"type", &text, true}, {"name", &text}, {"parent", &text}, {"inputs", &names},
+    {"type", &text, true}, {"name", &text}, {"parent", &text, false, Binding::Entity}, {"inputs", &names, false, Binding::Entities},
     {"params", &openObject},
 };
 constexpr Rule createInput{.type = Type::Object, .properties = createInputFields};
 
 constexpr Property updateInputFields[] = {
-    {"id", &text, true}, {"name", &text}, {"parent", &text}, {"visible", &flagValue},
+    {"id", &text, true, Binding::Entity}, {"name", &text}, {"parent", &text, false, Binding::Entity}, {"visible", &flagValue},
     {"enabled", &flagValue}, {"params", &openObject},
 };
 constexpr Rule updateInput{.type = Type::Object, .properties = updateInputFields};
@@ -61,7 +61,7 @@ constexpr Rule selectMode{.type = Type::String, .tokens = selectModeTokens};
 constexpr Rule selectComponentsItem{.type = Type::Integer, .alternate = Type::String};
 constexpr Rule selectComponents{.type = Type::Array, .item = &selectComponentsItem};
 constexpr Property selectInputFields[] = {
-    {"ids", &names, true}, {"mode", &selectMode}, {"components", &selectComponents},
+    {"ids", &names, true, Binding::Entities}, {"mode", &selectMode}, {"components", &selectComponents},
 };
 constexpr Rule selectInput{.type = Type::Object, .properties = selectInputFields};
 
@@ -76,7 +76,7 @@ constexpr std::string_view transformCoordinatesTokens[] = {
 };
 constexpr Rule transformCoordinates{.tokens = transformCoordinatesTokens};
 constexpr Property transformInputFields[] = {
-    {"ids", &requiredNames}, {"channel", &transformChannel, true},
+    {"ids", &requiredNames, false, Binding::Entities}, {"channel", &transformChannel, true},
     {"axis", &integerValueFrom0To2, true}, {"value", &numberValue, true},
     {"coordinates", &transformCoordinates},
 };
@@ -94,28 +94,28 @@ constexpr Rule historyInput{.type = Type::Object, .properties = historyInputFiel
 constexpr Rule noArguments{.type = Type::Object};
 
 constexpr Property connectInputFields[] = {
-    {"ids", &names, true},
+    {"ids", &names, true, Binding::Entities},
 };
 constexpr Rule connectInput{.type = Type::Object, .properties = connectInputFields};
 
 constexpr Property convertInputFields[] = {
-    {"id", &text, true},
+    {"id", &text, true, Binding::Entity},
 };
 constexpr Rule convertInput{.type = Type::Object, .properties = convertInputFields};
 
 constexpr Property duplicateInputFields[] = {
-    {"ids", &requiredNames, true},
+    {"ids", &requiredNames, true, Binding::Entities},
 };
 constexpr Rule duplicateInput{.type = Type::Object, .properties = duplicateInputFields};
 
 constexpr Property tagSetInputFields[] = {
-    {"ids", &names, true}, {"kind", &text, true}, {"enabled", &flagValue, true},
+    {"ids", &names, true, Binding::Entities}, {"kind", &text, true}, {"enabled", &flagValue, true},
     {"uid", &text}, {"add", &flagValue}, {"params", &openObject},
 };
 constexpr Rule tagSetInput{.type = Type::Object, .properties = tagSetInputFields};
 
 constexpr Property tagReadInputFields[] = {
-    {"ids", &names, true}, {"kind", &text, true},
+    {"ids", &names, true, Binding::Entities}, {"kind", &text, true},
 };
 constexpr Rule tagReadInput{.type = Type::Object, .properties = tagReadInputFields};
 
@@ -281,7 +281,7 @@ constexpr Rule viewSoloInput{.type = Type::Object, .properties = viewSoloInputFi
 
 constexpr Rule indices{.type = Type::Array, .item = &integerValueFrom0};
 constexpr Property diagnosticsSoftSelectionInputFields[] = {
-    {"id", &text, true}, {"vertices", &indices, true},
+    {"id", &text, true, Binding::Entity}, {"vertices", &indices, true},
 };
 constexpr Rule diagnosticsSoftSelectionInput{.type = Type::Object, .properties = diagnosticsSoftSelectionInputFields};
 
@@ -317,7 +317,7 @@ constexpr Rule morphEditGroupsItem{.type = Type::Object, .properties = morphEdit
 
 constexpr Rule morphEditGroups{.type = Type::Array, .item = &morphEditGroupsItem};
 constexpr Property morphEditInputFields[] = {
-    {"id", &text, true}, {"action", &morphEditAction, true}, {"name", &text}, {"pose", &text},
+    {"id", &text, true, Binding::Entity}, {"action", &morphEditAction, true}, {"name", &text}, {"pose", &text},
     {"mode", &morphEditMode}, {"values", &openObject}, {"deltas", &morphEditDeltas},
     {"regions", &morphEditRegions}, {"frame", &integerValueFrom0To100}, {"min", &numberValue},
     {"max", &numberValue}, {"interpolation", &morphEditInterpolation}, {"nativeCurves", &flagValue},
@@ -335,7 +335,7 @@ constexpr std::string_view morphImportSkeletonModeTokens[] = {
 constexpr Rule morphImportSkeletonMode{.tokens = morphImportSkeletonModeTokens};
 constexpr Rule numbers{.type = Type::Array, .item = &numberValue};
 constexpr Property morphImportSkeletonInputFields[] = {
-    {"url", &text}, {"base64", &text}, {"name", &text}, {"id", &text},
+    {"url", &text}, {"base64", &text}, {"name", &text}, {"id", &text, false, Binding::Entity},
     {"animation", &integerValueFrom0}, {"skin", &integerValueFrom0}, {"samples", &positiveUint32},
     {"fps", &numberValueAbove0}, {"frameStart", &skeletonFrame},
     {"frameEnd", &skeletonFrame}, {"mode", &morphImportSkeletonMode}, {"times", &numbers},
@@ -372,8 +372,8 @@ constexpr Rule physicsConfigureColliders{.type = Type::Array, .item = &physicsCo
 constexpr Rule physicsGroundY{.type = Type::Number, .alternate = Type::Null, .low = -3.4028234663852886e38, .high = 3.4028234663852886e38};
 static_assert(physicsGroundY.high == std::numeric_limits<float>::max());
 constexpr Property physicsConfigureInputFields[] = {
-    {"id", &text, true}, {"enabled", &flagValue}, {"defaultMass", &numberValueFrom0},
-    {"gravity", &numbersMin3Max3}, {"damping", &numberValueFrom0To1}, {"stiffness", &numberValueFrom0To1},
+    {"id", &text, true, Binding::Entity}, {"enabled", &flagValue}, {"defaultMass", &numberValueFrom0},
+    {"gravity", &numbersMin3Max3, false, Binding::Vector}, {"damping", &numberValueFrom0To1}, {"stiffness", &numberValueFrom0To1},
     {"bendStiffness", &numberValueFrom0To1}, {"followStiffness", &numberValueFrom0To1},
     {"substeps", &positiveUint32}, {"groundY", &physicsGroundY},
     {"colliders", &physicsConfigureColliders}, {"remove", &flagValue},
@@ -381,18 +381,28 @@ constexpr Property physicsConfigureInputFields[] = {
 constexpr Rule physicsConfigureInput{.type = Type::Object, .properties = physicsConfigureInputFields};
 
 constexpr Property physicsSetMassesInputFields[] = {
-    {"id", &text, true}, {"masses", &openObject}, {"defaultMass", &numberValueFrom0},
+    {"id", &text, true, Binding::Entity}, {"masses", &openObject}, {"defaultMass", &numberValueFrom0},
     {"replace", &flagValue},
 };
 constexpr Rule physicsSetMassesInput{.type = Type::Object, .properties = physicsSetMassesInputFields};
 
 constexpr Property physicsStepInputFields[] = {
-    {"id", &text}, {"steps", &integerValueFrom1}, {"dt", &numberValueAbove0},
+    {"id", &text, false, Binding::Entity}, {"steps", &integerValueFrom1}, {"dt", &numberValueAbove0},
 };
 constexpr Rule physicsStepInput{.type = Type::Object, .properties = physicsStepInputFields};
 
+constexpr Property animationTargetFields[] = {
+    {"id", &text, false, Binding::Value},
+};
+constexpr Rule animationTarget{.type = Type::Object, .properties = animationTargetFields};
+
+constexpr Property exportHandleFields[] = {
+    {"id", &text, true},
+};
+constexpr Rule exportHandle{.type = Type::Object, .properties = exportHandleFields};
+
 constexpr Property physicsResetInputFields[] = {
-    {"id", &text},
+    {"id", &text, false, Binding::Entity},
 };
 constexpr Rule physicsResetInput{.type = Type::Object, .properties = physicsResetInputFields};
 
@@ -402,7 +412,7 @@ constexpr std::string_view animationKeyInterpolationTokens[] = {
 };
 constexpr Rule animationKeyInterpolation{.tokens = animationKeyInterpolationTokens};
 constexpr Property animationKeyInputFields[] = {
-    {"id", &text, true}, {"path", &text, true}, {"frame", &integerValueFrom0, true},
+    {"id", &text, true, Binding::Value}, {"path", &text, true}, {"frame", &integerValueFrom0, true},
     {"value", &animationKeyValue, true}, {"interpolation", &animationKeyInterpolation},
 };
 constexpr Rule animationKeyInput{.type = Type::Object, .properties = animationKeyInputFields};
@@ -413,7 +423,7 @@ constexpr Property animationSeekInputFields[] = {
 constexpr Rule animationSeekInput{.type = Type::Object, .properties = animationSeekInputFields};
 
 constexpr Property animationTrajectoryInputFields[] = {
-    {"id", &text, true}, {"frame", &integerValueFrom0},
+    {"id", &text, true, Binding::Entity}, {"frame", &integerValueFrom0},
 };
 constexpr Rule animationTrajectoryInput{.type = Type::Object, .properties = animationTrajectoryInputFields};
 
@@ -422,18 +432,18 @@ constexpr std::string_view animationTangentSideTokens[] = {
 };
 constexpr Rule animationTangentSide{.tokens = animationTangentSideTokens};
 constexpr Property animationTangentInputFields[] = {
-    {"id", &text, true}, {"frame", &integerValueFrom0, true}, {"side", &animationTangentSide, true},
-    {"vector", &numbersMin3Max3, true}, {"independent", &flagValue},
+    {"id", &text, true, Binding::Entity}, {"frame", &integerValueFrom0, true}, {"side", &animationTangentSide, true},
+    {"vector", &numbersMin3Max3, true, Binding::Vector}, {"independent", &flagValue},
 };
 constexpr Rule animationTangentInput{.type = Type::Object, .properties = animationTangentInputFields};
 
 constexpr Property animationCaptureInputFields[] = {
-    {"id", &text}, {"vertices", &indices},
+    {"id", &text, false, Binding::Entity}, {"vertices", &indices},
 };
 constexpr Rule animationCaptureInput{.type = Type::Object, .properties = animationCaptureInputFields};
 
 constexpr Property animationSampleTransformsInputFields[] = {
-    {"ids", &names, true}, {"timeSec", &numberValue, true},
+    {"ids", &names, true, Binding::Entities}, {"timeSec", &numberValue, true},
 };
 constexpr Rule animationSampleTransformsInput{.type = Type::Object, .properties = animationSampleTransformsInputFields};
 
@@ -459,7 +469,7 @@ constexpr Property docsSearchInputFields[] = {
 constexpr Rule docsSearchInput{.type = Type::Object, .properties = docsSearchInputFields};
 
 constexpr Property sceneDeleteInputFields[] = {
-    {"ids", &names, true},
+    {"ids", &names, true, Binding::Entities},
 };
 constexpr Rule sceneDeleteInput{.type = Type::Object, .properties = sceneDeleteInputFields};
 
@@ -509,7 +519,7 @@ constexpr const Rule* materialAssignCellsItemChoices[] = {&integerValueFrom0, &t
 constexpr Rule materialAssignCellsItem{.choices = materialAssignCellsItemChoices};
 constexpr Rule materialAssignCells{.type = Type::Array, .minCount = 1, .item = &materialAssignCellsItem};
 constexpr Property materialAssignInputFields[] = {
-    {"id", &text, true}, {"material", &text, true}, {"selection", &flagValue},
+    {"id", &text, true, Binding::Entity}, {"material", &text, true}, {"selection", &flagValue},
     {"faces", &materialAssignFaces}, {"cells", &materialAssignCells}, {"surface", &text},
     {"surfaces", &requiredNames},
 };
@@ -520,18 +530,18 @@ constexpr std::string_view materialSurfacesActionTokens[] = {
 };
 constexpr Rule materialSurfacesAction{.tokens = materialSurfacesActionTokens};
 constexpr Property materialSurfacesInputFields[] = {
-    {"id", &text, true}, {"action", &materialSurfacesAction}, {"name", &text},
+    {"id", &text, true, Binding::Entity}, {"action", &materialSurfacesAction}, {"name", &text},
     {"cells", &materialAssignCells}, {"selection", &flagValue},
 };
 constexpr Rule materialSurfacesInput{.type = Type::Object, .properties = materialSurfacesInputFields};
 
 constexpr Property materialRemoveInputFields[] = {
-    {"id", &text, true}, {"tag", &text},
+    {"id", &text, true, Binding::Entity}, {"tag", &text},
 };
 constexpr Rule materialRemoveInput{.type = Type::Object, .properties = materialRemoveInputFields};
 
 constexpr Property uvInspectInputFields[] = {
-    {"id", &text, true}, {"includeCells", &flagValue}, {"includeTriangles", &flagValue},
+    {"id", &text, true, Binding::Entity}, {"includeCells", &flagValue}, {"includeTriangles", &flagValue},
     {"maxItems", &integerValueFrom1},
 };
 constexpr Rule uvInspectInput{.type = Type::Object, .properties = uvInspectInputFields};
@@ -545,7 +555,7 @@ constexpr Rule uvSetCellsItem{.type = Type::Object, .properties = uvSetCellsItem
 
 constexpr Rule uvSetCells{.type = Type::Array, .minCount = 1, .item = &uvSetCellsItem};
 constexpr Property uvSetInputFields[] = {
-    {"id", &text, true}, {"cells", &uvSetCells}, {"triangles", &numbers},
+    {"id", &text, true, Binding::Entity}, {"cells", &uvSetCells}, {"triangles", &numbers},
     {"remove", &flagValue},
 };
 constexpr Rule uvSetInput{.type = Type::Object, .properties = uvSetInputFields};
@@ -560,14 +570,14 @@ constexpr std::string_view uvUnwrapAxisTokens[] = {
 constexpr Rule uvUnwrapAxis{.tokens = uvUnwrapAxisTokens};
 constexpr Rule numberValueFrom0To0Point4{.type = Type::Number, .low = 0, .high = 0.4};
 constexpr Property uvUnwrapInputFields[] = {
-    {"id", &text, true}, {"method", &uvUnwrapMethod}, {"axis", &uvUnwrapAxis},
+    {"id", &text, true, Binding::Entity}, {"method", &uvUnwrapMethod}, {"axis", &uvUnwrapAxis},
     {"padding", &numberValueFrom0To0Point4}, {"scale", &numberValueAbove0}, {"cells", &indices},
     {"faces", &indices},
 };
 constexpr Rule uvUnwrapInput{.type = Type::Object, .properties = uvUnwrapInputFields};
 
 constexpr Property uvTransformInputFields[] = {
-    {"id", &text, true}, {"translate", &numbersMin2Max2}, {"scale", &numbersMin2Max2},
+    {"id", &text, true, Binding::Entity}, {"translate", &numbersMin2Max2}, {"scale", &numbersMin2Max2},
     {"rotate", &numberValue}, {"pivot", &numbersMin2Max2}, {"flipU", &flagValue}, {"flipV", &flagValue},
     {"normalize", &flagValue}, {"padding", &numberValueFrom0To0Point4}, {"cells", &indices},
     {"faces", &indices},
@@ -575,7 +585,7 @@ constexpr Property uvTransformInputFields[] = {
 constexpr Rule uvTransformInput{.type = Type::Object, .properties = uvTransformInputFields};
 
 constexpr Property uvRenderTemplateInputFields[] = {
-    {"id", &text, true}, {"width", &integerValueFrom1}, {"height", &integerValueFrom1},
+    {"id", &text, true, Binding::Entity}, {"width", &integerValueFrom1}, {"height", &integerValueFrom1},
     {"background", &text}, {"lineColor", &text}, {"lineWidth", &numberValueAbove0},
     {"fillIslands", &flagValue}, {"includeTexture", &flagValue}, {"labels", &flagValue},
 };
@@ -586,26 +596,26 @@ constexpr std::string_view uvWindowActionTokens[] = {
 };
 constexpr Rule uvWindowAction{.tokens = uvWindowActionTokens};
 constexpr Property uvWindowInputFields[] = {
-    {"action", &uvWindowAction, true}, {"id", &text},
+    {"action", &uvWindowAction, true}, {"id", &text, false, Binding::Entity},
 };
 constexpr Rule uvWindowInput{.type = Type::Object, .properties = uvWindowInputFields};
 
 constexpr Property splineOutlineInputFields[] = {
-    {"id", &text, true}, {"distance", &numberValue, true}, {"segments", &names},
+    {"id", &text, true, Binding::Entity}, {"distance", &numberValue, true}, {"segments", &names},
     {"inner", &flagValue},
 };
 constexpr Rule splineOutlineInput{.type = Type::Object, .properties = splineOutlineInputFields};
 
 constexpr Rule splineLineCutLine{.type = Type::Array, .minCount = 2, .item = &numbersMin2Max2};
 constexpr Property splineLineCutInputFields[] = {
-    {"id", &text, true}, {"line", &splineLineCutLine, true}, {"visibleOnly", &flagValue},
+    {"id", &text, true, Binding::Entity}, {"line", &splineLineCutLine, true}, {"visibleOnly", &flagValue},
     {"useSelection", &flagValue}, {"segments", &names},
 };
 constexpr Rule splineLineCutInput{.type = Type::Object, .properties = splineLineCutInputFields};
 
 constexpr Rule numberValueFrom0To180{.type = Type::Number, .low = 0, .high = 180};
 constexpr Property meshInspectInputFields[] = {
-    {"id", &text, true}, {"vertices", &indices}, {"faces", &indices},
+    {"id", &text, true, Binding::Entity}, {"vertices", &indices}, {"faces", &indices},
     {"topology", &flagValue}, {"angle", &numberValueFrom0To180},
 };
 constexpr Rule meshInspectInput{.type = Type::Object, .properties = meshInspectInputFields};
@@ -613,7 +623,7 @@ constexpr Rule meshInspectInput{.type = Type::Object, .properties = meshInspectI
 constexpr Rule integerValueFromMinus1{.type = Type::Integer, .low = -1};
 constexpr Rule meshReplaceSourceFaces{.type = Type::Array, .item = &integerValueFromMinus1};
 constexpr Property meshReplaceInputFields[] = {
-    {"id", &text, true}, {"vertices", &numbers, true}, {"indices", &indices, true},
+    {"id", &text, true, Binding::Entity}, {"vertices", &numbers, true}, {"indices", &indices, true},
     {"sourceFaces", &meshReplaceSourceFaces}, {"uv", &numbers},
 };
 constexpr Rule meshReplaceInput{.type = Type::Object, .properties = meshReplaceInputFields};
@@ -628,16 +638,16 @@ constexpr std::string_view meshEditModeTokens[] = {
 constexpr Rule meshEditMode{.tokens = meshEditModeTokens};
 constexpr Rule numberValueAbove0Below1{.type = Type::Number, .exclusiveLow = true, .exclusiveHigh = true, .low = 0, .high = 1};
 constexpr Property meshEditInputFields[] = {
-    {"id", &text, true}, {"op", &meshEditOp, true}, {"mode", &meshEditMode},
+    {"id", &text, true, Binding::Entity}, {"op", &meshEditOp, true}, {"mode", &meshEditMode},
     {"vertices", &indices}, {"faces", &indices}, {"edge", &text},
-    {"t", &numberValueAbove0Below1}, {"face", &integerValueFrom0}, {"barycentric", &numbersMin3Max3},
+    {"t", &numberValueAbove0Below1}, {"face", &integerValueFrom0}, {"barycentric", &numbersMin3Max3, false, Binding::Vector},
     {"visibleOnly", &flagValue}, {"useSelection", &flagValue}, {"edges", &names},
     {"vertex", &integerValueFrom0}, {"line", &splineLineCutLine},
 };
 constexpr Rule meshEditInput{.type = Type::Object, .properties = meshEditInputFields};
 
 constexpr Property selectionLoopInputFields[] = {
-    {"id", &text, true}, {"edge", &text, true},
+    {"id", &text, true, Binding::Entity}, {"edge", &text, true},
 };
 constexpr Rule selectionLoopInput{.type = Type::Object, .properties = selectionLoopInputFields};
 
@@ -647,7 +657,7 @@ constexpr Property selectionSoftInputFields[] = {
 constexpr Rule selectionSoftInput{.type = Type::Object, .properties = selectionSoftInputFields};
 
 constexpr Property geometryBevelInputFields[] = {
-    {"id", &text, true}, {"size", &numberValue, true}, {"edges", &names},
+    {"id", &text, true, Binding::Entity}, {"size", &numberValue, true}, {"edges", &names},
     {"vertices", &names}, {"round", &flagValue},
 };
 constexpr Rule geometryBevelInput{.type = Type::Object, .properties = geometryBevelInputFields};
@@ -668,22 +678,22 @@ constexpr Property renderPixelsInputFields[] = {
 constexpr Rule renderPixelsInput{.type = Type::Object, .properties = renderPixelsInputFields};
 
 constexpr Property splineInspectInputFields[] = {
-    {"id", &text, true}, {"cells", &flagValue},
+    {"id", &text, true, Binding::Entity}, {"cells", &flagValue},
 };
 constexpr Rule splineInspectInput{.type = Type::Object, .properties = splineInspectInputFields};
 
 constexpr Property splineReplaceInputFields[] = {
-    {"id", &text, true}, {"data", &openObject, true},
+    {"id", &text, true, Binding::Entity}, {"data", &openObject, true},
 };
 constexpr Rule splineReplaceInput{.type = Type::Object, .properties = splineReplaceInputFields};
 
 constexpr Property splineDeleteInputFields[] = {
-    {"id", &text, true}, {"vertices", &names}, {"segments", &names},
+    {"id", &text, true, Binding::Entity}, {"vertices", &names}, {"segments", &names},
 };
 constexpr Rule splineDeleteInput{.type = Type::Object, .properties = splineDeleteInputFields};
 
 constexpr Property splineBorderInputFields[] = {
-    {"id", &text, true}, {"segments", &names, true}, {"enabled", &flagValue, true},
+    {"id", &text, true, Binding::Entity}, {"segments", &names, true}, {"enabled", &flagValue, true},
 };
 constexpr Rule splineBorderInput{.type = Type::Object, .properties = splineBorderInputFields};
 
@@ -692,13 +702,13 @@ constexpr std::string_view splineTangentsActionTokens[] = {
 };
 constexpr Rule splineTangentsAction{.tokens = splineTangentsActionTokens};
 constexpr Property splineTangentsInputFields[] = {
-    {"id", &text, true}, {"vertices", &names, true}, {"action", &splineTangentsAction, true},
+    {"id", &text, true, Binding::Entity}, {"vertices", &names, true}, {"action", &splineTangentsAction, true},
 };
 constexpr Rule splineTangentsInput{.type = Type::Object, .properties = splineTangentsInputFields};
 
 constexpr Property transformApplyInputFields[] = {
-    {"ids", &requiredNames}, {"position", &numbersMin3Max3}, {"rotation", &numbersMin3Max3},
-    {"size", &numbersMin3Max3}, {"coordinates", &transformCoordinates},
+    {"ids", &requiredNames, false, Binding::Entities}, {"position", &numbersMin3Max3, false, Binding::Vector}, {"rotation", &numbersMin3Max3, false, Binding::Vector},
+    {"size", &numbersMin3Max3, false, Binding::Vector}, {"coordinates", &transformCoordinates},
 };
 constexpr Rule transformApplyInput{.type = Type::Object, .properties = transformApplyInputFields};
 
@@ -795,11 +805,7 @@ constexpr Property viewWindowInputFields[] = {
 constexpr Rule viewWindowInput{.type = Type::Object, .properties = viewWindowInputFields};
 
 constexpr Rule numbersMax27{.type = Type::Array, .maxCount = 27, .item = &numberValue};
-constexpr std::string_view viewSetShadingTokens[] = {
-    "solid", "wireframe", "solid-wire", "isoparms", "solid-isoparms", "off", "render", "render-wire",
-    "render-isoparms",
-};
-constexpr Rule viewSetShading{.tokens = viewSetShadingTokens};
+constexpr Rule viewSetShading{.tokens = view::kShadingTokens};
 constexpr std::string_view viewSetModeTokens[] = {
     "object", "vertex", "edge", "polygon",
 };
@@ -808,12 +814,12 @@ constexpr Property viewSetInputFields[] = {
     {"index", &integerValueFrom0}, {"single", &flagValue}, {"camera", &numbersMax27},
     {"shading", &viewSetShading}, {"mode", &viewSetMode}, {"coordinates", &transformCoordinates},
     {"snap", &flagValue}, {"quantize", &flagValue}, {"pivot", &flagValue}, {"uv", &flagValue},
-    {"focus", &text}, {"focusSelection", &flagValue},
+    {"focus", &text, false, Binding::Entity}, {"focusSelection", &flagValue},
 };
 constexpr Rule viewSetInput{.type = Type::Object, .properties = viewSetInputFields};
 
 constexpr Property viewProjectInputFields[] = {
-    {"point", &numbersMin3Max3, true}, {"id", &text},
+    {"point", &numbersMin3Max3, true, Binding::Vector}, {"id", &text, false, Binding::Entity},
 };
 constexpr Rule viewProjectInput{.type = Type::Object, .properties = viewProjectInputFields};
 
@@ -873,7 +879,7 @@ constexpr Property sceneSaveInputFields[] = {
 constexpr Rule sceneSaveInput{.type = Type::Object, .properties = sceneSaveInputFields};
 
 constexpr Property sceneSaveAsInputFields[] = {
-    {"path", &text}, {"name", &text}, {"ids", &requiredNames}, {"includeData", &flagValue},
+    {"path", &text}, {"name", &text}, {"ids", &requiredNames, false, Binding::Entities}, {"includeData", &flagValue},
     {"download", &flagValue}, {"createOnly", &flagValue}, {"strictMaterials", &flagValue},
 };
 constexpr Rule sceneSaveAsInput{.type = Type::Object, .properties = sceneSaveAsInputFields};
@@ -883,7 +889,7 @@ constexpr std::string_view sceneExportFormatTokens[] = {
 };
 constexpr Rule sceneExportFormat{.tokens = sceneExportFormatTokens};
 constexpr Property sceneExportInputFields[] = {
-    {"includeData", &flagValue}, {"format", &sceneExportFormat}, {"ids", &requiredNames},
+    {"includeData", &flagValue}, {"format", &sceneExportFormat}, {"ids", &requiredNames, false, Binding::Entities},
     {"name", &text}, {"transfer", &flagValue}, {"download", &flagValue},
     {"strictMaterials", &flagValue},
 };
@@ -895,24 +901,24 @@ constexpr Property sceneExportReadInputFields[] = {
 constexpr Rule sceneExportReadInput{.type = Type::Object, .properties = sceneExportReadInputFields};
 
 constexpr Property diagnosticsReplicasInputFields[] = {
-    {"id", &text, true}, {"offset", &integerValueFrom0}, {"limit", &integerValueFrom0},
+    {"id", &text, true, Binding::Entity}, {"offset", &integerValueFrom0}, {"limit", &integerValueFrom0},
 };
 constexpr Rule diagnosticsReplicasInput{.type = Type::Object, .properties = diagnosticsReplicasInputFields};
 
 constexpr Property diagnosticsAppearanceInputFields[] = {
-    {"id", &text, true}, {"corners", &indices},
+    {"id", &text, true, Binding::Entity}, {"corners", &indices},
     {"faces", &indices},
 };
 constexpr Rule diagnosticsAppearanceInput{.type = Type::Object, .properties = diagnosticsAppearanceInputFields};
 
 constexpr Property diagnosticsMeshInputFields[] = {
-    {"id", &text, true}, {"geometry", &flagValue}, {"cells", &indices},
-    {"volumeOrigin", &numbersMin3Max3},
+    {"id", &text, true, Binding::Entity}, {"geometry", &flagValue}, {"cells", &indices},
+    {"volumeOrigin", &numbersMin3Max3, false, Binding::Vector},
 };
 constexpr Rule diagnosticsMeshInput{.type = Type::Object, .properties = diagnosticsMeshInputFields};
 
 constexpr Property diagnosticsNormalsInputFields[] = {
-    {"id", &text, true}, {"corners", &indices},
+    {"id", &text, true, Binding::Entity}, {"corners", &indices},
 };
 constexpr Rule diagnosticsNormalsInput{.type = Type::Object, .properties = diagnosticsNormalsInputFields};
 
@@ -1003,266 +1009,266 @@ constexpr Rule collabRequestInput{.type = Type::Object, .properties = collabRequ
 
 // One row per public operation. The order is the numeric ABI.
 constexpr CommandSpec definitions[] = {
-    {Operation::Ungroup, "scene.ungroup", Atomic | CommitReceipt, ResultType::PromotedObjects,
+    {Operation::Ungroup, "scene.ungroup", Atomic | CommitReceipt | PublishesScene, ResultType::PromotedObjects,
      R"help(Ungroup selected Group roots, preserving child world transforms in one Undo.)help", &ungroupInput},
     // Each completed command already owns its reply before entering the batch receipt.
     {Operation::Batch, "api.batch", CommitReceipt | DetachedReply, ResultType::BatchReceipt,
      R"help(Run commands in one FIFO slot. Use as and $ref for earlier results. Ordinary errors retain completed edits. Atomic commands share one Undo or roll back.)help", &batchInput},
-    {Operation::Group, "scene.group", Atomic | CommitReceipt, ResultType::BranchObject,
+    {Operation::Group, "scene.group", Atomic | CommitReceipt | PublishesScene, ResultType::BranchObject,
      R"help(Group selected roots at the first Browser row, preserving hierarchy and world transforms.)help", &groupInput},
-    {Operation::Create, "scene.create", Atomic | CommitReceipt, ResultType::Handler,
+    {Operation::Create, "scene.create", Atomic | CommitReceipt | PublishesScene, ResultType::Handler,
      R"help(Create a primitive, editable spline, group, Target, light or generator. New groups and Targets start at the parent origin. Explicit names are preserved. Omitted names use the final parameters. Parent and inputs accept object IDs or hashes.)help", &createInput},
-    {Operation::Update, "scene.update", Atomic | CommitReceipt, ResultType::Handler,
+    {Operation::Update, "scene.update", Atomic | CommitReceipt | PublishesScene, ResultType::Handler,
      R"help(Update metadata and parameters in one Undo. Target references resolve to a HASH. The final parent and reference must not create a transform cycle.)help", &updateInput},
-    {Operation::Select, "scene.select", CommitReceipt, ResultType::Selection,
+    {Operation::Select, "scene.select", CommitReceipt | PublishesScene, ResultType::Selection,
      R"help(Select objects or Vertex/Polygon components on one editable mesh or spline. Spline keys can include segment and handle IDs in Edge/Vertex. Object selection returns objects and ids in authored order, count and primary (the first requested hash or null).)help", &selectInput},
-    {Operation::Transform, "transform.set", Atomic | CommitReceipt, ResultType::Handler,
+    {Operation::Transform, "transform.set", Atomic | CommitReceipt | NeedsView | PublishesScene, ResultType::Handler,
      R"help(Set Position/Rotation/Size axis. Optional ids target whole objects in world coordinates by default and leave them selected in Object mode with Pivot Edit off; omit ids for the current object/component selection. One native Undo.)help", &transformInput},
-    {Operation::History, "edit.history", CommitReceipt, ResultType::History,
+    {Operation::History, "edit.history", CommitReceipt | NoEntities | PublishesScene, ResultType::History,
      R"help(Undo or redo one transaction. Return the current selection and changed (false on an empty stack). Status and inspect report both depths, memory and host labels. Clear discards both stacks and returns status. Excluded from atomic batches.)help", &historyInput},
     {Operation::Inspect, "scene.inspect", ReadOnly | Atomic | CommitReceipt | DetachedReply, ResultType::SceneDescription,
      R"help(Read scene, selection, camera and performance state. Groups and Targets report direct inputs in authored order and world bounds in mm. Empty branches use a 12 pixel helper radius in the active view. No geometry readback.)help", &noArguments},
-    {Operation::Connect, "scene.connect", Atomic | CommitReceipt, ResultType::PromotedObjects,
+    {Operation::Connect, "scene.connect", Atomic | CommitReceipt | PublishesScene, ResultType::PromotedObjects,
      R"help(Convert one stage and connect compatible selected object families.)help", &connectInput},
-    {Operation::Convert, "scene.convert", Atomic | CommitReceipt, ResultType::Handler,
+    {Operation::Convert, "scene.convert", Atomic | CommitReceipt | PublishesScene, ResultType::Handler,
      R"help(One To Editable step: Unite -> evaluated polygon mesh; parametric solid -> spline patch -> polygon mesh; parametric curve -> editable spline; Instance -> independent authored hierarchy; Group, Cloner or Symmetry -> named group of editable evaluated objects.)help", &convertInput},
-    {Operation::Duplicate, "scene.duplicate", Atomic | CommitReceipt, ResultType::PromotedObjects,
+    {Operation::Duplicate, "scene.duplicate", Atomic | CommitReceipt | PublishesScene, ResultType::PromotedObjects,
      R"help(Copy the requested branches in one Undo and return the copied roots in document order.)help", &duplicateInput},
-    {Operation::TagList, "tag.list", ReadOnly, ResultType::Handler,
+    {Operation::TagList, "tag.list", ReadOnly | NoEntities, ResultType::Handler,
      R"help(Open Plugins and list installed native plugin tags without executing unused modules.)help", &noArguments},
-    {Operation::TagSet, "tag.set", Write, ResultType::Handler,
+    {Operation::TagSet, "tag.set", PublishesScene, ResultType::Handler,
      R"help(Assign, edit, add or remove a registered plugin tag on native objects/groups in one Undo transaction. Existing tag identity is preserved; multiple-instance tags accept add:true or uid.)help", &tagSetInput},
     {Operation::TagRead, "tag.read", ReadOnly, ResultType::Handler,
      R"help(Read validated registered plugin tag parameters and stable tag identities without loading unused modules.)help", &tagReadInput},
-    {Operation::PluginsList, "plugins.list", ReadOnly, ResultType::Handler,
+    {Operation::PluginsList, "plugins.list", ReadOnly | NoEntities, ResultType::Handler,
      R"help(Open Plugins and list installed metadata without executing unused JavaScript.)help", &noArguments},
-    {Operation::PluginsDescribe, "plugins.describe", ReadOnly, ResultType::Handler,
+    {Operation::PluginsDescribe, "plugins.describe", ReadOnly | NoEntities, ResultType::Handler,
      R"help(Load and discover one plugin operation registry and argument schemas.)help", &pluginsDescribeInput},
-    {Operation::PluginsCommand, "plugins.command", Write, ResultType::Handler,
+    {Operation::PluginsCommand, "plugins.command", PublishesScene, ResultType::Handler,
      R"help(Run a registered plugin operation after schema validation. Slice starts a background job; status observes completion.)help", &pluginsCommandInput},
-    {Operation::PluginsCreate, "plugins.create", Write, ResultType::Handler,
+    {Operation::PluginsCreate, "plugins.create", PublishesScene, ResultType::Handler,
      R"help(Load one installed plugin and add its object using native Undo.)help", &pluginsCreateInput},
-    {Operation::CurvesInspect, "curves.inspect", ReadOnly | Atomic, ResultType::Handler,
+    {Operation::CurvesInspect, "curves.inspect", ReadOnly | Atomic | NoEntities, ResultType::Handler,
      R"help(Inspect open Curves channels, dependency plot mode (time, 2d or 3d surface), axis assignment and computed surface triangulation.)help", &noArguments},
-    {Operation::CurvesView, "curves.view", Write, ResultType::Handler,
+    {Operation::CurvesView, "curves.view", NoEntities, ResultType::Handler,
      R"help(Open or close Curves and switch between Time, 2D Y(X) curve and 3D Z(X,Y) surface dependency modes.)help", &curvesViewInput},
-    {Operation::SceneCatalogue, "scene.catalogue", ReadOnly | Atomic, ResultType::Handler,
+    {Operation::SceneCatalogue, "scene.catalogue", ReadOnly | Atomic | NoEntities, ResultType::Handler,
      R"help(Read implemented parameter choices and manufacturer dimensions for a primitive without creating geometry. Hardware size and length choices depend on family.)help", &sceneCatalogueInput},
-    {Operation::ProgramsDescribe, "programs.describe", ReadOnly | DataOnly, ResultType::Handler,
+    {Operation::ProgramsDescribe, "programs.describe", ReadOnly | DataOnly | NoEntities, ResultType::Handler,
      R"help(Describe Scene Control execution, panel registration and descriptor format. Does not run source.)help", &noArguments},
-    {Operation::ProgramsStatus, "programs.status", ReadOnly | DataOnly, ResultType::Handler,
+    {Operation::ProgramsStatus, "programs.status", ReadOnly | DataOnly | NoEntities, ResultType::Handler,
      R"help(Inspect current program instances, contexts and bounded execution diagnostics without waiting for user code.)help", &programsStatusInput},
-    {Operation::ProgramsPanel, "programs.panel", DataOnly, ResultType::Handler,
+    {Operation::ProgramsPanel, "programs.panel", DataOnly | NoEntities, ResultType::Handler,
      R"help(Inspect, open, focus, close or configure the Scene Control panel (or a specific surface by id, including switching between overlay and external window).)help", &programsPanelInput},
-    {Operation::ProgramsSurfaces, "programs.surfaces", DataOnly, ResultType::Handler,
+    {Operation::ProgramsSurfaces, "programs.surfaces", DataOnly | NoEntities, ResultType::Handler,
      R"help(Manage unlimited Scene Control inline overlays and external windows (list, inspect, open, focus, close, update placement/mode, remove, or toggle fullscreen).)help", &programsSurfacesInput},
-    {Operation::ProgramsStart, "programs.start", DataOnly, ResultType::Handler,
+    {Operation::ProgramsStart, "programs.start", DataOnly | NoEntities, ResultType::Handler,
      R"help(Start a persisted Scene program outside the command queue; returns a job receipt immediately. Main JavaScript and named Workers are supported.)help", &programsStartInput},
-    {Operation::ProgramsStop, "programs.stop", DataOnly, ResultType::Handler,
+    {Operation::ProgramsStop, "programs.stop", DataOnly | NoEntities, ResultType::Handler,
      R"help(Invalidate managed API access immediately and cooperatively release one instance. Does not promise to interrupt arbitrary synchronous main-thread code.)help", &programsStartInput},
-    {Operation::ProgramsRestart, "programs.restart", DataOnly, ResultType::Handler,
+    {Operation::ProgramsRestart, "programs.restart", DataOnly | NoEntities, ResultType::Handler,
      R"help(Stop then start one program as a managed asynchronous job; source and dependency revisions are rechecked.)help", &programsStartInput},
-    {Operation::ProgramsInvoke, "programs.invoke", DataOnly, ResultType::Handler,
+    {Operation::ProgramsInvoke, "programs.invoke", DataOnly | NoEntities, ResultType::Handler,
      R"help(Invoke a running program method outside the Frame FIFO and return a job receipt. This structured API accepts JSON; native SDK messaging separately supports transferables.)help", &programsInvokeInput},
-    {Operation::ProgramsJob, "programs.job", ReadOnly | DataOnly, ResultType::Handler,
+    {Operation::ProgramsJob, "programs.job", ReadOnly | DataOnly | NoEntities, ResultType::Handler,
      R"help(Read one bounded runtime job result/error. Pending, failed and cancelled work are distinct from completed work.)help", &programsJobInput},
-    {Operation::ProgramsTerminateContext, "programs.terminateContext", DataOnly, ResultType::Handler,
+    {Operation::ProgramsTerminateContext, "programs.terminateContext", DataOnly | NoEntities, ResultType::Handler,
      R"help(Force-terminate a named Worker context and report every affected instance. This does not roll back prior scene changes.)help", &programsTerminateContextInput},
-    {Operation::AuthorDataGet, "authorData.get", ReadOnly | DataOnly | Authoring | DetachedReply, ResultType::Handler,
+    {Operation::AuthorDataGet, "authorData.get", ReadOnly | DataOnly | Authoring | DetachedReply | NoEntities, ResultType::Handler,
      R"help(Read inert scene/object author records without activating plugins or settling GPU work.)help", &authorDataGetInput},
-    {Operation::AuthorDataInspect, "authorData.inspect", ReadOnly | DataOnly | Authoring | DetachedReply, ResultType::Handler,
+    {Operation::AuthorDataInspect, "authorData.inspect", ReadOnly | DataOnly | Authoring | DetachedReply | NoEntities, ResultType::Handler,
      R"help(Inspect inert author records and exact typed reference availability.)help", &authorDataGetInput},
-    {Operation::AuthorDataReplace, "authorData.replace", Authoring | DetachedReply | NativeFields, ResultType::Handler,
+    {Operation::AuthorDataReplace, "authorData.replace", Authoring | DetachedReply | NoEntities, ResultType::Handler,
      R"help(Replace native author records atomically with revision checks. Sources stay inert; ready program descriptors reconcile asynchronously outside this transaction.)help", &authorDataReplaceInput},
-    {Operation::FieldsList, "fields.list", ReadOnly | DataOnly | Authoring | NativeFields, ResultType::Handler,
+    {Operation::FieldsList, "fields.list", ReadOnly | DataOnly | Authoring, ResultType::Handler,
      R"help(Discover native metadata and scalar/enum parameters, including declared units/ranges and authoring access, without loading plugins.)help", &authorDataGetInput},
-    {Operation::FieldsRead, "fields.read", ReadOnly | DataOnly | Authoring | NativeFields, ResultType::Handler,
+    {Operation::FieldsRead, "fields.read", ReadOnly | DataOnly | Authoring, ResultType::Handler,
      R"help(Read native metadata or a current scalar/enum parameter; observation is not simulation completion.)help", &fieldsReadInput},
     {Operation::FieldsReadBatch, "fields.readBatch", ReadOnly | DataOnly | Authoring, ResultType::Handler,
      R"help(Read ordered native fields with per-item availability in one synchronous epoch and frame observation.)help", &fieldsReadBatchInput},
-    {Operation::FieldsWrite, "fields.write", Authoring | NativeFields, ResultType::Handler,
+    {Operation::FieldsWrite, "fields.write", Authoring | PublishesScene, ResultType::Handler,
      R"help(Write metadata and declared non-animated scalar parameters with epoch/revision CAS; preflight every target before one native Undo transaction.)help", &fieldsWriteInput},
-    {Operation::AppDescribe, "app.describe", ReadOnly | Atomic, ResultType::Handler,
+    {Operation::AppDescribe, "app.describe", ReadOnly | Atomic | NoEntities, ResultType::Handler,
      R"help(Discover API version, supported object parameters, units and limitations.)help", &noArguments},
     {Operation::ViewSolo, "view.solo", Write, ResultType::Handler,
      R"help(Isolate the selected objects and descendants without changing saved visibility flags. An empty selection cannot enable Solo.)help", &viewSoloInput},
-    {Operation::DiagnosticsImport, "diagnostics.import", ReadOnly, ResultType::Handler,
+    {Operation::DiagnosticsImport, "diagnostics.import", ReadOnly | NoEntities, ResultType::Handler,
      R"help(Read the last successful import report, including HASH unavailable plugins/tags and omitted extension records, or interchange omissions and approximations. No geometry readback.)help", &noArguments},
     {Operation::DiagnosticsSoftSelection, "diagnostics.softSelection", ReadOnly | Atomic, ResultType::Handler,
      R"help(Read actual soft influence weights for selected mesh vertex IDs without retaining CPU geometry.)help", &diagnosticsSoftSelectionInput},
-    {Operation::MorphEdit, "morph.edit", Write, ResultType::Handler,
+    {Operation::MorphEdit, "morph.edit", PublishesScene, ResultType::Handler,
      R"help(Morph Tag r248: edit pose trajectories in the native Curves editor, set region keys/options, and solve selected component targets. Display weights and pose frames use 0..100; region angles use degrees.)help", &morphEditInput},
-    {Operation::MorphImportSkeleton, "morph.importSkeleton", Write, ResultType::Handler,
+    {Operation::MorphImportSkeleton, "morph.importSkeleton", PublishesScene, ResultType::Handler,
      R"help(Import a skeletal animation from a glTF/GLB (same-origin URL or base64) and bake it into native Morph Tag linear poses + timeline keyframes on an existing spline_patch/mesh (or newly imported skinned mesh). Spline cages automatically rotate incident cubic handles via 3x3 polar decomposition.)help", &morphImportSkeletonInput},
     {Operation::PhysicsInspect, "physics.inspect", ReadOnly | Atomic, ResultType::Handler,
      R"help(Inspect spline cage vertex-mass physics configuration, dynamic/pinned counts, and runtime energy/displacement.)help", &convertInput},
-    {Operation::PhysicsConfigure, "physics.configure", Write, ResultType::Handler,
+    {Operation::PhysicsConfigure, "physics.configure", PublishesScene, ResultType::Handler,
      R"help(Configure or remove spline cage vertex-mass XPBD physics (gravity in mm/s^2, damping, stretch/bend/follow stiffness, substeps, groundY, sphere/capsule colliders) in one Undo.)help", &physicsConfigureInput},
-    {Operation::PhysicsSetMasses, "physics.setMasses", Write, ResultType::Handler,
+    {Operation::PhysicsSetMasses, "physics.setMasses", PublishesScene, ResultType::Handler,
      R"help(Assign per-vertex masses on a spline cage (0 = pinned/kinematic, > 0 = dynamic mass) in one Undo.)help", &physicsSetMassesInput},
-    {Operation::PhysicsStep, "physics.step", Write, ResultType::Handler,
+    {Operation::PhysicsStep, "physics.step", PublishesScene, ResultType::Handler,
      R"help(Advance spline cage vertex-mass physics by 1..600 steps (default 1 step at dt=1/60 s) and push updated cage & handles directly to GPU.)help", &physicsStepInput},
-    {Operation::PhysicsReset, "physics.reset", Write, ResultType::Handler,
+    {Operation::PhysicsReset, "physics.reset", PublishesScene, ResultType::Handler,
      R"help(Reset spline cage vertex-mass physics back to its rest pose and zero velocities.)help", &physicsResetInput},
-    {Operation::AnimationKey, "animation.key", Atomic, ResultType::Handler,
+    {Operation::AnimationKey, "animation.key", Atomic | PublishesScene, ResultType::Handler,
      R"help(Set a native PSR or numeric attribute key using the shared curve editor and editor Undo.)help", &animationKeyInput},
-    {Operation::AnimationSeek, "animation.seek", Write, ResultType::Handler,
+    {Operation::AnimationSeek, "animation.seek", PublishesScene, ResultType::Handler,
      R"help(Evaluate all native transform, parameter, material and tag curves at a frame. An optional fromFrame guards a paused playhead. Set includeObjects to false for a compact acknowledgement.)help", &animationSeekInput},
     {Operation::AnimationTrajectory, "animation.trajectory", ReadOnly, ResultType::Handler,
      R"help(Read position key vertices, spatial tangent vectors and evaluated world positions without creating scene objects.)help", &animationTrajectoryInput},
-    {Operation::AnimationTangent, "animation.tangent", Atomic, ResultType::Handler,
+    {Operation::AnimationTangent, "animation.tangent", Atomic | PublishesScene, ResultType::Handler,
      R"help(Edit a native position key spatial tangent in parent coordinates, preserving its time handles and editor Undo.)help", &animationTangentInput},
-    {Operation::AnimationCapture, "animation.capture", Write, ResultType::Handler,
+    {Operation::AnimationCapture, "animation.capture", PublishesScene, ResultType::Handler,
      R"help(Capture selected spline controls or selected/explicit mesh vertices into native XYZ curves at the current timeline frame.)help", &animationCaptureInput},
-    {Operation::AnimationLoop, "animation.loop", Write, ResultType::Handler,
+    {Operation::AnimationLoop, "animation.loop", NoEntities | NeedsTimeline, ResultType::Handler,
      R"help(Enable or disable continuous simulation at timeline wrap.)help", &viewSoloInput},
-    {Operation::AnimationPlay, "animation.play", Write, ResultType::Handler,
+    {Operation::AnimationPlay, "animation.play", NoEntities | NeedsTimeline, ResultType::Handler,
      R"help(Start the shared 60 fps timeline and await each simulation frame.)help", &noArguments},
-    {Operation::AnimationPause, "animation.pause", Write, ResultType::Handler,
+    {Operation::AnimationPause, "animation.pause", NoEntities | NeedsTimeline, ResultType::Handler,
      R"help(Pause the shared timeline after its current simulation frame.)help", &noArguments},
     {Operation::AnimationSampleTransforms, "animation.sampleTransforms", ReadOnly | Atomic, ResultType::Handler,
      R"help(Sample native affine world matrices at physical seconds, including parent, Target and camera transforms, without seeking the timeline.)help", &animationSampleTransformsInput},
     {Operation::AnimationInspect, "animation.inspect", ReadOnly | Atomic, ResultType::Handler,
-     R"help(Read authored animation channels from the same timeline/curve editor.)help", &physicsResetInput},
+     R"help(Read authored animation channels from the same timeline/curve editor.)help", &animationTarget},
     {Operation::EditCopy, "edit.copy", Write, ResultType::Handler,
      R"help(Copy selected native objects to the GPU-owned clipboard, preserving source-time geometry and authoring.)help", &noArguments},
-    {Operation::EditPaste, "edit.paste", Write, ResultType::PromotedObjects,
+    {Operation::EditPaste, "edit.paste", PublishesScene, ResultType::PromotedObjects,
      R"help(Paste an independent clipboard copy through the native copy Undo transaction.)help", &noArguments},
-    {Operation::DocsGet, "docs.get", ReadOnly | Atomic, ResultType::Handler,
+    {Operation::DocsGet, "docs.get", ReadOnly | Atomic | NoEntities, ResultType::Handler,
      R"help(Read the full current scene documentation and concurrency version.)help", &noArguments},
-    {Operation::DocsCreate, "docs.create", Write, ResultType::Handler,
+    {Operation::DocsCreate, "docs.create", NoEntities, ResultType::Handler,
      R"help(Create scene documentation with expected version; stored in native HASH.)help", &docsCreateInput},
-    {Operation::DocsUpdate, "docs.update", Write, ResultType::Handler,
+    {Operation::DocsUpdate, "docs.update", NoEntities, ResultType::Handler,
      R"help(Replace current documentation only at the expected version.)help", &docsCreateInput},
-    {Operation::DocsDelete, "docs.delete", Write, ResultType::Handler,
+    {Operation::DocsDelete, "docs.delete", NoEntities, ResultType::Handler,
      R"help(Delete documentation only at the expected version.)help", &docsDeleteInput},
-    {Operation::DocsReplace, "docs.replace", Write, ResultType::Handler,
+    {Operation::DocsReplace, "docs.replace", NoEntities, ResultType::Handler,
      R"help(Replace an exact UTF-16 text range with version and original text checks.)help", &docsReplaceInput},
-    {Operation::DocsSearch, "docs.search", ReadOnly | Atomic | DetachedReply, ResultType::Handler,
+    {Operation::DocsSearch, "docs.search", ReadOnly | Atomic | DetachedReply | NoEntities, ResultType::Handler,
      R"help(Search literal text in scene documentation.)help", &docsSearchInput},
     {Operation::DocsInspect, "docs.inspect", ReadOnly | Atomic | DetachedReply, ResultType::Handler,
      R"help(Inspect documentation presence and native HASH references without deleting stale mentions.)help", &noArguments},
-    {Operation::InstanceFiles, "instance.files", ReadOnly, ResultType::Handler,
+    {Operation::InstanceFiles, "instance.files", ReadOnly | NoEntities, ResultType::Handler,
      R"help(Inspect linked-file instances, loaded content versions, errors and granted project folder identities. Pending changes settle through the native importer.)help", &noArguments},
-    {Operation::SceneNew, "scene.new", ReplaceDocument | ResetDocument, ResultType::Handler,
+    {Operation::SceneNew, "scene.new", ReplaceDocument | ResetDocument | PublishesScene, ResultType::Handler,
      R"help(Create an empty document using the native scene lifecycle; reset file target, materials, timeline and history.)help", &noArguments},
-    {Operation::SceneDelete, "scene.delete", Atomic, ResultType::Handler,
+    {Operation::SceneDelete, "scene.delete", Atomic | PublishesScene, ResultType::Handler,
      R"help(Delete explicit objects and descendants using the normal recoverable editor Undo.)help", &sceneDeleteInput},
-    {Operation::SelectionInvert, "selection.invert", Write, ResultType::Handler,
+    {Operation::SelectionInvert, "selection.invert", PublishesScene, ResultType::Handler,
      R"help(Invert vertices, edges or polygons within the active editable objects.)help", &noArguments},
-    {Operation::SelectionRectangle, "selection.rectangle", Write, ResultType::Handler,
+    {Operation::SelectionRectangle, "selection.rectangle", NeedsView | PublishesScene, ResultType::Handler,
      R"help(Select the objects/components inside a CSS rectangle using the native GPU marquee operation.)help", &selectionRectangleInput},
-    {Operation::SelectionPick, "selection.pick", Write, ResultType::Handler,
+    {Operation::SelectionPick, "selection.pick", NeedsView | PublishesScene, ResultType::Handler,
      R"help(Pick at CSS client coordinates in the main window or the specified view window, optionally select the connected component. Object Replace clicks within 8 CSS pixels cycle through transparent owners; with Solid off, only displayed lines are hit. Selection mode comes from view.set or scene.select.)help", &selectionPickInput},
-    {Operation::MaterialRename, "material.rename", Atomic, ResultType::Handler,
+    {Operation::MaterialRename, "material.rename", Atomic | PublishesScene, ResultType::Handler,
      R"help(Rename a shared material in one Undo step.)help", &materialRenameInput},
-    {Operation::MaterialCreate, "material.create", Atomic, ResultType::Handler,
+    {Operation::MaterialCreate, "material.create", Atomic | PublishesScene, ResultType::Handler,
      R"help(Create a material with native percentage parameters h/s/l/emm/rough/metal/opac (transparency)/bump/heightBump/sss, ior (1 to 4), sssRadius (mean free path in mm) and normalY (+1 OpenGL / -1 DirectX) and native Undo. Without a normal image, bump controls OpenGL normals estimated from base color.)help", &materialCreateInput},
-    {Operation::MaterialTexture, "material.texture", Write, ResultType::Handler,
+    {Operation::MaterialTexture, "material.texture", PublishesScene, ResultType::Handler,
      R"help(Load, instance or remove a material image through the editor. asset reuses an existing image UID and preserves target slot settings. Packed ORM shares one asset; channel selects R/G/B/A or luminance.)help", &materialTextureInput},
-    {Operation::MaterialAssign, "material.assign", Atomic, ResultType::Handler,
+    {Operation::MaterialAssign, "material.assign", Atomic | PublishesScene, ResultType::Handler,
      R"help(Assign a material to an owner, persistent named patch surface(s), explicit patch cells/keys, explicit triangle IDs, or the current polygon/Spline Patch cell selection.)help", &materialAssignInput},
-    {Operation::MaterialSurfaces, "material.surfaces", Atomic, ResultType::Handler,
+    {Operation::MaterialSurfaces, "material.surfaces", Atomic | PublishesScene, ResultType::Handler,
      R"help(List, define, delete, or validate persistent named patch surfaces (stored by canonical cell edge-key signatures across tessellation rebuilds and HASH save/open).)help", &materialSurfacesInput},
     {Operation::DiagnosticsMaterials, "diagnostics.materials", ReadOnly | Atomic, ResultType::Handler,
      R"help(Validate all material tags, named patch surfaces, and face masks across the scene or a single object before saving.)help", &physicsResetInput},
-    {Operation::MaterialRemove, "material.remove", Atomic, ResultType::Handler,
+    {Operation::MaterialRemove, "material.remove", Atomic | PublishesScene, ResultType::Handler,
      R"help(Remove material tags from an object through the native tag deletion transaction. Omit tag to remove all its material tags.)help", &materialRemoveInput},
     {Operation::UvInspect, "uv.inspect", ReadOnly | Atomic, ResultType::Handler,
      R"help(Inspect UV coordinates, bounds, area, island count, flipped polygons/patches, and active texture metadata on a spline_patch or polygon mesh.)help", &uvInspectInput},
-    {Operation::UvSet, "uv.set", Atomic, ResultType::Handler,
+    {Operation::UvSet, "uv.set", Atomic | PublishesScene, ResultType::Handler,
      R"help(Create, replace, partially update, or remove UV coordinates on a spline_patch (face-varying per cell) or polygon mesh (per triangle corner) in one native Undo.)help", &uvSetInput},
-    {Operation::UvUnwrap, "uv.unwrap", Atomic, ResultType::Handler,
+    {Operation::UvUnwrap, "uv.unwrap", Atomic | PublishesScene, ResultType::Handler,
      R"help(Generate non-overlapping or projected UVs (atlas, box, planar, cylindrical, spherical, grid) on a spline_patch or polygon mesh in one native Undo.)help", &uvUnwrapInput},
-    {Operation::UvTransform, "uv.transform", Atomic, ResultType::Handler,
+    {Operation::UvTransform, "uv.transform", Atomic | PublishesScene, ResultType::Handler,
      R"help(Translate, scale, rotate, flip, or normalize UV coordinates (whole object or selected cells/faces) in one native Undo.)help", &uvTransformInput},
     {Operation::UvRenderTemplate, "uv.renderTemplate", ReadOnly, ResultType::Handler,
      R"help(Request a UV layout at the specified dimensions for texture painting or inspection.)help", &uvRenderTemplateInput},
-    {Operation::UvWindow, "uv.window", Write, ResultType::Handler,
+    {Operation::UvWindow, "uv.window", NeedsView, ResultType::Handler,
      R"help(Open, focus, close, or inspect the detached uvedit UV inspection window.)help", &uvWindowInput},
-    {Operation::SplineOutline, "spline.outline", Atomic, ResultType::Handler,
+    {Operation::SplineOutline, "spline.outline", Atomic | PublishesScene, ResultType::Handler,
      R"help(Offset segments whose two endpoints are selected, or explicitly supplied cubic segments, on a Float64 worker with one Undo transaction.)help", &splineOutlineInput},
-    {Operation::SplineLineCut, "spline.lineCut", Atomic, ResultType::Handler,
+    {Operation::SplineLineCut, "spline.lineCut", Atomic | PublishesScene, ResultType::Handler,
      R"help(Cut editable cubic splines with a finite screen polyline, preserving curves and connecting intersections inside filled cells in one Undo. Explicit segments restrict subdivision to those edges. Set useSelection to false to cut across the editable surface.)help", &splineLineCutInput},
     {Operation::MeshInspect, "mesh.inspect", ReadOnly | Atomic, ResultType::Handler,
      R"help(Read explicit native vertex/triangle IDs and positions. Topology reports exact-position welded incidence, winding-independent dihedral angles and the applicable crease policy. An optional angle override is only for polygons.)help", &meshInspectInput},
-    {Operation::MeshReplace, "mesh.replace", Atomic, ResultType::Handler,
+    {Operation::MeshReplace, "mesh.replace", Atomic | PublishesScene, ResultType::Handler,
      R"help(Replace an editable polygon mesh through native topology publication and one Undo. sourceFaces maps each new triangle to its old material selection; -1 is unassigned. Existing UV requires explicit new corner UVs. Morph owners reject.)help", &meshReplaceInput},
-    {Operation::MeshEdit, "mesh.edit", Atomic, ResultType::Handler,
+    {Operation::MeshEdit, "mesh.edit", Atomic | PublishesScene, ResultType::Handler,
      R"help(Edit native polygon topology in one Undo transaction. Add Point uses a min:max edge key with t measured from the lower vertex ID, or a face and barycentric weights. Line Cut takes CSS screen points in the active view. Set useSelection to false to ignore the current component selection. Bridge requires boundary edge keys min:max. Delete removes selected vertex/edge incident faces or selected polygons.)help", &meshEditInput},
-    {Operation::SelectionLoop, "selection.loop", Write, ResultType::Handler,
+    {Operation::SelectionLoop, "selection.loop", PublishesScene, ResultType::Handler,
      R"help(Follow a polygon edge loop using the Frame direction/length rule. Edge keys are minVertex:maxVertex.)help", &selectionLoopInput},
     {Operation::SelectionSoft, "selection.soft", Write, ResultType::Handler,
      R"help(Enable surface-distance cosine falloff for vertex transforms. Radius is in world millimetres.)help", &selectionSoftInput},
-    {Operation::GeometryBevel, "geometry.bevel", Atomic, ResultType::Handler,
+    {Operation::GeometryBevel, "geometry.bevel", Atomic | PublishesScene, ResultType::Handler,
      R"help(Bevel selected authored spline vertices/edges using the original Float64 profile kernel. Polygon mesh Bevel is unavailable.)help", &geometryBevelInput},
-    {Operation::MeshToSplinePatch, "mesh.toSplinePatch", Atomic, ResultType::Handler,
+    {Operation::MeshToSplinePatch, "mesh.toSplinePatch", Atomic | PublishesScene, ResultType::Handler,
      R"help(Recognize polygon surfaces as editable spline cages. A partial result groups the recognized patch and the remaining polygon mesh.)help", &convertInput},
-    {Operation::RenderStart, "render.start", Write, ResultType::Handler,
+    {Operation::RenderStart, "render.start", NoEntities, ResultType::Handler,
      R"help(Toggle the enabled Camera's viewport preview.)help", &noArguments},
-    {Operation::RenderExport, "render.export", Write, ResultType::Handler,
+    {Operation::RenderExport, "render.export", NoEntities | NeedsTimeline, ResultType::Handler,
      R"help(Render the current frame as AVIF/WebP or the inclusive animation range as HEVC/AV1/H.264 MP4 at Camera output resolution.)help", &renderExportInput},
-    {Operation::RenderStop, "render.stop", Write, ResultType::Handler,
+    {Operation::RenderStop, "render.stop", NoEntities, ResultType::Handler,
      R"help(Stop Camera rendering or export and hide its preview.)help", &noArguments},
-    {Operation::RenderPixels, "render.pixels", ReadOnly, ResultType::Handler,
+    {Operation::RenderPixels, "render.pixels", ReadOnly | NoEntities | NeedsView, ResultType::Handler,
      R"help(Read display RGBA (or linear HDR radiance for Path tracer) at normalized coordinates in the last Camera output or active Path tracer view.)help", &renderPixelsInput},
-    {Operation::RenderInspect, "render.inspect", ReadOnly | Atomic, ResultType::Handler,
+    {Operation::RenderInspect, "render.inspect", ReadOnly | Atomic | NoEntities | NeedsView, ResultType::Handler,
      R"help(Read Camera viewport preview and export status.)help", &noArguments},
     {Operation::SplineInspect, "spline.inspect", ReadOnly | Atomic, ResultType::Handler,
      R"help(Read one authored/evaluated spline cage; optional cells returns freshly resolved editable cell loops.)help", &splineInspectInput},
-    {Operation::SplineReplace, "spline.replace", Atomic, ResultType::Handler,
+    {Operation::SplineReplace, "spline.replace", Atomic | PublishesScene, ResultType::Handler,
      R"help(Replace an editable spline/patch cage in one Undo transaction. Validated by the HASH codec and shared spline kernel.)help", &splineReplaceInput},
-    {Operation::SplineRebuild, "spline.rebuild", Atomic, ResultType::Handler,
+    {Operation::SplineRebuild, "spline.rebuild", Atomic | PublishesScene, ResultType::Handler,
      R"help(Rebuild a surface from source with a fresh resolver; diagnostic oracle, no source or Undo changes.)help", &convertInput},
-    {Operation::SplineDelete, "spline.delete", Atomic, ResultType::Handler,
+    {Operation::SplineDelete, "spline.delete", Atomic | PublishesScene, ResultType::Handler,
      R"help(Dissolve spline vertices along unbranched paths or cut explicit segments in one Undo.)help", &splineDeleteInput},
-    {Operation::SplineBorder, "spline.border", Atomic, ResultType::Handler,
+    {Operation::SplineBorder, "spline.border", Atomic | PublishesScene, ResultType::Handler,
      R"help(Set or clear geometric border segments and resolve the smaller fill region out of the surface.)help", &splineBorderInput},
-    {Operation::SplineTangents, "spline.tangents", Atomic, ResultType::Handler,
+    {Operation::SplineTangents, "spline.tangents", Atomic | PublishesScene, ResultType::Handler,
      R"help(Set Soft/Hard/Equal Tangents on explicit authored vertex IDs; uses the UI spline command.)help", &splineTangentsInput},
-    {Operation::TransformApply, "transform.apply", Atomic, ResultType::Handler,
+    {Operation::TransformApply, "transform.apply", Atomic | NeedsView | PublishesScene, ResultType::Handler,
      R"help(Set Position/Rotation/Size in ONE native Undo. Optional ids address whole objects (default World, Object mode, Pivot Edit off) and leave targets selected; otherwise uses current selection. Millimetres/degrees. Size uses initial axes, then rotation, then position. Flat dimensions stay zero.)help", &transformApplyInput},
     {Operation::TransformSetLiveBatch, "transform.setLiveBatch", Write, ResultType::Handler,
      R"help(High-rate non-Undo batch transform update for virtual controllers and live kinematics (mm/degrees). Updates local or world transforms without recording Undo or changing selection.)help", &transformSetLiveBatchInput},
     {Operation::MeasureGap, "measure.gap", ReadOnly | Atomic, ResultType::Handler,
      R"help(Measure directional signed projection gap, exact 3D surface-to-surface closest points (including Instance/Symmetry/Cloner copies), and optional swept travel clearance along a direction. Uses shared C++23/WASM BVH exact triangle-triangle and 1-Lipschitz swept solver. Does not change selection.)help", &measureGapInput},
-    {Operation::BeltRoute, "belt.route", Atomic, ResultType::Handler,
+    {Operation::BeltRoute, "belt.route", Atomic | PublishesScene, ResultType::Handler,
      R"help(Solve exact belt pitch-line routing (external/internal common tangents, 3D span twists, pulley wrap angles, invariant pitch length) using the shared C++23/WASM kernel, and optionally create a pitch-line spline or 3D belt surface in 1 Undo.)help", &beltRouteInput},
     {Operation::StockAudit, "stock.audit", ReadOnly | Atomic, ResultType::Handler,
      R"help(Audit stock sheet cut layouts using the shared C++23/WASM kernel: separate consumed (installed) part area from unconsumed spares and flag contour gaps below cutterAllowance.)help", &stockAuditInput},
-    {Operation::ViewWindows, "view.windows", ReadOnly | Atomic, ResultType::Handler,
+    {Operation::ViewWindows, "view.windows", ReadOnly | Atomic | NoEntities, ResultType::Handler,
      R"help(Inspect main and additional independent camera instances sharing one live scene and GPU device.)help", &noArguments},
-    {Operation::ViewWindow, "view.window", CloseView, ResultType::Handler,
+    {Operation::ViewWindow, "view.window", CloseView | NoEntities, ResultType::Handler,
      R"help(Open an additional independent view from a main view (0..3), or focus/close an additional instance. Opening needs browser popup permission. Main views remain in place.)help", &viewWindowInput},
     {Operation::ViewSet, "view.set", Write, ResultType::Handler,
      R"help(Set active view, single/quad, shading, selection mode and transform options; focus an object if requested.)help", &viewSetInput},
     {Operation::ViewProject, "view.project", ReadOnly | Atomic, ResultType::Handler,
      R"help(Project a world point (or local point on an object) to CSS screen coordinates in the active view.)help", &viewProjectInput},
-    {Operation::ViewPick, "view.pick", ReadOnly | Atomic, ResultType::Handler,
+    {Operation::ViewPick, "view.pick", ReadOnly | Atomic | NeedsView, ResultType::Handler,
      R"help(Read navigation world-space target under a CSS screen point: native mesh, plugin surface, visible spline or finite XZ guide fallback.)help", &viewPickInput},
-    {Operation::SceneMerge, "scene.merge", MergeDocument, ResultType::Handler,
+    {Operation::SceneMerge, "scene.merge", MergeDocument | PublishesScene, ResultType::Handler,
      R"help(Merge a same-origin scene URL into the current scene using native import and one Undo.)help", &sceneMergeInput},
-    {Operation::SceneOpen, "scene.open", ReplaceDocument | ResetDocument, ResultType::Handler,
+    {Operation::SceneOpen, "scene.open", ReplaceDocument | ResetDocument | PublishesScene, ResultType::Handler,
      R"help(Open an authorized local HASH path through the file host, or a same-origin HASH/OBJ/STL/glTF/GLB/PLY/VTK/3MF/SVG/STEP/DXF URL, or base64 + filename (no inline file-size cap). Replaces the current scene using the normal importer.)help", &sceneOpenInput},
     {Operation::SceneShare, "scene.share", ReadOnly | SaveDocument, ResultType::Handler,
      R"help(Return a portable v1 scene link containing gzip-compressed HASH, without uploading or changing clipboard.)help", &noArguments},
-    {Operation::DiagnosticsPixels, "diagnostics.pixels", ReadOnly, ResultType::Handler,
+    {Operation::DiagnosticsPixels, "diagnostics.pixels", ReadOnly | NoEntities | NeedsView, ResultType::Handler,
      R"help(Read RGBA pixels at active-view CSS coordinates. presentation includes native component hover; SVG overlays are excluded.)help", &diagnosticsPixelsInput},
-    {Operation::SceneFile, "scene.file", ReadOnly | DataOnly | IOStatus, ResultType::Handler,
+    {Operation::SceneFile, "scene.file", ReadOnly | DataOnly | IOStatus | NoEntities, ResultType::Handler,
      R"help(Inspect the current project file binding, browser permission request and last host receipt.)help", &noArguments},
-    {Operation::SceneFileSync, "scene.file.sync", ReplaceDocument, ResultType::Handler,
+    {Operation::SceneFileSync, "scene.file.sync", ReplaceDocument | PublishesScene, ResultType::Handler,
      R"help(Check the saved project version. A clean scene follows disk changes; a dirty scene retains its draft. Set verify to check the content even if metadata is unchanged.)help", &sceneFileSyncInput},
-    {Operation::SceneFileReload, "scene.file.reload", ReplaceDocument, ResultType::Handler,
+    {Operation::SceneFileReload, "scene.file.reload", ReplaceDocument | PublishesScene, ResultType::Handler,
      R"help(Replace this draft with the reviewed disk version. Obtain both versions from scene.file first.)help", &sceneFileReloadInput},
-    {Operation::SceneFileChanges, "scene.file.changes", ReadOnly | DataOnly | IOStatus, ResultType::Handler,
+    {Operation::SceneFileChanges, "scene.file.changes", ReadOnly | DataOnly | IOStatus | NoEntities, ResultType::Handler,
      R"help(Read saved changes by event cursor, with paged objects and properties. Omit cursor for the latest change.)help", &sceneFileChangesInput},
     {Operation::SceneFileRequest, "scene.file.request", Write, ResultType::Handler,
      R"help(Use the native browser picker for HASH open/saveAs, or renew permission and save. With browser activation it starts immediately; otherwise returns pending with an existing toolbar button target. Inspect scene.file for completion.)help", &sceneFileRequestInput},
-    {Operation::SceneFileCancel, "scene.file.cancel", Write, ResultType::Handler,
+    {Operation::SceneFileCancel, "scene.file.cancel", NoEntities, ResultType::Handler,
      R"help(Cancel a pending file request before its native picker starts.)help", &noArguments},
-    {Operation::SceneHostConnect, "scene.host.connect", Write, ResultType::Handler,
+    {Operation::SceneHostConnect, "scene.host.connect", NoEntities, ResultType::Handler,
      R"help(Attach an authorized local filesystem host to this PWA document without reload. Use the URL and ephemeral token printed by tools/file-host.mjs.)help", &sceneHostConnectInput},
-    {Operation::SceneHostDisconnect, "scene.host.disconnect", Write, ResultType::Handler,
+    {Operation::SceneHostDisconnect, "scene.host.disconnect", NoEntities, ResultType::Handler,
      R"help(Disconnect this document from its local loopback file host without changing the current scene or file target.)help", &noArguments},
     {Operation::SceneSave, "scene.save", SaveDocument, ResultType::Handler,
      R"help(Save HASH to the current file, or bind an authorized local path. Streams without the inline data limit. Set strictMaterials:true to reject saving when material diagnostics report unresolved surfaces or stale masks.)help", &sceneSaveInput},
@@ -1273,7 +1279,7 @@ constexpr CommandSpec definitions[] = {
     {Operation::SceneExportRead, "scene.export.read", ReadOnly | DataOnly, ResultType::Handler,
      R"help(Read a retained export transfer as base64. Omit length for the default 1 MiB chunk. Pass the byte offset from the previous nextOffset. File length has no 16 MiB cap.)help", &sceneExportReadInput},
     {Operation::SceneExportRelease, "scene.export.release", ReadOnly | DataOnly, ResultType::Handler,
-     R"help(Release an AI export Blob and revoke its download URL after the receiving chat has saved the file. Safe to repeat.)help", &convertInput},
+     R"help(Release an AI export Blob and revoke its download URL after the receiving chat has saved the file. Safe to repeat.)help", &exportHandle},
     {Operation::DiagnosticsReplicas, "diagnostics.replicas", ReadOnly | Atomic, ResultType::Handler,
      R"help(Inspect shared derived occurrences, triangle counts and placement matrices without geometry readback.)help", &diagnosticsReplicasInput},
     {Operation::DiagnosticsAppearance, "diagnostics.appearance", ReadOnly | Atomic, ResultType::Handler,
@@ -1282,33 +1288,33 @@ constexpr CommandSpec definitions[] = {
      R"help(Explicit geometry validation/digest, or lightweight mesh summary.)help", &diagnosticsMeshInput},
     {Operation::DiagnosticsNormals, "diagnostics.normals", ReadOnly | Atomic, ResultType::Handler,
      R"help(Inspect native shading aliases and sampled corner normals.)help", &diagnosticsNormalsInput},
-    {Operation::MeshCreate, "mesh.create", Atomic, ResultType::Handler,
+    {Operation::MeshCreate, "mesh.create", Atomic | PublishesScene, ResultType::Handler,
      R"help(Create explicit triangle geometry in millimetres; storage auto/buffer or texture-backed. For large assets use scene.open.)help", &meshCreateInput},
-    {Operation::DiagnosticsFrame, "diagnostics.frame", ReadOnly | Atomic, ResultType::Handler,
+    {Operation::DiagnosticsFrame, "diagnostics.frame", ReadOnly | Atomic | NoEntities | NeedsView, ResultType::Handler,
      R"help(Render frames and collect CPU/GPU timing; no selection or scene changes.)help", &diagnosticsFrameInput},
-    {Operation::SceneFileWait, "scene.file.wait", ReadOnly | Coordination, ResultType::Handler,
+    {Operation::SceneFileWait, "scene.file.wait", ReadOnly | Coordination | NoEntities, ResultType::Handler,
      R"help(Wait for a saved project or linked-file change after a cursor from scene.file. Returns immediately on a missed update and releases the editor while waiting.)help", &sceneFileWaitInput},
-    {Operation::CollabJoin, "collab.join", Coordination, ResultType::Handler,
+    {Operation::CollabJoin, "collab.join", Coordination | NoEntities, ResultType::Handler,
      R"help(Join this Frame page as a chat/agent. Presence, notes and messages are ephemeral and advisory; no objects are locked. Keep the returned participant ID for later calls.)help", &collabJoinInput},
-    {Operation::CollabUpdate, "collab.update", Coordination, ResultType::Handler,
+    {Operation::CollabUpdate, "collab.update", Coordination | NoEntities, ResultType::Handler,
      R"help(Heartbeat or update participant/task. Attributed requests also renew presence. Default idle expiry is 30 minutes; active requests do not expire.)help", &collabUpdateInput},
-    {Operation::CollabLeave, "collab.leave", Coordination, ResultType::Handler,
+    {Operation::CollabLeave, "collab.leave", Coordination | NoEntities, ResultType::Handler,
      R"help(Leave and remove this participant's advisory notes. Queued requests recheck presence; already admitted effects are not rolled back. Safe to repeat.)help", &collabLeaveInput},
-    {Operation::CollabParticipants, "collab.participants", ReadOnly | Coordination, ResultType::Handler,
+    {Operation::CollabParticipants, "collab.participants", ReadOnly | Coordination | NoEntities, ResultType::Handler,
      R"help(List active chats/tasks, current document token and coordination policy without waiting for native GPU/editor work.)help", &collabParticipantsInput},
-    {Operation::CollabClaims, "collab.claims", ReadOnly | Coordination, ResultType::Handler,
+    {Operation::CollabClaims, "collab.claims", ReadOnly | Coordination | NoEntities, ResultType::Handler,
      R"help(List advisory work notes. Optional ids filter overlapping hierarchy scopes; shared materials/Instance sources outside the hierarchy require separate notes.)help", &collabClaimsInput},
-    {Operation::CollabClaim, "collab.claim", Coordination, ResultType::Handler,
+    {Operation::CollabClaim, "collab.claim", Coordination | NoEntities, ResultType::Handler,
      R"help(Mark native objects/groups (or scene) as your working scope. Descendants are included by default. Overlaps are returned as information and always allowed; claims never block native/UI edits.)help", &collabClaimInput},
-    {Operation::CollabRelease, "collab.release", Coordination, ResultType::Handler,
+    {Operation::CollabRelease, "collab.release", Coordination | NoEntities, ResultType::Handler,
      R"help(Release one of your work notes, or all when claim is omitted. No scene/history changes.)help", &collabReleaseInput},
-    {Operation::CollabMessage, "collab.message", Coordination, ResultType::Handler,
+    {Operation::CollabMessage, "collab.message", Coordination | NoEntities, ResultType::Handler,
      R"help(Publish a coordination message, optionally addressed to another participant. Messages are public within this page; read them through collab.events.)help", &collabMessageInput},
-    {Operation::CollabEvents, "collab.events", ReadOnly | Coordination, ResultType::Handler,
+    {Operation::CollabEvents, "collab.events", ReadOnly | Coordination | NoEntities, ResultType::Handler,
      R"help(Poll bounded command/presence/message history using stream and after cursor. nextCursor advances over addressed messages too. truncated/reset requires a fresh participants/claims/scene read.)help", &collabEventsInput},
-    {Operation::CollabRun, "collab.run", Coordination, ResultType::Handler,
+    {Operation::CollabRun, "collab.run", Coordination | NoEntities, ResultType::Handler,
      R"help(Run one native command or api.batch with participant attribution and a unique request ID. Repeating identical arguments returns its receipt without executing again. Optional document/expected pins reject stale work. Result retention is bounded; expired result payloads never cause re-execution. Check state and batch partial results.)help", &collabRunInput},
-    {Operation::CollabRequest, "collab.request", ReadOnly | Coordination, ResultType::Handler,
+    {Operation::CollabRequest, "collab.request", ReadOnly | Coordination | NoEntities, ResultType::Handler,
      R"help(Inspect a request, including pending state, without waiting for the native FIFO. Request IDs remain reserved for the participant lifetime; large/old payloads may have resultAvailable:false.)help", &collabRequestInput},
 };
 
@@ -1357,17 +1363,6 @@ static_assert([] {
     return true;
 }());
 } // namespace
-
-// The tokens in view.set use the nine stable HASH indices (delegated to view_state).
-uint8_t shadingHashIndex(uint8_t saved) {
-    return view::shadingSavedToHash(saved);
-}
-uint8_t shadingSavedCode(uint8_t ordinal) {
-    return view::shadingHashToSaved(ordinal);
-}
-std::string_view shadingName(uint8_t saved) {
-    return view::shadingTokenFromSaved(saved);
-}
 
 std::span<const CommandSpec> publicCommands() { return catalog; }
 const CommandSpec* publicCommand(Operation operation) {

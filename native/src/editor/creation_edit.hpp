@@ -5,6 +5,7 @@
 #include "core/types.hpp"
 #include "editor/fields_contract.hpp"
 #include "geometry/frame_parametric.hpp"
+#include "scene/entity_kind.hpp"
 #include "scene/scene_frame.hpp"
 #include "scene/viewport_camera.hpp"
 
@@ -89,6 +90,7 @@ enum class PivotPolicy : u8 {
 
 struct TypeSpec {
     ObjectType       type        = ObjectType::Unknown;
+    EntityKind       kind        = EntityKind::Unknown;
     std::string_view key;
     std::string_view defaultName;
     PivotPolicy      pivotPolicy = PivotPolicy::Identity;
@@ -192,7 +194,7 @@ std::span<const TypeSpec>         allTypeSpecs() noexcept;
 bool                              hasPrimitivePivot(ObjectType type) noexcept;
 PivotPolicy                       pivotPolicyFor(ObjectType type) noexcept;
 std::span<const DefaultParamValue> creationDefaultsForType(ObjectType type) noexcept;
-hash::FrameValue                  defaultParamsObject(ObjectType type, bool creationDefaults = true);
+hash::FrameValue                  defaultParamsObject(ObjectType type);
 bool                              isCanonicalParamKey(ObjectType type, std::string_view key) noexcept;
 
 // Canonical parameter validation, normalization, dependent clamping & capacity preflight.

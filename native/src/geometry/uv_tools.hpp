@@ -5,7 +5,21 @@
 #include "geometry/canonical_mesh.hpp"
 #include <optional>
 
+namespace frame { struct SplineCageData; }
+
 namespace frame::uv_tools {
+
+// One entry per cell. Keys and ordered corners travel together so the web
+// adapter need not reconstruct either topology or a second UV array.
+struct ProjectedLoop {
+    std::string key;
+    std::vector<Vec2d> uv;
+};
+using ProjectedPatch = std::vector<ProjectedLoop>;
+bool projectMeshUv(std::span<const Vec3f> positions, std::span<const u32> indices,
+                   std::span<const Vec2f> uv, bool perCorner, Vec3d origin,
+                   std::span<const SplineCageData> patches, std::vector<ProjectedPatch>& out);
+
 
 enum class UvProjectionKind : u8 {
     SmartUnwrap = 0,

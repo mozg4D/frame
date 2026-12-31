@@ -91,10 +91,10 @@ DECISIONS = {
     'portable generator frame placement': 'hierarchyPlacement',
     'portable parent assignment': 'parentAssignment',
     'portable replica dependencies': 'replicaLinks',
+    'portable replica diagnostics': 'replicaEval',
     'portable relative frames and occurrence paths': 'replicaEval',
-    'portable generator consumption and dirty replica closure': 'replicaEval',
+    'portable dirty replica closure': 'replicaEval',
     'portable replica occurrence graph and Cloner/Symmetry evaluation': 'replicaEval',
-    'portable replica diagnostics and linked-file status contract': 'replicaEval',
     'portable command input validation': 'commandValidation',
     'portable admission and transaction policy': 'commands',
     'portable batch reference binding': 'commands',
@@ -140,7 +140,7 @@ DECISIONS = {
     'portable Scene Doc reference status': 'docStatus',
     'portable Scene Doc session, version token, barrier and local Undo OT': 'docSession',
     'portable plugin manifest, tag declaration, record and tag.set contract': 'pluginContract',
-    'portable Scene Control command, surface options, layout and job history budget': 'sceneControlContract',
+    'portable Scene Control commands, surface layout and descriptors': 'sceneControlContract',
     'portable batched field descriptor projection': 'fieldDescriptorBatch',
     'portable author history tombstone union': 'fieldDescriptorBatch',
     'portable view shading, camera basis, framing, Floating Origin and view.set planner': 'viewState',
@@ -250,8 +250,8 @@ PARTIAL = {
     'programs.invoke': 'separate host WebView2 vs browser ESM/Worker invocation',
     'programs.job': 'separate host WebView2 vs browser job queue store',
     'programs.terminateContext': 'separate host WebView2 vs browser Worker termination',
-    'view.window': 'separate host Win32 popup vs browser window.open lifecycle',
-    'view.windows': 'separate host Win32 popup vs browser window table',
+    'view.window': 'shared pane and placement IDs with Win32 and browser surface lifecycles',
+    'view.windows': 'shared view identities with live host camera and surface inspection',
     'render.stop': 'separate host DX12 vs WebGPU path-tracer stop adapter',
     'render.inspect': 'separate host DX12 vs WebGPU path-tracer progress telemetry',
     'render.pixels': 'separate host DX12 vs WebGPU render buffer readback',
@@ -314,7 +314,7 @@ RETIRED = [
     ('U13b', WEB, 'function batchReference(value,plan,results){', 'Duplicate JS $ref resolver retired in favor of C++23 BatchSession::advance'),
     ('U13a', WEB, 'ex.frame_wasm_collab_v1(', 'Stateless WASM collaboration wrapper retired in favor of live WasmDocumentSession'),
     ('U13a', WEB, 'ex.frame_wasm_app_describe_v1(', 'Stateless WASM app.describe wrapper retired in favor of live WasmDocumentSession'),
-    ('U13a', WEB, 'FrameWasmCore.appDescribe()', 'Duplicate JS appDescribe bridge retired in favor of editorSessionDispatch'),
+    ('U13a', WEB, 'FrameWasmCore.appDescribe()', 'Duplicate JS appDescribe bridge retired in favor of editorSessionExec'),
     ('U13a', WEB, 'const conflict=version=>{if(version!==state().version)', 'Duplicate JS FrameDocumentation.create CAS state machine retired in favor of WasmDocumentSession SceneDocStore'),
     ('U13a', WEB, 'const stream=crypto.randomUUID(),payloads=new Map(),pendingPromises=new Map();', 'Duplicate JS collab payloads Map & handle wrapper retired in favor of WasmDocumentSession CollabStore'),
     ('U12b', 'native/src/editor/transform_gizmo.cpp', 'constexpr std::array<GizmoMeshSpec, 13> kFrameGizmo3D = {{', 'Duplicate Desktop-only 3D gizmo geometry table superseded by portable gizmo_math::canonical3DGizmoSpecs'),
@@ -391,14 +391,14 @@ RETIRED = [
     ('U4o', 'native/src/editor/frame_ai_editing.cpp', 'offset-analytic-cubic-r48', 'Hardcoded desktop spline.outline placeholder report superseded by real spline_outline_cage::applySplineOutline stats'),
     ('U4n', WEB, 'const from=new Map(),seen=new Set();let current=source,matrix=FM.I(),constrained=false;', 'Independent JS objectRelativeFrame LCA walker superseded by replica::objectRelativeFrame'),
     ('U4n', WEB, 'const columns=axes.map((_,i)=>FM.cross(axes[(i+1)%3],axes[(i+2)%3]));', 'Unscaled JS surfaceAreaMeasure cofactor susceptible to 1e160 overflow superseded by replica::computeSurfaceCofactorMeasure'),
-    ('U4n', WEB, 'cancel[12]=-(W[0]*px+W[4]*py+W[8]*pz);', 'Inline JS Cloner family pivot-cancellation matrix superseded by replica::evaluateReplicaGraph'),
+    ('U4n', WEB, 'cancel[12]=-(W[0]*px+W[4]*py+W[8]*pz);', 'Inline JS Cloner family pivot-cancellation matrix superseded by clonerFamilyPivotCanceledFrame'),
     ('U4n', 'native/src/scene/scene_instances.cpp', 'for (const [tRaw, tp] : targetParams_) {', 'O(T) per-step Target scan inside desktop objectRelativeFrame superseded by O(1) constrainedPoseCache_ and replica::objectRelativeFrame'),
     ('U4n', 'native/src/scene/scene_instances.cpp', 'invTargetWorld = frame::Mat4d::inverseAffine(targetWorld);', 'Unbalanced desktop Cloner inverseAffine superseded by balanced Mat4d::tryInverseAffine'),
     ('U4n', 'native/src/scene/scene_evaluation.cpp', 'if (updatedCount > 0 && hasActiveGenerators()) fullGpuUploadPending_ = true;', 'Unconditional full desktop replica rebuild on unrelated plain-mesh moves superseded by replica::computeDirtyReplicaClosure'),
     ('U4n', 'native/wasm/wasm_web_accel_api.cpp', 'const Mat4d inverse = Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(id)]);', 'Unbalanced WASM scene inverseAffine superseded by balanced Mat4d::tryInverseAffine'),
     ('U5a', 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_material_texture(', 'Legacy texture-only WASM export superseded by frame_wasm_material_validate_v1'),
     ('U5a', 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_material_aliases(', 'Legacy alias-only WASM export superseded by frame_wasm_material_shelf_plan_v1'),
-    ('U5a', 'native/src/editor/frame_ai_values.cpp', 'static const u32 k[64] = {', 'Duplicate desktop SHA-256 table superseded by material::sha256Hex'),
+    ('U5a', 'native/src/editor/frame_ai_values.cpp', 'static const u32 k[64] = {', 'Duplicate desktop SHA-256 table superseded by frame::sha256Hex'),
     ('U5a', 'native/src/editor/command_bus.cpp', 'static u32 resolveMaterialRef(', 'Desktop-only command_bus material token lookup superseded by material::resolveMaterialToken'),
     ('U5a', 'native/src/scene/scene_properties.cpp', 'static std::string unqualifiedKey(', 'Desktop-only patch cell key prefix stripper superseded by material::stripPatchCellKeyPrefix'),
     ('U5a', 'native/src/editor/frame_ai_animation.cpp', 'static bool templateColor(', 'Desktop-only UV template color parser superseded by uv::parseCssColorRgba8'),
@@ -754,6 +754,17 @@ def source_bytes(sources, index, units):
     return dict(sizes)
 
 
+def browser_bindings(html, commands):
+    # The table identifies a possible host round. This alone cannot prove the
+    # host executes presentation only, nor that the entire operation is shared.
+    start = html.index('        hostOps: {', html.index('const sessionBridge = createFrameSessionBridge('))
+    table = html[start:html.index('\n        }\n      });', start)]
+    keys = re.findall(r"^          '([^']+)': ", table, re.M)
+    if not keys or len(set(keys)) != len(keys) or set(keys) - set(commands):
+        raise ValueError('Invalid or duplicate browser operation binding')
+    return sorted(keys)
+
+
 def architecture(rows, links, sources, index):
     proof = links['summary']
     if not proof['sameCode'] or not proof['sameWasm']:
@@ -849,43 +860,45 @@ def architecture(rows, links, sources, index):
             results='Identical C++23 BatchReceipt, Undo/Redo branch status, exact byte totals and evicted lease IDs across Desktop and PWA.',
             invalidation='C++23 SceneStore owns every eviction, Redo-drop, rollback and clear boundary, draining evicted host lease IDs synchronously to WebGPU/DOM resource release.'),
         'Document and command ownership': dict(
-            status='shared', owner='native/src/scene/scene_store.cpp',
+            status='partial', owner='native/src/editor/command_bus.cpp',
             operations=len(doc_session['callers']),
-            state='Single live C++23 SceneStore (GUIDs, SoA hierarchy, local/world Float64 frames, pivots, flags, selection, Solo, materials, tracks, Morph/Physics tags, SceneClipboard, SceneDocStore, AuthorDataStore, CollabStore, 88B HostMeshMeta slots) and CommandBus executing all 153 canonical commands on both hosts; canonicalMeshesMut_=nullptr in WASM preserves Single GPUDevice',
+            browserBindings=browser_bindings(sources[WEB], ingress),
+            state='CommandBus and SceneStore run on both hosts. The browser synchronizes entity and mesh metadata into the session. Its editor still owns live controls, GPU resources and some mutation logic.',
             decisions=['portable live CommandBus document session', 'portable command input validation',
                        'portable admission and transaction policy', 'portable transaction journal'],
-            publication='Resumable stepped FDS2/FDE1/FDR1 HostEffectQueue dispatches GPU/IO/window/plugin effects to DX12/Win32 or WebGPU/DOM, returning compact FDD1 DirtyDiff deltas, O(|dirty|) FDP1 ReadProjection packets and 80B zero-copy linear-memory typed-array SceneStore views.',
-            results='Identical C++23 CommandResult FrameValue replies, revision domains, history steps, BatchSession $ref execution and error codes across Desktop and PWA.',
-            invalidation='SceneStore structure/transform/selection/material/animation/doc/author/meshMeta revisions and DirtyDiff bitmasks drive incremental host GPU/UI sync; retired stateless planner exports are blocked in links.py and RETIRED.'),
+            publication='Browser requests identify the active operation, including nested and batched calls. FDE2/FDR2 carry typed arguments, optional upload columns and results. FDD1 and FDP1 project changed state.',
+            results='The catalogue and command validation are shared. Verify behavior, replay and returned data for each command with matched runtime probes.',
+            invalidation='Session revisions and dirty slots drive incremental projections. Host uploads must publish before dependent commands resume.'),
         'FrameValue': dict(
             status='shared', owner='native/src/core/frame_value.cpp',
             state='Canonical FrameValue tree, wire grammar, UTF-8/UTF-16LE tag-12 encoding, string interning, vector compaction, command-key Unicode scalar ordering and expansion-budgeted decoding',
             decisions=['portable FrameValue wire rules'],
             publication='Thin host marshaling emits an uninterned flat pre-order stream into C++23 buildFrameValueFromStream + encodeFrameValueWithFlags and instantiates V8 values from the C++23-validated FVT1 tape; string extraction runs natively via extractFrameValueStrings.',
             results='Byte-for-byte identical wire packets, command digests, error rejections, deep-nesting safety and unique string sets across Desktop and PWA.',
-            invalidation='Single C++23 implementation in core/frame_value.cpp + core/frame_value_wire.hpp linked into both Frame.exe and wasm/frame-core.wasm; generated JS wire block and duplicate JS codec retired.'),
+            invalidation='Single C++23 implementation in core/frame_value.cpp + core/frame_value_wire.hpp linked into both Frame.exe and the embedded WASM core; generated JS wire block and duplicate JS codec retired.'),
     }
     return dict(ownership=ownership, singleImplementation=shared, partial=PARTIAL, separate=separate, adapters=adapters,
                 removed=retired, sourceBytes=source_bytes(sources, index, links['units']))
 
 
-ARCHIVE = '38b61e421742d13dc57330692f6a157432fa7efe'
+ARCHIVE = '284426aced076dd96f28ad8c0c0571d0e67374f5'
+EARLY_ARCHIVE = '946ee9dcd9e33b9d6f4d5fcd71dcdc213f44ccc7'
 
 
 def receipt_for(stage):
     """Read current measurements from the checkout and older ones from the same Git history."""
-    if not re.fullmatch(r'U[0-9]+(?:\.[0-9]+)?[a-z]*(?:-catalogue|-cleanup)?', stage):
+    if stage != 'current' and not re.fullmatch(r'U[0-9]+(?:\.[0-9]+)?[a-z]*(?:-catalogue|-cleanup)?', stage):
         raise ValueError(f'Invalid stage {stage!r}')
     path = Path('native/evidence', stage + '.json')
-    try:
-        data = path.read_bytes()
-    except FileNotFoundError:
-        blob = f'{ARCHIVE}:{path.as_posix()}'
+    if stage == 'current':
+        return json.loads(path.read_bytes())
+    for archive in (ARCHIVE, EARLY_ARCHIVE):
+        blob = f'{archive}:{path.as_posix()}'
         try:
-            data = subprocess.check_output(['git', 'cat-file', 'blob', blob], stderr=subprocess.PIPE)
-        except subprocess.CalledProcessError as error:
-            raise FileNotFoundError(f'Missing {blob}. Check the stage name and local Git history.') from error
-    return json.loads(data)
+            return json.loads(subprocess.check_output(['git', 'cat-file', 'blob', blob], stderr=subprocess.PIPE))
+        except subprocess.CalledProcessError:
+            continue
+    raise FileNotFoundError(f'Missing {path}. Check the stage and local Git history.')
 
 
 def trend(receipt):

@@ -15,6 +15,9 @@ void EditorUi::resetForNewScene() {
     texGridScrollDip_    = 0.0f;
     panelPanning_        = false;
     browserPanning_      = false;
+    browserPanTags_      = EntityId::invalid();
+    tagOffsets_.clear();
+    controlScrollDip_    = 0.0;
     lastPanelMaxScrollDip_ = 0.0f;
     lastMatListMaxScrollDip_ = 0.0f;
     lastTexGridMaxScrollDip_ = 0.0f;
@@ -22,7 +25,6 @@ void EditorUi::resetForNewScene() {
     editingDoc_          = false;
     docScrollLine_       = 0;
     showCurves_          = false;
-    curvesChannelMask_   = 0x7u;
     curvesChannels_.clear();
     curvesViewMode_      = 0u;
     curvesAxisIdx_       = {0u, 1u, 2u};
@@ -87,8 +89,7 @@ void EditorUi::resetForNewScene() {
     uvProjActive_        = false;
     uvProjTarget_        = EntityId::invalid();
     uvProjDirty_         = false;
-    treePainting_        = false;
-    treePaintWrites_.clear();
+    clearTreePaint();
     timelineDragging_       = false;
     playbackSpeed_          = 1.0;
     lastPlaybackClockSec_   = -1.0;
@@ -108,11 +109,7 @@ void EditorUi::resetForNewScene() {
     closeContextMenu();
     uvPan_               = {0.0f, 0.0f};
     uvZoom_              = 1.0f;
-    uvSelectedIsland_    = kInvalidU32;
-    uvSelectedMeshIdx_   = kInvalidU32;
     uvPanning_           = false;
-    uvDraggingIsland_    = false;
-    hasUvBeforeSnapshot_ = false;
     treeAllFolded_       = false;
     foldSnapshot_.clear();
     treeRows_.clear();
@@ -150,13 +147,6 @@ void EditorUi::beginRenameSelectedEntity(const SceneStore& scene) {
     textField_ = {0,textEditBuffer_.size(),false,true};
 }
 
-bool EditorUi::takeUvBeforeSnapshot(CanonicalMesh& outBefore) {
-    if (!hasUvBeforeSnapshot_) return false;
-    outBefore = std::move(uvBeforeMeshSnapshot_);
-    hasUvBeforeSnapshot_ = false;
-    return true;
-}
-
 u32 EditorUi::entityPaletteColor(const SceneStore& scene, u32 denseSlot) {
     const EntityId eid = scene.entityIds()[denseSlot];
     if (scene.entityError(eid) != nullptr) return palette::kErrorRed; // #ff5555 Error overrides name
@@ -181,9 +171,9 @@ u32 EditorUi::entityPaletteColor(const SceneStore& scene, u32 denseSlot) {
     case EntityKind::ParamSolid:  return palette::kPrimitive;
     case EntityKind::Plant:
     case EntityKind::StockAsset:  return palette::kAsset;
+    case EntityKind::Unknown:     break;
     }
-    (void)eid;
-    return palette::kMesh;
+    return palette::kErrorRed;
 }
 
 void EditorUi::openMenu(f32 xPx, f32 yPx, std::string owner, std::vector<PopupMenuItem> items) {

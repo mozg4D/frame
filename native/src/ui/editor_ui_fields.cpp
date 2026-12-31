@@ -213,17 +213,21 @@ std::vector<const AnimationTrack*> EditorUi::resolveVisibleCurveTracks(const Sce
         if (!out.empty()) return out;
     }
 
-    // Fallback when no explicit channel set is populated (e.g. opened via timeline/API):
-    // show selected entity's non-empty tracks matching curvesChannelMask_, or all non-empty scene tracks!
+    // Derive the selection filter from the remaining channels after edits.
     if (const EntityId sel = scene.selectedEntity(); sel.isValid() && scene.isAlive(sel)) {
         const Guid128 gSel = scene.guids()[scene.toDense(sel)];
+        const auto transformFamily = [](AnimChannelKind ch) -> u32 {
+            if (ch >= AnimChannelKind::PosX && ch <= AnimChannelKind::PosZ) return 1u;
+            if (ch >= AnimChannelKind::RotX && ch <= AnimChannelKind::RotZ) return 2u;
+            if (ch >= AnimChannelKind::SclX && ch <= AnimChannelKind::SclZ) return 4u;
+            return 0u;
+        };
+        u32 families = 0u;
+        for (const auto& ch : curvesChannels_) families |= transformFamily(ch.channel);
         for (const auto& tr : tracks) {
             if (tr.targetGuid != gSel || tr.keys.empty()) continue;
-            const bool maskOk =
-                (tr.channel >= AnimChannelKind::PosX && tr.channel <= AnimChannelKind::PosZ) ? ((curvesChannelMask_ & 1u) != 0u) :
-                (tr.channel >= AnimChannelKind::RotX && tr.channel <= AnimChannelKind::RotZ) ? ((curvesChannelMask_ & 2u) != 0u) :
-                (tr.channel >= AnimChannelKind::SclX && tr.channel <= AnimChannelKind::SclZ) ? ((curvesChannelMask_ & 4u) != 0u) : true;
-            if (maskOk) pushTrack(&tr, {});
+            const u32 family = transformFamily(tr.channel);
+            if (!family || !families || (family & families)) pushTrack(&tr, {});
         }
     }
     if (out.empty()) {
@@ -247,13 +251,6 @@ void EditorUi::openCurveChannels(const std::vector<CurveChannelDesc>& descs, boo
     }
     showCurves_         = true;
     curvesFitRequested_ = true;
-    curvesChannelMask_  = 0u;
-    for (const auto& d : curvesChannels_) {
-        if (d.channel >= AnimChannelKind::PosX && d.channel <= AnimChannelKind::PosZ) curvesChannelMask_ |= 1u;
-        else if (d.channel >= AnimChannelKind::RotX && d.channel <= AnimChannelKind::RotZ) curvesChannelMask_ |= 2u;
-        else if (d.channel >= AnimChannelKind::SclX && d.channel <= AnimChannelKind::SclZ) curvesChannelMask_ |= 4u;
-    }
-    if (curvesChannelMask_ == 0u) curvesChannelMask_ = 7u;
 }
 
 void EditorUi::setCurvesViewFromApi(const SceneStore& scene,
@@ -1086,22 +1083,13 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
     if ((fieldId == kTlCurFrame || fieldId == kTlTotalFrames) && newValue > TimelineState::maxExactFrame)
         return EditorHostEvent::None;
     if (fieldId == kTlCurFrame) {
-        auto& tl = scene.animation().timeline();
-        if (tl.playing) scene.animation().stopPlayback();
-        tl.currentFrame = std::clamp(std::round(newValue), tl.startFrame, tl.endFrame);
-        if (tl.currentFrame <= tl.startFrame + 1e-6) {
-            scene.restoreAllSplinePhysicsToRest();
-        }
-        scene.animation().evaluateIntoScene(scene, tl.currentFrame);
+        scene.animation().scrub(scene, newValue);
         return EditorHostEvent::None;
     }
     if (fieldId == kTlTotalFrames) {
         auto& tl = scene.animation().timeline();
         tl.endFrame = std::max({1.0, tl.startFrame, std::round(newValue)});
-        if (tl.currentFrame > tl.endFrame) {
-            tl.currentFrame = tl.endFrame;
-            scene.animation().evaluateIntoScene(scene, tl.currentFrame);
-        }
+        if (tl.currentFrame > tl.endFrame) scene.animation().scrub(scene, tl.endFrame, false);
         return EditorHostEvent::None;
     }
     if (fieldId == kMeshCreaseDeg) {
@@ -1735,7 +1723,7 @@ f64 EditorUi::readAttrNumericForEntity(const SceneStore& scene, EntityId sel, u3
     }
     if (const MorphTag* mt = scene.morphTag(sel); mt) {
         if (fieldId == kMorphWeight && !mt->poses.empty()) return mt->poses[0].weight;
-        if (fieldId >= kMorphWeightBase && fieldId < kMorphWeightBase + kMaxMorphPoseFields) {
+        if (fieldId >= kMorphWeightBase) {
             const u32 pIdx = fieldId - kMorphWeightBase;
             if (pIdx < mt->poses.size()) return mt->poses[pIdx].weight;
         }

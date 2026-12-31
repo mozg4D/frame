@@ -242,6 +242,15 @@ Status computeCoordPose(const CoordPoseRequest& req, CoordPose& out) noexcept {
     return Status::Ok;
 }
 
+Status buildTransformDelta(const TransformDeltaRequest& req, bool apply, WorldDelta& out) noexcept {
+    if (apply) return buildTransformApplyDelta(req.pose, req.currentSizeMm, req.spec, out);
+    if (req.channel > static_cast<u32>(Channel::Size)) return Status::InvalidInput;
+    return buildNumericDelta(req.pose, req.currentSizeMm, req.spec.minScaleFloorMm,
+                             static_cast<Channel>(req.channel), req.axis, req.value,
+                             (req.spec.flags & kApplyEditPivot) != 0u,
+                             (req.spec.flags & kApplyStrictSize) != 0u, out);
+}
+
 Status buildNumericDelta(const CoordPose& pose, Vec3d currentSizeMm, f64 minScaleFloorMm,
                          Channel channel, u32 axis, f64 value,
                          bool editPivot, bool strictSize, WorldDelta& out) noexcept {

@@ -1,10 +1,11 @@
+import {commandSessionSource} from './command-session-fixture.mjs';
 import {isMainModule, runCPUSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
 import {checkCollaborationClaims,checkOwnerActivity,checkUnknownCommand} from './collaboration-inputs.mjs';
 import assert from "node:assert/strict";
 import {webcrypto, createHash} from "node:crypto";
 import {readFile, writeFile, mkdir} from "node:fs/promises";
 import {keySource, H as nativeCodec, codecSource} from "./hash-codec-fixture.mjs";
-import {extractBetween, extractFunction, extractStatement, replaceCode, extractScript, extractValue, hasCode, findCode, countCode, extractEntry} from "./source-extract.mjs";
+import {extractBetween, extractFunction, extractStatement, extractScript, extractValue, hasCode, findCode, countCode, extractEntry} from "./source-extract.mjs";
 import {html, fragment, authorRuntime} from "./scene-data-runtime.mjs";
 import {checkDataWriteRoute} from "./author-field-routes.mjs";
 import vm from "node:vm";
@@ -13,7 +14,8 @@ import {Worker as NodeWorker} from "node:worker_threads";
 import {performance as _imp1_performance} from "node:perf_hooks";
 import fs from "node:fs";
 
-import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
+import {sceneCommandPlan} from './scene-command-plan.mjs';
+import {loadActualBrowserFrameWasmCore, freshBrowserCore} from './wasm-browser-core.mjs';
 
 // AI collaboration
 const {collaborationChecks} = await (async () => {
@@ -35,9 +37,8 @@ async function waitForAdmission(editor,session,requestId){
   await new Promise(resolve=>setImmediate(resolve));
  }
 }
-let commandCore;
-function environment(){
- commandCore.editorSessionReset(commandCore.editorSession());
+async function environment(){
+ const commandCore=await freshBrowserCore();
  const hooks={time:1000,wait:null,effects:0};
  const code=`
  const nodes=[{id:'a',nativeHash:input.A,parent:null},{id:'b',nativeHash:input.B,parent:'a'},{id:'c',nativeHash:input.C,parent:null}],tools=new Map(),copy=structuredClone;
@@ -47,28 +48,25 @@ function environment(){
  const frameSessionHistory=(op,opts)=>FrameWasmCore.editorSessionHistory(FrameWasmCore.editorSession(),op,opts);
  const api={ready:Promise.resolve(),transforming:false},scene={},heldPointers=new Set(),boxDrag=null,drag=null,window={dispatchEvent(){}},CustomEvent=class{},docs={get:()=>({version:'doc:0'})};
  const settle=async()=>{},settleDocument=settle,anyParams={type:'object',properties:{},additionalProperties:true};
- ${fragment('const fail=(code,message)=>')}
- ${fragment('function validatePlugin(s,v,path=', 'const register=')}
- ${fragment('const register=')}
  ${fragment('let documentationWindow=null;', 'async function settleDocument')}
- ${fragment('const batchHasRef =', "register('tag.list'")}
- // Give the large stub handler a real, empty-schema mutation signature; animation.pause simulates a runtime failure.
- commandCatalog['scene.large']=commandCatalog['animation.pause'];
- register('scene.update',async a=>{if(hooks.wait)await hooks.wait;const n=nodes.find(n=>n.nativeHash===a.id);if(!n)fail('NOT_FOUND','Missing fixture owner');hooks.effects++;n.name=a.name;FrameAuthorData.generation++;return {hash:n.nativeHash,name:n.name};});
- register('scene.new',()=>{FrameAuthorData.documentToken='document-'+crypto.randomUUID();FrameAuthorData.epoch=crypto.randomUUID();FrameAuthorData.generation=0;return {new:true};});
- register('animation.pause',()=>{throw Object.assign(Error('fixture failure'),{code:'FIXTURE'});});
- register('scene.large',()=>{hooks.effects++;return 'x'.repeat(300000);});
- ${extractFunction(html,'frameRetainedBytes')}
- ${replaceCode(extractFunction(html,'createFrameCollaboration'),'clock=Date.now','clock=()=>hooks.time')}
- ${extractFunction(aiSource,'call')}
- ${fragment('const collaboration=createFrameCollaboration(', 'const listTools=')}
+ ${commandSessionSource(html,`
+    'scene.update':async a=>{
+      if(hooks.wait)await hooks.wait;
+      const n=nodes.find(n=>n.nativeHash===a.id);
+      if(!n)fail('NOT_FOUND','Missing fixture owner');
+      if(a.name==='fail')fail('FIXTURE','fixture failure');
+      hooks.effects++;
+      if(a.name==='large')return 'x'.repeat(600000);
+      n.name=a.name;FrameAuthorData.generation++;return {hash:n.nativeHash,name:n.name};
+    },
+    'scene.new':()=>{FrameAuthorData.documentToken='document-'+crypto.randomUUID();FrameAuthorData.epoch=crypto.randomUUID();FrameAuthorData.generation=0;return {new:true};}
+ `,'()=>hooks.time')}
  return {call,nodes,data:FrameAuthorData,block:v=>nativeIOBusy=v,descriptor:tools.get('collab.run'),hints:collaboration.wrap('scene.hints',false,()=>{})};
  `;
  return {...new Function('input','hooks','crypto','FrameWasmCore','FrameValue',code)({A,B,C},hooks,webcrypto,commandCore,nativeCodec.values),hooks};
 }
 
 async function collaborationChecks(){
- commandCore=await loadActualBrowserFrameWasmCore();
  const checks=[];
  async function check(name,fn,budgetMs=2000){const start=performance.now();try{await fn();const elapsedMs=performance.now()-start;assert.ok(elapsedMs<budgetMs,`${elapsedMs} >= ${budgetMs}`);checks.push({name,pass:true,elapsedMs,budgetMs});}catch(error){checks.push({name,pass:false,error:error.stack});}}
  const join=async(e,name='Chat',ttlSeconds=1800)=>(await e.call('collab.join',{name,ttlSeconds})).participant.id;
@@ -86,7 +84,7 @@ async function collaborationChecks(){
   for(const bad of [cycle,{x:undefined},{x:Infinity},{x:[1,2,NaN]},{f:()=>{}},new Uint8Array()])assert.throws(()=>bytes(bad));
  });
  await check('G18 shared collab.run schema preserves coordination and strict optional preconditions',async()=>{
-  const e=environment(),a=await join(e),d=e.descriptor;
+  const e=await environment(),a=await join(e),d=e.descriptor;
   const text={type:'string'};
   assert.equal(d.coordination,true);
   assert.deepEqual(d.inputSchema,{type:'object',additionalProperties:false,required:['session','requestId','name'],
@@ -105,7 +103,7 @@ async function collaborationChecks(){
   assert.equal(e.hooks.effects,1);
  });
  await check('Command activity preserves distinct owners beyond 32 in request order',async()=>{
-  const e=environment(),a=await join(e);
+  const e=await environment(),a=await join(e);
   function* ids(){
    yield A; yield 'x'.repeat(4097);
    for(let i=0;i<30;i++)yield 'owner-'+i;
@@ -117,51 +115,51 @@ async function collaborationChecks(){
   for(const event of activity)assert.deepEqual(event.targets,[A,B,'x'.repeat(4097),...Array.from({length:30},(_,i)=>'owner-'+i),'last']);
  });
  await check('Unknown commands and batch steps preserve distinct replayable failure codes',async()=>{
-  const e=environment();
+  const e=await environment();
   await checkUnknownCommand(e.call,await join(e));
  });
  await check('Owner resolution is observable after schema and reference validation',async()=>{
-  const e=environment();
+  const e=await environment();
   await checkOwnerActivity(e.call,await join(e),A);
   assert.equal(e.hooks.effects,3);
   assert.equal(e.nodes[0].name,'Last');
  });
  await check('Typed collaboration inputs reject malformed scopes and preserve long Unicode strings',async()=>{
-  const e=environment();
+  const e=await environment();
   await checkCollaborationClaims(e.call,await join(e));
  });
  await check('Advisory scopes overlap through ancestors and live reparenting; native writes stay unrestricted',async()=>{
-  const e=environment(),a=await join(e,'A'),b=await join(e,'B');const first=await e.call('collab.claim',{session:a,ids:[A],task:'Assembly'}),second=await e.call('collab.claim',{session:b,ids:[B]});assert.equal(second.advisory,true);assert.equal(second.overlapCount,1);
+  const e=await environment(),a=await join(e,'A'),b=await join(e,'B');const first=await e.call('collab.claim',{session:a,ids:[A],task:'Assembly'}),second=await e.call('collab.claim',{session:b,ids:[B]});assert.equal(second.advisory,true);assert.equal(second.overlapCount,1);
   await run(e,b,'free-write');assert.equal(e.nodes[0].name,'free-write');assert.equal((await e.call('collab.claims',{ids:[B]})).total,2);
   e.nodes[1].parent='c';assert.equal((await e.call('collab.claims',{ids:[B]})).total,1);assert.equal((await e.call('collab.claims',{ids:[A]})).total,1);
   await assert.rejects(e.call('collab.release',{session:b,claim:first.claim.id}),x=>x.code==='NOT_OWNER');await e.call('collab.release',{session:a});assert.equal((await e.call('collab.claims')).total,1);
  });
  await check('Invalid scopes and names reject before publishing notes; pagination has no participant cap',async()=>{
-  const e=environment();await assert.rejects(e.call('collab.join',{name:' '}));const a=await join(e);await assert.rejects(e.call('collab.claim',{session:a,ids:[A,'missing']}));assert.equal((await e.call('collab.claims')).total,0);
+  const e=await environment();await assert.rejects(e.call('collab.join',{name:' '}));const a=await join(e);await assert.rejects(e.call('collab.claim',{session:a,ids:[A,'missing']}));assert.equal((await e.call('collab.claims')).total,0);
   for(let i=0;i<130;i++)await join(e,'Chat '+i);const first=await e.call('collab.participants',{limit:100}),last=await e.call('collab.participants',{offset:first.nextOffset});assert.equal(first.total,131);assert.equal(last.items.length,31);
  });
  await check('Heartbeat, idle expiry, leave and pending work cleanup use no background timer',async()=>{
-  const e=environment(),a=await join(e,'A',1);await e.call('collab.claim',{session:a,ids:[A]});e.hooks.time+=900;await e.call('collab.update',{session:a});e.hooks.time+=900;assert.equal((await e.call('collab.participants')).total,1);
+  const e=await environment(),a=await join(e,'A',1);await e.call('collab.claim',{session:a,ids:[A]});e.hooks.time+=900;await e.call('collab.update',{session:a});e.hooks.time+=900;assert.equal((await e.call('collab.participants')).total,1);
   const gate=deferred();e.hooks.wait=gate.promise;const pending=run(e,a,'pending');await waitForAdmission(e,a,'pending');e.hooks.time+=3000;assert.equal((await e.call('collab.participants')).total,1);gate.resolve();await pending;e.hooks.time+=1001;assert.equal((await e.call('collab.participants')).total,0);assert.equal((await e.call('collab.claims')).total,0);await assert.rejects(run(e,a,'expired'),x=>x.code==='SESSION_EXPIRED');assert.equal((await e.call('collab.leave',{session:a})).left,false);
  });
  await check('In-flight duplicate requests share one execution; changed arguments cannot reuse an ID',async()=>{
-  const e=environment(),a=await join(e),gate=deferred();e.hooks.wait=gate.promise;const one=run(e,a,'same'),two=run(e,a,'same');const status=await waitForAdmission(e,a,'same');assert.equal(status.state,'pending');gate.resolve();const [x,y]=await Promise.all([one,two]);assert.deepEqual(x,y);assert.equal(e.hooks.effects,1);await run(e,a,'same');assert.equal(e.hooks.effects,1);
+  const e=await environment(),a=await join(e),gate=deferred();e.hooks.wait=gate.promise;const one=run(e,a,'same'),two=run(e,a,'same');const status=await waitForAdmission(e,a,'same');assert.equal(status.state,'pending');gate.resolve();const [x,y]=await Promise.all([one,two]);assert.deepEqual(x,y);assert.equal(e.hooks.effects,1);await run(e,a,'same');assert.equal(e.hooks.effects,1);
   await assert.rejects(run(e,a,'same','scene.update',{id:A,name:'different'}),x=>x.code==='REQUEST_ID_REUSED');
   await run(e,a,'same','scene.update',{name:'same',id:A});assert.equal(e.hooks.effects,1);
   await assert.rejects(run(e,a,'binary','scene.update',{id:A,name:new Date()}),x=>x.code==='INVALID_ARGUMENT');
  });
  await check('Status and coordination messages bypass native IO/FIFO, with resumable addressed event cursors',async()=>{
-  const e=environment(),a=await join(e,'A'),b=await join(e,'B'),c=await join(e,'C'),start=await e.call('collab.events');e.block(true);await e.call('collab.message',{session:a,to:b,text:'Please keep mounting holes'});await e.call('collab.update',{session:b,task:'Fasteners'});
+  const e=await environment(),a=await join(e,'A'),b=await join(e,'B'),c=await join(e,'C'),start=await e.call('collab.events');e.block(true);await e.call('collab.message',{session:a,to:b,text:'Please keep mounting holes'});await e.call('collab.update',{session:b,task:'Fasteners'});
   const toB=await e.call('collab.events',{session:b,stream:start.stream,after:start.cursor}),toC=await e.call('collab.events',{session:c,stream:start.stream,after:start.cursor});assert.ok(toB.events.some(e=>e.type==='message'));assert.ok(!toC.events.some(e=>e.type==='message'));assert.equal(toC.nextCursor,toB.nextCursor);e.block(false);
  });
  await check('Queued old-document work is fenced; receipts survive replacement and claims do not',async()=>{
-  const e=environment(),a=await join(e),gate=deferred();await e.call('collab.claim',{session:a,ids:[A]});e.hooks.wait=gate.promise;const busy=run(e,a,'busy');await waitForAdmission(e,a,'busy');const replace=e.call('scene.new'),stale=run(e,a,'stale');await waitForAdmission(e,a,'stale');gate.resolve();await busy;await replace;assert.equal((await stale).error.code,'CONFLICT');assert.equal(e.hooks.effects,1);assert.equal((await e.call('collab.claims')).total,0);assert.equal((await run(e,a,'busy')).state,'complete');
+  const e=await environment(),a=await join(e),gate=deferred();await e.call('collab.claim',{session:a,ids:[A]});e.hooks.wait=gate.promise;const busy=run(e,a,'busy');await waitForAdmission(e,a,'busy');const replace=e.call('scene.new'),stale=run(e,a,'stale');await waitForAdmission(e,a,'stale');gate.resolve();await busy;await replace;assert.equal((await stale).error.code,'CONFLICT');assert.equal(e.hooks.effects,1);assert.equal((await e.call('collab.claims')).total,0);assert.equal((await run(e,a,'busy')).state,'complete');
  });
  await check('Optional scene CAS rejects stale edits while independent unguarded work remains allowed',async()=>{
-  const e=environment(),a=await join(e),observed=(await e.call('collab.participants')).document;await e.call('scene.update',{id:C,name:'Other edit'});const stale=await run(e,a,'cas','scene.update',{id:A,name:'Stale'},{document:observed.id,expected:{epoch:observed.epoch,revision:observed.revision}});assert.equal(stale.error.code,'CONFLICT');assert.equal(e.nodes[0].name,undefined);assert.equal((await run(e,a,'allowed')).state,'complete');
+  const e=await environment(),a=await join(e),observed=(await e.call('collab.participants')).document;await e.call('scene.update',{id:C,name:'Other edit'});const stale=await run(e,a,'cas','scene.update',{id:A,name:'Stale'},{document:observed.id,expected:{epoch:observed.epoch,revision:observed.revision}});assert.equal(stale.error.code,'CONFLICT');assert.equal(e.nodes[0].name,undefined);assert.equal((await run(e,a,'allowed')).state,'complete');
  });
  await check('G18/G23 malformed CAS, failed receipt, replacement and ID retention across 513 newer requests',async()=>{
-  const e=environment(),a=await join(e,'A'),b=await join(e,'B');
+  const e=await environment(),a=await join(e,'A'),b=await join(e,'B');
   const state=()=>e.call('collab.participants');
   const events=async({stream,cursor})=>{
    const page=await e.call('collab.events',{stream,after:cursor,session:b});
@@ -194,29 +192,29 @@ async function collaborationChecks(){
   assert.equal(e.hooks.effects,514);
  },4000);
  await check('Attributed batches keep native FIFO and partial receipts; coordination nesting rejects before mutation',async()=>{
-  const e=environment(),a=await join(e),commands=[{name:'scene.update',args:{id:A,name:'one'}},{name:'animation.pause'},{name:'scene.update',args:{id:A,name:'skipped'}}];const receipt=await run(e,a,'batch','api.batch',{commands});assert.equal(receipt.state,'complete');assert.equal(receipt.result.ok,false);assert.equal(receipt.result.completed,1);assert.equal(e.nodes[0].name,'one');await run(e,a,'batch','api.batch',{commands});assert.equal(e.hooks.effects,1);
+  const e=await environment(),a=await join(e),commands=[{name:'scene.update',args:{id:A,name:'one'}},{name:'scene.update',args:{id:A,name:'fail'}},{name:'scene.update',args:{id:A,name:'skipped'}}];const receipt=await run(e,a,'batch','api.batch',{commands});assert.equal(receipt.state,'complete');assert.equal(receipt.result.ok,false);assert.equal(receipt.result.completed,1);assert.equal(e.nodes[0].name,'one');await run(e,a,'batch','api.batch',{commands});assert.equal(e.hooks.effects,1);
   const bad=await run(e,a,'nest','api.batch',{commands:[{name:'scene.update',args:{id:A,name:'bad'}},{name:'collab.participants'}]});assert.equal(bad.state,'failed');assert.equal(e.hooks.effects,1);const log=await e.call('collab.events');assert.ok(log.events.some(x=>x.type==='command.completed'&&x.name==='scene.update'&&x.session===a&&x.requestId==='batch'));
  });
  await check('Intentional replacement within a batch advances only that request document fence',async()=>{
-  const e=environment(),a=await join(e);const r=await run(e,a,'replace-batch','api.batch',{commands:[{name:'scene.new'},{name:'scene.update',args:{id:A,name:'new document'}}]});assert.equal(r.result.completed,2);assert.notEqual(r.document,r.finalDocument);assert.equal(e.nodes[0].name,'new document');
+  const e=await environment(),a=await join(e);const r=await run(e,a,'replace-batch','api.batch',{commands:[{name:'scene.new'},{name:'scene.update',args:{id:A,name:'new document'}}]});assert.equal(r.result.completed,2);assert.notEqual(r.document,r.finalDocument);assert.equal(e.nodes[0].name,'new document');
  });
  await check('Leaving fences queued commands without claiming rollback of admitted work',async()=>{
-  const e=environment(),a=await join(e),b=await join(e),gate=deferred();e.hooks.wait=gate.promise;const active=run(e,b,'hold');await waitForAdmission(e,b,'hold');const queued=run(e,a,'queued');await waitForAdmission(e,a,'queued');await e.call('collab.leave',{session:a});gate.resolve();await active;assert.equal((await queued).error.code,'SESSION_EXPIRED');assert.equal(e.hooks.effects,1);
+  const e=await environment(),a=await join(e),b=await join(e),gate=deferred();e.hooks.wait=gate.promise;const active=run(e,b,'hold');await waitForAdmission(e,b,'hold');const queued=run(e,a,'queued');await waitForAdmission(e,a,'queued');await e.call('collab.leave',{session:a});gate.resolve();await active;assert.equal((await queued).error.code,'SESSION_EXPIRED');assert.equal(e.hooks.effects,1);
  });
  await check('Large and evicted results retain ID tombstones and never execute again',async()=>{
-  const e=environment(),a=await join(e);
-  const large=await run(e,a,'large','scene.large',{});
-  assert.equal(large.result.length,300000);
-  assert.equal((await run(e,a,'large','scene.large',{})).resultAvailable,true);
+  const e=await environment(),a=await join(e);
+  const large=await run(e,a,'large','scene.update',{id:A,name:'large'});
+  assert.equal(large.result.length,600000);
+  assert.equal((await run(e,a,'large','scene.update',{id:A,name:'large'})).resultAvailable,true);
   for(let i=0;i<130;i++)await run(e,a,'small-'+i);
-  assert.equal((await run(e,a,'large','scene.large',{})).resultAvailable,true);
-  for(let i=0;i<8;i++)await run(e,a,'heavy-'+i,'scene.large',{});
-  const old=await run(e,a,'large','scene.large',{});
+  assert.equal((await run(e,a,'large','scene.update',{id:A,name:'large'})).resultAvailable,true);
+  for(let i=0;i<8;i++)await run(e,a,'heavy-'+i,'scene.update',{id:A,name:'large'});
+  const old=await run(e,a,'large','scene.update',{id:A,name:'large'});
   assert.equal(old.state,'complete');assert.equal(old.resultAvailable,false);assert.equal(e.hooks.effects,139);
   assert.equal((await e.call('collab.request',{session:a,requestId:'heavy-7',includeResult:false})).resultAvailable,true);
  },4000);
  await check('Event history explicitly reports gaps and reload cursors; no silent loss',async()=>{
-  const e=environment(),a=await join(e);
+  const e=await environment(),a=await join(e);
   for(let i=0;i<2050;i++)await e.call('collab.message',{session:a,text:'message '+i});
   const full=await e.call('collab.events',{after:0,limit:10000});
   assert.equal(full.truncated,false);assert.equal(full.events.length,2051);
@@ -243,7 +241,7 @@ export async function creationSanityCPUChecks(){
   // Reference flank handles from the last working catalogue before the text fitter was removed.
   const flanks={GT2:[.170912322608,.137184018241,-.066731016709],GT3:[.291404400392,.202727689542,-.085288995661],GT5:[.549893187533,.399630604923,-.185752152822],H3M:[.327103268490,.220075309013,-.080043011169],H5M:[.603756502856,.392293008188,-.142576267574]};
   for(const [profile,expected] of Object.entries(flanks))check(profile+' pulley retains its fitted tooth flank',()=>{
-   const cage=K.primitive('pulley',{profile,teeth:20}),edge=Object.values(cage.segments)[0];
+   const cage=frameWasm.splinePrimitive('pulley',{profile,teeth:20},true).data,edge=Object.values(cage.segments)[0];
    const actual=[edge.ha[1],edge.hb[0],edge.hb[1]];
    assert.ok(edge.soft&&actual.every((value,i)=>Math.abs(value-expected[i])<1e-9),profile);
   });
@@ -272,23 +270,22 @@ export async function creationSanityCPUChecks(){
    ...['cylinder','tube'].flatMap(type=>[100,37.25,0].map(height=>[type,{diameter:42.5,'outer diameter':42.5,'inner diameter':17.5,height,'angle approximation':17},[-21.25,0,-21.25],[21.25,height,21.25]]))
   ];
   for(const [type,params,min,max]of anchored)check(type+' dimensions '+JSON.stringify(params)+' retain the corner/bottom origin',()=>{
-   const data=K.primitive(type,params),b=bounds(data);close(b.min,min);close(b.max,max);assert.deepEqual(K.primitivePivot(type,params),[0,0,0]);
+   const data=frameWasm.splinePrimitive(type,params,true).data,b=bounds(data);close(b.min,min);close(b.max,max);assert.deepEqual(K.primitivePivot(type,params),[0,0,0]);
    if(type==='square'||type==='cube')assert.ok(Object.values(data.vertices).some(p=>p.every(v=>v===0)));
    else {const bottom=Object.values(data.vertices).filter(p=>p[1]===0);assert.ok(bottom.length>=4);close([0,1,2].map(k=>bottom.reduce((n,p)=>n+p[k],0)/bottom.length),[0,0,0]);}
   });
   // Compare authored geometry with the same core's unmounted cage.
-  const centered=(type,params)=>['cube','cylinder','tube','sphere','capsule'].includes(type)
-    ?frameWasm.paramSolidCage(type,params,false).data:frameWasm.splinePrimitive(type,params,false);
+  const centered=(type,params)=>frameWasm.splinePrimitive(type,params,false).data;
   for(const [type,params,min,max]of anchored)check(type+' mounting preserves exact cage topology and cubic shape '+JSON.stringify(params),()=>{
-   const current=K.primitive(type,params),old=centered(type,params),offset=type==='square'||type==='cube'?max.map(v=>v/2):[0,max[1]/2,0];
+   const current=frameWasm.splinePrimitive(type,params,true).data,old=centered(type,params),offset=type==='square'||type==='cube'?max.map(v=>v/2):[0,max[1]/2,0];
    assert.deepEqual(current.segments,old.segments);assert.deepEqual(current.sequences,old.sequences);assert.deepEqual(current.approximation,old.approximation);
    for(const id of Object.keys(old.vertices))close(current.vertices[id],old.vertices[id].map((v,k)=>v+offset[k]));
    for(const id of Object.keys(old.segments))for(const t of [0,.125,.5,.875,1])close(K.cubicPoint(K.segmentPoints(current,id),t),K.cubicPoint(K.segmentPoints(old,id),t).map((v,k)=>v+offset[k]));
    if(offset.some(v=>v>0)){const before=bounds(old);assert.ok(before.min.some((v,k)=>Math.abs(v-min[k])>1e-9),'Pre-fix geometry must fail the mounting oracle');}
   });
-  check('Other primitive families keep their exact authored cages',()=>{for(const [type,params]of [['circle',{diameter:100}],['polyhedron',{faces:5,diameter:100}],['sphere',{diameter:100}],['capsule',{diameter:100,'cylinder height':100,'total height':200}],['helix',{'start diameter':30,'end diameter':50,pitch:12,turns:2.5}]])assert.deepEqual(K.primitive(type,params),centered(type,params));});
+  check('Other primitive families keep their exact authored cages',()=>{for(const [type,params]of [['circle',{diameter:100}],['polyhedron',{faces:5,diameter:100}],['sphere',{diameter:100}],['capsule',{diameter:100,'cylinder height':100,'total height':200}],['helix',{'start diameter':30,'end diameter':50,pitch:12,turns:2.5}]])assert.deepEqual(frameWasm.splinePrimitive(type,params,true).data,centered(type,params));});
   const definitionSource=extractBetween(html,'const approximation =','const generatorTypes');
-  const {definitions,defaults}=Function('boltLabels',definitionSource+'\n'+extractStatement(html,'const defaults = fields =>')+
+  const {definitions,defaults}=Function('boltLabels',definitionSource+'\n'+extractStatement(html,'const defaults = (type,')+
    ';return {definitions,defaults};')(globalThis.frameWasm.hardwareCatalogue().boltLabels);
   const types=['spline','square','circle','polyhedron','text','helix','gear','pulley','spline_patch','extrude','sweep','lathe','boolean','cube','cylinder','tube','sphere','capsule','nut','washer','bolt','render','instance','cloner','symmetry','target'];
   const codecSource=extractFunction(html,'createFrameSplineCodec');
@@ -296,11 +293,11 @@ export async function creationSanityCPUChecks(){
   const lifeSource=extractBetween(html,'function shape(n){','const isEditing=');
   const life=Function('supported','special','defaults','definitions','bakedHashes',lifeSource+';return {shape,restore};')(new Set(types),new Set(),defaults,definitions,new Set());
   for(const [type,params]of anchored.slice(0,2).concat(anchored.slice(3,5),anchored.slice(6,8),anchored.slice(9,11)))check(type+' single origin contract survives native typed serialization',()=>{
-   const accepted=Object.fromEntries(Object.entries(params).filter(([key])=>Object.hasOwn(definitions[type][2],key))),shape=life.shape({type,params:accepted}),bytes=codec.encode(shape),decoded=codec.decode(bytes.slice()),n={};life.restore(n,decoded);assert.deepEqual(K.primitive(type,n.params),K.primitive(type,params));assert.deepEqual(Array.from(codec.encode(life.shape(n))),Array.from(bytes));assert.deepEqual(Object.keys(shape).sort(),['params','type']);
+   const accepted=Object.fromEntries(Object.entries(params).filter(([key])=>Object.hasOwn(definitions[type][2],key))),shape=life.shape({type,params:accepted}),bytes=codec.encode(shape),decoded=codec.decode(bytes.slice()),n={};life.restore(n,decoded);assert.deepEqual(frameWasm.splinePrimitive(type,n.params,true).data,frameWasm.splinePrimitive(type,params,true).data);assert.deepEqual(Array.from(codec.encode(life.shape(n))),Array.from(bytes));assert.deepEqual(Object.keys(shape).sort(),['params','type']);
   });
   for(const [family,size,length] of [['DIN 912','M20',30],['DIN 912','M6',75],['ISO 7380-1','M6',30]])
    check(family+' '+size+' keeps its family and exact typed bytes on reopen',()=>{
-    const params={...defaults(definitions.bolt[2]),type:family,size,length};
+    const params={...defaults('bolt'),type:family,size,length};
     const bytes=codec.encode(life.shape({type:'bolt',params})),decoded=codec.decode(bytes.slice()),n={};
     assert.equal(Object.hasOwn(decoded.params,'type'),family!=='DIN 912');
     life.restore(n,decoded);
@@ -309,8 +306,8 @@ export async function creationSanityCPUChecks(){
    });
   check('Primitive codec safely ignores trailing future SPL1 bytes without mutating params',()=>{for(const type of ['square','cube','cylinder','tube','circle']){const bytes=codec.encode({type,params:{}}),base=codec.decode(bytes.slice());for(const suffix of [[0],[1],[2],[1,1]])assert.deepEqual(codec.decode(Uint8Array.from([...bytes,...suffix])),base);}});
   check('Runtime has one primitive contract without an opt-in origin property',()=>assert.ok(!html.includes('mountingOrigin')));
-  const anchorAt=performance.now();for(let i=0;i<2000;i++){const [type,params]=anchored[i%anchored.length];K.primitive(type,params);}const anchorMs=performance.now()-anchorAt;timings.push({name:'2000 complete anchored primitive cage builds',ms:anchorMs,budget:2000});check('Anchored primitive cage builds bounded latency',()=>assert.ok(anchorMs<2000));
-  const pentagon=K.primitive('polyhedron',{faces:5,diameter:100}),vertices=Object.values(pentagon.vertices),center=[0,1,2].map(k=>(Math.min(...vertices.map(p=>p[k]))+Math.max(...vertices.map(p=>p[k])))/2);
+  const anchorAt=performance.now();for(let i=0;i<2000;i++){const [type,params]=anchored[i%anchored.length];frameWasm.splinePrimitive(type,params,true).data;}const anchorMs=performance.now()-anchorAt;timings.push({name:'2000 complete anchored primitive cage builds',ms:anchorMs,budget:2000});check('Anchored primitive cage builds bounded latency',()=>assert.ok(anchorMs<2000));
+  const pentagon=frameWasm.splinePrimitive('polyhedron',{faces:5,diameter:100},true).data,vertices=Object.values(pentagon.vertices),center=[0,1,2].map(k=>(Math.min(...vertices.map(p=>p[k]))+Math.max(...vertices.map(p=>p[k])))/2);
   check('Odd polygon exposes the original bounds-center offset',()=>assert.ok(Math.abs(center[1]-4.774575140626315)<1e-10));
   const pivotSource=extractBetween(html,'function createFrameNodeLookup(','let frameLoadNodeIndex=')+'\n'+extractFunction(html,'objectPivot');
   for(const type of ['polyhedron','cylinder','text','helix','lathe'])check('Actual native '+type+' pivot avoids measured-bounds drift and honors explicit edits',()=>{
@@ -383,11 +380,11 @@ const {sceneCreateNameCPUChecks} = (() => {
 function harness(html){
  const kernel=Function('return ('+extractScript(html,'frame-spline-kernel')+')')()();
  const ai=extractFunction(html,'initializeFrameAI');
- const definitionSource=extractStatement(html,'const boltLabels =')+'\n'+extractBetween(html,'const approximation =','const generatorTypes')+'\n'+extractStatement(html,'const defaults = fields =>');
+ const definitionSource=extractStatement(html,'const boltLabels =')+'\n'+extractBetween(html,'const approximation =','const generatorTypes')+'\n'+extractStatement(html,'const defaults = (type,');
  const factorySource=extractBetween(html,'function hardwareName(','function snapshot()');
- const parameterSource=extractBetween(ai,'function parameters(',"register('scene.catalogue'");
- const handlerSource=extractStatement(ai,"register('scene.create'");
- const schemaSource=extractStatement(ai,'const fail=(code,message)=>')+'\n'+extractStatement(ai,'const commandCatalog=');
+ const parameterSource=extractBetween(ai,'function pluginParameters(','FrameAuthorData.attach(');
+ const handlerSource=extractStatement(ai,'const runSceneCreate =');
+ const schemaSource=extractStatement(ai,'const fail = (code, message) =>')+'\n'+extractStatement(ai,'const commandCatalog=');
  const code=`${definitionSource}
  let handler,inputSchema,nodes=[],serial=0,selected,focusId,anchorId,selectedTag;const selectedTags=new Set();
  const FramePlugins={ensureType:async()=>{},owner:()=>null,dispatch:()=>{},parameterPatch:(_n,params)=>({...params})},FrameParameters=authorRuntime({definitions,FramePlugins}).FrameParameters;
@@ -397,13 +394,13 @@ function harness(html){
  ${extractFunction(ai,'describesBranch')}
  const inspectSceneObjects=list=>list.map(describe);
  ${schemaSource}
- const register=(name,fn)=>{handler=fn;inputSchema=commandCatalog[name];};
+
  ${parameterSource}\n${factorySource}\n${extractFunction(html,'createOwner')}\n${extractFunction(html,'applyHierarchy')}
  const frameLookupNode=()=>undefined,frameNodeByHash=h=>nodes.find(n=>n.nativeHash===h);
  ${extractFunction(html,'frameGroupJournal')}\n${extractFunction(html,'frameProjectOwners')}
  ${handlerSource}
- return {call:async a=>{globalThis.frameWasm.commandAdmission(inputSchema[0],inputSchema[2],a);return handler(JSON.parse(JSON.stringify(a)));},ui:type=>structuredClone(create(type)),reset:()=>{nodes=[];},count:()=>nodes.length};`;
- return Function('kernel','FrameHash','FrameFields','authorRuntime',code)(kernel,nativeCodec,authorRuntime().FrameFields,authorRuntime);
+ return {call:async a=>{const [op,,schema]=commandCatalog['scene.create'];globalThis.frameWasm.commandAdmission(op,schema,a);return runSceneCreate(plan.create(a));},ui:type=>structuredClone(create(type)),reset:()=>{nodes=[];},count:()=>nodes.length};`;
+ return Function('kernel','FrameHash','FrameFields','authorRuntime','plan',code)(kernel,nativeCodec,authorRuntime().FrameFields,authorRuntime,sceneCommandPlan(globalThis.frameWasm));
 }
 
 async function sceneCreateNameCPUChecks(){
@@ -453,10 +450,10 @@ async function sceneCreateNameCPUChecks(){
   }
   const repeated=[];for(let i=0;i<3;i++)repeated.push(await h.call({type:'nut',name:'Nut',params:{type:'high',size:'M10'}}));
   check('Repeated explicit names remain exact on distinct metadata owners',()=>{assert.ok(repeated.every(n=>n.name==='Nut'));assert.equal(new Set(repeated.map(n=>n.id)).size,3);});
-  const fixed='n.name=a.name??(hardwareName(n)||n.name);';assert.ok(hasCode(html,fixed));
-  const legacy=harness(replaceCode(html,fixed,'if(a.name===undefined)n.name=hardwareName(n)||n.name;'));
-  for(const [c,wrong]of [[cases[0],'regular M6'],[cases[1],'DIN 125 M6'],[cases[2],'DIN 912 M6*20'],[cases[3],'Oak']]){
-   const n=await legacy.call({type:c.type,name:c.label,params:c.params});check('Historical '+c.type+' handler fails the explicit-name oracle',()=>{assert.equal(n.name,wrong);assert.notEqual(n.name,c.label);});
+  for(const c of cases){
+   const name = c.label;
+   const plan = sceneCommandPlan(globalThis.frameWasm).create({type:c.type,name,params:c.params});
+   check(c.type+' exact name is already bound by the shared command',()=>assert.equal(plan.name,name));
   }
   const at=performance.now();for(let i=0;i<2000;i++){h.reset();const n=await h.call({type:'nut',name:'Nut',params:{type:'high',size:'M10'}});assert.equal(n.name,'Nut');}const ms=performance.now()-at;
   timings.push({name:'2000 completed native create metadata transactions, rendering adapters inert',ms,budget:1500});check('Completed metadata transactions meet latency budget',()=>assert.ok(ms<1500));
@@ -480,7 +477,8 @@ const envelope=records=>({version:1,revision:0,records});
 const codec=new Function(fragment('function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();')+';return createFrameHashCodec();')();
 const block=fragment('const FrameAuthorData=','const FrameDocumentation=');
 function environment(wasm=globalThis.frameWasm){
- const sess=wasm.editorSessionCreate();
+ const sess=wasm.editorSession();
+ wasm.editorSessionHistory(sess,8);
  wasm.editorSessionHistory(sess,0,{totalLimit:1024*1024*1024,uiLimit:256*1024*1024,uiSlot:192,hysteresisDenom:0,exactHostLeaseBytes:true});
  const body=`
  ${keySource}
@@ -510,14 +508,11 @@ function environment(wasm=globalThis.frameWasm){
  ${fragment('function installNativeRecords(','    function deformationRevision(')}
  const version='test',tools=new Map();let tail=Promise.resolve(),sequence=0,nativeIOBusy=false,undoBusy=false,treeGesture=null;const api={ready:Promise.resolve(),transforming:false},heldPointers=new Set(),boxDrag=null,drag=null,copy=v=>structuredClone(v);
  ${aiFragment('let documentationWindow=null;', 'async function settleDocument')}
- ${aiFragment('const fail=(code,message)=>')}
- ${aiFragment('function validatePlugin(s,v,path=', 'const register=')}
- ${aiFragment('const register=')}
  const settle=async()=>{settles++;};
- ${aiFragment('FrameAuthorData.attach(', "register('app.describe'")}
+ ${aiFragment('FrameAuthorData.attach(', 'const runFieldsList =')}
  FrameAuthorData.installed();
  const docs={get:()=>({version:'fixture:0'})};
- ${extractFunction(aiSource,'call')}
+ ${commandSessionSource(html)}
  return {FrameAuthorData,FrameFields,call,tools,get nodes(){return nodes;},scene,installNativeRecords,frameUndoUI:back=>frameReplayUiOnly(back),commit,snapshot,get undo(){return {length:frameSessionHistory(2).undoDepth};},get settles(){return settles;},block(v){nativeIOBusy=v;},restoreData(s){const value=FrameHash.openSnapshot(s);nodes.splice(0,nodes.length,...value.nodes);FrameAuthorData.reset();FrameAuthorData.setRoot(value.authorData);},setValue(owner,field,value){commit(()=>{nodes.find(n=>n.nativeHash===owner)[field]=value;},false);}};
  `;
  const globals=Object.create(globalThis,{frameWasm:{value:wasm}});
@@ -527,10 +522,10 @@ async function sceneControlDataChecks(){
  globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
 const results=[],timings=[];
 async function check(name,fn,budgetMs=1000){const start=performance.now();try{await fn();const elapsedMs=performance.now()-start;assert.ok(elapsedMs<budgetMs,`${name}: ${elapsedMs} >= ${budgetMs}`);results.push({name,pass:true,elapsedMs,budgetMs});}catch(e){results.push({name,pass:false,error:e.stack,elapsedMs:performance.now()-start,budgetMs});}}
-const e=environment(),D=e.FrameAuthorData,F=e.FrameFields;
+const e=environment(await freshBrowserCore()),D=e.FrameAuthorData,F=e.FrameFields;
 for (const operation of ['fields.write','authorData.replace']) {
   await check('B3-01 '+operation+' consumes the WASM verdict before commit and retains Redo on no-op',
-    () => checkDataWriteRoute(environment, globalThis.frameWasm, A, source(), operation));
+    async () => checkDataWriteRoute(environment, await freshBrowserCore(), A, source(), operation));
 }
 const get=owner=>e.call('authorData.get',{owner}),put=async(owner,records)=>{const s=await get(owner);return e.call('authorData.replace',{owner,expected:{epoch:s.epoch,revision:s.data.revision},records});};
 await check('Registry data-only reads bypass both settle calls; ordinary writes retain native settlement',async()=>{const n=e.settles;await get('scene');await e.call('fields.list',{owner:A});await e.call('authorData.inspect',{owner:A});assert.equal(e.settles,n);await put(A,[source()]);assert.equal(e.settles,n+2);assert.equal(e.undo.length,1);});
@@ -547,10 +542,10 @@ await check('Typed native remap never rewrites source/schema/opaque literals and
 await check('Clipboard closure transitive only, cyclic dependencies terminate, two Merges allocate disjoint root IDs',()=>{const one={...source(R),refs:[{kind:'record',owner:'scene',id:S}]},two={...source(S),refs:[{kind:'record',owner:'scene',id:R}]},root=envelope([one,two,source(U)]),objects=[{authoring:{authorData:envelope([{...source(),refs:[{kind:'record',owner:'scene',id:R}]}])}}];const closure=D.closure(root,objects);assert.deepEqual(closure.records.map(r=>r.id),[R,S]);const first=D.merge(null,root,new Map(),new Map([[R,H('4')],[S,H('5')],[U,H('6')]])),second=D.merge(first,root,new Map(),new Map([[R,H('7')],[S,H('8')],[U,H('9')]]));assert.equal(second.records.length,6);assert.equal(new Set(second.records.map(r=>r.id)).size,6);assert.throws(()=>D.merge(first,root,new Map(),new Map([[R,H('4')],[S,H('5')],[U,H('6')]])),/Duplicate/);});
 await check('Source text is never evaluated or imported by any author API/native codec branch',()=>{const area=fragment('const FrameAuthorData=','const FrameDocumentation=');assert.doesNotMatch(area,/\beval\s*\(|\bFunction\s*\(|\bimport\s*\(|new\s+Worker\s*\(/);assert.ok((D.get(A).data.records[0].payload.text).includes('throw new Error'));});
 await check('Native IO and active authoring prevent data reads without activating settle',async()=>{const n=e.settles;e.block(true);await assert.rejects(get(A),x=>x.code==='BUSY');e.block(false);const finish=D.begin();await assert.rejects(get(A),x=>x.code==='BUSY');finish();await get(A);assert.equal(e.settles,n);});
-await check('Old absent author data roundtrips absent; last deletion remains versioned empty tombstone for CAS',async()=>{const old=environment();old.installNativeRecords([]);assert.equal(old.scene.records.has(codec.K.parameters),false);const v=await get(A);await e.call('authorData.replace',{owner:A,expected:{epoch:v.epoch,revision:v.data.revision},records:[]});const empty=await get(A);assert.equal(empty.data.records.length,0);assert.equal(empty.data.revision,v.data.revision+1);const n=e.undo.length;await put(A,[]);assert.equal(e.undo.length,n);});
+await check('Old absent author data roundtrips absent; last deletion remains versioned empty tombstone for CAS',async()=>{const old=environment(await freshBrowserCore());old.installNativeRecords([]);assert.equal(old.scene.records.has(codec.K.parameters),false);const v=await get(A);await e.call('authorData.replace',{owner:A,expected:{epoch:v.epoch,revision:v.data.revision},records:[]});const empty=await get(A);assert.equal(empty.data.records.length,0);assert.equal(empty.data.revision,v.data.revision+1);const n=e.undo.length;await put(A,[]);assert.equal(e.undo.length,n);});
 await check('Completed-operation CPU budgets: 100 bounded envelope validations, remaps and field reads',()=>{for(const [operation,run,budgetMs] of [['validate',()=>D.envelope(envelope([source(R,'x'.repeat(65536))])),1000],['remap',()=>D.remap(envelope([source()]),new Map([[A,B]])),250],['read',()=>F.read(A,'visible'),250]]){const start=performance.now();for(let i=0;i<100;i++)run();const elapsedMs=performance.now()-start;timings.push({operation,completed:100,elapsedMs,budgetMs});assert.ok(elapsedMs<budgetMs);}},2000);
-await check('Deleted record IDs cannot silently retarget existing binding; Undo restores exact identity',async()=>{const fresh=environment(),d=fresh.FrameAuthorData;let v=d.get('scene');d.replace('scene',{epoch:v.epoch,revision:v.data.revision},[source()]);v=d.get('scene');d.replace('scene',{epoch:v.epoch,revision:v.data.revision},[]);v=d.get('scene');assert.deepEqual(v.data.retired,[R]);assert.throws(()=>d.replace('scene',{epoch:v.epoch,revision:v.data.revision},[source()]),/retired|retired author/);await fresh.frameUndoUI(true);assert.equal(d.get('scene').data.records[0].id,R);});
-await check('Inspection builds transient indexes once for 100k owners and 500 references',async()=>{const fresh=environment(),d=fresh.FrameAuthorData;fresh.nodes.splice(0,fresh.nodes.length,...Array.from({length:100000},(_,i)=>({nativeHash:i.toString(16).padStart(32,'0'),name:'Owner',visible:true})));const rows=Array.from({length:2},(_,i)=>({...source((i+10).toString(16).padStart(32,'0')),refs:Array.from({length:250},(_,j)=>({kind:'field',owner:(99999-j).toString(16).padStart(32,'0'),field:'visible'}))}));let root=envelope(rows);d.attach(()=>root,v=>root=v);const start=performance.now(),out=await fresh.call('authorData.inspect',{owner:'scene'}),elapsedMs=performance.now()-start;assert.equal(out.references.length,500);assert.ok(out.references.every(r=>r.status==='available'));timings.push({operation:'inspect 500 refs / 100000 owners',completed:1,elapsedMs,budgetMs:500});assert.ok(elapsedMs<500);},1500);
+await check('Deleted record IDs cannot silently retarget existing binding; Undo restores exact identity',async()=>{const fresh=environment(await freshBrowserCore()),d=fresh.FrameAuthorData;let v=d.get('scene');d.replace('scene',{epoch:v.epoch,revision:v.data.revision},[source()]);v=d.get('scene');d.replace('scene',{epoch:v.epoch,revision:v.data.revision},[]);v=d.get('scene');assert.deepEqual(v.data.retired,[R]);assert.throws(()=>d.replace('scene',{epoch:v.epoch,revision:v.data.revision},[source()]),/retired|retired author/);await fresh.frameUndoUI(true);assert.equal(d.get('scene').data.records[0].id,R);});
+await check('Inspection builds transient indexes once for 100k owners and 500 references',async()=>{const fresh=environment(await freshBrowserCore()),d=fresh.FrameAuthorData;fresh.nodes.splice(0,fresh.nodes.length,...Array.from({length:100000},(_,i)=>({nativeHash:i.toString(16).padStart(32,'0'),name:'Owner',visible:true})));const rows=Array.from({length:2},(_,i)=>({...source((i+10).toString(16).padStart(32,'0')),refs:Array.from({length:250},(_,j)=>({kind:'field',owner:(99999-j).toString(16).padStart(32,'0'),field:'visible'}))}));let root=envelope(rows);d.attach(()=>root,v=>root=v);const start=performance.now(),out=await fresh.call('authorData.inspect',{owner:'scene'}),elapsedMs=performance.now()-start;assert.equal(out.references.length,500);assert.ok(out.references.every(r=>r.status==='available'));timings.push({operation:'inspect 500 refs / 100000 owners',completed:1,elapsedMs,budgetMs:500});assert.ok(elapsedMs<500);},1500);
 await check('Native rename Enter/blur/Escape validates before mutation and handles bad input without uncaught error',()=>{for(const [value,event,valid] of [['x'.repeat(4097),'Enter',true],['bad\0name','blur',false],['bad\ud800','Enter',false],['Changed','Escape',false],['Changed','Enter',true]]){const owner={id:'rename',name:'Original'},input={style:{},focus(){},select(){},remove(){}},label={style:{}},errors=[],rect=()=>({left:0,top:0,width:100}),row={querySelector:()=>({getBoundingClientRect:rect,querySelector:()=>label})};let history=0,rendered=0;const rename=new Function('document','node','$','FrameFields','commit','renderTree','fileOperationError','let frameBrowserWindow=null,frameBrowserRename=null;const FrameUI={queue(){}},frameDrawBrowser=()=>{};function frameBrowserReveal(){}'+fragment('function rename(id){','// The same logarithmic')+';return rename;')({getElementById:()=>row,createElement:()=>input},()=>owner,()=>({getBoundingClientRect:rect,append(){},querySelector:()=>label}),F,fn=>{history++;fn();},()=>rendered++,e=>errors.push(e));rename('rename');input.value=value;assert.doesNotThrow(()=>event==='blur'?input.onblur():input.onkeydown({key:event,stopPropagation(){},preventDefault(){}}));if(!valid&&event!=='Escape')input.onkeydown({key:'Escape',stopPropagation(){},preventDefault(){}});input.onblur();assert.equal(owner.name,valid?value:'Original');assert.equal(history,valid?1:0);assert.equal(errors.length,!valid&&event!=='Escape'?1:0);}});
 const report={pass:results.every(r=>r.pass),checks:results,timings,indexSHA256:createHash('sha256').update(html).digest('hex'),browserVerified:false,gpuVerified:false};return report;
 }
@@ -624,7 +619,7 @@ await suite('independent-copy-probes',html,async check=>{
 
 {
 const html=await readIndex(),ai=extractFunction(html,'initializeFrameAI'),callSource=extractFunction(ai,'call');
-const code=slice(ai,"const fail=(code,message)=>","const register=");
+const code=slice(ai,"const fail=(code,message)=>","const batchHasRef =");
 const actual=await loadActualBrowserFrameWasmCore();
 const [operation,,signature]=Function(extractStatement(ai,'const commandCatalog=')+";return commandCatalog['animation.pause'];")();
 // These queue probes deliberately define synthetic CAS arguments. Exercise
@@ -655,8 +650,8 @@ await suite('independent-history-probes',html,async check=>{
  for(const owner of ['scene',A])await check('History union blocks Undo-creation branch ID reuse for '+owner,()=>{const n={nativeHash:A,authorData:envelope([])},e=env(envelope([]),[n]),F=e.F,before=F.get(owner);F.replace(owner,{epoch:F.epoch,revision:0},[rec(C,'original')]);F.reset();if(owner==='scene')F.restoreRoot(before.data);else{const restored=F.restoreNodes([{nativeHash:A,authorData:before.data}],e.nodes);e.nodes.splice(0,e.nodes.length,...restored);}const state=F.get(owner),snapshot=plain(state.data);assert.deepEqual(state.data.records,[]);assert.equal(state.data.revision,0);assert.ok(state.data.retired.includes(C));assert.throws(()=>F.replace(owner,{epoch:state.epoch,revision:0},[rec(C,'unrelated branch')]),/retired|identity/i);assert.deepEqual(F.get(owner).data,snapshot);});
  await check('Trusted Undo can restore original retired record identity and content',()=>{const e=env(envelope([rec(C,'original')])),F=e.F,old=F.get('scene');F.replace('scene',{epoch:F.epoch,revision:0},[]);assert.ok(F.root().retired.includes(C));F.reset();F.restoreRoot(old.data);assert.equal(F.root().records[0].payload.text,'original');assert.ok(!F.root().retired?.includes(C));assert.equal(F.availability({kind:'record',owner:'scene',id:C}).status,'available');});
  await check('Post-Undo root allocation ledger survives native HASH codec and remains enforced after reopen',async()=>{const e=env(envelope([rec(C,'created')])),F=e.F;F.reset();F.restoreRoot(envelope([]));const payload={version:1,frame:0,total:120,materials:[],authorData:F.root()},record={id:codec.K.parameters,type:codec.T.value,value:payload},packed=(await codec.pack(record)).blob,index=await codec.index(packed),read=(await codec.read(packed,index.get(codec.K.parameters))).authorData,fresh=env(read).F;assert.ok(fresh.root().retired.includes(C));assert.throws(()=>fresh.replace('scene',{epoch:fresh.epoch,revision:0},[rec(C,'unrelated')]),/retired|identity/i);const newDoc=env(envelope([])).F;assert.doesNotThrow(()=>newDoc.replace('scene',{epoch:newDoc.epoch,revision:0},[rec(C,'explicit independent document')]));});
- for(const owner of ['scene',A])await check('Duplicate retired ID rejects actual UI Undo before stack movement or root/owner publication for '+owner,async()=>{const n={nativeHash:A,authorData:envelope([rec(C,'current owner')])},e=env(envelope([rec(D,'current root')]),[n]),target={authorData:owner==='scene'?{...envelope([]),retired:reserved}:envelope([]),nodes:owner===A?[{nativeHash:A,authorData:{...envelope([]),retired:reserved}}]:[]},sess=replayCore.editorSessionCreate(),snap=codec.snapshot(target),frameHostLeases=new Map(),frameSessionHistory=(op,opts)=>replayCore.editorSessionHistory(sess,op,opts);const lid=frameSessionHistory(3,{kind:1,approxBytes:snap.byteLength+192,uiBytes:snap.byteLength+192,flags:2,label:'UI'}).leaseId;frameHostLeases.set(lid,{id:lid,kind:1,uiSnapshot:snap,bytes:snap.byteLength+192,uiBytes:snap.byteLength+192});const before=plain({root:e.get(),nodes:e.nodes,status:frameSessionHistory(2)});let restored=0;const fn=new Function('FrameHash','FrameAuthorData','frameHostLeases','frameSessionHistory','frameHistoryBudget','frameTextureRemovalHistory','frameStableRows','frameHierarchySnapshots','window','snapshot','restore','frameTrimHistory',line(html,'async function frameApplyUiLease(')+'\n'+line(html,'async function frameReplayUiOnly(')+';return frameReplayUiOnly;')(codec,e.F,frameHostLeases,frameSessionHistory,{bytes:1e9,uiBytes:2e8,uiSlot:192},new WeakMap(),new WeakSet(),new WeakSet(),{},()=>codec.snapshot({nodes:e.nodes,authorData:e.get()}),()=>restored++,()=>{});try{await assert.rejects(fn(true),/retired/i);assert.equal(restored,0);assert.deepEqual(plain({root:e.get(),nodes:e.nodes,status:frameSessionHistory(2)}),before);}finally{replayCore.editorSessionDestroy(sess);}});
- for(const back of [true,false])await check('Duplicate retired ID rejects actual native '+(back?'Undo':'Redo')+' before history stack movement',async()=>{const sess=replayCore.editorSessionCreate(),frameHostLeases=new Map(),frameSessionHistory=(op,opts)=>replayCore.editorSessionHistory(sess,op,opts);const sequence=frameSessionHistory(3,{kind:4,approxBytes:256,uiBytes:0,flags:2,label:'Copy'}).leaseId;if(!back){let st=frameSessionHistory(12,{isUndo:true});while(st.kind===2)st=frameSessionHistory(13,{hostOk:true});}const e=env(envelope([rec(D,'current root')])),destination={authorData:{...envelope([]),retired:reserved},objects:[],selection:[],frames:[]},action={copy:true,sequence,before:destination,after:destination};frameHostLeases.set(sequence,{id:sequence,kind:4,metadata:action,bytes:256,uiBytes:0});const c={FrameWasmCore:replayCore,renderer:{},frameHostLeases,frameSessionHistory,syncHostReservations:()=>{},frameHistoryPins:new Set(),frameRetainedUiBytes:()=>0,FramePluginRecords:{bytes:()=>0},RAM_UNDO_LIMIT:1e9,undoBytes:0,undoReservedBytes:0,selectionQueue:Promise.resolve(),FrameAuthorData:e.F,editDrag:null,gizmoSession:null,editFinishing:false,undoBusy:false,button:{disabled:false},coreNumeric:null,window:{},poseObjects:()=>[],undoObjectCopy:()=>{throw Error('must not publish');},redoObjectCopy:()=>{throw Error('must not publish');}},native=extractFunction(html,'projectGroupLeases')+'\n'+slice(html,'async function undoEdit(){','\n\n    function reportUndo('),run=new Function(...Object.keys(c),native+';return '+(back?'undoEdit':'redoEdit')+';')(...Object.values(c));const before=plain({root:e.get(),status:frameSessionHistory(2)});try{await assert.rejects(run(),/retired/i);assert.deepEqual(plain({root:e.get(),status:frameSessionHistory(2)}),before);}finally{replayCore.editorSessionDestroy(sess);}});
+ for(const owner of ['scene',A])await check('Duplicate retired ID rejects actual UI Undo before stack movement or root/owner publication for '+owner,async()=>{const n={nativeHash:A,authorData:envelope([rec(C,'current owner')])},e=env(envelope([rec(D,'current root')]),[n]),target={authorData:owner==='scene'?{...envelope([]),retired:reserved}:envelope([]),nodes:owner===A?[{nativeHash:A,authorData:{...envelope([]),retired:reserved}}]:[]},sess=replayCore.editorSession(),snap=codec.snapshot(target),frameHostLeases=new Map(),frameSessionHistory=(op,opts)=>replayCore.editorSessionHistory(sess,op,opts);const lid=frameSessionHistory(3,{kind:1,approxBytes:snap.byteLength+192,uiBytes:snap.byteLength+192,flags:2,label:'UI'}).leaseId;frameHostLeases.set(lid,{id:lid,kind:1,uiSnapshot:snap,bytes:snap.byteLength+192,uiBytes:snap.byteLength+192});const before=plain({root:e.get(),nodes:e.nodes,status:frameSessionHistory(2)});let restored=0;const fn=new Function('FrameHash','FrameAuthorData','frameHostLeases','frameSessionHistory','frameHistoryBudget','frameTextureRemovalHistory','frameStableRows','frameHierarchySnapshots','window','snapshot','restore','frameTrimHistory',line(html,'async function frameApplyUiLease(')+'\n'+line(html,'async function frameReplayUiOnly(')+';return frameReplayUiOnly;')(codec,e.F,frameHostLeases,frameSessionHistory,{bytes:1e9,uiBytes:2e8,uiSlot:192},new WeakMap(),new WeakSet(),new WeakSet(),{},()=>codec.snapshot({nodes:e.nodes,authorData:e.get()}),()=>restored++,()=>{});try{await assert.rejects(fn(true),/retired/i);assert.equal(restored,0);assert.deepEqual(plain({root:e.get(),nodes:e.nodes,status:frameSessionHistory(2)}),before);}finally{replayCore.editorSessionHistory(sess,8);}});
+ for(const back of [true,false])await check('Duplicate retired ID rejects actual native '+(back?'Undo':'Redo')+' before history stack movement',async()=>{const sess=replayCore.editorSession(),frameHostLeases=new Map(),frameSessionHistory=(op,opts)=>replayCore.editorSessionHistory(sess,op,opts);const sequence=frameSessionHistory(3,{kind:4,approxBytes:256,uiBytes:0,flags:2,label:'Copy'}).leaseId;if(!back){let st=frameSessionHistory(12,{isUndo:true});while(st.kind===2)st=frameSessionHistory(13,{hostOk:true});}const e=env(envelope([rec(D,'current root')])),destination={authorData:{...envelope([]),retired:reserved},objects:[],selection:[],frames:[]},action={copy:true,sequence,before:destination,after:destination};frameHostLeases.set(sequence,{id:sequence,kind:4,metadata:action,bytes:256,uiBytes:0});const c={FrameWasmCore:replayCore,renderer:{},frameHostLeases,frameSessionHistory,syncHostReservations:()=>{},frameHistoryPins:new Set(),frameRetainedUiBytes:()=>0,FramePluginRecords:{bytes:()=>0},RAM_UNDO_LIMIT:1e9,undoBytes:0,undoReservedBytes:0,selectionQueue:Promise.resolve(),FrameAuthorData:e.F,editDrag:null,gizmoSession:null,editFinishing:false,undoBusy:false,nativeIOBusy:false,coreNumeric:null,window:{},poseObjects:()=>[],undoObjectCopy:()=>{throw Error('must not publish');},redoObjectCopy:()=>{throw Error('must not publish');}},native=extractFunction(html,'projectGroupLeases')+'\n'+slice(html,'async function undoEdit(){','\n\n    function reportUndo('),run=new Function(...Object.keys(c),native+';return '+(back?'undoEdit':'redoEdit')+';')(...Object.values(c));const before=plain({root:e.get(),status:frameSessionHistory(2)});try{await assert.rejects(run(),/retired/i);assert.deepEqual(plain({root:e.get(),status:frameSessionHistory(2)}),before);}finally{replayCore.editorSessionHistory(sess,8);}});
  await check('Object restoration preflights every affected owner before changing any current data',()=>{const nodes=[{nativeHash:A,authorData:envelope([rec(C,'one')])},{nativeHash:B,authorData:envelope([rec(D,'two')])}],e=env(envelope([]),nodes),target=[{hash:A,authoring:{version:1,tags:[],animation:[],authorData:envelope([])}},{hash:B,authoring:{version:1,tags:[],animation:[],authorData:{...envelope([]),retired:reserved}}}],current=nodes.map(n=>({hash:n.nativeHash,authoring:{authorData:n.authorData}})),before=plain({root:e.get(),nodes,target,current});assert.throws(()=>e.F.preflightObjects({authorData:envelope([]),objects:target},current),/retired/i);assert.deepEqual(plain({root:e.get(),nodes,target,current}),before);});
 });
 }
@@ -665,7 +660,7 @@ await suite('independent-history-probes',html,async check=>{
 const html=await readIndex();
 const lifecycleCore=await loadActualBrowserFrameWasmCore();
 function lifecycleEnvironment({initial=true,elementMode='object'}={}){
- const service=codecSource+'const FrameValue=createFrameHashCodec().values;'+keySource+slice(html,'const FrameAuthorData=(()=>{','const FrameDocumentation='),ai=extractFunction(html,'initializeFrameAI'),listener=slice(html,"FrameViewWindows.onWindow('frame-engine-scene',e=>{","FrameViewWindows.onWindow('frame-engine-selection'"),dispose=extractFunction(html,'disposeScene'),event=extractFunction(html,'canonicalMeshIndices')+'\n'+slice(html,'function nativeSceneEvent(','function nativeSceneStats(name){'),load=extractFunction(html,'loadHash'),fresh=extractFunction(html,'newFile'),startup=slice(html,'async function start(){','const zipCRC32='),fileTask=line(html,'frameNativeFileTask=(run,'),settleDocument=extractFunction(ai,'settleDocument'),call=extractFunction(ai,'call'),schemas=slice(ai,'const fail=(code,message)=>','const register=');
+ const service=codecSource+'const FrameValue=createFrameHashCodec().values;'+keySource+slice(html,'const FrameAuthorData=(()=>{','const FrameDocumentation='),ai=extractFunction(html,'initializeFrameAI'),listener=slice(html,"FrameViewWindows.onWindow('frame-engine-scene',e=>{","FrameViewWindows.onWindow('frame-engine-selection'"),dispose=extractFunction(html,'disposeScene'),event=extractFunction(html,'canonicalMeshIndices')+'\n'+slice(html,'function nativeSceneEvent(','function nativeSceneStats(name){'),load=extractFunction(html,'loadHash'),fresh=extractFunction(html,'newFile'),startup=slice(html,'async function start(){','async function decodeSTEP(file){'),fileTask=line(html,'frameNativeFileTask=(run,'),settleDocument=extractFunction(ai,'settleDocument'),call=extractFunction(ai,'call'),schemas=slice(ai,'const fail=(code,message)=>','const batchHasRef =');
  const code=`
  let mode='ok',strictSettle=false,settlements=0,ordinaryRuns=0,disposed=0,rendered=0,completedEvents=0,listenerErrors=[],allocation=0;
  let replicaAuthoringIndexCache=null,objectPickCycle=null,objectSelectionOccurrence=null;
@@ -676,12 +671,12 @@ function lifecycleEnvironment({initial=true,elementMode='object'}={}){
  const H='a'.repeat(32),record={id:'c'.repeat(32),revision:0,name:'inert',kind:'source',refs:[],payload:{language:'text',text:'same source'}},data={version:1,revision:0,records:[record]},globals=()=>({version:1,frame:0,total:120,materials:[],authorData:structuredClone(data)}),nativeOwner=()=>({hash:H,type:0,name:'Owner',flags:3,parent:null,tags:[],authoring:{version:1,tags:[],animation:[],authorData:structuredClone(data)}});
  const makeScene=()=>({meshes:[],records:new Map([['root',{id:'root',type:7,value:globals()}]]),specs:[nativeOwner()]});
  let scene=initial?makeScene():null,nodes=[],renderer={device:{queue:{onSubmittedWorkDone:async()=>{}}}},nativeIOBusy=false,undoBusy=false,frameUITransaction=0,numericSession=null,treeGesture=null,tail=Promise.resolve(),sequence=0,selected=new Set(),selectedTags=new Set(),selectedTag=null,focusId=null,anchorId=null,frameChannels=new Map(),frameChannelSelection=[],timelineFrame=0,timelineTotal=120,sceneFileName='',sceneFileHandle=null,appearanceSignature='',navigationSurfaces=new Map(),sceneFrameDirty=false,displayUnitIndex=2,rescaleUnitIndex=2,selectionScope='objects',objectSelection=[],componentPivot=null,selectionSignature='',lastImportReport=null,lastSavedFormat=null,selectedMesh=null,selectedMeshes=[],selectionBox=null,coordinateCache=null,measurementCache=null;
- const frameCurves={ranges:new Map(),timeSeen:new Map()},cameraNavigationRevisions=new Map(),FrameProjectFile={reset(){}},frameChangedMaterials=new Set(),frameShareBoundMaterials=()=>{},frameClearImportNotice=()=>{},frameImportNotice=()=>{},clearPatchPreview=()=>{},nativePlanningYield=()=>async()=>{},animationPending=new Map(),animationSamples=new Map(),replicaPlacements=new Map(),surfaceSamplers=new Map(),morphStates=new Map(),splineMaterialOrigins=new Map(),polygonTools={},heldPointers=new Set(),boxDrag=null,drag=null,api={ready:Promise.resolve(),transforming:false},FrameHash={K:{parameters:'root'},T:{text:7}},canvas={dataset:{ready:initial?'true':'loading'}},button={disabled:false},status={},units=['','','mm'],location={href:'https://example.test/frame/?empty=1',hash:''};
+ const frameCurves={ranges:new Map(),timeSeen:new Map()},cameraNavigationRevisions=new Map(),FrameProjectFile={reset(){}},frameChangedMaterials=new Set(),frameShareBoundMaterials=()=>{},frameClearImportNotice=()=>{},frameImportNotice=()=>{},clearPatchPreview=()=>{},nativePlanningYield=()=>async()=>{},animationPending=new Map(),animationSamples=new Map(),replicaPlacements=new Map(),surfaceSamplers=new Map(),morphStates=new Map(),splineMaterialOrigins=new Map(),polygonTools={},heldPointers=new Set(),boxDrag=null,drag=null,api={ready:Promise.resolve(),transforming:false},FrameHash={K:{parameters:'root'},T:{text:7}},canvas={dataset:{ready:initial?'true':'loading'}},status={},units=['','','mm'],location={href:'https://example.test/frame/?empty=1',hash:''};
  const controls=new Map(),control=id=>{if(!controls.has(id))controls.set(id,{classList:{remove(){}},_sync(){},remove(){}});return controls.get(id);},$=control,document={getElementById:control},handlers=new Map(),CustomEvent=class{constructor(type,options){this.type=type;this.detail=options.detail;}},window={addEventListener:(type,fn)=>handlers.set(type,fn),dispatchEvent:e=>{const fn=handlers.get(e.type);if(fn)try{fn(e);}catch(error){listenerErrors.push(error.message);}return true;},frameDocumentation:{reset(){if(mode==='docs-listener')throw Error('Docs listener failed');}}};
  const FrameViewWindows={onWindow:(...args)=>window.addEventListener(...args)},frameSetSceneFileName=name=>{sceneFileName=name;};
  const FrameMorph={closePose(){}},FramePluginRecords={collect(){}},definitions={},FramePlugins={hooks:()=>[],loadUsed:async()=>{},owner:()=>null,referenceField:()=>false},FrameGeometry={endOutline:async()=>{}},FrameSpline={flush:async()=>{}};
  const FrameDocumentation={normalize:x=>x},frameInstallMaterialState=()=>{},frameRestoreChannels=()=>{},frameUIMaterialSlots=()=>new Map(),frameUITags=x=>x||[],create=(type,parent,name)=>{const n={id:'n'+(nodes.length+1),type,parent,name,tags:[],params:{}};nodes.push(n);return n;},frameRestoreAuthoring=(n,a)=>{if(mode==='listener')throw Error('Owner installation failed');n.authorData=a?.authorData;},render=()=>{if(mode==='render-listener')throw Error('Render listener failed');rendered++;if(mode==='async-plugin')return new Promise(()=>{});};
- const publishTopology=()=>{},syncPoseWorld=()=>{},updateSplineVisibility=async()=>{},clearSplineDisplays=()=>{},releaseAppearance=value=>{if(value===scene)disposed++;if(mode==='dispose')throw Error('Disposal began then failed');},releaseGPU=()=>{},disposeMesh=()=>{},disposeSurfaceSampler=()=>{},clearBoxSelection=()=>{},clearPickGroups=()=>{},clearFeatureDraws=()=>{},endPolygonTool=()=>{},appearanceLibrary=()=>null,nativeObjects=()=>scene.specs||[],nativeSceneStats=()=>{},nativeIOStart=()=>{nativeIOBusy=true;return ()=>{};},nativeIOEnd=()=>{nativeIOBusy=false;button.disabled=false;},fileOperationError=error=>{canvas.dataset.operationError=error.message;},selectionQueue=Promise.resolve(),editSerial=Promise.resolve(),timelineWork=Promise.resolve(),clearEdits=async()=>{},getRenderer=async()=>{if(mode==='renderer')throw Error('Renderer unavailable before disposal');return renderer;},checkSession=()=>{},sceneFromMeshes=()=>{allocation++;if(mode==='allocation')throw Error('Allocation failed');return {meshes:[],records:new Map(),specs:[]};},installNativeRecords=objects=>{if(mode==='install'||mode==='abort-after')throw Object.assign(Error('Native installation failed after disposal'),{name:mode==='abort-after'?'AbortError':'Error'});scene.specs=structuredClone(objects);},uploadPolygonSets=()=>{if(mode==='polygons')throw Error('Polygon install failed');},resetView=()=>{},applyNativeCamera=()=>{},setVisibility=()=>{},draw=async()=>{},stop=()=>{},renderStop=()=>{},setTimelineLoop=()=>{},frameSyncEngineVisibility=()=>{},commit=fn=>fn(),json=plain,copy=structuredClone;
+ const publishTopology=()=>{},syncPoseWorld=()=>{},updateSplineVisibility=async()=>{},clearSplineDisplays=()=>{},releaseAppearance=value=>{if(value===scene)disposed++;if(mode==='dispose')throw Error('Disposal began then failed');},releaseGPU=()=>{},disposeMesh=()=>{},disposeSurfaceSampler=()=>{},clearBoxSelection=()=>{},clearPickGroups=()=>{},clearFeatureDraws=()=>{},endPolygonTool=()=>{},appearanceLibrary=()=>null,nativeObjects=()=>scene.specs||[],nativeSceneStats=()=>{},nativeIOStart=()=>{nativeIOBusy=true;return ()=>{};},nativeIOEnd=()=>{nativeIOBusy=false;},fileOperationError=error=>{canvas.dataset.operationError=error.message;},selectionQueue=Promise.resolve(),editSerial=Promise.resolve(),timelineWork=Promise.resolve(),clearEdits=async()=>{},getRenderer=async()=>{if(mode==='renderer')throw Error('Renderer unavailable before disposal');return renderer;},checkSession=()=>{},sceneFromMeshes=()=>{allocation++;if(mode==='allocation')throw Error('Allocation failed');return {meshes:[],records:new Map(),specs:[]};},installNativeRecords=objects=>{if(mode==='install'||mode==='abort-after')throw Object.assign(Error('Native installation failed after disposal'),{name:mode==='abort-after'?'AbortError':'Error'});scene.specs=structuredClone(objects);},uploadPolygonSets=()=>{if(mode==='polygons')throw Error('Polygon install failed');},resetView=()=>{},applyNativeCamera=()=>{},setVisibility=()=>{},draw=async()=>{},stop=()=>{},renderStop=()=>{},setTimelineLoop=()=>{},frameSyncEngineVisibility=()=>{},commit=fn=>fn(),json=plain,copy=structuredClone;
  const nativeDecodePlan=async()=>{if(mode==='preflight'||mode==='abort-before')throw Object.assign(Error('Preflight stopped'),{name:mode==='abort-before'?'AbortError':'Error'});if(mode==='await-preflight')await waitGate;return {objects:[nativeOwner()],records:new Map([['root',{id:'root',type:7,value:globals()}]]),appearance:{ids:new Set()},meshes:0};};
  let waitGate=Promise.resolve(),releaseGate=()=>{};const gate=()=>{waitGate=new Promise(resolve=>releaseGate=resolve);};
  ${service}
@@ -806,7 +801,7 @@ await check('File prepare remains before Doc seal and native publication',async(
  await c.frameNativeFileTask(async()=>c.events.push('save'),{prepare:async()=>c.events.push('prepare')});assert.deepEqual(c.events,['settle','prepare','seal','save','settle']);
 });
 await check('Batch seals Doc once and runs nested commands before the next FIFO reader',async()=>{
- const c=env();c.register('api.batch',async a=>{for(const command of a.commands)await c.call(command.name,command.args,null,null,true);});
+ const c=env();c.register('api.batch',async a=>{for(const command of a.commands)await c.tools.get(command.name).run(command.args);});
  c.popup({seal:async({mode})=>{assert.equal(mode,'save');c.events.push('seal');await c.call('docs.update',{version:'d:0',text:'Doc'},()=>{});return {verify(){},release(){c.events.push('release');}};}});
  const batch=c.call('api.batch',{commands:[{name:'fields.write',args:fieldArgs},{name:'fields.write',args:fieldArgs}]}),read=c.call('authorData.get',{owner:'scene'});await Promise.all([batch,read]);
  assert.equal(c.events.filter(x=>x==='seal').length,1);assert.equal(c.events.filter(x=>x==='field-write').length,2);assert.ok(c.events.indexOf('doc-write')<c.events.indexOf('field-write'));assert.ok(c.events.lastIndexOf('field-write')<c.events.indexOf('data-read'));assert.ok(c.events.indexOf('release')<c.events.indexOf('data-read'));
@@ -870,13 +865,9 @@ await check('Actual shared registry exposes readBatch as data-only, validates de
  const copy=structuredClone,scene={},api={ready:Promise.resolve(),transforming:false},heldPointers=new Set(),boxDrag=null,drag=null,json=v=>JSON.parse(JSON.stringify(v)),window={dispatchEvent(){}},CustomEvent=class{},docs={get:()=>({version:'fixture:0'})};
  const settle=()=>{onSettle();throw Error('Reads must not settle');};
  ${aiFragment('let documentationWindow=null;', 'async function settleDocument')}
- ${aiFragment('const fail=(code,message)=>')}
- ${aiFragment('function validatePlugin(s,v,path=', 'const register=')}
- ${aiFragment('const register=')}
- ${aiFragment("register('authorData.get'", "register('app.describe'")}
- ${extractFunction(aiSource,'call')}
+ ${commandSessionSource(html)}
  return {call,tools,busy:v=>nativeIOBusy=v};`;
- const r=new Function('FrameAuthorData','FrameFields','onSettle','FrameWasmCore',body)(e.FrameAuthorData,e.FrameFields,()=>settlements++,await loadActualBrowserFrameWasmCore());
+ const r=new Function('FrameAuthorData','FrameFields','onSettle','FrameWasmCore','FrameValue','nodes',body)(e.FrameAuthorData,e.FrameFields,()=>settlements++,await loadActualBrowserFrameWasmCore(),nativeCodec.values,e.nodes);
  for(const name of ['fields.list','fields.read','fields.readBatch']){assert.equal(r.tools.get(name).dataOnly,true);assert.equal(r.tools.get(name).authoringData,true);}
  const before=JSON.stringify(e.nodes);await r.call('fields.list',{owner:A});await r.call('fields.read',{owner:A,field:'param:size x'});const batch=await r.call('fields.readBatch',{reads:[{owner:A,field:'param:size x'}],epoch:e.FrameAuthorData.epoch});assert.equal(batch.items[0].value,12);
  let getter=0;const args={get reads(){getter++;return [];}};await assert.rejects(r.call('fields.readBatch',args));assert.equal(getter,0);
@@ -1027,7 +1018,12 @@ check('native global reconstruction retains docs but new empty records cannot in
   host.installNativeRecords([]);
   assert.equal(host.scene.records.has(K.parameters),false);
 });
-check('strict core operations use existing command registration, not plugin API',()=>{for(const name of ['get','create','update','delete','replace','search','inspect'])assert.equal(countCode(html,`register('docs.${name}'`),1);assert.ok(hasCode(html,'frameDocumentation?.reset()'));assert.ok(hasCode(html,'nativePut(scene.records,FrameHash.K.parameters'));});
+check('all documentation commands belong to the shared registry',()=>{
+  const catalogue=Function(extractStatement(extractFunction(html,'initializeFrameAI'),'const commandCatalog=')+';return commandCatalog;')();
+  const docs=Object.keys(catalogue).filter(key=>key.startsWith('docs.'));
+  assert.deepEqual(docs.sort(),['docs.create','docs.delete','docs.get','docs.inspect','docs.replace','docs.search','docs.update']);
+  assert.equal(new Set(docs.map(key=>catalogue[key][0])).size,docs.length);
+  assert.ok(hasCode(html,'frameDocumentation?.reset()'));assert.ok(hasCode(html,'nativePut(scene.records,FrameHash.K.parameters'));});
 check('merge preserves current text and remaps only incoming exact object references',()=>{const target='c'.repeat(32),map=new Map([[hash,target]]),current='Keep\nObject: '+hash,incoming='Incoming\r\nObject: '+hash.toUpperCase()+'\r\nObject: '+'b'.repeat(32)+'\nObject: bad hash';const merged=factory.merge(current,incoming,map);assert.ok(merged.startsWith(current+'\n\n--- Imported scene documentation ---\n'));assert.ok(merged.includes('Object: '+target+'\r\n'));assert.ok(merged.includes('Object: '+'b'.repeat(32)));assert.ok(merged.endsWith('Object: bad hash'));assert.equal(factory.merge(current,' \n\t',map),current);assert.equal(factory.merge('',incoming,map),merged.split('--- Imported scene documentation ---\n')[1]);assert.ok(factory.merge('a'.repeat(1048576),'incoming',map).endsWith('incoming'));docs.update({text:merged,version:docs.get().version});assert.equal(docs.inspect().references.at(-1).status,'invalid');});
 check('native imported metadata normalizes whitespace and preserves other author fields',()=>{const code=extractStatement(html,'if(g.documentation!==undefined){const text=FrameDocumentation.normalize');const run=new Function('g','records','K','FrameDocumentation',code);for(const value of [' \t\r\n',' actual text ']){const g={version:1,frame:5,total:120,materials:[],documentation:value},records=new Map([['p',{type:8,value:{}}]]);run(g,records,{parameters:'p'},factory);const result=records.get('p').value;assert.equal(result.documentation,value.trim()?value:undefined);assert.equal(result.frame,5);assert.equal(records.get('p').type,8);}});
 check('merge stages document after successful geometry flush and never copies clipboard root docs',()=>{const mergeSrc=extractFunction(html,'mergeFile');assert.ok(hasCode(mergeSrc,'if(!options.clipboard)'));const m1=findCode(mergeSrc,'FrameDocumentation.merge'),m2=findCode(mergeSrc,'await uploadAndCompute'),m3=findCode(mergeSrc,'await FrameSpline.flush()'),m4=findCode(mergeSrc,'importText(mergedDocumentation)');assert.ok(m1&&m2&&m1.start<m2.start);assert.ok(m3&&m4&&m3.start<m4.start);assert.ok(hasCode(mergeSrc,'authorMapping=new Map(plan.objects.map'));assert.ok(hasCode(mergeSrc,'FrameDocumentation.merge(checkedText,importedDocumentation,authorMapping)'));});
@@ -1062,7 +1058,13 @@ await test('Other native schemas remain read-only instead of claiming universal 
 await test('Duplicate targets and malformed/empty batches reject before mutation',()=>{const e=env();assert.throws(()=>e.write([[A,'param:size x',120],[A,'param:size x',130]]));assert.throws(()=>e.FrameFields.write([]));assert.throws(()=>e.FrameFields.write(Array(129).fill({})));assert.equal(e.commits,0);});
 await test('128 writes across 100k owners build one index and finish within 1000 ms',()=>{const e=env();e.nodes.splice(0,e.nodes.length);for(let i=0;i<100000;i++)e.nodes.push({id:'large'+i,nativeHash:(i+1).toString(16).padStart(32,'0'),type:'cube',name:'Cube',visible:true,params:{'size x':100,'size y':100,'size z':100}});let visits=0;const iterator=e.nodes[Symbol.iterator];e.nodes[Symbol.iterator]=function*(){for(const n of iterator.call(this)){visits++;yield n;}};const epoch=e.FrameAuthorData.epoch,writes=e.nodes.slice(-128).map(n=>({owner:n.nativeHash,field:'param:size x',value:120,epoch,revision:0})),start=performance.now(),result=e.FrameFields.write(writes),elapsed=performance.now()-start;timings.push({operation:'fields.write',owners:100000,writes:128,ms:elapsed,budgetMs:1000});assert.equal(visits,100000);assert.ok(elapsed<1000,'Completed batch '+elapsed+' ms');assert.equal(result.length,128);assert.ok(result.every(f=>f.value===120&&f.revision===1));assert.equal(e.commits,1);},3000);
 await test('Shared manifest validation rejects malformed declaration without invoking plugin code',()=>{const e=env(),fields={x:1,mode:['a','b']};for(const option of [{x:{minimum:NaN}},{x:{minimum:2,maximum:1}},{missing:{unit:'m'}},{mode:{minimum:1}},{x:{access:'write'}},{x:{unknown:1}}])assert.throws(()=>e.FrameParameters.validateOptions(fields,option));e.FrameParameters.validateOptions(fields,{x:{unit:'m',minimum:0,integer:true,access:'read-write'}});});
-await test('Core parameter patch and generic API validation both use the common validator',()=>{assert.ok(hasCode(fragment('function parameterPatch('),'FrameParameters.validate(n.type,changes,n)'));assert.ok(hasCode(fragment('function parameters(',"register('scene.catalogue'"),'FrameParameters.validate(type,params,owner)'));assert.ok(hasCode(extractEntry(html,'update:(hash,params)=>'),'parameterPatch(n,params)'));});
+await test('Plugin fields use the shared field validator and built-in commands consume core plans',()=>{
+ assert.ok(hasCode(fragment('function parameterPatch('),'FrameParameters.validate(n.type,changes,n)'));
+ assert.ok(hasCode(extractEntry(html,'update:(hash,params)=>'),'parameterPatch(n,params)'));
+ const plan=sceneCommandPlan(globalThis.frameWasm);
+ assert.equal(plan.create({type:'cube',params:{'size x':17}}).params['size x'],17);
+ assert.throws(()=>plan.create({type:'cube',params:{'size x':-1}}),{code:'INVALID_ARGUMENT'});
+});
 await test('Atomic operation and Attributes consume one manifest declaration, not duplicate limits',async()=>{const source=await readFile(new URL('../plugins/atomic/plugin.js',import.meta.url),'utf8');assert.ok(source.includes("context.parameters.schema('atomic')"));assert.ok(!source.includes("{Temperature:{...number,minimum:-273.15}"));const e=env(),a=e.FrameParameters.attributes('atomic');assert.equal(a.ranges.Temperature.min,-273.15);assert.equal(a.units.Damping,'ps^-1');assert.deepEqual(e.FrameParameters.attributes('cube').units,{});});
 const report={pass:checks.every(c=>c.pass),checks,timings,indexSHA256:createHash('sha256').update(html).digest('hex'),scope:'Executed shipped core parameter policy/field writer with native transaction fixtures; not a browser/GPU claim.'};await mkdir(new URL('./results/',import.meta.url),{recursive:true});await writeFile(new URL('./results/scene-field-writes.json',import.meta.url),JSON.stringify(report,null,2)+'\n');console.log(JSON.stringify(report,null,2));if(!report.pass)process.exitCode=1;
     return finalizeCapturedScript("sceneFieldWrites", _logs, _exitCode);
@@ -1246,7 +1248,10 @@ await test('temporary document readiness fences commands without killing unchang
   h.document.ready=false;h.runtime.reconcile({reason:'undo-busy'});release();await completed(h.runtime,receipt);equal(h.runtime.status(p).state,'running');await rejects(()=>h.runtime.invokeDirect({...p,method:'write'}),'NOT_READY');h.document.ready=true;h.runtime.reconcile({reason:'undo-completed'});equal(h.runtime.status(p).generation,generation);await h.runtime.invokeDirect({...p,method:'write'});equal(h.calls.length,1);h.runtime.dispose();delete globalThis.__readyGate;
 });
 await test('disabled dependencies suspend and resume, explicit stop stays stopped',async()=>{
-  for(const context of ['main','worker:availability']){const p=plan('availability','export const value=()=>1;',{context}),h=harness([p]);await completed(h.runtime,h.runtime.start(p));h.set({...p,availability:'disabled'});h.runtime.reconcile();await delay(30);equal(h.runtime.status(p).state,'stopped');h.set(p);await completed(h.runtime,h.runtime.reconcile().jobs[0]);equal(h.runtime.status(p).state,'running');await completed(h.runtime,h.runtime.stop(p));h.set({...p,availability:'disabled'});h.runtime.reconcile();h.set(p);h.runtime.reconcile();equal(h.runtime.status(p).state,'stopped');h.runtime.dispose();}
+  for(const context of ['main','worker:availability']){const p=plan('availability','export const value=()=>1;',{context}),h=harness([p]);await completed(h.runtime,h.runtime.start(p));h.set({...p,availability:'disabled'});h.runtime.reconcile();
+    const start=elapsed();
+    while(h.runtime.status(p).state==='stopping' && elapsed()-start<3000)await delay(2);
+    equal(h.runtime.status(p).state,'stopped');h.set(p);await completed(h.runtime,h.runtime.reconcile().jobs[0]);equal(h.runtime.status(p).state,'running');await completed(h.runtime,h.runtime.stop(p));h.set({...p,availability:'disabled'});h.runtime.reconcile();h.set(p);h.runtime.reconcile();equal(h.runtime.status(p).state,'stopped');h.runtime.dispose();}
 });
 await test('ordinary native hooks have no artificial execution quota and remain counted after stop',async()=>{
   let release;globalThis.__workGate=new Promise(resolve=>release=resolve);const p=plan('work-limit','export const pending=()=>globalThis.__workGate;'),h=harness([p]);await completed(h.runtime,h.runtime.start(p));const pending=[];
@@ -1299,9 +1304,10 @@ export async function sceneProgramPlansChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
     const html=fs.readFileSync(new URL('../index.html',import.meta.url),'utf8');
+const core=await loadActualBrowserFrameWasmCore();
 const code=extractFunction(html,'createSceneProgramPlans'),create=new Function('crypto',keySource+'\n'+code+';return createSceneProgramPlans;')(webcrypto),A='a'.repeat(32),B='b'.repeat(32),S='1'.repeat(32),D='2'.repeat(32),I='3'.repeat(32),K='4'.repeat(32),checks=[];
 const src=(text='export function activate(ctx){return {read:()=>ctx.owner}}')=>({id:S,revision:0,name:'Source',kind:'source',refs:[],payload:{language:'javascript',text}}),descriptor=(patch={})=>({id:D,revision:0,name:'Example',kind:'opaque',refs:[{kind:'record',owner:'scene',id:S},{kind:'field',owner:A,field:'param:size x'}],payload:{format:'frame.scene-control',version:1,data:{source:0,context:'main',start:'manual',bindings:{size:1},...patch}}});
-let root={records:[src()]},nodes=new Map([[A,[{nativeHash:A,enabled:true,visible:true,authorData:{records:[descriptor()]}}]]]),doc={token:'doc-a',ready:true};const p=create({getDocument:()=>doc,owners:()=>nodes,root:()=>root}),get=()=>p.get({owner:A,id:D}),check=(name,run)=>{run();checks.push({name,pass:true});};
+let root={records:[src()]},nodes=new Map([[A,[{nativeHash:A,enabled:true,visible:true,authorData:{records:[descriptor()]}}]]]),doc={token:'doc-a',ready:true};const p=create({getDocument:()=>doc,owners:()=>nodes,root:()=>root,descriptorError:r=>core.sceneControl(3,r.payload.data).error}),get=()=>p.get({owner:A,id:D}),check=(name,run)=>{run();checks.push({name,pass:true});};
 check('Actual typed descriptor resolves source and field address',()=>{const q=get();assert.equal(q.availability,'available');assert.equal(q.source.text,root.records[0].payload.text);assert.equal(q.bindings.size.owner,A);assert.equal(q.bindings.size.field,'param:size x');});
 check('Direct object bindings preserve inert typed addresses alongside field bindings',()=>{const d=nodes.get(A)[0].authorData.records[0];d.refs.push({kind:'object',owner:A});d.payload.data.bindings.body=2;p.invalidate();assert.equal(get().availability,'available');assert.deepEqual(get().bindings.body,{kind:'object',owner:A});assert.equal(get().bindings.size.field,'param:size x');});
 check('Missing and unresolved object targets remain explicit inert addresses',()=>{const ref=nodes.get(A)[0].authorData.records[0].refs[2];ref.owner=B;p.invalidate();assert.equal(get().availability,'available');assert.deepEqual(get().bindings.body,{kind:'object',owner:B});ref.unresolved=true;p.invalidate();assert.equal(get().availability,'available');assert.deepEqual(get().bindings.body,{kind:'object',owner:B,unresolved:true});delete ref.unresolved;});
@@ -1309,6 +1315,13 @@ check('Object target changes invalidate activation signatures; unsupported bindi
 check('Unrelated parameter/visibility changes keep execution signature',()=>{const sig=get().signature;nodes.get(A)[0].visible=false;nodes.get(A)[0].params={x:30};p.invalidate();assert.equal(get().signature,sig);assert.equal(get().availability,'available');});
 check('Disable is independent of visibility',()=>{nodes.get(A)[0].enabled=false;p.invalidate();assert.equal(get().availability,'disabled');nodes.get(A)[0].enabled=true;p.invalidate();assert.equal(get().availability,'available');});
 check('Revision rewind with different source text cannot reuse execution signature',()=>{const sig=get().signature;root.records[0].payload.text='export const changed=true;';p.invalidate();assert.notEqual(get().signature,sig);});
+check('Typed descriptor rejects invalid context, imports and bindings',()=>{
+  const d=nodes.get(A)[0].authorData.records[0],base=d.payload.data;
+  for (const extra of [{context:'worker:'},{imports:{constructor:0}},{bindings:{name:-1}},{source:2.5},{params:[]}]){
+    d.payload.data={...base,...extra};p.invalidate();assert.equal(get().availability,'unavailable');assert.equal(get().error.code,'INVALID_DESCRIPTOR');
+  }
+  d.payload.data=base;p.invalidate();assert.equal(get().availability,'available');
+});
 check('Malformed descriptor does not invalidate independent source data',()=>{const d=nodes.get(A)[0].authorData.records[0];d.payload.data.unexpected=true;p.invalidate();assert.equal(get().availability,'unavailable');assert.equal(get().error.code,'INVALID_DESCRIPTOR');delete d.payload.data.unexpected;p.invalidate();});
 check('Long binding names and Worker names retain the original address',()=>{
   const d=nodes.get(A)[0].authorData.records[0].payload.data,key='part-'.repeat(200);

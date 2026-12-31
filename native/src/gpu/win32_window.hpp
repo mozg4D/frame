@@ -23,6 +23,8 @@ struct WindowInputState {
     bool rightDown          = false;
     bool middleDown         = false;
     bool leftJustPressed    = false;
+    bool leftDoubleJustPressed = false; // Second press arms the UI. Only its release can activate it.
+    bool leftDoubleDown     = false;
     bool leftJustReleased   = false;
     bool leftClicked        = false; // True on completed non-drag release
     bool leftDoubleClicked  = false;
@@ -58,11 +60,48 @@ struct WindowInputState {
     f32  dropPosX           = 0.0f;  // Drop client X in physical pixels
     f32  dropPosY           = 0.0f;  // Drop client Y in physical pixels
 
+    void pressLeft(f32 x, f32 y, bool second = false) {
+        if (!rightDown && !middleDown) {
+            dragged = false;
+            mouseDeltaX = mouseDeltaY = 0.0f;
+        }
+        leftDown = mouseInside = true;
+        leftJustPressed = !second;
+        leftDoubleJustPressed = leftDoubleDown = second;
+        pressStartX = mouseX = x;
+        pressStartY = mouseY = y;
+    }
+
+    void trackPressDistance(f32 x, f32 y) {
+        const f32 dx = x - pressStartX, dy = y - pressStartY;
+        dragged |= dx * dx + dy * dy > (touchActive ? 36.0f : 16.0f);
+    }
+
+    void releaseLeft(f32 x, f32 y, bool inside, bool chorded) {
+        if (!leftDown) return;
+        trackPressDistance(x, y);
+        mouseX = x;
+        mouseY = y;
+        mouseInside = inside;
+        leftJustReleased = true;
+        if (inside && !dragged && !chorded) {
+            leftDoubleClicked = leftDoubleDown;
+            leftClicked = !leftDoubleDown;
+        }
+        leftDown = leftDoubleDown = touchActive = false;
+    }
+
+    void cancelLeft() {
+        leftDown = leftDoubleDown = leftJustPressed = leftDoubleJustPressed = false;
+        leftClicked = leftDoubleClicked = leftJustReleased = false;
+    }
+
     void beginFrame() {
         mouseDeltaX        = 0.0f;
         mouseDeltaY        = 0.0f;
         wheelDelta         = 0.0f;
         leftJustPressed    = false;
+        leftDoubleJustPressed = false;
         leftJustReleased   = false;
         leftClicked        = false;
         leftDoubleClicked  = false;

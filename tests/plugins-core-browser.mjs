@@ -47,11 +47,9 @@ export {pluginLayoutChecks, pluginInfrastructureChecks};
 // Plugin loading
 export async function pluginLoadingChecks(browser){
  const checks=[],timings=[],sessions=[],errors=[],server=await serve();
- const allIconRows=JSON.parse(await readFile(new URL('../plugins/icons.json',import.meta.url),'utf8'));
- const allIconPaths=new Set(['/plugins/icons.json',...allIconRows.map(row=>'/plugins/'+row.icon)]);
- const iconRows=allIconRows.filter(row=>row.id==='atomic');
+ const iconRows=JSON.parse(await readFile(new URL('../plugins/icons.json',import.meta.url),'utf8'));
  const iconPaths=new Set(['/plugins/icons.json',...iconRows.map(row=>'/plugins/'+row.icon)]);
- const nonIcons=paths=>paths.filter(path=>!allIconPaths.has(path));
+ const nonIcons=paths=>paths.filter(path=>!iconPaths.has(path));
  const iconsReady=page=>page.waitForFunction(count=>document.querySelectorAll('#pluginsGrid button').length===count&&[...document.querySelectorAll('#pluginsGrid img')].every(i=>i.complete&&i.naturalWidth===32),iconRows.length);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));};
  const fresh=async()=>{const context=await browser.newContext({viewport:{width:1280,height:900}}),requests=[],workerRequests=[],page=await context.newPage();sessions.push(context);context.on('request',r=>{if(new URL(r.url()).pathname.startsWith('/plugins/'))(r.serviceWorker()?workerRequests:requests).push(new URL(r.url()).pathname);});page.on('pageerror',e=>errors.push(e.message));const start=performance.now();await page.goto(server.url+'/index.html');await ready(page);await page.evaluate(async()=>{await navigator.serviceWorker.ready;await new Promise(resolve=>{if(navigator.serviceWorker.controller)resolve();else navigator.serviceWorker.addEventListener('controllerchange',resolve,{once:true});});});await iconsReady(page);timings.push({name:'Empty hardware startup and offline-shell install',ms:performance.now()-start,budget:10000});return {context,page,requests,workerRequests};};
@@ -68,7 +66,7 @@ export async function pluginLoadingChecks(browser){
   check('Plugins tab does not execute unused plugin modules',!requests.some(p=>p.endsWith('.js')||p.endsWith('.mjs')),requests);
   await seed.page.locator('#tabObjects').click();await seed.page.locator('#tabPlugins').click();await iconsReady(seed.page);check('Repeated tab opening reuses discovery and icons',seed.requests.length===requests.length,seed.requests);
   await seed.page.locator('#tabAttributes').click();await call(seed.page,'plugins.list');await call(seed.page,'tag.list');check('Repeated metadata queries preserve the current Attributes panel',await seed.page.locator('#tabAttributes').getAttribute('aria-selected')==='true');
-  check('Explicit metadata queries discover manifests once without executing modules',seed.requests.filter(p=>p.endsWith('/plugin.json')).length===allIconRows.length&&seed.requests.filter(p=>p==='/plugins/index.json').length===1&&!seed.requests.some(p=>/\.m?js$/.test(p)),seed.requests);
+  check('Explicit metadata queries discover manifests once without executing modules',seed.requests.filter(p=>p.endsWith('/plugin.json')).length===iconRows.length&&seed.requests.filter(p=>p==='/plugins/index.json').length===1&&!seed.requests.some(p=>/\.m?js$/.test(p)),seed.requests);
   let tagged;if(pluginEnabled('mill')){  const cnc=await call(seed.page,'plugins.create',{plugin:'mill'}),cube=(await call(seed.page,'scene.inspect')).objects.find(n=>n.type==='cube');await call(seed.page,'tag.set',{ids:[cube.hash],kind:'stock',enabled:true});await call(seed.page,'scene.delete',{ids:[cnc.hash]});tagged=await call(seed.page,'scene.export',{includeData:true});await call(seed.page,'tag.set',{ids:[cube.hash],kind:'stock',enabled:false});}
   await call(seed.page,'plugins.create',{plugin:'atomic'});const rf=await call(seed.page,'scene.export',{includeData:true});
   const used=await fresh();check('A second independent cold startup also stays metadata/runtime-free',nonIcons(used.requests).length===0,used.requests);const usedStart=performance.now();await open(used.page,'rf.hash',rf.base64);timings.push({name:'Cold HASH open with one used plugin',ms:performance.now()-usedStart,budget:5000});

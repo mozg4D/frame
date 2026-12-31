@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {extractBetween} from './source-extract.mjs';
+import {extractFunction} from './source-extract.mjs';
+import {createActualBrowserFrameWasmBridge} from '../native/wasm/frame_wasm_loader.mjs';
+export {createActualBrowserFrameWasmBridge};
 
 let cachedCorePromise = null;
 
@@ -8,21 +10,51 @@ export function loadActualBrowserFrameWasmCore() {
     return cachedCorePromise ??= createActualBrowserFrameWasmBridge().then(({core}) => core);
 }
 
+// Keep unrelated document fixtures in separate instances of one compiled binary.
+export async function freshBrowserCore() {
+    const module = (await loadActualBrowserFrameWasmCore()).compiledModule();
+    return instantiateBrowserFrameWasmCore(undefined, module);
+}
+
 // Instantiate an explicit HTML + WASM pair without replacing the cached editor.
 export async function instantiateBrowserFrameWasmCore(html, bytes) {
     return (await createActualBrowserFrameWasmBridge(WebAssembly, html, bytes)).core;
 }
 
-// A fresh runtime permits isolated allocator faults on the shipping adapters.
-export async function createActualBrowserFrameWasmBridge(runtime = WebAssembly, html, bytes) {
-    html ??= await readFile(new URL('../index.html', import.meta.url), 'utf8');
-    bytes ??= await readFile(new URL('../wasm/frame-core.wasm', import.meta.url));
-    const entry = 'const {FrameWasmCore,measureClearance}=(()=>{';
-    const src = extractBetween(html, html.includes(entry) ? entry : 'const FrameWasmCore=(()=>{', '// A directional solid field');
-    const start = new Function('WebAssembly','globalThis','FrameHash',src + '\nreturn {core:FrameWasmCore,measureClearance:typeof measureClearance === "function" ? measureClearance : undefined};');
-    const codec = extractBetween(html, 'function createFrameHashCodec(){', 'const FrameHash=createFrameHashCodec();');
-    const frameHash = new Function(codec + '\nreturn createFrameHashCodec();')();
-    const bridge = start(runtime, {frameStartupModule:runtime.compile(bytes)}, frameHash);
-    assert.equal(await bridge.core.ready, true, 'Actual FrameWasmCore failed to initialize');
-    return bridge;
+
+// Exercise URI resolution, single-use preparation and image transfer through
+// the shipped worker. The fixture supplies the file bytes requested by URI.
+let fileWorker;
+export async function decodeWorkerGltf(core, bytes, resources, options) {
+    fileWorker ??= readFile(new URL('../index.html', import.meta.url), 'utf8')
+        .then(html => extractFunction(html, 'parseFileWorker'));
+    const self = {};
+    let result;
+    const send = data => {
+        if (!data.uris) { result = data; return; }
+        const entries = data.uris.map(uri => resources?.find(r => r.uri === uri) ?? {uri, missing:true});
+        self.onmessage({data:core.packGlte(entries).buffer});
+    };
+    const run = Function('self', 'postMessage', core.workerRuntimeSource('mesh') + ';return (' + await fileWorker + ');')(self, send);
+    await run({data:{module:core.compiledModule(),kind:'gltf',buffer:new Uint8Array(bytes).buffer,extra:options}});
+    if (result.error) throw Error(result.error);
+    return core.unpackGlto(result.rawBytes, result);
+}
+
+export function validatedBooleanVolume(mesh, {empty = false} = {}) {
+  assert.equal(mesh.positions.length % 3, 0);
+  assert.equal(mesh.indices.length % 3, 0);
+  assert(mesh.positions.every(Number.isFinite), 'All output coordinates are finite');
+  assert(mesh.indices.every(i => i < mesh.positions.length / 3), 'Every index addresses an output vertex');
+  if (!empty) assert(mesh.indices.length > 0, 'Expected a nonempty surface');
+  // Independent oriented-tetrahedra volume.
+  let volume6 = 0;
+  for (let t = 0; t < mesh.indices.length; t += 3) {
+    const [ia, ib, ic] = Array.from(mesh.indices.slice(t, t + 3), i => i * 3);
+    const p = mesh.positions;
+    volume6 += p[ia] * (p[ib+1]*p[ic+2] - p[ib+2]*p[ic+1])
+      + p[ia+1] * (p[ib+2]*p[ic] - p[ib]*p[ic+2])
+      + p[ia+2] * (p[ib]*p[ic+1] - p[ib+1]*p[ic]);
+  }
+  return volume6 / 6;
 }

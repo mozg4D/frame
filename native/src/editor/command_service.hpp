@@ -10,11 +10,6 @@
 
 namespace frame::editor {
 
-// Stored document mode, HASH ordinal and renderer pass are distinct domains.
-uint8_t shadingHashIndex(uint8_t saved);
-uint8_t shadingSavedCode(uint8_t ordinal);
-std::string_view shadingName(uint8_t saved);
-
 // Undo consumes a transaction from its end. Recovery exchanges only the
 // prefix that actually ran and visits it in the opposite direction.
 struct ReplayOrder {
@@ -198,7 +193,8 @@ namespace command {
 enum Flag : uint32_t {
     Write = 0, ReadOnly = 1, Atomic = 2, Coordination = 4, DataOnly = 8, Authoring = 16,
     IOStatus = 32, ReplaceDocument = 64, SaveDocument = 128, MergeDocument = 256,
-    CloseView = 512, DetachedReply = 1024, ResetDocument = 2048, NativeFields = 4096, CommitReceipt = 8192
+    CloseView = 512, DetachedReply = 1024, ResetDocument = 2048, CommitReceipt = 8192,
+    NoEntities = 16384, NeedsView = 32768, NeedsTimeline = 65536, PublishesScene = 131072
 };
 }
 namespace argument { struct Rule; }
@@ -229,7 +225,8 @@ inline const CommandSpec* commandSpec(std::string_view name) {
 // implementations supply the waits. Only the core chooses the applicable set.
 enum class Admission : uint32_t {
     Accepted = 1, DuringGesture = 2, IoStatus = 4, Replace = 8, Save = 16,
-    Reset = 32, WaitDocument = 64, Detached = 128, Closing = 256, Batch = 512, ReportsCommit = 1024
+    Reset = 32, WaitDocument = 64, Detached = 128, Closing = 256, Batch = 512, ReportsCommit = 1024,
+    Entities = 2048, View = 4096, Timeline = 8192
 };
 uint32_t commandAdmission(const CommandSpec& entry, bool closingView, bool replacesInBatch);
 

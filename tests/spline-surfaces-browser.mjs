@@ -92,7 +92,7 @@ async function splineTopologyEditChecks(){
     assert.equal(K.buildSplineSurface.resolve(data).fills.length,1);
   });
   check('Every directed cube weld retains exactly the surviving face boundaries and a closed oriented mesh',()=>{
-    const cube=K.primitive('cube',{'size x':30,'size y':55,'size z':80}),ids=Object.keys(cube.vertices);
+    const cube=frameWasm.splinePrimitive('cube',{'size x':30,'size y':55,'size z':80},true).data,ids=Object.keys(cube.vertices);
     const corners=(data,f)=>f.loops[0].map(ref=>data.segments[ref.edge][ref.reversed?'b':'a']);
     const faces=K.buildSplineSurface.resolve(cube).fills.map(f=>corners(cube,f));
     for(const target of ids)for(const source of ids){
@@ -108,7 +108,7 @@ async function splineTopologyEditChecks(){
     }
   });
   check('A pinched component can coexist with an open sheet, and marked rims stay open',()=>{
-    const cube=K.primitive('cube',{'size x':30,'size y':55,'size z':80}),ids=Object.keys(cube.vertices);
+    const cube=frameWasm.splinePrimitive('cube',{'size x':30,'size y':55,'size z':80},true).data,ids=Object.keys(cube.vertices);
     K.weldSplineVertices(cube,ids[0],ids[7]);
     const isolated=K.buildSplineSurface.resolve(cube);
     assert.equal(isolated.diagnostics.pinchedVertices,1);assert.equal(isolated.diagnostics.vertexManifold,false);
@@ -121,7 +121,7 @@ async function splineTopologyEditChecks(){
     assert.equal(open.diagnostics.pinchedVertices,0);assert.equal(open.fills.filter(f=>f.sides===3).length,6);
   });
   check('Previously welded cages resolve coincident spans without modifying their authored records',()=>{
-    const cube=K.primitive('cube',{'size x':30,'size y':55,'size z':80}),ids=Object.keys(cube.vertices);
+    const cube=frameWasm.splinePrimitive('cube',{'size x':30,'size y':55,'size z':80},true).data,ids=Object.keys(cube.vertices);
     const data=cageWithOverlappingSpans(cube,ids[0],ids[3]),original=structuredClone(data);
     const result=K.buildSplineSurface(data);
     assert.equal(result.cells.length,5);assert.equal(result.report.topologyDiagnostics.coincidentSpans,2);
@@ -524,7 +524,7 @@ export async function extrudeCapsBrowserChecks(page){
  };
  try{
   await call('scene.new');await call('view.set',{single:true,index:2,mode:'object',shading:'solid-isoparms'});
-  const profile=await call('scene.create',{type:'spline'}),data=await page.evaluate(()=>FrameSpline.K().primitive('square',{'side 1':40,'side 2':30}));
+  const profile=await call('scene.create',{type:'spline'}),data=await page.evaluate(()=>frameWasm.splinePrimitive('square',{'side 1':40,'side 2':30},true).data);
   await call('spline.replace',{id:profile.hash,data});
   const owner=await call('scene.create',{type:'extrude',inputs:[profile.hash],params:{offset:20}});
   check('New Extrude enables both caps',owner.params['start cap']===true&&owner.params['end cap']===true,owner.params);
@@ -555,7 +555,7 @@ export async function extrudeCapsBrowserChecks(page){
    await call('edit.history',{action:'undo'});
   }
   // A profile with a hole must retain the hole walls with either cap open.
-  const hole=await page.evaluate(()=>{const K=FrameSpline.K(),outer=K.primitive('square',{'side 1':40,'side 2':30}),inner=K.primitive('square',{'side 1':10,'side 2':10});for(const p of Object.values(inner.vertices)){p[0]+=10;p[1]+=10;}return K.merge([outer,inner]);});
+  const hole=await page.evaluate(()=>{const K=FrameSpline.K(),outer=frameWasm.splinePrimitive('square',{'side 1':40,'side 2':30},true).data,inner=frameWasm.splinePrimitive('square',{'side 1':10,'side 2':10},true).data;for(const p of Object.values(inner.vertices)){p[0]+=10;p[1]+=10;}return K.merge([outer,inner]);});
   await call('spline.replace',{id:profile.hash,data:hole});
   for(const start of [true,false])for(const end of [true,false]){
    await call('scene.update',{id:owner.hash,params:{offset:20,'start cap':start,'end cap':end,'start fillet':0,'end fillet':0}});const before=await caps(owner.hash,20);
@@ -1329,24 +1329,41 @@ async function constructionBenchmark(page,{baseline=false}={}){
 export {constructionShapes, generatorConstructionChecks, constructionBenchmark};
 
 // Generator revision
-const {directPlanarExtrude, generatorRevisionChecks, extrudeBenchmark} = (() => {
+const {generatorRevisionChecks, extrudeBenchmark} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
-  // Test-only polygonal reference. It deliberately has no runtime/UI switch.
-function directPlanarExtrude(K,data,offset){
- const {Vector2,ShapeUtils}=K.createSplinePlanarTools(),ids=Object.keys(data.vertices),index=new Map(ids.map((id,i)=>[id,i])),count=ids.length,vertices=new Float32Array(count*6),boundsMin=[Infinity,Infinity,Infinity],boundsMax=[-Infinity,-Infinity,-Infinity];
- for(let i=0;i<count;i++)for(let layer=0;layer<2;layer++)for(let k=0;k<3;k++){const v=data.vertices[ids[i]][k]+(k===2?layer*offset:0);vertices[(layer*count+i)*3+k]=v;boundsMin[k]=Math.min(boundsMin[k],v);boundsMax[k]=Math.max(boundsMax[k],v);}
- const loops=data.sequences.filter(s=>s.closed).map(s=>s.segments.map(id=>index.get(data.segments[id].a))),flat=loops.flat(),cap=ShapeUtils.triangulateShape(loops[0].map(i=>new Vector2(vertices[i*3],vertices[i*3+1])),loops.slice(1).map(loop=>loop.map(i=>new Vector2(vertices[i*3],vertices[i*3+1])))),indices=new Uint32Array((cap.length*2+Object.keys(data.segments).length*2)*3);let at=0;
- for(const face of cap){const [a,b,c]=face.map(i=>flat[i]);indices.set([a,c,b,a+count,b+count,c+count],at);at+=6;}
- for(const loop of loops){let area=0;for(let j=0;j<loop.length;j++){const a=loop[j],b=loop[(j+1)%loop.length];area+=vertices[a*3]*vertices[b*3+1]-vertices[b*3]*vertices[a*3+1];}for(let j=0;j<loop.length;j++){let a=loop[j],b=loop[(j+1)%loop.length];if(area<0)[a,b]=[b,a];indices.set([a,b,b+count,a,b+count,a+count],at);at+=6;}}
- return {vertices,indices,boundsMin,boundsMax,tasks:new Uint8Array(0),packets:new Float32Array(0),report:{reference:'test-only planar polygon extrusion'}};
-}
-
 async function generatorRevisionChecks(page){
  const checks=[],timings=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},timed=async(name,budget,fn)=>{const t=performance.now(),result=await fn(),ms=performance.now()-t;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return result;},clear=async()=>{const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});await call('view.set',{index:2,single:true,mode:'object'});},cage=async(points,{closed=true,parent}={})=>{let n=await call('scene.create',{type:'spline',...parent?{parent}:{}});const data=await page.evaluate(({points,closed})=>{const K=FrameSpline.K(),d=K.createSplineData(),q=K.addSplineSequence(d,closed),ids=points.map(p=>K.addSplineVertex(d,p));for(let i=0;i<ids.length-(closed?0:1);i++)K.addSplineSegment(d,q,ids[i],ids[(i+1)%ids.length]);return d;},{points,closed});await call('spline.replace',{id:n.hash,data});return n;},mesh=async(id)=>call('diagnostics.mesh',{id,geometry:true}),volume=async(id,expected,label)=>{const m=await mesh(id);check(label+' analytic volume',m.finite&&m.indicesValid&&Math.abs(Math.abs(m.signedVolume)-expected)<expected*(label.startsWith('lathe')?.01:2e-4),{actual:m.signedVolume,expected});return m;};
  try{
   await clear();const layout=await page.locator('#filebar>button').evaluateAll(es=>es.map(e=>e.id));check('New file is immediately before Open',layout[0]==='btnNew'&&layout[1]==='btnOpen',layout);
-  check('New file and Loop use native-size redrawn artwork',await page.evaluate(()=>{const a=document.querySelector('#btnNew svg'),b=document.querySelector('#tlLoop svg'),box=a.querySelector('path').getBBox(),loop=b.querySelector('path').getBBox();return a.viewBox.baseVal.width===a.getBoundingClientRect().width&&b.viewBox.baseVal.width===b.getBoundingClientRect().width&&box.width<=14&&box.height<=20&&loop.width<18&&loop.height<20&&[a,b].every(e=>getComputedStyle(e).transform==='none');}));
-  const newIcon=await page.locator('#btnNew svg').evaluate(svg=>{const stroke=getComputedStyle(svg).stroke,channels=stroke.match(/[\d.]+/g).map(Number),box=svg.querySelector('path').getBBox();return {stroke,neutral:channels[0]===channels[1]&&channels[1]===channels[2],width:getComputedStyle(svg).strokeWidth,center:[box.x+box.width/2,box.y+box.height/2],cap:svg.getAttribute('stroke-linecap')};});check('New file uses neutral centered one-pixel artwork',newIcon.neutral&&newIcon.width==='1px'&&newIcon.center.every(v=>v===16)&&newIcon.cap==='square',newIcon);
+  const [newIcon,loopIcon] = await page.evaluate(() => ['btnNew','tlLoop'].map(id => {
+    const button = document.getElementById(id), key = button.dataset.icon || buttonIcons[id];
+    const probe = document.createElement('div');
+    probe.style.cssText = 'position:fixed;visibility:hidden';
+    probe.innerHTML = icons[key];
+    document.body.append(probe);
+    try {
+      const svg = probe.querySelector('svg'), box = svg.querySelector('path').getBBox();
+      const slot = button.getBoundingClientRect(), view = svg.viewBox.baseVal;
+      return {id, asset:FrameUI.asset(key), w:box.width, h:box.height, width:getComputedStyle(svg).strokeWidth,
+        native:view.width===svg.width.baseVal.value && view.height===svg.height.baseVal.value &&
+          view.width<=slot.width && view.height<=slot.height && getComputedStyle(svg).transform==='none',
+        center:[box.x+box.width/2,box.y+box.height/2], cap:svg.getAttribute('stroke-linecap')};
+    } finally { probe.remove(); }
+  }));
+  check('New file and Loop use native-size redrawn artwork',newIcon.asset&&loopIcon.asset&&newIcon.native&&loopIcon.native&&
+    newIcon.w<=14&&newIcon.h<=20&&loopIcon.w<18&&loopIcon.h<20,{newIcon,loopIcon});
+  const neutral = await page.evaluate(async bytes => {
+    const image = await createImageBitmap(new Blob([new Uint8Array(bytes)],{type:'image/png'}));
+    const ctx = new OffscreenCanvas(image.width,image.height).getContext('2d');
+    ctx.drawImage(image,0,0);
+    const pixels = ctx.getImageData(0,0,image.width,image.height).data;
+    image.close();
+    let ink = 0;
+    for(let i=0;i<pixels.length;i+=4) if(pixels[i]>160 && pixels[i]===pixels[i+1] && pixels[i]===pixels[i+2]) ink++;
+    return ink;
+  },Array.from(await page.locator('#btnNew').screenshot()));
+  check('New file uses neutral centered one-pixel artwork',neutral>0&&newIcon.width==='1px'&&
+    newIcon.center.every(v=>v===16)&&newIcon.cap==='square',{neutral,newIcon});
   let bad=false;try{await call('scene.new',{unknown:1});}catch{bad=true;}check('New file validates its empty schema',bad);
   await call('scene.create',{type:'cube'});await call('animation.loop',{enabled:true});await page.evaluate(()=>{sceneFileName='prior.stl';sceneFileHandle={name:'prior.hash'};lastSavedFormat='stl';});await timed('New file click to empty completed frame',1000,async()=>{await page.locator('#btnNew').click();await page.waitForFunction(()=>nodes.length===0&&sceneFileHandle===null&&!document.getElementById('app')?.inert);await state();});
   check('New file resets document target, timeline, history and GPU scene',await page.evaluate(()=>sceneFileName==='scene.hash'&&sceneFileHandle===null&&lastSavedFormat==='hash'&&timelineFrame===0&&timelineTotal===120&&!timelineLoop&&!frameSessionHistory(2).undoDepth&&!frameSessionHistory(2).redoDepth&&!frameEngine.scene.meshes.length));
@@ -1380,24 +1397,22 @@ async function generatorRevisionChecks(page){
 
 async function extrudeBenchmark(page,{counts=[1000,4000,12000],trials=3}={}){
  const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),rows=[],checks=[];
- await page.evaluate(source=>window.__directPlanarExtrude=Function('return ('+source+')')(),directPlanarExtrude.toString());
  for(const count of counts){
   await call('scene.new');const data=await page.evaluate(count=>{const K=FrameSpline.K(),d=K.createSplineData(),q=K.addSplineSequence(d,true),ids=[];for(let i=0;i<count;i++){const a=i/count*Math.PI*2,r=100+(i%2)*3;ids.push(K.addSplineVertex(d,[r*Math.cos(a),r*Math.sin(a),0]));}for(let i=0;i<count;i++)K.addSplineSegment(d,q,ids[i],ids[(i+1)%count]);return d;},count),profile=await call('scene.create',{type:'spline'});await call('spline.replace',{id:profile.hash,data});const coldStarted=performance.now(),owner=await call('scene.create',{type:'extrude',inputs:[profile.hash],params:{offset:10}}),coldMs=performance.now()-coldStarted;if(owner.buildError)throw Error(owner.buildError);
-  const native=[],reference=[],kernel=[];for(let trial=0;trial<trials;trial++){
+  const native=[];for(let trial=0;trial<trials;trial++){
    const offset=11+trial,t=performance.now();await call('scene.update',{id:owner.hash,params:{offset}});await page.evaluate(()=>frameEngine.renderer.device.queue.onSubmittedWorkDone());native.push(performance.now()-t);
-   const report=await page.evaluate(async({id,data,offset})=>{const K=FrameSpline.K(),n=nodes.find(n=>n.nativeHash===id),start=performance.now(),result=__directPlanarExtrude(K,data,offset),geometryMs=performance.now()-start;await frameEngine.installSplineSurface(n,result);await frameEngine.renderer.device.queue.onSubmittedWorkDone();return {geometryMs,completedMs:performance.now()-start};},{id:owner.hash,data,offset});reference.push(report.completedMs);kernel.push(report.geometryMs);
-   const d=await call('diagnostics.mesh',{id:owner.hash,geometry:true}),expected=count/2*100*103*Math.sin(2*Math.PI/count)*offset;checks.push({name:count+' reference volume trial '+trial,pass:d.finite&&d.indicesValid&&Math.abs(Math.abs(d.signedVolume)/expected-1)<1e-5});if(!checks.at(-1).pass)throw Error(JSON.stringify(checks.at(-1)));
+   const d=await call('diagnostics.mesh',{id:owner.hash,geometry:true}),expected=count/2*100*103*Math.sin(2*Math.PI/count)*offset;checks.push({name:count+' runtime volume trial '+trial,pass:d.finite&&d.indicesValid&&Math.abs(Math.abs(d.signedVolume)/expected-1)<1e-5});if(!checks.at(-1).pass)throw Error(JSON.stringify(checks.at(-1)));
   }
-  // Restore real runtime output and verify volume/topology against the same oracle.
+  // Compare an independent full rebuild with the same analytic volume.
   await call('spline.rebuild',{id:owner.hash});const nativeMesh=await call('diagnostics.mesh',{id:owner.hash,geometry:true}),expected=count/2*100*103*Math.sin(2*Math.PI/count)*(10+trials);checks.push({name:count+' runtime patch volume and triangles',pass:nativeMesh.finite&&nativeMesh.indicesValid&&nativeMesh.triangles===4*count-4&&Math.abs(Math.abs(nativeMesh.signedVolume)/expected-1)<1e-5});
-  const median=a=>a.slice().sort((a,b)=>a-b)[Math.floor(a.length/2)],patchMs=median(native),polygonMs=median(reference),budget=count<=1000?1000:count<=4000?2500:7000;checks.push({name:count+' completed-operation latency',pass:Math.max(...native)<budget,detail:{native,budget}});const frames=await call('diagnostics.frame',{frames:6});checks.push({name:count+' cold build and native frame budgets',pass:coldMs<budget&&frames.frames.every(f=>f.cpuMs<25&&f.gpuMs>0&&f.gpuMs<80),detail:{coldMs,budget,frames}});rows.push({count,trials,coldMs,patchMs,polygonMs,extraMs:patchMs-polygonMs,ratio:patchMs/polygonMs,native,reference,referenceGeometryMs:kernel,frames});
+  const median=a=>a.slice().sort((a,b)=>a-b)[Math.floor(a.length/2)],patchMs=median(native),budget=count<=1000?1000:count<=4000?2500:7000;checks.push({name:count+' completed-operation latency',pass:Math.max(...native)<budget,detail:{native,budget}});const frames=await call('diagnostics.frame',{frames:6});checks.push({name:count+' cold build and native frame budgets',pass:coldMs<budget&&frames.frames.every(f=>f.cpuMs<25&&f.gpuMs>0&&f.gpuMs<80),detail:{coldMs,budget,frames}});rows.push({count,trials,coldMs,patchMs,native,frames});
   if(checks.some(c=>!c.pass))throw Error(JSON.stringify(checks.filter(c=>!c.pass)));console.log('[extrude benchmark] '+JSON.stringify(rows.at(-1)));
  }
  await call('scene.new');return {pass:checks.every(c=>c.pass),checks,rows};
 }
-  return {directPlanarExtrude, generatorRevisionChecks, extrudeBenchmark};
+  return {generatorRevisionChecks, extrudeBenchmark};
 })();
-export {directPlanarExtrude, generatorRevisionChecks, extrudeBenchmark};
+export {generatorRevisionChecks, extrudeBenchmark};
 
 // Surface efficiency
 const {surfaceEfficiencyChecks, surfaceEfficiencyBenchmark} = (() => {
@@ -1406,7 +1421,7 @@ const {surfaceEfficiencyChecks, surfaceEfficiencyBenchmark} = (() => {
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  try{
   const cases=[{name:'convex planar quad',points:[[0,0,0],[40,0,0],[30,20,0],[0,30,0]],fast:true,triangles:2},{name:'tilted planar quad',points:[[0,0,0],[40,0,40],[30,20,30],[0,30,0]],fast:true,triangles:2},{name:'concave planar quad',points:[[0,0,0],[40,0,0],[10,10,0],[0,40,0]],triangles:2,area:400},{name:'planar quad with a shared collinear boundary point',points:[[0,0,0],[20,0,0],[40,0,0],[40,30,0],[0,30,0]],triangles:3,vertices:5},{name:'curved planar perimeter',points:[[0,0,0],[40,0,0],[40,30,0],[0,30,0]],handles:{0:[[0,-20,0],[0,-20,0]]}},{name:'ordinary curved Extrude cell',points:[[0,0,0],[40,0,0],[40,0,50],[0,0,50]],handles:{0:[[0,20,0],[0,20,0]],2:[[0,20,0],[0,20,0]]},translation:true},{name:'oblique curved translation remains general',points:[[0,0,0],[40,0,0],[45,5,50],[5,5,50]],handles:{0:[[0,20,0],[0,20,0]],2:[[0,20,0],[0,20,0]]}},{name:'two curved axes remain general',points:[[0,0,0],[40,0,0],[40,0,50],[0,0,50]],handles:{0:[[0,20,0],[0,20,0]],2:[[0,20,0],[0,20,0]],1:[[0,10,0],[0,10,0]],3:[[0,10,0],[0,10,0]]}}];
-  for(const c of cases){await call('scene.new');const data=await page.evaluate(c=>{const K=FrameSpline.K(),d=K.createSplineData(),q=K.addSplineSequence(d,true),ids=c.points.map(p=>K.addSplineVertex(d,p));for(let i=0;i<c.points.length;i++){const handles=c.handles?.[i]||[[0,0,0],[0,0,0]],id=K.addSplineSegment(d,q,ids[i],ids[(i+1)%ids.length],...handles);d.segments[id].soft=!!c.handles?.[i];}return d;},c),owner=await call('scene.create',{type:'spline_patch'}),at=performance.now();await call('spline.replace',{id:owner.hash,data});const ms=performance.now()-at,state=(await call('scene.inspect')).objects.find(n=>n.hash===owner.hash),geometry=await call('diagnostics.mesh',{id:owner.hash,geometry:true}),oracle=await page.evaluate(data=>{const K=FrameSpline.K(),cells=K.buildSplineSurface.resolve(data),cell=K.buildSplineSurface.cell(data,cells.fills[0],10);let area=0;for(let i=0;i<cell.indices.length;i+=3){const p=Array.from(cell.indices.subarray(i,i+3),j=>Array.from(cell.positions.subarray(j*3,j*3+3))),a=p[1].map((v,k)=>v-p[0][k]),b=p[2].map((v,k)=>v-p[0][k]);area+=Math.hypot(a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0])/2;}return{algorithm:cell.report.algorithm,triangles:cell.indices.length/3,area};},data);timings.push({name:c.name,ms,limit:2500});check(c.name+' builds finite native geometry within budget',!state.buildError&&geometry.finite&&geometry.indicesValid&&geometry.triangles>0&&ms<2500,{state,geometry,ms});check(c.name+' selects a certified surface family',c.fast||c.translation?state.evaluation.report.gpuCells===1:state.evaluation.report.gpuCells===0,state.evaluation.report);if(c.fast)check(c.name+' common CPU builder emits exactly two triangles',oracle.algorithm==='planar-two-triangles'&&oracle.triangles===2,oracle);if(c.triangles)check(c.name+' preserves triangulation size',geometry.triangles===c.triangles,geometry);if(c.vertices)check(c.name+' preserves shared boundary samples',geometry.vertices===c.vertices,geometry);if(c.area)check(c.name+' preserves analytic area',Math.abs(oracle.area-c.area)<1e-8,oracle);if(c.name==='curved planar perimeter')check('Curved planar boundaries are not reduced to corner quads',oracle.triangles>2&&oracle.algorithm!=='planar-two-triangles',oracle);
+  for(const c of cases){await call('scene.new');const data=await page.evaluate(c=>{const K=FrameSpline.K(),d=K.createSplineData(),q=K.addSplineSequence(d,true),ids=c.points.map(p=>K.addSplineVertex(d,p));for(let i=0;i<c.points.length;i++){const handles=c.handles?.[i]||[[0,0,0],[0,0,0]],id=K.addSplineSegment(d,q,ids[i],ids[(i+1)%ids.length],...handles);d.segments[id].soft=!!c.handles?.[i];}return d;},c),owner=await call('scene.create',{type:'spline_patch'}),at=performance.now();await call('spline.replace',{id:owner.hash,data});const ms=performance.now()-at,state=(await call('scene.inspect')).objects.find(n=>n.hash===owner.hash),geometry=await call('diagnostics.mesh',{id:owner.hash,geometry:true}),oracle=await page.evaluate(data=>{const K=FrameSpline.K(),cell=K.buildSplineSurface(data,{angle:10});let area=0;for(let i=0;i<cell.indices.length;i+=3){const p=Array.from(cell.indices.subarray(i,i+3),j=>Array.from(cell.positions.subarray(j*3,j*3+3))),a=p[1].map((v,k)=>v-p[0][k]),b=p[2].map((v,k)=>v-p[0][k]);area+=Math.hypot(a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0])/2;}return{algorithm:cell.report.fillReports[0].algorithm,triangles:cell.indices.length/3,area};},data);timings.push({name:c.name,ms,limit:2500});check(c.name+' builds finite native geometry within budget',!state.buildError&&geometry.finite&&geometry.indicesValid&&geometry.triangles>0&&ms<2500,{state,geometry,ms});check(c.name+' selects a certified surface family',c.fast||c.translation?state.evaluation.report.gpuCells===1:state.evaluation.report.gpuCells===0,state.evaluation.report);if(c.fast)check(c.name+' common CPU builder emits exactly two triangles',oracle.algorithm==='planar-two-triangles'&&oracle.triangles===2,oracle);if(c.triangles)check(c.name+' preserves triangulation size',geometry.triangles===c.triangles,geometry);if(c.vertices)check(c.name+' preserves shared boundary samples',geometry.vertices===c.vertices,geometry);if(c.area)check(c.name+' preserves analytic area',Math.abs(oracle.area-c.area)<1e-8,oracle);if(c.name==='curved planar perimeter')check('Curved planar boundaries are not reduced to corner quads',oracle.triangles>2&&oracle.algorithm!=='planar-two-triangles',oracle);
   }
   await call('scene.new');const {ring}=constructionShapes(),profile=await call('scene.create',{type:'spline'});await call('spline.replace',{id:profile.hash,data:ring(8,5)});const owner=await call('scene.create',{type:'extrude',inputs:[profile.hash],params:{offset:30}}),before=await call('diagnostics.mesh',{id:owner.hash,geometry:true});await call('scene.convert',{id:owner.hash});const scene=await call('scene.inspect'),patch=scene.objects.find(n=>n.hash===owner.hash),source=patch.sources[0],editable=await call('diagnostics.mesh',{id:patch.hash,geometry:true});check('Make Editable recognizes curved Extrude cells from geometry',!patch.evaluation.report.diagnostics.generatedFamily&&patch.evaluation.report.gpuCells===8&&Math.abs(Math.abs(editable.signedVolume)/Math.abs(before.signedVolume)-1)<.002,patch.evaluation.report);
   const data=(await call('spline.inspect',{id:source})).data,vertex=Object.keys(data.vertices)[0];data.vertices[vertex][2]+=1;await call('spline.replace',{id:source,data});let edited=(await call('scene.inspect')).objects.find(n=>n.hash===patch.hash);check('Changing an editable cage invalidates incompatible Extrude cells',!edited.buildError&&edited.evaluation.report.gpuCells<8,edited.evaluation.report);await call('edit.history',{action:'undo'});edited=(await call('scene.inspect')).objects.find(n=>n.hash===patch.hash);check('Undo restores ordinary geometry-based Extrude recognition',edited.evaluation.report.gpuCells===8,edited.evaluation.report);
@@ -1655,7 +1670,7 @@ async function surfaceRecognitionChecks(page){
     const stale=await page.evaluate(async plateInput=>{
       const mesh=await frameAI.call('mesh.create',plateInput),owner=nodes.find(n=>n.nativeHash===mesh.hash),build=FrameSpline.build;
       let entered,release;const reached=new Promise(resolve=>entered=resolve),gate=new Promise(resolve=>release=resolve);
-      FrameSpline.build=async function(...args){const result=await build(...args);if(args[1]==='recognize:'+mesh.hash){entered();await gate;}return result;};
+      FrameSpline.build=async function(...args){const result=await build(...args);if(args[1]?.sourceTopology){entered();await gate;}return result;};
       try{
         const pending=FrameGeometry.toPatch(owner).then(()=>'',e=>e.message);
         await Promise.race([reached,pending.then(reason=>{throw Error('Preflight did not run: '+reason);})]);
@@ -2060,7 +2075,7 @@ export async function hardwareCatalogueChecks(page){
         if(!row.lengths.every((v,i)=>Number.isFinite(v)&&v>0&&(!i||v>row.lengths[i-1])))throw Error('Invalid source length order');
         for(const length of row.lengths){
           if(!row.previousLengths.includes(length)&&!row.catalogue[String(length)]&&!row.supplierCatalogue?.[String(length)])throw Error('Missing source for '+family+' '+size+'x'+length);
-          const options=K.catalogue('bolt',{type:f.label,size,length}),data=K.primitive('bolt',{type:f.label,size,length,'angle approximation':20}),valid=K.validateSpline(data);
+          const options=K.catalogue('bolt',{type:f.label,size,length}),data=frameWasm.splinePrimitive('bolt',{type:f.label,size,length,'angle approximation':20},true).data,valid=K.validateSpline(data);
           const y=Object.values(data.vertices).map(p=>p[1]),height=Math.max(...y)-Math.min(...y),expected=length+(['DIN965','DIN7991','DIN7982','Confirmat'].includes(family)?0:options.dimensions.h);
           if(options.length!==length||!valid.ok||Math.abs(height-expected)>1e-7)throw Error('Invalid generated length '+family+' '+size+'x'+length);
         }
@@ -2071,7 +2086,7 @@ export async function hardwareCatalogueChecks(page){
     check('Every documented diameter and all 1471 offered lengths are audited',audited.length===72&&audited.reduce((sum,row)=>sum+row.count,0)===1471,audited);
     const connector=await page.evaluate(()=>{
       const K=FrameSpline.K(),params={type:'Confirmat',size:'D7',length:40};
-      const points=Object.values(K.primitive('bolt',params).vertices);
+      const points=Object.values(frameWasm.splinePrimitive('bolt',params,true).data.vertices);
       const count=(r,y)=>points.filter(([x,h,z])=>Math.abs(h-y)<1e-6&&Math.abs(Math.hypot(x,z)-r)<1e-6).length;
       return {end:count(2.25,-40),guide:count(2.25,-37),neck:count(3.5,-1.6),head:count(5,0),cap:count(1.5,-7),hex:count(4/Math.sqrt(3),-3)};
     });
@@ -2080,7 +2095,7 @@ export async function hardwareCatalogueChecks(page){
     const wood=await page.evaluate(()=>{
       const K=FrameSpline.K(),params={type:'Wood TX flange',size:'D6',length:30};
       const {dimensions}=K.catalogue('bolt',params);
-      const points=Object.values(K.primitive('bolt',params).vertices);
+      const points=Object.values(frameWasm.splinePrimitive('bolt',params,true).data.vertices);
       const ring=points.filter(([x,y,z])=>Math.abs(y-3.8)<1e-6&&Math.hypot(x,z)<3);
       const atRadius=r=>ring.filter(([x,,z])=>Math.abs(Math.hypot(x,z)-r)<1e-6).length;
       return {dimensions,peaks:atRadius(2.8),roots:atRadius(2.8*.72),tip:Math.min(...points.map(p=>p[1]))};
@@ -2126,7 +2141,7 @@ try{
  const audited=await measure('All hardware catalogue geometry',3000,()=>page.evaluate(reference=>{const K=FrameSpline.K();
 function bounds(d){const min=[Infinity,Infinity,Infinity],max=min.map(()=>-Infinity);for(const id of Object.keys(d.segments)){const cp=K.segmentPoints(d,id);for(let k=0;k<3;k++){const [a,b,c,e]=cp.map(p=>p[k]),A=-a+3*b-3*c+e,B=2*(a-2*b+c),C=b-a,ts=[0,1];if(Math.abs(A)<1e-15){if(Math.abs(B)>1e-15)ts.push(-C/B);}else{const D=B*B-4*A*C;if(D>=0)ts.push((-B-Math.sqrt(D))/(2*A),(-B+Math.sqrt(D))/(2*A));}for(const t of ts)if(t>=0&&t<=1){const v=K.cubicPoint(cp,t)[k];min[k]=Math.min(min[k],v);max[k]=Math.max(max[k],v);}}}return {min,max,size:min.map((v,i)=>max[i]-v)};}
 const checks=[],timings=[],near=(a,b)=>Math.abs(a-b)<=Math.max(1e-7,Math.abs(b)*.001),check=(name,pass,detail)=>{checks.push({name,pass,detail});};
-for(const [family,f]of Object.entries(reference.families)){const sizes=[];for(const row of f.rows){const r=Object.fromEntries(f.columns.map((k,i)=>[k,row[i]])),size=family==='T-slot slide'?r.slot+'/M'+r.d:(family==='DIN 7982 C-H'?'ST':['Wood TX flange','Confirmat'].includes(family)?'D':'M')+r.d;sizes.push(size);const p={type:family,size,length:20,'angle approximation':20},options=K.catalogue(f.kind,p);check(family+' '+size+' catalogue',options.size===size&&Object.entries(r).every(([k,v])=>k==='d'&&f.kind==='washer'||options.dimensions[k]===v),{expected:r,actual:options.dimensions});for(const length of options.lengths||[undefined]){const started=performance.now(),d=K.primitive(f.kind,{...p,...length?{length}:{}}),b=bounds(d),ms=performance.now()-started;let x,z,h;
+for(const [family,f]of Object.entries(reference.families)){const sizes=[];for(const row of f.rows){const r=Object.fromEntries(f.columns.map((k,i)=>[k,row[i]])),size=family==='T-slot slide'?r.slot+'/M'+r.d:(family==='DIN 7982 C-H'?'ST':['Wood TX flange','Confirmat'].includes(family)?'D':'M')+r.d;sizes.push(size);const p={type:family,size,length:20,'angle approximation':20},options=K.catalogue(f.kind,p);check(family+' '+size+' catalogue',options.size===size&&Object.entries(r).every(([k,v])=>k==='d'&&f.kind==='washer'||options.dimensions[k]===v),{expected:r,actual:options.dimensions});for(const length of options.lengths||[undefined]){const started=performance.now(),d=frameWasm.splinePrimitive(f.kind,{...p,...length?{length}:{}},true).data,b=bounds(d),ms=performance.now()-started;let x,z,h;
  if(f.kind==='nut'){h=family==='rivet nut'?r.L+r.K:family==='rivet nut CSK'?r.L:r.h;if(family==='T-slot slide'){x=r.l;z=r.w;}else if(family.startsWith('rivet'))x=z=r.head;else if(family==='flange'){x=Math.max(2*r.s/Math.sqrt(3),r.flange);z=Math.max(r.s,r.flange);}else{x=2*r.s/Math.sqrt(3);z=r.s;}}
  else if(f.kind==='washer'){x=z=family==='DIN 127A'?r.id+2*r.b:r.od;if(family==='DIN 127A')x*=(1+Math.cos(8*Math.PI/180))/2;h=family==='DIN 127A'?r.h:family==='DIN 6797J'?r.e:r.t;}
  else{x=family==='DIN 933'?2*r.drive/Math.sqrt(3):r.head;z=family==='DIN 933'?r.drive:r.head;h=length+(['DIN 965 H','DIN 7991','DIN 7982 C-H','Confirmat'].includes(family)?0:r.h);}
@@ -2648,8 +2663,8 @@ async function symmetricSweepChecks(page){
       arc.ha=[0,handle,0];arc.hb=[-handle,0,0];
       const spatial=chain([[0,0,0],[0,0,20],[6,-7,38],[12,25,67]]);
       const r=chain([[-3,-1,0],[2,-2,0],[4,1,0],[1,4,0],[-3,2,0]],true);
-      const circle=K.primitive('circle',{diameter:4}),loop=K.primitive('circle',{diameter:40});
-      const build=(a,b,movement='tangent')=>K.generate('sweep',[a,b],{movement});
+      const circle=frameWasm.splinePrimitive('circle',{diameter:4},true).data,loop=frameWasm.splinePrimitive('circle',{diameter:40},true).data;
+      const build=(a,b,movement='tangent')=>frameWasm.generateSplineCage('sweep',[a,b],{movement}).data;
       const failures=[];
       for(const [j,[u,v]] of [[a,b],[a,c],[b,spatial],[r,spatial],[circle,loop],[circle,b]].entries()){
         for(const mode of ['tangent','parallel']){

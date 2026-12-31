@@ -33,6 +33,17 @@ bool rawDeflateDecompress(std::span<const u8> input,
                           std::vector<u8>& out,
                           u64 maxDecodedBytes = 0,
                           std::string* outError = nullptr);
-bool rawDeflateCompress(std::span<const u8> input, std::vector<u8>& out);
+
+// Output can be consumed between calls. Carry the pending bits and CRC
+// across independently encoded RFC 1951 blocks of a single ZIP entry.
+class DeflateStream {
+public:
+    void append(std::span<const u8> input, bool last, std::vector<u8>& out);
+    u32 checksum() const { return ~crc_; }
+private:
+    u64 bits_ = 0;
+    int count_ = 0;
+    u32 crc_ = ~0u;
+};
 
 } // namespace frame::io

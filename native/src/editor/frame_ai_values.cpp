@@ -154,11 +154,6 @@ void normalizeAuthorNumbers(FrameValue& value) {
     normalize(normalize, value);
 }
 
-FrameValue authorValue(FrameValue value) {
-    normalizeAuthorNumbers(value);
-    return value;
-}
-
 void projectCommandData(CommandResult& result) {
     if (!result.value) return;
     result.message.clear();
@@ -203,27 +198,10 @@ bool commandKeys(const FrameValue& value, std::initializer_list<std::string_view
     return true;
 }
 
-bool validAuthorValue(const FrameValue& value, std::string& error) {
-    return author::validateAuthorJsonValue(authorValue(value), error);
-}
-
 std::string toLowerCopy(std::string_view s) {
     std::string out(s);
     for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return out;
-}
-
-std::string sha256Hex(const u8* data, size_t len) {
-    return material::sha256Hex(data, len);
-}
-
-std::string canonicalShadingName(u8 mode) { return std::string(shadingName(mode)); }
-
-bool parseCanonicalShadingMode(std::string_view raw, u8& outCode, std::string& outName) {
-    view::ShadingHashCode hashCode{};
-    if (!view::parseShadingMode(raw, true, hashCode, outCode)) return false;
-    outName = std::string(view::shadingToken(hashCode));
-    return true;
 }
 
 std::vector<f64> ValueArgument::numbers() const {
@@ -563,8 +541,9 @@ std::string ai_detail::objectType(const SceneStore& scene, EntityId id, const ha
     case EntityKind::StockAsset:
         if (const auto* asset = scene.stockAssetParams(id); asset && !asset->kind.empty()) return asset->kind;
         return "car";
+    case EntityKind::Unknown:     break;
     }
-    return "group";
+    return {};
 }
 
 } // namespace frame::editor

@@ -6,8 +6,7 @@ import sys
 html, output = map(Path, sys.argv[1:])
 scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", html.read_text(encoding="utf-8"), re.S)
 script, = (s for s in scripts if "function createSceneProgramRuntime(" in s)
-kernel, = (s for s in scripts if s.startswith("function FrameSplineKernel("))
-code = (kernel[kernel.index("function frameValueKey("):kernel.index("if(keysOnly)")] +
+code = (script[script.index("function frameValueKey("):script.index("function frameSplineControlKey(")] +
         script[script.index("function frameCopyJson("):script.index("const FrameParameters=")] +
         script[script.index("function runControlCommand("):script.index("const FrameSceneControl=")] +
         script[script.index("function createControlSurfaces("):script.index(" const {entries,makeDefaultConfig,")] +

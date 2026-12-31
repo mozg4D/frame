@@ -13,19 +13,8 @@
 
 namespace frame::io {
 
-// =============================================================================
-// Native ISO 10303-21 STEP (.step / .stp) AP203/AP214/AP242 B-Rep Importer
-// 100% portable C++23 (WASM-clean, ZERO external dependencies!)
-// Supports:
-// - Physical length units (SI_UNIT mm/cm/m, CONVERSION_BASED_UNIT inch -> meters)
-// - MANIFOLD_SOLID_BREP, CLOSED_SHELL, OPEN_SHELL, ADVANCED_FACE, FACE_OUTER_BOUND, FACE_BOUND
-// - Curves: LINE, CIRCLE, ELLIPSE, B_SPLINE_CURVE_WITH_KNOTS / RATIONAL_B_SPLINE_CURVE (Cox-de Boor!)
-// - Surfaces: PLANE (with inner hole bridging & ear-clipping), CYLINDRICAL_SURFACE,
-//   CONICAL_SURFACE, SPHERICAL_SURFACE, TOROIDAL_SURFACE, B_SPLINE_SURFACE_WITH_KNOTS / NURBS
-// - AP242 TESSELLATED_SHELL / TRIANGULATED_FACE
-// - Exact 44° crease normals & logical vertex welding
-// =============================================================================
-
+// The portable decoder owns Part 21, B-rep tessellation and assembly placement.
+// The scene adapter installs the typed meshes and occurrence transforms.
 bool importStepBytes(std::span<const u8> bytes,
                      const std::string& name,
                      SceneStore& scene,
@@ -35,15 +24,7 @@ bool importStepBytes(std::span<const u8> bytes,
                      bool merge = false,
                      std::string* outError = nullptr);
 
-bool importStepFile(const std::filesystem::path& path,
-                    SceneStore& scene,
-                    std::vector<CanonicalMesh>& meshes,
-                    JobSystem& jobs,
-                    MeshImportResult& outResult,
-                    bool merge = false,
-                    std::string* outError = nullptr);
-
-// Native ISO 10303-21 STEP AP214 Faceted B-Rep Exporter (physical millimeters, round-trips with importStepBytes!)
+// Write AP214 analytic, spline and faceted representations in millimetres.
 bool exportSceneToStepBytes(const SceneStore& scene,
                             std::span<const CanonicalMesh> meshes,
                             std::vector<u8>& outBytes,

@@ -1,6 +1,7 @@
 #include "gpu/embedded_bundle.hpp"
 
 #include "io/gzip_codec.hpp"
+#include "io/player_overlay.hpp"
 
 #include <d3d12.h>
 #include <windows.h>
@@ -38,15 +39,6 @@ struct BundleIndex {
 std::mutex  gBundleMutex;
 BundleIndex gBundle;
 
-u64 fnv1a64(const u8* data, size_t len) {
-    u64 h = 14695981039346656037ull;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= static_cast<u64>(data[i]);
-        h *= 1099511628211ull;
-    }
-    return h;
-}
-
 void ensureIndexLocked() {
     if (gBundle.initialized) return;
     gBundle.initialized = true;
@@ -64,6 +56,7 @@ void ensureIndexLocked() {
     u32 count = 0u;
     std::memcpy(&count, ptr + 4, sizeof(u32));
     size_t pos = 8u;
+    if (count > (resSize - pos) / 20u) return;
     gBundle.base = ptr;
     gBundle.size = static_cast<size_t>(resSize);
     gBundle.entries.reserve(count);
@@ -81,7 +74,7 @@ void ensureIndexLocked() {
         std::memcpy(&gzSz,    ptr + pos + 8u, 4u);
         std::memcpy(&dataOff, ptr + pos + 12u, 8u);
         pos += 20u;
-        if (pos + nameLen > gBundle.size || dataOff + gzSz > gBundle.size) {
+        if (nameLen > gBundle.size - pos || dataOff > gBundle.size || gzSz > gBundle.size - dataOff) {
             gBundle.entries.clear();
             gBundle.base = nullptr;
             return;
@@ -90,7 +83,7 @@ void ensureIndexLocked() {
         pos += nameLen;
         gBundle.entries.emplace(std::move(key), BundleEntry{rawSz, gzSz, dataOff});
     }
-    const u64 digest = fnv1a64(ptr, gBundle.size);
+    const u64 digest = io::overlayFnv1a64({ptr, gBundle.size});
     wchar_t hexBuf[32]{};
     std::swprintf(hexBuf, 32, L"runtime_621_%016llx", static_cast<unsigned long long>(digest));
     gBundle.bundleTag = hexBuf;
@@ -114,83 +107,15 @@ std::filesystem::path getFrameRuntimeCacheDir() {
     return getFrameAppCacheRootImpl() / tag;
 }
 
-bool detectCleanBasePeWithoutFrmp(const std::filesystem::path& exePath, u64& outBaseSize, bool& outHasOverlay) {
-    outBaseSize   = 0u;
-    outHasOverlay = false;
-    std::ifstream f(exePath, std::ios::binary | std::ios::ate);
-    if (!f.is_open()) return false;
-    const auto szPos = f.tellg();
-    if (szPos <= 0) return false;
-    const u64 fileSize = static_cast<u64>(szPos);
-    outBaseSize = fileSize;
-    if (fileSize < 64u) return true;
-
-    u8 footer[64]{};
-    f.seekg(static_cast<std::streamoff>(fileSize - 64u), std::ios::beg);
-    f.read(reinterpret_cast<char*>(footer), 64);
-    if (!f.good() || std::memcmp(footer, "FRMP0001", 8u) != 0) {
-        return true;
-    }
-    u64 basePeSize = 0u, overlaySize = 0u, dirOffset = 0u, dirSize = 0u, dirChecksum = 0u;
-    u32 footerVer = 0u;
-    std::memcpy(&basePeSize,  footer + 8u,  8u);
-    std::memcpy(&overlaySize, footer + 16u, 8u);
-    std::memcpy(&dirOffset,   footer + 24u, 8u);
-    std::memcpy(&dirSize,     footer + 32u, 8u);
-    std::memcpy(&footerVer,   footer + 44u, 4u);
-    std::memcpy(&dirChecksum, footer + 56u, 8u);
-
-    if (footerVer != 1u || basePeSize == 0u || basePeSize > fileSize ||
-        overlaySize > fileSize || basePeSize + overlaySize != fileSize ||
-        overlaySize < 64u || dirSize < 24u || dirSize > 16ull * 1024ull * 1024ull ||
-        dirOffset > overlaySize - 64u || dirOffset + dirSize + 64u != overlaySize) {
-        return true;
-    }
-    std::vector<u8> dirBuf(static_cast<size_t>(dirSize));
-    f.seekg(static_cast<std::streamoff>(basePeSize + dirOffset), std::ios::beg);
-    f.read(reinterpret_cast<char*>(dirBuf.data()), static_cast<std::streamsize>(dirSize));
-    if (!f.good() || fnv1a64(dirBuf.data(), dirBuf.size()) != dirChecksum) {
-        return true;
-    }
-    outBaseSize   = basePeSize;
-    outHasOverlay = true;
-    return true;
-}
-
 bool copyPrefixBytesAtomically(const std::filesystem::path& srcPath, u64 byteCount, const std::filesystem::path& dstPath) {
-    std::ifstream in(srcPath, std::ios::binary);
-    if (!in.is_open()) return false;
     std::error_code ec;
     std::filesystem::create_directories(dstPath.parent_path(), ec);
     std::filesystem::path tmpPath = dstPath;
     tmpPath += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
-    {
-        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) return false;
-        std::vector<u8> buf(64u * 1024u);
-        u64 rem = byteCount;
-        while (rem > 0u) {
-            const size_t chunk = static_cast<size_t>(std::min<u64>(rem, buf.size()));
-            in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(chunk));
-            if (!in.good()) {
-                out.close();
-                std::filesystem::remove(tmpPath, ec);
-                return false;
-            }
-            out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(chunk));
-            if (!out.good()) {
-                out.close();
-                std::filesystem::remove(tmpPath, ec);
-                return false;
-            }
-            rem -= chunk;
-        }
-        out.flush();
-        if (!out.good()) {
-            out.close();
-            std::filesystem::remove(tmpPath, ec);
-            return false;
-        }
+    u64 copied = 0;
+    if (!io::copyCleanBasePeFile(srcPath, tmpPath, &copied) || copied != byteCount) {
+        std::filesystem::remove(tmpPath, ec);
+        return false;
     }
     if (!MoveFileExW(tmpPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         std::filesystem::remove(tmpPath, ec);
@@ -198,6 +123,18 @@ bool copyPrefixBytesAtomically(const std::filesystem::path& srcPath, u64 byteCou
         return (!ec && existSz == static_cast<uintmax_t>(byteCount));
     }
     return true;
+}
+
+bool unpackEntry(std::string_view key, const BundleEntry& ent, const u8* base, std::vector<u8>& out) {
+    std::string error;
+    out.clear();
+    out.reserve(ent.rawSize);
+    if (io::gzipDecompress({base + ent.dataOffset, ent.gzSize}, out, ent.rawSize, &error) &&
+        out.size() == ent.rawSize) return true;
+    std::fprintf(stderr, "[FrameBundle] Cannot unpack %.*s: %s\n", static_cast<int>(key.size()), key.data(),
+                 error.empty() ? "size differs from directory" : error.c_str());
+    out.clear();
+    return false;
 }
 
 bool extractEntryIfNeeded(const std::string& key, const BundleEntry& ent, const u8* base, const std::filesystem::path& dstPath) {
@@ -211,12 +148,7 @@ bool extractEntryIfNeeded(const std::string& key, const BundleEntry& ent, const 
     std::filesystem::create_directories(dstPath.parent_path(), ec);
 
     std::vector<u8> raw;
-    std::string err;
-    if (!io::gzipDecompress(std::span<const u8>(base + ent.dataOffset, ent.gzSize), raw,
-                            static_cast<u64>(ent.rawSize) + 1024u, &err)) {
-        std::fprintf(stderr, "[FrameBundle] Failed to decompress %s: %s\n", key.c_str(), err.c_str());
-        return false;
-    }
+    if (!unpackEntry(key, ent, base, raw)) return false;
 
     // Write atomically via sibling temp file so concurrent launches never see a half-written DLL
     std::filesystem::path tmpPath = dstPath;
@@ -262,16 +194,7 @@ bool readEmbeddedFile(std::string_view key, std::vector<u8>& outBytes) {
         base = gBundle.base;
         ent  = it->second;
     }
-    outBytes.clear();
-    outBytes.reserve(ent.rawSize);
-    std::string err;
-    if (!io::gzipDecompress(std::span<const u8>(base + ent.dataOffset, ent.gzSize), outBytes,
-                            static_cast<u64>(ent.rawSize) + 1024u, &err)) {
-        std::fprintf(stderr, "[FrameBundle] Decompress failed for %.*s: %s\n",
-                     static_cast<int>(key.size()), key.data(), err.c_str());
-        return false;
-    }
-    return true;
+    return unpackEntry(key, ent, base, outBytes);
 }
 
 std::filesystem::path ensureEmbeddedAgilitySdk(const std::filesystem::path& exeDir) {
@@ -312,11 +235,11 @@ bool prepareCleanAgilityCachedExe(const std::filesystem::path& exePath,
     outCachedExe.clear();
     outHasOverlay = false;
     u64 cleanPeBytes = 0u;
-    if (!detectCleanBasePeWithoutFrmp(exePath, cleanPeBytes, outHasOverlay) || cleanPeBytes == 0u) {
-        return false;
-    }
-
+    if (!io::detectCleanBasePeSize(exePath, cleanPeBytes) || cleanPeBytes == 0u) return false;
     std::error_code ec;
+    const auto fileBytes = std::filesystem::file_size(exePath, ec);
+    if (ec || fileBytes < cleanPeBytes) return false;
+    outHasOverlay = fileBytes != cleanPeBytes;
     const std::filesystem::path cachedExe = runtimeRoot / L"Frame.exe";
     if (std::filesystem::exists(cachedExe, ec) && !ec) {
         const auto dstSz = std::filesystem::file_size(cachedExe, ec);

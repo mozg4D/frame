@@ -120,8 +120,6 @@ struct ReservationLedger {
 
 enum class CasStatus : u32 {
     Ok                   = 0,
-    EpochConflict        = 1,
-    EnvelopeRevConflict  = 2,
     RetiredIdConflict    = 3,
     NewRecordRevNonZero  = 4,
     RecordRevStepInvalid = 5,
@@ -133,11 +131,6 @@ bool isValidAuthorRecordId(std::string_view id, bool strictHex32 = false);
 bool isValidOwnerRef(std::string_view owner);
 bool isValidFieldName(std::string_view field);
 bool isValidObjectName(std::string_view name);
-
-CasStatus validateCasEnvelope(u64 currentEpoch,
-                              u64 expectedEpoch,
-                              u64 currentEnvRev,
-                              u64 expectedEnvRev);
 
 CasStatus validateCasRecordStep(bool isNew,
                                 bool isRetired,

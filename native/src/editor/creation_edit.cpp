@@ -80,39 +80,39 @@ constexpr DefaultParamValue kTargetDefaults[]      = { DStr("object", "") };
 constexpr DefaultParamValue kInfiniteDefaults[]    = { DNum("intensity", 100.0), DNum("temperature K", 6500.0), DNum("angular size", 30.0) };
 
 constexpr TypeSpec kTypeSpecs[static_cast<size_t>(ObjectType::Count)] = {
-    {ObjectType::Group,       "group",       "Group",              PivotPolicy::Identity,       kTypeCreatable},
-    {ObjectType::Mesh,        "mesh",        "Polygon object",     PivotPolicy::BoundsCenter,   kTypeCreaseAngle},
-    {ObjectType::Cube,        "cube",        "Cube",               PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeSolid},
-    {ObjectType::Cylinder,    "cylinder",    "Cylinder",           PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeSolid},
-    {ObjectType::Tube,        "tube",        "Tube",               PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeSolid},
-    {ObjectType::Sphere,      "sphere",      "Sphere",             PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeSolid},
-    {ObjectType::Capsule,     "capsule",     "Oil tank / Capsule", PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeSolid},
-    {ObjectType::Nut,         "nut",         "Nut",                PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeSolid | kTypeDynamicHardware},
-    {ObjectType::Washer,      "washer",      "Washer",             PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeSolid | kTypeDynamicHardware},
-    {ObjectType::Bolt,        "bolt",        "Bolt",               PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeSolid | kTypeDynamicHardware},
-    {ObjectType::Spline,      "spline",      "Spline",             PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeCurve},
-    {ObjectType::Square,      "square",      "Square",             PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeCurve},
-    {ObjectType::Circle,      "circle",      "Circle",             PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeCurve},
-    {ObjectType::Polyhedron,  "polyhedron",  "Polyhedron",         PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeCurve},
-    {ObjectType::Text,        "text",        "Text",               PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeCurve},
-    {ObjectType::Helix,       "helix",       "Helix",              PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeCurve},
-    {ObjectType::Gear,        "gear",        "Gear",               PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeCurve},
-    {ObjectType::Pulley,      "pulley",      "Pulley",             PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeCurve},
-    {ObjectType::SplinePatch, "spline_patch","Spline patch",       PivotPolicy::BoundsCenter,   kTypeCreatable | kTypeSplineGenerator | kTypeGeneratorInputs | kTypeShapeOnlyInputs},
-    {ObjectType::Extrude,     "extrude",     "Extrude",            PivotPolicy::BoundsMin,      kTypeCreatable | kTypeSplineGenerator | kTypeGeneratorInputs},
-    {ObjectType::Lathe,       "lathe",       "Lathe",              PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeSplineGenerator | kTypeGeneratorInputs | kTypeShapeOnlyInputs},
-    {ObjectType::Sweep,       "sweep",       "Sweep",              PivotPolicy::BoundsCenter,   kTypeCreatable | kTypeSplineGenerator | kTypeGeneratorInputs | kTypeShapeOnlyInputs},
-    {ObjectType::Unite,       "unite",       "Unite",              PivotPolicy::BoundsCenter,   kTypeCreatable | kTypeSplineGenerator | kTypeGeneratorInputs},
-    {ObjectType::Boolean,     "boolean",     "Boolean",            PivotPolicy::BoundsCenter,   kTypeCreatable | kTypeSplineGenerator | kTypeGeneratorInputs},
-    {ObjectType::Symmetry,    "symmetry",    "Symmetry",           PivotPolicy::Identity,       kTypeCreatable | kTypeGeneratorInputs},
-    {ObjectType::Cloner,      "cloner",      "Cloner",             PivotPolicy::Identity,       kTypeCreatable | kTypeGeneratorInputs | kTypeObjectRefField},
-    {ObjectType::Instance,    "instance",    "Instance",           PivotPolicy::Identity,       kTypeCreatable | kTypeObjectRefField},
-    {ObjectType::Car,         "car",         "Car",                PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeStockAsset | kTypeCreaseAngle},
-    {ObjectType::Tree,        "tree",        "Tree",               PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeDynamicPlant | kTypeCreaseAngle},
-    {ObjectType::Human,       "human",       "Human",              PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeStockAsset | kTypeCreaseAngle},
-    {ObjectType::Render,      "render",      "Camera",             PivotPolicy::Identity,       kTypeCreatable | kTypeCameraPlacement},
-    {ObjectType::Target,      "target",      "Target",             PivotPolicy::Identity,       kTypeCreatable | kTypeObjectRefField},
-    {ObjectType::Infinite,    "infinite",    "Infinite light",     PivotPolicy::Identity,       kTypeCreatable | kTypeLightPlacement},
+    {ObjectType::Group,       EntityKind::Group,       "group",       "Group",              PivotPolicy::Identity,       kTypeCreatable},
+    {ObjectType::Mesh,        EntityKind::Mesh,        "mesh",        "Polygon object",     PivotPolicy::BoundsCenter,   kTypeCreaseAngle},
+    {ObjectType::Cube,        EntityKind::ParamSolid,  "cube",        "Cube",               PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeSolid},
+    {ObjectType::Cylinder,    EntityKind::ParamSolid,  "cylinder",    "Cylinder",           PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeSolid},
+    {ObjectType::Tube,        EntityKind::ParamSolid,  "tube",        "Tube",               PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeSolid},
+    {ObjectType::Sphere,      EntityKind::ParamSolid,  "sphere",      "Sphere",             PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeSolid},
+    {ObjectType::Capsule,     EntityKind::ParamSolid,  "capsule",     "Oil tank / Capsule", PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeSolid},
+    {ObjectType::Nut,         EntityKind::ParamSolid,  "nut",         "Nut",                PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeSolid | kTypeDynamicHardware},
+    {ObjectType::Washer,      EntityKind::ParamSolid,  "washer",      "Washer",             PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeSolid | kTypeDynamicHardware},
+    {ObjectType::Bolt,        EntityKind::ParamSolid,  "bolt",        "Bolt",               PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeSolid | kTypeDynamicHardware},
+    {ObjectType::Spline,      EntityKind::Spline,      "spline",      "Spline",             PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeCurve},
+    {ObjectType::Square,      EntityKind::ParamSpline, "square",      "Square",             PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeCurve},
+    {ObjectType::Circle,      EntityKind::ParamSpline, "circle",      "Circle",             PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeCurve},
+    {ObjectType::Polyhedron,  EntityKind::ParamSpline, "polyhedron",  "Polyhedron",         PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeCurve},
+    {ObjectType::Text,        EntityKind::ParamSpline, "text",        "Text",               PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeCurve},
+    {ObjectType::Helix,       EntityKind::ParamSpline, "helix",       "Helix",              PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeCurve},
+    {ObjectType::Gear,        EntityKind::ParamSpline, "gear",        "Gear",               PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeCurve},
+    {ObjectType::Pulley,      EntityKind::ParamSpline, "pulley",      "Pulley",             PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeCurve},
+    {ObjectType::SplinePatch, EntityKind::SplinePatch, "spline_patch","Spline patch",       PivotPolicy::BoundsCenter,   kTypeCreatable | kTypeSplineGenerator | kTypeGeneratorInputs | kTypeShapeOnlyInputs},
+    {ObjectType::Extrude,     EntityKind::Extrude,     "extrude",     "Extrude",            PivotPolicy::BoundsMin,      kTypeCreatable | kTypeSplineGenerator | kTypeGeneratorInputs},
+    {ObjectType::Lathe,       EntityKind::Lathe,       "lathe",       "Lathe",              PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeSplineGenerator | kTypeGeneratorInputs | kTypeShapeOnlyInputs},
+    {ObjectType::Sweep,       EntityKind::Sweep,       "sweep",       "Sweep",              PivotPolicy::BoundsCenter,   kTypeCreatable | kTypeSplineGenerator | kTypeGeneratorInputs | kTypeShapeOnlyInputs},
+    {ObjectType::Unite,       EntityKind::Unite,       "unite",       "Unite",              PivotPolicy::BoundsCenter,   kTypeCreatable | kTypeSplineGenerator | kTypeGeneratorInputs},
+    {ObjectType::Boolean,     EntityKind::Boolean,     "boolean",     "Boolean",            PivotPolicy::BoundsCenter,   kTypeCreatable | kTypeSplineGenerator | kTypeGeneratorInputs},
+    {ObjectType::Symmetry,    EntityKind::Symmetry,    "symmetry",    "Symmetry",           PivotPolicy::Identity,       kTypeCreatable | kTypeGeneratorInputs},
+    {ObjectType::Cloner,      EntityKind::Cloner,      "cloner",      "Cloner",             PivotPolicy::Identity,       kTypeCreatable | kTypeGeneratorInputs | kTypeObjectRefField},
+    {ObjectType::Instance,    EntityKind::Instance,    "instance",    "Instance",           PivotPolicy::Identity,       kTypeCreatable | kTypeObjectRefField},
+    {ObjectType::Car,         EntityKind::StockAsset,  "car",         "Car",                PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeStockAsset | kTypeCreaseAngle},
+    {ObjectType::Tree,        EntityKind::Plant,       "tree",        "Tree",               PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeDynamicPlant | kTypeCreaseAngle},
+    {ObjectType::Human,       EntityKind::StockAsset,  "human",       "Human",              PivotPolicy::AuthoredOrigin, kTypeCreatable | kTypeStockAsset | kTypeCreaseAngle},
+    {ObjectType::Render,      EntityKind::Camera,      "render",      "Camera",             PivotPolicy::Identity,       kTypeCreatable | kTypeCameraPlacement},
+    {ObjectType::Target,      EntityKind::Target,      "target",      "Target",             PivotPolicy::Identity,       kTypeCreatable | kTypeObjectRefField},
+    {ObjectType::Infinite,    EntityKind::Light,       "infinite",    "Infinite light",     PivotPolicy::Identity,       kTypeCreatable | kTypeLightPlacement},
 };
 
 hash::FrameValue makeFvNumber(f64 v) {
@@ -329,7 +329,7 @@ std::span<const DefaultParamValue> creationDefaultsForType(ObjectType type) noex
     }
 }
 
-hash::FrameValue defaultParamsObject(ObjectType type, bool creationDefaults) {
+hash::FrameValue defaultParamsObject(ObjectType type) {
     hash::FrameValue obj;
     obj.kind = hash::FrameValue::Kind::Object;
     const auto defs = creationDefaultsForType(type);
@@ -341,12 +341,6 @@ hash::FrameValue defaultParamsObject(ObjectType type, bool creationDefaults) {
         case VK::String:
         case VK::Enum:    obj.objectVal.emplace_back(std::string(d.key), makeFvString(d.strVal)); break;
         }
-    }
-    if (!creationDefaults) {
-        // Legacy SPL1 / definitions first-choice defaults for Catalogue compatibility if ever requested.
-        if (type == ObjectType::Cloner) setObjectField(obj, "type", makeFvString("radial"));
-        else if (type == ObjectType::Sweep) setObjectField(obj, "movement", makeFvString("parallel"));
-        else if (type == ObjectType::Render) setObjectField(obj, "environment", makeFvString("off"));
     }
     return obj;
 }
@@ -377,7 +371,7 @@ ParamStatus validateAndNormalizeParams(ObjectType type,
     }
 
     // Seed effective params from creation defaults + validated baseParams.
-    hash::FrameValue effective = defaultParamsObject(type, true);
+    hash::FrameValue effective = defaultParamsObject(type);
     if (baseParams && baseParams->kind == hash::FrameValue::Kind::Object) {
         for (const auto& [bk, bv] : baseParams->objectVal) {
             if (!isCanonicalParamKey(type, bk)) continue;

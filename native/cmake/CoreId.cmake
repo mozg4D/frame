@@ -6,7 +6,8 @@ function(frame_core_identity)
         set(watch CONFIGURE_DEPENDS)
     endif()
     set(inputs CMakeLists.txt cmake/CoreId.cmake cmake/pack_patch.py
-        cmake/CompileSlang.cmake shaders/spline_rmf_ribbon.slang src/core_sources.cmake wasm/CMakeLists.txt)
+        cmake/CompileSlang.cmake shaders/spline_rmf_ribbon.slang src/core_sources.cmake
+        src/platform/available_memory.cpp wasm/CMakeLists.txt)
     file(GLOB shared_slang RELATIVE "${root}" ${watch} "${root}/shaders/shared/*.slang" "${root}/shaders/shared/*.h")
     list(APPEND inputs ${shared_slang})
     foreach(dir src/core src/scene src/geometry src/io src/editor wasm)

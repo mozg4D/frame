@@ -10,7 +10,7 @@ import {connectNativeBridge, option, repoRoot} from './native-test-harness.mjs';
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const frameWasm=await loadActualBrowserFrameWasmCore();
 const codec=Function('globalThis','defaults','definitions',extractBetween(html,'function frameCellLoops(','// The cubic kernel')
-  +';return createFrameSplineCodec(["spline"]);')({frameWasm},fields=>({...fields}),{spline:['Spline','',{'angle approximation':10}]});
+  +';return createFrameSplineCodec(["spline"]);')({frameWasm},type=>({...frameWasm.creationCatalog().byKey.get(type).defaults}),{spline:['Spline','',{'angle approximation':10}]});
 const id='123456789abcdef0123456789abcdef0';
 const expected={
   version:2,next:73,approximation:{angle:13},vertices:{v1:[1.123456789012345,0,0],v2:[8,0,0]},
@@ -191,7 +191,7 @@ function checkCellWire(core) {
 if(process.argv.includes('--wire')) {
   const {loadFrameWasm}=await import('../native/wasm/frame_wasm_loader.mjs');
   checkCellWire(frameWasm);
-  const loader=await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm',import.meta.url)));
+  const loader=await loadFrameWasm();
   checkCellWire(loader);
   const ex=loader.exports,p=ex.frame_wasm_alloc(32);
   assert(p);

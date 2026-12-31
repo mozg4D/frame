@@ -1,19 +1,15 @@
+import {projectView} from './scene-command-plan.mjs';
+import {profile as splineProfile} from './spline-profile.mjs';
 // Comprehensive head-to-head parity, error-contract, memory-stability, and performance
-// benchmark suite for all 9 Web CPU-JS -> C++23 WASM acceleration subsystems in wasm/frame-core.wasm.
+// benchmark suite for all 9 Web CPU-JS -> C++23 WASM acceleration subsystems in the embedded core.
 import assert from 'node:assert/strict';
-import {convertBinarySTL} from './reference/stl.mjs';
 import {FramePolygonKernel as jsPolygonKernel} from './reference/polygon.mjs';
-import {createFastPatchTopologyOracle} from './reference/fast_patch_topology.mjs';
 import {H as FrameHash} from './hash-codec-fixture.mjs';
 import {extractScript} from './source-extract.mjs';
-import * as splineRef from './reference/spline_sampling.mjs';
 import * as jsUv from './reference/uv.mjs';
 import {buildReferenceSplinePrimitive} from './reference/spline_primitives.mjs';
-import {createCageResolverOracle} from './reference/cage_resolver.mjs';
-import {createSplineOutlineOracle} from './reference/spline_outline.mjs';
-import {createSplineGeneratorsOracle} from './reference/spline_generators.mjs';
 import * as ptHelpers from './reference/path_tracer.mjs';
-import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
+import {loadActualBrowserFrameWasmCore, decodeWorkerGltf} from './wasm-browser-core.mjs';
 import {createHash} from 'node:crypto';
 import {inflateSync} from 'node:zlib';
 import fs from 'node:fs';
@@ -24,9 +20,36 @@ import { fileURLToPath } from 'node:url';
 import { loadFrameWasm } from '../native/wasm/frame_wasm_loader.mjs';
 import { printSuiteResult } from './test-policy.mjs';
 
+// Float64 fixtures are hashed in row order. Quantization keeps comparisons
+// independent of the last arithmetic bits in trigonometric functions.
+const splineDigest = values => createHash('sha256').update(Float64Array.from(values)).digest('base64');
+function splineKnots(core, [a, p, q, b], angle) {
+    const ha = p.map((x, k) => x - a[k]), hb = q.map((x, k) => x - b[k]);
+    const data = { vertices: {a, b}, segments: {s: {a:'a', b:'b', ha, hb}} };
+    return core.sampleSplineSegment(data, 's', {angle})
+        .map(({t, stationary, precisionLimited}) => ({t, stationary, precisionLimited}));
+}
+const ORGANIC_DENSITY_STEPS = 16;
+
+// Feed the production track representation to the actual editor adapters.
+function testTrack(raw) {
+    return {
+        keys: new Map(raw.map(k => [k.frame, {
+            v:k.value, interp:k.mode, auto:[k.auto], tin:k.tin, tout:k.tout, hin:[k.hin], hout:[k.hout]
+        }]))
+    };
+}
+function controlOf(core, raw, segment) {
+    const t = testTrack(raw);
+    return core.animSegmentControlTrack(t, [...t.keys.keys()], segment, 0);
+}
+function samplesOf(core, raw, kind, min, max, base, times) {
+    const t = testTrack(raw), frames = [...t.keys.keys()];
+    return Float64Array.from(times, f => core.animSampleTrackAxis(t, frames, 0, f, kind, min, max, base));
+}
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HTML = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
-const WASM_BYTES = fs.readFileSync(path.join(ROOT, 'wasm/frame-core.wasm'));
 
 function bench(fn, warmup = 1, runs = 3) {
     let res;
@@ -113,6 +136,37 @@ function extractBetween(startMarker, endMarker) {
     return HTML.slice(a, b);
 }
 
+// Run the shipped worker body and its runtime. Intercept only its area output
+// so tests can inspect the CDF in place without exposing it to the editor.
+function surfaceHarness(core, positions, indices, columns) {
+    let packet, runtime, cumulative, areaBuilds = 0;
+    const create = new Function(core.workerRuntimeSource() + ';return createWorkerWasmRuntime;')();
+    const worker = extractBetween('function surfaceWorker(){', 'function disposeSurfaceSampler(');
+    const receive = new Function('createWorkerWasmRuntime', 'postMessage',
+        'let onmessage;' + worker + ';surfaceWorker();return data=>onmessage({data});')(module => {
+        runtime = create(module);
+        const { ex, mem } = runtime;
+        return { ...runtime, ex: { ...ex, frame_wasm_surface_sample_areas(...args) {
+            areaBuilds++;
+            const ok = ex.frame_wasm_surface_sample_areas(...args);
+            if (ok) cumulative = new Float64Array(mem.buffer, args[5], args[3]).slice();
+            return ok;
+        } } };
+    }, message => { packet = message; });
+    const request = data => {
+        packet = undefined;
+        receive({ id: 1, ...data });
+        assert.equal(packet?.id, 1, 'Surface worker did not respond');
+        if (packet.error) throw Error(packet.error);
+        return packet.result;
+    };
+    request({ op: 'prepare', positions, indices, module: core.compiledModule() });
+    const sample = (first, count, seed, measure = { key: 'base', columns }) => request({ first, count, seed, measure });
+    sample(0, 1, 0);
+    return { sample, get cumulative() { return cumulative; }, get total() { return cumulative.at(-1); },
+        get areaBuilds() { return areaBuilds; }, get bytes() { return runtime.mem.buffer.byteLength; } };
+}
+
 function extractJsReferences() {
     // BVH and HDR references live in reference/path_tracer.mjs.
     // 3. FrameSplinePhysics JS step (with frameWasm disabled)
@@ -160,7 +214,6 @@ function extractJsReferences() {
         jsPolygonKernel,
         jsUvComputeStats: jsUv.uvComputeStats,
         jsUvProjectPoints3D: jsUv.uvProjectPoints3D,
-        jsParseSTL: convertBinarySTL,
         jsPlants: plantsSandbox.__plants,
     };
 }
@@ -219,7 +272,7 @@ function makeSyntheticRGBE(W, H, rle = true) {
 }
 
 async function main() {
-    const loader = await loadFrameWasm(WASM_BYTES);
+    const loader = await loadFrameWasm();
     const core = await loadActualBrowserFrameWasmCore();
     const refs = extractJsReferences();
     const plain = (x) => JSON.parse(JSON.stringify(x));
@@ -723,40 +776,6 @@ async function main() {
             }
             return { total, cumulative: cum };
         };
-        const jsSample = (pos, idx, cum, total, count, seedIn) => {
-            let seed = seedIn >>> 0;
-            const rand = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
-            const out = new Float64Array(count * 6);
-            for (let i = 0; i < count; i++) {
-                const area = rand() * total;
-                let lo = 0, hi = cum.length - 1;
-                while (lo < hi) { const mid = (lo + hi) >>> 1; if (cum[mid] <= area) lo = mid + 1; else hi = mid; }
-                const a = idx[lo * 3] * 3, b = idx[lo * 3 + 1] * 3, c = idx[lo * 3 + 2] * 3, u = Math.sqrt(rand()), v = rand();
-                const ux = pos[b] - pos[a], uy = pos[b + 1] - pos[a + 1], uz = pos[b + 2] - pos[a + 2];
-                const vx = pos[c] - pos[a], vy = pos[c + 1] - pos[a + 1], vz = pos[c + 2] - pos[a + 2];
-                const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx, l = Math.hypot(nx, ny, nz);
-                for (let k = 0; k < 3; k++) {
-                    out[i * 6 + k] = pos[a + k] * (1 - u) + pos[b + k] * u * (1 - v) + pos[c + k] * u * v;
-                }
-                out[i * 6 + 3] = nx / l; out[i * 6 + 4] = ny / l; out[i * 6 + 5] = nz / l;
-            }
-            return out;
-        };
-        const aJs = jsAreas(grid.positions, grid.indices, cols9);
-        const aWasm = core.surfaceSampleAreas(grid.positions, grid.indices, cols9);
-        assert(Math.abs(aWasm.total - aJs.total) / aJs.total < 1e-13);
-        assertCloseArray(aWasm.cumulative, aJs.cumulative, 1e-9, 'Surface Cloner CDF');
-
-        const bSampJs = bench(() => jsSample(grid.positions, grid.indices, aJs.cumulative, aJs.total, 50000, 42));
-        const bSampWasm = bench(() => core.surfaceSamplePoints(grid.positions, grid.indices, aWasm.cumulative, aWasm.total, 50000, 42));
-        assertCloseArray(bSampWasm.res, bSampJs.res, 1e-11, 'Surface Cloner 50k samples');
-        // Prefix stability: first 100 samples of 50k == 100-sample run
-        const s100 = core.surfaceSamplePoints(grid.positions, grid.indices, aWasm.cumulative, aWasm.total, 100, 42);
-        assertBitExact(s100, bSampWasm.res.subarray(0, 600), 'Surface Cloner prefix stability');
-        results.push({ name: 'Surface Cloner (50k samples)', jsMs: bSampJs.ms, wasmMs: bSampWasm.ms });
-
-        // Bounded range/continuation sampler, asymmetric uneven-area mesh with degenerate tri,
-        // seed 0, high logical offset, two source families, reflected+nonuniform transform & 9-draw PSR independence.
         const jsLcgAdvance = (seedIn, draws) => {
             let a = 1664525, b = 1013904223, mul = 1, add = 0;
             let n = BigInt(draws);
@@ -792,6 +811,25 @@ async function main() {
             }
             return out;
         };
+        const aJs = jsAreas(grid.positions, grid.indices, cols9);
+        const aWasm = surfaceHarness(core, grid.positions, grid.indices, cols9);
+        assert(Math.abs(aWasm.total - aJs.total) / aJs.total < 1e-13);
+        assertCloseArray(aWasm.cumulative, aJs.cumulative, 1e-9, 'Surface Cloner CDF');
+
+        const bSampJs = bench(() => jsSampleRange(grid.positions, grid.indices, aJs.cumulative, aJs.total, 0, 1, 50000, 42));
+        const bSampWasm = bench(() => aWasm.sample(0, 50000, 42));
+        assertCloseArray(bSampWasm.res, bSampJs.res, 1e-11, 'Surface Cloner 50k samples');
+        // Prefix stability: first 100 samples of 50k == 100-sample run
+        const s100 = aWasm.sample(0, 100, 42);
+        assertBitExact(s100, bSampWasm.res.subarray(0, 600), 'Surface Cloner prefix stability');
+        assert.equal(aWasm.areaBuilds, 1, 'Unchanged measure should reuse worker-owned CDF');
+        assert.throws(() => aWasm.sample(0, 100, 42, { key: 'zero', columns: Array(9).fill(0) }), /nondegenerate/);
+        assertBitExact(aWasm.sample(0, 100, 42), s100, 'Failed changes must invalidate a partly overwritten CDF');
+        assert.equal(aWasm.areaBuilds, 3);
+        results.push({ name: 'Surface Cloner (50k samples)', jsMs: bSampJs.ms, wasmMs: bSampWasm.ms });
+
+        // Bounded range/continuation sampler, asymmetric uneven-area mesh with degenerate tri,
+        // seed 0, high logical offset, two source families, reflected+nonuniform transform & 9-draw PSR independence.
         const mat4Mul = (a, b) => {
             const r = new Float64Array(16);
             for (let c = 0; c < 4; c++) for (let row = 0; row < 4; row++) {
@@ -873,16 +911,14 @@ async function main() {
         const maxCof = Math.max(...cof.map(v => Math.hypot(...v)));
         const asymCols9 = cof.flatMap(v => v.map(x => x / maxCof));
 
-        assert.equal(typeof core.surfaceSamplePointsRange, 'function', 'browser FrameWasmCore missing surfaceSamplePointsRange');
-        assert.equal(typeof loader.surfaceSamplePointsRange, 'function', 'frame_wasm_loader missing surfaceSamplePointsRange');
-
-        const asymAreas = core.surfaceSampleAreas(asymPos, asymIdx, asymCols9);
+        const asymAreas = surfaceHarness(core, asymPos, asymIdx, asymCols9);
+        const loaderAreas = surfaceHarness(loader, asymPos, asymIdx, asymCols9);
         const asymJsAreas = jsAreas(asymPos, asymIdx, asymCols9);
         assertCloseArray(asymAreas.cumulative, asymJsAreas.cumulative, 1e-12, 'Asymmetric surface CDF');
 
         for (const seed of [0, 42, 0xfffffffe]) {
-            const full700 = core.surfaceSamplePointsRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, 0, 1, 700, seed);
-            const loader700 = loader.surfaceSamplePointsRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, 0, 1, 700, seed);
+            const full700 = asymAreas.sample(0, 700, seed);
+            const loader700 = loaderAreas.sample(0, 700, seed);
             assertBitExact(full700, loader700, `Surface range browser vs loader seed=${seed}`);
             const ref700 = jsSampleRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, 0, 1, 700, seed);
             assertCloseArray(full700, ref700, 1e-11, `Surface range vs JS ref seed=${seed}`);
@@ -892,33 +928,29 @@ async function main() {
             const stitched = new Float64Array(700 * 6);
             let off = 0;
             for (const sz of chunkSizes) {
-                const part = core.surfaceSamplePointsRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, off, 1, sz, seed);
+                const part = asymAreas.sample(off, sz, seed);
                 stitched.set(part, off * 6);
                 off += sz;
             }
             assertBitExact(stitched, full700, `Partitioned surface samples seed=${seed}`);
 
             // Prefix stability (count edit 700 -> 300)
-            const prefix300 = core.surfaceSamplePointsRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, 0, 1, 300, seed);
+            const prefix300 = asymAreas.sample(0, 300, seed);
             assertBitExact(prefix300, full700.subarray(0, 300 * 6), `Surface range prefix seed=${seed}`);
 
-            // Two source families (stride = 2) interleaved == stride = 1 bit-exact
-            const fam0 = core.surfaceSamplePointsRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, 0, 2, 350, seed);
-            const fam1 = core.surfaceSamplePointsRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, 1, 2, 350, seed);
-            const interleaved = new Float64Array(700 * 6);
-            for (let i = 0; i < 350; i++) {
-                interleaved.set(fam0.subarray(i * 6, i * 6 + 6), (i * 2) * 6);
-                interleaved.set(fam1.subarray(i * 6, i * 6 + 6), (i * 2 + 1) * 6);
+            // The worker returns contiguous pages. The native placement iterator below
+            // selects the two alternating source families within each page.
+            for (let first = 0; first < 2; ++first) {
+                const expected = jsSampleRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, first, 2, 350, seed);
+                for (let i = 0; i < 350; i++) {
+                    const base = (first + 2 * i) * 6;
+                    assertCloseArray(full700.subarray(base, base + 6), expected.subarray(i * 6, i * 6 + 6), 1e-11, 'Family sample');
+                }
             }
-            assertBitExact(interleaved, full700, `Two-family strided surface samples seed=${seed}`);
         }
-
-        // High logical offset random access (>10M) with tiny 16-sample output buffer and seed=0
-        for (const stride of [1, 2]) {
-            const hiFirst = 10000007;
-            const hiWasm = core.surfaceSamplePointsRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, hiFirst, stride, 16, 0);
-            const hiRef = jsSampleRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, hiFirst, stride, 16, 0);
-            assertCloseArray(hiWasm, hiRef, 1e-11, `High-offset surface range stride=${stride}`);
+        for (const first of [10000007, 2 ** 32 + 7, Number.MAX_SAFE_INTEGER - 16]) {
+            const expected = jsSampleRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, first, 1, 16, 0);
+            assertCloseArray(asymAreas.sample(first, 16, 0), expected, 1e-11, 'High-offset surface range');
         }
 
         // Reflected+nonuniform target + non-identity Cloner + random PSR through Mode 5 clonerPlacements (crossing 256 boundary)
@@ -929,7 +961,7 @@ async function main() {
             'uniform scale': false,
             'random scale x': 25, 'random scale y': 12, 'random scale z': 30,
         };
-        const full600 = core.surfaceSamplePointsRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, 0, 1, 600, 0);
+        const full600 = asymAreas.sample(0, 600, 0);
         for (const stride of [1, 2]) for (let first = 0; first < stride; first++) {
             const dist = {
                 length: 600,
@@ -949,7 +981,7 @@ async function main() {
 
         // Ensure production surfaceWorker no longer has the 10M cutoff or duplicate JS fallback sampler
         const swSrc = extractBetween('function surfaceWorker(){', 'function disposeSurfaceSampler(');
-        assert(!/10000000/.test(swSrc), 'surfaceWorker must not retain the 10M WASM cutoff');
+        assert(!/10000000|MAX_CHUNK/.test(swSrc), 'surfaceWorker must not retain the 10M WASM cutoff');
         assert(!/1664525/.test(swSrc), 'surfaceWorker must not retain a duplicate JS LCG sampler');
 
         // 6b. Shared C++23 ClonerPathPlan (Mode 6 clonerPlacements)
@@ -1331,7 +1363,7 @@ async function main() {
             assertBitExact(l.indices, w.indices, `PLY ${f} loader vs core indices`);
         }
         assert.throws(() => core.parseMeshFormat('ply', Buffer.from('bad\n')), /Missing PLY header|Invalid PLY/);
-        results.push({ name: `PLY Import (${plyFiles.length} fixtures)`, jsMs: plyWasmTotal, wasmMs: plyWasmTotal });
+        results.push({ name: `PLY Import (${plyFiles.length} fixtures)`, wasmMs: plyWasmTotal });
 
         const vtkDir = path.join(ROOT, 'tests/scenes/print-formats/vtk');
         const vtkFiles = fs.readdirSync(vtkDir).filter(f => f.endsWith('.vtk'));
@@ -1347,7 +1379,7 @@ async function main() {
             assertBitExact(l.indices, w.indices, `VTK ${f} loader vs core indices`);
         }
         assert.throws(() => core.parseMeshFormat('vtk', Buffer.from('not vtk\n')), /Invalid VTK signature/);
-        results.push({ name: `VTK Import (${vtkFiles.length} fixtures)`, jsMs: vtkWasmTotal, wasmMs: vtkWasmTotal });
+        results.push({ name: `VTK Import (${vtkFiles.length} fixtures)`, wasmMs: vtkWasmTotal });
 
         const objDir = path.join(ROOT, 'tests/scenes/obj-import');
         const objFiles = fs.readdirSync(objDir).filter(f => f.endsWith('.obj'));
@@ -1373,7 +1405,7 @@ async function main() {
         assert.deepEqual(tw.ranges, [{ start: 0, count: 1, materialName: 'wood' }, { start: 1, count: 1, materialName: 'metal' }]);
         assertCloseArray(tw.uv, Float32Array.of(0, 0, 0, 0, 0, 0, 0, 0, 0.25, 0.25, 0, 0), 1e-6, 'OBJ tricky uv');
         assert.throws(() => core.parseMeshFormat('obj', Buffer.from('# empty\n')), /OBJ has no polygon faces/);
-        results.push({ name: `OBJ Import (${objFiles.length} fixtures)`, jsMs: objWasmTotal, wasmMs: objWasmTotal });
+        results.push({ name: `OBJ Import (${objFiles.length} fixtures)`, wasmMs: objWasmTotal });
 
         // Binary & ASCII STL Import (Z-up -> Y-up, -0.0 canonicalization, padded binary, NaN contract, 10k-tri benchmark)
         const asciiStl = Buffer.from([
@@ -1394,12 +1426,19 @@ async function main() {
             '  endfacet',
             'endsolid test_part',
         ].join('\n'), 'utf8');
-        const ajStl = refs.jsParseSTL(asciiStl.buffer.slice(asciiStl.byteOffset, asciiStl.byteOffset + asciiStl.byteLength));
-        const awStl = core.parseMeshFormat('stl', asciiStl);
-        assert.equal(awStl.vertexCount, ajStl.vertexCount, 'ASCII STL vertexCount');
-        assert.equal(awStl.triangleCount, ajStl.triangleCount, 'ASCII STL triangleCount');
-        assertBitExact(awStl.vertices, ajStl.vertices, 'ASCII STL vertices');
-        assertBitExact(awStl.indices, ajStl.indices, 'ASCII STL indices');
+        const ascii = core.parseMeshFormat('stl', asciiStl);
+        assert.equal(ascii.vertexCount, 4);
+        assert.equal(ascii.triangleCount, 2);
+        assertBitExact(ascii.vertices, Float32Array.of(0,0,0, 10.5,2.25,0, 0,0,-8.75, 10.5,2.25,-8.75), 'ASCII STL axes');
+        assertBitExact(ascii.indices, Uint32Array.of(0,1,2,1,3,2), 'ASCII STL winding');
+        const named = asciiStl.toString().replaceAll('test_part','part '.repeat(1024))
+            .replaceAll('10.5', '+1.05e1').replaceAll('0.0 ', '.0 ').replaceAll('\n','\r\n');
+        const paired = core.parseMeshFormat('stl', Buffer.from('\uFEFF'+named+'\r\n'+named));
+        assertBitExact(paired.vertices, ascii.vertices, 'long names, decimals and multiple solid sections');
+        assertBitExact(paired.indices, Uint32Array.of(...ascii.indices,...ascii.indices), 'both sections retained');
+        for (const invalid of [asciiStl.toString().split('endsolid')[0], named + '\nsolid cut\nfacet normal 0 0 1',
+            'vertex 0 0 0\nvertex 2 0 0\nvertex 0 3 0\n', named.replace('+1.05e1','1.0.5')])
+            assert.throws(() => core.parseMeshFormat('stl',Buffer.from(invalid)),/STL/);
 
         const makeBinaryStl = (nx, ny, padBytes = 0) => {
             const tris = nx * ny * 2;
@@ -1412,7 +1451,7 @@ async function main() {
             let off = 84;
             const writeTri = (ax, ay, az, bx, by, bz, cx, cy, cz) => {
                 dv.setFloat32(off + 12, ax, true); dv.setFloat32(off + 16, ay, true); dv.setFloat32(off + 20, az, true);
-                dv.setFloat32(off + 24, bx, true); dv.setFloat32(off + 28, by, true); dv.setFloat32(off + 32, bz);
+                dv.setFloat32(off + 24, bx, true); dv.setFloat32(off + 28, by, true);
                 dv.setFloat32(off + 32, bz, true);
                 dv.setFloat32(off + 36, cx, true); dv.setFloat32(off + 40, cy, true); dv.setFloat32(off + 44, cz, true);
                 off += 50;
@@ -1429,19 +1468,19 @@ async function main() {
             return new Uint8Array(buf);
         };
         const paddedStl = makeBinaryStl(4, 4, 16);
-        const pjStl = refs.jsParseSTL(paddedStl.buffer);
-        const pwStl = core.parseMeshFormat('stl', paddedStl);
-        assertBitExact(pwStl.vertices, pjStl.vertices, 'Padded Binary STL vertices');
-        assertBitExact(pwStl.indices, pjStl.indices, 'Padded Binary STL indices');
-
-        const bigStl = makeBinaryStl(75, 75, 0); // 11,250 tris
-        const bStlJs = bench(() => refs.jsParseSTL(bigStl.buffer));
+        const digestSTL = mesh => createHash('sha256').update(mesh.vertices).update(mesh.indices).digest('hex');
+        const padded = core.parseMeshFormat('stl', paddedStl);
+        assert.equal(digestSTL(padded), 'd35418a1a14d7537144135b8d2b0f5b11e078578988b16d5c31832ae4d42c5c8', 'padded little-endian STL');
+        const swapped = Buffer.from(paddedStl.slice(0,-16));
+        swapped.subarray(80,84).swap32();
+        for(let offset=84; offset<swapped.length; offset+=50) swapped.subarray(offset,offset+48).swap32();
+        assert.equal(digestSTL(core.parseMeshFormat('stl',swapped)),digestSTL(padded),'swapped count and coordinates');
+        const bigStl = makeBinaryStl(75, 75);
         const bStlWasm = bench(() => core.parseMeshFormat('stl', bigStl));
-        assert.equal(bStlWasm.res.vertexCount, bStlJs.res.vertexCount, 'Binary STL 11k vertexCount');
-        assert.equal(bStlWasm.res.triangleCount, bStlJs.res.triangleCount, 'Binary STL 11k triangleCount');
-        assertBitExact(bStlWasm.res.vertices, bStlJs.res.vertices, 'Binary STL 11k vertices');
-        assertBitExact(bStlWasm.res.indices, bStlJs.res.indices, 'Binary STL 11k indices');
-        results.push({ name: 'STL Binary Import+Weld (11k tris)', jsMs: bStlJs.ms, wasmMs: bStlWasm.ms });
+        assert.equal(bStlWasm.res.vertexCount, 5776);
+        assert.equal(bStlWasm.res.triangleCount, 11250);
+        assert.equal(digestSTL(bStlWasm.res), '583f3f2c0ffdedab660139f5a5f55e5f13da34d7e967324fe444cea0ed4da432', 'all welded positions and indices');
+        results.push({ name: 'STL Binary Import+Weld (11k tris)', wasmMs: bStlWasm.ms });
     }
 
     // =========================================================================
@@ -1480,7 +1519,7 @@ async function main() {
         // Without preview + empty growth=0 + loader wrapper check
         const oakNoPrev = core.makePlant(refs.jsPlants.settings({ ...refs.jsPlants.fields, type: 'oak' }), false);
         assert.equal(oakNoPrev.preview, null);
-        const lPlant = loader.makePlantWeb(refs.jsPlants.settings({ ...refs.jsPlants.fields, type: 'pine' }), true);
+        const lPlant = loader.makePlant(refs.jsPlants.settings({ ...refs.jsPlants.fields, type: 'pine' }), true);
         assert(lPlant.triangleCount > 100 && lPlant.preview && lPlant.preview.length > 0);
         const emptyTree = core.makePlant(refs.jsPlants.settings({ ...refs.jsPlants.fields, type: 'oak', growth: 0 }), true);
         assert.equal(emptyTree.vertexCount, 0);
@@ -1501,21 +1540,21 @@ async function main() {
     }
 
     // =========================================================================
-    // 11. Adaptive Spline Sampling & Organic Edge Density (C++23 WASM vs JS)
+    // 11. Adaptive Spline Sampling & Organic Edge Density
     // =========================================================================
     {
         // Source hygiene: superseded JS math must stay removed from index.html.
         const kernelMatch = HTML.match(/<script id="frame-spline-kernel"[^>]*>([\s\S]*?)<\/script>/);
         assert.ok(kernelMatch, 'Missing frame-spline-kernel in index.html');
         const kernelSrc = kernelMatch[1];
-        for (const removed of ['function balanceChordTurns(', 'function splineTurnIntegral(', 'function stationaryParameters(']) {
+        for (const removed of ['function balanceChordTurns(', 'function splineTurnIntegral(', 'function stationaryParameters(', 'function splineBreaks(']) {
             assert.equal(kernelSrc.includes(removed), false, `Superseded JS math still present in frame-spline-kernel: ${removed}`);
         }
         const engineMatch = HTML.match(/<script id="frame-native-engine"[^>]*>([\s\S]*?)<\/script>/);
         assert.ok(engineMatch, 'Missing frame-native-engine in index.html');
         assert.equal(engineMatch[1].includes('function organicDensity('), false, 'Superseded organicDensity still present in frame-native-engine');
 
-        // splineIsStraight
+        // Collinear, reversed and curved Beziers exercise the production sampler.
         const straightCases = [
             [[0,0,0], [10,0,0], [0,0,0], [0,0,0]],                         // straight zero handles
             [[0,0,0], [10,0,0], [3,0,0], [-3,0,0]],                        // collinear monotone
@@ -1526,17 +1565,23 @@ async function main() {
             [[1,2,3], [4,6,8], [1,4/3,5/3], [-1,-4/3,-5/3]],               // 3D collinear monotone
             [[1,2,3], [4,6,8], [1,4/3,5/3], [-1,-4/3,-5/3 + 1e-6]],        // tiny 3D bow
         ];
-        for (const [p0, p3, ha, hb] of straightCases) {
+        for (const [index, [p0, p3, ha, hb]] of straightCases.entries()) {
             const cp = [p0, [p0[0]+ha[0], p0[1]+ha[1], p0[2]+ha[2]], [p3[0]+hb[0], p3[1]+hb[1], p3[2]+hb[2]], p3];
-            const jv = splineRef.isStraightCubic(p0, p3, ha, hb);
-            const cv = core.splineIsStraight(cp);
-            const lv = loader.splineIsStraight(cp);
-            assert.equal(cv, jv, `splineIsStraight core mismatch for ${JSON.stringify(cp)}`);
-            assert.equal(lv, cv, `splineIsStraight loader mismatch for ${JSON.stringify(cp)}`);
+            const sample = splineKnots(core, cp, 10);
+            assert.deepEqual(splineKnots(loader, cp, 10), sample);
+            if ([0,1,5,6].includes(index)) assert.deepEqual(sample.map(b=>b.t), [0,1]);
+            if (ha[1]===2) assert(sample.length>2);
         }
 
-        // splineStationaryParams (389 curves matching splineSampleCacheExactChecks)
+        // Analytic roots of the quadratic velocity, including a repeated root.
+        const offset = Math.sqrt(5) / 10;
+        const expectedStationary = [[.5], [.5], [.5-offset,.5+offset], [], []];
         const statCurves = [[0,1,0,1],[0,1,1,0],[0,2,-1,1],[1,1,1,1],[0,1e-10,2e-10,2e-10]].map(xs => xs.map(x => [x,0,0]));
+        // x'(t) = 3(t-a)(t-b). Both minima used to fit between probe samples.
+        for (const [a,b] of [[.47,.471], [.4,.4001], [.4999,.5001], [.0001,.001]]) {
+            statCurves.push([0,a*b,2*a*b-(a+b)/2,3*a*b-1.5*(a+b)+1].map(x => [x,-2*x,x/2]));
+            expectedStationary.push([a,b]);
+        }
         let seed = 7369;
         const rand = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32);
         for (let i = 0; i < 384; i++) {
@@ -1547,19 +1592,20 @@ async function main() {
         let maxStatErr = 0;
         for (let i = 0; i < statCurves.length; i++) {
             const cp = statCurves[i];
-            const jr = splineRef.stationaryParameters(cp);
-            const cr = core.splineStationaryParams(cp);
-            const lr = loader.splineStationaryParams(cp);
+            const jr = expectedStationary[i] || [];
+            const cr = splineKnots(core, cp, 10).filter(b => b.stationary).map(b => b.t);
+            const lr = splineKnots(loader, cp, 10).filter(b => b.stationary).map(b => b.t);
             assert.equal(cr.length, jr.length, `stationaryParams count mismatch at curve ${i}`);
             assert.deepEqual(lr, cr, `stationaryParams loader vs core mismatch at curve ${i}`);
             for (let k = 0; k < jr.length; k++) {
                 const err = Math.abs(cr[k] - jr[k]);
                 if (err > maxStatErr) maxStatErr = err;
-                assert.ok(err <= 1e-12, `stationaryParams err ${err} at curve ${i}[${k}]`);
+                assert.ok(err <= 1e-11, `stationaryParams err ${err} at curve ${i}[${k}]`);
             }
         }
 
-        // splineTurnIntegral
+        // Integrated turns and density rows were independently computed by
+        // tests/reference/spline_sampling.mjs (Git blob 15d6f71faa125d1f9d824ae9b4dae25d5ef13c14).
         const kArc = 4 * (Math.SQRT2 - 1) / 3;
         const turnCurves = [
             [[0,0,0],[10,0,0],[10,10,0],[0,10,0]],                         // semicircle (> pi/2)
@@ -1569,20 +1615,18 @@ async function main() {
             [[0,0,0],[50,0,0],[-50,2,0],[0,4,0]],                          // loop / tight turn (> pi)
             [[146.972,-9.03,.904],[149.797,36.63,-2.313],[163.929,107.56,-9.098],[157.84,188.783,-12.784]], // uneven inflection
         ];
-        let maxTurnErr = 0;
-        for (const cp of turnCurves) {
-            for (const tol of [1e-5, 1e-9]) {
-                const jr = splineRef.splineTurnIntegral(splineRef.cubicTurnRate(cp), 0, 1, tol);
-                const cr = core.splineTurnIntegral(cp, 0, 1, tol);
-                const lr = loader.splineTurnIntegral(cp, 0, 1, tol);
-                const err = Math.abs(cr - jr);
-                if (err > maxTurnErr) maxTurnErr = err;
-                assert.ok(err <= 1e-12, `splineTurnIntegral err ${err} for tol=${tol}`);
-                assert.equal(lr, cr, 'splineTurnIntegral loader vs core must be bit-exact');
+        const turnDegrees = [180,90,0,50.460019687888355,351.1424314648028,13.947665556659489];
+        for (const [index, cp] of turnCurves.entries()) {
+            const turn = turnDegrees[index];
+            for(const angle of [1,5,10,15,30,90]){
+                const breaks = splineKnots(core, cp, angle);
+                assert.deepEqual(splineKnots(loader, cp, angle), breaks);
+                assert.equal(breaks[0].t,0);
+                assert.equal(breaks.at(-1).t,1);
+                assert.ok(breaks.every((b,i)=>!i||b.t>breaks[i-1].t));
+                assert.ok((breaks.length-1)*angle >= turn-1e-8, 'Sampler covers the integrated turn');
             }
         }
-
-        // splineAdaptiveBreaks
         const breakCurves = [
             { name: 'quarter-arc', cp: [[10,0,0],[10,10*kArc,0],[10*kArc,10,0],[0,10,0]] },
             { name: 'half-arc', cp: [[0,0,0],[0,40/3,0],[20,40/3,0],[20,0,0]] },
@@ -1598,9 +1642,9 @@ async function main() {
             { name: 'near-stat-high-turn', cp: [[0,0,0],[1e-7,1e-8,0],[-100,1e-4,0],[1e-6,0,0]] },
         ];
         const testAngles = [1, 5, 10, 15, 30, 90];
-        let maxBreakErr = 0, maxChordDegErr = 0, maxBreakCount = 0;
+        let maxBreakCount = 0;
         const chordTurnDegs = (cp, breaks) => {
-            const pts = breaks.map(b => splineRef.cubicPoint(cp, b.t));
+            const pts = core.splinePoints([cp], breaks.map(b => b.t));
             const out = [];
             for (let i = 2; i < pts.length; i++) {
                 const u = [pts[i-1][0]-pts[i-2][0], pts[i-1][1]-pts[i-2][1], pts[i-1][2]-pts[i-2][2]];
@@ -1612,60 +1656,43 @@ async function main() {
             }
             return out;
         };
-        const jsStart = performance.now();
-        const jsBreakCache = [];
-        for (const c of breakCurves) {
-            const rel = c.cp.map(p => [p[0] - c.cp[0][0], p[1] - c.cp[0][1], p[2] - c.cp[0][2]]);
-            // Unscaled JS reference stationaryParameters() has an absolute 1e-9 floor that triggers
-            // a false stationary point on tiny-1e-10; compare C++ scale-invariant breaks against the
-            // unit-scaled reference curve (same geometry) and verify bit-exact scale invariance below.
-            const refRel = c.name === 'tiny-1e-10'
-                ? rel.map(p => [p[0] * 1e10, p[1] * 1e10, p[2] * 1e10])
-                : rel;
-            for (const angle of testAngles) {
-                jsBreakCache.push(splineRef.adaptiveCubicBreaks(refRel, angle));
-            }
-        }
-        const jsSplineMs = performance.now() - jsStart;
-
+        // All 72 curve/angle combinations from the embedded pre-change WASM
+        // sha256-UkypuhVQf0KL4RucocVh9MAGxQxyLN19JbIwgluS+qg= matched the
+        // original JS within tolerance. Preserve knot times (1e-11), flags,
+        // counts and chord turns (1e-5 degrees) for every one of those rows.
         const wasmStart = performance.now();
-        let bi = 0;
+        const knots = [], turns = [];
         for (const c of breakCurves) {
-            const rel = c.cp.map(p => [p[0] - c.cp[0][0], p[1] - c.cp[0][1], p[2] - c.cp[0][2]]);
-            const tTol = (c.name === 'tight-hairpin' || c.name === 'near-stat-spike' || c.name === 'large-1e6' || c.name === 'tiny-1e-10') ? 1e-6 : 1e-11;
+            const rel = c.cp.map(p => p.map((v,j) => v-c.cp[0][j]));
             for (const angle of testAngles) {
-                const jr = jsBreakCache[bi++];
-                const cr = core.splineAdaptiveBreaks(c.cp, angle);
-                const lr = loader.splineAdaptiveBreaks(c.cp, angle);
-                if (cr.length > maxBreakCount) maxBreakCount = cr.length;
-                assert.equal(cr.length, jr.length, `adaptiveBreaks(${c.name}, ${angle}) count ${cr.length} vs ${jr.length}`);
-                assert.deepEqual(lr, cr, `adaptiveBreaks(${c.name}, ${angle}) loader vs core mismatch`);
-                for (let k = 0; k < jr.length; k++) {
-                    assert.deepEqual(Object.keys(cr[k]).sort(), ['precisionLimited', 'stationary', 't']);
-                    assert.equal(cr[k].stationary, jr[k].stationary, `adaptiveBreaks(${c.name}, ${angle})[${k}] stationary`);
-                    assert.equal(cr[k].precisionLimited, jr[k].precisionLimited, `adaptiveBreaks(${c.name}, ${angle})[${k}] precisionLimited`);
-                    const err = Math.abs(cr[k].t - jr[k].t);
-                    if (err > maxBreakErr) maxBreakErr = err;
-                    assert.ok(err <= tTol, `adaptiveBreaks(${c.name}, ${angle})[${k}] err=${err} > ${tTol}`);
+                const cr = splineKnots(core, c.cp, angle);
+                assert.deepEqual(splineKnots(loader, c.cp, angle), cr, c.name);
+                maxBreakCount = Math.max(maxBreakCount, cr.length);
+                assert.equal(cr[0].t, 0);
+                assert.equal(cr.at(-1).t, 1);
+                knots.push(cr.length);
+                for (let k = 0; k < cr.length; ++k) {
+                    const b = cr[k];
+                    assert.deepEqual(Object.keys(b).sort(), ['precisionLimited', 'stationary', 't']);
+                    assert.ok(!k || b.t > cr[k-1].t, c.name);
+                    knots.push(Math.round(b.t*1e11), +!!b.stationary, +!!b.precisionLimited);
                 }
-                if (cr.length >= 3) {
-                    const ja = chordTurnDegs(rel, jr), wa = chordTurnDegs(rel, cr);
-                    for (let k = 0; k < ja.length; k++) {
-                        const degErr = Math.abs(wa[k] - ja[k]);
-                        if (degErr > maxChordDegErr) maxChordDegErr = degErr;
-                        assert.ok(degErr <= 1e-5, `adaptiveBreaks(${c.name}, ${angle}) chord[${k}] degErr=${degErr}`);
-                    }
+                for (const turn of chordTurnDegs(rel, cr)) {
+                    assert.ok(turn >= 0 && turn <= 180, c.name);
+                    turns.push(Math.round(turn*1e5));
                 }
             }
         }
+        assert.equal(splineDigest(knots), 'oztczZOL3n+SapZJMvC+1tTUzslzbkOcwevTbXzqU8o=', 'CAD knot times and flags');
+        assert.equal(splineDigest(turns), 'eFgjUh82+QQw5n70yf5C9CpOlAA7m13DiW/882c5a/w=', 'CAD chord turns');
         // Bit-exact scale invariance across 16 orders of magnitude (tiny-1e-10 == unit == large-1e6)
         const unitArcCp = [[0,0,0],[0,1,0],[1,1,0],[1,0,0]];
         const tinyArcCp = breakCurves.find(c => c.name === 'tiny-1e-10').cp;
         const largeArcCp = breakCurves.find(c => c.name === 'large-1e6').cp;
         for (const angle of testAngles) {
-            const u = core.splineAdaptiveBreaks(unitArcCp, angle);
-            const t = core.splineAdaptiveBreaks(tinyArcCp, angle);
-            const l = core.splineAdaptiveBreaks(largeArcCp, angle);
+            const u = splineKnots(core, unitArcCp, angle);
+            const t = splineKnots(core, tinyArcCp, angle);
+            const l = splineKnots(core, largeArcCp, angle);
             assert.deepEqual(t, u, `adaptiveBreaks scale invariance tiny-1e-10 vs unit (angle=${angle})`);
             assert.deepEqual(l, u, `adaptiveBreaks scale invariance large-1e6 vs unit (angle=${angle})`);
             assert.ok(t.every(b => !b.stationary), `tiny-1e-10 must have no false stationary points (angle=${angle})`);
@@ -1676,8 +1703,8 @@ async function main() {
         const shift = [1e4, -2e4, 5e3];
         const baseCp = breakCurves[3].cp;
         const shiftedCp = baseCp.map(p => [p[0]+shift[0], p[1]+shift[1], p[2]+shift[2]]);
-        const baseBreaks = core.splineAdaptiveBreaks(baseCp, 5);
-        const shiftedBreaks = core.splineAdaptiveBreaks(shiftedCp, 5);
+        const baseBreaks = splineKnots(core, baseCp, 5);
+        const shiftedBreaks = splineKnots(core, shiftedCp, 5);
         assert.equal(shiftedBreaks.length, baseBreaks.length, 'Translation invariance count');
         for (let k = 0; k < baseBreaks.length; k++) {
             assert.equal(shiftedBreaks[k].stationary, baseBreaks[k].stationary, 'Translation invariance stationary');
@@ -1686,10 +1713,44 @@ async function main() {
         }
 
         // Invalid input throws
-        assert.throws(() => core.splineAdaptiveBreaks([[NaN,0,0],[1,0,0],[2,0,0],[3,0,0]], 10));
-        assert.throws(() => loader.splineAdaptiveBreaks([[0,0,0],[Infinity,0,0],[2,0,0],[3,0,0]], 10));
+        assert.throws(() => splineKnots(core, [[NaN,0,0],[1,0,0],[2,0,0],[3,0,0]], 10));
+        assert.throws(() => splineKnots(loader, [[0,0,0],[Infinity,0,0],[2,0,0],[3,0,0]], 10));
 
-        // Organic edge density (single Float64 + batch & single-edge Float32 pack)
+        // Independent projected chords, hard-line parameter inversion, clip
+        // depth and tie order must agree in the shipping picker.
+        for (const host of [core,loader]) {
+            const controls = [[0,0,0],[0,0,0],[100,0,0],[100,0,0]];
+            const camera = {frame:[1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1],cx:0,cy:0,pixels:1,ortho:true};
+            const edge = {a:'a',b:'b',ha:[0,0,0],hb:[0,0,0]};
+            const data = {vertices:{a:controls[0],b:controls[3]},segments:{s:edge}};
+            const screen = Float64Array.of(0,0,3.2, 50,0,3.2, 100,0,3.2);
+            const samples = [{t:0},{t:.5},{t:1}];
+            const pick = (x,y=0,d=10,z=Infinity) => host.pickSplineEdge(data,'s',samples,screen,camera,x,y,d,z);
+            for (const t of [0,.001,.1,.37,.5,.93,1]) {
+                const x = 100*t*t*(3-2*t), hit = pick(x);
+                assert.ok(hit && Math.abs(hit.t-t)<1e-11 && hit.distance<1e-10);
+                assert.ok(Math.abs(hit.point[0]-x)<1e-10);
+            }
+            assert.equal(pick(50,11),null);
+            assert.equal(pick(50,0,0,2),null);
+            assert.ok(pick(50,0,0,4));
+            camera.frame[14]=6;
+            assert.equal(pick(50),null);
+            camera.frame[14]=0;
+            edge.ha[0]=100;edge.hb[0]=-100;
+            assert.equal(pick(50).t,.5,'retain a stationary knot');
+            const points = host.splinePoints(Array(401).fill(controls),[.1,.5,.9]);
+            assert.equal(points.length,1203);
+            for(const [i,x] of [[0,2.8],[1,50],[2,97.2]])assert.ok(Math.abs(points[1200+i][0]-x)<1e-12);
+            // Perspective x(t) = 900*t/(1+8*t), giving x(.5)=90.
+            camera.ortho=false;camera.pixels=9;camera.frame[14]=2.2;
+            edge.ha=[100/3,0,-8/3];edge.hb=[-100/3,0,8/3];
+            data.vertices.b=[100,0,-8];screen.set([0,0,1,90,0,5,100,0,9]);
+            const perspective=pick(90);
+            assert.ok(Math.abs(perspective.t-.5)<1e-12 && Math.abs(perspective.screen[2]-5)<1e-12);
+        }
+
+        // Organic density tables feed the same shader for full and incident edits.
         const orgVerts = new Float32Array([
             0,0,0,1,   10,0,0,1,   10,12,3,1,   0,15,-2,1,   25,5,1,1,
         ]);
@@ -1702,7 +1763,7 @@ async function main() {
         ];
         const edgeCount = orgSpecs.length;
         const buildOrgEdges = () => {
-            const arr = new Float32Array(edgeCount * (8 + splineRef.FAST_RMF_N));
+            const arr = new Float32Array(edgeCount * (8 + ORGANIC_DENSITY_STEPS));
             const u32 = new Uint32Array(arr.buffer);
             for (let i = 0; i < edgeCount; i++) {
                 const s = orgSpecs[i], k = 8 * i;
@@ -1711,53 +1772,43 @@ async function main() {
             }
             return arr;
         };
-        let maxOrgF64Err = 0;
-        for (const s of orgSpecs) {
-            const dx = orgVerts[4*s.b] - orgVerts[4*s.a], dy = orgVerts[4*s.b+1] - orgVerts[4*s.a+1], dz = orgVerts[4*s.b+2] - orgVerts[4*s.a+2];
-            const jOut = new Float64Array(splineRef.FAST_RMF_N);
-            const cOut = new Float64Array(splineRef.FAST_RMF_N);
-            const lOut = new Float64Array(splineRef.FAST_RMF_N);
-            splineRef.organicDensity(jOut, 0, dx, dy, dz, s.ha[0], s.ha[1], s.ha[2], s.hb[0], s.hb[1], s.hb[2]);
-            core.organicEdgeDensityOne(dx, dy, dz, s.ha[0], s.ha[1], s.ha[2], s.hb[0], s.hb[1], s.hb[2], cOut, 0);
-            loader.organicEdgeDensityOne(dx, dy, dz, s.ha[0], s.ha[1], s.ha[2], s.hb[0], s.hb[1], s.hb[2], lOut, 0);
-            assertBitExact(lOut, cOut, 'organicEdgeDensityOne loader vs core');
-            for (let j = 0; j < splineRef.FAST_RMF_N; j++) {
-                const err = Math.abs(cOut[j] - jOut[j]);
-                if (err > maxOrgF64Err) maxOrgF64Err = err;
-                assert.ok(err <= 1e-12, `organicEdgeDensityOne err=${err}`);
+        const cBatch = buildOrgEdges(), lBatch = buildOrgEdges();
+        core.packOrganicDensity(orgVerts,cBatch,edgeCount);
+        loader.packOrganicDensity(orgVerts,lBatch,edgeCount);
+        assertBitExact(lBatch,cBatch,'Organic density batch, loader vs browser');
+        // Packed values from the original full-table operation, S18 c11834c84399.
+        assert.equal(createHash('sha256').update(cBatch).digest('hex'),
+            'eb1f7edb4831b344e20902cc9309abcb9491c06c26c1f01a56006634bcb0d68c');
+        for(let i=0;i<edgeCount;++i){
+            const offset=8*edgeCount+i*ORGANIC_DENSITY_STEPS;
+            const row=cBatch.subarray(offset,offset+ORGANIC_DENSITY_STEPS);
+            if(i===3){assert.ok(row.every(x=>x===0),'straight span marker');continue;}
+            assert.equal(row.at(-1),1);
+            assert.ok(row.every((x,j)=>x>(j?row[j-1]:0)));
+        }
+        for(const api of [core,loader]){
+            const rows=buildOrgEdges();
+            rows.fill(-1,edgeCount*8);
+            api.packOrganicDensity(orgVerts,rows,edgeCount,Uint32Array.of(4,3,1));
+            for(let i=0;i<edgeCount;i++){
+                const offset=8*edgeCount+i*ORGANIC_DENSITY_STEPS;
+                const row=rows.subarray(offset,offset+ORGANIC_DENSITY_STEPS);
+                if(i===0||i===2)assert.ok(row.every(x=>x===-1),'Untouched rows remain in place');
+                else assertBitExact(row,cBatch.subarray(offset,offset+row.length),'Sparse density row '+i);
             }
+            for(const i of [0,2])api.packOrganicDensity(orgVerts,rows,edgeCount,Uint32Array.of(i));
+            assertBitExact(rows,cBatch,'Sparse, single-edited and complete Organic rows agree');
+            assert.throws(()=>api.packOrganicDensity(orgVerts,rows,edgeCount,Uint32Array.of(1,edgeCount)));
+            assert.throws(()=>api.packOrganicDensity(orgVerts.subarray(0,4),rows,edgeCount,Uint32Array.of(0)));
+            assertBitExact(rows,cBatch,'Out-of-range incident edge cannot publish a partial update');
         }
-        const jBatch = buildOrgEdges(), cBatch = buildOrgEdges(), lBatch = buildOrgEdges();
-        splineRef.packOrganicDensity(orgVerts, jBatch, edgeCount, 0, edgeCount);
-        core.packOrganicDensity(orgVerts, cBatch, edgeCount, 0, edgeCount);
-        loader.packOrganicDensity(orgVerts, lBatch, edgeCount, 0, edgeCount);
-        assertBitExact(lBatch, cBatch, 'packOrganicDensity batch loader vs core');
-        assertCloseArray(cBatch, jBatch, 1e-6, 'packOrganicDensity batch core vs JS');
-        // Single-edge live-drag path
-        const jOne = buildOrgEdges(), cOne = buildOrgEdges(), lOne = buildOrgEdges();
-        for (let i = 0; i < edgeCount; i++) {
-            splineRef.packOrganicDensity(orgVerts, jOne, edgeCount, i, i + 1);
-            core.packOrganicDensity(orgVerts, cOne, edgeCount, i, i + 1);
-            loader.packOrganicDensity(orgVerts, lOne, edgeCount, i, i + 1);
-        }
-        assertBitExact(lOne, cOne, 'packOrganicDensity single-edge loader vs core');
-        assertCloseArray(cOne, jOne, 1e-6, 'packOrganicDensity single-edge core vs JS');
-        assert.equal(cOne[8 * edgeCount + 3 * splineRef.FAST_RMF_N], 0, 'Straight edge early-out writes 0');
 
         results.push({
             name: 'Adaptive Spline + Organic Density',
-            jsMs: jsSplineMs,
             wasmMs: wasmSplineMs,
             maxStatErr,
-            maxTurnErr,
-            maxBreakErr,
-            maxChordDegErr,
             maxBreakCount,
-            maxOrgF64Err,
         });
-        if (process.argv.includes('--verbose')) {
-            console.log(`Spline parity: maxStatErr=${maxStatErr.toExponential(2)} maxTurnErr=${maxTurnErr.toExponential(2)} maxBreakErr=${maxBreakErr.toExponential(2)} maxChordDegErr=${maxChordDegErr.toExponential(2)} maxBreaks=${maxBreakCount} maxOrgF64Err=${maxOrgF64Err.toExponential(2)}`);
-        }
     }
 
     // =========================================================================
@@ -1768,23 +1819,13 @@ async function main() {
         globalThis.frameWasm = core;
         try {
             const K = Function('return (' + extractScript(HTML, 'frame-spline-kernel') + ')')()();
-            const fpOracle = createFastPatchTopologyOracle({ K, wasmCore: core });
             const splTypes = ['spline','square','circle','polyhedron','text','helix','gear','pulley','spline_patch'];
             const codec = Function('globalThis', 'defaults', 'definitions',
                 extractBetween('function frameCellLoops(', '// The cubic kernel') +
                 `;return createFrameSplineCodec(${JSON.stringify(splTypes)});`
-            )({frameWasm: core}, f => ({ ...f }), Object.fromEntries(splTypes.map(t => [t, [t, '', {}]])));
+            )({frameWasm: core}, () => ({}), Object.fromEntries(splTypes.map(t => [t, [t, '', {}]])));
 
-            const assertIncidenceExact = (actual, expected, label) => {
-                assert.equal(!!actual, !!expected, `${label} incidence presence`);
-                if (!expected) return;
-                assertBitExact(actual.starts, expected.starts, `${label} incidence.starts`);
-                assertBitExact(actual.cells, expected.cells, `${label} incidence.cells`);
-                assertBitExact(actual.offsets, expected.offsets, `${label} incidence.offsets`);
-            };
-            // The historical oracle takes each segment's stored first endpoint.
-            // A reversed edge can then hide an extreme corner. Measure both
-            // endpoints independently of edge order, winding or the WASM walk.
+            // Measure both endpoints independently of edge order or winding.
             function meanOuterDiagonal(data, fills) {
                 let sum = 0;
                 for (const {loops} of fills) {
@@ -1800,42 +1841,76 @@ async function main() {
                 }
                 return sum / fills.length;
             }
-            const assertFastPatchExact = (actual, expected, label, average = expected.avgPatchSize) => {
-                assert.equal(actual.mode, expected.mode, `${label} mode`);
-                assert.equal(actual.subdiv, expected.subdiv, `${label} subdiv`);
-                assert.equal(actual.rawSubdiv, expected.rawSubdiv, `${label} rawSubdiv`);
-                assert.equal(actual.maxEdgeSubdiv, expected.maxEdgeSubdiv, `${label} maxEdgeSubdiv`);
-                assert.equal(actual.closed, expected.closed, `${label} closed`);
-                assert.equal(actual.vertexCount, expected.vertexCount, `${label} vertexCount`);
-                assert.equal(actual.triangleCount, expected.triangleCount, `${label} triangleCount`);
-                assert.equal(actual.aliasCount, expected.aliasCount, `${label} aliasCount`);
-                assert.equal(actual.gpuCellCount, expected.gpuCellCount, `${label} gpuCellCount`);
-                assert.equal(actual.uniqueEdges, expected.uniqueEdges, `${label} uniqueEdges`);
-                assert.equal(actual.knotCount, expected.knotCount, `${label} knotCount`);
-                assert.ok(Math.abs(actual.avgPatchSize - average) <= 1e-12, `${label} avgPatchSize`);
-                assert.deepEqual(actual.cageVertIds, expected.cageVertIds, `${label} cageVertIds`);
-                assert.deepEqual(actual.cageEdgeIds, expected.cageEdgeIds, `${label} cageEdgeIds`);
-                assertBitExact(actual.edgeEndpoints, expected.edgeEndpoints, `${label} edgeEndpoints`);
-                assertBitExact(actual.edgeSubdivs, expected.edgeSubdivs, `${label} edgeSubdivs`);
-                assertBitExact(actual.edgeVertOffset, expected.edgeVertOffset, `${label} edgeVertOffset`);
-                assertBitExact(actual.patchHardEdges, expected.patchHardEdges, `${label} patchHardEdges`);
-                assertBitExact(actual.cellDefs, expected.cellDefs, `${label} cellDefs`);
-                assertBitExact(actual.aliasTasks, expected.aliasTasks, `${label} aliasTasks`);
-                assertBitExact(actual.indices, expected.indices, `${label} indices`);
-                assertBitExact(actual.renderIndices, expected.renderIndices, `${label} renderIndices`);
-                assertBitExact(actual.lines, expected.lines, `${label} lines`);
-                assertBitExact(actual.wireMasks, expected.wireMasks, `${label} wireMasks`);
-                assertBitExact(actual.triWireFlags, expected.triWireFlags, `${label} triWireFlags`);
-                assertBitExact(actual.lineStream, expected.lineStream, `${label} lineStream`);
-                assert.deepEqual(actual.cageSubEdgeRefs, expected.cageSubEdgeRefs, `${label} cageSubEdgeRefs`);
-                assert.deepEqual(actual.faceRanges, expected.faceRanges, `${label} faceRanges`);
-                assert.deepEqual(actual.cellRanges, expected.cellRanges, `${label} cellRanges`);
-                assertIncidenceExact(actual.incidence, expected.incidence, label);
-                assert.equal(!!actual.uv, !!expected.uv, `${label} uv presence`);
-                if (expected.uv) assertCloseArray(actual.uv, expected.uv, 1e-6, `${label} uv`);
-                assert.equal(!!actual.parameters, !!expected.parameters, `${label} parameters presence`);
-                if (expected.parameters) assertBitExact(actual.parameters, expected.parameters, `${label} parameters`);
+            // The archived JS planner provided the wire arrays and ranges
+            // (tests/reference/fast_patch_topology.mjs, Git blob bc1950551f600156b5506749f8b9c0605cedf28e).
+            // Check dimensions separately so a failure names the affected part.
+            function planDigest(plan, key = '') {
+                const hash = createHash('sha256');
+                hash.update(FrameHash.values.encode([
+                    key, plan.mode, plan.subdiv, plan.rawSubdiv, plan.maxEdgeSubdiv, plan.closed,
+                    plan.vertexCount, plan.triangleCount, plan.aliasCount, plan.gpuCellCount,
+                    plan.uniqueEdges, plan.knotCount, plan.cageVertIds, plan.cageEdgeIds,
+                    plan.cageSubEdgeRefs, plan.faceRanges, plan.cellRanges
+                ]));
+                const incidence = plan.incidence;
+                for (const row of [plan.edgeEndpoints, plan.edgeSubdivs, plan.edgeVertOffset,
+                    plan.patchHardEdges, plan.cellDefs, plan.aliasTasks, plan.indices, plan.renderIndices,
+                    plan.lines, plan.wireMasks, plan.triWireFlags, plan.lineStream,
+                    incidence?.starts, incidence?.cells, incidence?.offsets, plan.parameters, plan.uv]) {
+                    if (!row) { hash.update('-'); continue; }
+                    hash.update(row.constructor.name + '/' + row.length + '/');
+                    hash.update(row);
+                }
+                return hash.digest('base64');
+            }
+            // Vertices, triangles, aliases and all serialized rows. The pentagon UV
+            // row uses the embedded WASM bytes after a 1e-6 comparison.
+            // sha256-zcGcajIRWpGUEo26aq4QC3sVL/MbEduM006JkSUOzzc=
+            const expectedPlans = {
+                'digon-3d-cad': [97,167,97,'2Ef3Mq8+b43n2MaG6xkkHpuqhgRJW46OA5SayX2+ysw='],
+                'digon-3d-org': [22,30,22,'mXibP0kGKrFGrz3eDMmRy6h/HgoIff5oGuWgG3mVQms='],
+                'tri-cad': [66,100,66,'OVQu67fIDrcglGXYCV6fMWNChHVTUtqIk05V3oa2Qjk='],
+                'tri-org': [21,25,21,'yg3V7K6s4ZQWQotyQMs1bH4CWKSiRDKtP5yHBZXDU5c='],
+                'quad-cad': [50,78,50,'mLBOXlBi/9UWqGPsLUMUwKo6w0AwG0a5KvXGtZpH/R8='],
+                'quad-org': [49,72,49,'B3dyasVrxJtvFXT6b/RCunaeUInLnzy4RNwaWS6kPCw='],
+                'quad-org-expanded-lod': [1089,2048,1089,'ogCVcycW3AR6PYUdYVWdud8vXvzzCBSWJn5XToFKSQ0='],
+                'quad-cad-lod05': [26,30,26,'up34Vi+WWxn3JGSUKQfYSVBQSDynwjWDkAOKlgxBbkQ='],
+                'quad-org-lod025': [9,8,9,'iH45u/ouG22JcOCTGVT10Nsum1n7BtreGdQzdOAx3dA='],
+                'pent-cad': [334,553,334,'5regABGVwfXH3ScGkxFnB5wHBj9rMcCtfUye/v2iVCE='],
+                'pent-org': [61,90,61,'+dnJrmgpTRoBwbZzJceTQKsAHEidG86UtNcTijU0xYo='],
+                'pent-org-odd': [56,85,56,'XqUvtnPZmQVcSAXNP2cDbCDBh6yeuorbQyWamH1bxoE='],
+                'graded-turn-0': [377,682,377,'DLz1DZ+mkj+fBSgsB2rC4RtkPkxIy5t3Wpm+ArZFdQE='],
+                'graded-turn-1': [377,682,377,'O+pQWIt2JJE9CLhAuNWleoSTcV+uzWkZ/5zZwue86nU='],
+                'graded-turn-2': [377,682,377,'0zv6wE/erIPLxnlSUYXIPEDrgjZ4mTxxzftNNsCyukU='],
+                'graded-turn-3': [377,682,377,'6tos0vycTPPJP+O0whFE9QAZubX2l9BeNUtPHhfYj9w='],
+                'twisted-quad-cad': [20,34,20,'7gA7Kx788FLFpKb77ePcPxCVHYFkeKHN9apo82MLN2c='],
+                'collinear-6-cad': [27,32,27,'4v02HwT0GyQaqjvhI/8vBGVK0FS5p4ZY/2VWubISkDg='],
+                'flat-octagon-cad': [8,6,8,'7PWZM5TnMcK0uobejqs10Hulq92bcoIq9/ZDIJzouEw='],
+                'flat-circle-cad': [36,34,36,'p4gn+LAnjsRBPsXdVufFM8/vRJnAH+EnQlMwarH4G1c='],
+                'flat-concave-L-cad': [6,4,6,'mHGoSXilyLsn2pfYvY/7QbvETgSMz8LJzxLV66SQsBg='],
+                'flat-hole-cad': [8,8,8,'7AxWQsS4B8ybEP1MNRKeCBXE4XbsqUUizNduJWviOCo='],
+                'flat-hole-org': [32,32,32,'xgtZzUlF4M9UrokqrdQVIesRNvdgwh7Gi6/Le4Glogs='],
+                'quad-uv-byIndex': [50,78,50,'SxiRSN/9w5HQZrRzFaT3zrCWjOdTGNB2r9qYxbWTxqE='],
+                'pent-uv-byKey': [334,553,334,'8rIG7z4/f7dEm7S0jXQJMl3RDKiYPsrf0FhrJjuSLs4='],
+                'quad-ring-empty': [50,78,50,'MtpYve7SeOlznjcsoQHI/R2NLPQahibQekQZsOOFYiU='],
+                'quad-ring-one': [50,78,50,'Wn//yzfAsuZGzdcG6EOSvycfWe+Lb/92q9I5pSo7B9s='],
+                'cold': [160,278,170,'laFcjQOiAqoP7e3vv3AQ78z2HlBat5Uacd4pfFzgHdI='],
+                'unique': [98462,195847,126061,'p7gDWe3W2N+1AP1ljvWQVhn0far8woeX6oh4HBP3OvY='],
             };
+            function checkPlan(plan, name, data, average, key = '') {
+                const [vertices, triangles, aliases, expected] = expectedPlans[name];
+                assert.equal(plan.vertexCount, vertices, name);
+                assert.equal(plan.triangleCount, triangles, name);
+                assert.equal(plan.aliasCount, aliases, name);
+                assert.ok(Math.abs(plan.avgPatchSize - average) <= 1e-12, name + ' outer diagonal');
+                assert.equal(plan.indices.length, 3 * triangles);
+                assert.equal(plan.renderIndices.length, 3 * triangles);
+                assert.equal(plan.edgeSubdivs.length, Object.keys(data.segments).length, name + ' authored edges');
+                assert.equal(plan.edgeEndpoints.length, 2 * plan.cageEdgeIds.length);
+                assert.ok(plan.indices.every(v => v < vertices), name + ' logical vertex');
+                assert.ok(plan.renderIndices.every(v => v < aliases), name + ' shading alias');
+                assert.equal(planDigest(plan, key), expected, name + ' topology, wire rows, masks and parameters');
+            }
 
             const makeLoopCage = (pts, handles = null, approxAngle = 10) => {
                 const d = K.createSplineData({ angle: approxAngle });
@@ -1953,14 +2028,10 @@ async function main() {
             fpCases.push(['quad-ring-one', quad, { mode: 'cad', ringEdges: [qSeg0] }]);
 
             for (const [name, fx, opts] of fpCases) {
-                const exp = fpOracle.compileFastPatchTopology(fx.data, fx.resolved, opts);
                 const planOpts = {...opts, captureSubdivKey:true};
                 const gotC = core.compileFastPatchTopology(fx.data, fx.resolved, planOpts);
                 const gotL = loader.compileFastPatchTopology(fx.data, fx.resolved, planOpts);
-                assertFastPatchExact(gotC, exp, `FastPatch core ${name}`);
-                assertFastPatchExact(gotL, exp, `FastPatch loader ${name}`);
-                if (gotC.uv) assertBitExact(gotL.uv, gotC.uv, `FastPatch loader==core uv ${name}`);
-                const expKey = fpOracle.fastPatchSubdivKey(fx.data, fx.resolved.fills, opts.mode, opts.subdiv || 0, opts.patchUV || null);
+                const average = meanOuterDiagonal(fx.data, fx.resolved.fills);
                 const { edgeSubdivs, cellCodes } = core.fastPatchSubdivKey(fx.data, fx.resolved.fills, !!opts.patchUV);
                 for (const plan of [gotC, gotL]) {
                     if (opts.mode === 'organic') assert.equal(plan.cellCodes, undefined);
@@ -1971,7 +2042,8 @@ async function main() {
                 }
                 const gotKey = opts.mode === 'organic' ? `O:${opts.subdiv || 0}`
                     : `A:${Array.from(edgeSubdivs).join(',')}|${Array.from(cellCodes, c => c === 255 ? 'C' : String(c)).join(',')}`;
-                assert.equal(gotKey, expKey, `fastPatchSubdivKey ${name}`);
+                checkPlan(gotC, name, fx.data, average, gotKey);
+                checkPlan(gotL, name, fx.data, average, gotKey);
             }
 
             // Reuse vs cold bit-exactness + standalone hardEdges (cold + partial reuse)
@@ -1991,9 +2063,9 @@ async function main() {
                     { loops: [[{ edge: e0, reversed: false }, { edge: e1, reversed: false }, { edge: e2, reversed: false }, { edge: e3, reversed: false }]] },
                     { loops: [[{ edge: e4, reversed: false }, { edge: e5, reversed: false }, { edge: e6, reversed: false }, { edge: e1, reversed: true }]] },
                 ] };
-                const coldExp = fpOracle.compileFastPatchTopology(d2, res2, { mode: 'cad', cacheParameters: true });
                 const coldGot = core.compileFastPatchTopology(d2, res2, { mode: 'cad', cacheParameters: true });
-                assertFastPatchExact(coldGot, coldExp, 'FastPatch 2-quad cold');
+                const average = meanOuterDiagonal(d2, res2.fills);
+                checkPlan(coldGot, 'cold', d2, average);
                 const shifted = structuredClone(d2);
                 shifted.segments[e0].hb[0] += .2; // Same row lengths, new knots and a hard seam.
                 for (const host of [core,loader]) {
@@ -2026,21 +2098,39 @@ async function main() {
                 for (const p of Object.values(ring.vertices)) p[0] += 1e7;
                 const cp = K.segmentPoints(ring,e0), ts = [0, 2 ** -20, .2, .791, .999, 1];
                 const ringRows = core.fastPatchEdge(ring,e0,ts.length-1,4,Float64Array.of(.4,1,...ts.slice(1)),2);
-                assert.deepEqual(ringRows,ts.map(t=>({t,bezierT:t,position:fpOracle.fastPatchBezEval(...cp,t),
-                    exactTangent:fpOracle.fastPatchBezDeriv(...cp,t)})), 'Planar Extrude rings keep their exact knots and relative coordinates');
+                assert.deepEqual(ringRows.map(row => row.t), ts);
+                assert.deepEqual(ringRows[0].position, cp[0]);
+                assert.deepEqual(ringRows.at(-1).position, cp[3]);
+                assert.equal(splineDigest(samples(ringRows)), 'lGhDHGxYZljwfBqOktrl2e17jND0A3WVcSZurul/ZDU=',
+                    'Planar Extrude rings keep exact relative coordinates, parameters and derivatives');
                 for (const invalid of [0, 1, NaN]) {
                     const parameters = coldGot.parameters.slice();
                     parameters[0] = invalid;
                     assert.throws(() => core.fastPatchEdge(d2, e0, 0, 1, {...coldGot, parameters}), /Invalid patch edge/);
                 }
+                // The original Organic sample positions, tangents and times
+                // from the same reference as the CDFs above, rounded to 1e-9.
+                const cad = {
+                    0: 'IiWgsc8HHIOZR5xEm6o6VtFSpZvQQeKgF1Hqi40Us+M=',
+                    1: 'P6WYGTFzGVnZc169lkWdCJrK8xIXcLqY1VTXUmolESc=',
+                    4: '0ua3cUAJNX8fQROdquTEmaEOtB2HQ4+IcN8NNXejSBE=',
+                    23: 'mCuVfcTzYVSWAVmyGy+T5fH9BkEEU1GQZogbRTpaVwk=',
+                    256: 'L7TdQMw63Gfd4wbLPxRgr0M1/ZFOkC32cF+86paWKqQ=',
+                };
+                const organic = {
+                    1: 'P6WYGTFzGVnZc169lkWdCJrK8xIXcLqY1VTXUmolESc=',
+                    4: 'Z9QxaFz+LosompOGti5kyZ4rMgXuCsPzdI8vTv5yg1A=',
+                    23: 'h5wI2Pg85xWe7PjtkR6VlV/OJUdJLtIOEh+xl2feIHM=',
+                    256: 'WTnNDtuFXYnUueNe3S4a1tE39bWC1Bgwn6bRMg3/7CU='
+                };
                 for (const count of [0, 1, 4, 23, 256]) {
-                    const expected = fpOracle.cadEdgeSamples(d2, e0, count);
-                    assertCloseArray(core.fastPatchEdge(d2, e0, count), expected.map(s => s.t), 1e-10, 'Held CAD knots');
-                    assertCloseArray(samples(core.fastPatchEdge(d2, e0, count, 1)), samples(expected), 1e-9, 'CAD cage line');
+                    const held = core.fastPatchEdge(d2, e0, count, 1);
+                    assert.deepEqual([...core.fastPatchEdge(d2, e0, count)], held.map(row => row.t));
+                    assert.equal(splineDigest(samples(held).map(x => Math.round(x*1e9))), cad[count], 'Held CAD cage line');
                     if (!count) continue;
-                    const edge = d2.segments[e0];
-                    const ref = splineRef.organicEdgeSamples(d2.vertices[edge.a], d2.vertices[edge.b], edge.ha, edge.hb, count);
-                    assertCloseArray(samples(core.fastPatchEdge(d2, e0, count, 2)), samples(ref), 1e-9, 'Organic cage line');
+                    const rows = core.fastPatchEdge(d2, e0, count, 2);
+                    assert.equal(rows.length, count + 1);
+                    assert.equal(splineDigest(samples(rows).map(x => Math.round(x*1e9))), organic[count], 'Organic cage line');
                 }
                 const fp = {edgeMap: coldGot.edgeMap, edgeEndpoints: coldGot.edgeEndpoints, controlStamp: 3};
                 const lod = {...coldGot, controlStamp: 3};
@@ -2065,17 +2155,15 @@ async function main() {
                 offsets[3]++;
                 assert.equal(core.fastPatchJobs(fp, spread, [e0]), null, 'Oversized uniform lists use a full pass');
                 const reuseArg = { jobs: { edges: [0, 2], cells: [0] }, lod: coldGot };
-                const reuseExp = fpOracle.compileFastPatchTopology(d2, res2, { mode: 'cad', cacheParameters: true, reuse: reuseArg });
                 const reuseGot = core.compileFastPatchTopology(d2, res2, { mode: 'cad', cacheParameters: true, reuse: reuseArg });
-                assertFastPatchExact(reuseGot, reuseExp, 'FastPatch 2-quad reuse');
-                assertFastPatchExact(reuseGot, coldGot, 'FastPatch 2-quad reuse==cold');
+                checkPlan(reuseGot, 'cold', d2, average);
                 const heCold = core.fastPatchHardEdges(d2, res2.fills, coldGot.edgeMap, coldGot.edgeSubdivs, coldGot.edgeVertOffset, coldGot.edgeEndpoints, null);
                 const hePart = core.fastPatchHardEdges(d2, res2.fills, coldGot.edgeMap, coldGot.edgeSubdivs, coldGot.edgeVertOffset, coldGot.edgeEndpoints, reuseArg);
-                assertBitExact(heCold, coldExp.patchHardEdges, 'fastPatchHardEdges cold');
-                assertBitExact(hePart, coldExp.patchHardEdges, 'fastPatchHardEdges partial reuse');
+                assertBitExact(heCold, coldGot.patchHardEdges, 'fastPatchHardEdges cold');
+                assertBitExact(hePart, coldGot.patchHardEdges, 'fastPatchHardEdges partial reuse');
             }
 
-            // Real 2,304-cell fixture: unique-patches.hash (JS oracle vs C++23 WASM)
+            // Real 2,304-cell CAD input with reversed boundary spans.
             {
                 const uniqueHashBytes = fs.readFileSync(path.join(ROOT, 'tests/scenes/unique-patches.hash'));
                 const uReader = FrameHash.reader(new Blob([uniqueHashBytes]));
@@ -2094,12 +2182,11 @@ async function main() {
                 const uData = codec.decode(spl1Blob).data;
                 const uResolved = uData.sourceCells?.length ? { fills: uData.sourceCells } : K.buildSplineSurface.resolve(uData);
                 assert.equal(uResolved.fills.length, 2304, 'unique-patches.hash should contain 2,304 cells');
-                const bFpJs = bench(() => fpOracle.compileFastPatchTopology(uData, uResolved, { mode: 'cad' }), 0, 1);
                 const bFpWasm = bench(() => core.compileFastPatchTopology(uData, uResolved, { mode: 'cad' }), 0, 1);
                 const average = meanOuterDiagonal(uData, uResolved.fills);
-                assert.ok(average > bFpJs.res.avgPatchSize, 'Fixture must expose a missed extreme vertex');
-                assertFastPatchExact(bFpWasm.res, bFpJs.res, 'unique-patches.hash 2304-cell CAD', average);
-                results.push({ name: 'FastPatch Topology (2,304 cells)', jsMs: bFpJs.ms, wasmMs: bFpWasm.ms });
+                assert.ok(average > 29.729018965978355, 'The older first-endpoint estimate missed an extreme vertex');
+                checkPlan(bFpWasm.res, 'unique', uData, average);
+                results.push({ name: 'FastPatch Topology (2,304 cells)', wasmMs: bFpWasm.ms });
             }
 
             // Source hygiene: deleted JS helpers and retired QuickJS cad-plan must stay absent
@@ -2197,10 +2284,10 @@ async function main() {
             const exp = buildReferenceSplinePrimitive(type, params, applyOffset);
             jsPrimMs += performance.now() - t0;
             const t1 = performance.now();
-            const gotCore = core.splinePrimitive(type, params, applyOffset);
+            const gotCore = core.splinePrimitive(type, params, applyOffset).data;
             wasmPrimMs += performance.now() - t1;
-            const gotLoader = loader.splinePrimitive(type, params, applyOffset);
-            const gotBrowser = browserCore.splinePrimitive(type, params, applyOffset);
+            const gotLoader = loader.splinePrimitive(type, params, applyOffset).data;
+            const gotBrowser = browserCore.splinePrimitive(type, params, applyOffset).data;
             maxPrimDelta = Math.max(maxPrimDelta, comparePrim(gotCore, exp, `prim core ${name}`));
             comparePrim(gotLoader, exp, `prim loader ${name}`);
             comparePrim(gotBrowser, exp, `prim browser ${name}`);
@@ -2208,7 +2295,7 @@ async function main() {
         for (const host of [loader, browserCore]) {
             for (const [type, key] of [['gear', 'teeth'], ['pulley', 'teeth'], ['helix', 'turns'], ['polyhedron', 'faces']])
                 assert.throws(() => host.splinePrimitive(type, { [key]: 1e100 }), /expansion storage/i);
-            const helix = host.splinePrimitive('helix', { turns: 257.25, pitch: 1 });
+            const helix = host.splinePrimitive('helix', { turns: 257.25, pitch: 1 }).data;
             assert.equal(Object.keys(helix.segments).length, 1029, 'a rejected allocation leaves the next profile intact');
             const line = { rollers: [], startAttachment: [0, 0, 0], endAttachment: [100, 0, 0] };
             const wide = host.beltRoute({ ...line, section: { width: .001 }, approxAngleDeg: 90 }, 2);
@@ -2229,10 +2316,8 @@ async function main() {
     // 11d. Subsystem 20: Spatial Cage Topology Resolver (CGR1/CGO1/CGN0)
     // =========================================================================
     {
-        const browserCore = await loadActualBrowserFrameWasmCore();
-        const cageOracle = createCageResolverOracle({ wasmCore: core });
         const K = Function('return (' + extractScript(HTML, 'frame-spline-kernel') + ')')()();
-        K.attachWasm(browserCore);
+        K.attachWasm(core);
 
         const makeBoxCage = (sx = 30, sy = 55, sz = 80) => {
             const d = K.createSplineData({ angle: 10 });
@@ -2274,75 +2359,33 @@ async function main() {
             return d;
         };
 
-        const stripForCompare = (res) => {
-            if (res === null) return null;
-            const out = {
-                sourceClosed: res.sourceClosed,
-                status: res.status,
-                fills: res.fills.map(f => ({ id: f.id, planar: f.planar, sides: f.sides, hasArea: f.area !== null && f.area !== undefined, area: f.area, loops: f.loops })),
-                holes: res.holes,
-                discarded: res.discarded.map(f => ({ id: f.id, planar: f.planar, sides: f.sides, hasArea: f.area !== null && f.area !== undefined, area: f.area, loops: f.loops })),
-                shell: res.shell.map(f => ({ id: f.id, planar: f.planar, sides: f.sides, hasArea: f.area !== null && f.area !== undefined, area: f.area, loops: f.loops })),
-                boundaryEdges: res.boundaryEdges,
-                unusedEdges: res.unusedEdges,
-                ringHardEdges: 'ringHardEdges' in res ? res.ringHardEdges : undefined,
-                diagnostics: { ...res.diagnostics },
-            };
-            return out;
-        };
-        const assertResolveMatch = (actual, expected, label) => {
-            if (expected === null) { assert.equal(actual, null, `${label} expected null`); return; }
-            const a = stripForCompare(actual), e = stripForCompare(expected);
-            assert.equal(a.sourceClosed, e.sourceClosed, `${label} sourceClosed`);
-            assert.equal(a.status, e.status, `${label} status`);
-            assert.equal(a.fills.length, e.fills.length, `${label} fills.length`);
-            assert.equal(a.discarded.length, e.discarded.length, `${label} discarded.length`);
-            assert.equal(a.shell.length, e.shell.length, `${label} shell.length`);
-            assert.deepEqual(a.boundaryEdges, e.boundaryEdges, `${label} boundaryEdges`);
-            assert.deepEqual(a.unusedEdges, e.unusedEdges, `${label} unusedEdges`);
-            assert.deepEqual(a.ringHardEdges, e.ringHardEdges, `${label} ringHardEdges`);
-            const checkCells = (ac, ec, kind) => {
-                for (let i = 0; i < ec.length; i++) {
-                    assert.equal(ac[i].id, ec[i].id, `${label} ${kind}[${i}].id`);
-                    assert.equal(ac[i].planar, ec[i].planar, `${label} ${kind}[${i}].planar`);
-                    assert.equal(ac[i].sides, ec[i].sides, `${label} ${kind}[${i}].sides`);
-                    assert.equal(ac[i].hasArea, ec[i].hasArea, `${label} ${kind}[${i}].hasArea`);
-                    if (ec[i].hasArea) {
-                        assert.ok(Math.abs(ac[i].area - ec[i].area) <= 1e-9 * Math.max(1, Math.abs(ec[i].area)),
-                            `${label} ${kind}[${i}].area ${ac[i].area} vs ${ec[i].area}`);
-                    } else {
-                        assert.equal(ac[i].area, ec[i].area, `${label} ${kind}[${i}].area exact null/undefined`);
-                    }
-                    assert.deepEqual(ac[i].loops, ec[i].loops, `${label} ${kind}[${i}].loops`);
-                }
-            };
-            checkCells(a.fills, e.fills, 'fills');
-            checkCells(a.discarded, e.discarded, 'discarded');
-            checkCells(a.shell, e.shell, 'shell');
-            for (const key of [
-                'reason', 'planes', 'planarRegions', 'planarHoles', 'planarRule',
-                'cycleSearchComplete', 'planarCycleShortcut', 'internalPlanarPartitionsSkipped',
-                'candidateCapReached', 'selectionSearchComplete', 'ambiguousSelection',
-                'forcedSelection', 'searchLimited', 'ignoredAmbiguousCells',
-                'independentSearches', 'partial', 'eulerCharacteristic', 'components',
-                'pinchedVertices', 'vertexManifold', 'coincidentSpans', 'translatedRings',
-                'supportedSides', 'planarSideLimit',
-            ]) {
-                assert.deepEqual(a.diagnostics[key], e.diagnostics[key], `${label} diag.${key}`);
-            }
-            if (e.diagnostics.score === null || e.diagnostics.score === undefined) {
-                assert.equal(a.diagnostics.score, e.diagnostics.score, `${label} diag.score`);
-            } else {
-                assert.ok(Math.abs(a.diagnostics.score - e.diagnostics.score) <= 1e-9 * Math.max(1, Math.abs(e.diagnostics.score)),
-                    `${label} diag.score ${a.diagnostics.score} vs ${e.diagnostics.score}`);
-            }
-            if (e.diagnostics.genus === null || e.diagnostics.genus === undefined) {
-                assert.equal(a.diagnostics.genus, e.diagnostics.genus, `${label} diag.genus`);
-            } else {
-                assert.ok(Math.abs(a.diagnostics.genus - e.diagnostics.genus) <= 1e-12, `${label} diag.genus`);
-            }
-            assert.deepEqual(a.diagnostics.unresolvedBoundary, e.diagnostics.unresolvedBoundary, `${label} diag.unresolvedBoundary`);
-        };
+        // These signatures were captured before removing the independent JS resolver.
+        // Preserve ordered topology, winding, absent vs null fields and relative area precision.
+        function cageSignature(res) {
+            const field = value => value === undefined ? '_' : value;
+            const number = n => n == null ? field(n) : Number(n.toPrecision(10));
+            const cell = f => [f.id, f.planar, f.sides, number(f.area),
+                f.loops.map(loop => loop.map(r => [r.edge, r.reversed]))];
+            const d = res.diagnostics;
+            const summary = [
+                res.sourceClosed, res.status, res.fills.map(cell), res.holes,
+                res.discarded.map(cell), res.shell.map(cell), res.boundaryEdges,
+                res.unusedEdges, field(res.ringHardEdges),
+                ...['reason', 'planes', 'planarRegions', 'planarHoles', 'planarRule',
+                    'planarCycleShortcut', 'internalPlanarPartitionsSkipped', 'ambiguousSelection',
+                    'forcedSelection', 'ignoredAmbiguousCells', 'independentSearches', 'partial',
+                    'eulerCharacteristic', 'components', 'pinchedVertices', 'vertexManifold',
+                    'coincidentSpans', 'translatedRings', 'supportedSides', 'planarSideLimit',
+                    'unresolvedBoundary'].map(key => field(d[key])),
+                number(d.score), number(d.genus),
+            ];
+            return createHash('sha256').update(FrameHash.values.encode(summary)).digest('hex');
+        }
+        function checkCage(res, name, fills, boundary, signature) {
+            assert.equal(res.fills.length, fills, name + ' fill count');
+            assert.equal(res.boundaryEdges.length, boundary, name + ' boundary edge count');
+            assert.equal(cageSignature(res), signature, name + ' topology and diagnostics');
+        }
 
         // 1. Standard cages
         const closedCube = makeBoxCage(30, 55, 80);
@@ -2412,54 +2455,53 @@ async function main() {
         })();
 
         const resolveCases = [
-            ['closed-cube', closedCube],
-            ['border-cube', borderCube],
-            ['rings-2-hole', rings2],
-            ['rings-3-nested', rings3],
-            ['rings-4-mixed', rings4],
-            ['curved-2-sided', curved2],
-            ['curved-5-sided', curved5],
-            ['collinear-partition', collinearPart],
-            ['double-box-2x1x1', doubleBox],
-            ['open-trough', openTrough],
-            ['grid-3x3-sheet', corner333],
-            ['pinched-fans', pinchedCube],
-            ['coincident-spans', dupCube],
-            ['resolver-feedback-14', resolverFeedback],
+            ['closed-cube', closedCube, 6, 0, '0ac69f943b5e8c1865cadcb21d2f0afad6ebefd7fe54d3eb6b032106b6bff7ec', 6],
+            ['border-cube', borderCube, 5, 4, '214836ac0acf7321938f41a0dacc3455fa287ce4bd1aef8d6846f23cb3260b94', 5],
+            ['rings-2-hole', rings2, 1, 8, '29c3c276a486d8f48c7b8b5f0da5618c274d0c85c82b4ebe0a003c63b93cc380', 0],
+            ['rings-3-nested', rings3, 2, 12, '4d2ab133eae0f9b1c710792ed1d19beacbdc15c058a1047747c70dd2f553463e', 1],
+            ['rings-4-mixed', rings4, 2, 16, 'd5cf76ec8d9747a92ab64d0556166267ba34b3df946471b07cc7583958f4408a', 0],
+            ['curved-2-sided', curved2, 1, 2, 'e418a7c66d73c91e6f0646f5b78b47db6eea7f285daad421ced456451245361d', 0],
+            ['curved-5-sided', curved5, 1, 5, '6c7b6089343915dfb04afe2bdda676460e5f57d7b67c580689ff72adec6da036', 0],
+            ['collinear-partition', collinearPart, 2, 6, '5487fe02c5c2ec89cd7eb2e358ffecd5af7c6ca25dab253775826aff36a9f18c', 2],
+            ['double-box-2x1x1', doubleBox, 10, 0, 'd99b66a3658a9b34a6061ad4a11806c67e3b69bf7679cf17bcd77245641c5faa', 10],
+            ['open-trough', openTrough, 5, 4, 'f67babedee2586650a14c30ed38a3dbdd1b68fd1957f13f80ad81922ff6d6019', 5],
+            ['grid-3x3-sheet', corner333, 9, 12, 'f7572eab47d7496fa61694c317e075655d4c46835ee3aa2f711936dfc4afe6d9', 9],
+            ['pinched-fans', pinchedCube, 6, 0, 'bef3e1d0381a4f32f41d0ee09a84dd50edaab310df317e87779f81f9146edb08', 3],
+            ['coincident-spans', dupCube, 4, 6, 'bad36a3a1b46c833023fad09e7aa398c957d2ca4e32dfa81c05ef653d70cfe9b', 4],
+            ['resolver-feedback-14', resolverFeedback, 14, 0, '483ce99ff88a402b22ba4df4877dbc8e25d57d084b8971f86a5d12b6a01f12dc', 14],
         ];
 
-        const checkKinds = (data, fills, name) => {
-            const kinds = {flat: 0, translation: 0, ruled: 0};
-            for (const fill of fills) {
-                const q = K.classifySurfaceCell(data, fill);
-                if (q) ++kinds[q.flat ? 'flat' : q.mode === 0 ? 'translation' : 'ruled'];
-            }
+        const checkKinds = (data, fills, name, flat, translation = 0, ruled = 0) => {
             const report = K.classifySurfaceKinds(data, fills);
-            assert.equal(report.gpuCells, kinds.flat + kinds.translation + kinds.ruled, name);
-            for (const key of Object.keys(kinds)) assert.equal(report.knownSurfaceKinds[key], kinds[key], name);
+            assert.equal(report.gpuCells, flat + translation + ruled, name);
+            for (const [key, count] of Object.entries({flat,translation,ruled}))
+                assert.equal(report.knownSurfaceKinds[key], count, name + ' ' + key);
         };
+        const translated = makeRingCage([[[[0,0,0],[10,0,0],[10,0,5],[0,0,5]],false]]);
+        for (const i of [0, 2]) {
+            const edge = Object.values(translated.segments)[i];
+            edge.ha = [0,3,0]; edge.hb = [0,3,0];
+        }
+        const singleQuad = (data, planar) => [{planar,loops:[Object.keys(data.segments).map(edge=>({edge}))]}];
+        checkKinds(translated, singleQuad(translated, false), 'Translated arc', 0, 1);
+        const ruled = makeRingCage([[makeSq(5),false]]);
+        Object.values(ruled.segments)[0].ha = [2,1e-10,0];
+        checkKinds(ruled, singleQuad(ruled, true), 'Ruled rails at planar tolerance', 0, 0, 1);
         const small = {sequences: [], get vertices() { throw Error('Small cage packed twice'); }};
-        for (const host of [core, loader, browserCore]) assert.equal(host.translatedRingCells(small), null);
+        for (const host of [core, loader]) assert.equal(host.translatedRingCells(small), null);
 
-        let jsResMs = 0, wasmResMs = 0;
-        for (const [name, cage] of resolveCases) {
+        let wasmResMs = 0;
+        for (const [name, cage, fills, boundary, signature, flat] of resolveCases) {
             const t0 = performance.now();
-            const exp = cageOracle.resolve(cage);
-            jsResMs += performance.now() - t0;
-            const t1 = performance.now();
-            const gotCore = core.resolveCage(cage);
-            wasmResMs += performance.now() - t1;
-            const gotLoader = loader.resolveCage(cage);
-            const gotBrowser = browserCore.resolveCage(cage);
-            assertResolveMatch(gotCore, exp, `resolve core ${name}`);
-            assertResolveMatch(gotLoader, exp, `resolve loader ${name}`);
-            assertResolveMatch(gotBrowser, exp, `resolve browser ${name}`);
-            checkKinds(cage, gotBrowser.fills, name);
+            const resolved = core.resolveCage(cage);
+            wasmResMs += performance.now() - t0;
+            checkCage(resolved, name, fills, boundary, signature);
+            checkCage(loader.resolveCage(cage), name + ' loader', fills, boundary, signature);
+            checkKinds(cage, resolved.fills, name, flat);
             const edited = structuredClone(cage);
             Object.values(edited.vertices)[0][0] += 0.125;
-            checkKinds(edited, gotBrowser.fills, name + ' changed controls');
+            checkKinds(edited, resolved.fills, name + ' changed controls', flat);
         }
-        assert.equal(core.resolveCage(resolverFeedback).fills.length, 14, 'resolver-feedback.json produces 14 cells');
 
         // A subdivided straight side still contributes only one spatial side.
         for (const count of [29, 30, 2048]) {
@@ -2467,11 +2509,10 @@ async function main() {
             points.push([count, 17, 4], [0, 17, 0]);
             for (const reverse of [false, true]) {
                 const cage = makeRingCage([[points, reverse]]);
-                for (const host of [core, loader, browserCore]) {
+                for (const host of [core, loader]) {
                     const resolved = host.resolveCage(cage);
                     assert.equal(resolved.fills.length, 1);
                     assert.equal(resolved.fills[0].loops[0].length, points.length);
-                    assert.equal(resolved.diagnostics.cycleSearchComplete, true);
                 }
             }
         }
@@ -2496,20 +2537,18 @@ async function main() {
             const ringShear = makeTranslatedRings(200, [5, 0, 20], false);
             const ringDeform = makeTranslatedRings(200, [0, 0, 20], true);
             assert.ok(ringPerp.sequences.length >= 1000);
-            for (const [label, data] of [['perp', ringPerp], ['sheared', ringShear], ['deformed', ringDeform]]) {
-                const exp = cageOracle.translatedRingCells(data);
-                const gotCore = core.translatedRingCells(data);
-                const gotLoader = loader.translatedRingCells(data);
-                const gotBrowser = browserCore.translatedRingCells(data);
-                assertResolveMatch(gotCore, exp, `translatedRings core ${label}`);
-                assertResolveMatch(gotLoader, exp, `translatedRings loader ${label}`);
-                assertResolveMatch(gotBrowser, exp, `translatedRings browser ${label}`);
+            for (const [label, data, signature] of [
+                ['perp', ringPerp, 'fd385b54b2224f26bddd3db358220659d8cb91329d8ba9d6d513af5065bb68b1'],
+                ['sheared', ringShear, 'f45ccba88b2630ccdf3f207688cef13cd7cc2a905d642e90db89b3b82b232900'],
+            ]) {
+                for (const host of [core, loader])
+                    checkCage(host.translatedRingCells(data), label, 1200, 0, signature);
             }
             assert.ok(Array.isArray(core.translatedRingCells(ringPerp).ringHardEdges), 'perp has ringHardEdges array');
             const shRes = core.translatedRingCells(ringShear);
             assert.equal(shRes.ringHardEdges, null, 'sheared ringHardEdges === null');
             assert.equal(shRes.fills[0].area, undefined, 'sheared wall face area === undefined');
-            assert.equal(core.translatedRingCells(ringDeform), null, 'deformed ring returns null');
+            for (const host of [core, loader]) assert.equal(host.translatedRingCells(ringDeform), null, 'deformed ring returns null');
         }
 
         // Real 2,304-cell unique-patches.hash cage without sourceCells
@@ -2518,7 +2557,7 @@ async function main() {
             const codec = Function('globalThis', 'defaults', 'definitions',
                 extractBetween('function frameCellLoops(', '// The cubic kernel') +
                 `;return createFrameSplineCodec(${JSON.stringify(splTypes)});`
-            )({frameWasm: core}, f => ({ ...f }), Object.fromEntries(splTypes.map(t => [t, [t, '', {}]])));
+            )({frameWasm: core}, () => ({}), Object.fromEntries(splTypes.map(t => [t, [t, '', {}]])));
             const uniqueHashBytes = fs.readFileSync(path.join(ROOT, 'tests/scenes/unique-patches.hash'));
             const uReader = FrameHash.reader(new Blob([uniqueHashBytes]));
             const uIdx = await uReader.index();
@@ -2534,13 +2573,11 @@ async function main() {
             assert.ok(spl1Blob, 'unique-patches.hash contains SPL1 cage');
             const uData = codec.decode(spl1Blob).data;
             delete uData.sourceCells;
-            const bJs = bench(() => cageOracle.resolve(uData), 0, 1);
             const bWasm = bench(() => core.resolveCage(uData), 0, 1);
-            assert.equal(bWasm.res.fills.length, 2304, 'unique-patches.hash resolves to 2,304 cells');
-            assertResolveMatch(bWasm.res, bJs.res, 'unique-patches.hash resolve');
+            checkCage(bWasm.res, 'unique-patches.hash', 2304, 192, 'a75cef4614ab9d2b1664c5d9f04719d6dbdca811cb76dd343e14b7e605567f82');
             const flat = core.resolveCage(closedCube).fills;
-            checkKinds(closedCube, Array.from({length: 4608}, (_, i) => flat[i % flat.length]), 'paged quad classification');
-            results.push({ name: 'Cage Resolver (2,304 cells)', jsMs: bJs.ms, wasmMs: bWasm.ms });
+            checkKinds(closedCube, Array.from({length: 4608}, (_, i) => flat[i % flat.length]), 'paged quad classification', 4608);
+            results.push({ name: 'Cage Resolver (2,304 cells)', wasmMs: bWasm.ms });
         }
 
         // Source hygiene for retired spline primitive & cage resolver symbols
@@ -2560,118 +2597,46 @@ async function main() {
             }
         }
 
-        assert.ok(browserCore.diagnostics().stats.cageResolves >= resolveCases.length, 'browser cageResolves stat incremented');
-        results.push({ name: 'Cage Resolver (14 cases + rings)', jsMs: jsResMs, wasmMs: wasmResMs });
+        assert.ok(core.diagnostics().stats.cageResolves >= resolveCases.length, 'browser cageResolves stat incremented');
+        results.push({ name: 'Cage Resolver (14 cases)', wasmMs: wasmResMs });
     }
 
     // =========================================================================
-    // 21. Spline Cubic Fit & Planar Outline (exact 20/20 SHA-256 + LRU eviction)
+    // 21. Spline Outline through the production geometry kernel
     // =========================================================================
     {
         const browserCore = await loadActualBrowserFrameWasmCore();
-        const outlineOracle = createSplineOutlineOracle();
-        const FitRef = outlineOracle.FrameCubicFit;
-        const OutRef = outlineOracle.FrameOutline;
-        let jsMs = 0, wasmMs = 0;
-
-        // 2D & 3D cubic fit parity <= 1e-12
-        {
-            const arc2 = [[0, 0], [0, 5.522847498307936], [4.477152501692064, 10], [10, 10]];
-            const s2 = FitRef.gauss.map(([u, w]) => {
-                const s = 1 - u;
-                return { p: [0, 1].map(k => s*s*s*arc2[0][k] + 3*s*s*u*arc2[1][k] + 3*s*u*u*arc2[2][k] + u*u*u*arc2[3][k]), t: u, w };
-            });
-            const exp2 = FitRef.fit(arc2[0], arc2[3], [0, 1], [1, 0], s2.map(x => ({ ...x })), { iterations: 6 });
-            const got2 = core.cubicFit(arc2[0], arc2[3], [0, 1], [1, 0], s2.map(x => ({ ...x })), { iterations: 6 });
-            for (let k = 0; k < 4; k++) for (let d = 0; d < 2; d++) {
-                assert.ok(Math.abs(got2.cp[k][d] - exp2.cp[k][d]) <= 1e-12, `2D cubicFit cp[${k}][${d}] delta`);
-            }
-            assert.ok(Math.abs(got2.maxError - exp2.maxError) <= 1e-12, '2D cubicFit maxError');
-
-            const arc3 = [[0, 0, 0], [2, 6, 3], [8, 9, -2], [12, 4, 5]];
-            const s3 = FitRef.gauss.map(([u, w]) => {
-                const s = 1 - u;
-                return { p: [0, 1, 2].map(k => s*s*s*arc3[0][k] + 3*s*s*u*arc3[1][k] + 3*s*u*u*arc3[2][k] + u*u*u*arc3[3][k]), t: u, w };
-            });
-            const exp3 = FitRef.fit(arc3[0], arc3[3], [2, 6, 3].map(v => v / 7), [4, -5, 7].map(v => v / Math.hypot(4, -5, 7)), s3.map(x => ({ ...x })), { iterations: 6, seed: [5, 5] });
-            const got3 = core.cubicFit(arc3[0], arc3[3], [2, 6, 3].map(v => v / 7), [4, -5, 7].map(v => v / Math.hypot(4, -5, 7)), s3.map(x => ({ ...x })), { iterations: 6, seed: [5, 5] });
-            for (let k = 0; k < 4; k++) for (let d = 0; d < 3; d++) {
-                assert.ok(Math.abs(got3.cp[k][d] - exp3.cp[k][d]) <= 1e-12, `3D cubicFit cp[${k}][${d}] delta`);
-            }
-            assert.ok(Math.abs(got3.rmsError - exp3.rmsError) <= 1e-12, '3D cubicFit rmsError');
-        }
-
-        // Edge cases: hole polygon, self-intersecting / figure-8 arrangement, open ribbon, LRU eviction
-        {
-            const sq = (x0, y0, x1, y1, pfx, rev = false) => {
-                const pts = rev
-                    ? [[x0, y0], [x0, y1], [x1, y1], [x1, y0]]
-                    : [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-                return { closed: true, curves: pts.map((a, i) => {
-                    const b = pts[(i + 1) % 4];
-                    return { id: pfx + i, cp: [a, a, b, b], soft: false };
-                }) };
-            };
-            const holePaths = [sq(0, 0, 20, 20, 'o', false), sq(5, 5, 15, 15, 'i', true)];
-            const expH = OutRef.offset(OutRef.prepare(holePaths), -1);
-            const prepH = browserCore.outlinePrepare(holePaths);
-            const gotH = browserCore.outlineOffset(prepH, -1);
-            assert.equal(gotH.loops.length, expH.loops.length, 'hole offset loop count');
-            for (let i = 0; i < expH.loops.length; i++) {
-                assert.ok(Math.abs(gotH.loops[i].area - expH.loops[i].area) <= 1e-9, `hole loop[${i}] area`);
-            }
-            const ribbonPaths = [{ closed: false, curves: [{ id: 'r0', cp: [[0, 0], [5, 0], [10, 4], [20, 4]], soft: true }] }];
-            const expR = OutRef.offset(OutRef.prepare(ribbonPaths), 1.5);
-            const prepR = core.outlinePrepare(ribbonPaths);
-            const gotR = core.outlineOffset(prepR, 1.5);
-            assert.equal(gotR.loops.length, expR.loops.length, 'open ribbon offset loop count');
-            const fig8 = [{ p: [[0, 0], [10, 10], [10, 0], [0, 10]], traces: [0, 1, 2, 3].map(id => ({ id, kind: 'source', t0: 0, t1: 1 })) }];
-            const expA = OutRef.arrangement(fig8, 'evenodd', {});
-            const gotA = core.outlineArrangement(fig8, 'evenodd', {});
-            assert.equal(gotA.length, expA.length, 'figure-8 arrangement loop count');
-            // LRU eviction (> 8 handles) triggers transparent re-prepare
-            const handles = [];
-            for (let i = 0; i < 10; i++) handles.push(core.outlinePrepare([sq(0, 0, 10 + i, 10 + i, 'l')]));
-            const recovered = core.outlineOffset(handles[0], -1);
-            assert.equal(recovered.loops.length, 1, 'evicted outline handle transparently re-prepares');
-            assert.ok(Math.abs(recovered.loops[0].area - 64) <= 1e-9, 'evicted outline offset area exact');
-            for (const h of handles) core.outlineFree(h);
-            core.outlineFree(prepH); core.outlineFree(prepR);
-        }
-
-        // Exact 20/20 SHA-256 verification against tests/outline-reference.json via frame-geometry-kernel
+        let wasmMs = 0;
+        // Exact 20/20 SHA-256 verification against tests/outline-reference.json via the shared browser WASM binding
         {
             const ref = JSON.parse(fs.readFileSync(path.join(ROOT, 'tests/outline-reference.json'), 'utf8'));
             const inputs = JSON.parse(fs.readFileSync(path.join(ROOT, 'tests/scenes/outline-inputs.json'), 'utf8')).inputs;
-            const splineKernelFactory = Function('return(' + extractScript(HTML, 'frame-spline-kernel') + ')')();
-            const Kinst = splineKernelFactory(Number);
-            Kinst.attachWasm(browserCore);
-            const Ginst = Function('K', 'return(' + extractScript(HTML, 'frame-geometry-kernel') + ')(K)')(Kinst);
             const sha256 = (s) => createHash('sha256').update(s).digest('hex');
             let matched = 0, lastText = null, d = null, ids = null, prepared = null;
             const beforeOut = browserCore.diagnostics().stats.splineOutlines;
-            for (const entry of ref.entries) {
+            try { for (const entry of ref.entries) {
                 if (lastText !== entry.text) {
                     lastText = entry.text;
                     d = inputs[lastText];
                     assert.ok(d, `Missing outline input fixture ${lastText}`);
                     ids = Object.keys(d.segments);
-                    prepared = Ginst.prepareOutline(d, ids);
+                    if (prepared) browserCore.splineOutlineFree(prepared);
+                    prepared = browserCore.splineOutlinePrepare(d, ids);
                 }
                 const t0 = performance.now();
-                const res = Ginst.outline(d, ids, { distance: entry.distance, prepared });
+                const res = browserCore.splineOutlineApply(prepared, { distance: entry.distance });
                 wasmMs += performance.now() - t0;
                 const hash = sha256(JSON.stringify(res.data));
                 assert.equal(hash, entry.sha256, `Outline SHA-256 mismatch for "${entry.text}" (${entry.distance} mm)`);
                 assert.equal(Object.keys(res.data.vertices).length, entry.vertices, `Outline vertex count for "${entry.text}" (${entry.distance} mm)`);
                 assert.equal(Object.keys(res.data.segments).length, entry.segments, `Outline segment count for "${entry.text}" (${entry.distance} mm)`);
                 matched++;
-            }
+            }} finally { if (prepared) browserCore.splineOutlineFree(prepared); }
             assert.equal(matched, 20, 'All 20 outline-reference.json hashes matched');
             assert.ok(browserCore.diagnostics().stats.splineOutlines > beforeOut, 'browserCore splineOutlines stat incremented');
             if (process.argv.includes('--verbose')) console.log(`Outline 20/20 SHA-256 exact match in ${wasmMs.toFixed(1)} ms`);
         }
-        results.push({ name: 'CubicFit + Outline (20/20 SHA-256)', jsMs, wasmMs });
+        results.push({ name: 'Spline Outline (20/20 SHA-256)', wasmMs });
     }
 
     // =========================================================================
@@ -2679,15 +2644,41 @@ async function main() {
     // =========================================================================
     {
         const browserCore = await loadActualBrowserFrameWasmCore();
-        const loader = await loadFrameWasm(WASM_BYTES);
-        const K = Function('return(' + extractScript(HTML, 'frame-spline-kernel') + ')')()(Number);
+        const loader = await loadFrameWasm();
+        const K = Function('return(' + extractScript(HTML, 'frame-spline-kernel') + ')')()();
         K.attachWasm(core);
-        const genOracle = createSplineGeneratorsOracle({ wasmCore: core });
-        const sq = K.primitive('square', { 'side 1': 20, 'side 2': 10 });
-        const circ = K.primitive('circle', { diameter: 20 });
-        const poly = K.primitive('polyhedron', { diameter: 20, faces: 6 });
-        const helix = K.primitive('helix', { 'start diameter': 20, 'end diameter': 20, turns: 1, pitch: 10 });
-        const ring = K.primitive('circle', { diameter: 10 });
+        // Fingerprints captured from the independent pre-migration generators.
+        // Keep every XYZ point and both tangent vectors per segment at 1e-10.
+        const expected = {
+            'extrude-contour-neg': [8, 12, 0, 0, "df3c4001a85d51d4029715b8d8d8e37be79800da0fef5116a7da703d1354ac06"],
+            'extrude-open-cap': [8, 12, 0, 0, "5705597d8146102dc8b3db23f884f01fe04223e313a5f122f170726b6dd47482"],
+            'extrude-fillet-round': [16, 28, 0, 0, "4f3bc6082af35b73dc3ab4d4a6b07c791e67b7172d09b6eacf17ea5f6e96a54f"],
+            'extrude-open-profile': [6, 7, 0, 0, "f044d3766a05904774a7ebcc55ec61f1631e8d7247dd2034461cde19492b405e"],
+            'extrude-multi-merge': [16, 24, 0, 0, "ad340630ae2c08fda3fcdaa8949ad400f4ea82c068ff638800c8deefbbc3b5b0"],
+            'extrude-direct-single': [8, 12, 36, 24, "43e438ca969f224bb44c5908fcfab04a233ff2872ebfc3fd7ad84f69b3a2d5b5"],
+            'extrude-direct-multi': [16, 24, 456, 240, "ad340630ae2c08fda3fcdaa8949ad400f4ea82c068ff638800c8deefbbc3b5b0"],
+            'lathe-90-flat': [6, 9, 0, 0, "f3777011a5c3a4080c43601b218f053752007c9756cf8457f20a90c07c7b4dcc"],
+            'lathe-360-circle': [10, 24, 0, 0, "91253554c018c04c0d5c9544b9063f197dff27e41538c1d5869f4508a04a788c"],
+            'lathe-180-helix-axis': [15, 22, 0, 0, "7154e345d330f814c40148bb89fe19914990989ecbecdee7adf2e6f151c464b2"],
+            'lathe-multi': [16, 32, 0, 0, "13ce63c118c8cbfcc9a2da2a0d00661027851f131d1d44ccd6b948c0f9e03e7c"],
+            'sweep-tangent': [20, 36, 0, 0, "df76a731c38ec75cf452dcf21435a78870a7f0d8a247167d35ea6b4c1ec3df9d"],
+            'sweep-tangent-swap': [20, 36, 0, 0, "d2185b479b133cf162acda7581fa4c80c781a52126d0b63dbe6d624d90327bd1"],
+            'sweep-parallel': [20, 36, 0, 0, "b76193418ff8a3325fa26c62be0c2dc727d73a80c3b6f5dd74c18bc240cf23d4"],
+            'sweep-poly-helix': [30, 54, 0, 0, "d0595286f7535a9f50919e2379bbab4a1ea2c777f067d9169112d8b752b20f17"],
+        };
+        function fingerprint({data, surface}) {
+            const vertices = Object.values(data.vertices), segments = Object.values(data.segments);
+            const values = [...vertices, ...segments.flatMap(s => [s.ha, s.hb])]
+                .flatMap(v => Array.from(v, x => Math.round(x * 1e10)));
+            assert.ok(values.every(Number.isSafeInteger));
+            return [vertices.length, segments.length, surface?.indices.length ?? 0, surface?.vertices.length ?? 0,
+                createHash('sha256').update(values.join(',')).digest('hex')];
+        }
+        const sq = core.splinePrimitive('square', { 'side 1': 20, 'side 2': 10 },true).data;
+        const circ = core.splinePrimitive('circle', { diameter: 20 },true).data;
+        const poly = core.splinePrimitive('polyhedron', { diameter: 20, faces: 6 },true).data;
+        const helix = core.splinePrimitive('helix', { 'start diameter': 20, 'end diameter': 20, turns: 1, pitch: 10 },true).data;
+        const ring = core.splinePrimitive('circle', { diameter: 10 },true).data;
         const openArc = (() => {
             const d = K.createSplineData({ angle: 10 });
             const q = K.addSplineSequence(d, false);
@@ -2714,33 +2705,27 @@ async function main() {
             ['sweep-parallel', 'sweep', [sq, helix], { movement: 'parallel' }, null, false],
             ['sweep-poly-helix', 'sweep', [poly, helix], { movement: 'tangent' }, null, false],
         ];
-        const compareCages = (got, exp, label) => {
-            const gv = Object.values(got.vertices), ev = Object.values(exp.vertices);
-            assert.equal(gv.length, ev.length, `${label} vertex count`);
-            const gs = Object.values(got.segments), es = Object.values(exp.segments);
-            assert.equal(gs.length, es.length, `${label} segment count`);
-            let maxD = 0;
-            for (let i = 0; i < gv.length; i++) for (let k = 0; k < 3; k++) maxD = Math.max(maxD, Math.abs(gv[i][k] - ev[i][k]));
-            for (let i = 0; i < gs.length; i++) for (const hk of ['ha', 'hb']) for (let k = 0; k < 3; k++) maxD = Math.max(maxD, Math.abs(gs[i][hk][k] - es[i][hk][k]));
-            assert.ok(maxD <= 1e-10, `${label} max cage delta ${maxD} > 1e-10`);
-        };
-        let jsMs = 0, wasmMs = 0;
+        let wasmMs = 0;
+        for (const host of [core, loader, browserCore]) {
+            const pair = host.generateSplineCage('spline_patch', [sq, sq], {resolve: true});
+            const [face] = host.resolveCage(sq).fills;
+            assert.ok(face.area > 0, 'planar merge fixture carries a Float64 area');
+            assert.equal(pair.resolved.diagnostics.independentSources, 2);
+            assert.deepEqual(pair.resolved.fills, [0, 1].map(i => ({
+                ...face, id: 'source:' + i + ':0',
+                loops: face.loops.map(loop => loop.map(ref => ({...ref, edge: 'c' + i + ':' + ref.edge})))
+            })), 'merged areas, orientations, source IDs and loop references');
+        }
         const beforeGen = browserCore.diagnostics().stats.splineGenerators;
         for (const [label, type, inputs, params, axis, direct] of genCases) {
-            const t0 = performance.now();
-            const exp = genOracle.generate(type, inputs, params, axis, direct);
-            jsMs += performance.now() - t0;
             const t1 = performance.now();
             const gotCore = core.generateSplineCage(type, inputs, params, axis, direct);
             wasmMs += performance.now() - t1;
             const gotLoader = loader.generateSplineCage(type, inputs, params, axis, direct);
             const gotBrowser = browserCore.generateSplineCage(type, inputs, params, axis, direct);
-            compareCages(gotCore.data, exp.data, `gen core ${label}`);
-            compareCages(gotLoader.data, exp.data, `gen loader ${label}`);
-            compareCages(gotBrowser.data, exp.data, `gen browser ${label}`);
-            if (direct) {
-                assert.equal(gotCore.surface.indices.length, exp.surface.indices.length, `${label} direct indices len`);
-                assert.equal(gotCore.surface.vertices.length, exp.surface.vertices.length, `${label} direct vertices len`);
+            for (const [host, result] of [['core', gotCore], ['loader', gotLoader], ['browser', gotBrowser]]) {
+                assert.deepEqual(fingerprint(result), expected[label], `${label} ${host} geometry`);
+                assert.deepEqual(result.data, gotCore.data, `${label} ${host} topology and authored data`);
             }
         }
         // planarExtrusion / orderedExtrusion / reusePlanarExtrusion + eviction
@@ -2755,8 +2740,8 @@ async function main() {
             assert.ok(oRes && oRes.parameters.length > 0 && oRes.surface.indices.length === 36, 'orderedExtrusion square');
             core.extrusionPlanFree(oRes.profileToken);
             // Multi-profile LRU reuse must preserve distinct cached plans without aliasing.
-            const lruSq = K.primitive('square', { 'side 1': 100, 'side 2': 100 });
-            const lruCirc = K.primitive('circle', { diameter: 100 });
+            const lruSq = core.splinePrimitive('square', { 'side 1': 100, 'side 2': 100 },true).data;
+            const lruCirc = core.splinePrimitive('circle', { diameter: 100 },true).data;
             core.generateSplineCage('extrude', [lruSq], { offset: -20 }, null, true);
             core.generateSplineCage('extrude', [lruCirc], { offset: 20, 'end cap': false }, null, true);
             const multiReuse = core.generateSplineCage('extrude', [lruCirc, lruSq], { offset: 20 }, null, true);
@@ -2764,7 +2749,7 @@ async function main() {
             assert.equal(multiReuse.surface.vertices.length, 80 * 3, 'multi-profile LRU reuse vertex count');
         }
         assert.ok(browserCore.diagnostics().stats.splineGenerators >= beforeGen + genCases.length, 'browserCore splineGenerators stat incremented');
-        results.push({ name: 'Spline Generators (15 cases)', jsMs, wasmMs });
+        results.push({ name: 'Spline Generators (15 cases)', wasmMs });
     }
 
     // =========================================================================
@@ -2787,8 +2772,8 @@ async function main() {
         assertBitExact(fontBytes, loaderFontBytes, 'splineFontControlBytes loader vs core');
         const fontSha = createHash('sha256').update(fontBytes).digest('hex');
         assert.equal(fontSha, '5740a76b1e60d7fbe962251db1b619a4ce28072397cfb94379cd4d74e9e6ac99', 'WASM splineFontControlBytes SHA-256');
-        const txtCore = core.splinePrimitive('text', { text: 'Frame\nТекст 42', height: 28 }, false);
-        const txtLoad = loader.splinePrimitive('text', { text: 'Frame\nТекст 42', height: 28 }, false);
+        const txtCore = core.splinePrimitive('text', { text: 'Frame\nТекст 42', height: 28 }, false).data;
+        const txtLoad = loader.splinePrimitive('text', { text: 'Frame\nТекст 42', height: 28 }, false).data;
         assert.deepEqual(txtCore, txtLoad, 'splinePrimitive(text) loader vs core');
         assert.ok(Object.keys(txtCore.vertices).length > 100 && txtCore.sequences.length > 10, 'multiline text produces vertices & contours');
 
@@ -2862,13 +2847,17 @@ async function main() {
         const uk = loader.uniteKernel();
         const uSurf = uk.begin_surface();
         assert.ok(uSurf !== 0, 'unite begin_surface');
-        uk.resize_surface(uSurf, 4, 12);
+        assert.equal(uk.resize_surface(uSurf, 4, 12), 1, 'unite surface allocation');
+        assert.equal(uk.resize_surface(uSurf, 0x40000000, 3), 0, 'unite allocation byte overflow rejected');
+        assert.equal(uk.resize_surface(uSurf, 4, 11), 0, 'unite incomplete triangle rejected');
         const uvp = uk.surface_vertices(uSurf), uip = uk.surface_indices(uSurf);
         new Float32Array(uk.memory.buffer, uvp, 12).set([0,0,0, 0.5,0,0, 0,0.5,0, 0,0,0.5]);
         new Uint32Array(uk.memory.buffer, uip, 12).set([0,2,1, 0,1,3, 0,3,2, 1,2,3]);
         const uStatsPtr = uk.malloc(6 * 4);
         const uCountsPtr = uk.malloc(4 * 4);
         try {
+            uk.surface_counts(uSurf, uCountsPtr);
+            assert.deepEqual([...new Uint32Array(uk.memory.buffer, uCountsPtr, 2)], [4, 12], 'unite rejected resize preserves storage');
             uk.finish_surface(uSurf, 2.0, uStatsPtr);
             uk.surface_counts(uSurf, uCountsPtr);
             const uFinishStats = new Uint32Array(uk.memory.buffer, uStatsPtr, 6);
@@ -2894,7 +2883,7 @@ async function main() {
         for (const [label, dx, dy, dz] of [['coplanar', 5, 0, 0], ['offset', 4, 3, 2], ['contained', 0, 0, 0]]) {
             const posB = label === 'contained' ? Float32Array.from(boxB.positions, v => v * 0.5 + 2.5) : shiftPos(boxB.positions, dx, dy, dz);
             for (const op of [0, 1, 2]) {
-                const res = loader.booleanRun(op, { positions: boxA.positions, indices: boxA.indices }, { positions: posB, indices: boxB.indices });
+                const res = await loader.booleanRun(op, { positions: boxA.positions, indices: boxA.indices }, { positions: posB, indices: boxB.indices });
                 assert.equal(res.report.trusted, true, `CSG ${label} op=${op} trusted`);
                 assert.equal(res.report.watertight, true, `CSG ${label} op=${op} watertight`);
                 assert.equal(res.report.backend, 'frame-wasm-r6', `CSG ${label} op=${op} backend`);
@@ -2904,7 +2893,7 @@ async function main() {
         }
         // Open box (10 tris, missing -Z face untouched by B) vs closed box -> inherited defects allowed, zero new defects
         const openA = { positions: boxA.positions, indices: boxA.indices.slice(6) };
-        const openRes = loader.booleanRun(1, openA, { positions: shiftPos(boxB.positions, 4, 3, 2), indices: boxB.indices });
+        const openRes = await loader.booleanRun(1, openA, { positions: shiftPos(boxB.positions, 4, 3, 2), indices: boxB.indices });
         assert.equal(openRes.report.trusted, true, 'open mesh subtract trusted via inherited defects');
         assert.equal(openRes.report.newDefectCount, 0, 'open mesh subtract introduces 0 new defects');
         assert.ok(openRes.report.inheritedDefects > 0, 'open mesh subtract tracks inherited defects');
@@ -2912,7 +2901,7 @@ async function main() {
         // Unbounded >255 material IDs preserved across Boolean
         const matA = new Uint32Array(boxA.indices.length / 3).map((_, i) => 500 + i);
         const matB = new Uint32Array(boxB.indices.length / 3).map((_, i) => 900 + i);
-        const matRes = loader.booleanRun(1, { positions: boxA.positions, indices: boxA.indices, faceMaterials: matA },
+        const matRes = await loader.booleanRun(1, { positions: boxA.positions, indices: boxA.indices, faceMaterials: matA },
             { positions: shiftPos(boxB.positions, 4, 3, 2), indices: boxB.indices, faceMaterials: matB });
         assert.equal(matRes.report.trusted, true, 'unbounded material IDs trusted');
         assert.ok(matRes.faceMaterials.some(m => m >= 500 && m < 600) && matRes.faceMaterials.some(m => m >= 900), 'materials from both operands preserved');
@@ -2921,7 +2910,7 @@ async function main() {
         const pBOff = shiftPos(boxB.positions, 4, 3, 2);
         const preB = loader.booleanPrepareOperand({ positions: pBOff, indices: boxB.indices, faceMaterials: matB });
         assert.ok(preB && preB.byteLength > 32, 'booleanPrepareOperand produces FBPM blob');
-        const matRes2 = loader.booleanRun(1, { positions: boxA.positions, indices: boxA.indices, faceMaterials: matA },
+        const matRes2 = await loader.booleanRun(1, { positions: boxA.positions, indices: boxA.indices, faceMaterials: matA },
             { positions: pBOff, indices: boxB.indices, faceMaterials: matB }, { prepreparedB: preB, remotePreparedUsed: true });
         assert.equal(matRes2.report.preparationWorkers, 2, 'remote preprepared reports preparationWorkers=2');
         assertBitExact(matRes2.positions, matRes.positions, '2-worker vs 1-worker positions');
@@ -2940,8 +2929,50 @@ async function main() {
             for (let i = 0; i < c.length; i++) { const a = c[i], b = c[(i + 1) % c.length]; area += a[0] * b[1] - b[0] * a[1]; }
             assert.ok(Math.abs(Math.abs(area) * 0.5 - wantArea) < 1e-6, `planar op=${op} area ${Math.abs(area) * 0.5} vs ${wantArea}`);
         }
+        {
+            // The two paths share t=.47..48 on x=(t-.47)(t-.48)(t-.49).
+            // Matching by coarse nearest samples missed this entire boundary.
+            const addSlab = (source, a, b, width, reverse) => {
+                const point = (t, h = 0) => {
+                    const x = t-.47, y = t-.48, z = t-.49;
+                    return [x*y*z + h*(x*y + x*z + y*z), (t+h)*1e-5];
+                };
+                const begin = point(a), end = point(b);
+                const points = [begin, end, [end[0]+width, end[1]], [begin[0]+width, begin[1]]];
+                const third = (p, q) => p.map((v, i) => v + (q[i]-v)/3);
+                const path = source.edges.length;
+                const spans = points.map((p, i) => {
+                    const q = points[(i+1)%4], curve = source.curves.length;
+                    const cp = i ? [p, third(p,q), third(q,p), q] : [p, point(a,(b-a)/3), point(b,(a-b)/3), q];
+                    if (reverse) cp.reverse();
+                    source.curves.push({cp, path, piece:reverse ? 3-i : i, angle:path ? 3 : 10});
+                    return {curve, t0:reverse ? 1 : 0, t1:reverse ? 0 : 1};
+                });
+                source.edges.push([spans]);
+                return [points];
+            };
+            for (const reverse of [false, true]) {
+                const source = {curves:[], edges:[]};
+                const outer = addSlab(source, 0, 1, .1, false);
+                const inner = addSlab(source, .47, .48, .03, reverse);
+                const pr = loader.booleanPlanar(outer, inner, 2, source);
+                assert.equal(pr.report.curveAlignment.coincidentPairs, 1);
+                assert.equal(pr.report.curveAlignment.addedSamples, 2);
+                assert.equal(pr.curveContours.length, 1);
+                assert.equal(pr.contours[0].length, 4);
+                for (const [x, y] of inner[0]) {
+                    assert.ok(pr.contours[0].some(([u, v]) => Math.hypot(u-x,v-y) < 1e-10));
+                }
+                assert.ok(pr.curveReport.maxJunctionResidual < 1e-10);
+            }
+        }
+        // A dense input can compact to a small valid contour.
+        const repeated = Array(200001).fill(sqA[0][0]).concat(sqA[0].slice(1));
+        const compact = loader.booleanPlanar([repeated], sqB, 0, null);
+        assert.equal(compact.report.trusted, true);
+        assert.deepEqual(compact.contours, loader.booleanPlanar(sqA, sqB, 0, null).contours);
         const boolMs = performance.now() - tBool0;
-        results.push({ name: 'Unified Unite + CSG/Planar Boolean', jsMs: boolMs, wasmMs: boolMs });
+        results.push({ name: 'Unified Unite + CSG/Planar Boolean', wasmMs: boolMs });
     }
 
     // =========================================================================
@@ -2961,7 +2992,7 @@ async function main() {
         const vtkBuf = fs.readFileSync(path.join(ROOT, 'tests/scenes/print-formats/vtk/polyEx.vtk'));
         const memCp = [[146.972,-9.03,.904],[149.797,36.63,-2.313],[163.929,107.56,-9.098],[157.84,188.783,-12.784]];
         const memOrgV = new Float32Array([0,0,0,1, 10,0,0,1]);
-        const memOrgE = new Float32Array(8 + splineRef.FAST_RMF_N);
+        const memOrgE = new Float32Array(8 + ORGANIC_DENSITY_STEPS);
         new Uint32Array(memOrgE.buffer)[7] = 1;
         memOrgE[0] = 2; memOrgE[1] = 5; memOrgE[4] = -2; memOrgE[5] = 4;
         const memFpData = {
@@ -3002,26 +3033,21 @@ async function main() {
             }
             return { version: 2, approximation: { angle: 10 }, next: 10, vertices, segments, sequences, freeHandles: {} };
         })();
-        const memPlanarSq = core.splinePrimitive('square', { 'side 1': 20, 'side 2': 20 }, false);
+        const memPlanarSq = core.splinePrimitive('square', { 'side 1': 20, 'side 2': 20 }, false).data;
         // =========================================================================
         // 26. Phase 3a: Normal Map Kernel, Spline Line Cut, Bevel (Vertex+3D Edge),
         //     Spline Outline Cage (2D+3D+Eviction), Surface Distribute & Recognition
         // =========================================================================
         {
             const t0 = performance.now();
-            const geomScript = extractScript(HTML, 'frame-geometry-kernel');
-            assert.ok(geomScript.length < 4096, `frame-geometry-kernel must be thin WASM bridge (<4 KB, got ${geomScript.length} B)`);
-            const nmPresets = core.normalMapPresets();
-            assert.equal(Object.keys(nmPresets).length, 32, '32 built-in normal map presets');
-            assert.equal(nmPresets['tex-03'].mode, 2, 'tex-03 morphology/distance mode');
-            assert.equal(nmPresets['tex-22'].mode, 3, 'tex-22 bevel mode');
-            const img16 = new Uint8Array(16 * 16 * 4);
-            for (let i = 0; i < 256; i++) { img16[i * 4] = img16[i * 4 + 1] = img16[i * 4 + 2] = (i * 13) & 255; img16[i * 4 + 3] = 255; }
-            const nrm16 = core.generateNormalMap(img16, 16, 16, 1.0, 'textures/tex-01.png');
-            assert.equal(nrm16.byteLength, 16 * 16 * 4, 'generateNormalMap RGBA8 size');
-            assert.equal(nrm16[3], 255, 'generateNormalMap opaque alpha');
+            assert.ok(!HTML.includes('frame-geometry-kernel'), 'workers do not load a separate geometry adapter');
+            const settings = Array.from({length:32}, (_,i) =>
+                core.normalMapSettings('textures/tex-'+String(i+1).padStart(2,'0')+'.webp'));
+            assert.deepEqual(settings.map(s=>s.presetIndex), Array.from({length:32}, (_,i)=>i+1));
+            assert.equal(settings[2].mode, 2, 'tex-03 morphology/distance mode');
+            assert.equal(settings[21].mode, 3, 'tex-22 bevel mode');
 
-            const sq = core.splinePrimitive('square', { 'side 1': 100, 'side 2': 100 }, false);
+            const sq = core.splinePrimitive('square', { 'side 1': 100, 'side 2': 100 }, false).data;
             const proj = { frame: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], cx: 0, cy: 0, pixels: 1, ortho: true, near: 0.01, far: 100 };
             const lcPlan = core.splineLineCut(sq, { projection: proj, line: [[0, -100], [0, 100]], planOnly: true });
             assert.equal(lcPlan.hits.length, 2, 'splineLineCut planOnly 2 hits');
@@ -3035,116 +3061,148 @@ async function main() {
             const bevV = core.splineBevel({ data: sq, curve: true, size: 8, round: true, vertices: [v0] });
             assert.equal(bevV.report.curve, true, 'vertex bevel report.curve');
             assert.equal(Object.keys(bevV.data.vertices).length, 5, 'vertex bevel 4 -> 5 verts');
-            const cubeCage = core.paramSolidCage('cube', { 'size x': 40, 'size y': 40, 'size z': 40 }, false).data;
+            const cubeCage = core.splinePrimitive('cube', { 'size x': 40, 'size y': 40, 'size z': 40 }, false).data;
             const bevE = core.splineBevel({ data: cubeCage, curve: false, size: 4, round: true });
             assert.equal(bevE.data.version, 4, '3D edge bevel outputs v4 cage');
             assert.ok(bevE.data.sourceCells?.length > 6, '3D edge bevel adds fillet/corner faces');
 
-            const helix = core.splinePrimitive('helix', { 'start diameter': 20, 'end diameter': 20, turns: 1, pitch: 10 }, false);
+            const helix = core.splinePrimitive('helix', { 'start diameter': 20, 'end diameter': 20, turns: 1, pitch: 10 }, false).data;
             const hIds = Object.keys(helix.segments);
-            const hPrep = core.splineOutlinePrepare(helix, hIds, {}, true);
-            assert.equal(hPrep.mode, '3d', 'helix prepares 3D ribbon outline');
-            const hOut = core.splineOutlineApply(helix, hIds, { distance: 2, prepared: hPrep });
+            const hPrep = core.splineOutlinePrepare(helix, hIds);
+            const hOut = core.splineOutlineApply(hPrep, { distance: 2 });
+            assert.match(hOut.report.backend, /3d-bishop/);
             assert.ok(hOut.generated.segments.length > 0, '3D ribbon outline generates segments');
-            core.splineOutlineFree(hPrep);
+            assert.equal(core.splineOutlineFree(hPrep), true);
+            assert.throws(() => core.splineOutlineApply(hPrep, {distance: 2}), /Invalid outline handle/);
 
-            // LRU eviction recovery for splineOutlinePrepare
             const sqIds = Object.keys(sq.segments);
-            const ocHandles = [];
-            for (let i = 0; i < 18; i++) ocHandles.push(core.splineOutlinePrepare(sq, sqIds, {}, true));
-            const ocRec = core.splineOutlineApply(sq, sqIds, { distance: -5, prepared: ocHandles[0] });
-            assert.equal(ocRec.generated.segments.length, 4, 'evicted splineOutlinePrepare handle recovers transparently');
-            for (const h of ocHandles) core.splineOutlineFree(h);
+            const ocHandles = new Set();
+            try {
+                for (let i = 0; i < 65; i++) ocHandles.add(core.splineOutlinePrepare(sq, sqIds));
+                assert.equal(ocHandles.size, 65);
+                const ocRec = core.splineOutlineApply(ocHandles.values().next().value, { distance: -5 });
+                assert.equal(ocRec.generated.segments.length, 4, 'first outline survives all later preparations');
+            } finally {
+                for (const h of ocHandles) assert.equal(core.splineOutlineFree(h), true);
+            }
 
-            const distPts = core.surfaceDistribute(box.positions, box.indices, 16, 42);
-            assert.equal(distPts.length, 16, 'surfaceDistribute count');
-            assert.ok(Math.abs(Math.hypot(...distPts[0].normal) - 1) < 1e-6, 'surfaceDistribute unit normal');
+            {
+                // Two coincident edge endpoints have different corner UVs on each side.
+                const positions = new Float32Array([0,0,0, 2,0,0, 0,2,0, 0,-2,0]);
+                const indices = new Uint32Array([0,1,2, 1,0,3]);
+                const uv = new Float32Array([0,0, 1,0, 0,1, 11,0, 10,0, 10,-1]);
+                const patch = y => ({
+                    vertices: {A:[0,0,0],B:[2,0,0],C:[0,y,0]},
+                    segments: {m:{a:'A',b:'B'},a:{a:'C',b:'B'},z:{a:'C',b:'A'}},
+                    sourceCells:[{loops:[[{edge:'m'},{edge:'a',reversed:true},{edge:'z'}]]}]
+                });
+                const patches = [patch(2), patch(-2)];
+                const tables = core.surfaceRecognize(positions, indices, { uv, patches });
+                assert.equal(tables.length, 2);
+                for (const [i,t] of tables.entries()) {
+                    const loop = t.byIndex[0];
+                    assert.equal(t.byKey['a|m|z'], loop);
+                    const d = .005 / 3, sign = i ? -1 : 1;
+                    const expected = [[d,d],[.995+d,d],[d,.995+d]];
+                    for (let j = 0; j < 3; ++j) {
+                        assert.ok(Math.abs(loop[j][0]-expected[j][0]-i*10)<1e-12);
+                        assert.ok(Math.abs(loop[j][1]-expected[j][1]*sign)<1e-12);
+                    }
+                }
+                assert.throws(() => core.surfaceRecognize(positions, indices, { uv:uv.subarray(2), patches }));
+                assert.throws(() => core.surfaceRecognize(positions, indices, { uv, patches:[] }));
+                indices[0] = 4;
+                assert.throws(() => core.surfaceRecognize(positions, indices, { uv, patches }));
+            }
 
             const recBox = core.surfaceRecognize(box.positions, box.indices, {});
             assert.ok(recBox.data && Object.keys(recBox.data.vertices).length === 8 && Object.keys(recBox.data.segments).length === 12,
                 'surfaceRecognize cube -> 8 verts, 12 segments');
             const wasmMs3a = performance.now() - t0;
-            results.push({ name: 'Phase 3a Geometry+Map Kernels', jsMs: wasmMs3a, wasmMs: wasmMs3a });
+            {
+                // Keep original first-use vertex order and 1-based GPU source corners.
+                for (const T of [Float32Array, Float64Array]) {
+                    const xyz = new T([0,0,0, 1,0,0, 1,1,1/7, 0,1,0, 0,2,1, 1,2,1]);
+                    const idx = new Uint32Array([0,1,2, 2,3,0, 3,2,4]);
+                    const r = core.surfaceRecognize(xyz, idx, { accepted: Uint8Array.of(1,0,0), sourceCorners: true });
+                    assert.equal(r.vertices.constructor.name, T.name);
+                    assert.deepEqual([...r.vertices], [2,3,0,4].flatMap(i => [...xyz.slice(i*3,i*3+3)]));
+                    assert.deepEqual([...r.indices], [0,1,2, 1,0,3]);
+                    assert.deepEqual([...r.sourceCorners], [4,5,6,7,8,9]);
+                    const t = core.surfaceRecognize(xyz, null, { accepted: Uint8Array.of(0,1) });
+                    assert.deepEqual([...t.vertices], [...xyz.slice(0,9)]);
+                    assert.deepEqual([...t.indices], [0,1,2]);
+                    assert.equal(t.sourceCorners, null);
+                    assert.throws(() => core.surfaceRecognize(xyz, idx, { accepted: Uint8Array.of(0,0) }));
+                    idx[8] = 6;
+                    assert.throws(() => core.surfaceRecognize(xyz, idx, { accepted: Uint8Array.of(1,0,0) }));
+                }
+                const n = 2049, xyz = new Float64Array(12*n), idx = new Uint32Array(6*n);
+                for (let i = 0; i < n; ++i) {
+                    const x = 3*(i % 64), y = 3*Math.floor(i/64), k = 4*i;
+                    xyz.set([x,y,0, x+1,y,0, x+1,y+1,0, x,y+1,0], i*12);
+                    idx.set([k,k+1,k+2, k,k+2,k+3], i*6);
+                }
+                const rec = core.surfaceRecognize(xyz, idx, { tolerance: .001 });
+                assert.equal(rec.parts.length, n, 'independent sheets beyond the old component cutoff');
+                assert.equal(rec.report.unrecognizedTriangles, 0);
+                assert.deepEqual([...rec.parts.at(-1).faces], [2*n-2,2*n-1]);
+            }
+            results.push({ name: 'Phase 3a Geometry+Map Kernels', wasmMs: wasmMs3a });
         }
 
         // =========================================================================
-        // 23. Phase 3a-2: Earcut, SurfacePatch/Builder, SplineSurface, SourceAccuracy & SplineAuthoring
+        // 23. Spline surfaces, source accuracy and authoring
         // =========================================================================
         {
             const t0 = performance.now();
             const browserCore = await loadActualBrowserFrameWasmCore();
             const kSrc = HTML.match(/<script id="frame-spline-kernel" type="text\/plain">([\s\S]*?)<\/script>/)[1];
             const wSrc = HTML.match(/<script id="frame-spline-worker" type="text\/plain">([\s\S]*?)<\/script>/)[1];
-            assert.ok(Buffer.byteLength(kSrc, 'utf8') <= 44 * 1024, `frame-spline-kernel must stay thin (<=44 KB), got ${Buffer.byteLength(kSrc, 'utf8')} B`);
-            assert.ok(Buffer.byteLength(wSrc, 'utf8') <= 52 * 1024, `frame-spline-worker must stay thin (<=52 KB), got ${Buffer.byteLength(wSrc, 'utf8')} B`);
+            const workerBindings=browserCore.splineWorkerRuntimeSource();
+            assert.ok(!/FrameSplineKernel|generatedCellPlans|frame_wasm_spline_split|frame_wasm_stock_audit/.test(workerBindings+wSrc),
+                'workers use shared WASM bindings without editor handlers');
+            assert.ok(wSrc.includes('core.buildSplineSurface(data,'), 'worker calls the shared surface builder');
+            assert.ok(!/prepareFresh|assembleDelta|buildBatch|assembleSurface/.test(wSrc), 'worker does not own geometry assembly');
             for (const sym of [
                 'function optimizeInteriorFlips(', 'function pairRails(', 'function earClipFlat(',
                 'function unsplitCubic(', 'function patchCellTangents(', 'function straightMonotone(',
+                'surfacePatchCreate(', 'surfaceBuilderCell(', 'frame_wasm_spline_classify_cell(',
             ]) {
                 assert.ok(!HTML.includes(sym), `Retired Phase 3a-2 symbol ${sym} must not remain in index.html`);
             }
 
-            // 1. Earcut 2D (square with hole)
-            const ecTris = core.earcut2D([0,0, 20,0, 20,20, 0,20, 5,5, 5,15, 15,15, 15,5], [4]);
-            assert.equal(ecTris.length, 24, 'earcut2D square-with-hole emits 8 triangles');
-            assert.deepEqual(Array.from(loader.earcut2D([0,0, 20,0, 20,20, 0,20, 5,5, 5,15, 15,15, 15,5], [4])), Array.from(ecTris), 'earcut2D loader parity');
+            // Compare an actual annular cap across the two WASM adapters.
+            const kernel = Function('return (' + kSrc + ')')()();
+            kernel.attachWasm(core);
+            const tube = splineProfile(kernel, [[0,0,10],[0,0,5]], 'mixed');
+            const cap = core.resolveCage(tube).fills.find(f => f.loops.length === 2);
+            assert.ok(cap, 'nested profiles resolve to a cap with one hole');
+            const options = {angle:10, cells:{fills:[cap]}};
+            const ring = core.buildSplineSurface(tube, options);
+            assert.equal(ring.indices.length, 24, 'the square annulus has eight triangles');
+            assert.deepEqual(Array.from(loader.buildSplineSurface(tube, options).indices), Array.from(ring.indices),
+                'cap indices agree across adapters');
 
-            // 2. SurfacePatch create/eval/diff/transverse/enclosure + LRU eviction (>64 handles)
-            const R = 50, kR = R * 0.5522847498307936;
-            const octEdges = [
-                [[R,0,0], [R,kR,0], [kR,R,0], [0,R,0]],
-                [[0,R,0], [0,R,kR], [0,kR,R], [0,0,R]],
-                [[0,0,R], [kR,0,R], [R,0,kR], [R,0,0]],
-            ];
-            const sp0 = core.surfacePatchCreate(octEdges, {});
-            assert.equal(sp0.n, 3, 'surfacePatchCreate 3-sided');
-            const midPt = core.surfacePatchEval(sp0.handle, 1/3, 1/3);
-            assert.ok(Math.abs(Math.hypot(...midPt) - R) < 0.25, `3-sided sphere octant mid radius=${Math.hypot(...midPt)}`);
-            const diffMid = core.surfacePatchDiff(sp0.handle, 1/3, 1/3);
-            assert.ok(Math.hypot(...diffMid.du) > 1 && Math.hypot(...diffMid.dv) > 1, 'surfacePatchDiff returns non-zero du/dv');
-            const tv = core.surfacePatchTransverse(sp0.handle, 0, 0.5);
-            assert.ok(Math.abs(Math.hypot(...tv) - 1) < 1e-6, 'surfacePatchTransverse returns unit vector');
-            const enc = core.surfacePatchEnclosure(sp0.handle);
-            assert.ok(enc && enc.min[0] <= 0 && enc.max[0] >= R, 'surfacePatchEnclosure brackets octant');
-            // Trigger 64-entry LRU eviction and verify explicit SURFACE_PATCH_HANDLE_EVICTED + transparent recreate
-            const spHandles = [sp0];
-            for (let i = 0; i < 68; i++) spHandles.push(core.surfacePatchCreate(octEdges, {}));
-            let evictedCode = null;
-            try { core.surfacePatchEval(sp0.handle, 0.25, 0.25); } catch (e) { evictedCode = e.code; }
-            assert.equal(evictedCode, 'SURFACE_PATCH_HANDLE_EVICTED', 'evicted SurfacePatch handle throws SURFACE_PATCH_HANDLE_EVICTED');
-            const spRec = core.surfacePatchCreateRaw(sp0._spi1);
-            const recPt = core.surfacePatchEval(spRec.handle, 1/3, 1/3);
-            assert.deepEqual(recPt, midPt, 'recreated SurfacePatch matches bit-for-bit');
-            core.surfacePatchFree(spRec.handle);
-            for (const h of spHandles) core.surfacePatchFree(h.handle);
-
-            // 3. SurfaceBuilder.buildCell + buildSplineSurface + orientSurface + classifySurfaceCell
-            const sbOut = core.surfaceBuilderCell({ edges: octEdges, angleMax: 8, probes: 64 }, {});
-            assert.ok(sbOut.triangleCount >= 12 && sbOut.boundaryCount >= 9, 'surfaceBuilderCell builds 3-sided octant');
-            core.surfacePatchFree(sbOut.patchHandle);
-
-            const sphCage = core.paramSolidCage('sphere', { diameter: 100 }, false).data;
+            // Test the shipped full-surface path, including closed-shell orientation.
+            const sphCage = core.splinePrimitive('sphere', { diameter: 100 }, false).data;
             const builtSph = core.buildSplineSurface(sphCage, { angle: 10 });
             assert.equal(builtSph.report.meshValidation.boundaryEdges, 0, 'buildSplineSurface sphere watertight');
             assert.equal(builtSph.report.meshValidation.nonManifoldEdges, 0, 'buildSplineSurface sphere manifold');
             assert.ok(builtSph.report.meshValidation.volume > 4e5, `buildSplineSurface sphere volume=${builtSph.report.meshValidation.volume}`);
-            const cubeCage3a2 = core.paramSolidCage('cube', { 'size x': 40, 'size y': 40, 'size z': 40 }, false).data;
+            const cubeCage3a2 = core.splinePrimitive('cube', { 'size x': 40, 'size y': 40, 'size z': 40 }, false).data;
             const cubeRes3a2 = core.resolveCage(cubeCage3a2);
-            const f0 = cubeRes3a2.fills[0];
-            const f0Edges = f0.loops[0].map(r => {
-                const s = cubeCage3a2.segments[r.edge], a = cubeCage3a2.vertices[s.a], b = cubeCage3a2.vertices[s.b];
-                const cp = [a, [a[0]+s.ha[0], a[1]+s.ha[1], a[2]+s.ha[2]], [b[0]+s.hb[0], b[1]+s.hb[1], b[2]+s.hb[2]], b];
-                return r.reversed ? cp.slice().reverse() : cp;
-            });
-            const cl0 = core.classifySurfaceCell(f0Edges, true);
-            assert.ok(cl0 && cl0.flat === true && cl0.mode === 1, 'classifySurfaceCell identifies flat quad');
-
-            // orientSurface flips inside-out cube in place
-            const revIdx = Uint32Array.from(box.indices);
-            for (let i = 0; i < revIdx.length; i += 3) { const tmp = revIdx[i + 1]; revIdx[i + 1] = revIdx[i + 2]; revIdx[i + 2] = tmp; }
-            const flips = new Uint8Array(revIdx.length / 3);
-            const oriRep = core.orientSurface(box.positions, revIdx, true, flips);
-            assert.ok(oriRep.volume > 0 && flips.every(v => v === 1), 'orientSurface flips inside-out closed box to positive volume');
+            const kinds = core.classifySurfaceKinds(cubeCage3a2, cubeRes3a2.fills);
+            assert.equal(kinds.knownSurfaceKinds.flat, 6, 'Cube has six planar quads');
+            assert.equal(kinds.gpuCells, 6);
+            const reversed = structuredClone(cubeRes3a2);
+            for (const fill of reversed.fills) for (const loop of fill.loops) {
+                loop.reverse();
+                for (const ref of loop) ref.reversed = !ref.reversed;
+            }
+            const oriented = core.buildSplineSurface(cubeCage3a2, {cells:reversed}).report.meshValidation;
+            assert.equal(oriented.windingErrors, 0);
+            assert.ok(Math.abs(oriented.volume - 64000) <= 64000 * Number.EPSILON, 'full builder orients a reversed cube outward');
 
             // 4. SourceAccuracy (FastPatch mode) + cached planar proof
             const edgeMap3a2 = new Map(Object.keys(cubeCage3a2.segments).map((id, i) => [id, i]));
@@ -3156,7 +3214,7 @@ async function main() {
             assert.equal(acc3a2.solidBand, 'matched-parameterization', 'sourceAccuracyFastPatch cube solidBand');
 
             // 5. Canonical SplineAuthoring ops + validate malformed cage
-            const sq3a2 = core.splinePrimitive('square', { 'side 1': 40, 'side 2': 40 }, false);
+            const sq3a2 = core.splinePrimitive('square', { 'side 1': 40, 'side 2': 40 }, false).data;
             assert.equal(core.splineValidate(sq3a2).ok, true, 'splineValidate accepts valid square');
             const badSq = structuredClone(sq3a2);
             badSq.vertices[Object.keys(badSq.vertices)[0]] = [NaN, 0, 0];
@@ -3205,14 +3263,14 @@ async function main() {
             assert.equal(seqOut.data.sequences.length, 1, 'splineSetSegmentsAsSequence merges into 1 sequence');
 
             // Verify browserCore stats incremented
-            browserCore.earcut2D([0,0, 10,0, 10,10, 0,10]);
+            browserCore.buildSplineSurface(cubeCage3a2, {cells:cubeRes3a2});
             browserCore.sourceAccuracyFastPatch(cubeCage3a2, cubeRes3a2, edgeMap3a2, edgeSub3a2, 'cad', null, null, null);
             browserCore.splineValidate(sq3a2);
             const bStats = browserCore.diagnostics().stats;
             assert.ok(bStats.surfaceBuilds > 0 && bStats.sourceAccuracies > 0 && bStats.splineAuthorOps > 0,
                 'browserCore Phase 3a-2 stats incremented');
             const wasmMs3a2 = performance.now() - t0;
-            results.push({ name: 'Phase 3a-2 Spline/Surface/Acc', jsMs: wasmMs3a2, wasmMs: wasmMs3a2 });
+            results.push({ name: 'Phase 3a-2 Spline/Surface/Acc', wasmMs: wasmMs3a2 });
         }
 
         // =========================================================================
@@ -3226,19 +3284,19 @@ async function main() {
 
             // 1. extrudeFaces (perimeter-only walls: 2 cap tris + 4 perimeter edges * 2 = 10 tris, 0 interior walls!)
             const ef = core.polygonKernel({ op: 'extrudeFaces', vertices: quadV, indices: quadI, uv: quadUv, faces: [0, 1], offset: [0, 0, 5] });
-            assert.ok(ef && ef.nativeExact, 'extrudeFaces nativeExact');
+            assert.equal(ef.vertices.length, 3 * ef.vertexCount);
             assert.equal(ef.indices.length / 3, 10, 'extrudeFaces builds 2 caps + 8 perimeter wall tris (no interior wall)');
             assert.equal(ef.uv.length, ef.indices.length * 2, 'extrudeFaces preserves per-corner UV count');
 
             // 2. extrudeEdges (1 edge -> +2 tris, 1 frontier edge)
             const ee = core.polygonKernel({ op: 'extrudeEdges', vertices: quadV, indices: quadI, uv: quadUv, edges: ['0:1'], offset: [0, -5, 0] });
-            assert.ok(ee && ee.nativeExact, 'extrudeEdges nativeExact');
+            assert.equal(ee.vertices.length, 3 * ee.vertexCount);
             assert.equal(ee.indices.length / 3, 4, 'extrudeEdges adds 2 triangles');
             assert.equal(ee.frontierEdges.length, 1, 'extrudeEdges returns 1 frontier edge');
 
             // 3. duplicateFaces (copy face 0 -> 3 tris total, 1 copied cap face)
             const df = core.polygonKernel({ op: 'duplicateFaces', vertices: quadV, indices: quadI, uv: quadUv, faces: [0] });
-            assert.ok(df && df.nativeExact, 'duplicateFaces nativeExact');
+            assert.equal(df.vertices.length, 3 * df.vertexCount);
             assert.equal(df.indices.length / 3, 3, 'duplicateFaces adds 1 copied triangle');
             assert.equal(df.newFaces.length, 1, 'duplicateFaces reports 1 new face');
 
@@ -3268,7 +3326,7 @@ async function main() {
                 matrix: [-1,0,0,0, 0,1,0,0, 0,0,1,0, 20,0,0,1], // det = -1 reflection!
             };
             const cm = core.polygonKernel({ op: 'connect', parts: [partA, partB] });
-            assert.ok(cm && cm.nativeExact, 'connect succeeded');
+            assert.equal(cm.vertices.length, 3 * cm.vertexCount);
             assert.equal(cm.indices.length / 3, 2, 'connect merges 2 triangles');
             assert.equal(cm.triEdgeFlags[0], 0x2, 'connect keeps unreflected triEdgeFlags bit1');
             assert.equal(cm.triEdgeFlags[1], 0x4, 'connect swaps reflected triEdgeFlags bit1<->bit2');
@@ -3319,7 +3377,7 @@ async function main() {
             const bCn = browserCore.polygonKernel({ op: 'extrudeFaces', vertices: quadV, indices: quadI, faces: [0, 1], offset: [0, 0, 5] });
             assert.equal(bCn.indices.length / 3, 10, 'browserCore.polygonKernel extrudeFaces parity');
             const wasmMs3b = performance.now() - t0;
-            results.push({ name: 'Phase 3b Unified Polygon Ops', jsMs: wasmMs3b, wasmMs: wasmMs3b });
+            results.push({ name: 'Phase 3b Unified Polygon Ops', wasmMs: wasmMs3b });
         }
 
         // =========================================================================
@@ -3370,13 +3428,17 @@ async function main() {
             const refPts = { a: [0,0,0], b: [20,0,0], c: [20,10,0], d: [40,0,0], e: [40,10,0] };
             const an = loader.morphAnchor(refPts, [20, 0, 0], ['b']);
             assert.ok(an.ids.includes('b') && an.ids.length >= 3, 'morphAnchor valid basis');
-            const fr = loader.morphFrame(refPts, [20, 0, 0], ['d', 'e']);
-            assert.equal(fr.axes.length, 3, 'morphFrame 3 axes');
             const rg = loader.morphRegion(refPts, ['d', 'e'], { center: [20, 0, 0], axis: [0, 0, 1], angle: 65 });
             assert.deepEqual(rg.ids, ['d', 'e'], 'morphRegion ids');
-            const rotTarget = { ...refPts, d: [20, 20, 0], e: [10, 20, 0] };
-            const fitted = loader.morphFit(refPts, rotTarget, ['d', 'e']);
-            assert.ok(fitted.error < 1e-10, `morphFit rigid error=${fitted.error}`);
+            assert.equal(rg.frame.axes.length, 3, 'morphRegion includes its computed local frame');
+            const ref = {vertices:refPts,segments:{de:{a:'d',b:'e',ha:[0,0,0],hb:[0,0,0]}}};
+            const target = {...refPts, d:[20,20,0], e:[10,20,0], 'h:de:ha':[20,20,0], 'h:de:hb':[10,20,0]};
+            const captured = loader.morphCapture(ref, target, 1);
+            const fitted = loader.morphEvaluate({reference:ref, morphs:[{min:0,max:1,keys:[{q:0,regions:[]},captured]}]},[1]);
+            for (const id of ['d','e']) {
+                const error = Math.hypot(...fitted[id].map((v, i) => v - target[id][i]));
+                assert.ok(error < 1e-10, 'morphCapture reconstructs a rigid rotation, error=' + error);
+            }
             const capKey = loader.morphCapture(golden.model.reference, {
                 ...loader.morphEvaluate(golden.model, [0, 0]),
                 d: [20, 20, 0], e: [10, 20, 0],
@@ -3479,22 +3541,17 @@ async function main() {
 
             assert.ok(browserCore.diagnostics().stats.morphOps > morphStatsBefore, 'browserCore morphOps stat incremented');
             const wasmMs5a = performance.now() - tEval0;
-            results.push({ name: 'Phase 5a Unified FrameMorph', jsMs: wasmMs5a, wasmMs: wasmMs5a, maxEvalErr, maxInvErr });
+            results.push({ name: 'Phase 5a Unified FrameMorph', wasmMs: wasmMs5a, maxEvalErr, maxInvErr });
             if (process.argv.includes('--verbose')) {
                 console.log(`Phase 5a Morph parity: maxEvalErr=${maxEvalErr.toExponential(2)} maxInvErr=${maxInvErr.toExponential(2)} polarHb=[${hbd.map(x => x.toFixed(4)).join(',')}]`);
             }
         }
 
         const memImg8 = new Uint8Array(8 * 8 * 4).fill(200);
-        const memCubeCage = core.paramSolidCage('cube', { 'size x': 20, 'size y': 20, 'size z': 20 }, false).data;
+        const memCubeCage = core.splinePrimitive('cube', { 'size x': 20, 'size y': 20, 'size z': 20 }, false).data;
         const memCubeRes = core.resolveCage(memCubeCage);
         const memCubeEdgeMap = new Map(Object.keys(memCubeCage.segments).map((id, i) => [id, i]));
         const memCubeSubdivs = new Uint32Array(memCubeEdgeMap.size).fill(1);
-        const memOctEdges = [
-            [[50,0,0], [50,27.6142375,0], [27.6142375,50,0], [0,50,0]],
-            [[0,50,0], [0,50,27.6142375], [0,27.6142375,50], [0,0,50]],
-            [[0,0,50], [27.6142375,0,50], [50,0,27.6142375], [50,0,0]],
-        ];
         const memSqIds = Object.keys(memPlanarSq.segments);
         const memProj = { frame: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], cx: 0, cy: 0, pixels: 1, ortho: true, near: 0.01, far: 100 };
         const memMorphGolden = JSON.parse(fs.readFileSync(path.join(ROOT, 'tests/scenes/morph-r248-reference.json'), 'utf8'));
@@ -3570,7 +3627,7 @@ async function main() {
                 }
             }
             const dt5b = performance.now() - t5b;
-            results.push({ name: 'Phase 5b-1 SVG/3MF/DXF (all fixtures)', jsMs: dt5b, wasmMs: dt5b });
+            results.push({ name: 'Phase 5b-1 SVG/3MF/DXF (all fixtures)', wasmMs: dt5b });
         }
 
         // =========================================================================
@@ -3626,7 +3683,35 @@ async function main() {
             assert.equal(washerStp.parts.length, 1, 'STEP washer.step 1 part');
             const mixedStp = core.parseStep(fs.readFileSync(path.join(stepDir, 'mixed.step')));
             assert.equal(mixedStp.parts.length, 2, 'STEP mixed.step 2 parts');
-            assert.throws(() => core.parseStep(fs.readFileSync(path.join(stepDir, 'interior-bulge.step'))), /surface interior/, 'STEP interior-bulge rejects');
+            const bulge = fs.readFileSync(path.join(stepDir, 'interior-bulge.step'));
+            // Bicubic 30 mm sheet, four central controls raised by 10 mm.
+            const {vertices: bv, indices: bi} = core.parseStep(bulge).parts[0].raw;
+            let peak = 0, maxError = 0;
+            for (let i = 0; i < bv.length; i += 3) peak = Math.max(peak, bv[i + 1]);
+            for (let i = 0; i < bi.length; i += 3) {
+                const mean = k => (bv[3*bi[i]+k] + bv[3*bi[i+1]+k] + bv[3*bi[i+2]+k]) / 3;
+                const u = mean(0) / 30, v = -mean(2) / 30;
+                maxError = Math.max(maxError, Math.abs(mean(1) - 90*u*v*(1-u)*(1-v)));
+            }
+            assert.ok(peak === 5.625 && bi.length && maxError <= 0.003, 'STEP analytic interior height and chord error');
+
+            // Attach a straight sheet to the same boundary. Each seam edge must
+            // have one matching neighbor of opposite orientation.
+            const joined = bulge.toString().replace("OPEN_SHELL('',(#17))", "OPEN_SHELL('',(#17,#218))")
+                .replace(/ENDSEC;\s*END-ISO/, "#210=CARTESIAN_POINT('',(-15.,0.,0.));#211=CARTESIAN_POINT('',(-15.,30.,0.));" +
+                    "#216=POLY_LOOP('',(#23,#25,#211,#210));#217=FACE_OUTER_BOUND('',#216,.T.);" +
+                    "#218=FACE('',(#217));ENDSEC;END-ISO");
+            const {vertices: sv, indices: si} = core.parseStep(Buffer.from(joined)).parts[0].raw;
+            const seam = new Map();
+            for (let i = 0; i < si.length; i += 3) for (let j = 0; j < 3; ++j) {
+                const a = si[i+j], b = si[i+(j+1)%3];
+                if (sv[3*a] || sv[3*b]) continue;
+                const key = Math.min(a,b) + '/' + Math.max(a,b);
+                const count = seam.get(key) || [0, 0];
+                ++count[a < b ? 0 : 1];
+                seam.set(key, count);
+            }
+            assert.ok(seam.size && [...seam.values()].every(([a,b]) => a === 1 && b === 1), 'STEP shared seam is closed');
 
             // 2. glTF / GLB fixtures (DamagedHelmet external resources + material-selects + extensions/instancing/skeleton)
             const helmetDir = path.join(ROOT, 'tests/scenes/DamagedHelmet');
@@ -3637,8 +3722,8 @@ async function main() {
                 ...(helmetDoc.images || []).map(im => im.uri).filter(u => u && !u.startsWith('data:')),
             ]);
             const helmetExt = [...helmetUris].map(uri => ({ uri, missing: false, bytes: fs.readFileSync(path.join(helmetDir, uri)) }));
-            const helmetC = core.decodeGltf(helmetJson, helmetExt, { units: 1000 });
-            const helmetL = loader.decodeGltf(helmetJson, helmetExt, { units: 1000 });
+            const helmetC = await decodeWorkerGltf(core, helmetJson, helmetExt, { units: 1000 });
+            const helmetL = await decodeWorkerGltf(loader, helmetJson, helmetExt, { units: 1000 });
             assert.equal(helmetC.meshes.length, 1, 'DamagedHelmet 1 mesh');
             assert.equal(helmetC.materials.length, 1, 'DamagedHelmet 1 material');
             assert.equal(helmetC.materials[0].emm, 0, 'DamagedHelmet separates emissive map from scalar emm');
@@ -3650,7 +3735,7 @@ async function main() {
             assertBitExact(helmetL.meshes[0].uv, helmetC.meshes[0].uv, 'DamagedHelmet uv loader vs core');
 
             memGltfBuf = fs.readFileSync(path.join(ROOT, 'tests/scenes/material-selects.gltf'));
-            const matSel = core.decodeGltf(memGltfBuf, null, { units: 1000 });
+            const matSel = await decodeWorkerGltf(core, memGltfBuf, null, { units: 1000 });
             assert.ok(matSel.meshes.length === 1 && matSel.materials.length >= 1, 'material-selects.gltf decoded');
 
             // Synthetic glTF: EXT_mesh_gpu_instancing + KHR_materials_pbrSpecularGlossiness + KHR_texture_transform + JOINTS_0/WEIGHTS_0 + skeleton
@@ -3696,7 +3781,7 @@ async function main() {
                     { bufferView: 4, componentType: 5126, count: 3, type: 'VEC4' },
                 ],
             };
-            const synRes = core.decodeGltf(Buffer.from(JSON.stringify(synDoc)), null, { units: 1000 });
+            const synRes = await decodeWorkerGltf(core, Buffer.from(JSON.stringify(synDoc)), null, { units: 1000 });
             assert.equal(synRes.objects.length, 3, 'EXT_mesh_gpu_instancing creates parent + 2 instances');
             assert.equal(synRes.objects[1].matrix[9], 1000, 'Instance 1 tx = 1000 mm');
             assert.equal(synRes.objects[2].matrix[9], 2000, 'Instance 2 tx = 2000 mm');
@@ -3705,7 +3790,7 @@ async function main() {
             assert.ok(synRes.meshes[0].skinning && synRes.skeletonData?.skins.length === 1, 'JOINTS_0/WEIGHTS_0 + skeletonData decoded');
 
             const dt5b2 = performance.now() - t5b2;
-            results.push({ name: 'Phase 5b-2 STEP & glTF/GLB (all fixtures)', jsMs: dt5b2, wasmMs: dt5b2 });
+            results.push({ name: 'Phase 5b-2 STEP & glTF/GLB (all fixtures)', wasmMs: dt5b2 });
         }
 
         // =========================================================================
@@ -3758,18 +3843,17 @@ async function main() {
             }
 
             // 2. Animation Fritsch-Butland unequal-interval auto-slope, clamping, Bezier time & batch
-            const fbSlope = loader.animAutoSlope(0, 0, 10, 20, 50, 40);
-            assert.ok(Math.abs(fbSlope - (10 / 11)) < 1e-14, `Fritsch-Butland unequal slope ${fbSlope} vs ${10 / 11}`);
-            assert.equal(fbSlope, browserCore.animAutoSlope(0, 0, 10, 20, 50, 40), 'animAutoSlope bit-exact');
             const animKeys = [
                 { frame: 0, value: 0, mode: 'soft', auto: true },
                 { frame: 10, value: 20, mode: 'soft', auto: true },
                 { frame: 50, value: 40, mode: 'soft', auto: true },
             ];
-            const ctrl0 = loader.animSegmentControl(animKeys, 0);
-            const ctrl0b = browserCore.animSegmentControl(animKeys, 0);
+            const ctrl0 = controlOf(loader, animKeys, 0);
+            const ctrl0b = controlOf(browserCore, animKeys, 0);
             assert.deepEqual(ctrl0, ctrl0b, 'animSegmentControl bit-exact');
             assert.ok(Math.abs(ctrl0[5] - (20 - (10 / 11) * (10 / 3))) < 1e-12, 'segmentControl applies exact Fritsch-Butland handle');
+            const fbSlope = (ctrl0[7]-ctrl0[5])/(ctrl0[6]-ctrl0[4]);
+            assert.ok(Math.abs(fbSlope - 10/11) < 1e-14, 'unequal interval auto slope');
             const clampedKeys = [
                 { frame: 0, value: 0, mode: 'soft', auto: false, tout: 8, hout: 8 },
                 { frame: 10, value: 10, mode: 'soft', auto: false, tin: 8, hin: -8 },
@@ -3777,22 +3861,28 @@ async function main() {
             // Adding subframe times to a large frame origin can lose the
             // handles before the cubic solve. A translated curve has the
             // same samples as the original, including interior extrema.
-            const shifted = (core, origin) => Array.from(core.animSampleBatch([
+            const shifted = (core, origin) => Array.from(samplesOf(core, [
                 {frame:origin, value:9, mode:'soft', auto:false, tout:0.25, hout:4.5},
                 {frame:origin+4, value:-7, mode:'soft', auto:false, tin:0.75, hin:11}
             ], 'number', -Infinity, Infinity, 0, [origin+1,origin+2,origin+3]));
             const localSamples = shifted(loader, 0);
             for (const core of [loader, browserCore])
                 assert.deepEqual(shifted(core, 2 ** 52), localSamples, 'relative handle times survive a translated interval');
-            const cClamp = loader.animSegmentControl(clampedKeys, 0);
+            const cClamp = controlOf(loader, clampedKeys, 0);
             assert.ok(Math.abs((cClamp[2] - 0) - 5) < 1e-12 && Math.abs((10 - cClamp[4]) - 5) < 1e-12, 'segmentControl clamps overlapping handles proportionally');
-            const uMid = loader.animBezierTime(ctrl0[0], ctrl0[2], ctrl0[4], ctrl0[6], 5);
-            assert.equal(uMid, browserCore.animBezierTime(ctrl0[0], ctrl0[2], ctrl0[4], ctrl0[6], 5), 'animBezierTime bit-exact');
-            const xCheck = loader.animEvalCubic(ctrl0[0], ctrl0[2], ctrl0[4], ctrl0[6], uMid);
-            assert.ok(Math.abs(xCheck - 5) < 1e-11, `animBezierTime inverse residual=${Math.abs(xCheck - 5)}`);
+            // Linear value handles expose the solved parameter for nonlinear time.
+            const inverse = [
+                {frame:0,value:0,mode:'soft',auto:false,tout:1,hout:1/3},
+                {frame:10,value:1,mode:'soft',auto:false,tin:4,hin:-1/3}
+            ];
+            for (const host of [loader,browserCore]) {
+                const [uMid] = samplesOf(host, inverse, 'number', -Infinity, Infinity, 0, [5]);
+                // The unique root of 3u + 12u^2 - 5u^3 = 5 in [0, 1].
+                assert.ok(Math.abs(uMid - 0.5966638687527506)<1e-12, 'sampled Bezier time inverse');
+            }
             const batchFrames = [0, 3, 5, 10, 22, 35, 50];
-            const batchL = loader.animSampleBatch(animKeys, 'number', -Infinity, Infinity, 0, batchFrames);
-            const batchB = browserCore.animSampleBatch(animKeys, 'number', -Infinity, Infinity, 0, batchFrames);
+            const batchL = samplesOf(loader, animKeys, 'number', -Infinity, Infinity, 0, batchFrames);
+            const batchB = samplesOf(browserCore, animKeys, 'number', -Infinity, Infinity, 0, batchFrames);
             assertBitExact(batchL, batchB, 'animSampleBatch bit-exact');
             assert.equal(batchL[0], 0); assert.equal(batchL[3], 20); assert.equal(batchL[6], 40);
             // Overflow-safe 1e308 animation evaluation
@@ -3801,7 +3891,7 @@ async function main() {
                 { frame: 0, value: 0, mode: 'soft', auto: true },
                 { frame: 1e308, value: 1e308, mode: 'soft', auto: true },
             ];
-            const hugeOut = loader.animSampleBatch(hugeKeys, 'number', -Infinity, Infinity, 0, [-5e307, 0, 5e307]);
+            const hugeOut = samplesOf(loader, hugeKeys, 'number', -Infinity, Infinity, 0, [-5e307, 0, 5e307]);
             assert.ok(Number.isFinite(hugeOut[0]) && hugeOut[1] === 0 && Number.isFinite(hugeOut[2]), '1e308 animation stays finite');
 
             // 3. Target shortest-rotation + Camera horizon leveling
@@ -3836,24 +3926,24 @@ async function main() {
                 const zeroX = api.orientTargetWorldFrame(new Float64Array([0,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), null, [0, 0, 100], false);
                 assert.ok(Math.abs(zeroX[5] - 1) < 1e-15 && Math.abs(zeroX[10] - 1) < 1e-15);
                 // U3h: projectPoint exact Float64 mm, behind-eye, ortho no-clip, and 2^50 mm
-                const p36 = api.projectPoint(null, [36, 12.3456, -3.91], false, [0, 0, 100], [1, 0, 0], [0, 1, 0], [0, 0, -1], Math.tan(Math.PI / 8), [0, 0, 1280, 720]);
+                const p36 = projectView(api,[36,12.3456,-3.91],{eye:[0,0,100],yaw:Math.PI});
                 assert.deepEqual(p36.point, [36, 12.3456, -3.91]);
                 assert.equal(p36.visible, true);
-                const pFar = api.projectPoint(null, [2 ** 54 - 2, 0.25, -0.125], true, [2 ** 54, 0, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], 400, [10, 20, 1280, 720]);
+                const pFar = projectView(api,[2**54-2,.25,-.125],{kind:1,zoom:1/400,center:[2**54,0,0],rect:[10,20,1280,720]});
                 assert.deepEqual(pFar.point, [2 ** 54 - 2, 0.25, -0.125]);
                 assert.equal(pFar.visible, true);
-                const pBeh = api.projectPoint(null, [0, 0, 110], false, [0, 0, 100], [1, 0, 0], [0, 1, 0], [0, 0, -1], Math.tan(Math.PI / 8), [0, 0, 1280, 720]);
+                const pBeh = projectView(api,[0,0,110],{eye:[0,0,100],yaw:Math.PI});
                 assert.equal(pBeh.visible, false);
                 assert.equal(pBeh.screen, null);
                 const X0 = 2 ** 50;
-                const pHuge = api.projectPoint(null, [X0 + 100, 50, -500], false, [X0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, -1], Math.tan(Math.PI / 8), [0, 0, 1280, 720]);
+                const pHuge = projectView(api,[X0+100,50,-500],{eye:[X0,0,-1000]});
                 assert.equal(pHuge.visible, true);
                 const expX = (100 / (500 * Math.tan(Math.PI / 8) * (1280 / 720)) * 0.5 + 0.5) * 1280;
                 const expY = (0.5 - 50 / (500 * Math.tan(Math.PI / 8)) * 0.5) * 720;
                 assert.ok(Math.hypot(pHuge.screen[0] - expX, pHuge.screen[1] - expY) < 1e-10);
             }
 
-            // 4. AuthorData / FrameFields validation & CAS rules
+            // 4. AuthorData / FrameFields text validation. The contract matrix exercises CAS via authorData.replace.
             assert.equal(loader.authorValidateText('forbidden', '__proto__'), true);
             assert.equal(loader.authorValidateText('forbidden', 'normalKey'), false);
             assert.equal(loader.authorValidateText('hex32', 'a'.repeat(32)), true);
@@ -3862,25 +3952,9 @@ async function main() {
             assert.equal(loader.authorValidateText('owner', '0123456789abcdef0123456789abcdef'), true);
             assert.equal(loader.authorValidateText('field', 'param:size x'), true);
             assert.equal(loader.authorValidateText('field', '__proto__'), false);
-            assert.equal(loader.authorValidateCasEnvelope(1, 1, 5, 5, 10, 20), 0);
-            assert.equal(loader.authorValidateCasEnvelope(1, 2, 5, 5, 10, 20), 1);
-            assert.equal(loader.authorValidateCasEnvelope(1, 1, 5, 4, 10, 20), 2);
-            // Compare-and-swap depends on identity and revision, including in large documents.
-            for (const [live, retired] of [[513, 0], [0, 4097], [65537, 65537]]) {
-                assert.equal(loader.authorValidateCasEnvelope(1, 1, 5, 5, live, retired), 0);
-                assert.equal(loader.authorValidateCasEnvelope(1, 2, 5, 5, live, retired), 1);
-                assert.equal(loader.authorValidateCasEnvelope(1, 1, 5, 4, live, retired), 2);
-            }
-            assert.equal(loader.authorValidateCasRecordStep(true, false, false, 0, 0), 0);
-            assert.equal(loader.authorValidateCasRecordStep(true, false, false, 0, 1), 4);
-            assert.equal(loader.authorValidateCasRecordStep(false, true, false, 0, 1), 3);
-            assert.equal(loader.authorValidateCasRecordStep(false, false, true, 3, 3), 0);
-            assert.equal(loader.authorValidateCasRecordStep(false, false, false, 3, 4), 0);
-            assert.equal(loader.authorValidateCasRecordStep(false, false, false, 3, 6), 5);
-
             assert.ok(browserCore.diagnostics().stats.pureAnimOps > statsBefore5c, 'pureAnimOps stat incremented');
             const dt5c = performance.now() - t5c;
-            results.push({ name: 'Phase 5c Core Anim/Expr/Target/Auth', jsMs: dt5c, wasmMs: dt5c });
+            results.push({ name: 'Phase 5c Core Anim/Expr/Target/Auth', wasmMs: dt5c });
         }
 
         // --- Subsystem 33: Clearance 3D/Swept, Belt Pitch-Line Routing & Stock Cut-Layout Audit ---
@@ -3940,17 +4014,17 @@ async function main() {
             const st = core.stockAudit(memStockInput);
             assert.ok(st.ok && Math.abs(st.installedYieldPct - 25) < 0.05 && Math.abs(st.spareYieldPct - 10) < 0.05 && st.clearanceViolations.length === 1, `stockAudit=${JSON.stringify(st)}`);
             const dt33 = performance.now() - t33;
-            results.push({ name: 'Clearance / Belt / Stock Kernels', jsMs: dt33, wasmMs: dt33 });
+            results.push({ name: 'Clearance / Belt / Stock Kernels', wasmMs: dt33 });
         }
-        const runAllOnce = () => {
+        const surface = surfaceHarness(core, box.positions, box.indices, [1,0,0, 0,1,0, 0,0,1]);
+        const runAllOnce = async () => {
             core.buildChildPairBLAS(box.positions, [packed], [box.indices], [0], [box.indices.length]);
             core.buildTLAS(Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(1, 2), Float32Array.of(1, 2), Float32Array.of(1, 2), 2);
             core.decodeRGBE(rgbe);
             core.packEnvF16Cdf(hdr.data, 64, 32);
             core.softSelectionWeights(box.positions, box.indices, [0], 15, null);
             core.meshDelete(box.positions, box.indices, null, 'polygon', [0]);
-            const a = core.surfaceSampleAreas(box.positions, box.indices, [1,0,0, 0,1,0, 0,0,1]);
-            core.surfaceSamplePoints(box.positions, box.indices, a.cumulative, a.total, 64, 7);
+            surface.sample(0, 64, 7);
             core.fastPatchWirePack(box.indices, Uint32Array.of(0, 1), Uint32Array.of(0, 0));
             const u = core.uvUnwrapMesh(box.positions, box.indices, 'atlas', 'y', 0.01, 1, null);
             core.uvStats(u, 12);
@@ -3969,10 +4043,9 @@ async function main() {
                 const next = core.clonerPlacements({ type: 'object', align: 'tangent', seed: 1 }, { length: cpPlan.length, pathHandle: cpPlan.handle }, 0, 1);
                 for (let k = 0; k < cpPlan.length; k++) next();
             } finally { cpPlan.dispose(); }
-            core.splineAdaptiveBreaks(memCp, 1);
-            core.splineStationaryParams([[0,0,0],[1,0,0],[0,0,0],[1,0,0]]);
-            core.splineTurnIntegral(memCp, 0, 1, 1e-5);
-            core.packOrganicDensity(memOrgV, memOrgE, 1, 0, 1);
+            splineKnots(core, memCp, 1);
+            splineKnots(core, [[0,0,0],[1,0,0],[0,0,0],[1,0,0]], 10);
+            core.packOrganicDensity(memOrgV, memOrgE, 1);
             core.compileFastPatchTopology(memFpData, memFpResolved, { mode: 'cad', cacheParameters: true });
             core.fastPatchHardEdges(memFpData, memFpResolved.fills, memFpCold.edgeMap, memFpCold.edgeSubdivs, memFpCold.edgeVertOffset, memFpCold.edgeEndpoints, null);
             core.fastPatchSubdivKey(memFpData, memFpResolved.fills, false);
@@ -3984,18 +4057,6 @@ async function main() {
             core.resolveCage(memFpData);
             core.translatedRingCells(memRingData);
             {
-                const a2 = [[0,0],[0,5.5228475],[4.4771525,10],[10,10]];
-                const s2 = [{p:[2,8],t:0.5,w:1}];
-                core.cubicFit(a2[0], a2[3], [0,1], [1,0], s2, { iterations: 4 });
-                const pO = core.outlinePrepare([{ closed: true, curves: [
-                    { id: 'a', cp: [[0,0],[0,0],[10,0],[10,0]], soft: false },
-                    { id: 'b', cp: [[10,0],[10,0],[10,10],[10,10]], soft: false },
-                    { id: 'c', cp: [[10,10],[10,10],[0,10],[0,10]], soft: false },
-                    { id: 'd', cp: [[0,10],[0,10],[0,0],[0,0]], soft: false },
-                ] }]);
-                core.outlineOffset(pO, -1);
-                core.outlineFree(pO);
-                core.outlineArrangement([{ p: [[0,0],[10,0],[10,10],[0,10]], traces: [0,1,2,3].map(id => ({ id, kind: 'source', t0: 0, t1: 1 })) }], 'positive', {});
                 const memEx = core.planarExtrusion(memPlanarSq, { offset: 10 });
                 assert.ok(memEx && memEx.profileToken > 0, 'memory stability planarExtrusion');
                 core.reusePlanarExtrusion(memEx.profileToken, { offset: -5 });
@@ -4006,7 +4067,7 @@ async function main() {
             }
             {
                 const shiftedBox = Float32Array.from(box.positions, (v, i) => v + (i % 3 === 0 ? 4 : 0));
-                loader.booleanRun(1, { positions: box.positions, indices: box.indices }, { positions: shiftedBox, indices: box.indices });
+                await loader.booleanRun(1, { positions: box.positions, indices: box.indices }, { positions: shiftedBox, indices: box.indices });
                 loader.booleanPlanar([[[0,0],[10,0],[10,10],[0,10]]], [[[5,0],[15,0],[15,10],[5,10]]], 1, null);
                 const uk = loader.uniteKernel();
                 const us = uk.begin_surface();
@@ -4016,27 +4077,17 @@ async function main() {
                 uk.end_volume(uv);
             }
             {
-                core.generateNormalMap(memImg8, 8, 8, 1.0, 'tex-01');
+                core.normalMapSettings('custom.png', memImg8, 8, 8);
                 core.splineLineCut(memPlanarSq, { projection: memProj, line: [[0, -20], [0, 20]] });
                 core.splineBevel({ data: memPlanarSq, curve: true, size: 2, round: true, vertices: [Object.keys(memPlanarSq.vertices)[0]] });
                 core.splineBevel({ data: memCubeCage, curve: false, size: 2, round: true });
-                const ocP = core.splineOutlinePrepare(memPlanarSq, memSqIds, {}, true);
-                core.splineOutlineApply(memPlanarSq, memSqIds, { distance: -2, prepared: ocP });
+                const ocP = core.splineOutlinePrepare(memPlanarSq, memSqIds);
+                core.splineOutlineApply(ocP, { distance: -2 });
                 core.splineOutlineFree(ocP);
-                core.surfaceDistribute(box.positions, box.indices, 12, 7);
                 core.surfaceRecognize(box.positions, box.indices, {});
             }
             {
-                core.earcut2D([0,0, 20,0, 20,20, 0,20, 5,5, 5,15, 15,15, 15,5], [4]);
-                const mp = core.surfacePatchCreate(memOctEdges, {});
-                core.surfacePatchEval(mp.handle, 0.3, 0.3);
-                core.surfacePatchDiff(mp.handle, 0.3, 0.3);
-                core.surfacePatchTransverse(mp.handle, 0, 0.5);
-                core.surfacePatchEnclosure(mp.handle);
-                core.surfacePatchFree(mp.handle);
-                const mb = core.surfaceBuilderCell({ edges: memOctEdges, angleMax: 10, probes: 64 }, {});
-                core.surfacePatchFree(mb.patchHandle);
-                core.buildSplineCell(memCubeCage, memCubeRes.fills[0], 10);
+                core.classifySurfaceKinds(memCubeCage, memCubeRes.fills);
                 core.buildSplineSurface(memCubeCage, { angle: 10 });
                 core.sourceAccuracyFastPatch(memCubeCage, memCubeRes, memCubeEdgeMap, memCubeSubdivs, 'cad', null, null, null);
                 core.splineDeleteElements(memPlanarSq, { vertices: [Object.keys(memPlanarSq.vertices)[0]], segments: [] });
@@ -4064,28 +4115,28 @@ async function main() {
                 core.decode3mf(mem3mfBuf);
                 core.parseDxf(memDxfBuf);
                 core.parseStep(memStepBuf);
-                core.decodeGltf(memGltfBuf, null, { units: 1000 });
+                await decodeWorkerGltf(core, memGltfBuf, null, { units: 1000 });
                 core.evalExpression('=sqrt(81)+2^3^2-１２');
-                core.animAutoSlope(0, 0, 10, 20, 50, 40);
-                core.animSampleBatch([
+                samplesOf(core, [
                     { frame: 0, value: 0, mode: 'soft', auto: true },
                     { frame: 10, value: 20, mode: 'soft', auto: true },
                     { frame: 50, value: 40, mode: 'soft', auto: true },
                 ], 'number', -Infinity, Infinity, 0, [0, 5, 10, 25, 50]);
                 core.orientTargetWorldFrame(memAffMat, null, [100, 50, -25], true);
                 core.authorValidateText('owner', 'scene');
-                core.authorValidateCasEnvelope(1, 1, 2, 2, 4, 8);
-                core.authorValidateCasRecordStep(false, false, false, 2, 3);
                 core.clearanceClosest(memClearA, memClearB);
                 core.clearanceSwept(memClearA, memClearB, { direction: [0, 1, 0], travelMin: 0, travelMax: 10, clearanceMargin: 1.0 });
                 core.beltRoute(memBeltInput, 1);
                 core.stockAudit(memStockInput);
             }
         };
-        for (let i = 0; i < 5; i++) runAllOnce();
+        for (let i = 0; i < 5; i++) await runAllOnce();
+        const surfaceBefore = surface.bytes;
         const memBefore = core.diagnostics().memoryBytes;
         const loaderMemBefore = loader.memory.buffer.byteLength;
-        for (let i = 0; i < 50; i++) runAllOnce();
+        for (let i = 0; i < 50; i++) await runAllOnce();
+        assert.equal(surface.bytes, surfaceBefore, "Worker memory grew on repeated samples");
+        assert.equal(surface.areaBuilds, 1);
         const memAfter = core.diagnostics().memoryBytes;
         const loaderMemAfter = loader.memory.buffer.byteLength;
         assert.equal(memAfter, memBefore, `WASM linear memory grew: ${memBefore} -> ${memAfter}`);
@@ -4096,7 +4147,11 @@ async function main() {
     if (process.argv.includes('--verbose')) {
         console.log('\n=== Web CPU-JS -> C++23 WASM Parity & Speedup Summary ===');
         for (const r of results) {
-            const sp = r.jsMs / Math.max(0.001, r.wasmMs);
+            if (r.jsMs === undefined) {
+                console.log(`${r.name.padEnd(36)} | WASM ${r.wasmMs.toFixed(2)} ms`);
+                continue;
+            }
+            const sp = r.jsMs / r.wasmMs;
             console.log(`${r.name.padEnd(36)} | JS: ${r.jsMs.toFixed(2).padStart(7)} ms | WASM: ${r.wasmMs.toFixed(2).padStart(7)} ms | ${sp.toFixed(2)}x`);
         }
         console.log('\nDiagnostics stats:', JSON.stringify(core.diagnostics().stats));

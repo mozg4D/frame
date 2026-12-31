@@ -78,84 +78,33 @@ export function surfaceDeviation({from,to,pitch,count=2048}){
 
 // Boolean kernel
 export async function booleanKernelChecks(){
-  const wasm=await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm',import.meta.url)));
+  const wasm=await loadFrameWasm();
   const checks=[];
-  function check(name,run){run();checks.push({name,pass:true});}
-  const pos=Float32Array.of(0,0,0,2,0,0,0,2,0,0,0,2);
-  const faces=[0,2,1,0,1,3,1,2,3,2,0,3];
-  const validate=(p,ix,closed=true)=>wasm.booleanFloatCheck(p,Uint32Array.from(ix),closed);
-
-  check('Exact Float32 validation rejects invalid positions, triangles and edge winding',()=>{
-    for(const point of [[-0,0,0],[NaN,0,0],[0,Infinity,0]])
-      assert.equal(validate(Float32Array.of(...pos,...point),faces),null);
-    for(const ix of [[0,1,1],[0,1,8],[0,1,2,0,2,1],[0,1,2,2,0,3]])
-      assert.equal(validate(pos,ix,false),null);
-    assert.equal(validate(Float32Array.of(0,0,0,1,1,1,2,2,2),[0,1,2],false),null);
-    assert.equal(validate(Float32Array.of(...pos,0,3,4),[0,1,2,1,0,3,0,1,4],false),null);
-    assert.equal(validate(pos,faces.slice(3)),null);
-    assert.equal(validate(pos,faces.slice(3),false).boundaryEdges,3);
-    assert.ok(validate(Float32Array.of(...pos,2**-149,0,0),faces).topologyValid);
-  });
-
-  check('Shared edges retain the first directed corner across multiple bitset words',()=>{
-    const vertices=[],indices=[];
-    for(let copy=0;copy<5;copy++){
-      vertices.push(...pos.map((v,i)=>v+(i%3===0?copy*4:0)));
-      indices.push(...faces.map(v=>v+copy*4));
-    }
-    const checked=validate(Float32Array.from(vertices),indices),seen=new Set();
-    assert.ok(checked.topologyValid);
-    for(let i=0;i<indices.length;i++){
-      const a=indices[i],b=indices[i-i%3+(i+1)%3],edge=[Math.min(a,b),Math.max(a,b)].join(',');
-      assert.equal((checked.repeatCorners[i>>>5]>>>(i&31))&1,Number(seen.has(edge)));
-      seen.add(edge);
-    }
-    assert.equal(seen.size,30);
-  });
-
-  check('Repaired winding and nonmanifold input keep stable edge IDs and face neighbors',()=>{
-    function verify(p,ix){
-      const offset=31,base=wasm.booleanTopoCheck(p,Uint32Array.from(ix),offset,[]);
-      const edges=new Map(),queries=[],expected=[];
-      for(let i=0;i<base.triV.length;i++){
-        const a=base.triV[i],b=base.triV[i-i%3+(i+1)%3],key=[Math.min(a,b),Math.max(a,b)].join(',');
-        if(!edges.has(key))edges.set(key,{id:edges.size,incidents:[]});
-        assert.equal(base.triE[i],edges.get(key).id);
-        edges.get(key).incidents.push({a,b,face:Math.floor(i/3)});
+  // Solve overlapping tetrahedra through the production session. Each has
+  // volume 8/6 and the intersection is a tetrahedron of volume 1/6.
+  for(const scale of [1e-5,1,1e5]){
+    const tetra = x => ({positions:Float32Array.from([x,0,0,x+2,0,0,x,2,0,x,0,2], v=>v*scale),
+      indices:Uint32Array.of(0,2,1,0,1,3,1,2,3,2,0,3)});
+    for(const [op,volume6] of [15,7,1].entries()){
+      const mesh=await wasm.booleanRun(op,tetra(0),tetra(1)), p=mesh.positions, t=mesh.indices;
+      assert.ok(mesh.report.trusted && mesh.report.watertight && mesh.report.newDefectCount===0);
+      assert.equal(mesh.faceMaterials.length,t.length/3);
+      const edges=new Map();
+      let total=0;
+      for(let i=0;i<t.length;i+=3){
+        const a=t[i]*3,b=t[i+1]*3,c=t[i+2]*3;
+        total+=p[a]*(p[b+1]*p[c+2]-p[b+2]*p[c+1])+p[a+1]*(p[b+2]*p[c]-p[b]*p[c+2])+p[a+2]*(p[b]*p[c+1]-p[b+1]*p[c]);
+        for(let j=0;j<3;j++){
+          const u=t[i+j],v=t[i+(j+1)%3],key=Math.min(u,v)+','+Math.max(u,v);
+          const edge=edges.get(key)??{count:0,balance:0};
+          edge.count++;edge.balance+=u<v?1:-1;edges.set(key,edge);
+        }
       }
-      for(const {incidents} of edges.values())for(const [j,{a,b,face}] of incidents.entries()){
-        const neighbor=j<2?incidents[1-j]?.face:-1;
-        queries.push([offset+b,offset+a,face]);
-        expected.push(neighbor??-1);
-      }
-      const checked=wasm.booleanTopoCheck(p,Uint32Array.from(ix),offset,queries);
-      for(let i=0;i<expected.length;i++)assert.equal(checked.answers[i],expected[i]);
-      return checked.stats;
+      assert.ok(Math.abs(total/scale**3-volume6)<1e-5);
+      for(const edge of edges.values())assert.deepEqual(edge,{count:2,balance:0});
+      checks.push({name:`Boolean op ${op} preserves volume, winding and sources at scale ${scale}`,pass:true});
     }
-    assert.ok(verify(pos,[0,1,2,...faces.slice(3)]).windingRepairs>0);
-    assert.equal(verify(Float32Array.of(...pos,0,3,4),[...faces,0,1,4]).nonManifoldEdges,1);
-  });
-
-  check('A classification ray partitions only the branches it reaches',()=>{
-    const rpos=[],ids=[];
-    for(let i=0;i<192;i++){rpos.push(i,0,0,i+.5,1,0,i,0,1);ids.push(i*3,i*3+1,i*3+2);}
-    const checked=wasm.booleanRayLeavesCheck(Float64Array.from(rpos),Uint32Array.from(ids),[
-      [-1,-1,-1,-1,-1,-1],
-      [.05,-1,.1,1e-8,1,1e-8]
-    ]);
-    assert.equal(checked.initialNodes,1);
-    assert.equal(checked.results[0].leaves.length,0);
-    assert.equal(checked.results[0].afterNodes,1);
-    assert.ok(checked.results[1].leaves.length>0);
-    assert.ok(checked.results[1].afterNodes>1&&checked.results[1].afterNodes<15);
-  });
-
-  check('Constrained flips preserve triangle order and reject crossing constraints',()=>{
-    const points=[[0,0],[4,0],[4,3],[0,3],[2,0],[.8,1.6],[3.2,.7],[2.9,2.4],[1,2.6]].map(([x,y])=>({x,y}));
-    const outer=[0,4,1,2,3],seg=[[5,2],[5,6],[5,7],[5,4],[6,1]];
-    assert.deepEqual(wasm.booleanTriangulatePslg(points,outer,seg),{ok:true,tris:[[0,4,5],[1,2,6],[4,1,6],[5,8,3],[3,0,5],[2,3,8],[6,5,4],[5,6,7],[6,2,7],[5,7,2],[2,8,5]]});
-    assert.equal(wasm.booleanTriangulatePslg(points.slice(0,4),[0,1,2,3],[[0,2],[1,3]]).ok,false);
-  });
+  }
   return {pass:true,checks};
 }
 
