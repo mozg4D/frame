@@ -184,11 +184,6 @@ PARTIAL = {
     'spline.tangents': 'host tangent selection and publication',
     'spline.delete': 'separate selection mapping, topology publication and history',
     'view.set': 'host camera installation, scheduling and renderer resource publication',
-    'authorData.inspect': 'host reference availability',
-    'docs.inspect': 'live reference lookup and host diagnostics',
-    'docs.search': 'text access, version tokens and match result assembly',
-    'docs.replace': 'host document versions and publication',
-    'authorData.replace': 'host author publication and replay',
     'fields.write': 'host field classification and publication',
     'fields.read': 'host descriptor construction',
     'fields.list': 'host descriptor construction',
@@ -239,10 +234,6 @@ PARTIAL = {
     'scene.file.reload': 'separate host file stat polling and scene reload orchestration',
     'scene.file.changes': 'separate host file watcher event cursor and change history buffer',
     'scene.file.request': 'separate host native file picker and browser user-activation gate',
-    'docs.create': 'separate host document storage and popup sync channel',
-    'docs.update': 'separate host document storage and popup sync channel',
-    'docs.delete': 'separate host document storage and popup sync channel',
-    'docs.get': 'separate host document storage and popup sync channel',
     'tag.list': 'separate host tag storage and plugin discovery cache',
     'tag.read': 'separate host tag storage and opaque authoring read',
     'tag.set': 'separate host tag storage, plugin activation and Undo/Redo journal',
@@ -267,18 +258,7 @@ PARTIAL = {
     'diagnostics.pixels': 'separate host DX12 vs WebGPU viewport framebuffer readback',
     'diagnostics.normals': 'separate host DX12 CanonicalMesh vs WebGPU oct16 buffer readback',
     'diagnostics.frame': 'separate host DX12 query heap vs WebGPU timestamp query telemetry',
-    'collab.join': 'separate host GUID allocation and reply formatting adapter',
-    'collab.update': 'separate host reply formatting adapter',
-    'collab.leave': 'separate host retained payload eviction adapter',
-    'collab.participants': 'separate host reply formatting adapter',
-    'collab.claims': 'separate host owner hierarchy gathering adapter',
-    'collab.claim': 'separate host GUID allocation and owner hierarchy gathering adapter',
-    'collab.release': 'separate host reply formatting adapter',
-    'collab.message': 'separate host reply formatting adapter',
-    'collab.events': 'separate host reply formatting adapter',
     'collab.run': 'separate host command dispatch, async FIFO guard and payload cache',
-    'collab.request': 'separate host retained payload lookup adapter',
-    'app.describe': 'separate host runtime capabilities (help/objects/tools/counts) adapter',
     'uv.window': 'separate host Win32 HWND tool window vs browser window.open lifecycle',
     'mesh.create': 'separate host GPU mesh upload, storage allocation and Undo journal adapter',
     'diagnostics.mesh': 'separate host GPU position/index buffer readback adapter',
@@ -290,10 +270,6 @@ PARTIAL = {
     'spline.replace': 'separate host cage commit and Morph sync adapter',
     'spline.rebuild': 'separate host async Fast Patch rebuild adapter',
     'view.pick': 'separate host GPU ray-pick depth/surface readback adapter',
-    'authorData.get': 'separate host author envelope container lookup adapter',
-    'animation.play': 'separate host RAF/timer playback loop and audio/UI indicator adapter',
-    'animation.pause': 'separate host RAF/timer cancellation and UI indicator adapter',
-    'animation.loop': 'separate host UI loop button toggle adapter',
     'animation.capture': 'separate host viewport selection descriptor gathering and Undo adapter',
     'animation.inspect': 'separate host track container serializer adapter',
     'physics.inspect': 'separate host XPBD solver telemetry read adapter',
@@ -302,6 +278,15 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U14b', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_doc_status_v1(', 'Stateless WASM doc reference status export retired in favor of live WasmDocumentSession docs.inspect'),
+    ('U14b', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_author_plan_replace_v1(', 'Stateless WASM author replace planner export retired in favor of live WasmDocumentSession authorData.replace'),
+    ('U14b', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_place_spline_v1(', 'Superseded stateless WASM spline placement export retired in favor of frame_wasm_plan_creation_placement_v1'),
+    ('U14b', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_plan_live_batch_v1(', 'Stateless WASM live transform batch export retired in favor of live WasmDocumentSession transform.setLiveBatch'),
+    ('U14b', WEB, 'ex.frame_wasm_doc_status_v1(', 'Dead JS docReferenceStatus WASM binding retired in favor of WasmDocumentSession'),
+    ('U14b', WEB, 'ex.frame_wasm_author_plan_replace_v1(', 'Dead JS authorPlanReplace WASM binding retired in favor of WasmDocumentSession'),
+    ('U14b', WEB, 'ex.frame_wasm_place_spline_v1(', 'Dead JS placeSpline WASM binding retired in favor of planCreationPlacement'),
+    ('U14b', WEB, 'ex.frame_wasm_plan_live_batch_v1(', 'Duplicate JS planLiveBatch WASM binding retired in favor of WasmDocumentSession transform.setLiveBatch'),
+    ('U14b', WEB, 'const runSetLiveBatchLegacy =', 'Duplicate JS transform.setLiveBatch handler retired in favor of C++23 WasmDocumentSession'),
     ('U14a', WEB, '// generated FrameValue wire', 'Generated JS FrameValue wire grammar retired in favor of C++23 frame_wasm_fv_{encode,decode,strings}_v1'),
     ('U14a', WEB, 'function compareScalarKeys(a,b){', 'Duplicate JS command-key Unicode scalar comparator retired in favor of C++23 encodeFrameValueWithFlags'),
     ('U14a', WEB, 'function broadGenerator(salt) {', 'Duplicate JS broad deciduous foliage generator retired in favor of C++23 frame_wasm_plant_foliage_shapes_v1'),
@@ -834,6 +819,9 @@ def architecture(rows, links, sources, index):
     ticketed = shared['portable admission and transaction policy']['callers']
     if not set(ticketed) < set(ingress):
         raise ValueError('Coordination must have validation without a transaction ticket')
+    doc_session = shared['portable live CommandBus document session']
+    if set(doc_session['callers']) != set(ingress):
+        raise ValueError('Every public command must route through the live CommandBus document session')
     ownership = {
         'Public command catalogue and argument validation': dict(
             status='shared', owner=proof['commandValidation']['catalog'],
@@ -861,9 +849,14 @@ def architecture(rows, links, sources, index):
             results='Identical C++23 BatchReceipt, Undo/Redo branch status, exact byte totals and evicted lease IDs across Desktop and PWA.',
             invalidation='C++23 SceneStore owns every eviction, Redo-drop, rollback and clear boundary, draining evicted host lease IDs synchronously to WebGPU/DOM resource release.'),
         'Document and command ownership': dict(
-            status='partial', remaining=['Identity and row storage', 'Authoritative selection and mutation dispatch',
-                                         'Clipboard and merge payloads', 'Normalized input',
-                                         'Host command effects, dynamic values and result references']),
+            status='shared', owner='native/src/scene/scene_store.cpp',
+            operations=len(doc_session['callers']),
+            state='Single live C++23 SceneStore (GUIDs, SoA hierarchy, local/world Float64 frames, pivots, flags, selection, Solo, materials, tracks, Morph/Physics tags, SceneClipboard, SceneDocStore, AuthorDataStore, CollabStore, 88B HostMeshMeta slots) and CommandBus executing all 153 canonical commands on both hosts; canonicalMeshesMut_=nullptr in WASM preserves Single GPUDevice',
+            decisions=['portable live CommandBus document session', 'portable command input validation',
+                       'portable admission and transaction policy', 'portable transaction journal'],
+            publication='Resumable stepped FDS2/FDE1/FDR1 HostEffectQueue dispatches GPU/IO/window/plugin effects to DX12/Win32 or WebGPU/DOM, returning compact FDD1 DirtyDiff deltas, O(|dirty|) FDP1 ReadProjection packets and 80B zero-copy linear-memory typed-array SceneStore views.',
+            results='Identical C++23 CommandResult FrameValue replies, revision domains, history steps, BatchSession $ref execution and error codes across Desktop and PWA.',
+            invalidation='SceneStore structure/transform/selection/material/animation/doc/author/meshMeta revisions and DirtyDiff bitmasks drive incremental host GPU/UI sync; retired stateless planner exports are blocked in links.py and RETIRED.'),
         'FrameValue': dict(
             status='shared', owner='native/src/core/frame_value.cpp',
             state='Canonical FrameValue tree, wire grammar, UTF-8/UTF-16LE tag-12 encoding, string interning, vector compaction, command-key Unicode scalar ordering and expansion-budgeted decoding',

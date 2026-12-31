@@ -999,6 +999,9 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                         cloneLocals.push_back(surfaceSampleToClonerFrame(tr.world, invTargetWorlds[rec.refIdx], invGenW, lp, ln));
                     }
                 }
+            } else if (const auto* hs = hostSurfaceSamples(guids_[toDense(genId)]); hs && !hs->locals.empty()) {
+                if (kids.empty()) return;
+                cloneLocals = hs->locals;
             } else {
                 path.fail("Object Cloner requires a spline or surface");
                 return;
@@ -1039,6 +1042,16 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                 for (size_t j = family.begin; j < family.end; ++j) {
                     const u32 mi = leaves[j].meshIndex;
                     const u64 tc = (mi < allMeshes.size()) ? u64(allMeshes[mi].indices.size() / 3u) : 0u;
+                    if (tc > 0u && u64(n) > editor::replica::kMaxFaceId / tc) {
+                        path.fail(editor::replica::evalErrorMessage(editor::replica::EvalStatus::CapacityOverflow, 6u), true);
+                        return;
+                    }
+                    addFaces += tc * u64(n);
+                }
+            } else if (!hostMeshMeta_.empty()) {
+                for (size_t j = family.begin; j < family.end; ++j) {
+                    HostMeshMeta meta{};
+                    const u64 tc = resolveMeshMeta(leaves[j].meshIndex, meta) ? u64(meta.triCount) : 0u;
                     if (tc > 0u && u64(n) > editor::replica::kMaxFaceId / tc) {
                         path.fail(editor::replica::evalErrorMessage(editor::replica::EvalStatus::CapacityOverflow, 6u), true);
                         return;

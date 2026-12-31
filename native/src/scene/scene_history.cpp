@@ -2010,6 +2010,27 @@ bool SceneStore::applyMaterialPrune(const HistoryMaterialPruneOp& op, bool isUnd
             restoredMeshes.insert(mi);
         }
         if (palChanged) ++meshPaletteRevision_;
+    } else if (!nextPals.empty() || !hostMeshPalettes_.empty()) {
+        bool palChanged = false;
+        for (const auto& [mi, pal] : nextPals) {
+            hostMeshPalettes_[mi] = pal;
+            restoredMeshes.insert(mi);
+            palChanged = true;
+        }
+        for (auto& [mi, pal] : hostMeshPalettes_) {
+            if (restoredMeshes.contains(mi) || pal.empty()) continue;
+            for (u32& pm : pal) {
+                if (pm < prevMatUids.size() && prevMatUids[pm].isValid()) {
+                    const u32 resolved = findMaterialByGuid(prevMatUids[pm]);
+                    const u32 nextM = (resolved != kInvalidU32) ? resolved : 0u;
+                    if (nextM != pm) { pm = nextM; palChanged = true; }
+                } else if (pm >= materials_.size()) {
+                    pm = 0u; palChanged = true;
+                }
+            }
+            restoredMeshes.insert(mi);
+        }
+        if (palChanged) ++meshPaletteRevision_;
     }
     if (!extRemap.empty()) remapExternalMaterialReferences(extRemap, &restoredMeshes);
     for (auto& material : materials_) resolveMaterialTextureGuids(material);

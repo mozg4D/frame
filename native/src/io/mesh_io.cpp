@@ -9,7 +9,9 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#ifndef __EMSCRIPTEN__
 #include <fstream>
+#endif
 #include <iomanip>
 #include <limits>
 #include <new>
@@ -95,6 +97,7 @@ std::string objTextureName(const TextureAssetRecord& asset, size_t index, std::s
 
 constexpr const char* objMapKeys[kMapSlotCount] = {"map_Kd", "map_d", "map_Ke", "map_ORM", "map_Pr", "map_Pm", "norm", "map_AO"};
 
+#ifndef __EMSCRIPTEN__
 bool readFileAllBytes(const std::filesystem::path& path, std::vector<u8>& out, std::string* err) {
     const bool success = checkedImport([&]() -> bool {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -142,6 +145,7 @@ bool writeFileAllBytes(const std::filesystem::path& path, std::span<const u8> by
     }
     return true;
 }
+#endif
 
 void rgbToFrameHsl(f32 r, f32 g, f32 b, f64& outH, f64& outS, f64& outL) {
     const f64 rf = std::clamp<f64>(r, 0.0, 1.0);
@@ -165,6 +169,7 @@ void rgbToFrameHsl(f32 r, f32 g, f32 b, f64& outH, f64& outS, f64& outL) {
     outL *= 100.0;
 }
 
+#ifndef __EMSCRIPTEN__
 bool parseMtlFile(const std::filesystem::path& mtlPath,
                   SceneStore& scene,
                   std::unordered_map<std::string, u32>& outMatByName,
@@ -206,6 +211,7 @@ bool parseMtlFile(const std::filesystem::path& mtlPath,
     }
     return true;
 }
+#endif
 
 } // namespace
 
@@ -573,9 +579,15 @@ bool loadStlFile(const std::filesystem::path& path,
                  bool merge,
                  f64 mmToSceneScale,
                  std::string* outError) {
+#ifdef __EMSCRIPTEN__
+    (void)path; (void)scene; (void)meshes; (void)jobs; (void)outResult; (void)merge; (void)mmToSceneScale;
+    if (outError) *outError = "Filesystem STL I/O unavailable in WASM";
+    return false;
+#else
     std::vector<u8> bytes;
     if (!readFileAllBytes(path, bytes, outError)) return false;
     return importStlBytes(bytes, pathToUtf8(path.stem()), scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
+#endif
 }
 
 bool writeStlTriangles(std::span<const Vec3f> positions, std::span<const u32> indices,
@@ -647,12 +659,18 @@ bool saveStlFile(const std::filesystem::path& path,
                  std::span<const CanonicalMesh> meshes,
                  f64 sceneToMmScale,
                  std::string* outError) {
+#ifdef __EMSCRIPTEN__
+    (void)path; (void)scene; (void)meshes; (void)sceneToMmScale;
+    if (outError) *outError = "Filesystem STL I/O unavailable in WASM";
+    return false;
+#else
     std::vector<u8> bytes;
     if (!exportSceneToStlBytes(scene, meshes, bytes, sceneToMmScale)) {
         if (outError) *outError = "No visible geometry to export as STL";
         return false;
     }
     return writeFileAllBytes(path, bytes, outError);
+#endif
 }
 
 // =============================================================================
@@ -696,7 +714,11 @@ static bool importObjBytesImpl(std::span<const u8> bytes,
     if (!merge) { scene.clear(); meshes.clear(); }
     const size_t texBefore  = merge ? scene.textureAssets().size() : 0u;
     const size_t matsBefore = merge ? scene.materials().size() : 0u;
+#ifndef __EMSCRIPTEN__
     for (const auto& path : mtlPaths) parseMtlFile(path, scene, matByName, addedMats);
+#else
+    (void)searchDir; (void)mtlPaths; (void)addedMats;
+#endif
 
     HistoryEntry mergeHist{};
     mergeHist.label = "Import OBJ";
@@ -867,9 +889,15 @@ bool loadObjFile(const std::filesystem::path& path,
                  bool merge,
                  f64 mmToSceneScale,
                  std::string* outError) {
+#ifdef __EMSCRIPTEN__
+    (void)path; (void)scene; (void)meshes; (void)jobs; (void)outResult; (void)merge; (void)mmToSceneScale;
+    if (outError) *outError = "Filesystem OBJ I/O unavailable in WASM";
+    return false;
+#else
     std::vector<u8> bytes;
     if (!readFileAllBytes(path, bytes, outError)) return false;
     return importObjBytes(bytes, pathToUtf8(path.stem()), path.parent_path(), scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
+#endif
 }
 
 bool exportSceneToObjText(const SceneStore& scene,
@@ -1053,6 +1081,11 @@ bool saveObjFile(const std::filesystem::path& path,
                  std::span<const CanonicalMesh> meshes,
                  f64 sceneToMmScale,
                  std::string* outError) {
+#ifdef __EMSCRIPTEN__
+    (void)path; (void)scene; (void)meshes; (void)sceneToMmScale;
+    if (outError) *outError = "Filesystem OBJ I/O unavailable in WASM";
+    return false;
+#else
     std::string objText;
     std::string mtlText;
     const std::filesystem::path mtlPath = path.parent_path() / pathFromUtf8(pathToUtf8(path.stem()) + ".mtl");
@@ -1076,6 +1109,7 @@ bool saveObjFile(const std::filesystem::path& path,
         if (!writeFileAllBytes(mtlPath, {reinterpret_cast<const u8*>(mtlText.data()), mtlText.size()}, outError)) return false;
     }
     return writeFileAllBytes(path, {reinterpret_cast<const u8*>(objText.data()), objText.size()}, outError);
+#endif
 }
 
 } // namespace frame::io

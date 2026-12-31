@@ -205,6 +205,42 @@ struct BooleanParams {
     cad::BooleanOp op = cad::BooleanOp::Subtract;
 };
 
+enum HostMeshMetaFlags : u32 {
+    kHostMeshValid             = 1u << 0,
+    kHostMeshHasUvs            = 1u << 1,  // CanonicalMesh::hasAuthoredUv
+    kHostMeshHasColors         = 1u << 2,  // vertex colors / soft weights
+    kHostMeshHasEdgeFlags      = 1u << 3,  // triEdgeFlags / vertexEdgeFlags
+    kHostMeshHasCustomUvProj   = 1u << 4,  // CanonicalMesh::hasCustomUvProjection
+    kHostMeshHasTriCellIds     = 1u << 5,  // SplinePatch triCellIds
+    kHostMeshHasDirectTriSlots = 1u << 6,  // GPU mask/slot buffer present
+    kHostMeshHasPatchHardEdges = 1u << 7,  // SplinePatch cross-tangent creases
+    kHostMeshIsPagedTexture    = 1u << 8,  // WebGPU PagedTexture backend
+    kHostMeshHasSourceRows     = 1u << 9,  // Authored polygon logical vertex IDs
+    kHostMeshHasLocalOrigin    = 1u << 10, // Sparse entry in hostMeshLocalOrigins_
+};
+
+struct alignas(8) HostMeshMeta {
+    f64              creaseAngleDeg = kDefaultPolygonCreaseAngle; //  8 B (off  0)
+    u64              hostHandle     = 0u;                         //  8 B (off  8)
+    u64              provenanceId   = 0u;                         //  8 B (off 16)
+    Aabb3f           localBounds{};                               // 24 B (off 24)
+    BoundingSphere4f sphere{};                                    // 16 B (off 48)
+    u32              vertexCount    = 0u;                         //  4 B (off 64)
+    u32              triCount       = 0u;                         //  4 B (off 68)
+    u32              cellCount      = 0u;                         //  4 B (off 72)
+    u32              flags          = 0u;                         //  4 B (off 76)
+    u32              revision       = 0u;                         //  4 B (off 80)
+    u32              directTriBytes = 0u;                         //  4 B (off 84)
+
+    bool valid() const noexcept { return (flags & kHostMeshValid) != 0u; }
+    bool hasUvs() const noexcept { return (flags & kHostMeshHasUvs) != 0u; }
+    bool hasColors() const noexcept { return (flags & kHostMeshHasColors) != 0u; }
+    bool hasEdgeFlags() const noexcept { return (flags & kHostMeshHasEdgeFlags) != 0u; }
+    bool hasLocalOrigin() const noexcept { return (flags & kHostMeshHasLocalOrigin) != 0u; }
+};
+static_assert(sizeof(HostMeshMeta) == 88);
+static_assert(std::is_trivially_copyable_v<HostMeshMeta>);
+
 struct ResolvedSplineSummary {
     u32 vertices = 0;
     u32 segments = 0;
@@ -844,6 +880,19 @@ private:
 // Independent scene clipboard (freezes source-time subtree snapshots so later edits never affect Paste)
 class SceneClipboard {
 public:
+    struct FrozenHostMesh {
+        u32              srcMeshIndex   = kInvalidU32;
+        HostMeshMeta     meta{};
+        std::vector<u32> palette;
+        bool             hasLocalOrigin = false;
+        Vec3d            localOrigin{0.0, 0.0, 0.0};
+    };
+    struct PastedHostMeshCopy {
+        u32     srcMeshIndex  = kInvalidU32;
+        u64     srcHostHandle = 0u;
+        u32     dstMeshIndex  = kInvalidU32;
+        Guid128 dstGuid{};
+    };
     bool copySelected(const SceneStore& scene);
     std::vector<EntityId> paste(SceneStore& scene, bool recordUndo = true,
                                 AuthorTransferError* error = nullptr) const;
@@ -851,6 +900,8 @@ public:
         entries_.clear();
         rootCount_ = 0u;
         frozenMeshes_.clear();
+        frozenHostMeshes_.clear();
+        lastPastedHostCopies_.clear();
         frozenMaterials_.clear();
         frozenTextures_.clear();
         frozenRoot_ = {};
@@ -859,15 +910,19 @@ public:
     bool empty() const { return entries_.empty(); }
     u32  count() const { return static_cast<u32>(entries_.size()); }
     u32  rootCount() const { return rootCount_; }
+    const std::unordered_map<u32, FrozenHostMesh>& frozenHostMeshes() const noexcept { return frozenHostMeshes_; }
+    const std::vector<PastedHostMeshCopy>& lastPastedHostCopies() const noexcept { return lastPastedHostCopies_; }
 
 private:
-    std::vector<EntitySnapshot>              entries_;
-    u32                                      rootCount_ = 0u;
-    std::unordered_map<u32, CanonicalMesh>   frozenMeshes_;
-    std::unordered_map<u32, MaterialRecord>  frozenMaterials_;
-    std::vector<TextureAssetRecord>          frozenTextures_;
-    AuthorEnvelope                           frozenRoot_;
-    HistoryMotionOp                          frozenMotion_;
+    std::vector<EntitySnapshot>                     entries_;
+    u32                                             rootCount_ = 0u;
+    std::unordered_map<u32, CanonicalMesh>          frozenMeshes_;
+    std::unordered_map<u32, FrozenHostMesh>         frozenHostMeshes_;
+    mutable std::vector<PastedHostMeshCopy>         lastPastedHostCopies_;
+    std::unordered_map<u32, MaterialRecord>         frozenMaterials_;
+    std::vector<TextureAssetRecord>                 frozenTextures_;
+    AuthorEnvelope                                  frozenRoot_;
+    HistoryMotionOp                                 frozenMotion_;
 };
 
 class SceneStore {
@@ -1264,6 +1319,9 @@ public:
     bool stepSplinePhysics(f64 dtSec, std::vector<CanonicalMesh>& meshes, std::vector<u32>& outRebuiltMeshIndices,
                            const GpuSplinePatchFn& gpuPatchFn = {}, EntityId onlyEntity = EntityId::invalid(),
                            PhysicsProgress* progress = nullptr);
+    bool stepSplinePhysicsCagesOnly(f64 dtSec, std::vector<Guid128>& outDirtyOwners,
+                                    EntityId onlyEntity = EntityId::invalid(),
+                                    PhysicsProgress* progress = nullptr);
 
     // Optional mesh span for Surface Cloner sampling
     void setSurfaceClonerMeshes(std::span<const CanonicalMesh> meshes) {
@@ -1467,6 +1525,28 @@ public:
     void                                   setCanonicalMeshesRef(std::vector<CanonicalMesh>* meshes) { canonicalMeshesMut_ = meshes; }
     const std::vector<CanonicalMesh>*      canonicalMeshesPtr() const { return canonicalMeshesMut_; }
 
+    // Host-resident GPU mesh metadata (Single GPUDevice: zero persistent CPU polygon mirror on WASM).
+    const HostMeshMeta*                    meshMeta(u32 meshIndex) const noexcept {
+        return (meshIndex < hostMeshMeta_.size() && hostMeshMeta_[meshIndex].valid()) ? &hostMeshMeta_[meshIndex] : nullptr;
+    }
+    const std::vector<HostMeshMeta>&       hostMeshMetas() const noexcept { return hostMeshMeta_; }
+    bool                                   resolveMeshMeta(u32 meshIndex, HostMeshMeta& out) const noexcept;
+    u32                                    meshSlotCount() const noexcept {
+        return canonicalMeshesMut_ ? static_cast<u32>(canonicalMeshesMut_->size()) : static_cast<u32>(hostMeshMeta_.size());
+    }
+    u32                                    allocHostMeshSlot(const HostMeshMeta& meta,
+                                                             std::span<const u32> palette = {},
+                                                             const Vec3d* localOrigin = nullptr);
+    void                                   setHostMeshMeta(u32 meshIndex, const HostMeshMeta& meta,
+                                                           const Vec3d* localOrigin = nullptr);
+    void                                   setHostMeshPalette(u32 meshIndex, std::vector<u32> palette);
+    void                                   releaseHostMeshSlot(u32 meshIndex);
+    Vec3d                                  meshLocalOrigin(u32 meshIndex) const noexcept;
+    Mat4d                                  meshPlacedFrame(u32 meshIndex, const Mat4d& world) const noexcept;
+    std::span<const u32>                   meshMaterialPalette(u32 meshIndex) const noexcept;
+    std::vector<u32>*                      meshMaterialPaletteMut(u32 meshIndex);
+    u64                                    hostMeshMetaRevision() const noexcept { return hostMeshMetaRevision_; }
+
     // Mesh slot garbage-collection & retention tracking across live entities + Undo/Redo history
     void collectReferencedMeshSlots(u32 slotCount, std::vector<u8>& outReferencedMask) const;
     void collectLiveMeshSlots(u32 slotCount, std::vector<u8>& outLiveMask) const;
@@ -1574,7 +1654,60 @@ public:
     const std::vector<SceneFrame>& pivotFrames() const { return localPivots_; }
     auto localPivots() const { return localPivots_ | std::views::transform(&SceneFrame::metres); }
     const std::vector<u8>&               flags() const { return flags_; }
+    const std::vector<i32>&              siblingOrders() const { return siblingOrders_; }
     const std::vector<std::string>&      names() const { return names_; }
+
+    // Drain dirty GPU/transform entity slots accumulated since the last host sync.
+    void setDeltaTracking(bool enabled) noexcept {
+        deltaTrackEnabled_ = enabled;
+        if (!enabled) {
+            deltaCreatedGuids_.clear();
+            deltaDeletedGuids_.clear();
+            deltaStructureOverflow_ = false;
+        }
+    }
+    void drainDirtyEntitySlots(std::vector<u32>& outSlots, bool& outOverflow, u32 maxSlots = 4096u) {
+        outSlots.clear();
+        outOverflow = fullGpuUploadPending_;
+        if (!outOverflow && dirtyGpuList_.size() > maxSlots) outOverflow = true;
+        if (!outOverflow) {
+            outSlots = dirtyGpuList_;
+        }
+        if (fullGpuUploadPending_) {
+            std::fill(dirtyGpu_.begin(), dirtyGpu_.end(), u8{0});
+        } else {
+            for (u32 s : dirtyGpuList_) {
+                if (s < dirtyGpu_.size()) dirtyGpu_[s] = 0u;
+            }
+        }
+        dirtyGpuList_.clear();
+        fullGpuUploadPending_ = false;
+    }
+    void drainStructureDelta(std::vector<u32>& outCreatedSlots,
+                             std::vector<Guid128>& outDeletedGuids,
+                             bool& outOverflow) {
+        outCreatedSlots.clear();
+        outDeletedGuids.clear();
+        outOverflow = deltaStructureOverflow_;
+        if (!outOverflow) {
+            if (!deltaCreatedGuids_.empty()) {
+                outCreatedSlots.reserve(deltaCreatedGuids_.size());
+                for (const Guid128& g : deltaCreatedGuids_) {
+                    const EntityId eid = findByGuid(g);
+                    if (eid.isValid() && isAlive(eid)) outCreatedSlots.push_back(handles_.toDense(eid));
+                }
+            }
+            if (!deltaDeletedGuids_.empty()) {
+                outDeletedGuids.reserve(deltaDeletedGuids_.size());
+                for (const Guid128& g : deltaDeletedGuids_) {
+                    if (!findByGuid(g).isValid()) outDeletedGuids.push_back(g);
+                }
+            }
+        }
+        deltaCreatedGuids_.clear();
+        deltaDeletedGuids_.clear();
+        deltaStructureOverflow_ = false;
+    }
 
     EntityId                     selectedEntity() const { return primarySelected_; }
     // Selection chronology survives dense slot compaction. Borrow until the next selection edit.
@@ -1595,6 +1728,20 @@ public:
     }
     void                  collectHelperSlots(std::vector<u32>& outSlots) const;
     std::vector<u32>      splineSlots() const;
+
+    struct HostSurfaceSampleSet {
+        u64                sig       = 0u;
+        std::vector<Mat4d> locals;
+        f64                totalArea = 0.0;
+    };
+    void setHostSurfaceSamples(Guid128 clonerGuid, u64 sig, std::vector<Mat4d> locals, f64 totalArea) {
+        hostSurfaceSamples_[clonerGuid] = HostSurfaceSampleSet{sig, std::move(locals), totalArea};
+    }
+    const HostSurfaceSampleSet* hostSurfaceSamples(Guid128 clonerGuid) const noexcept {
+        auto it = hostSurfaceSamples_.find(clonerGuid);
+        return it != hostSurfaceSamples_.end() ? &it->second : nullptr;
+    }
+    void clearHostSurfaceSamples() { hostSurfaceSamples_.clear(); }
 
     // Transient clicked Symmetry occurrence tracking & live generator occurrence lookup
     const ActiveSymmetryOccurrence&         activeSymmetryOccurrence() const { return activeSymOcc_; }
@@ -1637,15 +1784,22 @@ public:
         return it != entityMeshLocalOrigin_.end() ? it->second : Vec3d{0.0, 0.0, 0.0};
     }
     Mat4d    placedEntityWorld(EntityId id, const Mat4d& baseFrame) const noexcept {
-        if (entityMeshLocalOrigin_.empty() || !id.isValid()) return baseFrame;
-        const auto it = entityMeshLocalOrigin_.find(id.raw);
-        if (it == entityMeshLocalOrigin_.end()) return baseFrame;
-        Mat4d out = baseFrame;
-        const Vec3d shift = baseFrame.transformVector(it->second);
-        out.m[12] += shift.x;
-        out.m[13] += shift.y;
-        out.m[14] += shift.z;
-        return out;
+        if (!id.isValid()) return baseFrame;
+        if (!entityMeshLocalOrigin_.empty()) {
+            if (const auto it = entityMeshLocalOrigin_.find(id.raw); it != entityMeshLocalOrigin_.end()) {
+                Mat4d out = baseFrame;
+                const Vec3d shift = baseFrame.transformVector(it->second);
+                out.m[12] += shift.x;
+                out.m[13] += shift.y;
+                out.m[14] += shift.z;
+                return out;
+            }
+        }
+        if (!hostMeshLocalOrigins_.empty() && isAlive(id)) {
+            const u32 mi = meshIndices_[handles_.toDense(id)];
+            if (mi != kInvalidU32) return meshPlacedFrame(mi, baseFrame);
+        }
+        return baseFrame;
     }
     bool validateGeneratorDiagnostic(EntityId genId, std::string* outError = nullptr) const;
 
@@ -1661,6 +1815,7 @@ public:
                           std::vector<u32>& outDirtySlots);
 
     Vec3d gpuOrigin() const { return gpuOrigin_; }
+    void  setGpuOrigin(Vec3d origin) noexcept { gpuOrigin_ = origin; }
     const editor::view::FloatingOriginState& floatingOrigin() const { return floatingOrigin_; }
     void  recordPathTracerOriginMm(Vec3d ptOriginMm) {
         Vec3d delta{};
@@ -1960,6 +2115,10 @@ private:
     std::vector<u32> dirtyTransformList_;
     std::vector<u32> hierarchyWork_;
     std::vector<u32> dirtyGpuList_;
+    bool                 deltaTrackEnabled_      = false;
+    bool                 deltaStructureOverflow_ = false;
+    std::vector<Guid128> deltaCreatedGuids_;
+    std::vector<Guid128> deltaDeletedGuids_;
 
     std::unordered_map<Guid128, EntityId, Guid128Hash> guidMap_;
     u64 nextGuidSeed_ = 1;
@@ -2032,6 +2191,11 @@ private:
     u64 visibilityRevision_  = 1;
     u64 lightRevision_       = 1;
     u64 meshPaletteRevision_ = 1;
+    u64 hostMeshMetaRevision_ = 1;
+    std::vector<HostMeshMeta> hostMeshMeta_;
+    std::unordered_map<u32, std::vector<u32>> hostMeshPalettes_;
+    std::unordered_map<u32, Vec3d> hostMeshLocalOrigins_;
+    std::unordered_map<Guid128, HostSurfaceSampleSet, Guid128Hash> hostSurfaceSamples_;
     std::vector<CanonicalMesh>* canonicalMeshesMut_ = nullptr;
     AppendMeshFn appendMeshFn_;
     struct CameraLock {

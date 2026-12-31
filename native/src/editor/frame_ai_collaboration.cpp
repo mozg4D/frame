@@ -106,11 +106,11 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     // dirty counters can change in one edit. A successful no-op changes none.
     // Published history also covers data-only edits such as mesh crease changes.
     auto observeFieldRevisions = [&scene] {
-        return std::array<u64, 13>{
+        return std::array<u64, 14>{
             scene.documentGeneration(), scene.structureRevision(), scene.transformRevision(), scene.materialRevision(),
             scene.visibilityRevision(), scene.lightRevision(), scene.cadGeneratorRevision(), scene.fields().revision(),
             scene.authorData().globalCasGeneration(), scene.documentation().revision(), scene.programs().revision(),
-            scene.animation().revision(), scene.undoMark().seq
+            scene.animation().revision(), scene.undoMark().seq, scene.hostMeshMetaRevision()
         };
     };
     state->fieldObservedRevisions = observeFieldRevisions();
@@ -516,6 +516,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 state->collabActor = &actor;
                 status.capture = &captured;
                 executeCommand(name, input, bus, scene, &status);
+                if (!status.ok && isSuspendForHostEffects(status.errorCode)) {
+                    return CommandResult::suspendForHostEffects();
+                }
             }
 
             const std::string_view errCodeView = status.errorCode ? std::string_view(status.errorCode) : std::string_view{};
@@ -772,7 +775,10 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     bus.registerCommand(
         {"fields.list", "List canonical owner fields, or native typed fields when owner is omitted",
          {{"owner", ArgType::String, false}, {"entity", ArgType::EntityId, false}}},
-        [&scene, syncCollab, fieldGeneration, fieldRow, describeFields, typedFieldRevision](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, syncCollab, fieldGeneration, fieldRow, describeFields, typedFieldRevision](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::PluginRuntimeOp, "fieldsList", args);
+            }
             syncCollab();
             if (const auto* owner = CommandBus::getArg<std::string>(args, "owner")) {
                 if (!author_rules::isValidHex32(*owner)) {
@@ -828,7 +834,10 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         {"fields.read", "Read a native metadata/parameter field (Web canonical owner+field or legacy typed name)",
          {{"owner", ArgType::String, false}, {"field", ArgType::String, false},
           {"name", ArgType::String, false}, {"entity", ArgType::EntityId, false}}},
-        [&scene, syncCollab, fieldGeneration, fieldRow, describeFields, typedFieldRevision](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, syncCollab, fieldGeneration, fieldRow, describeFields, typedFieldRevision](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::PluginRuntimeOp, "fieldsRead", args);
+            }
             syncCollab();
             const auto* owner = CommandBus::getArg<std::string>(args, "owner");
             const auto* field = CommandBus::getArg<std::string>(args, "field");
@@ -876,7 +885,10 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     bus.registerCommand(
         {"fields.readBatch", "Read ordered native fields in one synchronous epoch observation",
          {{"reads", ArgType::Any, true}, {"epoch", ArgType::String, false}}},
-        [&scene, state, syncCollab, fieldGeneration, fieldRow, describeFields](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, syncCollab, fieldGeneration, fieldRow, describeFields](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::PluginRuntimeOp, "fieldsReadBatch", args);
+            }
             syncCollab();
             const ValueArgument readsInput{args, "reads"};
             if (!readsInput) return {false, "Invalid field batch", {}, "INVALID_ARGUMENT"};
@@ -925,6 +937,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
           {"value", ArgType::String, false}, {"entity", ArgType::EntityId, false},
           {"expectedRevision", ArgType::Int, false}}},
         [&scene, meshes, state, readDouble, syncCollab, observeField, fieldRow, describeFields, typedFieldRevision, fieldGeneration, observeFieldRevisions, valueMatchesEnum](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::PluginRuntimeOp, "fieldsWrite", args);
+            }
             syncCollab();
             if (args.contains("writes")) {
                 const ValueArgument writesInput{args, "writes"};
@@ -1136,15 +1151,23 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                                 authored = target;
                                 bag.touchedParams = true;
                             }
-                            if (!meshes) continue;
                             // Snapshot only angle changes. Other fields must not capture
                             // or rebind generated mesh slots when their history replays.
                             auto capture = [&](EntityId id) {
                                 const u32 slot = scene.toDense(id);
                                 const u32 mi = scene.meshIndices()[slot];
-                                if (mi >= meshes->size() || (*meshes)[mi].creaseAngleDeg == target) return;
+                                f64 curAngle = 0.0;
+                                if (meshes) {
+                                    if (mi >= meshes->size()) return;
+                                    curAngle = (*meshes)[mi].creaseAngleDeg;
+                                } else {
+                                    HostMeshMeta meta{};
+                                    if (!scene.resolveMeshMeta(mi, meta)) return;
+                                    curAngle = meta.creaseAngleDeg;
+                                }
+                                if (curAngle == target) return;
                                 const Guid128 guid = scene.guids()[slot];
-                                bag.beforeMeshCrease.push_back({guid, {mi, (*meshes)[mi].creaseAngleDeg}});
+                                bag.beforeMeshCrease.push_back({guid, {mi, curAngle}});
                                 bag.afterMeshCrease.push_back({guid, {mi, target}});
                                 bag.touchedParams = bag.touchedMeshCrease = true;
                             };
@@ -1255,7 +1278,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         if (b.changed()) changedBags.push_back(std::move(b));
                     }
 
-                    auto applyBags = [meshes](SceneStore& targetScene, const std::vector<OwnerBag>& items, bool forward) {
+                    auto applyBags = [meshes, state](SceneStore& targetScene, const std::vector<OwnerBag>& items, bool forward) {
                         bool cadDirty = false;
                         for (const auto& b : items) {
                             const EntityId eid = targetScene.findByGuid(b.guid);
@@ -1300,6 +1323,24 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                                             (*meshes)[targetMi].setPolygonCreaseAngle(targetAng);
                                         }
                                     }
+                                } else {
+                                    const auto& vec = forward ? b.afterMeshCrease : b.beforeMeshCrease;
+                                    for (size_t ci = 0u; ci < vec.size(); ++ci) {
+                                        const auto& [mg, pairVal] = vec[ci];
+                                        const u32 targetMi = pairVal.first;
+                                        const f64 targetAng = pairVal.second;
+                                        HostMeshMeta meta{};
+                                        if (!targetScene.resolveMeshMeta(targetMi, meta)) continue;
+                                        if (meta.creaseAngleDeg != targetAng) {
+                                            meta.creaseAngleDeg = targetAng;
+                                            targetScene.setHostMeshMeta(targetMi, meta);
+                                            if (state && state->effects) {
+                                                state->effects->emitPostEffect(HostEffectKind::MeshSetCreaseAngle, reply::record({
+                                                    {"id", mg.toHex()}, {"meshIndex", targetMi}, {"creaseAngleDeg", targetAng}
+                                                }));
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1327,7 +1368,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     applyBags(scene, *items, true);
                 }
                 if (!entry.ops.empty()) scene.commitHistory(std::move(entry));
-                if (meshes && touchedMeshCrease && observeFieldRevisions() == state->fieldObservedRevisions) {
+                if (touchedMeshCrease && observeFieldRevisions() == state->fieldObservedRevisions) {
                     state->fieldObservedReplayRev = scene.historyReplayRevision();
                     ++state->fieldCasGeneration;
                 }
@@ -1543,7 +1584,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
           {"id", ArgType::String, false}, {"payload", ArgType::String, false},
           {"kind", ArgType::String, false}, {"format", ArgType::String, false},
           {"entity", ArgType::EntityId, false}, {"expectedRevision", ArgType::Int, false}}},
-        [&scene, state, syncCollab, resolveAuthorOwnerStrict, serializeAuthorEnvelope,
+        [&scene, meshes, state, syncCollab, resolveAuthorOwnerStrict, serializeAuthorEnvelope,
          commitAuthorEnvelope](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const AuthorEnvelope emptyEnvelope{};
@@ -1587,13 +1628,21 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     const char* code = author::statusErrorCode(plan.status);
                     return {false, plan.error, {}, code ? code : "INVALID_ARGUMENT"};
                 }
-                if (!plan.changed) return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
+                const std::string ownerTok = isScene ? "scene" : guid.toHex();
+                if (!plan.changed) return serializeAuthorEnvelope(ownerTok, guid);
                 AuthorEnvelope afterEnv = author::authorEnvelopeFromValue(plan.nextEnvelope);
                 std::string validationError;
                 if (const auto status = author::preflightAuthorLedger(scene.authorData(), guid, &afterEnv, {}, validationError);
                     status != author::AuthorStatus::Ok) return {false, validationError, {}, author::statusErrorCode(status)};
+                if (!meshes && state->effects) {
+                    auto fxRes = suspendForHostEffect(*state, HostEffectKind::PluginRuntimeOp,
+                        reply::record({{"op", "authorCommit"}, {"owner", ownerTok}, {"data", plan.nextEnvelope}}));
+                    if (!fxRes.ok) return fxRes;
+                    scene.publishAuthorChange(nullptr, guid, std::move(afterEnv));
+                    return serializeAuthorEnvelope(ownerTok, guid);
+                }
                 commitAuthorEnvelope(guid, std::move(afterEnv));
-                return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
+                return serializeAuthorEnvelope(ownerTok, guid);
             }
 
             // Legacy single-record replace path (command_bus.cpp compatibility)
@@ -1659,10 +1708,14 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         const auto* rt = state->viewport.programs.get();
         return (rt && rt->isAvailable && rt->isAvailable()) ? rt : nullptr;
     };
+    auto suspendProgram = [&scene, state](std::string_view op, const CommandArgs& args) -> CommandResult {
+        return suspendForHostEffect(*state, HostEffectKind::ProgramRuntimeOp,
+            reply::record({{"op", op}, {"args", commandArgsToFrameValue(scene, args)}}));
+    };
 
     bus.registerCommand(
         {"programs.describe", "Describe Scene Control execution and native host capabilities without running source", {}},
-        [hostPrograms](const CommandArgs&) -> CommandResult {
+        [hostPrograms, state, suspendProgram](const CommandArgs& args) -> CommandResult {
             if (const auto* rt = hostPrograms()) {
                 const bool inlineMode = rt->isPlayerInline && rt->isPlayerInline();
                 const bool winVis = rt->isWindowVisible && rt->isWindowVisible();
@@ -1690,6 +1743,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     {"lifecycle", reply::record({{"hooks", "ctx.lifecycle.{onHistory, onBeforeSave, onFrame}(fn) or activate return hooks"}})},
                     {"sourceExecution", true}});
             }
+            if (state->effects) return suspendProgram("describe", args);
             return CommandResult::fields({{"format", "frame.scene-control"}, {"version", 1},
                 {"declarative", reply::record({{"available", true}, {"widgets", reply::list(std::array{"slider", "toggle", "button"})}})},
                 {"managed", reply::record({{"available", false}, {"reason", "No JavaScript/Worker runtime is attached"}})},
@@ -1708,17 +1762,18 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
 
     bus.registerCommand(
         {"programs.panel", "Inspect, open, focus, close or configure Scene Control panel or surface", surfaceParams},
-        [hostPrograms](const CommandArgs& args) -> CommandResult {
+        [hostPrograms, state, suspendProgram](const CommandArgs& args) -> CommandResult {
             const auto* actP = CommandBus::getArg<std::string>(args, "action");
             const std::string act = (actP && !actP->empty()) ? *actP : "inspect";
             const auto* idP = CommandBus::getArg<std::string>(args, "id");
             std::string cmdErr;
             if (scene_control::validateControlCommand("panel", act, idP && !idP->empty(), cmdErr) !=
                 scene_control::ControlStatus::Ok) {
-                return {false, cmdErr};
+                return {false, cmdErr, {}, "INVALID_ARGUMENT"};
             }
             const auto* rt = hostPrograms();
             if (!rt) {
+                if (state->effects) return suspendProgram("panel", args);
                 if (act == "inspect")
                     return CommandResult::fields({{"available", false}, {"open", false}, {"panels", 0}, {"mode", "auto"},
                         {"fullscreen", false}, {"surfaces", reply::array()}, {"reason", "No Scene Control panel host is attached"}});
@@ -1751,12 +1806,20 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     surfaceParams.insert(surfaceParams.begin() + 2, {"enabled", ArgType::Bool, false});
     bus.registerCommand(
         {"programs.surfaces", "Manage unlimited Scene Control inline overlays and external windows", std::move(surfaceParams)},
-        [hostPrograms](const CommandArgs& args) -> CommandResult {
+        [hostPrograms, state, suspendProgram](const CommandArgs& args) -> CommandResult {
             const auto* actP = CommandBus::getArg<std::string>(args, "action");
             const std::string act = (actP && !actP->empty()) ? *actP : "list";
             const auto* idP = CommandBus::getArg<std::string>(args, "id");
             const auto* rt = hostPrograms();
             if (!rt) {
+                if (state->effects) {
+                    std::string cmdErr;
+                    if (scene_control::validateControlCommand("surfaces", act, idP && !idP->empty(), cmdErr) !=
+                        scene_control::ControlStatus::Ok) {
+                        return {false, cmdErr, {}, "INVALID_ARGUMENT"};
+                    }
+                    return suspendProgram("surfaces", args);
+                }
                 if (act == "list")
                     return CommandResult::fields({{"available", false}, {"fullscreen", false}, {"surfaces", reply::array()},
                         {"reason", "No Scene Control panel host is attached"}});
@@ -1798,10 +1861,11 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return rt->requestCommand("surfaces", args, 6000u);
         });
 
-    auto makeProgramHandler = [hostPrograms, hasAnyProgram](std::string_view op, u32 timeoutMs) {
-        return [hostPrograms, hasAnyProgram, op, timeoutMs](const CommandArgs& args) -> CommandResult {
+    auto makeProgramHandler = [hostPrograms, hasAnyProgram, state, suspendProgram](std::string_view op, u32 timeoutMs) {
+        return [hostPrograms, hasAnyProgram, state, suspendProgram, op, timeoutMs](const CommandArgs& args) -> CommandResult {
             const auto* rt = hostPrograms();
             if (!rt) {
+                if (state->effects) return suspendProgram(op, args);
                 if (op == "status") {
                     return CommandResult::fields({{"available", false}, {"runtime", "unavailable"},
                         {"instances", reply::array()}, {"contexts", reply::array()},

@@ -830,9 +830,17 @@ export async function wasmContractMatrix() {
     const core=await loadActualBrowserFrameWasmCore(),id='A2'.repeat(16);
     const source='\ud800\n  OBJECT:\t'+id+'\r\nObject: '+'\u0141'.repeat(32)+'\nobject: bad\n\udfff';
     const rows=core.documentation(2,source);
-    for(const [valid,owners,status] of [[0,2,'invalid'],[1,0,'missing'],[1,1,'present'],[1,2,'ambiguous'],[1,9000,'ambiguous'],[1,1,'present']])
-      assert.equal(core.docReferenceStatus(valid,owners),status);
-    assert.equal(api.exports.frame_wasm_doc_status_v1(2,0),0);
+    assert.equal(api.exports.frame_wasm_doc_status_v1,undefined);
+    assert.equal(api.exports.frame_wasm_place_spline_v1,undefined);
+    assert.equal(api.exports.frame_wasm_author_plan_replace_v1,undefined);
+    const dh=core.editorSessionCreate();
+    try{
+      core.editorSessionHost(dh,2,{text:source},H.values);
+      core.editorSessionHost(dh,1,{owners:[{hash:id,parentHash:''}]},H.values);
+      const ins=core.editorSessionDispatch(dh,'docs.inspect',{},H.values);
+      assert.equal(ins.ok,true);
+      assert.deepEqual(ins.data.references.map(r=>r.status),['present','invalid','invalid']);
+    }finally{core.editorSessionDestroy(dh);}
     assert.deepEqual([...rows].filter((_,i)=>i%4===3),[1,0,0]);
     assert.equal(source.slice(rows[1],rows[2]),id);
     assert.deepEqual([...core.documentation(1,source,'\udfff')],[0,source.length-1]);
@@ -2059,7 +2067,8 @@ export async function wasmContractMatrix() {
         assert.equal(observed,expected);
       }
   });
-  await check('Portable authorData WASM contract validates, transforms and plans CAS', () => {
+  await check('Portable authorData WASM contract validates, transforms and plans CAS', async () => {
+    const core = await loadActualBrowserFrameWasmCore();
     const fvEnc = v => H.values.encode(v);
     const fvDec = b => H.values.decode(b);
     const a = 'a'.repeat(32), b = 'b'.repeat(32), r1 = '1'.repeat(32), r2 = '2'.repeat(32), r3 = '3'.repeat(32), r4 = '4'.repeat(32);
@@ -2095,25 +2104,31 @@ export async function wasmContractMatrix() {
     })));
     assert.equal(closed.ok, true);
     assert.deepEqual(closed.value.records.map(r => r.id).sort(), [r1, r2]);
-    const noopPlan = fvDec(invoke('authorPlanReplace', fvEnc({
-      previous:env, allocated:[r1, r2], currentEpoch:'ep1', expectedEpoch:'ep1', expectedRevision:1, records:[rec1, rec2],
-    })));
-    assert.equal(noopPlan.status, 0);
-    assert.equal(noopPlan.changed, false);
-    const addPlan = fvDec(invoke('authorPlanReplace', fvEnc({
-      previous:env, allocated:[r1, r2], currentEpoch:'ep1', expectedEpoch:'ep1', expectedRevision:1, records:[rec1, rec2, {...rec2, id:r3}],
-    })));
-    assert.equal(addPlan.status, 0);
-    assert.equal(addPlan.changed, true);
-    assert.equal(addPlan.next.revision, 2);
-    const conflictEp = fvDec(invoke('authorPlanReplace', fvEnc({
-      previous:env, allocated:[r1, r2], currentEpoch:'ep2', expectedEpoch:'ep1', expectedRevision:1, records:[],
-    })));
-    assert.equal(conflictEp.code, 'CONFLICT');
-    const retiredRe = fvDec(invoke('authorPlanReplace', fvEnc({
-      previous:{version:1, revision:2, records:[], retired:[r3]}, allocated:[r3], currentEpoch:'ep1', expectedEpoch:'ep1', expectedRevision:2, records:[{...rec2, id:r3}],
-    })));
-    assert.equal(retiredRe.code, 'CONFLICT');
+    // U14b: frame_wasm_author_plan_replace_v1 retired; verify live WasmDocumentSession authorData.replace.
+    assert.equal(api.exports.frame_wasm_author_plan_replace_v1, undefined);
+    const ah = core.editorSessionCreate();
+    try {
+      core.editorSessionHost(ah, 0, {document:{id:'doc1', epoch:'ep1', revision:1, ready:true}, nowMs:1}, H.values);
+      core.editorSessionHost(ah, 3, {present:[], absent:[], ambiguous:[], envelopes:[['scene', env]], allocations:[['scene', [r1, r2]]]}, H.values);
+      const noopPlan = core.editorSessionDispatch(ah, 'authorData.replace', {owner:'scene', expected:{epoch:'ep1', revision:1}, records:[rec1, rec2]}, H.values);
+      assert.equal(noopPlan.ok, true);
+      assert.equal(noopPlan.data.data.revision, 1);
+      const addPlan = core.editorSessionDispatch(ah, 'authorData.replace', {owner:'scene', expected:{epoch:'ep1', revision:1}, records:[rec1, rec2, {...rec2, id:r3}]}, H.values);
+      assert.equal(addPlan.ok, true);
+      assert.equal(addPlan.data.data.revision, 2);
+      const conflictEp = core.editorSessionDispatch(ah, 'authorData.replace', {owner:'scene', expected:{epoch:'ep0', revision:2}, records:[]}, H.values);
+      assert.equal(conflictEp.ok, false);
+      assert.equal(conflictEp.code, 'CONFLICT');
+      core.editorSessionHost(ah, 3, {present:[], absent:[], ambiguous:[], envelopes:[['scene', {version:1, revision:2, records:[], retired:[r3]}]], allocations:[['scene', [r3]]]}, H.values);
+      const retiredRe = core.editorSessionDispatch(ah, 'authorData.replace', {owner:'scene', expected:{epoch:'ep1', revision:2}, records:[{...rec2, id:r3}]}, H.values);
+      assert.equal(retiredRe.ok, false);
+      assert.equal(retiredRe.code, 'CONFLICT');
+      // G5-04: authorData.replace strictly rejects invalid expected.revision without silent coercion.
+      for (const badRev of [-1, Number.NaN, 1.5, 'bad', null, false]) {
+        const r = core.editorSessionDispatch(ah, 'authorData.replace', {owner:'scene', expected:{epoch:'ep1', revision:badRev}, records:[]}, H.values);
+        assert.equal(r.ok, false, 'Expected rejection for expectedRevision=' + String(badRev));
+      }
+    } finally { core.editorSessionDestroy(ah); }
     // G5-03 rejects NaN and prototype keys and keeps deep opaque values.
     const badOpaqueNan = {id:r1, revision:0, name:'Nan', kind:'opaque', refs:[], payload:{format:'test.fmt', version:1, data:Number.NaN}};
     assert.notEqual(invoke('authorValidate', 2, fvEnc(badOpaqueNan)), '');
@@ -2122,13 +2137,6 @@ export async function wasmContractMatrix() {
     assert.notEqual(invoke('authorValidate', 2, fvEnc(badProto)), '');
     let deep = 0; for (let i = 0; i < 26; i++) deep = {a: deep};
     assert.equal(invoke('authorValidate', 2, fvEnc({id:r1, revision:0, name:'Deep', kind:'opaque', refs:[], payload:{format:'test.fmt', version:1, data:deep}})), '');
-    // G5-04: authorPlanReplace strictly rejects invalid expectedRevision without silent coercion.
-    for (const badRev of [-1, Number.NaN, 1.5, 'bad', null, false]) {
-      const r = fvDec(invoke('authorPlanReplace', fvEnc({
-        previous:env, allocated:[r1, r2], currentEpoch:'ep1', expectedEpoch:'ep1', expectedRevision:badRev, records:[rec1, rec2],
-      })));
-      assert.notEqual(r.status, 0, 'Expected rejection for expectedRevision=' + String(badRev));
-    }
   });
 
   await check('U4g portable transform math, coordPose, delta, liveBatch, autoPivot and FTB\\x01 history WASM ABI', async () => {
@@ -2193,20 +2201,42 @@ export async function wasmContractMatrix() {
     const shift = new Float64Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 5,0,0,1]);
     assert.equal(core.applyObjectDelta(shift, [r0, { ...r1, isRoot: true }], {}).status, 2);
 
-    // 6. planLiveBatch order-independence + scale-only preserves tiny angle without Euler loss.
+    // 6. transform.setLiveBatch via live WasmDocumentSession (frame_wasm_plan_live_batch_v1 retired in U14b):
+    //    order-independence + scale-only preserves tiny angle without Euler loss.
+    assert.equal(api.exports.frame_wasm_plan_live_batch_v1, undefined);
     const tinyAngle = core.fromEulerXYZ([0, 0, 5e-13]);
-    const lbNodes = () => [
-      { txParent: 0xffffffff, local: id16, world: id16 },
-      { txParent: 0, local: tinyAngle, world: tinyAngle }
-    ];
-    const itP = { nodeIndex: 0, position: [100, 0, 0] };
-    const itC = { nodeIndex: 1, scale: [2, 1, 1] };
-    const resA = core.planLiveBatch(lbNodes(), [itP, itC], true);
-    const resB = core.planLiveBatch(lbNodes(), [itC, itP], true);
-    assert.equal(resA.status, 0);
-    assert.equal(resB.status, 0);
-    assert.deepEqual([...resA.updated[1].local], [...resB.updated[1].local]);
-    assert.ok(Math.abs(resA.updated[1].local[1] - 1e-12) < 1e-18);
+    const tiny12 = [tinyAngle[0],tinyAngle[1],tinyAngle[2], tinyAngle[4],tinyAngle[5],tinyAngle[6],
+                    tinyAngle[8],tinyAngle[9],tinyAngle[10], tinyAngle[12],tinyAngle[13],tinyAngle[14]];
+    const id12Lb = [1,0,0, 0,1,0, 0,0,1, 0,0,0];
+    const runLiveBatchViaSession = (orderItems) => {
+      const sh = core.editorSessionCreate();
+      try {
+        const gp = '01010101010101010101010101010101', gc = '02020202020202020202020202020202';
+        const sync = core.editorSessionHost(sh, 10, {
+          sectionMask: 4, flags: 0, deletedGuids: [],
+          entities: [
+            { guid: gp, parentGuid: '', kind: 0, siblingOrder: 0, flags: 33, folded: false, hasExplicitPivot: false, meshIndex: 0xffffffff, materialId: 0xffffffff, sphere: [0,0,0,1], local: id12Lb, pivot: id12Lb, name: 'P' },
+            { guid: gc, parentGuid: gp, kind: 0, siblingOrder: 1, flags: 33, folded: false, hasExplicitPivot: false, meshIndex: 0xffffffff, materialId: 0xffffffff, sphere: [0,0,0,1], local: tiny12, pivot: id12Lb, name: 'C' }
+          ]
+        }, H.values);
+        assert.equal(sync.ok, true);
+        const execRes = core.editorSessionExec(sh, 0, {
+          name: 'transform.setLiveBatch',
+          args: { coordinates: 'world', items: orderItems(gp, gc) }
+        }, H.values);
+        assert.equal(execRes.status, 0);
+        assert.equal(execRes.ok, true);
+        const proj = core.editorSessionHost(sh, 9, { domainMask: 0, flags: 1, slots: [] }, H.values);
+        assert.equal(proj.ok, true);
+        const cRow = proj.slots.find(s => s.guid === gc);
+        assert.ok(cRow);
+        return Array.from(cRow.local);
+      } finally { core.editorSessionDestroy(sh); }
+    };
+    const lbA = runLiveBatchViaSession((gp, gc) => [{ id: gp, position: [100, 0, 0] }, { id: gc, scale: [2, 1, 1] }]);
+    const lbB = runLiveBatchViaSession((gp, gc) => [{ id: gc, scale: [2, 1, 1] }, { id: gp, position: [100, 0, 0] }]);
+    assert.deepEqual(lbA, lbB);
+    assert.ok(Math.abs(lbA[1] - 1e-12) < 1e-18);
 
     // 7. autoPivot at 2^54 mm and 1e200 mm.
     const ap = core.autoPivot({

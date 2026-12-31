@@ -213,22 +213,23 @@ std::vector<SceneStore::EntityMaterialChip> SceneStore::collectEntityMaterialChi
             : (canonicalMeshesMut_ ? std::span<const CanonicalMesh>(*canonicalMeshesMut_)
                                    : std::span<const CanonicalMesh>{});
     const u32 mIdx = meshIndices_[slot];
-    if (mIdx < meshSpan.size()) {
-        for (u32 pm : meshSpan[mIdx].materialPalette) {
-            if (pm >= matSz) continue;
-            const bool dup = std::any_of(out.begin(), out.end(), [&](const EntityMaterialChip& c) {
-                return c.materialId == pm;
-            });
-            if (!dup) {
-                EntityMaterialChip chip{};
-                chip.materialId        = pm;
-                chip.tagIndex          = kInvalidU32;
-                chip.tagUid            = materials_[pm].uid;
-                chip.isUnmasked        = false;
-                chip.representsBaseMat = false;
-                chip.isPaletteFallback = true;
-                out.push_back(chip);
-            }
+    const std::span<const u32> palette = (mIdx < meshSpan.size())
+        ? std::span<const u32>(meshSpan[mIdx].materialPalette)
+        : meshMaterialPalette(mIdx);
+    for (u32 pm : palette) {
+        if (pm >= matSz) continue;
+        const bool dup = std::any_of(out.begin(), out.end(), [&](const EntityMaterialChip& c) {
+            return c.materialId == pm;
+        });
+        if (!dup) {
+            EntityMaterialChip chip{};
+            chip.materialId        = pm;
+            chip.tagIndex          = kInvalidU32;
+            chip.tagUid            = materials_[pm].uid;
+            chip.isUnmasked        = false;
+            chip.representsBaseMat = false;
+            chip.isPaletteFallback = true;
+            out.push_back(chip);
         }
     }
     return out;
@@ -567,6 +568,13 @@ bool SceneStore::assignMaskedMaterialWithUndo(EntityId id, MaterialFaceTag newTa
         if (kinds_[slot] == EntityKind::SplinePatch &&
             !capturePatchMask(newTag, mesh, PatchCellIndex(patchCellKeysForEntity(id))))
             newTag.maskTriangleCount = static_cast<u32>(triangles);
+    } else if (!meshes && !newTag.faceIndices.empty()) {
+        HostMeshMeta meta{};
+        if (!resolveMeshMeta(origMi, meta)) return false;
+        const size_t triangles = meta.triCount;
+        if (std::ranges::any_of(newTag.faceIndices, [triangles](u32 f) { return f >= triangles; })) return false;
+        newTag.authoredFaceMaskBytes = static_cast<u32>((triangles + 7) / 8);
+        if (kinds_[slot] == EntityKind::SplinePatch) newTag.maskTriangleCount = static_cast<u32>(triangles);
     }
     std::vector<MaterialFaceTag> afterTags;
     if (const auto* old = materialTags(id)) afterTags = *old;
@@ -1206,7 +1214,9 @@ std::vector<MaterialDiagnosticWarning> SceneStore::validateMaterials(const std::
         if (tags) {
             const u32 mi = meshIndices_[i];
             const CanonicalMesh* cm = (meshes && mi < meshes->size()) ? &(*meshes)[mi] : nullptr;
-            const size_t triCount = cm ? (cm->indices.size() / 3u) : 0u;
+            HostMeshMeta hMeta{};
+            const bool hasMesh = (cm != nullptr) || (!meshes && resolveMeshMeta(mi, hMeta));
+            const size_t triCount = cm ? (cm->indices.size() / 3u) : (hasMesh ? hMeta.triCount : 0u);
             o.tagUids.resize(tags->size());
             o.tagSurfViews.resize(tags->size());
             o.tagKeyViews.resize(tags->size());
@@ -1219,7 +1229,7 @@ std::vector<MaterialDiagnosticWarning> SceneStore::validateMaterials(const std::
                 o.tagKeyViews[ti].reserve(t.cellKeys.size());
                 for (const auto& k : t.cellKeys) o.tagKeyViews[ti].emplace_back(k);
                 bool anyOob = false;
-                if (!t.hasCells() && !t.faceIndices.empty() && cm != nullptr) {
+                if (!t.hasCells() && !t.faceIndices.empty() && hasMesh) {
                     for (u32 fi : t.faceIndices) if (fi >= triCount) { anyOob = true; break; }
                 }
                 editor::material::DiagnosticTagInput dt{};
@@ -1244,11 +1254,13 @@ std::vector<MaterialDiagnosticWarning> SceneStore::validateMaterials(const std::
         const u32 sl = slots[k];
         const u32 mi = meshIndices_[sl];
         const CanonicalMesh* cm = (meshes && mi < meshes->size()) ? &(*meshes)[mi] : nullptr;
+        HostMeshMeta hMeta{};
+        const bool hasMesh = (cm != nullptr) || (!meshes && resolveMeshMeta(mi, hMeta));
         editor::material::DiagnosticObjectInput inp{};
         inp.entityHash    = storage[k].hash;
         inp.entityName    = names_[sl];
-        inp.hasMesh       = (cm != nullptr);
-        inp.triangleCount = cm ? static_cast<u32>(cm->indices.size() / 3u) : 0u;
+        inp.hasMesh       = hasMesh;
+        inp.triangleCount = cm ? static_cast<u32>(cm->indices.size() / 3u) : (hasMesh ? hMeta.triCount : 0u);
         inp.cellIndex     = storage[k].index ? &*storage[k].index : nullptr;
         inp.surfaces      = storage[k].surfSpecs;
         inp.tags          = storage[k].tagSpecs;
@@ -1814,9 +1826,7 @@ bool SceneStore::applyStockCarColorPreset(EntityId id, const std::string& preset
         }
     }
     const u32 slot = handles_.toDense(id);
-    if (canonicalMeshesMut_ && meshIndices_[slot] < canonicalMeshesMut_->size()) {
-        for (u32 mid : (*canonicalMeshesMut_)[meshIndices_[slot]].materialPalette) considerMat(mid);
-    }
+    for (u32 mid : meshMaterialPalette(meshIndices_[slot])) considerMat(mid);
     for (EntityId eid : subtreeOf(id)) {
         considerMat(effectiveMaterialId(eid));
         if (const auto* subTags = materialTags(eid)) {
@@ -1875,10 +1885,8 @@ bool SceneStore::applyStockCarColorPreset(EntityId id, const std::string& preset
                     if (tg.materialId == mid) return true;
                 }
             }
-            if (canonicalMeshesMut_ && meshIndices_[j] < canonicalMeshesMut_->size()) {
-                for (u32 pm : (*canonicalMeshesMut_)[meshIndices_[j]].materialPalette) {
-                    if (pm == mid) return true;
-                }
+            for (u32 pm : meshMaterialPalette(meshIndices_[j])) {
+                if (pm == mid) return true;
             }
             if (mUid.isValid()) {
                 if (auto sIt = stockAssetParams_.find(ej.raw); sIt != stockAssetParams_.end()) {
@@ -2063,6 +2071,33 @@ bool SceneStore::applyStockCarColorPreset(EntityId id, const std::string& preset
                         }
                     }
                 }
+            } else {
+                const u32 mi = meshIndices_[esl];
+                const auto palSpan = meshMaterialPalette(mi);
+                bool hitsPal = false;
+                for (u32 pm : palSpan) {
+                    if (cowRemap.contains(pm)) { hitsPal = true; break; }
+                }
+                if (hitsPal) {
+                    std::vector<u32> beforePal(palSpan.begin(), palSpan.end());
+                    std::vector<u32> afterPal = beforePal;
+                    for (u32& pm : afterPal) {
+                        if (auto rm = cowRemap.find(pm); rm != cowRemap.end()) pm = rm->second;
+                    }
+                    const bool miShared = isMeshSlotShared(eid, mi, false);
+                    u32 targetMi = mi;
+                    if (miShared) {
+                        HostMeshMeta meta{};
+                        if (resolveMeshMeta(mi, meta)) {
+                            const Vec3d orig = meshLocalOrigin(mi);
+                            targetMi = allocHostMeshSlot(meta, afterPal, meta.hasLocalOrigin() ? &orig : nullptr);
+                            assignMeshIndexSlot(esl, targetMi);
+                        }
+                    } else {
+                        setHostMeshPalette(targetMi, afterPal);
+                    }
+                    meshSnaps.push_back({eg, mi, targetMi, std::move(beforePal), std::move(afterPal)});
+                }
             }
         }
     }
@@ -2116,6 +2151,8 @@ bool SceneStore::applyStockCarColorPreset(EntityId id, const std::string& preset
                         if (self.canonicalMeshesMut_ && ms.beforeMi == ms.afterMi &&
                             ms.beforeMi < self.canonicalMeshesMut_->size()) {
                             (*self.canonicalMeshesMut_)[ms.beforeMi].materialPalette = ms.beforePalette;
+                        } else if (!self.canonicalMeshesMut_ && ms.beforeMi == ms.afterMi) {
+                            self.setHostMeshPalette(ms.beforeMi, ms.beforePalette);
                         }
                     }
                 }
@@ -2155,6 +2192,8 @@ bool SceneStore::applyStockCarColorPreset(EntityId id, const std::string& preset
                         self.assignMeshIndexSlot(self.handles_.toDense(eid), ms.afterMi);
                         if (self.canonicalMeshesMut_ && ms.afterMi < self.canonicalMeshesMut_->size()) {
                             (*self.canonicalMeshesMut_)[ms.afterMi].materialPalette = ms.afterPalette;
+                        } else if (!self.canonicalMeshesMut_) {
+                            self.setHostMeshPalette(ms.afterMi, ms.afterPalette);
                         }
                     }
                 }

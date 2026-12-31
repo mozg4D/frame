@@ -193,7 +193,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_viewport_sel_policy_v1
     _frame_wasm_instance_source_v1
     _frame_wasm_doc_v1
-    _frame_wasm_doc_status_v1
     _frame_wasm_instance_local_v1
     _frame_wasm_inspect_groups_v1
     _frame_wasm_measure_points_v1
@@ -204,7 +203,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_plan_creation_placement_v1
     _frame_wasm_validate_create_inputs_v1
     _frame_wasm_pixel_plan_v1
-    _frame_wasm_place_spline_v1
     _frame_wasm_inverse_affine_v1
     _frame_wasm_rigid_frame_v1
     _frame_wasm_euler_xyz_v1
@@ -214,7 +212,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_coord_pose_v1
     _frame_wasm_transform_delta_v1
     _frame_wasm_apply_object_delta_v1
-    _frame_wasm_plan_live_batch_v1
     _frame_wasm_auto_pivot_v1
     _frame_wasm_position_v1
     _frame_wasm_replay_position_v1
@@ -229,7 +226,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_author_reference_status_v1
     _frame_wasm_author_validate_v1
     _frame_wasm_author_transform_v1
-    _frame_wasm_author_plan_replace_v1
     _frame_wasm_change_parent_v1
     _frame_wasm_write_parents_v1
     _frame_wasm_write_owner_links_v1
@@ -504,6 +500,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_plan_view_set_v1
     _frame_wasm_render_settings_v1
     _frame_wasm_diagnostics_view_v1
+    _frame_wasm_doc_session_default_v1
     _frame_wasm_doc_session_create_v1
     _frame_wasm_doc_session_destroy_v1
     _frame_wasm_doc_session_reset_v1
@@ -511,6 +508,9 @@ set(CORE_IO_EXPORTS
     _frame_wasm_doc_session_host_v1
     _frame_wasm_doc_session_history_v1
     _frame_wasm_doc_session_batch_v1
+    _frame_wasm_doc_session_exec_v1
+    _frame_wasm_doc_session_mesh_meta_v1
+    _frame_wasm_doc_session_views_v1
     _frame_wasm_marquee_clip_6p_v1
     _frame_wasm_bounds_flash_clip_v1
     _frame_wasm_native_helper_v1

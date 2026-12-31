@@ -3880,6 +3880,11 @@ export async function loadFrameWasm(wasmSource) {
         diagnosticsView(kind, opts = {}) {
             return morphHelpers.diagnosticsView(ex, allocBytes, takeBytesHandle, kind, opts);
         },
+        editorSession() {
+            const h = ex.frame_wasm_doc_session_default_v1() >>> 0;
+            if (!h) throw new Error(lastError() || 'Failed to acquire default WASM document session');
+            return h;
+        },
         editorSessionCreate() {
             const h = ex.frame_wasm_doc_session_create_v1() >>> 0;
             if (!h) throw new Error(lastError() || 'Failed to create WASM document session');
@@ -3893,6 +3898,15 @@ export async function loadFrameWasm(wasmSource) {
                 throw new Error(lastError() || 'Invalid WASM document session');
             }
             return true;
+        },
+        editorSessionExec(handle, op, opts = {}, valuesCodec = null) {
+            return morphHelpers.editorSessionExec(ex, allocBytes, takeBytesHandle, handle, op, opts, valuesCodec);
+        },
+        editorSessionMeshMeta(handle, op, entries = []) {
+            return morphHelpers.editorSessionMeshMeta(ex, allocBytes, takeBytesHandle, handle, op, entries);
+        },
+        editorSessionViews(handle) {
+            return morphHelpers.editorSessionViews(ex, mem, handle);
         },
         editorSessionDispatch(handle, cmdName, args, valuesCodec) {
             const cmdBytes = textEncoder.encode(String(cmdName || ''));
@@ -4277,15 +4291,6 @@ export async function loadFrameWasm(wasmSource) {
             if (u8.byteLength) new Uint8Array(mem.buffer, paTextPtr, u8.byteLength).set(u8);
             const h = ex.frame_wasm_author_transform_v1(mode >>> 0, u8.byteLength ? paTextPtr : 0, u8.byteLength >>> 0) >>> 0;
             if (!h) throw new Error(lastError() || 'authorTransform failed');
-            return takeBytesHandle(h);
-        },
-
-        authorPlanReplace(bytes) {
-            const u8 = ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes);
-            ensurePureAnimScratch(u8.byteLength + 16, 0, 0);
-            if (u8.byteLength) new Uint8Array(mem.buffer, paTextPtr, u8.byteLength).set(u8);
-            const h = ex.frame_wasm_author_plan_replace_v1(u8.byteLength ? paTextPtr : 0, u8.byteLength >>> 0) >>> 0;
-            if (!h) throw new Error(lastError() || 'authorPlanReplace failed');
             return takeBytesHandle(h);
         },
     };
@@ -6876,6 +6881,7 @@ export async function loadFrameWasm(wasmSource) {
                 u32() { const v = d.getUint32(o, true); o += 4; return v; },
                 u64() { const lo = d.getUint32(o, true), hi = d.getUint32(o + 4, true); o += 8; return hi * 4294967296 + lo; },
                 pad8() { o = (o + 7) & ~7; },
+                rem() { return bytes.byteLength - o; },
                 sub(n) { const s = bytes.subarray(o, o + n); o += n; return s; },
                 i32() { const v = d.getInt32(o, true); o += 4; return v; },
                 f64() { const v = d.getFloat64(o, true); o += 8; return v; },
@@ -8119,6 +8125,86 @@ export async function loadFrameWasm(wasmSource) {
                     w.u8((opts.phase ?? 0) & 3); w.str(opts.name ?? ''); w.str(opts.sessionId ?? '');
                     w.str(opts.requestId ?? ''); w.str(opts.errorCode ?? ''); w.u32(targets.length);
                     for (const t of targets) wUtf8(t);
+                } else if (op === 8) {
+                    const hasRep = opts.report != null ? 1 : 0;
+                    const fv = hasRep && valuesCodec ? valuesCodec.encode(opts.report) : new Uint8Array(0);
+                    w.u8(hasRep); w.u32(fv.byteLength); w.raw(fv);
+                } else if (op === 9) {
+                    const slots = opts.slots || [];
+                    w.u32((opts.domainMask ?? 0xffffffff) >>> 0); w.u32((opts.flags ?? 0) >>> 0); w.u32(slots.length >>> 0);
+                    for (let i = 0; i < slots.length; i++) w.u32(slots[i] >>> 0);
+                } else if (op === 10) {
+                    const wGuid = hex => {
+                        const b = new Uint8Array(16);
+                        if (typeof hex === 'string' && hex.length === 32) {
+                            for (let i = 0; i < 16; i++) {
+                                const v = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+                                if (!Number.isFinite(v)) { b.fill(0); break; }
+                                b[i] = v;
+                            }
+                        }
+                        w.raw(b);
+                    };
+                    const sm = (opts.sectionMask ?? 0) >>> 0, fl = (opts.flags ?? 0) >>> 0;
+                    w.u32(sm); w.u32(fl);
+                    if (sm & 1) {
+                        const v = opts.view || {};
+                        w.u8((v.activeViewIndex ?? 0) & 3); w.u8(v.activeViewSingle === false ? 0 : 1); w.u8((v.savedShadingMode ?? 2) & 0xff);
+                        const vs = v.savedViewShadings || [2, 4, 4, 4];
+                        for (let i = 0; i < 4; i++) w.u8((vs[i] ?? (i ? 4 : 2)) & 0xff);
+                        w.u32(Math.max(1, (v.width ?? 1440) >>> 0)); w.u32(Math.max(1, (v.height ?? 860) >>> 0));
+                        const vfl = (v.pivotEdit ? 1 : 0) | (v.snapEnabled ? 2 : 0) | (v.quantizeEnabled ? 4 : 0) | (v.uvProjection ? 8 : 0) | (v.curvesVisible ? 16 : 0) | (v.uvWindowOpen ? 32 : 0);
+                        w.u8(vfl); w.u8(v.coordSpace === 'object' ? 1 : 0); w.u8(v.curvesMode === '3d' ? 2 : (v.curvesMode === '2d' ? 1 : 0));
+                        const ax = v.curvesAxes || []; w.u32(ax.length >>> 0); for (let i = 0; i < ax.length; i++) w.u32(ax[i] >>> 0);
+                        const cam = v.camera || []; w.u32(cam.length >>> 0); for (let i = 0; i < cam.length; i++) w.f64(+cam[i] || 0);
+                        if (fl & 4) {
+                            const det = v.detachedViews || []; w.u32(det.length >>> 0);
+                            for (const dv of det) { w.u32((dv.index ?? 4) >>> 0); w.u8((dv.kind ?? 0) & 3); }
+                        }
+                    }
+                    if (sm & 128) {
+                        const s = opts.settings || {};
+                        w.u8((s.displayUnit ?? 0) & 0xff); w.u8((s.rescaleUnit ?? 0) & 0xff);
+                        const o = s.gpuOrigin || [0, 0, 0]; w.f64(+o[0] || 0); w.f64(+o[1] || 0); w.f64(+o[2] || 0);
+                    }
+                    if (sm & 16) {
+                        const ms = opts.materials || []; w.u32(ms.length >>> 0);
+                        for (const m of ms) {
+                            wGuid(m.uid); w.str(m.name ?? 'Material'); w.u8(m.isRuntimeExternal ? 2 : 0);
+                            const sc = [m.h ?? 0, m.s ?? 0, m.l ?? 50, m.emm ?? 0, m.rough ?? 50, m.metal ?? 0, m.opac ?? 0, m.bump ?? 0,
+                                m.alphaCutoff ?? 50, m.aoStrength ?? 100, m.heightBump ?? 0, m.normalY ?? 1, m.ior ?? 1.5, m.sss ?? 0, m.sssRadius ?? 1];
+                            for (let i = 0; i < 15; i++) w.f64(+sc[i] || 0);
+                            const iv = [m.opacityChannel ?? 4, m.roughChannel ?? 0, m.metalChannel ?? 0, m.aoChannel ?? 0, m.alphaMode ?? 0];
+                            for (let i = 0; i < 5; i++) w.u32(iv[i] >>> 0);
+                        }
+                    }
+                    if (sm & (4 | 8)) {
+                        const dels = opts.deletedGuids || []; w.u32(dels.length >>> 0); for (const g of dels) wGuid(g);
+                        const ups = opts.entities || []; w.u32(ups.length >>> 0);
+                        for (const e of ups) {
+                            wGuid(e.guid); wGuid(e.parentGuid); w.u8((e.kind ?? 0) & 0xff); w.i32((e.siblingOrder ?? -2147483648) | 0);
+                            w.u8((e.flags ?? 33) & 0xff); w.u8(e.folded ? 1 : 0); w.u8(e.hasExplicitPivot ? 1 : 0);
+                            w.u32(e.meshIndex == null ? 0xffffffff : (e.meshIndex >>> 0)); w.u32(e.materialId == null ? 0xffffffff : (e.materialId >>> 0));
+                            const sp = e.sphere || [0, 0, 0, 1]; for (let i = 0; i < 4; i++) w.f32(+sp[i] || 0);
+                            const loc = e.local || [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]; for (let i = 0; i < 12; i++) w.f64(+loc[i] || 0);
+                            const piv = e.pivot || [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]; for (let i = 0; i < 12; i++) w.f64(+piv[i] || 0);
+                            w.str(e.name ?? '');
+                        }
+                    }
+                    if (sm & 2) {
+                        const sel = opts.selection || {}, ids = sel.guids || [];
+                        w.u32(ids.length >>> 0); for (const g of ids) wGuid(g); wGuid(sel.primaryGuid);
+                        w.str(sel.mode || 'object'); w.str(sel.scope || 'objects');
+                        const comps = sel.components || []; w.u32(comps.length >>> 0); for (const c of comps) w.str(c);
+                        w.u8(sel.softEnabled ? 1 : 0); w.f64(Number.isFinite(sel.softRadius) ? +sel.softRadius : 100); w.str(sel.softFalloff || 'cosine');
+                        const solo = sel.soloRoots || []; w.u8(sel.soloActive ? 1 : 0); w.u32(solo.length >>> 0); for (const g of solo) wGuid(g);
+                    }
+                    if (sm & 32) {
+                        const tl = opts.animation || {};
+                        w.f64(+(tl.fps ?? 60)); w.f64(+(tl.startFrame ?? 0)); w.f64(+(tl.endFrame ?? 180)); w.f64(+(tl.currentFrame ?? 0));
+                        w.u8((tl.playing ? 1 : 0) | (tl.loop ? 2 : 0) | (tl.autoKey ? 4 : 0));
+                    }
+                    if (sm & 64) { w.str(String(opts.docText ?? '')); }
                 } else {
                     throw new Error('Unsupported editorSessionHost op: ' + op);
                 }
@@ -8127,6 +8213,7 @@ export async function loadFrameWasm(wasmSource) {
                 const ok = r.u8() !== 0, code = r.str(), message = r.str();
                 const out = { ok, code, message };
                 if (!ok) return out;
+                const rGuid = () => { const b = r.sub(16); let nz = 0, hex = ''; for (let i = 0; i < 16; i++) { nz |= b[i]; hex += b[i].toString(16).padStart(2, '0'); } return nz ? hex : ''; };
                 if (op === 2) {
                     const n = r.u32();
                     out.data = n ? valuesCodec.decode(r.sub(n)) : null;
@@ -8138,6 +8225,61 @@ export async function loadFrameWasm(wasmSource) {
                     out.retained = r.u8() !== 0;
                     const n = r.u32();
                     out.receipt = n ? valuesCodec.decode(r.sub(n)) : null;
+                } else if (op === 9) {
+                    r.expectTag('FDP1');
+                    const dm = r.u32(), entityCount = r.u32(), slotCount = r.u32(), slots = new Array(slotCount);
+                    for (let i = 0; i < slotCount; i++) {
+                        const slot = r.u32(), guid = rGuid(), local = new Float64Array(12); for (let j = 0; j < 12; j++) local[j] = r.f64();
+                        const localMetreAxes = r.u8(), pivot = new Float64Array(12); for (let j = 0; j < 12; j++) pivot[j] = r.f64();
+                        const hasExplicitPivot = r.u8() !== 0, folded = r.u8() !== 0, name = r.str();
+                        const error = r.u8() ? r.str() : null, hasDesc = r.u8() !== 0, dLen = hasDesc ? r.u32() : 0;
+                        const describe = hasDesc && dLen && valuesCodec ? valuesCodec.decode(r.sub(dLen)) : null;
+                        slots[i] = { slot, guid, local, localMetreAxes, pivot, hasExplicitPivot, folded, name, error, describe };
+                    }
+                    out.domainMask = dm; out.entityCount = entityCount; out.slots = slots;
+                    if (dm & 16) {
+                        const primaryGuid = rGuid(), mode = r.str(), scope = r.str(), cc = r.u32(), components = new Array(cc);
+                        for (let i = 0; i < cc; i++) components[i] = r.str();
+                        const softEnabled = r.u8() !== 0, softRadius = r.f64(), softFalloff = r.str(), soloActive = r.u8() !== 0, sc = r.u32(), soloRoots = new Array(sc);
+                        for (let i = 0; i < sc; i++) soloRoots[i] = rGuid();
+                        out.selection = { primaryGuid, mode, scope, components, softEnabled, softRadius, softFalloff, soloActive, soloRoots };
+                    }
+                    if (dm & 32) {
+                        const mc = r.u32(), materials = new Array(mc);
+                        for (let i = 0; i < mc; i++) {
+                            const uid = rGuid(), name = r.str(), mfl = r.u8(), sc = new Float64Array(15), iv = new Uint32Array(5), ma = new Uint32Array(8), mg = new Array(8);
+                            for (let j = 0; j < 15; j++) sc[j] = r.f64();
+                            for (let j = 0; j < 5; j++) iv[j] = r.u32();
+                            for (let j = 0; j < 8; j++) ma[j] = r.u32();
+                            for (let j = 0; j < 8; j++) mg[j] = rGuid();
+                            materials[i] = { uid, name, isDefault: (mfl & 1) !== 0, isRuntimeExternal: (mfl & 2) !== 0,
+                                h: sc[0], s: sc[1], l: sc[2], emm: sc[3], rough: sc[4], metal: sc[5], opac: sc[6], bump: sc[7],
+                                alphaCutoff: sc[8], aoStrength: sc[9], heightBump: sc[10], normalY: sc[11], ior: sc[12], sss: sc[13], sssRadius: sc[14],
+                                opacityChannel: iv[0], roughChannel: iv[1], metalChannel: iv[2], aoChannel: iv[3], alphaMode: iv[4], mapAssets: ma, mapGuids: mg };
+                        }
+                        out.materials = materials;
+                    }
+                    if (dm & 256) {
+                        const fps = r.f64(), startFrame = r.f64(), endFrame = r.f64(), currentFrame = r.f64(), tfl = r.u8();
+                        out.animation = { fps, startFrame, endFrame, currentFrame, playing: (tfl & 1) !== 0, loop: (tfl & 2) !== 0, autoKey: (tfl & 4) !== 0 };
+                    }
+                    if (dm & 512) {
+                        const version = r.str(), revision = r.u64(), hasText = r.u8() !== 0, text = hasText ? r.str() : undefined;
+                        out.docs = { version, revision, ...(hasText ? { text } : {}) };
+                    }
+                    if (dm & 16384) {
+                        const activeViewIndex = r.u8(), activeViewSingle = r.u8() !== 0, savedShadingMode = r.u8(), savedViewShadings = [r.u8(), r.u8(), r.u8(), r.u8()];
+                        const width = r.u32(), height = r.u32(), vfl = r.u8(), coordSpace = r.u8() === 1 ? 'object' : 'world';
+                        const cm = r.u8(), curvesMode = cm === 2 ? '3d' : (cm === 1 ? '2d' : 'time'), ac = r.u32(), curvesAxes = new Array(ac);
+                        for (let i = 0; i < ac; i++) curvesAxes[i] = r.u32();
+                        const cl = r.u32(), camera = new Array(cl); for (let i = 0; i < cl; i++) camera[i] = r.f64();
+                        const gpuOrigin = [r.f64(), r.f64(), r.f64()];
+                        out.view = { activeViewIndex, activeViewSingle, savedShadingMode, savedViewShadings, width, height,
+                            pivotEdit: (vfl & 1) !== 0, snapEnabled: (vfl & 2) !== 0, quantizeEnabled: (vfl & 4) !== 0, uvProjection: (vfl & 8) !== 0,
+                            curvesVisible: (vfl & 16) !== 0, uvWindowOpen: (vfl & 32) !== 0, coordSpace, curvesMode, curvesAxes, camera, gpuOrigin };
+                    }
+                } else if (op === 10) {
+                    out.entityCount = r.u32(); out.structureRevision = r.u64(); out.transformRevision = r.u64();
                 }
                 return out;
             },
@@ -8209,11 +8351,45 @@ export async function loadFrameWasm(wasmSource) {
                     for (let i = 0; i < gc; i++) groupLeases[i] = readLease(r);
                     return { kind, isUndo, isRollback, isRecovery, isGroup, serial, stepIndex, totalSteps, lease, error, groupLeases };
                 };
+                const readFde1 = r => {
+                    r.expectTag('FDE1');
+                    const n = r.u32(), items = new Array(n);
+                    for (let i = 0; i < n; i++) {
+                        const slot = r.u32(), kind = r.u8(), pLen = r.u32();
+                        const params = pLen && valuesCodec ? valuesCodec.decode(r.sub(pLen)) : (pLen ? r.sub(pLen).slice() : {});
+                        const bLen = r.u32(), blob = bLen ? r.sub(bLen).slice() : new Uint8Array(0);
+                        items[i] = { slot, kind, params, blob };
+                    }
+                    return items;
+                };
+                const readFdd1 = r => {
+                    r.expectTag('FDD1');
+                    const dirtyMask = r.u32(), entityCount = r.u32(), dirtySlotOverflow = r.u8() !== 0;
+                    r.u8(); r.u8(); r.u8();
+                    const revisions = new Array(16);
+                    for (let i = 0; i < 16; i++) revisions[i] = r.u64();
+                    const dCnt = r.u32(), dirtySlots = new Uint32Array(dCnt);
+                    for (let i = 0; i < dCnt; i++) dirtySlots[i] = r.u32();
+                    const cCnt = r.u32(), createdSlots = new Uint32Array(cCnt);
+                    for (let i = 0; i < cCnt; i++) createdSlots[i] = r.u32();
+                    const delCnt = r.u32(), deletedGuids = new Array(delCnt);
+                    for (let i = 0; i < delCnt; i++) {
+                        const b = r.sub(16);
+                        let hex = '';
+                        for (let j = 0; j < 16; j++) hex += b[j].toString(16).padStart(2, '0');
+                        deletedGuids[i] = hex;
+                    }
+                    return { dirtyMask, entityCount, dirtySlotOverflow, revisions, dirtySlots, createdSlots, deletedGuids };
+                };
                 const w = Writer(256);
                 if (op === 0) {
                     const fv = valuesCodec.encode(opts.commands ?? []);
                     w.u8(opts.stopOnError === false ? 0 : 1); w.u8(opts.atomic ? 1 : 0); w.u8(opts.hostExecutesSteps === false ? 0 : 1);
                     w.u32(fv.byteLength); w.raw(fv);
+                    if (Array.isArray(opts.forceHostNames) && opts.forceHostNames.length) {
+                        w.u32(opts.forceHostNames.length >>> 0);
+                        for (const nm of opts.forceHostNames) w.str(String(nm));
+                    }
                 } else if (op === 1) {
                     const rfv = opts.ok ? valuesCodec.encode(opts.result ?? null) : new Uint8Array(0);
                     const efv = !opts.ok && opts.hasErrorReceipt ? valuesCodec.encode(opts.errorReceipt ?? null) : new Uint8Array(0);
@@ -8226,18 +8402,36 @@ export async function loadFrameWasm(wasmSource) {
                 else if (op === 4) {
                     const fv = valuesCodec.encode(opts.commands ?? []);
                     w.u8(opts.atomic ? 1 : 0); w.u32(fv.byteLength); w.raw(fv);
+                } else if (op === 5) {
+                    w.tag('FDR1');
+                    w.u32((opts.execId ?? 0) >>> 0);
+                    const reps = Array.isArray(opts.replies) ? opts.replies : [];
+                    w.u32(reps.length >>> 0);
+                    for (const rep of reps) {
+                        w.u32((rep.slot ?? 0) >>> 0);
+                        w.u8((rep.kind ?? 1) & 0xff);
+                        w.u8(rep.ok ? 1 : 0);
+                        w.str(String(rep.errorCode || ''));
+                        w.str(String(rep.errorMessage || ''));
+                        const hasData = rep.data !== undefined && valuesCodec;
+                        const fv = hasData ? valuesCodec.encode(rep.data) : new Uint8Array(0);
+                        w.u8(hasData ? 1 : 0); w.u32(fv.byteLength); w.raw(fv);
+                        const blob = rep.blob instanceof Uint8Array ? rep.blob : new Uint8Array(0);
+                        w.u32(blob.byteLength); w.raw(blob);
+                    }
                 } else throw new Error('Unsupported editorSessionBatch op: ' + op);
                 const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_doc_session_batch_v1(handle >>> 0, op >>> 0, p, n), w.finish()));
                 r.expectTag('FBS1');
                 const ok = r.u8() !== 0, code = r.str(), message = r.str(), out = { ok, code, message };
                 if (ok) {
-                    if (op === 0 || op === 1 || op === 2) {
+                    if (op === 0 || op === 1 || op === 2 || op === 5) {
                         out.kind = r.u8(); out.index = r.u32(); out.name = r.str(); out.hasRefBinding = r.u8() !== 0;
                         out.admission = r.u32(); out.atomic = r.u8() !== 0; out.allOk = r.u8() !== 0; out.reservationFailed = r.u8() !== 0;
                         out.errorCode = r.str(); out.errorMessage = r.str();
                         const fvLen = r.u32();
                         if (out.kind === 1) out.resolvedArgs = fvLen ? valuesCodec.decode(r.sub(fvLen)) : {};
                         else if (out.kind === 3) out.receipt = fvLen ? valuesCodec.decode(r.sub(fvLen)) : null;
+                        else if (out.kind === 4) out.requests = fvLen ? readFde1(Reader(r.sub(fvLen))) : [];
                         else if (fvLen) r.sub(fvLen);
                         const hasRb = r.u8() !== 0;
                         if (hasRb) out.rollbackStep = readTransfer(r);
@@ -8247,7 +8441,179 @@ export async function loadFrameWasm(wasmSource) {
                 const evCount = r.u32(), evicted = new Array(evCount);
                 for (let i = 0; i < evCount; i++) evicted[i] = r.u64();
                 out.evicted = evicted;
+                if (ok && (op === 0 || op === 1 || op === 2 || op === 5) && out.kind !== 0 && out.kind !== 4 && r.rem() >= 8) {
+                    const postLen = r.u32();
+                    out.postEffects = postLen ? readFde1(Reader(r.sub(postLen))) : [];
+                    const diffLen = r.u32();
+                    out.diff = diffLen ? readFdd1(Reader(r.sub(diffLen))) : null;
+                }
                 return out;
+            },
+            editorSessionExec(ex, alloc, takeBytes, handle, op, opts = {}, valuesCodec = null) {
+                const readFde1 = r => {
+                    r.expectTag('FDE1');
+                    const n = r.u32(), items = new Array(n);
+                    for (let i = 0; i < n; i++) {
+                        const slot = r.u32(), kind = r.u8(), pLen = r.u32();
+                        const params = pLen && valuesCodec ? valuesCodec.decode(r.sub(pLen)) : (pLen ? r.sub(pLen).slice() : {});
+                        const bLen = r.u32(), blob = bLen ? r.sub(bLen).slice() : new Uint8Array(0);
+                        items[i] = { slot, kind, params, blob };
+                    }
+                    return items;
+                };
+                const readFdd1 = r => {
+                    r.expectTag('FDD1');
+                    const dirtyMask = r.u32(), entityCount = r.u32(), dirtySlotOverflow = r.u8() !== 0;
+                    r.u8(); r.u8(); r.u8();
+                    const revisions = new Array(16);
+                    for (let i = 0; i < 16; i++) revisions[i] = r.u64();
+                    const dCnt = r.u32(), dirtySlots = new Uint32Array(dCnt);
+                    for (let i = 0; i < dCnt; i++) dirtySlots[i] = r.u32();
+                    const cCnt = r.u32(), createdSlots = new Uint32Array(cCnt);
+                    for (let i = 0; i < cCnt; i++) createdSlots[i] = r.u32();
+                    const delCnt = r.u32(), deletedGuids = new Array(delCnt);
+                    for (let i = 0; i < delCnt; i++) {
+                        const b = r.sub(16);
+                        let hex = '';
+                        for (let j = 0; j < 16; j++) hex += b[j].toString(16).padStart(2, '0');
+                        deletedGuids[i] = hex;
+                    }
+                    return { dirtyMask, entityCount, dirtySlotOverflow, revisions, dirtySlots, createdSlots, deletedGuids };
+                };
+                const w = Writer(256);
+                if (op === 0) {
+                    w.str(String(opts.name || ''));
+                    const fv = valuesCodec ? valuesCodec.encode(opts.args ?? {}) : new Uint8Array(0);
+                    w.u32(fv.byteLength); w.raw(fv);
+                } else if (op === 1) {
+                    w.tag('FDR1');
+                    w.u32((opts.execId ?? 0) >>> 0);
+                    const reps = Array.isArray(opts.replies) ? opts.replies : [];
+                    w.u32(reps.length >>> 0);
+                    for (const rep of reps) {
+                        w.u32((rep.slot ?? 0) >>> 0);
+                        w.u8((rep.kind ?? 1) & 0xff);
+                        w.u8(rep.ok ? 1 : 0);
+                        w.str(String(rep.errorCode || ''));
+                        w.str(String(rep.errorMessage || ''));
+                        const hasData = rep.data !== undefined && valuesCodec;
+                        const fv = hasData ? valuesCodec.encode(rep.data) : new Uint8Array(0);
+                        w.u8(hasData ? 1 : 0); w.u32(fv.byteLength); w.raw(fv);
+                        const blob = rep.blob instanceof Uint8Array ? rep.blob : new Uint8Array(0);
+                        w.u32(blob.byteLength); w.raw(blob);
+                    }
+                } else if (op === 2) {
+                    w.u32((opts.execId ?? 0) >>> 0);
+                } else throw new Error('Unsupported editorSessionExec op: ' + op);
+                const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_doc_session_exec_v1(handle >>> 0, op >>> 0, p, n), w.finish()));
+                r.expectTag('FDS2');
+                const status = r.u8(), execId = r.u32();
+                if (status === 1) {
+                    const reqLen = r.u32();
+                    const requests = reqLen ? readFde1(Reader(r.sub(reqLen))) : [];
+                    return { status, execId, requests };
+                }
+                if (status === 2) {
+                    const evCount = r.u32(), evicted = new Array(evCount);
+                    for (let i = 0; i < evCount; i++) evicted[i] = r.u64();
+                    return { status, execId, evicted };
+                }
+                const ok = r.u8() !== 0, code = r.str(), message = r.str(), hasData = r.u8() !== 0, fvLen = r.u32();
+                const data = hasData && fvLen && valuesCodec ? valuesCodec.decode(r.sub(fvLen)) : null;
+                const postLen = r.u32();
+                const postEffects = postLen ? readFde1(Reader(r.sub(postLen))) : [];
+                const diffLen = r.u32();
+                const diff = diffLen ? readFdd1(Reader(r.sub(diffLen))) : null;
+                const evCount = r.u32(), evicted = new Array(evCount);
+                for (let i = 0; i < evCount; i++) evicted[i] = r.u64();
+                return { status, execId, ok, code, message, data, postEffects, diff, evicted };
+            },
+            editorSessionMeshMeta(ex, alloc, takeBytes, handle, op, entries = []) {
+                const w = Writer(256);
+                if (op === 0) {
+                    w.u32(entries.length >>> 0);
+                    for (const e of entries) {
+                        w.u32(e.meshIndex === undefined || e.meshIndex === null ? 0xffffffff : (e.meshIndex >>> 0));
+                        w.f64(Number.isFinite(e.creaseAngleDeg) ? +e.creaseAngleDeg : 44.0);
+                        w.u64(BigInt(e.hostHandle ?? 0));
+                        w.u64(BigInt(e.provenanceId ?? 0));
+                        const lb = e.localBounds || [0, 0, 0, 0, 0, 0];
+                        for (let i = 0; i < 6; i++) w.f32(+lb[i] || 0);
+                        const sp = e.sphere || [0, 0, 0, 0];
+                        for (let i = 0; i < 4; i++) w.f32(+sp[i] || 0);
+                        w.u32((e.vertexCount ?? 0) >>> 0);
+                        w.u32((e.triCount ?? 0) >>> 0);
+                        w.u32((e.cellCount ?? 0) >>> 0);
+                        w.u32(((e.flags ?? 0) | 1) >>> 0);
+                        w.u32((e.revision ?? 0) >>> 0);
+                        w.u32((e.directTriBytes ?? 0) >>> 0);
+                        const orig = e.localOrigin;
+                        if (orig && (orig[0] || orig[1] || orig[2])) {
+                            w.u8(1); w.f64(+orig[0]); w.f64(+orig[1]); w.f64(+orig[2]);
+                        } else {
+                            w.u8(0);
+                        }
+                        const pal = e.palette || [];
+                        w.u32(pal.length >>> 0);
+                        for (let i = 0; i < pal.length; i++) w.u32(pal[i] >>> 0);
+                    }
+                } else if (op === 1) {
+                    w.u32(entries.length >>> 0);
+                    for (let i = 0; i < entries.length; i++) w.u32(entries[i] >>> 0);
+                } else throw new Error('Unsupported editorSessionMeshMeta op: ' + op);
+                const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_doc_session_mesh_meta_v1(handle >>> 0, op >>> 0, p, n), w.finish()));
+                r.expectTag('FDM1');
+                const cnt = r.u32(), slots = new Uint32Array(cnt);
+                for (let i = 0; i < cnt; i++) slots[i] = r.u32();
+                return slots;
+            },
+            editorSessionViews(ex, mem, handle) {
+                const raw = ex.frame_wasm_alloc(88);
+                if (!raw) throw new Error('WASM allocation failed');
+                const ptr = (raw + 7) & ~7;
+                try {
+                    if (!ex.frame_wasm_doc_session_views_v1(handle >>> 0, ptr)) {
+                        throw new Error('frame_wasm_doc_session_views_v1 failed');
+                    }
+                    const dv = new DataView(mem.buffer, ptr, 80);
+                    const entityCount = dv.getUint32(0, true);
+                    const selectedCount = dv.getUint32(4, true);
+                    const meshMetaCount = dv.getUint32(8, true);
+                    const sceneFrameStrideBytes = dv.getUint32(12, true);
+                    const entityIdsPtr = dv.getUint32(16, true);
+                    const guidsPtr = dv.getUint32(20, true);
+                    const kindsPtr = dv.getUint32(24, true);
+                    const parentSlotsPtr = dv.getUint32(28, true);
+                    const flagsPtr = dv.getUint32(32, true);
+                    const meshIndicesPtr = dv.getUint32(36, true);
+                    const materialIdsPtr = dv.getUint32(40, true);
+                    const worldFramesPtr = dv.getUint32(44, true);
+                    const localSpheresPtr = dv.getUint32(48, true);
+                    const siblingOrdersPtr = dv.getUint32(52, true);
+                    const selectedListPtr = dv.getUint32(56, true);
+                    const hostMeshMetaPtr = dv.getUint32(60, true);
+                    const structureRevision = Number(dv.getBigUint64(64, true));
+                    const transformRevision = Number(dv.getBigUint64(72, true));
+                    const buf = mem.buffer;
+                    return {
+                        entityCount, selectedCount, meshMetaCount, sceneFrameStrideBytes,
+                        structureRevision, transformRevision,
+                        entityIds: entityCount && entityIdsPtr ? new Uint32Array(buf, entityIdsPtr, entityCount) : new Uint32Array(0),
+                        guids: entityCount && guidsPtr ? new Uint8Array(buf, guidsPtr, entityCount * 16) : new Uint8Array(0),
+                        kinds: entityCount && kindsPtr ? new Uint8Array(buf, kindsPtr, entityCount) : new Uint8Array(0),
+                        parentSlots: entityCount && parentSlotsPtr ? new Uint32Array(buf, parentSlotsPtr, entityCount) : new Uint32Array(0),
+                        flags: entityCount && flagsPtr ? new Uint8Array(buf, flagsPtr, entityCount) : new Uint8Array(0),
+                        meshIndices: entityCount && meshIndicesPtr ? new Uint32Array(buf, meshIndicesPtr, entityCount) : new Uint32Array(0),
+                        materialIds: entityCount && materialIdsPtr ? new Uint32Array(buf, materialIdsPtr, entityCount) : new Uint32Array(0),
+                        worldFramesPtr,
+                        localSpheres: entityCount && localSpheresPtr ? new Float32Array(buf, localSpheresPtr, entityCount * 4) : new Float32Array(0),
+                        siblingOrders: entityCount && siblingOrdersPtr ? new Int32Array(buf, siblingOrdersPtr, entityCount) : new Int32Array(0),
+                        selectedList: selectedCount && selectedListPtr ? new Uint32Array(buf, selectedListPtr, selectedCount) : new Uint32Array(0),
+                        hostMeshMetaPtr,
+                    };
+                } finally {
+                    ex.frame_wasm_free(raw);
+                }
             },
             fvEncode(ex, alloc, takeBytes, flags, stream) {
                 if (!(stream instanceof Uint8Array)) throw new Error('Invalid FrameValue stream');

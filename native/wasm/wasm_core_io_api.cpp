@@ -669,17 +669,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_pixel_plan_v1(double* words, uint32_t coun
     return 1;
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_place_spline_v1(double* words, uint32_t view, uint32_t drawing) {
-    constexpr ViewKind views[]{ViewKind::Perspective, ViewKind::Top, ViewKind::Right, ViewKind::Front};
-    if (!positionSpan(words, 24) || view >= std::size(views) || drawing > 1) return 0;
-    const auto plane = drawing ? positionFrame(words) : Mat4d{};
-    editor::SplinePlacement placed{};
-    if (!editor::placeSpline(views[view], placed, drawing ? &plane : nullptr)) return 0;
-    std::memcpy(words, placed.local.packedAffine().data(), 12 * sizeof(double));
-    std::memcpy(words + 12, placed.pivot.packedAffine().data(), 12 * sizeof(double));
-    return 1;
-}
-
 // Borrowed until the next synchronous call on this WASM instance.
 FRAME_WASM_EXPORT const double* frame_wasm_inverse_affine_v1(
     double ax, double ay, double az, double bx, double by, double bz,
@@ -806,35 +795,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_apply_object_delta_v1(
     ObjectDeltaHeader hdr{};
     std::memcpy(&hdr, header, sizeof(hdr));
     return static_cast<uint32_t>(planObjectDelta({rows, rowCount}, hdr));
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_plan_live_batch_v1(
-    editor::transform::LiveBatchNode* nodes, uint32_t nodeCount,
-    const editor::transform::LiveBatchItem* items, uint32_t itemCount, uint32_t worldSpace) {
-    using namespace editor::transform;
-    setLastError("");
-    if (worldSpace > 1u) {
-        setLastError("Invalid coordinate space");
-        return static_cast<uint32_t>(Status::InvalidInput);
-    }
-    if (nodeCount > 0u && (!nodes || nodeCount > UINT32_MAX / sizeof(LiveBatchNode) ||
-        reinterpret_cast<uintptr_t>(nodes) % alignof(LiveBatchNode) != 0u ||
-        !validInputBytes(nodes, static_cast<size_t>(nodeCount) * sizeof(LiveBatchNode)))) {
-        setLastError("Invalid live transform nodes");
-        return static_cast<uint32_t>(Status::InvalidInput);
-    }
-    if (itemCount > 0u && (!items || itemCount > UINT32_MAX / sizeof(LiveBatchItem) ||
-        reinterpret_cast<uintptr_t>(items) % alignof(LiveBatchItem) != 0u ||
-        !validInputBytes(items, static_cast<size_t>(itemCount) * sizeof(LiveBatchItem)))) {
-        setLastError("Invalid live transform items");
-        return static_cast<uint32_t>(Status::InvalidInput);
-    }
-    const Status st = planLiveBatch({nodes, nodeCount}, {items, itemCount}, worldSpace != 0u);
-    if (st == Status::SingularFrame) setLastError("Transform matrix must be invertible");
-    else if (st == Status::Overflow) setLastError("Transform exceeds finite Float64 range");
-    else if (st == Status::Cycle) setLastError("Transform hierarchy cycle");
-    else if (st == Status::InvalidInput) setLastError("Invalid live transform item");
-    return static_cast<uint32_t>(st);
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_auto_pivot_v1(
@@ -1026,10 +986,6 @@ FRAME_WASM_EXPORT int32_t frame_wasm_author_validate_v1(uint32_t mode, const uin
     return 1;
 }
 
-FRAME_WASM_EXPORT const char* frame_wasm_doc_status_v1(uint32_t valid, uint32_t owners) {
-    return valid <= 1 ? doc::referenceStatus(valid != 0, owners) : nullptr;
-}
-
 // One call per read or edit. Retain neither text nor scene IDs on this side.
 // References are offsets into the original string, including unpaired UTF-16 units.
 FRAME_WASM_EXPORT uint32_t frame_wasm_doc_v1(uint32_t op, const uint16_t* data, uint32_t length,
@@ -1179,83 +1135,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_transform_v1(uint32_t mode, const u
         return okObj(hasOut, std::move(out));
     }
     return failObj("Unsupported author transform mode");
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_author_plan_replace_v1(const uint8_t* fvPtr, uint32_t fvLen) {
-    setLastError("");
-    auto packResult = [](editor::author::AuthorReplacePlan&& plan) -> uint32_t {
-        hash::FrameValue res{};
-        res.kind = hash::FrameValue::Kind::Object;
-        res.objectVal.reserve(plan.changed ? 6u : 4u);
-        hash::FrameValue stV{}; stV.kind = hash::FrameValue::Kind::Int; stV.intVal = static_cast<i64>(plan.status);
-        hash::FrameValue cdV{}; cdV.kind = hash::FrameValue::Kind::String;
-        const char* code = editor::author::statusErrorCode(plan.status);
-        cdV.strVal = code ? code : "";
-        hash::FrameValue erV{}; erV.kind = hash::FrameValue::Kind::String; erV.strVal = std::move(plan.error);
-        hash::FrameValue chV{}; chV.kind = hash::FrameValue::Kind::Bool; chV.boolVal = plan.changed;
-        res.objectVal.emplace_back("status", std::move(stV));
-        res.objectVal.emplace_back("code", std::move(cdV));
-        res.objectVal.emplace_back("error", std::move(erV));
-        res.objectVal.emplace_back("changed", std::move(chV));
-        if (plan.changed) {
-            res.objectVal.emplace_back("next", std::move(plan.nextEnvelope));
-        }
-        std::vector<uint8_t> out;
-        if (!hash::encodeFrameValue(res, out)) {
-            setLastError("Failed to encode author replace plan");
-            return 0u;
-        }
-        return storeBytesResult(std::move(out));
-    };
-    editor::author::AuthorReplacePlan failPlan{};
-    failPlan.status = editor::author::AuthorStatus::InvalidArgument;
-    if (fvLen == 0u || fvLen > 32u * 1024u * 1024u || !fvPtr || !validInputBytes(fvPtr, fvLen)) {
-        failPlan.error = "Invalid author replace buffer";
-        return packResult(std::move(failPlan));
-    }
-    hash::FrameValue req{};
-    if (!hash::decodeFrameValue({fvPtr, fvLen}, req, &failPlan.error) || req.kind != hash::FrameValue::Kind::Object) {
-        if (failPlan.error.empty()) failPlan.error = "Invalid author replace request";
-        return packResult(std::move(failPlan));
-    }
-    const auto* prev = req.findKey("previous");
-    auto* alloc = req.findKeyMut("allocated");
-    const auto* curEp = req.findKey("currentEpoch");
-    const auto* expEp = req.findKey("expectedEpoch");
-    const auto* expRv = req.findKey("expectedRevision");
-    auto* recs = req.findKeyMut("records");
-    if (!prev || !curEp || curEp->kind != hash::FrameValue::Kind::String ||
-        !expEp || expEp->kind != hash::FrameValue::Kind::String || !expRv || !recs) {
-        failPlan.error = "Invalid author replace request shape";
-        return packResult(std::move(failPlan));
-    }
-    std::vector<std::string> allocatedIds;
-    if (alloc && alloc->kind == hash::FrameValue::Kind::Array) {
-        allocatedIds.reserve(alloc->arrayVal.size());
-        for (auto& item : alloc->arrayVal) {
-            if (item.kind == hash::FrameValue::Kind::String) allocatedIds.push_back(std::move(item.strVal));
-        }
-    }
-    u64 expectedRev = 0u;
-    bool validExpRev = false;
-    if (expRv->kind == hash::FrameValue::Kind::Int) {
-        if (expRv->intVal >= 0 && expRv->intVal < editor::author::kMaxSafeInt) {
-            expectedRev = static_cast<u64>(expRv->intVal);
-            validExpRev = true;
-        }
-    } else if (expRv->kind == hash::FrameValue::Kind::Double) {
-        const f64 d = expRv->dblVal;
-        if (std::isfinite(d) && std::trunc(d) == d && d >= 0.0 && d < 9007199254740991.0) {
-            expectedRev = static_cast<u64>(d);
-            validExpRev = true;
-        }
-    }
-    if (!validExpRev) {
-        failPlan.error = "expected requires integer revision";
-        return packResult(std::move(failPlan));
-    }
-    return packResult(editor::author::planAuthorReplace(
-        *prev, allocatedIds, curEp->strVal, expEp->strVal, expectedRev, std::move(*recs)));
 }
 
 // One span per occurrence, with offsets into a shared Float32 point table.

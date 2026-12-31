@@ -3,10 +3,12 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 
+#include <algorithm>
 #include <array>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace frame::editor::view {
@@ -312,6 +314,20 @@ public:
     u32 activeIndex() const noexcept { return activeIndex_; }
     bool available(u32 index) const noexcept;
     const std::vector<ViewWindowEntry>& entries() const noexcept { return entries_; }
+    void syncDetached(std::span<const std::pair<u32, u8>> detached, u32 activeIdx) {
+        entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
+            [](const ViewWindowEntry& e) { return e.detached; }), entries_.end());
+        u32 maxIdx = 3u;
+        for (size_t i = 0u; i < detached.size(); ++i) {
+            const u32 idx = detached[i].first;
+            if (idx < 4u) continue;
+            entries_.push_back(ViewWindowEntry{idx, static_cast<u8>(detached[i].second & 3u),
+                static_cast<u32>(i + 1u), true, true, false, true});
+            if (idx > maxIdx) maxIdx = idx;
+        }
+        nextDetachedIndex_ = std::max(nextDetachedIndex_, maxIdx + 1u);
+        activeIndex_ = activeIdx;
+    }
 
 private:
     std::vector<ViewWindowEntry> entries_;

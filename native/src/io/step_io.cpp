@@ -14,7 +14,9 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#ifndef __EMSCRIPTEN__
 #include <fstream>
+#endif
 #include <iomanip>
 #include <limits>
 #include <string_view>
@@ -2528,6 +2530,11 @@ bool importStepFile(const std::filesystem::path& path,
                     MeshImportResult& outResult,
                     bool merge,
                     std::string* outError) {
+#ifdef __EMSCRIPTEN__
+    (void)path; (void)scene; (void)meshes; (void)jobs; (void)outResult; (void)merge;
+    if (outError) *outError = "Filesystem STEP I/O unavailable in WASM";
+    return false;
+#else
 #if defined(__cpp_exceptions)
     try {
 #endif
@@ -2563,6 +2570,7 @@ bool importStepFile(const std::filesystem::path& path,
         if (outError) *outError = "STEP file size exceeds addressable storage";
     }
     return false;
+#endif
 #endif
 }
 
@@ -3112,6 +3120,11 @@ bool saveStepFile(const std::filesystem::path& path,
                   std::span<const CanonicalMesh> meshes,
                   f64 sceneToMmScale,
                   std::string* outError) {
+#ifdef __EMSCRIPTEN__
+    (void)path; (void)scene; (void)meshes; (void)sceneToMmScale;
+    if (outError) *outError = "Filesystem STEP I/O unavailable in WASM";
+    return false;
+#else
     std::vector<u8> bytes;
     if (!exportSceneToStepBytes(scene, meshes, bytes, sceneToMmScale)) {
         if (outError) *outError = "No mesh geometry available to export STEP";
@@ -3124,6 +3137,7 @@ bool saveStepFile(const std::filesystem::path& path,
     }
     f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     return f.good();
+#endif
 }
 
 } // namespace frame::io

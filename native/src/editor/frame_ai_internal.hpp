@@ -5,6 +5,7 @@
 #include "editor/material_edit.hpp"
 #include "editor/uv_edit.hpp"
 #include "editor/frame_ai_bridge.hpp"
+#include "editor/host_effects.hpp"
 #include "editor/plugin_host.hpp"
 #include "editor/collab_contract.hpp"
 #include "editor/view_state.hpp"
@@ -118,6 +119,12 @@ ScreenPickResult pickSceneAtScreenPx(SceneStore& scene,
                                      SplinePick purpose);
 
 struct FrameAiSessionState {
+    std::string                              hostAppName    = "Frame Native";
+    std::string                              hostEngineName = "DX12 Agility 621 Slang C++23";
+    HostEffectContext*                       effects        = nullptr;
+    u64                                      componentSelectionRevision = 1u;
+    u64                                      viewRevision               = 1u;
+    u64                                      timelineRevision           = 1u;
     std::shared_ptr<PluginHost>              ownedPlugins;
     PluginHost*                              plugins = nullptr;
     std::shared_ptr<HostFileRuntime>         fileRuntime;
@@ -192,6 +199,7 @@ struct FrameAiSessionState {
     std::string                              coordSpace       = "world";
     bool                                     snapEnabled      = false;
     bool                                     quantizeEnabled  = false;
+    bool                                     uvProjection     = false;
     HostViewportAccessor                     viewport;
     const ViewportCamera* perspective() const {
         return viewport.mainPerspective ? viewport.mainPerspective : &viewCams[0];
@@ -207,11 +215,13 @@ struct FrameAiSessionState {
     std::unordered_map<std::string, std::shared_ptr<reply::Data>> collabPayloads;
     std::optional<collab::DocumentStamp>            hostDocStampOverride;
     std::optional<i64>                              hostNowMsOverride;
+    std::optional<hash::FrameValue>                 hostImportReport;
+    bool                                            hasHostImportReport = false;
     std::unordered_set<Guid128, Guid128Hash>        hostAmbiguousGuids;
     std::unordered_map<Guid128, std::vector<std::string>, Guid128Hash> hostExtraAuthorAllocated;
     u64                                             fieldCasGeneration = 0;
     u64                                             fieldObservedReplayRev = 0;
-    std::array<u64, 13>                             fieldObservedRevisions{};
+    std::array<u64, 14>                             fieldObservedRevisions{};
     // The legacy numeric-only CAS form has no epoch. Its global runtime token
     // therefore survives document replacement and never rewinds or wraps.
     u64                                             typedFieldCasGeneration = 0;
@@ -268,14 +278,33 @@ inline std::string getLiveSelectionMode(const std::shared_ptr<FrameAiSessionStat
 
 inline void setLiveSelectionMode(const std::shared_ptr<FrameAiSessionState>& state, const std::string& mode) {
     if (!state) return;
-    state->selectionMode = mode;
+    if (state->selectionMode != mode) {
+        state->selectionMode = mode;
+        ++state->componentSelectionRevision;
+    }
     if (state->viewport.setEditMode) state->viewport.setEditMode(mode);
 }
 
 inline void syncLiveComponentSelection(const SceneStore& scene, const std::shared_ptr<FrameAiSessionState>& state) {
-    if (!state || !state->viewport.syncComponentSelection) return;
+    if (!state) return;
+    ++state->componentSelectionRevision;
     const std::string liveMode = getLiveSelectionMode(state);
-    state->viewport.syncComponentSelection(scene.selectedEntity(), liveMode, state->selectedComponents);
+    if (state->viewport.syncComponentSelection) {
+        state->viewport.syncComponentSelection(scene.selectedEntity(), liveMode, state->selectedComponents);
+    }
+    if (state->effects) {
+        const EntityId primary = scene.selectedEntity();
+        const std::string primaryHex = (primary.isValid() && scene.isAlive(primary))
+            ? scene.guids()[scene.toDense(primary)].toHex() : std::string{};
+        state->effects->emitPostEffect(HostEffectKind::ViewportSyncSelection, reply::record({
+            {"primary", primaryHex},
+            {"mode", liveMode},
+            {"scope", state->selectionScope},
+            {"components", reply::list(state->selectedComponents)},
+            {"softEnabled", state->softSelEnabled},
+            {"softRadiusMm", state->softSelRadius}
+        }));
+    }
 }
 
 inline void pullLiveComponentSelection(const SceneStore& scene, const std::shared_ptr<FrameAiSessionState>& state) {
@@ -295,8 +324,17 @@ inline void pullLiveComponentSelection(const SceneStore& scene, const std::share
 }
 
 inline void syncLiveSoftSelection(const std::shared_ptr<FrameAiSessionState>& state) {
-    if (!state || !state->viewport.setSoftSelection) return;
-    state->viewport.setSoftSelection(state->softSelEnabled, state->softSelRadius);
+    if (!state) return;
+    ++state->componentSelectionRevision;
+    if (state->viewport.setSoftSelection) {
+        state->viewport.setSoftSelection(state->softSelEnabled, state->softSelRadius);
+    }
+    if (state->effects) {
+        state->effects->emitPostEffect(HostEffectKind::ViewportSyncSelection, reply::record({
+            {"softEnabled", state->softSelEnabled},
+            {"softRadiusMm", state->softSelRadius}
+        }));
+    }
 }
 
 struct BuiltSplineTopo {
@@ -433,10 +471,18 @@ inline void applyLiveModeSwitch(SceneStore& scene,
         state->selectedComponents.clear();
         state->selectedComponents.reserve(verts.size());
         for (u32 vi : verts) state->selectedComponents.push_back(bt.ownedVIds[vi]);
-    } else if (plan.convertMeshEdgeToVerts && sole.isValid() && meshes) {
+    } else if (plan.convertMeshEdgeToVerts && sole.isValid()) {
         const u32 mi = scene.meshIndices()[scene.toDense(sole)];
-        if (mi < meshes->size()) {
-            const u32 nVerts = mesh_edit::LogicalMeshTopology::build((*meshes)[mi]).logicalVertexCount();
+        u32 nVerts = 0u;
+        bool hasMesh = false;
+        if (meshes && mi < meshes->size()) {
+            nVerts = mesh_edit::LogicalMeshTopology::build((*meshes)[mi]).logicalVertexCount();
+            hasMesh = true;
+        } else if (HostMeshMeta meta{}; !meshes && scene.resolveMeshMeta(mi, meta)) {
+            nVerts = meta.vertexCount;
+            hasMesh = true;
+        }
+        if (hasMesh) {
             std::vector<comp_sel::EdgePair> pairs;
             for (const auto& tok : state->selectedComponents) {
                 comp_sel::EdgePair ep{};
@@ -651,38 +697,99 @@ inline auto makeCommitMeshUndo(SceneStore& scene, std::vector<CanonicalMesh>* me
     };
 }
 
-inline auto makeEnsureMeshVec(std::vector<CanonicalMesh>* meshes) {
-    return [meshes]() -> std::vector<CanonicalMesh>& {
-        static std::vector<CanonicalMesh> fallbackMeshes;
-        return meshes ? *meshes : fallbackMeshes;
-    };
-
-    // Command handlers outlive this registration frame. Keep the helper by
-    // value: capturing its local lambda by reference leaves dangling state.
-}
-
 inline bool isMeshSlotShared(const SceneStore& scene, EntityId id, u32 mi) {
     return scene.isMeshSlotShared(id, mi, false);
 }
 
-inline auto makeEnsureMeshSlot(SceneStore& scene, std::vector<CanonicalMesh>* meshes) {
-    auto ensureMeshVec = makeEnsureMeshVec(meshes);
-    return [&scene, ensureMeshVec](EntityId id, CanonicalMesh cm) -> u32 {
-        auto& mv = ensureMeshVec();
-        const u32 slot = scene.toDense(id);
-        u32 mi = scene.meshIndices()[slot];
-        const bool shared = (mi < mv.size()) && scene.isMeshSlotShared(id, mi, false);
-        if (mi < mv.size() && !shared) {
-            mv[mi] = std::move(cm);
-            scene.setMeshIndex(id, mi, mv[mi].sphere);
-            return mi;
-        }
-        mi = static_cast<u32>(mv.size());
-        const BoundingSphere4f sph = cm.sphere;
-        mv.push_back(std::move(cm));
-        scene.setMeshIndex(id, mi, sph);
+inline u32 assignDesktopMeshSlot(SceneStore& scene, std::vector<CanonicalMesh>& mv, EntityId id, CanonicalMesh cm) {
+    const u32 slot = scene.toDense(id);
+    u32 mi = scene.meshIndices()[slot];
+    const bool shared = (mi < mv.size()) && scene.isMeshSlotShared(id, mi, false);
+    if (mi < mv.size() && !shared) {
+        mv[mi] = std::move(cm);
+        scene.setMeshIndex(id, mi, mv[mi].sphere);
         return mi;
-    };
+    }
+    mi = static_cast<u32>(mv.size());
+    const BoundingSphere4f sph = cm.sphere;
+    mv.push_back(std::move(cm));
+    scene.setMeshIndex(id, mi, sph);
+    return mi;
+}
+
+inline hash::FrameValue commandArgsToFrameValue(const SceneStore& scene, const CommandArgs& args) {
+    hash::FrameValue out = hash::FrameValue::makeObject();
+    out.objectVal.reserve(args.size());
+    for (const auto& [k, v] : args) {
+        if (std::holds_alternative<std::monostate>(v)) {
+            out.set(k, hash::FrameValue::makeNull());
+        } else if (const auto* b = std::get_if<bool>(&v)) {
+            out.set(k, hash::FrameValue::makeBool(*b));
+        } else if (const auto* i = std::get_if<i64>(&v)) {
+            out.set(k, hash::FrameValue::makeNumber(static_cast<f64>(*i)));
+        } else if (const auto* u = std::get_if<u32>(&v)) {
+            out.set(k, hash::FrameValue::makeNumber(static_cast<f64>(*u)));
+        } else if (const auto* d = std::get_if<f64>(&v)) {
+            out.set(k, hash::FrameValue::makeNumber(*d));
+        } else if (const auto* s = std::get_if<std::string>(&v)) {
+            out.set(k, hash::FrameValue::makeString(*s));
+        } else if (const auto* vec = std::get_if<Vec3d>(&v)) {
+            out.set(k, reply::numbers(vec->x, vec->y, vec->z));
+        } else if (const auto* eid = std::get_if<EntityId>(&v)) {
+            if (eid->isValid() && scene.isAlive(*eid)) {
+                out.set(k, hash::FrameValue::makeString(scene.guids()[scene.toDense(*eid)].toHex()));
+            } else {
+                out.set(k, hash::FrameValue::makeString(""));
+            }
+        } else if (const auto* el = std::get_if<std::vector<EntityId>>(&v)) {
+            auto arr = reply::array(el->size());
+            for (EntityId id : *el) {
+                if (id.isValid() && scene.isAlive(id)) reply::item(arr, scene.guids()[scene.toDense(id)].toHex());
+            }
+            out.set(k, std::move(arr));
+        } else if (const auto* dv = std::get_if<std::vector<f64>>(&v)) {
+            auto arr = reply::array(dv->size());
+            for (f64 x : *dv) reply::item(arr, hash::FrameValue::makeNumber(x));
+            out.set(k, std::move(arr));
+        } else if (const auto* mat = std::get_if<Mat4d>(&v)) {
+            auto arr = reply::array(16u);
+            for (size_t j = 0u; j < 16u; ++j) reply::item(arr, hash::FrameValue::makeNumber(mat->m[j]));
+            out.set(k, std::move(arr));
+        } else if (const auto* cv = std::get_if<CommandValue>(&v)) {
+            out.set(k, cv->get());
+        } else if (const auto* da = std::get_if<DeclaredArguments>(&v)) {
+            if (da->raw) out.set(k, *da->raw);
+            else out.set(k, hash::FrameValue::makeObject());
+        }
+    }
+    return out;
+}
+
+inline CommandResult suspendForHostEffect(FrameAiSessionState& state,
+                                          HostEffectKind kind,
+                                          hash::FrameValue params,
+                                          std::vector<u8> blob = {}) {
+    auto* fx = state.effects;
+    if (!fx) return {false, "Host runtime unavailable", EntityId::invalid(), "UNAVAILABLE"};
+    const u32 slot = fx->nextRequestSlot();
+    if (const auto* rep = fx->replyFor(slot)) {
+        if (!rep->ok) {
+            return {false, rep->errorMessage.empty() ? "Host runtime request failed" : rep->errorMessage,
+                    EntityId::invalid(), staticErrorCode(rep->errorCode)};
+        }
+        return CommandResult::data(rep->data);
+    }
+    fx->queueRequest(slot, kind, std::move(params), std::move(blob));
+    return CommandResult::suspendForHostEffects();
+}
+
+inline CommandResult suspendHostCommand(FrameAiSessionState& state,
+                                        const SceneStore& scene,
+                                        HostEffectKind kind,
+                                        std::string_view op,
+                                        const CommandArgs& args) {
+    return suspendForHostEffect(state, kind,
+        reply::record({{"op", op}, {"args", commandArgsToFrameValue(scene, args)}}));
 }
 
 void bindSplineReply(CommandResult& result, std::string_view name,
@@ -730,7 +837,8 @@ inline CommandResult formatCollabReceipt(const collab::RequestRecord& r,
     return out;
 }
 
-void registerCoreAppAndCatalogue(CommandBus& bus, SceneStore& scene);
+void registerCoreAppAndCatalogue(CommandBus& bus, SceneStore& scene,
+                                 const std::shared_ptr<FrameAiSessionState>& state = nullptr);
 void registerCoreDocumentation(CommandBus& bus, SceneStore& scene,
                                const std::shared_ptr<FrameAiSessionState>& state = nullptr);
 void registerCorePluginsReadOnly(CommandBus& bus, const std::shared_ptr<FrameAiSessionState>& state);

@@ -688,7 +688,7 @@ class InventoryTests(unittest.TestCase):
         abis = {'frame_wasm_rigid_frame_v1', 'frame_wasm_euler_xyz_v1', 'frame_wasm_apply_stretch_v1',
                 'frame_wasm_roundoff_tolerance_v1', 'frame_wasm_min_scale_size_v1', 'frame_wasm_coord_pose_v1',
                 'frame_wasm_transform_delta_v1', 'frame_wasm_apply_object_delta_v1',
-                'frame_wasm_plan_live_batch_v1', 'frame_wasm_auto_pivot_v1',
+                'frame_wasm_doc_session_exec_v1', 'frame_wasm_auto_pivot_v1',
                 'frame_wasm_transform_plan_v1', 'frame_wasm_transform_replay_v1'}
         args = [pc, set(), objects, abis, list(abis), abis]
         proof = require_transform_edit_links(*args)
@@ -699,6 +699,8 @@ class InventoryTests(unittest.TestCase):
             for missing in args[i]:
                 with self.subTest(stage=i, missing=missing), self.assertRaises(ValueError):
                     require_transform_edit_links(*args[:i], set(args[i]) - {missing}, *args[i + 1:])
+        with self.assertRaises(ValueError):
+            require_transform_edit_links(pc, set(), objects, abis, list(abis) + ['frame_wasm_plan_live_batch_v1'], abis)
 
     def test_property_links(self):
         pc = {'frame::editor::property::planPropertyEdits',
@@ -780,7 +782,7 @@ class InventoryTests(unittest.TestCase):
               'frame::editor::planDrop', 'frame::SceneStore::reparentOrReorderRootsWithUndo'}
         objects = {'command_service.cpp', 'documentation.cpp', 'author_contract.cpp', 'ungroup.cpp', 'file_instance.cpp',
                    'scene_instances.cpp', 'scene_hierarchy.cpp', 'parent_edit.cpp'}
-        abi = {'frame_wasm_doc_session_history_v1', 'frame_wasm_doc_status_v1', 'frame_wasm_doc_v1', 'frame_wasm_write_instance_v1', 'frame_wasm_instance_local_v1', 'frame_wasm_instance_source_v1', 'frame_wasm_author_transform_v1',
+        abi = {'frame_wasm_doc_session_history_v1', 'frame_wasm_doc_session_dispatch_v1', 'frame_wasm_doc_v1', 'frame_wasm_write_instance_v1', 'frame_wasm_instance_local_v1', 'frame_wasm_instance_source_v1', 'frame_wasm_author_transform_v1',
                'frame_wasm_move_rows_v1'}
         web = {'frame::Mat4d::tryInverseAffine', 'frame::doc::references'}
         for missing in web:
@@ -799,6 +801,8 @@ class InventoryTests(unittest.TestCase):
         for missing in abi:
             with self.assertRaises(ValueError):
                 require_transfer_links(pc, web, objects, abi, abi, abi - {missing})
+        with self.assertRaises(ValueError):
+            require_transfer_links(pc, web, objects, abi, abi | {'frame_wasm_doc_status_v1'}, abi)
 
         # Exercise the same inlining as the Scene Doc Release build.
         search_guards = {'frame::editor::ai_detail::registerViewAndDiagnostics::bind<u32>', 'frame::SceneDocStore::text', 'frame::hash::utf16Units'}
@@ -865,7 +869,7 @@ class InventoryTests(unittest.TestCase):
         objects = {'author_contract.cpp', 'frame_value.cpp', 'frame_ai_collaboration.cpp'}
         abis = ['frame_wasm_author_validate_v1',
                 'frame_wasm_author_transform_v1',
-                'frame_wasm_author_plan_replace_v1',
+                'frame_wasm_doc_session_dispatch_v1',
                 'frame_wasm_author_reference_status_v1']
         proof = require_author_links(pc, web, objects, set(abis), abis, set(abis))
         self.assertEqual(proof['wasmExports'], abis)
@@ -874,6 +878,8 @@ class InventoryTests(unittest.TestCase):
         for missing in abis:
             with self.assertRaises(ValueError):
                 require_author_links(pc, web, objects, set(abis), abis, set(abis) - {missing})
+        with self.assertRaises(ValueError):
+            require_author_links(pc, web, objects, set(abis), abis + ['frame_wasm_author_plan_replace_v1'], set(abis))
         with self.assertRaises(ValueError):
             require_author_links(set(), web, objects, set(abis), abis, set(abis))
         with self.assertRaises(ValueError):
@@ -1326,19 +1332,51 @@ class InventoryTests(unittest.TestCase):
                 fn(set(), set(), objs - {next(iter(objs))}, {abi}, [abi], {abi})
 
     def test_u12a_wasm_editor_core_link_proof(self):
-        objs = {'command_bus.cpp', 'frame_ai_bridge.cpp', 'frame_ai_tools.cpp', 'frame_ai_views.cpp',
-                'frame_ai_collaboration.cpp', 'scene_history.cpp', 'history_edit.cpp'}
-        abis = ['frame_wasm_doc_session_create_v1', 'frame_wasm_doc_session_destroy_v1',
-                'frame_wasm_doc_session_reset_v1', 'frame_wasm_doc_session_dispatch_v1',
+        objs = {
+            'command_bus.cpp', 'scene_creation.cpp', 'frame_ai_bridge.cpp', 'frame_ai_tools.cpp',
+            'frame_ai_editing.cpp', 'frame_ai_materials.cpp', 'frame_ai_animation.cpp',
+            'frame_ai_views.cpp', 'frame_ai_collaboration.cpp',
+            'scene_store.cpp', 'scene_properties.cpp', 'scene_hierarchy.cpp',
+            'scene_history.cpp', 'scene_evaluation.cpp', 'scene_instances.cpp',
+            'history_edit.cpp',
+        }
+        syms = {
+            'frame::editor::registerCoreSceneCommands',
+            'frame::editor::registerCanonicalFrameAiCommands',
+            'frame::editor::ai_detail::registerCoreAppAndCatalogue',
+            'frame::editor::ai_detail::registerCoreDocumentation',
+            'frame::editor::ai_detail::registerEditing',
+            'frame::editor::ai_detail::registerMaterialsAndPhysics',
+            'frame::editor::ai_detail::registerAnimationAndUv',
+            'frame::editor::ai_detail::registerViewAndDiagnostics',
+            'frame::editor::ai_detail::registerCollaborationAndData',
+            'frame::editor::ai_detail::executeCommand',
+        }
+        abis = ['frame_wasm_doc_session_default_v1', 'frame_wasm_doc_session_create_v1',
+                'frame_wasm_doc_session_destroy_v1', 'frame_wasm_doc_session_reset_v1',
+                'frame_wasm_doc_session_dispatch_v1', 'frame_wasm_doc_session_exec_v1',
+                'frame_wasm_doc_session_mesh_meta_v1', 'frame_wasm_doc_session_views_v1',
                 'frame_wasm_doc_session_host_v1', 'frame_wasm_doc_session_history_v1',
                 'frame_wasm_doc_session_batch_v1']
-        proof = require_wasm_editor_core_links(set(), set(), objs, set(abis), abis, set(abis))
+        proof = require_wasm_editor_core_links(syms, syms, objs, set(abis), abis, set(abis))
         self.assertEqual(proof['wasmExports'], abis)
+        self.assertTrue(proof['desktopStandalone'])
+        self.assertTrue(proof['wasmStandalone'])
         for missing in abis:
-            with self.assertRaises(ValueError):
-                require_wasm_editor_core_links(set(), set(), objs, set(abis), abis, set(abis) - {missing})
-        with self.assertRaises(ValueError):
-            require_wasm_editor_core_links(set(), set(), objs - {'command_bus.cpp'}, set(abis), abis, set(abis))
+            with self.subTest(missing_abi=missing), self.assertRaises(ValueError):
+                require_wasm_editor_core_links(syms, syms, objs, set(abis), abis, set(abis) - {missing})
+        for missing in objs:
+            with self.subTest(missing_obj=missing), self.assertRaises(ValueError):
+                require_wasm_editor_core_links(syms, syms, objs - {missing}, set(abis), abis, set(abis))
+        for missing in syms:
+            with self.subTest(missing_pc=missing), self.assertRaises(ValueError):
+                require_wasm_editor_core_links(syms - {missing}, syms, objs, set(abis), abis, set(abis))
+            with self.subTest(missing_web=missing), self.assertRaises(ValueError):
+                require_wasm_editor_core_links(syms, syms - {missing}, objs, set(abis), abis, set(abis))
+        for retired in ('frame_wasm_doc_status_v1', 'frame_wasm_author_plan_replace_v1',
+                        'frame_wasm_place_spline_v1', 'frame_wasm_plan_live_batch_v1'):
+            with self.subTest(retired=retired), self.assertRaises(ValueError):
+                require_wasm_editor_core_links(syms, syms, objs, set(abis), abis + [retired], set(abis))
 
     def test_u12b_gizmo_gesture_link_proof(self):
         objs = {'gizmo_math.cpp', 'transform_gizmo.cpp'}

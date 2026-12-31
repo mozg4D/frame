@@ -684,7 +684,7 @@ def require_transform_edit_links(pc, web, objects, functions, exports, refs):
             'frame_wasm_coord_pose_v1',
             'frame_wasm_transform_delta_v1',
             'frame_wasm_apply_object_delta_v1',
-            'frame_wasm_plan_live_batch_v1',
+            'frame_wasm_doc_session_exec_v1',
             'frame_wasm_auto_pivot_v1',
             'frame_wasm_transform_plan_v1',
             'frame_wasm_transform_replay_v1')
@@ -692,7 +692,8 @@ def require_transform_edit_links(pc, web, objects, functions, exports, refs):
                    'scene_hierarchy.cpp', 'scene_history.cpp'}
     if (needed_objs - objects
             or not set(impls) <= pc
-            or not set(abis) <= (functions & set(exports) & refs)):
+            or not set(abis) <= (functions & set(exports) & refs)
+            or 'frame_wasm_plan_live_batch_v1' in set(exports)):
         raise ValueError('Missing portable transform edit link evidence')
     return dict(desktop=impls[0], implementation=impls[0],
                 desktopOperations=list(impls), wasmExports=list(abis),
@@ -874,11 +875,12 @@ def require_author_links(pc, web, objects, functions, exports, refs):
     """Verify shared portable C++23 AuthorData contract linkage across Desktop and WASM."""
     abis = ('frame_wasm_author_validate_v1',
             'frame_wasm_author_transform_v1',
-            'frame_wasm_author_plan_replace_v1',
+            'frame_wasm_doc_session_dispatch_v1',
             'frame_wasm_author_reference_status_v1')
     consumer = 'frame::editor::ai_detail::registerCollaborationAndData'
     if ({'author_contract.cpp', 'frame_value.cpp', 'frame_ai_collaboration.cpp'} - objects
             or consumer not in pc
+            or 'frame_wasm_author_plan_replace_v1' in set(exports)
             or not set(abis) <= (functions & set(exports) & refs)):
         raise ValueError('Missing portable authorData contract link evidence')
     return dict(desktop=consumer,
@@ -920,7 +922,7 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
         'historyCut': ('frame::editor::historyCut', 'frame::SceneStore::enforceHistoryBudget',
                        'frame_wasm_doc_session_history_v1', 'command_service.cpp'),
         'docStatus': ('frame::doc::referenceStatus', 'frame::editor::ai_detail::registerViewAndDiagnostics',
-                      'frame_wasm_doc_status_v1', 'documentation.cpp'),
+                      'frame_wasm_doc_session_dispatch_v1', 'documentation.cpp'),
         'docAppend': ('frame::doc::admission', 'frame::hash::importHashToScene',
                       'frame_wasm_doc_v1', 'documentation.cpp'),
         'scopedRefs': ('frame::editor::author::remapAuthorRefsArray', 'frame::io::FileInstanceManager::localizeFileInstance',
@@ -943,6 +945,8 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
                         'frame_wasm_move_rows_v1', 'ungroup.cpp'),
     }
     linked = functions & set(exports) & refs
+    if 'frame_wasm_doc_status_v1' in set(exports):
+        raise ValueError('Retired frame_wasm_doc_status_v1 export must not remain')
     proof = {}
     for key, (fn, consumer, abi, obj) in decisions.items():
         folded = key == 'authorMerge' and fn not in pc and merge_helper
@@ -1491,23 +1495,57 @@ def require_soft_selection_links(pc, web, objects, functions, exports, refs):
 
 
 def require_wasm_editor_core_links(pc, web, objects, functions, exports, refs):
-    """Verify live portable CommandBus + SceneStore document session linked into both Desktop and WASM."""
-    needed_objs = {'command_bus.cpp', 'frame_ai_bridge.cpp', 'frame_ai_tools.cpp', 'frame_ai_views.cpp',
-                   'frame_ai_collaboration.cpp', 'scene_history.cpp', 'history_edit.cpp'}
-    abis = ('frame_wasm_doc_session_create_v1',
+    """Verify live portable 153-command CommandBus + SceneStore document session linked into both Desktop and WASM."""
+    needed_objs = {
+        'command_bus.cpp', 'scene_creation.cpp', 'frame_ai_bridge.cpp', 'frame_ai_tools.cpp',
+        'frame_ai_editing.cpp', 'frame_ai_materials.cpp', 'frame_ai_animation.cpp',
+        'frame_ai_views.cpp', 'frame_ai_collaboration.cpp',
+        'scene_store.cpp', 'scene_properties.cpp', 'scene_hierarchy.cpp',
+        'scene_history.cpp', 'scene_evaluation.cpp', 'scene_instances.cpp',
+        'history_edit.cpp',
+    }
+    dual_syms = (
+        'frame::editor::registerCoreSceneCommands',
+        'frame::editor::registerCanonicalFrameAiCommands',
+        'frame::editor::ai_detail::registerCoreAppAndCatalogue',
+        'frame::editor::ai_detail::registerCoreDocumentation',
+        'frame::editor::ai_detail::registerEditing',
+        'frame::editor::ai_detail::registerMaterialsAndPhysics',
+        'frame::editor::ai_detail::registerAnimationAndUv',
+        'frame::editor::ai_detail::registerViewAndDiagnostics',
+        'frame::editor::ai_detail::registerCollaborationAndData',
+        'frame::editor::ai_detail::executeCommand',
+    )
+    abis = ('frame_wasm_doc_session_default_v1',
+            'frame_wasm_doc_session_create_v1',
             'frame_wasm_doc_session_destroy_v1',
             'frame_wasm_doc_session_reset_v1',
             'frame_wasm_doc_session_dispatch_v1',
+            'frame_wasm_doc_session_exec_v1',
+            'frame_wasm_doc_session_mesh_meta_v1',
+            'frame_wasm_doc_session_views_v1',
             'frame_wasm_doc_session_host_v1',
             'frame_wasm_doc_session_history_v1',
             'frame_wasm_doc_session_batch_v1')
+    stale = {
+        'frame_wasm_doc_status_v1',
+        'frame_wasm_author_plan_replace_v1',
+        'frame_wasm_place_spline_v1',
+        'frame_wasm_plan_live_batch_v1',
+    }
     linked = functions & set(exports) & refs
-    if (needed_objs - objects or not set(abis) <= linked):
+    if (needed_objs - objects
+            or not set(dual_syms) <= pc
+            or not set(dual_syms) <= web
+            or not set(abis) <= linked
+            or (stale & set(exports))):
         raise ValueError('Missing live WASM FrameWasmDocument / frame_editor link evidence')
-    return dict(desktop='frame::editor::ai_detail::registerCoreAppAndCatalogue',
+    return dict(desktop='frame::editor::registerCoreSceneCommands',
+                dualSymbols=list(dual_syms),
                 wasmExports=list(abis),
-                desktopStandalone='frame::editor::ai_detail::registerCoreAppAndCatalogue' in pc,
-                wasmStandalone='frame::editor::ai_detail::registerCoreAppAndCatalogue' in web)
+                retiredExports=sorted(stale),
+                desktopStandalone='frame::editor::registerCoreSceneCommands' in pc,
+                wasmStandalone='frame::editor::registerCoreSceneCommands' in web)
 
 
 def require_gizmo_gesture_links(pc, web, objects, functions, exports, refs):

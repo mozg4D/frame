@@ -1079,10 +1079,10 @@ async function atomicInterruptions(session) {
     const page=await context.newPage();
     // Exercise a real RAM reservation and a failed allocation after
     // the preceding asynchronous edit has settled.
-    const source=html.toString().replace('const index = step.index, command = a.commands[index];\n            let reply;\n            try {',
-        '$&\n              if(index===1 && globalThis.failAllocation) throw new RangeError("allocation fixture");')
-      .replace('if (atomic) {\n                context.sessionGuard?.();\n                syncHostReservations();',
-        '$&\n                if(globalThis.failBudget)frameSessionHistory(21);')
+    const source=html.toString().replace('              if (hasCollabObs) collaboration.observeStep(step.name, stepReadOnly, stepArgs, context, 0);\n              try {',
+        '$&\n                if(index===1 && globalThis.failAllocation) throw new RangeError("allocation fixture");')
+      .replace('if (atomic) {\n                  context.sessionGuard?.();\n                  syncHostReservations();',
+        '$&\n                  if(globalThis.failBudget)frameSessionHistory(21);')
       .replace('    function syncHistoryBudget(', `
         globalThis.reserveHistoryFixture=pressure=>{
           const rows=frameSessionHistory(22,{branchKind:1})?.rows||[];

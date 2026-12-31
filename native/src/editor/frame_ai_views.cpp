@@ -62,7 +62,7 @@ void registerCoreDocumentation(CommandBus& bus, SceneStore& scene,
         if (withBytes) reply::field(data, "bytes", doc.text().size());
         return CommandResult::data(std::move(data));
     };
-    auto writeDoc = [&scene, readDoc](std::string text, bool created = false) -> CommandResult {
+    auto writeDoc = [&scene, state, readDoc](std::string text, bool created = false) -> CommandResult {
         if (!SceneDocStore::fits(text))
             return {false, "Documentation offset exceeds uint32", {}, "INVALID_ARGUMENT"};
         if (SceneDocStore::isWhitespaceOnly(text)) text.clear();
@@ -70,6 +70,14 @@ void registerCoreDocumentation(CommandBus& bus, SceneStore& scene,
         if (text != doc.text()) {
             doc.sealUndoBarrier();
             doc.setText(std::move(text), true);
+            if (state && state->effects) {
+                state->effects->emitPostEffect(HostEffectKind::DocsPopupNotify, reply::record({
+                    {"version", doc.versionToken()},
+                    {"revision", doc.revision()},
+                    {"text", doc.text()},
+                    {"deleted", doc.text().empty()}
+                }));
+            }
         }
         return readDoc(created);
     };
@@ -195,6 +203,10 @@ void registerCorePluginsReadOnly(CommandBus& bus, const std::shared_ptr<FrameAiS
     bus.registerCommand(
         {"plugins.list", "List discovered and registered Frame plugins", {}},
         [state](const CommandArgs&) -> CommandResult {
+            if (state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::PluginRuntimeOp,
+                    reply::record({{"op", "list"}}));
+            }
             return CommandResult::data(state->plugins->listValue(false));
         });
 
@@ -203,6 +215,10 @@ void registerCorePluginsReadOnly(CommandBus& bus, const std::shared_ptr<FrameAiS
          {{"plugin", ArgType::String, true}}},
         [state](const CommandArgs& args) -> CommandResult {
             const std::string& pid = *CommandBus::getArg<std::string>(args, "plugin");
+            if (state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::PluginRuntimeOp,
+                    reply::record({{"op", "describe"}, {"plugin", pid}}));
+            }
             if (!state->plugins->find(pid)) return {false, "Plugin not found: " + pid};
             return CommandResult::data(state->plugins->describeValue(pid));
         });
@@ -222,6 +238,25 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             const f64 x = readDouble(args, "x", 0.0);
             const f64 y = readDouble(args, "y", 0.0);
             if (!std::isfinite(x) || !std::isfinite(y)) return {false, "x and y must be finite"};
+            if (!meshes && state->effects) {
+                auto* fx = state->effects;
+                const u32 rSlot = fx->nextRequestSlot();
+                if (const auto* rep = fx->replyFor(rSlot)) {
+                    if (!rep->ok) {
+                        return {false, rep->errorMessage.empty() ? "Viewport pick failed" : rep->errorMessage,
+                                {}, staticErrorCode(rep->errorCode)};
+                    }
+                    EntityId hitId = EntityId::invalid();
+                    if (const auto* idF = rep->data.findKey("id"); idF && idF->kind == FrameValue::Kind::String) {
+                        if (auto g = Guid128::fromHex(idF->strVal)) hitId = scene.findByGuid(*g);
+                    }
+                    return CommandResult::data(rep->data, hitId);
+                }
+                fx->queueRequest(rSlot, HostEffectKind::GpuRayPick, reply::record({
+                    {"op", "viewPick"}, {"x", x}, {"y", y}, {"view", state->activeViewIndex}
+                }));
+                return CommandResult::suspendForHostEffects();
+            }
             const ScreenPickResult pick = pickSceneAtScreenPx(scene, meshes, *state, x, y, SplinePick::Navigation);
             if (!pick.hit || !pick.ownerId.isValid() || !scene.isAlive(pick.ownerId)) {
                 return CommandResult::data(reply::record({{"hit", false}, {"point", nullptr},
@@ -235,7 +270,10 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
     bus.registerCommand(
         {"view.project", "Project a world point (or local point on an object) to CSS screen coordinates in the active view.",
          {{"point", ArgType::Vec3d, true}, {"id", ArgType::EntityId, false}}},
-        [&scene, state](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::ViewWindowOp, "viewProject", args);
+            }
             const Vec3d pMm = *CommandBus::getArg<Vec3d>(args, "point");
             if (!std::isfinite(pMm.x) || !std::isfinite(pMm.y) || !std::isfinite(pMm.z)) {
                 return {false, "point must be finite", {}, "INVALID_ARGUMENT"};
@@ -313,8 +351,18 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
           {"snap", ArgType::Bool, false}, {"quantize", ArgType::Bool, false}, {"pivot", ArgType::Bool, false},
           {"uv", ArgType::Bool, false}, {"focus", ArgType::String, false}, {"focusSelection", ArgType::Bool, false}}},
         [&scene, meshes, state, hostView](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::ViewWindowOp, "viewSet", args);
+            }
             const auto* hv = hostView();
-            const std::vector<u32> openDetached = (hv && hv->openDetachedIndices) ? hv->openDetachedIndices() : std::vector<u32>{};
+            std::vector<u32> openDetached;
+            if (hv && hv->openDetachedIndices) {
+                openDetached = hv->openDetachedIndices();
+            } else {
+                for (const auto& e : state->windowRegistry.entries()) {
+                    if (e.detached) openDetached.push_back(e.index);
+                }
+            }
 
             // Build atomic ViewSetRequest and validate all inputs BEFORE mutating viewport state.
             view::ViewSetRequest req{};
@@ -371,12 +419,13 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
 
             view::ViewSetContext ctx{};
             ctx.currentIndex            = hv ? hv->activeViewIndex() : state->activeViewIndex;
-            ctx.currentDetached         = hv && hv->isActiveDetached ? hv->isActiveDetached() : false;
+            ctx.currentDetached         = hv && hv->isActiveDetached ? hv->isActiveDetached()
+                : (std::find(openDetached.begin(), openDetached.end(), state->activeViewIndex) != openDetached.end());
             ctx.mainNavOwnedByAnimation = scene.isCameraNavigationOwnedByAnimation(scene.firstEnabledCamera());
             ctx.currentSnap             = hv && hv->isSnapEnabled ? hv->isSnapEnabled() : state->snapEnabled;
             ctx.currentQuantize         = hv && hv->isQuantizeEnabled ? hv->isQuantizeEnabled() : state->quantizeEnabled;
             ctx.currentPivot            = hv && hv->isPivotEdit ? hv->isPivotEdit() : state->pivotEdit;
-            ctx.currentUv               = hv && hv->isUvProjection ? hv->isUvProjection() : false;
+            ctx.currentUv               = hv && hv->isUvProjection ? hv->isUvProjection() : state->uvProjection;
             ctx.openDetachedIndices     = openDetached;
 
             view::ViewSetPlan plan{};
@@ -455,6 +504,15 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                             for (const Vec3f& pt : (*meshes)[mi].positions) {
                                 box.expand(wm.transformPoint({pt.x, pt.y, pt.z}).toFloat());
                             }
+                        } else if (HostMeshMeta meta{}; !meshes && scene.resolveMeshMeta(mi, meta) &&
+                                   meta.localBounds.min.x <= meta.localBounds.max.x) {
+                            for (int ix = 0; ix < 2; ++ix)
+                                for (int iy = 0; iy < 2; ++iy)
+                                    for (int iz = 0; iz < 2; ++iz)
+                                        box.expand(wm.transformPoint({
+                                            ix ? meta.localBounds.max.x : meta.localBounds.min.x,
+                                            iy ? meta.localBounds.max.y : meta.localBounds.min.y,
+                                            iz ? meta.localBounds.max.z : meta.localBounds.min.z}).toFloat());
                         } else if (mi != kInvalidU32) {
                             const BoundingSphere4f sp = scene.localSpheres()[sl];
                             const Vec3f c = wm.transformPoint({sp.x, sp.y, sp.z}).toFloat();
@@ -556,13 +614,14 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             state->pivotEdit       = plan.finalPivot;
             state->quantizeEnabled = plan.finalQuantize;
             state->snapEnabled     = plan.finalSnap;
+            state->uvProjection    = plan.finalUv;
 
             auto frameEntities = [&](const std::vector<EntityId>& targets) {
                 if (targets.empty()) return;
                 refreshTransforms(scene, *state);
                 Aabb3f box{};
-                for (EntityId eid : targets) {
-                    if (!eid.isValid() || !scene.isAlive(eid)) continue;
+                auto expandEntity = [&](EntityId eid) {
+                    if (!eid.isValid() || !scene.isAlive(eid)) return;
                     const u32 sl = scene.toDense(eid);
                     const Mat4d wm = scene.placedEntityWorld(eid, scene.worldTransforms()[sl]);
                     const u32 mi = scene.meshIndices()[sl];
@@ -570,14 +629,56 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                         for (const Vec3f& p : (*meshes)[mi].positions) {
                             box.expand(wm.transformPoint({p.x, p.y, p.z}).toFloat());
                         }
+                    } else if (HostMeshMeta meta{}; !meshes && scene.resolveMeshMeta(mi, meta) &&
+                               meta.localBounds.min.x <= meta.localBounds.max.x) {
+                        for (int ix = 0; ix < 2; ++ix)
+                            for (int iy = 0; iy < 2; ++iy)
+                                for (int iz = 0; iz < 2; ++iz)
+                                    box.expand(wm.transformPoint({
+                                        ix ? meta.localBounds.max.x : meta.localBounds.min.x,
+                                        iy ? meta.localBounds.max.y : meta.localBounds.min.y,
+                                        iz ? meta.localBounds.max.z : meta.localBounds.min.z}).toFloat());
+                    } else if (const auto* sd = scene.splineData(eid); sd && !sd->cage.vertices.empty()) {
+                        for (const auto& sv : sd->cage.vertices) {
+                            box.expand(wm.transformPoint(sv.pos).toFloat());
+                        }
                     } else if (mi != kInvalidU32) {
                         const BoundingSphere4f sp = scene.localSpheres()[sl];
                         const Vec3f c = wm.transformPoint({sp.x, sp.y, sp.z}).toFloat();
                         const f32 r = std::max(sp.r, 0.05f);
                         box.expand({c.x - r, c.y - r, c.z - r});
                         box.expand({c.x + r, c.y + r, c.z + r});
-                    } else {
-                        const Vec3f c = wm.translationVec().toFloat();
+                    }
+                };
+                for (EntityId root : targets) {
+                    if (!root.isValid() || !scene.isAlive(root)) continue;
+                    const EntityKind gk = scene.kinds()[scene.toDense(root)];
+                    if (gk == EntityKind::Instance || gk == EntityKind::Symmetry || gk == EntityKind::Cloner) {
+                        std::vector<EvaluatedOccurrence> occs;
+                        if (scene.collectGeneratorOccurrencesFor(root, occs, true)) {
+                            for (const auto& o : occs) {
+                                HostMeshMeta meta{};
+                                if (meshes && o.meshIndex < meshes->size() && !(*meshes)[o.meshIndex].positions.empty()) {
+                                    for (const Vec3f& p : (*meshes)[o.meshIndex].positions)
+                                        box.expand(o.world.transformPoint({p.x, p.y, p.z}).toFloat());
+                                } else if (!meshes && scene.resolveMeshMeta(o.meshIndex, meta) &&
+                                           meta.localBounds.min.x <= meta.localBounds.max.x) {
+                                    for (int ix = 0; ix < 2; ++ix)
+                                        for (int iy = 0; iy < 2; ++iy)
+                                            for (int iz = 0; iz < 2; ++iz)
+                                                box.expand(o.world.transformPoint({
+                                                    ix ? meta.localBounds.max.x : meta.localBounds.min.x,
+                                                    iy ? meta.localBounds.max.y : meta.localBounds.min.y,
+                                                    iz ? meta.localBounds.max.z : meta.localBounds.min.z}).toFloat());
+                                }
+                            }
+                        }
+                    }
+                    const auto sub = scene.subtreeOf(root);
+                    for (EntityId eid : sub) expandEntity(eid);
+                    if (box.min.x > box.max.x) {
+                        const u32 sl = scene.toDense(root);
+                        const Vec3f c = scene.worldTransforms()[sl].translationVec().toFloat();
                         const f32 r = 0.05f;
                         box.expand({c.x - r, c.y - r, c.z - r});
                         box.expand({c.x + r, c.y + r, c.z + r});
@@ -600,11 +701,35 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 state->viewCams[state->activeViewIndex] = state->activeViewCam;
                 if (state->viewport.setActive) state->viewport.setActive(state->activeViewCam);
             }
+            ++state->viewRevision;
             const auto record = hash::cameraRecord(scene, state->perspective());
             const auto camArr = record.values();
+            const std::string shadeTok = canonicalShadingName(scene.savedViewShading(static_cast<u8>(state->activeViewIndex)));
+            const std::string modeTok = getLiveSelectionMode(state);
+            if (state->effects) {
+                const std::string focusHex = ((plan.applyMask & view::kViewHasFocus) && focusTarget.isValid() && scene.isAlive(focusTarget))
+                    ? scene.guids()[scene.toDense(focusTarget)].toHex() : std::string{};
+                state->effects->emitPostEffect(HostEffectKind::ViewApply, reply::record({
+                    {"applyMask", plan.applyMask},
+                    {"index", state->activeViewIndex},
+                    {"single", state->activeViewSingle},
+                    {"shading", shadeTok},
+                    {"shadingSaved", plan.shadingSaved},
+                    {"mode", modeTok},
+                    {"coordinates", state->coordSpace},
+                    {"pivotEdit", state->pivotEdit},
+                    {"quantize", state->quantizeEnabled},
+                    {"snap", state->snapEnabled},
+                    {"uvProjection", plan.finalUv},
+                    {"focus", focusHex},
+                    {"focusSelection", (plan.applyMask & view::kViewHasFocusSelection) != 0u},
+                    {"cameraChanged", cameraOrViewChanged},
+                    {"camera", reply::list(camArr)}
+                }));
+            }
             return CommandResult::fields({{"index", state->activeViewIndex}, {"single", state->activeViewSingle},
-                {"shading", canonicalShadingName(scene.savedViewShading(static_cast<u8>(state->activeViewIndex)))},
-                {"mode", getLiveSelectionMode(state)}, {"camera", reply::list(camArr)}});
+                {"shading", shadeTok},
+                {"mode", modeTok}, {"camera", reply::list(camArr)}});
         });
 
     bus.registerCommand(
@@ -626,9 +751,19 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         [state](const CommandArgs& args) -> CommandResult {
             const i64 idx = *CommandBus::getArg<i64>(args, "index");
             const std::string act = toLowerCopy(*CommandBus::getArg<std::string>(args, "action"));
+            if (act != "open" && act != "close" && act != "focus" && act != "inspect")
+                return {false, "Unknown view.window action: " + act, {}, "INVALID_ARGUMENT"};
+            if (act == "open" && (idx < 0 || idx > 3))
+                return {false, "Invalid view instance", {}, "INVALID_ARGUMENT"};
+            if (idx < 0 || idx > static_cast<i64>(UINT32_MAX))
+                return {false, "Invalid view instance", {}, "INVALID_ARGUMENT"};
+            if (state->effects) {
+                ++state->viewRevision;
+                return suspendForHostEffect(*state, HostEffectKind::ViewWindowOp,
+                    reply::record({{"op", "window"}, {"action", act}, {"index", idx}}));
+            }
             std::string err;
             if (act == "open") {
-                if (idx < 0 || idx > 3) return {false, "Invalid view instance", {}, "INVALID_ARGUMENT"};
                 u32 newIdx = 0u, slot = 0u;
                 if (state->windowRegistry.open(static_cast<u8>(idx), false, newIdx, slot, err) != view::ViewStatus::Ok) {
                     return {false, err, {}, "INVALID_ARGUMENT"};
@@ -636,7 +771,6 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 return CommandResult::fields({{"windows", state->windowRegistry.entries().size()}, {"index", newIdx}, {"slot", slot}});
             }
             if (act == "close") {
-                if (idx < 0 || idx > static_cast<i64>(UINT32_MAX)) return {false, "Invalid view instance", {}, "INVALID_ARGUMENT"};
                 u32 fb = 0u;
                 if (state->windowRegistry.close(static_cast<u32>(idx), false, fb, err) != view::ViewStatus::Ok) {
                     return {false, err, {}, "INVALID_ARGUMENT"};
@@ -644,19 +778,21 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 return CommandResult::fields({{"windows", state->windowRegistry.entries().size()}, {"index", idx}, {"active", fb}});
             }
             if (act == "focus") {
-                if (idx < 0 || idx > static_cast<i64>(UINT32_MAX)) return {false, "Invalid view instance", {}, "INVALID_ARGUMENT"};
                 if (state->windowRegistry.focus(static_cast<u32>(idx), err) != view::ViewStatus::Ok) {
                     return {false, err, {}, "INVALID_ARGUMENT"};
                 }
                 return CommandResult::fields({{"windows", state->windowRegistry.entries().size()}, {"index", idx}});
             }
-            if (act != "inspect") return {false, "Unknown view.window action: " + act, {}, "INVALID_ARGUMENT"};
             return CommandResult::fields({{"windows", state->windowRegistry.entries().size()}, {"index", idx}});
         });
 
     bus.registerCommand(
         {"view.windows", "List active viewport windows", {}},
         [state](const CommandArgs&) -> CommandResult {
+            if (state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::ViewWindowOp,
+                    reply::record({{"op", "windows"}}));
+            }
             const auto& rows = state->windowRegistry.entries();
             auto views = reply::array(rows.size());
             for (const auto& e : rows) {
@@ -677,6 +813,10 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 return CommandResult::fields({{"running", out.running}, {"ready", true}, {"visible", out.visible},
                     {"samples", out.samples}, {"width", out.width}, {"height", out.height}, {"dxr", out.dxr}});
             }
+            if (state->effects) {
+                state->renderRunning = true;
+                return suspendForHostEffect(*state, HostEffectKind::RenderRuntimeOp, reply::record({{"op", "start"}}));
+            }
             state->renderRunning = true;
             return CommandResult::fields({{"running", true}, {"samples", state->renderSamples}});
         });
@@ -687,6 +827,10 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             if (const auto* hr = hostRender()) {
                 if (hr->stop) hr->stop();
                 return CommandResult::fields({{"running", false}, {"visible", false}});
+            }
+            if (state->effects) {
+                state->renderRunning = false;
+                return suspendForHostEffect(*state, HostEffectKind::RenderRuntimeOp, reply::record({{"op", "stop"}}));
             }
             state->renderRunning = false;
             return CommandResult::fields({{"running", false}, {"visible", false}});
@@ -712,6 +856,13 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     {"renderer", st.dxr ? "Path tracer" : "Viewport"},
                     {"shadingMode", static_cast<u32>(scene.savedShadingMode())}});
             }
+            if (state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::RenderRuntimeOp, reply::record({
+                    {"op", "inspect"},
+                    {"hasCamera", scene.firstEnabledCamera().isValid()},
+                    {"shadingMode", static_cast<u32>(scene.savedShadingMode())}
+                }));
+            }
             return CommandResult::fields({{"running", state->renderRunning}, {"samples", state->renderSamples},
                 {"shadingMode", static_cast<u32>(scene.savedShadingMode())}});
         });
@@ -720,7 +871,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         {"render.export", "Render current frame or sequence synchronously and return PNG/MP4 bytes/metadata",
          {{"kind", ArgType::String, true}, {"start", ArgType::Int, false},
           {"end", ArgType::Int, false}, {"download", ArgType::Bool, false}}},
-        [hostRender](const CommandArgs& args) -> CommandResult {
+        [&scene, state, hostRender](const CommandArgs& args) -> CommandResult {
             const std::string& k = *CommandBus::getArg<std::string>(args, "kind");
             render_cfg::RenderExportKind ek{};
             if (!render_cfg::parseRenderExportKind(k, true, ek)) {
@@ -739,13 +890,18 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     {"mime", "image/png"}, {"bytes", exp.pngBytes.size()},
                     {"dataUrl", "data:image/png;base64," + hash::encodeBase64(exp.pngBytes)}});
             }
+            if (state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::RenderRuntimeOp, reply::record({
+                    {"op", "export"}, {"args", commandArgsToFrameValue(scene, args)}
+                }));
+            }
             return CommandResult::fields({{"kind", k}, {"status", "queued"}});
         });
 
     bus.registerCommand(
         {"render.pixels", "Sample display RGBA or linear radiance at coordinates in the rendered buffer",
          {{"points", ArgType::Any, true}, {"linear", ArgType::Bool, false}, {"view", ArgType::Int, false}}},
-        [hostRender, parsePixelPoints, buildPixelReply](const CommandArgs& args) -> CommandResult {
+        [&scene, state, hostRender, parsePixelPoints, buildPixelReply](const CommandArgs& args) -> CommandResult {
             std::vector<std::array<f64, 2>> pts;
             if (!parsePixelPoints(args, pts)) {
                 return {false, "Expected pixel coordinates", {}, "INVALID_ARGUMENT"};
@@ -753,6 +909,11 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             const bool linear = CommandBus::getArg<bool>(args, "linear") && *CommandBus::getArg<bool>(args, "linear");
             if (const auto* hr = hostRender(); hr && hr->readRenderPixels) {
                 return buildPixelReply(hr->readRenderPixels(pts, linear), true, linear);
+            }
+            if (state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::RenderRuntimeOp, reply::record({
+                    {"op", "renderPixels"}, {"args", commandArgsToFrameValue(scene, args)}
+                }));
             }
             return CommandResult::fields({{"sampled", false}, {"pixels", reply::array()}, {"meanLuma", nullptr}});
         });
@@ -939,6 +1100,46 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     rows[scene.toDense(roots[i])].roots[side] = static_cast<u32>(i);
             }
             if (!clearance::groupParts(rows)) return {false, "Invalid part hierarchy"};
+            if (!meshes && state->effects) {
+                std::vector<u32> neededMeshes;
+                std::unordered_set<u32> seenMi;
+                auto noteMi = [&](u32 mi) {
+                    HostMeshMeta meta{};
+                    if (mi != kInvalidU32 && seenMi.insert(mi).second && scene.resolveMeshMeta(mi, meta) && meta.vertexCount > 0u) {
+                        neededMeshes.push_back(mi);
+                    }
+                };
+                for (const auto& occ : allOccs) {
+                    const u32 slot = scene.toDense(occ.ownerId);
+                    if (slot < rows.size() && (rows[slot].roots[0] != kInvalidU32 || rows[slot].roots[1] != kInvalidU32))
+                        noteMi(occ.meshIndex);
+                }
+                for (u32 side : {0u, 1u}) {
+                    for (EntityId root : (side ? toIds : fromIds)) {
+                        scene.visitSubtree(root, [&](EntityId, u32 sl) { noteMi(scene.meshIndices()[sl]); return true; });
+                    }
+                }
+                {
+                    auto* fx = state->effects;
+                    const u32 rSlot = fx->nextRequestSlot();
+                    if (const auto* rep = fx->replyFor(rSlot)) {
+                        if (!rep->ok) {
+                            return {false, rep->errorMessage.empty() ? "Mesh readback failed" : rep->errorMessage,
+                                    {}, staticErrorCode(rep->errorCode)};
+                        }
+                        return CommandResult::data(rep->data);
+                    } else {
+                        hash::FrameValue params = commandArgsToFrameValue(scene, args);
+                        params.set("op", hash::FrameValue::makeString("measureMeshes"));
+                        params.set("fullLod", hash::FrameValue::makeBool(true));
+                        auto miArr = reply::array(neededMeshes.size());
+                        for (u32 mi : neededMeshes) reply::item(miArr, mi);
+                        params.set("meshIndices", std::move(miArr));
+                        fx->queueRequest(rSlot, HostEffectKind::MeshReadback, std::move(params));
+                        return CommandResult::suspendForHostEffects();
+                    }
+                }
+            }
             std::vector<EntityId> fullDetail;
             if (meshes && scene.hasReducedPatchMeshes()) {
                 for (u32 slot = 0; slot < rows.size(); ++slot) {
@@ -1124,7 +1325,10 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
           {"startAttachment", ArgType::Any, false}, {"endAttachment", ArgType::Any, false},
           {"section", ArgType::Any, false}, {"initialTwistDeg", ArgType::Double, false},
           {"approxAngleDeg", ArgType::Double, false}, {"create", ArgType::Any, false}}},
-        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::MeshEditKernel, "beltRoute", args);
+            }
             const ValueArgument rollersInput{args, "rollers"};
             if (!rollersInput) return {false, "Missing required array 'rollers'"};
             const auto& rollersJ = rollersInput.value();
@@ -1210,6 +1414,23 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                             }
                             if (maxR > 0.0) rl.pitchRadius = maxR;
                         }
+                    } else if (HostMeshMeta meta{}; !meshes && scene.resolveMeshMeta(scene.meshIndices()[sl], meta) &&
+                               meta.localBounds.min.x <= meta.localBounds.max.x) {
+                        const Mat4d placedM = scene.meshPlacedFrame(scene.meshIndices()[sl], wm);
+                        rl.center = placedM.translationVec() * 1000.0;
+                        f64 maxR = 0.0;
+                        for (int ix = 0; ix < 2; ++ix)
+                            for (int iy = 0; iy < 2; ++iy)
+                                for (int iz = 0; iz < 2; ++iz) {
+                                    const Vec3d lp{
+                                        ix ? meta.localBounds.max.x : meta.localBounds.min.x,
+                                        iy ? meta.localBounds.max.y : meta.localBounds.min.y,
+                                        iz ? meta.localBounds.max.z : meta.localBounds.min.z};
+                                    const Vec3d dp = placedM.transformPoint(lp) * 1000.0 - rl.center;
+                                    const Vec3d rad = dp - rl.axis * dot(dp, rl.axis);
+                                    maxR = std::max(maxR, std::hypot(rad.x, rad.y, rad.z));
+                                }
+                        if (maxR > 0.0) rl.pitchRadius = maxR;
                     }
                 }
                 if (const auto* cJ = rj.findKey("center")) {
@@ -1272,6 +1493,13 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     desc.name = objName;
                     desc.parent = parentId;
                     desc.kind = (mode == "spline") ? EntityKind::Spline : EntityKind::SplinePatch;
+                    if (const auto* matJ = cj.findKey("material"); matJ && matJ->kind == FrameValue::Kind::String && !matJ->strVal.empty()) {
+                        u32 mIdx = kInvalidU32;
+                        if (!resolveMaterialToken(scene, matJ->strVal, mIdx)) {
+                            return {false, "Unknown create.material: " + matJ->strVal, {}, "NOT_FOUND"};
+                        }
+                        desc.materialId = mIdx;
+                    }
                     const EntityId created = scene.createEntityWithUndo(desc, "Belt Route");
                     if (created.isValid()) {
                         SplineNodeData snd{};
@@ -1285,6 +1513,11 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                             scene.setSplinePatchParams(created, sp, false);
                             if (meshes) {
                                 scene.publishCad(*meshes, &jobs);
+                            } else if (state->effects) {
+                                state->effects->emitPostEffect(HostEffectKind::CadPublish, reply::record({
+                                    {"owners", reply::list(std::array<std::string, 1>{scene.guids()[scene.toDense(created)].toHex()})},
+                                    {"forceFullLod", false}
+                                }));
                             }
                         }
                         scene.refreshLastCreateUndoSnapshot(created);
@@ -1324,7 +1557,10 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         {"stock.audit", "Audit stock sheet cut layouts: separate consumed (installed) part area from unconsumed spares and flag contour gaps below cutterAllowance",
          {{"sheets", ArgType::Any, false}, {"cutterAllowance", ArgType::Double, false},
           {"edgeAllowance", ArgType::Double, false}, {"checkSheetEdge", ArgType::Bool, false}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::MeshReadback, "stockAudit", args);
+            }
             JobSystem jobs(1);
             scene.evaluateHierarchy(jobs);
 
@@ -1514,9 +1750,20 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
     bus.registerCommand(
         {"diagnostics.normals", "Validate canonical mesh logical crease-aliases, unit-length finite normals, and corner-normal samples",
          {{"id", ArgType::EntityId, true}, {"corners", ArgType::Any, false}}},
-        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             const EntityId eid = *CommandBus::getArg<EntityId>(args, "id");
-            if (!eid.isValid() || !scene.isAlive(eid) || !meshes) return {false, "Entity not alive"};
+            if (!eid.isValid() || !scene.isAlive(eid)) return {false, "Entity not alive"};
+            if (!meshes) {
+                const u32 sl = scene.toDense(eid);
+                u32 mi = scene.meshIndices()[sl];
+                if (state->effects) {
+                    hash::FrameValue params = commandArgsToFrameValue(scene, args);
+                    params.set("op", hash::FrameValue::makeString("diagnostics.normals"));
+                    params.set("meshIndex", hash::FrameValue::makeNumber(static_cast<f64>(mi)));
+                    return suspendForHostEffect(*state, HostEffectKind::MeshReadback, std::move(params));
+                }
+                return {false, "Mesh diagnostics unavailable without GPU host", {}, "UNAVAILABLE"};
+            }
             const auto* mesh = inspectionMesh(scene, *meshes, eid);
             if (!mesh) return {false, "Object has no mesh", {}, "UNSUPPORTED"};
             const CanonicalMesh& cm = *mesh;
@@ -1578,10 +1825,20 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
     bus.registerCommand(
         {"diagnostics.appearance", "Report authored UV corner SHA-256/samples and per-tag material face coverage on an entity",
          {{"id", ArgType::EntityId, true}, {"corners", ArgType::Any, false}, {"faces", ArgType::Any, false}}},
-        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive", {}, "NOT_FOUND"};
-            if (!meshes) return {false, "Object has no mesh", {}, "INVALID_ARGUMENT"};
+            if (!meshes) {
+                const u32 sl = scene.toDense(id);
+                const u32 mi = scene.meshIndices()[sl];
+                if (state->effects) {
+                    hash::FrameValue params = commandArgsToFrameValue(scene, args);
+                    params.set("op", hash::FrameValue::makeString("appearance"));
+                    params.set("meshIndex", hash::FrameValue::makeNumber(static_cast<f64>(mi)));
+                    return suspendForHostEffect(*state, HostEffectKind::MeshReadback, std::move(params));
+                }
+                return {false, "Object has no mesh", {}, "INVALID_ARGUMENT"};
+            }
             if (!scene.ensureFullPatchMeshes(*meshes, id)) {
                 return {false, "Cannot resolve full patch detail", {}, "NOT_READY"};
             }
@@ -1722,9 +1979,9 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
     bus.registerCommand(
         {"diagnostics.frame", "Render N live DX12 frames and report distinct per-frame CPU/GPU timings, scene stats, and Floating Origin",
          {{"frames", ArgType::Int, false}}},
-        [&scene, hostRender](const CommandArgs& args) -> CommandResult {
+        [&scene, state, hostRender](const CommandArgs& args) -> CommandResult {
             const auto* nFramesP = CommandBus::getArg<i64>(args, "frames");
-            const i64 nFrames = nFramesP ? *nFramesP : 1;
+            const i64 nFrames = nFramesP ? *nFramesP : ((!hostRender() && state->effects) ? 3 : 1);
             if (nFrames < 1) return {false, "frames must be positive", {}, "INVALID_ARGUMENT"};
             if (const auto* hr = hostRender(); hr && hr->measureFrames) {
                 std::vector<HostFrameTiming> measured;
@@ -1748,6 +2005,11 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 reply::field(base.value->root, "frames", std::move(frames));
                 return base;
             }
+            if (state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::RenderRuntimeOp, reply::record({
+                    {"op", "measureFrames"}, {"frames", std::min<i64>(nFrames, 1024)}
+                }));
+            }
             // Only a rendering host can publish measured frames.
             auto r = sceneDiagnostics(scene);
             reply::field(r.value->root, "frames", reply::array());
@@ -1756,7 +2018,10 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
 
     bus.registerCommand(
         {"diagnostics.import", "Report imported entities, preserved unknown HASH records, and entity link errors", {}},
-        [&scene](const CommandArgs&) -> CommandResult {
+        [&scene, state](const CommandArgs&) -> CommandResult {
+            if (state->hasHostImportReport) {
+                return CommandResult::data(state->hostImportReport ? *state->hostImportReport : FrameValue::makeNull());
+            }
             u32 errs = 0;
             for (u32 i = 0; i < scene.count(); ++i) if (scene.entityError(scene.entityIds()[i])) ++errs;
             return CommandResult::fields({{"entities", scene.count()}, {"unknownHashRecords", scene.unknownHashRecords().size()},
@@ -1767,16 +2032,37 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         {"diagnostics.mesh", "Validate polygon mesh topology, degenerate triangles, NaNs, and SHA-256 geometry digests",
          {{"id", ArgType::EntityId, true}, {"geometry", ArgType::Bool, false},
           {"cells", ArgType::Any, false}, {"volumeOrigin", ArgType::Vec3d, false}}},
-        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
-            if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
-            if (!scene.ensureFullPatchMeshes(*meshes, id)) return {false, "Cannot resolve full patch detail"};
+            if (!id.isValid() || !scene.isAlive(id)) return {false, "Mesh not available"};
             const u32 sl = scene.toDense(id);
             const u32 mi = scene.meshIndices()[sl];
+            const bool wantGeom = CommandBus::getArg<bool>(args, "geometry") ? *CommandBus::getArg<bool>(args, "geometry") : false;
+            if (!meshes) {
+                if (state->effects) {
+                    hash::FrameValue params = commandArgsToFrameValue(scene, args);
+                    params.set("op", hash::FrameValue::makeString("diagnostics.mesh"));
+                    params.set("meshIndex", hash::FrameValue::makeNumber(static_cast<f64>(mi)));
+                    return suspendForHostEffect(*state, HostEffectKind::MeshReadback, std::move(params));
+                }
+                HostMeshMeta meta{};
+                if (!scene.resolveMeshMeta(mi, meta)) return {false, "Entity has no polygon mesh"};
+                if (!wantGeom && !args.contains("cells")) {
+                    const Vec3d originMm = scene.meshLocalOrigin(mi) * 1000.0;
+                    const auto world = [originMm](Vec3f v) {
+                        return reply::xyz(Vec3d{v.x, v.y, v.z} * 1000.0 + originMm);
+                    };
+                    return CommandResult::fields({{"id", scene.guids()[sl].toHex()},
+                        {"vertices", meta.vertexCount}, {"vertexCount", meta.vertexCount},
+                        {"triangles", meta.triCount}, {"triangleCount", meta.triCount},
+                        {"bounds", reply::record({{"min", world(meta.localBounds.min)}, {"max", world(meta.localBounds.max)}})}}, id);
+                }
+                return {false, "Mesh not available"};
+            }
+            if (!scene.ensureFullPatchMeshes(*meshes, id)) return {false, "Cannot resolve full patch detail"};
             if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
             const CanonicalMesh& cm = (*meshes)[mi];
             const u32 tc = static_cast<u32>(cm.indices.size() / 3u);
-            const bool wantGeom = CommandBus::getArg<bool>(args, "geometry") ? *CommandBus::getArg<bool>(args, "geometry") : false;
             std::vector<f32> posMm;
             std::vector<u32> logIdx;
             bool allFinite = true;
@@ -1816,7 +2102,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
     bus.registerCommand(
         {"diagnostics.pixels", "Read exact viewport framebuffer RGBA colors at CSS screen coordinates",
          {{"points", ArgType::Any, true}, {"presentation", ArgType::Bool, false}}},
-        [hostRender, parsePixelPoints, buildPixelReply](const CommandArgs& args) -> CommandResult {
+        [&scene, state, hostRender, parsePixelPoints, buildPixelReply](const CommandArgs& args) -> CommandResult {
             std::vector<std::array<f64, 2>> pts;
             if (!parsePixelPoints(args, pts)) {
                 return {false, "Expected pixel coordinates", {}, "INVALID_ARGUMENT"};
@@ -1824,13 +2110,21 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             if (const auto* hr = hostRender(); hr && hr->readViewportPixels) {
                 return buildPixelReply(hr->readViewportPixels(pts), false, false);
             }
+            if (state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::RenderRuntimeOp, reply::record({
+                    {"op", "viewportPixels"}, {"args", commandArgsToFrameValue(scene, args)}
+                }));
+            }
             return CommandResult::fields({{"available", false}, {"pixels", reply::array()}, {"nonBackgroundPixels", 0}});
         });
 
     bus.registerCommand(
         {"diagnostics.replicas", "Report generator-expanded occurrences (Instance, Symmetry, Cloner) and mirror determinants",
          {{"id", ArgType::EntityId, true}, {"limit", ArgType::Int, false}, {"offset", ArgType::Int, false}}},
-        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::MeshReadback, "diagnosticsReplicas", args);
+            }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             const auto* requested = CommandBus::getArg<i64>(args, "limit");
@@ -1870,6 +2164,9 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 if (meshes && o.meshIndex < meshes->size()) {
                     vCount = static_cast<u32>((*meshes)[o.meshIndex].positions.size());
                     tCount = static_cast<u32>((*meshes)[o.meshIndex].indices.size() / 3u);
+                } else if (HostMeshMeta meta{}; !meshes && scene.resolveMeshMeta(o.meshIndex, meta)) {
+                    vCount = meta.vertexCount;
+                    tCount = meta.triCount;
                 } else if (o.meshIndex == kInvalidU32) {
                     isCurve = true;
                 }
@@ -1951,40 +2248,71 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             const u32 mi = scene.meshIndices()[scene.toDense(id)];
             std::vector<f32> outWeights;
             u32 influenced = 0u;
+            if (!meshes && state->effects) {
+                hash::FrameValue params = commandArgsToFrameValue(scene, args);
+                params.set("op", hash::FrameValue::makeString("diagnostics.softSelection"));
+                params.set("meshIndex", hash::FrameValue::makeNumber(static_cast<f64>(mi)));
+                return suspendForHostEffect(*state, HostEffectKind::MeshReadback, std::move(params));
+            }
             if (!arr.arrayVal.empty()) {
-                if (!meshes || mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
-                const auto topo = mesh_edit::LogicalMeshTopology::build((*meshes)[mi]);
-                const u32 nVerts = topo.logicalVertexCount();
-                std::vector<u32> reqVerts;
-                reqVerts.reserve(arr.arrayVal.size());
-                for (const auto& el : arr.arrayVal) {
-                    i64 vi = -1;
-                    if (!exactIndex(el, vi) || vi < 0 || static_cast<u32>(vi) >= nVerts) {
-                        return {false, "Vertex index out of range"};
-                    }
-                    reqVerts.push_back(static_cast<u32>(vi));
-                }
-                bool softEn = state->softSelEnabled;
-                f64 softRadMm = state->softSelRadius;
-                if (state->viewport.getSoftSelection) state->viewport.getSoftSelection(softEn, softRadMm);
-                if (!softEn) {
-                    outWeights.assign(reqVerts.size(), 0.0f);
-                } else {
-                    std::vector<u32> seeds;
-                    if (getLiveSelectionMode(state) == "vertex" && scene.selectedEntity() == id) {
-                        for (const auto& tok : state->selectedComponents) {
-                            u32 vi = 0;
-                            if (comp_sel::parseStrictU32(tok, vi) && vi < nVerts) seeds.push_back(vi);
+                if (!meshes) {
+                    HostMeshMeta meta{};
+                    if (!scene.resolveMeshMeta(mi, meta)) return {false, "Entity has no polygon mesh"};
+                    const u32 nVerts = meta.vertexCount;
+                    std::vector<u32> reqVerts;
+                    reqVerts.reserve(arr.arrayVal.size());
+                    for (const auto& el : arr.arrayVal) {
+                        i64 vi = -1;
+                        if (!exactIndex(el, vi) || vi < 0 || static_cast<u32>(vi) >= nVerts) {
+                            return {false, "Vertex index out of range"};
                         }
+                        reqVerts.push_back(static_cast<u32>(vi));
                     }
-                    JobSystem jobs(1);
-                    scene.evaluateHierarchy(jobs);
-                    const f64 radMeters = softRadMm * 0.001;
-                    const Mat4d worldM = scene.worldTransforms()[scene.toDense(id)];
-                    const std::vector<f32> allWeights = mesh_edit::computeSoftSelectionWeights(topo, seeds, radMeters, &worldM);
-                    for (f32 w : allWeights) if (w > 0.0f) ++influenced;
-                    outWeights.reserve(reqVerts.size());
-                    for (u32 vi : reqVerts) outWeights.push_back(vi < allWeights.size() ? allWeights[vi] : 0.0f);
+                    if (!state->softSelEnabled) {
+                        outWeights.assign(reqVerts.size(), 0.0f);
+                    } else if (state->effects) {
+                        hash::FrameValue params = commandArgsToFrameValue(scene, args);
+                        params.set("op", hash::FrameValue::makeString("diagnostics.softSelection"));
+                        params.set("meshIndex", hash::FrameValue::makeNumber(static_cast<f64>(mi)));
+                        return suspendForHostEffect(*state, HostEffectKind::MeshReadback, std::move(params));
+                    } else {
+                        return {false, "Entity has no polygon mesh"};
+                    }
+                } else {
+                    if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
+                    const auto topo = mesh_edit::LogicalMeshTopology::build((*meshes)[mi]);
+                    const u32 nVerts = topo.logicalVertexCount();
+                    std::vector<u32> reqVerts;
+                    reqVerts.reserve(arr.arrayVal.size());
+                    for (const auto& el : arr.arrayVal) {
+                        i64 vi = -1;
+                        if (!exactIndex(el, vi) || vi < 0 || static_cast<u32>(vi) >= nVerts) {
+                            return {false, "Vertex index out of range"};
+                        }
+                        reqVerts.push_back(static_cast<u32>(vi));
+                    }
+                    bool softEn = state->softSelEnabled;
+                    f64 softRadMm = state->softSelRadius;
+                    if (state->viewport.getSoftSelection) state->viewport.getSoftSelection(softEn, softRadMm);
+                    if (!softEn) {
+                        outWeights.assign(reqVerts.size(), 0.0f);
+                    } else {
+                        std::vector<u32> seeds;
+                        if (getLiveSelectionMode(state) == "vertex" && scene.selectedEntity() == id) {
+                            for (const auto& tok : state->selectedComponents) {
+                                u32 vi = 0;
+                                if (comp_sel::parseStrictU32(tok, vi) && vi < nVerts) seeds.push_back(vi);
+                            }
+                        }
+                        JobSystem jobs(1);
+                        scene.evaluateHierarchy(jobs);
+                        const f64 radMeters = softRadMm * 0.001;
+                        const Mat4d worldM = scene.worldTransforms()[scene.toDense(id)];
+                        const std::vector<f32> allWeights = mesh_edit::computeSoftSelectionWeights(topo, seeds, radMeters, &worldM);
+                        for (f32 w : allWeights) if (w > 0.0f) ++influenced;
+                        outWeights.reserve(reqVerts.size());
+                        for (u32 vi : reqVerts) outWeights.push_back(vi < allWeights.size() ? allWeights[vi] : 0.0f);
+                    }
                 }
             }
             bool repEn = state->softSelEnabled;
@@ -1998,7 +2326,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             return result;
         });
 
-    registerCoreDocumentation(bus, scene);
+    registerCoreDocumentation(bus, scene, state);
 
     // =========================================================================
     // 12. Plugin Host (`plugins.list/describe/create/command` — exact Web schemas) & Local Collab
@@ -2009,6 +2337,10 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         {"plugins.create", "Create a declared plugin authoring owner; native JavaScript execution is unavailable",
          {{"plugin", ArgType::String, true}, {"type", ArgType::String, false}}},
         [&scene, state](const CommandArgs& args) -> CommandResult {
+            if (state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::PluginRuntimeOp,
+                    reply::record({{"op", "create"}, {"args", commandArgsToFrameValue(scene, args)}}));
+            }
             const std::string& pid = *CommandBus::getArg<std::string>(args, "plugin");
             const PluginManifest* manifest = state->plugins->find(pid);
             if (!manifest) return {false, "Plugin not found: " + pid};
@@ -2078,6 +2410,10 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         {"plugins.command", "Invoke a declared native plugin command or host availability diagnostic",
          {{"id", ArgType::String, true}, {"operation", ArgType::String, true}, {"args", ArgType::Any, false}}},
         [&bus, &scene, state](const CommandArgs& args) -> CommandResult {
+            if (state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::PluginRuntimeOp,
+                    reply::record({{"op", "command"}, {"args", commandArgsToFrameValue(scene, args)}}));
+            }
             const std::string& token = *CommandBus::getArg<std::string>(args, "id");
             const std::string& operation = *CommandBus::getArg<std::string>(args, "operation");
             std::string pid = token;

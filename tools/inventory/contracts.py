@@ -377,10 +377,11 @@ def public_rows(scan, sources, registry):
     add('transform.setLiveBatch', 'portable live transform batch',
         locate(sources, 'editor/transform_edit.cpp', 'Status planLiveBatch(') +
         locate(sources, 'editor/frame_ai_editing.cpp', 'planLiveBatch(batchNodes, batchItems, worldSpace)') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_plan_live_batch_v1(') +
-        locate(sources, WEB, 'ex.frame_wasm_plan_live_batch_v1(', 'FrameWasmCore.planLiveBatch('),
+        locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_exec_v1(') +
+        locate(sources, WEB, "register('transform.setLiveBatch', a => sessionBridge.exec('transform.setLiveBatch', a))",
+               'ex.frame_wasm_doc_session_exec_v1('),
         'Sort parent-first, preserve shear on position-only edits and exact rotation on scale-only edits, and preflight descendant finiteness before mutating.',
-        'U3', 'shared')
+        'U14b', 'shared')
     add('Auto Pivot', 'portable auto pivot',
         locate(sources, 'editor/transform_edit.cpp', 'Status planAutoPivot(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::transform::planAutoPivot(hdr, rows)') +
@@ -624,7 +625,7 @@ def public_rows(scan, sources, registry):
                     locate(sources, doc_abi, abi_call))
         else:
             host = (locate(sources, doc_api, '"' + name + '"', caller) +
-                    locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_dispatch_v1(', 'registerCoreDocumentation(') +
+                    locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_dispatch_v1(', 'editor::registerCoreSceneCommands(') +
                     locate(sources, WEB, 'register(\'' + name + '\'', "'" + name + "'", 'editorSessionDispatch('))
         add(name, 'portable Scene Doc ' + route,
             host + locate(sources, 'scene/documentation.cpp', ' ' + fn + '(') +
@@ -636,14 +637,6 @@ def public_rows(scan, sources, registry):
         locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_dispatch_v1(') +
         locate(sources, WEB, "dispatch('docs.inspect',{},true)", 'ex.frame_wasm_doc_session_dispatch_v1('),
         'Classify valid and invalid mentions with live owner counts via live WasmDocumentSession.', 'U3', 'shared')
-    add('docs.replace', 'host document versions and publication',
-        locate(sources, WEB, "mutate('docs.replace',a)", 'nativePut(scene.records, FrameHash.K.parameters') +
-        locate(sources, doc_api, 'if (staleDoc(args))', 'return writeDoc(std::move(updated))'),
-        'Reject stale versions without modifying document bytes or history.')
-    add('authorData.replace', 'host author publication and replay',
-        locate(sources, WEB, 'function replace(value, expected, records)', 'function checkpoint(before)', 'async function frameApplyUiLease(') +
-        locate(sources, 'editor/frame_ai_collaboration.cpp', 'commitAuthorEnvelope(guid,', 'auto commitAuthorEnvelope ='),
-        'Verify reversible admission, one edit, no-op, error propagation, epoch changes and retained identities during replay.')
     add('authorData.inspect', 'portable author reference status',
         locate(sources, 'editor/author_contract.cpp', 'const char* classifyReferenceStatus(') +
         locate(sources, 'editor/frame_ai_collaboration.cpp', 'author::classifyReferenceStatus(') +
@@ -651,10 +644,6 @@ def public_rows(scan, sources, registry):
                'editor::author::classifyReferenceStatus(') +
         locate(sources, WEB, 'globalThis.frameWasm.authorReferenceStatus(', 'ex.frame_wasm_author_reference_status_v1('),
         'Resolve detached references, owner multiplicity and record presence before reading field state.', 'U3', 'shared')
-    add('authorData.inspect', 'host reference availability',
-        locate(sources, WEB, 'FrameAuthorData.inspect(', 'function availability(ref,', 'FrameFields.descriptor(n,ref.field)') +
-        locate(sources, 'editor/frame_ai_collaboration.cpp', 'observeField(id, field->strVal).availability'),
-        'Read live owner identities and field descriptors, then publish ordered reference observations.')
     for name in ('scene.create', 'scene.update', 'scene.group'):
         add(name, 'portable replica dependencies',
             locate(sources, 'editor/parent_edit.cpp', 'bool validReplicaLinks(') +
@@ -1761,24 +1750,33 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'FrameWasmCore.editorSessionBatch(', 'ex.frame_wasm_doc_session_batch_v1(') +
         locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_batch_v1(', 'doc.batchSession.begin('),
         'Apply eligibility and compile/resolve each earlier result reference through portable C++23 BatchSession on both hosts.', 'U13b', 'shared')
-    for op in ('scene.catalogue', 'app.describe', 'edit.history', 'api.batch',
-               'collab.join', 'collab.update', 'collab.leave', 'collab.participants', 'collab.claims',
-               'collab.claim', 'collab.release', 'collab.message', 'collab.events', 'collab.run', 'collab.request',
-               'docs.get', 'docs.create', 'docs.update', 'docs.delete', 'docs.replace', 'docs.search', 'docs.inspect',
-               'authorData.get', 'authorData.inspect', 'authorData.replace'):
-        add(op, 'portable live CommandBus document session',
-            locate(sources, 'editor/frame_ai_tools.cpp', 'void registerCoreAppAndCatalogue(') +
-            locate(sources, 'editor/frame_ai_views.cpp', 'void registerCoreDocumentation(') +
-            locate(sources, 'editor/frame_ai_collaboration.cpp', 'void registerCollaborationAndData(') +
-            locate(sources, 'editor/frame_ai_bridge.cpp', 'executeCommand(', 'ai_detail::BatchSession::begin(') +
-            locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_dispatch_v1(',
-                   'frame_wasm_doc_session_host_v1(', 'frame_wasm_doc_session_history_v1(',
-                   'frame_wasm_doc_session_batch_v1(', 'editor::ai_detail::executeCommand(') +
-            locate(sources, WEB, 'FrameWasmCore.editorSessionDispatch(', 'ex.frame_wasm_doc_session_dispatch_v1(',
-                   'ex.frame_wasm_doc_session_host_v1(', 'ex.frame_wasm_doc_session_history_v1(',
-                   'ex.frame_wasm_doc_session_batch_v1('),
-            'Execute scene.catalogue, app.describe, edit.history, api.batch, collab.*, docs.* and authorData.* through the single C++23 CommandBus + SceneStore on both hosts.',
-            'U13b', 'shared')
+    doc_session_owners = (
+        locate(sources, 'editor/command_bus.cpp', 'void registerCoreSceneCommands(') +
+        locate(sources, 'editor/frame_ai_tools.cpp', 'void registerCoreAppAndCatalogue(', 'void registerCanonicalFrameAiCommands(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'void registerEditing(') +
+        locate(sources, 'editor/frame_ai_materials.cpp', 'void registerMaterialsAndPhysics(') +
+        locate(sources, 'editor/frame_ai_animation.cpp', 'void registerAnimationAndUv(') +
+        locate(sources, 'editor/frame_ai_views.cpp', 'void registerCoreDocumentation(', 'void registerViewAndDiagnostics(') +
+        locate(sources, 'editor/frame_ai_collaboration.cpp', 'void registerCollaborationAndData(') +
+        locate(sources, 'editor/frame_ai_bridge.cpp', 'executeCommand(', 'ai_detail::BatchSession::begin(') +
+        locate(sources, 'scene/scene_store.cpp', 'SceneStore::allocHostMeshSlot(', 'SceneStore::resolveMeshMeta(') +
+        locate(sources, 'scene/scene_store.hpp', 'void drainDirtyEntitySlots(', 'void drainStructureDelta(') +
+        locate(sources, 'native/wasm/wasm_document_api.cpp', 'editor::registerCoreSceneCommands(',
+               'frame_wasm_doc_session_default_v1(', 'frame_wasm_doc_session_exec_v1(',
+               'frame_wasm_doc_session_mesh_meta_v1(', 'frame_wasm_doc_session_views_v1(',
+               'frame_wasm_doc_session_dispatch_v1(', 'frame_wasm_doc_session_host_v1(',
+               'frame_wasm_doc_session_history_v1(', 'frame_wasm_doc_session_batch_v1(',
+               'editor::ai_detail::executeCommand(') +
+        locate(sources, WEB, 'function createFrameSessionBridge(', 'FrameWasmCore.editorSessionExec(',
+               'ex.frame_wasm_doc_session_default_v1(', 'ex.frame_wasm_doc_session_exec_v1(',
+               'ex.frame_wasm_doc_session_mesh_meta_v1(', 'ex.frame_wasm_doc_session_views_v1(',
+               'ex.frame_wasm_doc_session_dispatch_v1(', 'ex.frame_wasm_doc_session_host_v1(',
+               'ex.frame_wasm_doc_session_history_v1(', 'ex.frame_wasm_doc_session_batch_v1(')
+    )
+    for _, op, _, _, _ in catalog:
+        add(op, 'portable live CommandBus document session', doc_session_owners,
+            'Execute all 153 canonical public commands through the single C++23 CommandBus + SceneStore + resumable FDS2/FDE1/FDR1 HostEffectQueue on both hosts (canonicalMeshesMut_=nullptr in WASM preserves Single GPUDevice).',
+            'U14b', 'shared')
     add('api.batch', 'portable batch path compilation and rollback',
         locate(sources, 'editor/command_service.cpp', 'BatchSymbols::compilePath(', 'CommandService::batchReceipt(') +
         locate(sources, 'editor/history_edit.cpp', 'resolveCompiledPath(') +

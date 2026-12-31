@@ -33,7 +33,7 @@ async function measure({family, size, samples, warmup, preparedOwners, setupOnly
     };
     try {
       window.frameWasm = Object.create(wasm);
-      for (const key of ['authorValidateText', 'validateFieldText', 'authorValidate', 'authorPlanReplace', 'preflightFieldWrites'])
+      for (const key of ['authorValidateText', 'validateFieldText', 'authorValidate', 'preflightFieldWrites'])
         wrap(window.frameWasm, key);
       for (const key of ['structuredClone', 'snapshot', 'checkpoint', 'commit', 'render', 'frameSyncEngineVisibility'])
         wrap(window, key);

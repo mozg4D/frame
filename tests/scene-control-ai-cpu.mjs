@@ -37,6 +37,7 @@ async function waitForAdmission(editor,session,requestId){
 }
 let commandCore;
 function environment(){
+ commandCore.editorSessionReset(commandCore.editorSession());
  const hooks={time:1000,wait:null,effects:0};
  const code=`
  const nodes=[{id:'a',nativeHash:input.A,parent:null},{id:'b',nativeHash:input.B,parent:'a'},{id:'c',nativeHash:input.C,parent:null}],tools=new Map(),copy=structuredClone;

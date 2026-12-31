@@ -67,6 +67,10 @@ inline bool hasUnsafeRelativePathSyntax(std::string_view relUtf8, bool allowDotD
 inline bool resolveSafeRelativePath(const std::filesystem::path& baseDir,
                                     std::string_view relUtf8,
                                     std::filesystem::path& outResolved) {
+#ifdef __EMSCRIPTEN__
+    (void)baseDir; (void)relUtf8; (void)outResolved;
+    return false;
+#else
     if (hasUnsafeRelativePathSyntax(relUtf8, false)) return false;
     std::string norm(relUtf8);
     std::replace(norm.begin(), norm.end(), '\\', '/');
@@ -89,6 +93,7 @@ inline bool resolveSafeRelativePath(const std::filesystem::path& baseDir,
     }
     outResolved = cand;
     return true;
+#endif
 }
 
 } // namespace frame

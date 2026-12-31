@@ -5,6 +5,7 @@
 #include "editor/author_contract.hpp"
 #include "editor/command_service.hpp"
 #include "editor/history_edit.hpp"
+#include "editor/host_effects.hpp"
 #include "editor/frame_ai_json.hpp"
 
 #include <algorithm>
@@ -876,7 +877,7 @@ CommandResult invokeTool(FrameValue* argsV, const std::string& toolName,
                 if (v.kind != FrameValue::Kind::Object) return {false, "Plugin args must be an object", {}, "INVALID_ARGUMENT"};
                 cargs.emplace(k, DeclaredArguments{v.objectVal.empty(), [&bus, &scene, argsV](const std::string& target) {
                     return callDeclaredPlugin(bus, scene, target, *argsV);
-                }});
+                }, &v});
                 continue;
             }
             if (toolName == "view.set" && k == "camera") {
@@ -969,17 +970,21 @@ std::string rejectedInput(LocalCallStatus* local, std::string_view error, const 
 struct ai_detail::BatchSession::Impl {
     CommandBus*             bus               = nullptr;
     SceneStore*             scene             = nullptr;
+    HostEffectContext*      effects           = nullptr;
+    std::function<bool(std::string_view)> forceHostStep;
     FrameValue              commands{};
     std::vector<BatchStep>  plan;
     std::vector<u32>        admissions;
     FrameValue              rows              = reply::array();
     u32                     ticket            = 0u;
     size_t                  curIndex          = 0u;
+    u32                     suspendedRounds   = 0u;
     Decision                decision          = Decision::Next;
     bool                    stopOnError       = true;
     bool                    atomic            = false;
     bool                    legacy            = false;
     bool                    hostExecutesSteps = false;
+    bool                    stepSuspended     = false;
     bool                    commitFailed      = false;
     bool                    inRollback        = false;
     bool                    active            = false;
@@ -990,7 +995,10 @@ struct ai_detail::BatchSession::Impl {
             ticket = 0u;
         }
     }
-    ~Impl() { releaseTicket(); }
+    ~Impl() {
+        if (effects && stepSuspended) effects->clearAll();
+        releaseTicket();
+    }
 };
 
 ai_detail::BatchSession::BatchSession() = default;
@@ -1013,7 +1021,9 @@ void ai_detail::BatchSession::abort() {
 ai_detail::BatchStepResult ai_detail::BatchSession::begin(
     FrameValue commands, bool stopOnError, bool atomic,
     CommandBus& bus, SceneStore& scene,
-    bool legacy, bool hostExecutesSteps) {
+    bool legacy, bool hostExecutesSteps,
+    HostEffectContext* effects,
+    std::function<bool(std::string_view)> forceHostStep) {
     abort();
     const auto reject = [&](std::string_view err, const char* code = "INVALID_ARGUMENT", bool resFail = false) {
         BatchStepResult out{};
@@ -1037,6 +1047,8 @@ ai_detail::BatchStepResult ai_detail::BatchSession::begin(
     auto st = std::make_unique<Impl>();
     st->bus               = &bus;
     st->scene             = &scene;
+    st->effects           = effects;
+    st->forceHostStep     = std::move(forceHostStep);
     st->commands          = std::move(commands);
     st->stopOnError       = stopOnError;
     st->atomic            = atomic;
@@ -1051,8 +1063,9 @@ ai_detail::BatchStepResult ai_detail::BatchSession::begin(
         BatchChecks checks;
         for (size_t i = 0u; i < st->commands.arrayVal.size(); ++i) {
             std::string err;
+            const bool relaxBusCheck = hostExecutesSteps || static_cast<bool>(st->forceHostStep);
             if (!preflightBatchCall(st->commands.arrayVal[i], i, bus, scene, checks, st->plan[i].refs,
-                                    atomic, legacy, err, hostExecutesSteps)) {
+                                    atomic, legacy, err, relaxBusCheck)) {
                 return reject(err);
             }
             if (checks.firstError) continue;
@@ -1061,7 +1074,7 @@ ai_detail::BatchStepResult ai_detail::BatchSession::begin(
                 leaf.next = std::exchange(source.pending, &leaf);
                 source.lastUse = static_cast<uint32_t>(i);
             }
-            if (hostExecutesSteps) {
+            if (relaxBusCheck) {
                 const auto& c = st->commands.arrayVal[i];
                 const auto* nm = c.findKey("name");
                 if (!nm) nm = c.findKey("tool");
@@ -1103,7 +1116,9 @@ ai_detail::BatchStepResult ai_detail::BatchSession::advance() {
         if (!command) command = c.findKey("tool");
         auto& step = st.plan[i];
 
-        if (st.hostExecutesSteps) {
+        const bool bounceToHost = st.hostExecutesSteps ||
+            (st.forceHostStep && st.forceHostStep(command->strVal));
+        if (bounceToHost) {
             FrameValue* argsV = c.findKeyMut("args");
             CommandResult refCheck{true, {}};
             if (!step.refs.empty()) {
@@ -1148,8 +1163,27 @@ ai_detail::BatchStepResult ai_detail::BatchSession::advance() {
             return out;
         }
 
+        if (st.effects) {
+            if (!st.stepSuspended) st.effects->clearStepState();
+            st.effects->beginRound();
+        }
         CommandResult r = invokeTool(c.findKeyMut("args"), command->strVal, bus, scene, st.ticket, st.legacy,
-                                     {std::span(st.plan).first(i), step.refs});
+                                     st.stepSuspended ? BatchInput{} : BatchInput{std::span(st.plan).first(i), step.refs});
+        if (!r.ok && isSuspendForHostEffects(r.code) && st.effects && st.effects->hasPendingRequests()) {
+            ++st.suspendedRounds;
+            if (st.suspendedRounds <= HostEffectContext::kMaxExecRounds) {
+                st.stepSuspended = true;
+                BatchStepResult out{};
+                out.kind   = BatchStepResult::Kind::NeedHostEffects;
+                out.index  = static_cast<u32>(i);
+                out.name   = command->strVal;
+                out.atomic = st.atomic;
+                return out;
+            }
+            r = {false, "Host effect round limit exceeded", {}, "COMMAND_FAILED"};
+        }
+        st.stepSuspended   = false;
+        st.suspendedRounds = 0u;
         for (auto& leaf : step.refs) {
             *leaf.value = {};
             leaf.captured.reset();
@@ -1183,6 +1217,18 @@ ai_detail::BatchStepResult ai_detail::BatchSession::advance() {
     }
 
     return finalizeBatch();
+}
+
+ai_detail::BatchStepResult ai_detail::BatchSession::resumeHostEffects() {
+    if (!impl_ || !impl_->active || impl_->inRollback || !impl_->stepSuspended ||
+        impl_->curIndex >= impl_->commands.arrayVal.size()) {
+        BatchStepResult out{};
+        out.kind = BatchStepResult::Kind::Rejected;
+        out.errorCode = "INVALID_ARGUMENT";
+        out.errorMessage = "No active batch step awaiting host effects";
+        return out;
+    }
+    return advance();
 }
 
 ai_detail::BatchStepResult ai_detail::BatchSession::stepHostReply(const BatchHostReply& replyIn) {
@@ -1520,6 +1566,13 @@ std::string ai_detail::executeCommand(const std::string& tool, FrameValue* input
     if (tool == "morph.edit" && !decodeNativeMorph(input))
         return rejectedInput(local, "arguments.values must be object");
     auto result = invokeTool(input, tool, bus, scene, local ? local->ticket : 0u);
+    if (local && !result.ok && isSuspendForHostEffects(result.code)) {
+        local->completed = false;
+        local->ok = false;
+        local->errorCode = kSuspendForHostEffects;
+        local->errorMessage.clear();
+        return {};
+    }
     if (local && local->capture && result.ok) {
         local->completed = local->ok = true;
         if (!result.value) result = CommandResult::fields({{"message", std::move(result.message)}});

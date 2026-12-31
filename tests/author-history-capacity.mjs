@@ -118,13 +118,10 @@ export function authorHistoryCapacityChecks() {
       const record = {...source(10000), kind: 'opaque', payload: {
         format: 'test.data', version: 1, data: Array(100000 - 14 - spare).fill(null)
       }};
-      const request = {
-        previous: envelope(0, [record]), currentEpoch: 'epoch', expectedEpoch: 'epoch',
-        expectedRevision: 7, records: [source(10000, 1), source(10001)]
-      };
-      const plan = FrameValue.decode(globalThis.frameWasm.authorPlanReplace(FrameValue.encode(request)));
-      assert.equal(plan.changed, true);
-      assert.equal(plan.code, '');
+      const f = fixture(envelope(0, [record]));
+      const next = f.replace([source(10000, 1), source(10001)]);
+      assert.equal(next.data.revision, 8);
+      assert.equal(f.current().records.length, 2);
     }
   });
   check('Stale reservations preserve later IDs and cannot cross a document replacement', () => {

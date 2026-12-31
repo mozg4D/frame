@@ -13,7 +13,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#ifndef __EMSCRIPTEN__
 #include <fstream>
+#endif
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -80,6 +82,7 @@ std::string imageMime(std::span<const u8> data) {
     return {};
 }
 
+#ifndef __EMSCRIPTEN__
 bool readGltfFileBytes(const std::filesystem::path& path, std::vector<u8>& bytes,
                        size_t limit, std::string* error) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -125,6 +128,7 @@ bool readGltfRelativeUri(std::string_view uri, const std::filesystem::path& base
     }
     return readGltfFileBytes(safePath, out, out.max_size(), error);
 }
+#endif
 
 Mat4d unpackMat12(const std::array<f64, 12>& p) {
     Mat4d m = Mat4d::identity();
@@ -696,6 +700,7 @@ static bool importGltfStaged(std::span<const u8> bytes,
             GltfDecodeOptions opts{};
             opts.units = 1.0;
             opts.borrowInputImages = !folder;
+#ifndef __EMSCRIPTEN__
             std::unordered_map<std::string, std::optional<std::vector<u8>>> files;
             if (folder) opts.externalResource = [&](std::string_view uri, std::span<const u8>& view) {
                 auto [it, fresh] = files.try_emplace(std::string(uri));
@@ -705,6 +710,9 @@ static bool importGltfStaged(std::span<const u8> bytes,
                 view = *data;
                 return true;
             };
+#else
+            if (folder) return gltfError(outError, "External glTF file URIs require host loader in WASM");
+#endif
             if (!decodeGltfWeb(bytes, {}, decoded, outError, opts)) return false;
             source = &decoded;
         }
@@ -772,6 +780,10 @@ bool importGltfJsonFile(const std::filesystem::path& path, SceneStore& scene,
                         bool merge, std::string* outError) {
     outResult = {};
     if (outError) outError->clear();
+#ifdef __EMSCRIPTEN__
+    (void)path; (void)scene; (void)meshes; (void)jobs; (void)merge;
+    return gltfError(outError, "Filesystem glTF I/O unavailable in WASM");
+#else
 #if defined(__cpp_exceptions)
     try {
 #endif
@@ -784,6 +796,7 @@ bool importGltfJsonFile(const std::filesystem::path& path, SceneStore& scene,
       catch (const std::length_error&) { return gltfError(outError, "Oversized glTF resource allocation"); }
       catch (const std::filesystem::filesystem_error& e) { return gltfError(outError, e.what()); }
 #endif
+#endif
 }
 
 bool loadGlbFile(const std::filesystem::path& path,
@@ -794,6 +807,10 @@ bool loadGlbFile(const std::filesystem::path& path,
                  bool merge,
                  std::string* outError) {
     outResult = {};
+#ifdef __EMSCRIPTEN__
+    (void)path; (void)scene; (void)meshes; (void)jobs; (void)merge;
+    return gltfError(outError, "Filesystem glTF I/O unavailable in WASM");
+#else
 #if defined(__cpp_exceptions)
     try {
 #endif
@@ -803,6 +820,7 @@ bool loadGlbFile(const std::filesystem::path& path,
 #if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) { return gltfError(outError, "Insufficient memory for GLB file"); }
       catch (const std::length_error&) { return gltfError(outError, "Oversized glTF file allocation"); }
+#endif
 #endif
 }
 
@@ -1290,6 +1308,10 @@ bool saveGlbFile(const std::filesystem::path& path,
                  const SceneStore& scene,
                  std::span<const CanonicalMesh> meshes,
                  std::string* outError, const GltfImageSource& source) {
+#ifdef __EMSCRIPTEN__
+    (void)path; (void)scene; (void)meshes; (void)source;
+    return gltfError(outError, "Filesystem glTF I/O unavailable in WASM");
+#else
     std::vector<u8> bytes;
     if (!exportSceneToGlbBytes(scene, meshes, bytes, source, outError)) {
         if (outError && outError->empty()) *outError = "No visible geometry to export as GLB";
@@ -1302,6 +1324,7 @@ bool saveGlbFile(const std::filesystem::path& path,
     }
     f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     return f.good();
+#endif
 }
 
 } // namespace frame::io

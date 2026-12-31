@@ -24,7 +24,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifndef __EMSCRIPTEN__
 #include <fstream>
+#endif
 #include <iomanip>
 #include <limits>
 #include <new>
@@ -37,6 +39,7 @@ namespace frame::io {
 
 namespace {
 
+#ifndef __EMSCRIPTEN__
 bool readFileBytes(const std::filesystem::path& path, std::vector<u8>& out, std::string* outError) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) {
@@ -58,6 +61,7 @@ bool readFileBytes(const std::filesystem::path& path, std::vector<u8>& out, std:
     }
     return true;
 }
+#endif
 
 bool finitePosition(Vec3d p) {
     constexpr f64 limit = static_cast<f64>(std::numeric_limits<f32>::max());
@@ -141,6 +145,7 @@ bool importMeshTransaction(SceneStore& scene, std::vector<CanonicalMesh>& meshes
     }, outResult, outError);
 }
 
+#ifndef __EMSCRIPTEN__
 bool writeFileBytes(const std::filesystem::path& path, std::span<const u8> data, std::string* outError) {
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f.is_open()) {
@@ -150,6 +155,7 @@ bool writeFileBytes(const std::filesystem::path& path, std::span<const u8> data,
     if (!data.empty()) f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
     return f.good();
 }
+#endif
 
 u32 readU32LE(const u8* p) { u32 v; std::memcpy(&v, p, 4); return v; }
 void appendU16LE(std::vector<u8>& out, u16 v) { out.push_back(static_cast<u8>(v & 0xFFu)); out.push_back(static_cast<u8>((v >> 8) & 0xFFu)); }
@@ -1257,6 +1263,21 @@ bool loadExtraFormatFile(const std::filesystem::path& path, SceneStore& scene,
         std::string ext = pathToUtf8(path.extension());
         for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         const std::string stem = pathToUtf8(path.stem());
+#ifdef __EMSCRIPTEN__
+        if (!payload) {
+            if (outError) *outError = "Filesystem import unavailable in WASM";
+            return false;
+        }
+        if (ext == ".obj") return importObjBytes(*payload, stem, {}, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
+        if (ext == ".stl") return importStlBytes(*payload, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
+        if (ext == ".glb" || ext == ".gltf") return importGlbBytes(*payload, stem, scene, meshes, jobs, outResult, merge, outError);
+        if (ext == ".step" || ext == ".stp") return importStepBytes(*payload, stem, scene, meshes, jobs, outResult, merge, outError);
+        if (ext != ".ply" && ext != ".vtk" && ext != ".3mf" && ext != ".svg" && ext != ".dxf") {
+            if (outError) *outError = "Unsupported file format: " + ext;
+            return false;
+        }
+        const auto bytes = *payload;
+#else
         if (ext == ".obj") return payload
             ? importObjBytes(*payload, stem, {}, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError)
             : loadObjFile(path, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
@@ -1278,6 +1299,7 @@ bool loadExtraFormatFile(const std::filesystem::path& path, SceneStore& scene,
         std::vector<u8> storage;
         if (!payload && !readFileBytes(path, storage, outError)) return false;
         const auto bytes = payload.value_or(std::span<const u8>(storage));
+#endif
         if (ext == ".ply") return importPlyBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
         if (ext == ".vtk") return importVtkBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
         if (ext == ".3mf") return import3mfBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
@@ -1849,6 +1871,11 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
 bool saveExtraFormatFile(const std::filesystem::path& path, const SceneStore& scene,
                          std::span<const CanonicalMesh> meshes, f64 sceneToMmScale,
                          std::string* outError, const GltfImageSource& source) {
+#ifdef __EMSCRIPTEN__
+    (void)path; (void)scene; (void)meshes; (void)sceneToMmScale; (void)source;
+    if (outError) *outError = "Filesystem export unavailable in WASM";
+    return false;
+#else
     std::string ext = pathToUtf8(path.extension());
     for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     std::vector<u8> out;
@@ -1885,6 +1912,7 @@ bool saveExtraFormatFile(const std::filesystem::path& path, const SceneStore& sc
     }
     if (outError) *outError = "Unsupported export format: " + ext;
     return false;
+#endif
 }
 
 } // namespace frame::io

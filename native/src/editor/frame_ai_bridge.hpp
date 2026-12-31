@@ -96,6 +96,8 @@ struct LocalCallStatus {
 };
 namespace ai_detail {
 
+class HostEffectContext;
+
 struct BatchHostReply {
     bool             ok              = false;
     hash::FrameValue result{};
@@ -108,10 +110,11 @@ struct BatchHostReply {
 
 struct BatchStepResult {
     enum class Kind : u8 {
-        Rejected     = 0u,
-        InvokeHost   = 1u,
-        NeedRollback = 2u,
-        Done         = 3u,
+        Rejected        = 0u,
+        InvokeHost      = 1u,
+        NeedRollback    = 2u,
+        Done            = 3u,
+        NeedHostEffects = 4u,
     };
     Kind               kind              = Kind::Rejected;
     u32                index             = 0u;
@@ -139,8 +142,11 @@ public:
     u32  ticket() const noexcept;
     BatchStepResult begin(hash::FrameValue commands, bool stopOnError, bool atomic,
                           CommandBus& bus, SceneStore& scene,
-                          bool legacy = false, bool hostExecutesSteps = false);
+                          bool legacy = false, bool hostExecutesSteps = false,
+                          HostEffectContext* effects = nullptr,
+                          std::function<bool(std::string_view)> forceHostStep = {});
     BatchStepResult stepHostReply(const BatchHostReply& reply);
+    BatchStepResult resumeHostEffects();
     BatchStepResult stepRollback(bool hostOk, std::string hostError = {});
     void            abort();
 

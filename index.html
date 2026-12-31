@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-WV9xxWtEUHueM6NQvLdxuAYFec7NCl7YXb0Bd4LHqSc=">
-<meta name="frame-version" content="2026 30 dec 17:30">
+<meta name="frame-wasm" content="sha256-Zq6+LGPOe2ow8YucVbtYgxYJGemeT2CamCMMFWkuT8c=">
+<meta name="frame-version" content="2026 31 dec 01:30">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -12695,18 +12695,10 @@ const FrameAuthorData=(()=>{
    if (!hit) error('Native owner is missing', 'NOT_FOUND');
    return hit;
  }
- let authorDocSession = 0;
- const authorSessionAnchor = {}, syncedAuthorEnvs = new Map();
- const authorSessionGc = typeof FinalizationRegistry === 'function' ? new FinalizationRegistry(h => {
-   try { if (h && globalThis.frameWasm?.isReady?.()) globalThis.frameWasm.editorSessionDestroy(h); } catch {}
- }) : null;
+ let authorSessionOverride = null;
+ const syncedAuthorEnvs = new Map();
  function ensureAuthorSession() {
-   if (!authorDocSession) {
-     authorDocSession = globalThis.frameWasm.editorSessionCreate();
-     syncedAuthorEnvs.clear();
-     authorSessionGc?.register(authorSessionAnchor, authorDocSession);
-   }
-   return authorDocSession;
+   return (authorSessionOverride ? authorSessionOverride() : globalThis.frameWasm.editorSession()) >>> 0;
  }
  function pushAuthorEnv(envelopes, tok, env) {
    const val = env ?? null;
@@ -12740,24 +12732,27 @@ const FrameAuthorData=(()=>{
      }
    }
    let byHash = null;
-   if (inspectRefs && targetEnv) {
-     const requested = new Set();
-     let needsScene = false;
-     for (const { refs } of targetEnv.records)
-       for (const ref of refs) {
-         if (ref.unresolved) continue;
-         if (ref.owner === 'scene') needsScene = true;
-         else requested.add(ref.owner);
-       }
-     if (needsScene && value !== 'scene') pushAuthorEnv(envelopes, 'scene', loadRoot());
-     byHash = requested.size ? frameOwnersFor(requested) : new Map();
-     for (const hash of requested) {
-       const m = byHash.get(hash) || [];
-       if (!m.length) absent.push(hash);
-       else if (m.length > 1) ambiguous.push(hash);
-       else {
-         present.push(hash);
-         if (hash !== value) pushAuthorEnv(envelopes, hash, m[0].authorData || null);
+   if (inspectRefs) {
+     if (value !== 'scene') loadRoot();
+     if (targetEnv) {
+       const requested = new Set();
+       let needsScene = false;
+       for (const { refs } of targetEnv.records)
+         for (const ref of refs) {
+           if (ref.unresolved) continue;
+           if (ref.owner === 'scene') needsScene = true;
+           else requested.add(ref.owner);
+         }
+       if (needsScene && value !== 'scene') pushAuthorEnv(envelopes, 'scene', loadRoot());
+       byHash = requested.size ? frameOwnersFor(requested) : new Map();
+       for (const hash of requested) {
+         const m = byHash.get(hash) || [];
+         if (!m.length) absent.push(hash);
+         else if (m.length > 1) ambiguous.push(hash);
+         else {
+           present.push(hash);
+           if (hash !== value) pushAuthorEnv(envelopes, hash, m[0].authorData || null);
+         }
        }
      }
    }
@@ -12813,11 +12808,21 @@ const FrameAuthorData=(()=>{
    const status=globalThis.frameWasm.authorReferenceStatus(ref,count,present);
    return {status:status||FrameFields.descriptor(n,ref.field).availability};
  }
- function inspect(value) {
-   if (!owner(value)) error('Invalid author owner');
-   const { h, byHash } = syncAuthorScope(value, true);
-   const res = dispatchAuthor(h, 'authorData.inspect', { owner: value });
-   if (byHash) {
+ function commitReplaced(value, data) {
+   syncedAuthorEnvs.delete(value);
+   const next = envelope(data), target = value === 'scene' ? null : resolveOwner(value),
+     publish = reservationPlan([[value, next]], allocations, true);
+   commit(() => {
+       if (target) target.authorData = next;
+       else writeRoot(next);
+       publish();
+       if (!target) notify('records');
+     }, false);
+   syncedAuthorEnvs.set(value, next);
+   frameSyncEngineVisibility();
+ }
+ function applyInspectFieldStatuses(res, byHash) {
+   if (byHash && res?.references) {
      for (const row of res.references) {
        if (row.ref.kind === 'field' && !row.ref.unresolved && row.ref.owner !== 'scene' &&
            !['ambiguous-owner', 'missing-owner', 'unresolved-reference', 'invalid-reference'].includes(row.status)) {
@@ -12827,6 +12832,12 @@ const FrameAuthorData=(()=>{
      }
    }
    return res;
+ }
+ function inspect(value) {
+   if (!owner(value)) error('Invalid author owner');
+   const { h, byHash } = syncAuthorScope(value, true);
+   const res = dispatchAuthor(h, 'authorData.inspect', { owner: value });
+   return applyInspectFieldStatuses(res, byHash);
  }
  return Object.freeze({
      json,
@@ -12840,6 +12851,10 @@ const FrameAuthorData=(()=>{
      get,
      replace,
      inspect,
+     syncScope: (value, inspectRefs = false) => syncAuthorScope(value, inspectRefs),
+     forgetSynced: guid => { if (guid) syncedAuthorEnvs.delete(guid); else syncedAuthorEnvs.clear(); },
+     commitReplaced,
+     applyInspectFieldStatuses,
      availability: (ref, context) => availability(reference(ref), context),
      root,
      setRoot,
@@ -12884,6 +12899,7 @@ const FrameAuthorData=(()=>{
        documentToken = crypto.randomUUID();
        epoch = crypto.randomUUID();
        generation = 0;
+       syncedAuthorEnvs.clear();
        if (replace) {
          allocations = new Map();
          allocationCount = 0;
@@ -12933,9 +12949,11 @@ const FrameAuthorData=(()=>{
      },
      get epoch() {
        return epoch; },
-     attach(read, write) {
+     attach(read, write, opts = null) {
        readRoot = read;
        writeRoot = write;
+       authorSessionOverride = typeof opts?.sessionHandle === 'function' ? opts.sessionHandle : null;
+       syncedAuthorEnvs.clear();
      }
    });
 })();
@@ -13430,24 +13448,22 @@ const FrameDocumentation=(()=>{
    return out + incoming.slice(from);
  };
  function create({read,write,objects=()=>[],notify=()=>{},sessionHandle=null}){
-  let handle=0,initialized=false;
-  const gc=typeof FinalizationRegistry==='function'?new FinalizationRegistry(h=>{
-    try{if(h&&globalThis.frameWasm?.isReady?.())globalThis.frameWasm.editorSessionDestroy(h);}catch{}
-  }):null;
+  let initializedHandle=0;
   const resolveHandle=()=>{
-    if(handle)return handle;
     const ext=typeof sessionHandle==='function'?sessionHandle():sessionHandle;
-    if(ext){handle=ext>>>0;return handle;}
-    handle=globalThis.frameWasm.editorSessionCreate();gc?.register(api,handle);return handle;
+    return (ext||globalThis.frameWasm.editorSession())>>>0;
   };
   const ensure=()=>{
     const w=globalThis.frameWasm,h=resolveHandle();
-    if(!initialized){initialized=true;w.editorSessionHost(h,2,{text:read()});}
+    if(initializedHandle!==h){initializedHandle=h;w.editorSessionHost(h,2,{text:read()});}
     return h;
   };
   const dispatch=(cmd,args={},syncObjs=false)=>{
     const w=globalThis.frameWasm,h=ensure();
-    if(syncObjs)w.editorSessionHost(h,1,{owners:objects().map(o=>({hash:o.nativeHash||'',parentHash:''}))});
+    if(syncObjs){
+      const rows=objects(),byId=new Map(rows.map(o=>[o.id,o.nativeHash||'']));
+      w.editorSessionHost(h,1,{owners:rows.map(o=>({hash:o.nativeHash||'',parentHash:(o.parent&&byId.get(o.parent))||''}))});
+    }
     const res=w.editorSessionDispatch(h,cmd,args);
     if(!res.ok)throw Object.assign(Error(res.message||'Documentation error'),{code:res.code||'INVALID_ARGUMENT'});
     return res.data;
@@ -13461,9 +13477,9 @@ const FrameDocumentation=(()=>{
     get:()=>!globalThis.frameWasm?.isReady?.()?{version:'0:0',revision:0,text:read()}:dispatch('docs.get'),
     reset(){
       const w=globalThis.frameWasm;
-      if(!w?.isReady?.()){initialized=false;return {version:'0:0',revision:0,text:read()};}
+      if(!w?.isReady?.()){initializedHandle=0;return {version:'0:0',revision:0,text:read()};}
       const h=resolveHandle();
-      initialized=true;
+      initializedHandle=h;
       const next=w.editorSessionHost(h,2,{text:read()}).data;
       notify(next);return next;
     },
@@ -13472,7 +13488,9 @@ const FrameDocumentation=(()=>{
     delete:a=>mutate('docs.delete',a),
     replace:a=>mutate('docs.replace',a),
     search:a=>dispatch('docs.search',a),
-    inspect:()=>dispatch('docs.inspect',{},true)
+    inspect:()=>dispatch('docs.inspect',{},true),
+    ensureSession:()=>ensure(),
+    applyNotify:state=>{if(!state)return;write(state.text??'');notify(state);}
   };
   return api;
  }
@@ -37892,7 +37910,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
       }
     };
   }
-  const referenceStatuses=[],docStatuses=[];
+  const referenceStatuses=[];
   function referenceLabel(p){
     if(!p)throw Error('Invalid reference observation');
     const bytes=new Uint8Array(mem.buffer);
@@ -38439,6 +38457,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
       f32(){const v=d.getFloat32(o,true);o+=4;return v;},
       f64(){const v=d.getFloat64(o,true);o+=8;return v;},
       pad8(){o=(o+7)&~7;},
+      rem(){return bytes.byteLength-o;},
       sub(n){const s=bytes.subarray(o,o+n);o+=n;return s;},
       rawStr(n){const s=n?td.decode(bytes.subarray(o,o+n)):'';o+=n;return s;},
       v3(){const x=d.getFloat64(o,true),y=d.getFloat64(o+8,true),z=d.getFloat64(o+16,true);o+=24;return [x,y,z];},
@@ -39541,18 +39560,6 @@ const {FrameWasmCore,measureClearance}=(()=>{
         return Uint32Array.from(p);
       }finally{ex.frame_wasm_free(ptr);}
     },
-    placeSpline(view,plane){
-      requireReady();
-      if(!Number.isInteger(view)||view<0||view>3||plane&&plane.length!==12)throw RangeError('Invalid spline placement');
-      const ptr=ex.frame_wasm_alloc(24*8)>>>0;
-      if(!ptr)throw Error('Frame WASM OOM');
-      try{
-        if(plane)new Float64Array(mem.buffer,ptr,12).set(plane);
-        if(!ex.frame_wasm_place_spline_v1(ptr,view,plane?1:0))throw RangeError('Invalid spline plane');
-        const out=new Float64Array(mem.buffer,ptr,24);
-        return {frame:Array.from(out.subarray(0,12)),pivot:Array.from(out.subarray(12))};
-      }finally{ex.frame_wasm_free(ptr);}
-    },
     inverseAffine(a,checkOnly=false){
       requireReady();
       const p=ex.frame_wasm_inverse_affine_v1(a[0],a[1],a[2],a[4],a[5],a[6],a[8],a[9],a[10],a[12],a[13],a[14])>>>0;
@@ -39740,48 +39747,6 @@ const {FrameWasmCore,measureClearance}=(()=>{
           if(outU[i*74+1]&0x100)updated.push({index:i,matrix:unpack12(outF,i*37+frameOff)});
         }
         return {status:0,updated};
-      }finally{ex.frame_wasm_free(ptr);}
-    },
-    planLiveBatch(nodesList,itemsList,worldSpace){
-      requireReady();
-      const nc=nodesList.length,ic=itemsList.length;
-      if(!ic)return {status:1,updated:[]};
-      const nodesBytes=nc*200,itemsBytes=ic*208,total=nodesBytes+itemsBytes;
-      if(total>0xffffffff)throw RangeError('Live transform batch exceeds WASM memory');
-      const ptr=ex.frame_wasm_alloc(total)>>>0;
-      if(!ptr)throw Error('Frame WASM OOM');
-      try{
-        const nodesPtr=nc?ptr:0,itemsPtr=ptr+nodesBytes;
-        if(nc){
-          const nf=new Float64Array(mem.buffer,nodesPtr,nc*25),nu=new Uint32Array(mem.buffer,nodesPtr,nc*50);
-          for(let i=0;i<nc;i++){
-            const r=nodesList[i],uo=i*50,fo=i*25;
-            nu[uo]=r.txParent>>>0;nu[uo+1]=0;
-            pack12(nf,fo+1,r.local);
-            pack12(nf,fo+13,r.world);
-          }
-        }
-        new Uint8Array(mem.buffer,itemsPtr,itemsBytes).fill(0);
-        const itf=new Float64Array(mem.buffer,itemsPtr,ic*26),itu=new Uint32Array(mem.buffer,itemsPtr,ic*52);
-        for(let i=0;i<ic;i++){
-          const it=itemsList[i],uo=i*52,fo=i*26;
-          let fl=0;
-          if(it.matrix){fl|=1;for(let k=0;k<16;k++)itf[fo+1+k]=it.matrix[k];}
-          else{
-            if(it.position){fl|=2;itf[fo+17]=it.position[0];itf[fo+18]=it.position[1];itf[fo+19]=it.position[2];}
-            if(it.rotation){fl|=4;itf[fo+20]=it.rotation[0];itf[fo+21]=it.rotation[1];itf[fo+22]=it.rotation[2];}
-            if(it.scale){fl|=8;itf[fo+23]=it.scale[0];itf[fo+24]=it.scale[1];itf[fo+25]=it.scale[2];}
-          }
-          itu[uo]=it.nodeIndex>>>0;itu[uo+1]=fl;
-        }
-        const status=ex.frame_wasm_plan_live_batch_v1(nodesPtr,nc,itemsPtr,ic,worldSpace?1:0)>>>0;
-        if(status!==0&&status!==1)return {status,error:lastErr()||'Invalid live transform batch',updated:[]};
-        const outF=new Float64Array(mem.buffer,nodesPtr,nc*25),outU=new Uint32Array(mem.buffer,nodesPtr,nc*50);
-        const updated=[];
-        for(let i=0;i<nc;i++){
-          if(outU[i*50+1]&0x100)updated.push({index:i,local:unpack12(outF,i*25+1),world:unpack12(outF,i*25+13)});
-        }
-        return {status,updated};
       }finally{ex.frame_wasm_free(ptr);}
     },
     autoPivot(header,rootsList=[]){
@@ -43396,14 +43361,6 @@ const {FrameWasmCore,measureClearance}=(()=>{
       const h=ex.frame_wasm_doc_v1(op,paTextPtr,text.length,arg.length,start,end,inserted);
       return new Uint32Array(takeBytes(h).buffer);
     },
-    docReferenceStatus(valid,owners){
-      const key=valid?1+Math.min(2,owners):0;
-      if(docStatuses[key]===undefined){
-        requireReady();
-        docStatuses[key]=referenceLabel(ex.frame_wasm_doc_status_v1(valid,owners)>>>0);
-      }
-      return docStatuses[key];
-    },
     authorReferenceStatus(ref,count,present){
       const bits=(ref.unresolved?1:0)|(ref.owner==='scene'?2:0)|(count===0?4:count>1?8:0)|
         (present?16:0)|(ref.kind==='record'?32:ref.kind==='field'?64:0);
@@ -43492,12 +43449,6 @@ const {FrameWasmCore,measureClearance}=(()=>{
       const n=packAuthorBytes(bytes);
       const h=ex.frame_wasm_author_transform_v1(mode>>>0,n?paTextPtr:0,n>>>0)>>>0;
       if(!h)throw Error(lastErr()||'authorTransform failed');
-      return takeBytes(h);
-    },
-    authorPlanReplace(bytes){
-      const n=packAuthorBytes(bytes);
-      const h=ex.frame_wasm_author_plan_replace_v1(n?paTextPtr:0,n>>>0)>>>0;
-      if(!h)throw Error(lastErr()||'authorPlanReplace failed');
       return takeBytes(h);
     },
     splineEditPlan(data,opts={}){
@@ -44518,8 +44469,128 @@ const {FrameWasmCore,measureClearance}=(()=>{
       return true;
     },
     editorSession(){
-      if(!defaultEditorSession)defaultEditorSession=api.editorSessionCreate();
+      requireReady();
+      defaultEditorSession=ex.frame_wasm_doc_session_default_v1()>>>0;
+      if(!defaultEditorSession)throw Error(lastErr()||'Failed to acquire default WASM document session');
       return defaultEditorSession;
+    },
+    editorSessionExec(handle,op,opts={},valuesCodec=null){
+      requireReady();
+      const codec=valuesCodec||(typeof FrameHash!=='undefined'?FrameHash.values:typeof FrameValue!=='undefined'?FrameValue:null);
+      const decodeFv=u=>{try{return codec.decode(u);}catch(e){if(e?.message==='Invalid HASH value bytes'&&u instanceof Uint8Array){const T=codec.encode(null).constructor;return codec.decode(new T(u));}throw e;}};
+      const readFde1=r=>{
+        r.expectTag('FDE1');
+        const n=r.u32(),items=new Array(n);
+        for(let i=0;i<n;i++){
+          const slot=r.u32(),kind=r.u8(),pLen=r.u32();
+          const params=pLen&&codec?decodeFv(r.sub(pLen)):(pLen?r.sub(pLen).slice():{});
+          const bLen=r.u32(),blob=bLen?r.sub(bLen).slice():new Uint8Array(0);
+          items[i]={slot,kind,params,blob};
+        }
+        return items;
+      };
+      const readFdd1=r=>{
+        r.expectTag('FDD1');
+        const dirtyMask=r.u32(),entityCount=r.u32(),dirtySlotOverflow=r.u8()!==0;
+        r.u8();r.u8();r.u8();
+        const revisions=new Array(16);
+        for(let i=0;i<16;i++)revisions[i]=r.u64();
+        const dCnt=r.u32(),dirtySlots=new Uint32Array(dCnt);
+        for(let i=0;i<dCnt;i++)dirtySlots[i]=r.u32();
+        const cCnt=r.u32(),createdSlots=new Uint32Array(cCnt);
+        for(let i=0;i<cCnt;i++)createdSlots[i]=r.u32();
+        const delCnt=r.u32(),deletedGuids=new Array(delCnt);
+        for(let i=0;i<delCnt;i++){
+          const b=r.sub(16);let hex='';
+          for(let j=0;j<16;j++)hex+=b[j].toString(16).padStart(2,'0');
+          deletedGuids[i]=hex;
+        }
+        return {dirtyMask,entityCount,dirtySlotOverflow,revisions,dirtySlots,createdSlots,deletedGuids};
+      };
+      const w=Writer(256);
+      if(op===0){
+        w.str(String(opts.name||''));
+        const fv=codec?codec.encode(opts.args??{}):new Uint8Array(0);
+        w.u32(fv.byteLength);w.raw(fv);
+      }else if(op===1){
+        w.tag('FDR1');w.u32((opts.execId??0)>>>0);
+        const reps=Array.isArray(opts.replies)?opts.replies:[];
+        w.u32(reps.length>>>0);
+        for(const rep of reps){
+          w.u32((rep.slot??0)>>>0);w.u8((rep.kind??1)&0xff);w.u8(rep.ok?1:0);
+          w.str(String(rep.errorCode||''));w.str(String(rep.errorMessage||''));
+          const hasData=rep.data!==undefined&&!!codec,fv=hasData?codec.encode(rep.data):new Uint8Array(0);
+          w.u8(hasData?1:0);w.u32(fv.byteLength);w.raw(fv);
+          const blob=rep.blob instanceof Uint8Array?rep.blob:new Uint8Array(0);
+          w.u32(blob.byteLength);w.raw(blob);
+        }
+      }else if(op===2){w.u32((opts.execId??0)>>>0);}
+      else throw Error('Unsupported editorSessionExec op: '+op);
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_doc_session_exec_v1(handle>>>0,op>>>0,p,n),w.finish()));
+      r.expectTag('FDS2');
+      const status=r.u8(),execId=r.u32();
+      if(status===1){const reqLen=r.u32();return {status,execId,requests:reqLen?readFde1(Reader(r.sub(reqLen))):[]};}
+      if(status===2){const evCount=r.u32(),evicted=new Array(evCount);for(let i=0;i<evCount;i++)evicted[i]=r.u64();return {status,execId,evicted};}
+      const ok=r.u8()!==0,code=r.str(),message=r.str(),hasData=r.u8()!==0,fvLen=r.u32();
+      const data=hasData&&fvLen&&codec?decodeFv(r.sub(fvLen)):null;
+      const postLen=r.u32(),postEffects=postLen?readFde1(Reader(r.sub(postLen))):[];
+      const diffLen=r.u32(),diff=diffLen?readFdd1(Reader(r.sub(diffLen))):null;
+      const evCount=r.u32(),evicted=new Array(evCount);
+      for(let i=0;i<evCount;i++)evicted[i]=r.u64();
+      return {status,execId,ok,code,message,data,postEffects,diff,evicted};
+    },
+    editorSessionMeshMeta(handle,op,entries=[]){
+      requireReady();
+      const w=Writer(256);
+      if(op===0){
+        w.u32(entries.length>>>0);
+        for(const e of entries){
+          w.u32(e.meshIndex===undefined||e.meshIndex===null?0xffffffff:(e.meshIndex>>>0));
+          w.f64(Number.isFinite(e.creaseAngleDeg)?+e.creaseAngleDeg:44.0);
+          w.u64(BigInt(e.hostHandle??0));w.u64(BigInt(e.provenanceId??0));
+          const lb=e.localBounds||[0,0,0,0,0,0];for(let i=0;i<6;i++)w.f32(+lb[i]||0);
+          const sp=e.sphere||[0,0,0,0];for(let i=0;i<4;i++)w.f32(+sp[i]||0);
+          w.u32((e.vertexCount??0)>>>0);w.u32((e.triCount??0)>>>0);w.u32((e.cellCount??0)>>>0);
+          w.u32(((e.flags??0)|1)>>>0);w.u32((e.revision??0)>>>0);w.u32((e.directTriBytes??0)>>>0);
+          const orig=e.localOrigin;
+          if(orig&&(orig[0]||orig[1]||orig[2])){w.u8(1);w.f64(+orig[0]);w.f64(+orig[1]);w.f64(+orig[2]);}else{w.u8(0);}
+          const pal=e.palette||[];w.u32(pal.length>>>0);for(let i=0;i<pal.length;i++)w.u32(pal[i]>>>0);
+        }
+      }else if(op===1){
+        w.u32(entries.length>>>0);for(let i=0;i<entries.length;i++)w.u32(entries[i]>>>0);
+      }else throw Error('Unsupported editorSessionMeshMeta op: '+op);
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_doc_session_mesh_meta_v1(handle>>>0,op>>>0,p,n),w.finish()));
+      r.expectTag('FDM1');
+      const cnt=r.u32(),slots=new Uint32Array(cnt);
+      for(let i=0;i<cnt;i++)slots[i]=r.u32();
+      return slots;
+    },
+    editorSessionViews(handle){
+      requireReady();
+      if(!gzScratchPtr){const raw=ex.frame_wasm_alloc(768);if(!raw)throw Error('Frame WASM OOM');gzScratchPtr=(raw+7)&~7;}
+      if(!ex.frame_wasm_doc_session_views_v1(handle>>>0,gzScratchPtr))throw Error(lastErr()||'WASM views read failed');
+      syncMemViews();
+      const buf=ex.memory.buffer,dv=new DataView(buf,gzScratchPtr,80);
+      const entityCount=dv.getUint32(0,true),selectedCount=dv.getUint32(4,true),meshMetaCount=dv.getUint32(8,true),sceneFrameStrideBytes=dv.getUint32(12,true);
+      const entityIdsPtr=dv.getUint32(16,true),guidsPtr=dv.getUint32(20,true),kindsPtr=dv.getUint32(24,true),parentSlotsPtr=dv.getUint32(28,true);
+      const flagsPtr=dv.getUint32(32,true),meshIndicesPtr=dv.getUint32(36,true),materialIdsPtr=dv.getUint32(40,true),worldFramesPtr=dv.getUint32(44,true);
+      const localSpheresPtr=dv.getUint32(48,true),siblingOrdersPtr=dv.getUint32(52,true),selectedListPtr=dv.getUint32(56,true),hostMeshMetaPtr=dv.getUint32(60,true);
+      const structureRevision=Number(dv.getBigUint64(64,true)),transformRevision=Number(dv.getBigUint64(72,true));
+      return {
+        entityCount,selectedCount,meshMetaCount,sceneFrameStrideBytes,structureRevision,transformRevision,
+        entityIds:entityCount&&entityIdsPtr?new Uint32Array(buf,entityIdsPtr,entityCount):new Uint32Array(0),
+        guids:entityCount&&guidsPtr?new Uint8Array(buf,guidsPtr,entityCount*16):new Uint8Array(0),
+        kinds:entityCount&&kindsPtr?new Uint8Array(buf,kindsPtr,entityCount):new Uint8Array(0),
+        parentSlots:entityCount&&parentSlotsPtr?new Uint32Array(buf,parentSlotsPtr,entityCount):new Uint32Array(0),
+        flags:entityCount&&flagsPtr?new Uint8Array(buf,flagsPtr,entityCount):new Uint8Array(0),
+        meshIndices:entityCount&&meshIndicesPtr?new Uint32Array(buf,meshIndicesPtr,entityCount):new Uint32Array(0),
+        materialIds:entityCount&&materialIdsPtr?new Uint32Array(buf,materialIdsPtr,entityCount):new Uint32Array(0),
+        worldFramesPtr,
+        localSpheres:entityCount&&localSpheresPtr?new Float32Array(buf,localSpheresPtr,entityCount*4):new Float32Array(0),
+        siblingOrders:entityCount&&siblingOrdersPtr?new Int32Array(buf,siblingOrdersPtr,entityCount):new Int32Array(0),
+        selectedList:selectedCount&&selectedListPtr?new Uint32Array(buf,selectedListPtr,selectedCount):new Uint32Array(0),
+        hostMeshMetaPtr
+      };
     },
     editorSessionDispatch(handle,cmdName,args,valuesCodec){
       requireReady();
@@ -44586,15 +44657,147 @@ const {FrameWasmCore,measureClearance}=(()=>{
         w.u8((opts.phase??0)&3);w.str(opts.name??'');w.str(opts.sessionId??'');
         w.str(opts.requestId??'');w.str(opts.errorCode??'');w.u32(targets.length);
         for(const t of targets)wUtf8(t);
+      }else if(op===8){
+        const hasRep=opts.report!=null?1:0,fv=hasRep&&codec?codec.encode(opts.report):new Uint8Array(0);
+        w.u8(hasRep);w.u32(fv.byteLength);w.raw(fv);
+      }else if(op===9){
+        const slots=opts.slots||[];
+        w.u32((opts.domainMask??0xffffffff)>>>0);w.u32((opts.flags??0)>>>0);w.u32(slots.length>>>0);
+        for(let i=0;i<slots.length;i++)w.u32(slots[i]>>>0);
+      }else if(op===10){
+        const wGuid=hex=>{
+          const b=new Uint8Array(16);
+          if(typeof hex==='string'&&hex.length===32){
+            for(let i=0;i<16;i++){const v=parseInt(hex.slice(i*2,i*2+2),16);if(!Number.isFinite(v)){b.fill(0);break;}b[i]=v;}
+          }
+          w.raw(b);
+        };
+        const sm=(opts.sectionMask??0)>>>0,fl=(opts.flags??0)>>>0;
+        w.u32(sm);w.u32(fl);
+        if(sm&1){
+          const v=opts.view||{};
+          w.u8((v.activeViewIndex??0)&3);w.u8(v.activeViewSingle===false?0:1);w.u8((v.savedShadingMode??2)&0xff);
+          const vs=v.savedViewShadings||[2,4,4,4];
+          for(let i=0;i<4;i++)w.u8((vs[i]??(i?4:2))&0xff);
+          w.u32(Math.max(1,(v.width??1440)>>>0));w.u32(Math.max(1,(v.height??860)>>>0));
+          const vfl=(v.pivotEdit?1:0)|(v.snapEnabled?2:0)|(v.quantizeEnabled?4:0)|(v.uvProjection?8:0)|(v.curvesVisible?16:0)|(v.uvWindowOpen?32:0);
+          w.u8(vfl);w.u8(v.coordSpace==='object'?1:0);w.u8(v.curvesMode==='3d'?2:(v.curvesMode==='2d'?1:0));
+          const ax=v.curvesAxes||[];w.u32(ax.length>>>0);for(let i=0;i<ax.length;i++)w.u32(ax[i]>>>0);
+          const cam=v.camera||[];w.u32(cam.length>>>0);for(let i=0;i<cam.length;i++)w.f64(+cam[i]||0);
+          if(fl&4){
+            const det=v.detachedViews||[];w.u32(det.length>>>0);
+            for(const dv of det){w.u32((dv.index??4)>>>0);w.u8((dv.kind??0)&3);}
+          }
+        }
+        if(sm&128){
+          const s=opts.settings||{};
+          w.u8((s.displayUnit??0)&0xff);w.u8((s.rescaleUnit??0)&0xff);
+          const o=s.gpuOrigin||[0,0,0];w.f64(+o[0]||0);w.f64(+o[1]||0);w.f64(+o[2]||0);
+        }
+        if(sm&16){
+          const ms=opts.materials||[];w.u32(ms.length>>>0);
+          for(const m of ms){
+            wGuid(m.uid);w.str(m.name??'Material');w.u8(m.isRuntimeExternal?2:0);
+            const sc=[m.h??0,m.s??0,m.l??50,m.emm??0,m.rough??50,m.metal??0,m.opac??0,m.bump??0,
+              m.alphaCutoff??50,m.aoStrength??100,m.heightBump??0,m.normalY??1,m.ior??1.5,m.sss??0,m.sssRadius??1];
+            for(let i=0;i<15;i++)w.f64(+sc[i]||0);
+            const iv=[m.opacityChannel??4,m.roughChannel??0,m.metalChannel??0,m.aoChannel??0,m.alphaMode??0];
+            for(let i=0;i<5;i++)w.u32(iv[i]>>>0);
+          }
+        }
+        if(sm&(4|8)){
+          const dels=opts.deletedGuids||[];w.u32(dels.length>>>0);for(const g of dels)wGuid(g);
+          const ups=opts.entities||[];w.u32(ups.length>>>0);
+          for(const e of ups){
+            wGuid(e.guid);wGuid(e.parentGuid);w.u8((e.kind??0)&0xff);w.i32((e.siblingOrder??-2147483648)|0);
+            w.u8((e.flags??33)&0xff);w.u8(e.folded?1:0);w.u8(e.hasExplicitPivot?1:0);
+            w.u32(e.meshIndex==null?0xffffffff:(e.meshIndex>>>0));w.u32(e.materialId==null?0xffffffff:(e.materialId>>>0));
+            const sp=e.sphere||[0,0,0,1];for(let i=0;i<4;i++)w.f32(+sp[i]||0);
+            const loc=e.local||[1,0,0,0,1,0,0,0,1,0,0,0];for(let i=0;i<12;i++)w.f64(+loc[i]||0);
+            const piv=e.pivot||[1,0,0,0,1,0,0,0,1,0,0,0];for(let i=0;i<12;i++)w.f64(+piv[i]||0);
+            w.str(e.name??'');
+          }
+        }
+        if(sm&2){
+          const sel=opts.selection||{},ids=sel.guids||[];
+          w.u32(ids.length>>>0);for(const g of ids)wGuid(g);wGuid(sel.primaryGuid);
+          w.str(sel.mode||'object');w.str(sel.scope||'objects');
+          const comps=sel.components||[];w.u32(comps.length>>>0);for(const c of comps)w.str(c);
+          w.u8(sel.softEnabled?1:0);w.f64(Number.isFinite(sel.softRadius)?+sel.softRadius:100);w.str(sel.softFalloff||'cosine');
+          const solo=sel.soloRoots||[];w.u8(sel.soloActive?1:0);w.u32(solo.length>>>0);for(const g of solo)wGuid(g);
+        }
+        if(sm&32){
+          const tl=opts.animation||{};
+          w.f64(+(tl.fps??60));w.f64(+(tl.startFrame??0));w.f64(+(tl.endFrame??180));w.f64(+(tl.currentFrame??0));
+          w.u8((tl.playing?1:0)|(tl.loop?2:0)|(tl.autoKey?4:0));
+        }
+        if(sm&64){w.str(String(opts.docText??''));}
       }else throw Error('Unsupported editorSessionHost op');
       const r=Reader(callBytes((p,n)=>ex.frame_wasm_doc_session_host_v1(handle>>>0,op>>>0,p,n),w.finish()));
       r.expectTag('FDH1');
       const ok=r.u8()!==0,code=r.str(),message=r.str();
       const out={ok,code,message};
       if(!ok)return out;
+      const rGuid=()=>{const b=r.sub(16);let nz=0,hex='';for(let i=0;i<16;i++){nz|=b[i];hex+=b[i].toString(16).padStart(2,'0');}return nz?hex:'';};
       if(op===2){const n=r.u32();out.data=n?decodeFv(r.sub(n)):null;}
       else if(op===4){out.kind=r.u8();out.initialDocumentId=r.str();out.stale=r.u8()!==0;const hasRec=r.u8()!==0,n=r.u32();out.receipt=hasRec&&n?decodeFv(r.sub(n)):null;}
       else if(op===6){out.retained=r.u8()!==0;const n=r.u32();out.receipt=n?decodeFv(r.sub(n)):null;}
+      else if(op===9){
+        r.expectTag('FDP1');
+        const dm=r.u32(),entityCount=r.u32(),slotCount=r.u32(),slots=new Array(slotCount);
+        for(let i=0;i<slotCount;i++){
+          const slot=r.u32(),guid=rGuid(),local=new Float64Array(12);for(let j=0;j<12;j++)local[j]=r.f64();
+          const localMetreAxes=r.u8(),pivot=new Float64Array(12);for(let j=0;j<12;j++)pivot[j]=r.f64();
+          const hasExplicitPivot=r.u8()!==0,folded=r.u8()!==0,name=r.str();
+          const error=r.u8()?r.str():null,hasDesc=r.u8()!==0,dLen=hasDesc?r.u32():0;
+          const describe=hasDesc&&dLen&&codec?decodeFv(r.sub(dLen)):null;
+          slots[i]={slot,guid,local,localMetreAxes,pivot,hasExplicitPivot,folded,name,error,describe};
+        }
+        out.domainMask=dm;out.entityCount=entityCount;out.slots=slots;
+        if(dm&16){
+          const primaryGuid=rGuid(),mode=r.str(),scope=r.str(),cc=r.u32(),components=new Array(cc);
+          for(let i=0;i<cc;i++)components[i]=r.str();
+          const softEnabled=r.u8()!==0,softRadius=r.f64(),softFalloff=r.str(),soloActive=r.u8()!==0,sc=r.u32(),soloRoots=new Array(sc);
+          for(let i=0;i<sc;i++)soloRoots[i]=rGuid();
+          out.selection={primaryGuid,mode,scope,components,softEnabled,softRadius,softFalloff,soloActive,soloRoots};
+        }
+        if(dm&32){
+          const mc=r.u32(),materials=new Array(mc);
+          for(let i=0;i<mc;i++){
+            const uid=rGuid(),name=r.str(),mfl=r.u8(),sc=new Float64Array(15),iv=new Uint32Array(5),ma=new Uint32Array(8),mg=new Array(8);
+            for(let j=0;j<15;j++)sc[j]=r.f64();
+            for(let j=0;j<5;j++)iv[j]=r.u32();
+            for(let j=0;j<8;j++)ma[j]=r.u32();
+            for(let j=0;j<8;j++)mg[j]=rGuid();
+            materials[i]={uid,name,isDefault:(mfl&1)!==0,isRuntimeExternal:(mfl&2)!==0,
+              h:sc[0],s:sc[1],l:sc[2],emm:sc[3],rough:sc[4],metal:sc[5],opac:sc[6],bump:sc[7],
+              alphaCutoff:sc[8],aoStrength:sc[9],heightBump:sc[10],normalY:sc[11],ior:sc[12],sss:sc[13],sssRadius:sc[14],
+              opacityChannel:iv[0],roughChannel:iv[1],metalChannel:iv[2],aoChannel:iv[3],alphaMode:iv[4],mapAssets:ma,mapGuids:mg};
+          }
+          out.materials=materials;
+        }
+        if(dm&256){
+          const fps=r.f64(),startFrame=r.f64(),endFrame=r.f64(),currentFrame=r.f64(),tfl=r.u8();
+          out.animation={fps,startFrame,endFrame,currentFrame,playing:(tfl&1)!==0,loop:(tfl&2)!==0,autoKey:(tfl&4)!==0};
+        }
+        if(dm&512){
+          const version=r.str(),revision=r.u64(),hasText=r.u8()!==0,text=hasText?r.str():undefined;
+          out.docs={version,revision,...(hasText?{text}:{})};
+        }
+        if(dm&16384){
+          const activeViewIndex=r.u8(),activeViewSingle=r.u8()!==0,savedShadingMode=r.u8(),savedViewShadings=[r.u8(),r.u8(),r.u8(),r.u8()];
+          const width=r.u32(),height=r.u32(),vfl=r.u8(),coordSpace=r.u8()===1?'object':'world';
+          const cm=r.u8(),curvesMode=cm===2?'3d':(cm===1?'2d':'time'),ac=r.u32(),curvesAxes=new Array(ac);
+          for(let i=0;i<ac;i++)curvesAxes[i]=r.u32();
+          const cl=r.u32(),camera=new Array(cl);for(let i=0;i<cl;i++)camera[i]=r.f64();
+          const gpuOrigin=[r.f64(),r.f64(),r.f64()];
+          out.view={activeViewIndex,activeViewSingle,savedShadingMode,savedViewShadings,width,height,
+            pivotEdit:(vfl&1)!==0,snapEnabled:(vfl&2)!==0,quantizeEnabled:(vfl&4)!==0,uvProjection:(vfl&8)!==0,
+            curvesVisible:(vfl&16)!==0,uvWindowOpen:(vfl&32)!==0,coordSpace,curvesMode,curvesAxes,camera,gpuOrigin};
+        }
+      }else if(op===10){
+        out.entityCount=r.u32();out.structureRevision=r.u64();out.transformRevision=r.u64();
+      }
       return out;
     },
     editorSessionHistory(handle,op,opts={}){
@@ -44668,11 +44871,44 @@ const {FrameWasmCore,measureClearance}=(()=>{
         for(let i=0;i<gc;i++)groupLeases[i]=readLease(r);
         return {kind,isUndo,isRollback,isRecovery,isGroup,serial,stepIndex,totalSteps,lease,error,groupLeases};
       };
+      const readFde1=r=>{
+        r.expectTag('FDE1');
+        const n=r.u32(),items=new Array(n);
+        for(let i=0;i<n;i++){
+          const slot=r.u32(),kind=r.u8(),pLen=r.u32();
+          const params=pLen?decodeFv(r.sub(pLen)):{};
+          const bLen=r.u32(),blob=bLen?r.sub(bLen).slice():new Uint8Array(0);
+          items[i]={slot,kind,params,blob};
+        }
+        return items;
+      };
+      const readFdd1=r=>{
+        r.expectTag('FDD1');
+        const dirtyMask=r.u32(),entityCount=r.u32(),dirtySlotOverflow=r.u8()!==0;
+        r.u8();r.u8();r.u8();
+        const revisions=new Array(16);
+        for(let i=0;i<16;i++)revisions[i]=r.u64();
+        const dCnt=r.u32(),dirtySlots=new Uint32Array(dCnt);
+        for(let i=0;i<dCnt;i++)dirtySlots[i]=r.u32();
+        const cCnt=r.u32(),createdSlots=new Uint32Array(cCnt);
+        for(let i=0;i<cCnt;i++)createdSlots[i]=r.u32();
+        const delCnt=r.u32(),deletedGuids=new Array(delCnt);
+        for(let i=0;i<delCnt;i++){
+          const b=r.sub(16);let hex='';
+          for(let j=0;j<16;j++)hex+=b[j].toString(16).padStart(2,'0');
+          deletedGuids[i]=hex;
+        }
+        return {dirtyMask,entityCount,dirtySlotOverflow,revisions,dirtySlots,createdSlots,deletedGuids};
+      };
       const w=Writer(256);
       if(op===0){
         const fv=codec.encode(opts.commands??[]);
         w.u8(opts.stopOnError===false?0:1);w.u8(opts.atomic?1:0);w.u8(opts.hostExecutesSteps===false?0:1);
         w.u32(fv.byteLength);w.raw(fv);
+        if(Array.isArray(opts.forceHostNames)&&opts.forceHostNames.length){
+          w.u32(opts.forceHostNames.length>>>0);
+          for(const nm of opts.forceHostNames)w.str(String(nm));
+        }
       }else if(op===1){
         const rfv=opts.ok?codec.encode(opts.result??null):new Uint8Array(0);
         const efv=!opts.ok&&opts.hasErrorReceipt?codec.encode(opts.errorReceipt??null):new Uint8Array(0);
@@ -44685,18 +44921,33 @@ const {FrameWasmCore,measureClearance}=(()=>{
       else if(op===4){
         const fv=codec.encode(opts.commands??[]);
         w.u8(opts.atomic?1:0);w.u32(fv.byteLength);w.raw(fv);
+      }else if(op===5){
+        w.tag('FDR1');
+        w.u32((opts.execId??0)>>>0);
+        const reps=Array.isArray(opts.replies)?opts.replies:[];
+        w.u32(reps.length>>>0);
+        for(const rep of reps){
+          w.u32((rep.slot??0)>>>0);w.u8((rep.kind??1)&0xff);w.u8(rep.ok?1:0);
+          w.str(String(rep.errorCode||''));w.str(String(rep.errorMessage||''));
+          const hasData=rep.data!==undefined;
+          const fv=hasData?codec.encode(rep.data):new Uint8Array(0);
+          w.u8(hasData?1:0);w.u32(fv.byteLength);w.raw(fv);
+          const blob=rep.blob instanceof Uint8Array?rep.blob:new Uint8Array(0);
+          w.u32(blob.byteLength);w.raw(blob);
+        }
       }else throw Error('Unsupported editorSessionBatch op');
       const r=Reader(callBytes((p,n)=>ex.frame_wasm_doc_session_batch_v1(handle>>>0,op>>>0,p,n),w.finish()));
       r.expectTag('FBS1');
       const ok=r.u8()!==0,code=r.str(),message=r.str(),out={ok,code,message};
       if(ok){
-        if(op===0||op===1||op===2){
+        if(op===0||op===1||op===2||op===5){
           out.kind=r.u8();out.index=r.u32();out.name=r.str();out.hasRefBinding=r.u8()!==0;
           out.admission=r.u32();out.atomic=r.u8()!==0;out.allOk=r.u8()!==0;out.reservationFailed=r.u8()!==0;
           out.errorCode=r.str();out.errorMessage=r.str();
           const fvLen=r.u32();
           if(out.kind===1)out.resolvedArgs=fvLen?decodeFv(r.sub(fvLen)):{};
           else if(out.kind===3)out.receipt=fvLen?decodeFv(r.sub(fvLen)):null;
+          else if(out.kind===4)out.requests=fvLen?readFde1(Reader(r.sub(fvLen))):[];
           else if(fvLen)r.sub(fvLen);
           const hasRb=r.u8()!==0;
           if(hasRb)out.rollbackStep=readTransfer(r);
@@ -44706,6 +44957,12 @@ const {FrameWasmCore,measureClearance}=(()=>{
       const evCount=r.u32(),evicted=new Array(evCount);
       for(let i=0;i<evCount;i++)evicted[i]=r.u64();
       out.evicted=evicted;
+      if(ok&&(op===0||op===1||op===2||op===5)&&out.kind!==0&&out.kind!==4&&r.rem()>=8){
+        const postLen=r.u32();
+        out.postEffects=postLen?readFde1(Reader(r.sub(postLen))):[];
+        const diffLen=r.u32();
+        out.diff=diffLen?readFdd1(Reader(r.sub(diffLen))):null;
+      }
       return out;
     },
     marqueeClip6P(a,b,planes){
@@ -78464,19 +78721,636 @@ return splinePipelinePromise;
       renderer.device.queue.writeBuffer(buffer,0,weights);return buffer;
     }
 
+    // Single live WasmDocumentSession HostEffect + DirtyDiff bridge (Single GPUDevice, zero JSON).
+    function createFrameSessionBridge(deps) {
+      const WEB_TYPE_TO_KIND = {
+        group: 0, mesh: 1, plane: 1, beveledbox: 1, instance: 2, symmetry: 3, cloner: 4,
+        infinite: 5, point: 5, render: 6, spline: 7, extrude: 8, lathe: 9, sweep: 10,
+        boolean: 11, spline_patch: 12, target: 13, unite: 14,
+        cube: 15, sphere: 15, cylinder: 15, cone: 15, torus: 15, tube: 15, pyramid: 15,
+        capsule: 15, prism: 15, bolt: 15, nut: 15, washer: 15, bearing: 15, pulley: 15,
+        line: 16, rectangle: 16, circle: 16, arc: 16, ngon: 16, star: 16, helix: 16, gear: 16, text: 16,
+        tree: 17, car: 18, human: 18
+      };
+      // Wave 3 (U14b): ALL 153 public commands execute through live WasmDocumentSession (forceHostNames: []).
+      const nativeBatchCommands = new Set(Object.keys(deps.commandCatalog || {}));
+      const skipEntitySync = new Set([
+        'scene.catalogue', 'app.describe', 'diagnostics.import', 'programs.describe', 'programs.status',
+        'programs.panel', 'programs.surfaces', 'programs.start', 'programs.stop', 'programs.restart',
+        'programs.invoke', 'programs.job', 'programs.terminateContext',
+        'plugins.list', 'plugins.describe', 'tag.list', 'curves.inspect', 'curves.view', 'edit.history',
+        'scene.file', 'scene.file.changes', 'scene.file.wait', 'scene.file.cancel',
+        'scene.host.connect', 'scene.host.disconnect', 'instance.files', 'view.windows', 'view.window',
+        'render.start', 'render.stop', 'render.inspect', 'render.export', 'render.pixels',
+        'diagnostics.pixels', 'diagnostics.frame', 'animation.play', 'animation.pause', 'animation.loop',
+        'docs.get', 'docs.create', 'docs.update', 'docs.delete', 'docs.replace', 'docs.search',
+        'collab.join', 'collab.update', 'collab.leave', 'collab.participants',
+        'collab.release', 'collab.message', 'collab.events', 'collab.request', 'collab.run'
+      ]);
+      const needsViewSync = new Set([
+        'view.pick', 'view.set', 'view.project', 'selection.pick', 'selection.rectangle',
+        'render.inspect', 'render.pixels', 'diagnostics.pixels', 'diagnostics.frame',
+        'view.window', 'view.windows', 'uv.window'
+      ]);
+      const needsAnimSync = new Set(['animation.play', 'animation.pause', 'animation.loop', 'render.export']);
+      let syncedImportReport = Symbol('unset');
+      let syncedSessionHandle = 0, syncedStructRev = -1n, syncedEntityCount = -1, hasDeferredDeletes = false;
+      const syncedSigs = new Map();
+      const syncedMeshSigs = new Map();
+      const meshSlots = new Map();
+      const freeMeshSlots = [];
+      let nextMeshSlot = 0;
+      const resetMeshSlots = () => {
+        syncedMeshSigs.clear();
+        meshSlots.clear();
+        freeMeshSlots.length = 0;
+        nextMeshSlot = 0;
+      };
+      const releaseMeshSlot = guid => {
+        const slot = meshSlots.get(guid);
+        if (slot !== undefined) {
+          meshSlots.delete(guid);
+          syncedMeshSigs.delete(slot);
+          freeMeshSlots.push(slot);
+        }
+      };
+      const invalidateSyncCaches = () => {
+        syncedSigs.clear();
+        resetMeshSlots();
+        syncedStructRev = -1n;
+        syncedEntityCount = -1;
+      };
+      const resetSyncCachesIfHandleChanged = h => {
+        const v = FrameWasmCore.editorSessionViews ? FrameWasmCore.editorSessionViews(h) : null;
+        const handleChanged = syncedSessionHandle !== h;
+        if (handleChanged || (v && (v.structureRevision !== syncedStructRev || v.entityCount !== syncedEntityCount))) {
+          syncedSessionHandle = h;
+          syncedSigs.clear();
+          if (handleChanged) {
+            resetMeshSlots();
+            syncedImportReport = Symbol('unset');
+          } else {
+            syncedMeshSigs.clear();
+          }
+        }
+      };
+      const syncImportReport = h => {
+        resetSyncCachesIfHandleChanged(h);
+        const cur = deps.getLastImportReport ? deps.getLastImportReport() : null;
+        if (cur === syncedImportReport) return;
+        syncedImportReport = cur;
+        FrameWasmCore.editorSessionHost(h, 8, { report: cur ?? null }, FrameValue);
+      };
+      const collectFocusNodesFromArgs = (args, byId, byHash, outSet) => {
+        if (!args || typeof args !== 'object') return;
+        const addRef = v => {
+          if (typeof v !== 'string' || !v || v === 'scene' || v.startsWith('mat:')) return;
+          let cur = byHash.get(v) || byId.get(v) || deps.nodeByRef?.(v);
+          let guard = 0;
+          while (cur && !outSet.has(cur) && guard++ < 256) {
+            outSet.add(cur);
+            cur = cur.parent ? byId.get(cur.parent) : null;
+          }
+        };
+        addRef(args.id); addRef(args.parent); addRef(args.focus); addRef(args.owner);
+        if (Array.isArray(args.ids)) for (const x of args.ids) addRef(x);
+        if (Array.isArray(args.inputs)) for (const x of args.inputs) addRef(x);
+        if (Array.isArray(args.from)) for (const x of args.from) addRef(x); else addRef(args.from);
+        if (Array.isArray(args.to)) for (const x of args.to) addRef(x); else addRef(args.to);
+        if (Array.isArray(args.sheets)) for (const x of args.sheets) addRef(x); else addRef(args.sheets);
+        if (Array.isArray(args.items)) for (const it of args.items) addRef(it?.id);
+        if (Array.isArray(args.rollers)) for (const rl of args.rollers) addRef(rl?.id);
+        if (Array.isArray(args.writes)) for (const w of args.writes) addRef(w?.owner);
+        if (Array.isArray(args.reads)) for (const r of args.reads) addRef(r?.owner);
+      };
+      const sameFrame12 = (a, b) => {
+        if (a === b) return true;
+        if (!a || !b) return false;
+        for (let k = 0; k < 12; k++) if (a[k] !== b[k]) return false;
+        return true;
+      };
+      const syncWebToSession = (h, opts = {}) => {
+        resetSyncCachesIfHandleChanged(h);
+        const wantEnt = !!opts.entities, wantView = !!opts.view, wantSel = !!opts.selection, wantAnim = !!opts.animation;
+        let sectionMask = 0, flags = 0;
+        const payload = {};
+        if (wantView && deps.getViewState) {
+          sectionMask |= 1; flags |= 4;
+          payload.view = deps.getViewState();
+        }
+        if (wantEnt && deps.getNodes) {
+          const list = deps.getNodes() || [];
+          const fullScan = list.length <= 8192;
+          const needByHash = !fullScan || !!opts.purgeOld;
+          const byId = new Map(), byHash = needByHash ? new Map() : null;
+          for (let i = 0; i < list.length; i++) {
+            const n = list[i];
+            if (n?.id && n.nativeHash) {
+              byId.set(n.id, n);
+              if (byHash) byHash.set(n.nativeHash, n);
+            }
+          }
+          let cap = list;
+          if (!fullScan) {
+            const focusSet = new Set(opts.focusNodes || []);
+            if (opts.focusArgs) collectFocusNodesFromArgs(opts.focusArgs, byId, byHash, focusSet);
+            if (Array.isArray(opts.batchCommands)) {
+              for (const c of opts.batchCommands) collectFocusNodesFromArgs(c?.args, byId, byHash, focusSet);
+            }
+            const selGuids = deps.getSelectionState ? (deps.getSelectionState().guids || []) : [];
+            for (const g of selGuids) {
+              const sn = byHash.get(g);
+              if (sn) focusSet.add(sn);
+            }
+            cap = [...focusSet];
+          }
+          const meshLookup = deps.prepareMeshLookup ? deps.prepareMeshLookup() : null;
+          const liveGuids = fullScan ? new Set() : null;
+          const entities = [];
+          const metaEntries = [];
+          const seenMeta = new Set();
+          for (let i = 0; i < cap.length; i++) {
+            const n = cap[i];
+            if (!n || typeof n.nativeHash !== 'string' || n.nativeHash.length !== 32) continue;
+            const guid = n.nativeHash;
+            if (liveGuids) liveGuids.add(guid);
+            const meshObj = meshLookup ? (meshLookup.byHash.get(guid) || null) : null;
+            let mi = 0xffffffff;
+            if (meshObj) {
+              mi = meshSlots.get(guid);
+              if (mi === undefined) {
+                mi = freeMeshSlots.length ? freeMeshSlots.pop() : nextMeshSlot++;
+                meshSlots.set(guid, mi);
+              }
+            }
+            const loc = deps.getLocalFrame ? deps.getLocalFrame(guid) : null;
+            const piv = deps.getPivotFrame ? deps.getPivotFrame(guid) : null;
+            const kind = Object.hasOwn(WEB_TYPE_TO_KIND, n.type) ? WEB_TYPE_TO_KIND[n.type] : (meshObj ? 1 : 0);
+            const entFlags = (n.visible !== false ? 1 : 0) | (n.enabled !== false ? 32 : 0);
+            const folded = !!n.folded;
+            const name = n.name ?? '';
+            const parentGuid = n.parent ? (byId.get(n.parent)?.nativeHash || '') : '';
+            if (meshObj && !seenMeta.has(mi) && deps.syncMeshMetaCheck) {
+              seenMeta.add(mi);
+              const entry = deps.syncMeshMetaCheck(n, meshObj, mi, syncedMeshSigs.get(mi));
+              if (entry) {
+                syncedMeshSigs.set(mi, entry.sig);
+                metaEntries.push(entry.meta);
+              }
+            }
+            const prev = syncedSigs.get(guid);
+            if (prev && prev.parentGuid === parentGuid && prev.kind === kind && prev.order === i &&
+                prev.flags === entFlags && prev.folded === folded && prev.mi === mi && prev.name === name &&
+                sameFrame12(prev.loc, loc) && sameFrame12(prev.piv, piv)) continue;
+            syncedSigs.set(guid, {
+              parentGuid, kind, order: i, flags: entFlags, folded, mi, name,
+              loc: loc ? loc.slice() : null,
+              piv: piv ? piv.slice() : null
+            });
+            entities.push({
+              guid,
+              parentGuid,
+              kind, siblingOrder: i, flags: entFlags, folded,
+              hasExplicitPivot: !!piv, meshIndex: mi, materialId: 0xffffffff,
+              sphere: [0, 0, 0, 1],
+              local: loc ? Array.from(loc) : [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+              pivot: piv ? Array.from(piv) : [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+              name
+            });
+          }
+          if (metaEntries.length) FrameWasmCore.editorSessionMeshMeta(h, 0, metaEntries);
+          const deletedGuids = [];
+          if (liveGuids && !opts.deferDeletes) {
+            for (const g of syncedSigs.keys()) {
+              if (!liveGuids.has(g)) { deletedGuids.push(g); syncedSigs.delete(g); releaseMeshSlot(g); deps.onForgetAuthorGuid?.(g); }
+            }
+            hasDeferredDeletes = false;
+          } else if (opts.purgeOld && !liveGuids) {
+            for (const g of syncedSigs.keys()) {
+              if (!byHash.has(g)) { deletedGuids.push(g); syncedSigs.delete(g); releaseMeshSlot(g); deps.onForgetAuthorGuid?.(g); }
+            }
+            hasDeferredDeletes = false;
+          } else if (liveGuids && opts.deferDeletes) {
+            for (const g of syncedSigs.keys()) {
+              if (!liveGuids.has(g)) { hasDeferredDeletes = true; break; }
+            }
+          }
+          if (entities.length || deletedGuids.length) {
+            sectionMask |= 4;
+            payload.deletedGuids = deletedGuids;
+            payload.entities = entities;
+          }
+        }
+        if (wantSel && deps.getSelectionState) {
+          sectionMask |= 2;
+          payload.selection = deps.getSelectionState();
+        }
+        if (wantAnim && deps.getAnimState) {
+          sectionMask |= 32;
+          payload.animation = deps.getAnimState();
+        }
+        if (!sectionMask) return;
+        payload.sectionMask = sectionMask;
+        payload.flags = flags;
+        FrameWasmCore.editorSessionHost(h, 10, payload, FrameValue);
+        const afterV = FrameWasmCore.editorSessionViews ? FrameWasmCore.editorSessionViews(h) : null;
+        if (afterV) {
+          syncedStructRev = afterV.structureRevision;
+          syncedEntityCount = afterV.entityCount;
+        }
+      };
+      const normRef = v => typeof v === 'string' && v.length && v.length !== 32 && v !== 'scene' && !v.startsWith('mat:')
+        ? (deps.nodeByRef?.(v)?.nativeHash ?? v) : v;
+      const normRefList = arr => Array.isArray(arr) ? arr.map(normRef) : arr;
+      const normalizeArgs = (name, a) => {
+        if (!a || typeof a !== 'object') return a || {};
+        let out = null;
+        const set = (k, v) => { if (v !== a[k]) { if (!out) out = { ...a }; out[k] = v; } };
+        if (typeof a.id === 'string') set('id', normRef(a.id));
+        if (typeof a.owner === 'string' && a.owner !== 'scene') set('owner', normRef(a.owner));
+        if (typeof a.parent === 'string') set('parent', normRef(a.parent));
+        if (typeof a.focus === 'string') set('focus', normRef(a.focus));
+        if (Array.isArray(a.ids)) { const m = normRefList(a.ids); if (m.some((v, i) => v !== a.ids[i])) set('ids', m); }
+        if (Array.isArray(a.inputs)) { const m = normRefList(a.inputs); if (m.some((v, i) => v !== a.inputs[i])) set('inputs', m); }
+        if (a.from !== undefined) {
+          const m = Array.isArray(a.from) ? normRefList(a.from) : normRef(a.from);
+          if (Array.isArray(a.from) ? m.some((v, i) => v !== a.from[i]) : m !== a.from) set('from', m);
+        }
+        if (a.to !== undefined) {
+          const m = Array.isArray(a.to) ? normRefList(a.to) : normRef(a.to);
+          if (Array.isArray(a.to) ? m.some((v, i) => v !== a.to[i]) : m !== a.to) set('to', m);
+        }
+        if (a.sheets !== undefined) {
+          const m = Array.isArray(a.sheets) ? normRefList(a.sheets) : normRef(a.sheets);
+          if (Array.isArray(a.sheets) ? m.some((v, i) => v !== a.sheets[i]) : m !== a.sheets) set('sheets', m);
+        }
+        if (name === 'transform.setLiveBatch' && Array.isArray(a.items)) {
+          let ch = false;
+          const items = a.items.map(it => {
+            if (!it || typeof it.id !== 'string') return it;
+            const nid = normRef(it.id);
+            if (nid !== it.id) { ch = true; return { ...it, id: nid }; }
+            return it;
+          });
+          if (ch) set('items', items);
+        }
+        if (name === 'belt.route' && Array.isArray(a.rollers)) {
+          let ch = false;
+          const rollers = a.rollers.map(rl => {
+            if (!rl || typeof rl.id !== 'string') return rl;
+            const nid = normRef(rl.id);
+            if (nid !== rl.id) { ch = true; return { ...rl, id: nid }; }
+            return rl;
+          });
+          if (ch) set('rollers', rollers);
+        }
+        if (name === 'fields.write' && Array.isArray(a.writes)) {
+          let ch = false;
+          const writes = a.writes.map(w => {
+            if (!w || typeof w.owner !== 'string' || w.owner === 'scene') return w;
+            const nid = normRef(w.owner);
+            if (nid !== w.owner) { ch = true; return { ...w, owner: nid }; }
+            return w;
+          });
+          if (ch) set('writes', writes);
+        }
+        if (name === 'fields.readBatch' && Array.isArray(a.reads)) {
+          let ch = false;
+          const reads = a.reads.map(r => {
+            if (!r || typeof r.owner !== 'string' || r.owner === 'scene') return r;
+            const nid = normRef(r.owner);
+            if (nid !== r.owner) { ch = true; return { ...r, owner: nid }; }
+            return r;
+          });
+          if (ch) set('reads', reads);
+        }
+        return out || a;
+      };
+      const normalizeBatchCommands = commands => {
+        if (!Array.isArray(commands)) return commands;
+        return commands.map(c => {
+          if (!c || typeof c !== 'object' || !c.args || typeof c.args !== 'object') return c;
+          const norm = normalizeArgs(c.name || '', c.args);
+          return norm === c.args ? c : { ...c, args: norm };
+        });
+      };
+      const syncBeforeBatch = (h, commands = []) => {
+        resetSyncCachesIfHandleChanged(h);
+        let needImport = false, needDocs = false, needDocOwners = false, needAuthor = false;
+        const authorOwners = new Map();
+        for (const c of commands) {
+          const nm = c?.name || '';
+          if (nm === 'diagnostics.import') needImport = true;
+          else if (nm.startsWith('docs.')) { needDocs = true; if (nm === 'docs.inspect') needDocOwners = true; }
+          else if (nm.startsWith('authorData.')) {
+            needAuthor = true;
+            const ow = typeof c?.args?.owner === 'string' ? c.args.owner : 'scene';
+            authorOwners.set(ow, authorOwners.get(ow) || nm === 'authorData.inspect');
+          }
+        }
+        if (needImport) syncImportReport(h);
+        if (needDocs && deps.syncDocs) deps.syncDocs(h);
+        if (needDocOwners && deps.syncCollabOwners) deps.syncCollabOwners(h);
+        if (needAuthor && deps.syncAuthorScope) {
+          for (const [ow, insp] of authorOwners) deps.syncAuthorScope(ow, insp);
+        }
+        syncWebToSession(h, { entities: true, selection: true, view: true, animation: true, batchCommands: commands });
+      };
+      const applyDocumentDirtyDiff = async (h, diff, postEffects, cmdName = '', ranHostEffects = false) => {
+        const hasLiveBatchFx = !!postEffects?.some(fx => fx.kind === 81);
+        if (diff && (diff.dirtyMask & 4) && deps.onApplyLocalTransforms && (!ranHostEffects || hasLiveBatchFx)) {
+          const slots = diff.dirtySlotOverflow ? [] : Array.from(diff.dirtySlots || []);
+          if (diff.dirtySlotOverflow || slots.length) {
+            const proj = FrameWasmCore.editorSessionHost(h, 9, {
+              domainMask: 0, flags: diff.dirtySlotOverflow ? 1 : 0, slots
+            }, FrameValue);
+            if (proj.ok && proj.slots?.length) {
+              deps.onApplyLocalTransforms(proj.slots, hasLiveBatchFx ? 'transform.setLiveBatch' : cmdName);
+              for (const s of proj.slots) syncedSigs.delete(s.guid);
+            }
+          }
+        }
+        if (diff && (diff.dirtyMask & (8 | 16)) && (cmdName === 'view.solo' || cmdName === '__batchSolo__') && deps.onSyncSolo) {
+          const proj = FrameWasmCore.editorSessionHost(h, 9, { domainMask: 16, flags: 0, slots: [] }, FrameValue);
+          if (proj.ok && proj.selection) deps.onSyncSolo(proj.selection.soloActive, proj.selection.soloRoots);
+        }
+        if (!postEffects?.length) return;
+        for (const fx of postEffects) {
+          if (fx.kind === 75 && deps.onAnimTransport) await deps.onAnimTransport(fx.params);
+          else if (fx.kind === 76 && deps.onViewApply) await deps.onViewApply(fx.params);
+          else if (fx.kind === 77 && deps.onSyncSelection) deps.onSyncSelection(fx.params);
+          else if (fx.kind === 79 && deps.onDocsNotify) deps.onDocsNotify(fx.params);
+          else if (fx.kind === 81 && deps.onNotifyProgramTransform) deps.onNotifyProgramTransform();
+        }
+      };
+      const executeHostEffects = async (requests, context, interruption) => {
+        const replies = new Array(requests.length);
+        const h = FrameWasmCore.editorSession();
+        let mutatedWebScene = false, purgeOldEntities = false;
+        for (let i = 0; i < requests.length; i++) {
+          const req = requests[i], p = req.params || {}, a = p.args || {}, ops = deps.hostOps || {};
+          try {
+            let data = null, blob = undefined;
+            if (req.kind === 17) { // ProgramRuntimeOp
+              const op = p.op;
+              if (op === 'describe') data = await deps.FrameScenePrograms.describe();
+              else if (op === 'status') data = await deps.FrameScenePrograms.status(a);
+              else if (op === 'panel') data = await deps.runControlCommand(deps.FrameSceneControl, 'panel', a, deps.fail);
+              else if (op === 'surfaces') data = await deps.runControlCommand(deps.FrameSceneControl, 'surfaces', a, deps.fail);
+              else if (op === 'start') data = await deps.FrameScenePrograms.start(a);
+              else if (op === 'stop') data = await deps.FrameScenePrograms.stop(a);
+              else if (op === 'restart') data = await deps.FrameScenePrograms.restart(a);
+              else if (op === 'invoke') data = await deps.FrameScenePrograms.invoke(a);
+              else if (op === 'job') data = await deps.FrameScenePrograms.poll(a);
+              else if (op === 'terminateContext') data = await deps.FrameScenePrograms.terminateContext(a);
+              else deps.fail('UNSUPPORTED', 'Unsupported program op: ' + op);
+            } else if (req.kind === 18) { // PluginRuntimeOp
+              const op = p.op;
+              if (op === 'list') { await deps.FramePlugins.open(); data = deps.FramePlugins.list(); }
+              else if (op === 'describe') data = { plugin: p.plugin, operations: await deps.FramePlugins.operations(p.plugin) };
+              else if (op === 'create') { const n = await deps.FramePlugins.create(a.plugin, a.type); await deps.settle(); data = deps.describe(n); mutatedWebScene = true; }
+              else if (op === 'command') {
+                const n = deps.resolve(a.id);
+                await deps.FramePlugins.ensureType(n.type);
+                const operation = deps.FramePlugins.owner(n)?.operations?.get(a.operation);
+                if (!operation) deps.fail('UNKNOWN_TOOL', 'Unknown plugin operation: ' + a.operation);
+                deps.validatePlugin(operation.inputSchema, a.args || {});
+                data = await operation.run(n.nativeHash, a.args || {}, interruption);
+                mutatedWebScene = true;
+              } else if (op === 'tagList') { await deps.FramePlugins.open(); data = deps.FramePlugins.tagList(); }
+              else if (op === 'tagRead') data = await ops.tagRead(a);
+              else if (op === 'tagSet') { data = await ops.tagSet(a); mutatedWebScene = true; }
+              else if (op === 'fieldsList') data = ops.fieldsList(a);
+              else if (op === 'fieldsRead') data = ops.fieldsRead(a);
+              else if (op === 'fieldsReadBatch') data = ops.fieldsReadBatch(a);
+              else if (op === 'fieldsWrite') { data = ops.fieldsWrite(a); mutatedWebScene = true; }
+              else if (op === 'authorCommit') { deps.commitAuthorReplaced(p.owner, p.data); data = { ok: true }; }
+              else deps.fail('UNSUPPORTED', 'Unsupported plugin op: ' + op);
+            } else if (req.kind === 15) { // SceneFileIo
+              const op = p.op;
+              if (op === 'hostConnect') data = await deps.connectFrameFileHost(a);
+              else if (op === 'hostDisconnect') {
+                if (window.__frameFileHostConnection) await window.__frameFileHostConnection.close();
+                else if (typeof window.__frameFileHost === 'function') deps.fail('UNSUPPORTED', 'This host is managed by its external adapter');
+                data = deps.frameFileInfo();
+              } else if (op === 'instanceFiles') data = ops.instanceFiles();
+              else if (op === 'readBytes') blob = await ops.readBytes(p.url);
+              else if (op === 'open') { data = await ops.open(p); resetMeshSlots(); purgeOldEntities = true; mutatedWebScene = true; }
+              else if (op === 'merge') { data = await ops.merge(p); mutatedWebScene = true; }
+              else if (op === 'save') data = await ops.save(a);
+              else if (op === 'saveAs') data = await ops.saveAs(a, context);
+              else if (op === 'export') data = await ops.exportAsset(a, context);
+              else if (op === 'exportRead') data = await ops.exportRead(a);
+              else if (op === 'exportRelease') data = ops.exportRelease(p);
+              else if (op === 'file') data = deps.frameFileInfo();
+              else if (op === 'fileChanges') data = ops.fileChanges(a);
+              else if (op === 'fileWait') data = await ops.fileWait(p, context);
+              else if (op === 'fileReload') { data = await ops.fileReload(a); mutatedWebScene = true; }
+              else if (op === 'fileRequest') data = await ops.fileRequest(a);
+              else if (op === 'fileCancel') data = ops.fileCancel();
+              else if (op === 'fileSync') { data = await ops.fileSync(a); mutatedWebScene = true; }
+              else if (op === 'share') data = await ops.share();
+              else if (op === 'sceneNew') { data = await ops.sceneNew(); resetMeshSlots(); purgeOldEntities = true; mutatedWebScene = true; }
+              else if (op === 'clipboardCopy') data = await ops.clipboardCopy();
+              else if (op === 'clipboardPaste') { data = await ops.clipboardPaste(); mutatedWebScene = true; }
+              else deps.fail('UNSUPPORTED', 'Unsupported file op: ' + op);
+            } else if (req.kind === 16) { // RenderRuntimeOp
+              const op = p.op;
+              if (op === 'start') data = await ops.renderStart();
+              else if (op === 'stop') data = await ops.renderStop(interruption);
+              else if (op === 'inspect') data = ops.renderInspect();
+              else if (op === 'export') data = await ops.renderExport(a);
+              else if (op === 'renderPixels') data = await ops.renderPixels(a);
+              else if (op === 'measureFrames') data = await ops.diagnosticsFrame(p);
+              else if (op === 'viewportPixels') data = await ops.diagnosticsPixels(a);
+              else deps.fail('UNSUPPORTED', 'Unsupported render op: ' + op);
+            } else if (req.kind === 19) { // ViewWindowOp
+              const op = p.op;
+              if (op === 'curvesInspect') data = ops.curvesInspect();
+              else if (op === 'curvesView') data = ops.curvesView(a);
+              else if (op === 'uvWindow') data = ops.uvWindow(p);
+              else if (op === 'window') data = await ops.viewWindow(p);
+              else if (op === 'windows') data = ops.viewWindows();
+              else if (op === 'viewSet') data = await ops.viewSet(a);
+              else if (op === 'viewProject') data = ops.viewProject(a);
+              else deps.fail('UNSUPPORTED', 'Unsupported view window op: ' + op);
+            } else if (req.kind === 1) { // MeshReadback
+              const op = p.op;
+              if (op === 'meshInspect') data = await ops.meshInspect(p);
+              else if (op === 'meshToSplinePatch') { data = await ops.meshToSplinePatch(p); mutatedWebScene = true; }
+              else if (op === 'measureMeshes') data = await ops.measureGap(p);
+              else if (op === 'diagnostics.normals') data = await ops.diagnosticsNormals(p);
+              else if (op === 'appearance') data = await ops.diagnosticsAppearance(p);
+              else if (op === 'diagnostics.mesh') data = await ops.diagnosticsMesh(p);
+              else if (op === 'diagnostics.softSelection') data = await ops.diagnosticsSoftSelection(p);
+              else if (op === 'sceneInspect') data = ops.sceneInspect();
+              else if (op === 'diagnosticsMaterials') data = await ops.diagnosticsMaterials(a);
+              else if (op === 'diagnosticsReplicas') data = ops.diagnosticsReplicas(a);
+              else if (op === 'splineInspect') data = ops.splineInspect(a);
+              else if (op === 'stockAudit') data = await ops.stockAudit(a);
+              else if (op === 'physicsInspect') data = ops.physicsInspect(a);
+              else deps.fail('UNSUPPORTED', 'Unsupported mesh readback op: ' + op);
+            } else if (req.kind === 3) { // GpuRayPick
+              const op = p.op;
+              if (op === 'viewPick') data = await ops.viewPick(p);
+              else if (op === 'pickObject' || op === 'pickComponent') { data = await ops.selectionPick(p); mutatedWebScene = true; }
+              else deps.fail('UNSUPPORTED', 'Unsupported ray pick op: ' + op);
+            } else if (req.kind === 4) { // GpuMarqueePick
+              data = await ops.selectionRectangle(p);
+              mutatedWebScene = true;
+            } else if (req.kind === 5) { // GpuVisibleOnlyDepth
+              if (p.op === 'splineLineCut') { data = await ops.splineLineCut(a); mutatedWebScene = true; }
+              else deps.fail('UNSUPPORTED', 'Unsupported visible-only op: ' + p.op);
+            } else if (req.kind === 6) { // ImageDecode / Material Ops
+              const op = p.op;
+              if (op === 'materialCreate') { data = await ops.materialCreate(a); mutatedWebScene = true; }
+              else if (op === 'materialRename') { data = await ops.materialRename(a); mutatedWebScene = true; }
+              else if (op === 'materialTexture') { data = await ops.materialTexture(a); mutatedWebScene = true; }
+              else if (op === 'materialAssign') { data = await ops.materialAssign(a); mutatedWebScene = true; }
+              else if (op === 'materialRemove') { data = await ops.materialRemove(a); mutatedWebScene = true; }
+              else if (op === 'materialSurfaces') { data = await ops.materialSurfaces(a); mutatedWebScene = true; }
+              else deps.fail('UNSUPPORTED', 'Unsupported material op: ' + op);
+            } else if (req.kind === 8) { // MeshCreateUpload
+              const op = p.op;
+              if (op === 'sceneCreate') { data = await ops.sceneCreate(a); mutatedWebScene = true; }
+              else if (op === 'sceneDuplicate') { data = await ops.sceneDuplicate(a); mutatedWebScene = true; }
+              else { data = await ops.meshCreate(p, req.blob); mutatedWebScene = true; }
+            } else if (req.kind === 9) { // MeshReplaceUpload
+              data = await ops.meshReplace(p, req.blob);
+              mutatedWebScene = true;
+            } else if (req.kind === 10) { // MeshEditKernel
+              const op = p.op;
+              if (op === 'selectionLoop') { data = await ops.selectionLoop(p); mutatedWebScene = true; }
+              else if (op === 'sceneUpdate') { data = await ops.sceneUpdate(a); mutatedWebScene = true; }
+              else if (op === 'sceneDelete') { data = await ops.sceneDelete(a); mutatedWebScene = true; }
+              else if (op === 'sceneGroup') { data = await ops.sceneGroup(a); mutatedWebScene = true; }
+              else if (op === 'sceneUngroup') { data = await ops.sceneUngroup(a); mutatedWebScene = true; }
+              else if (op === 'sceneConnect') { data = await ops.sceneConnect(a); mutatedWebScene = true; }
+              else if (op === 'sceneConvert') { data = await ops.sceneConvert(a); mutatedWebScene = true; }
+              else if (op === 'editHistory') { data = await ops.editHistory(a); if (a.action !== 'status') mutatedWebScene = true; }
+              else if (op === 'splineBorder') { data = await ops.splineBorder(a); mutatedWebScene = true; }
+              else if (op === 'splineDelete') { data = await ops.splineDelete(a); mutatedWebScene = true; }
+              else if (op === 'splineOutline') { data = await ops.splineOutline(a); mutatedWebScene = true; }
+              else if (op === 'splineRebuild') { data = await ops.splineRebuild(a); mutatedWebScene = true; }
+              else if (op === 'splineReplace') { data = await ops.splineReplace(a, context); mutatedWebScene = true; }
+              else if (op === 'splineTangents') { data = await ops.splineTangents(a); mutatedWebScene = true; }
+              else if (op === 'geometryBevel') { data = await ops.geometryBevel(a); mutatedWebScene = true; }
+              else if (op === 'beltRoute') { data = await ops.beltRoute(a); mutatedWebScene = true; }
+              else { data = await ops.meshEdit(p); mutatedWebScene = true; }
+            } else if (req.kind === 11) { // MeshTransformComponents
+              const op = p.op;
+              if (op === 'sceneSelect') { data = await ops.sceneSelect(a); mutatedWebScene = true; }
+              else if (op === 'selectionInvert') { data = await ops.selectionInvert(); mutatedWebScene = true; }
+              else if (op === 'transformSet') { data = await ops.transformSet(a); mutatedWebScene = true; }
+              else if (op === 'transformApply') { data = await ops.transformApply(a); mutatedWebScene = true; }
+              else deps.fail('UNSUPPORTED', 'Unsupported transform/selection op: ' + op);
+            } else if (req.kind === 12) { // UvBufferOp
+              const op = p.op;
+              if (op === 'uvInspect') data = await ops.uvInspect(a);
+              else if (op === 'uvSet') { data = await ops.uvSet(a); mutatedWebScene = true; }
+              else if (op === 'uvUnwrap') { data = await ops.uvUnwrap(a); mutatedWebScene = true; }
+              else if (op === 'uvTransform') { data = await ops.uvTransform(a); mutatedWebScene = true; }
+              else if (op === 'uvRenderTemplate') data = await ops.uvRenderTemplate(a);
+              else deps.fail('UNSUPPORTED', 'Unsupported UV op: ' + op);
+            } else if (req.kind === 13) { // MorphPolygonOp / Physics / Animation
+              const op = p.op;
+              if (op === 'importSkeleton') { data = await ops.morphImportSkeleton(a); mutatedWebScene = true; }
+              else if (op === 'morphEdit') { data = await ops.morphEdit(a); mutatedWebScene = true; }
+              else if (op === 'physicsConfigure') { data = await ops.physicsConfigure(a); mutatedWebScene = true; }
+              else if (op === 'physicsReset') { data = await ops.physicsReset(a); mutatedWebScene = true; }
+              else if (op === 'physicsSetMasses') { data = await ops.physicsSetMasses(a); mutatedWebScene = true; }
+              else if (op === 'physicsStep') { data = await ops.physicsStep(a); mutatedWebScene = true; }
+              else if (op === 'animCapture') { data = await ops.animCapture(a); mutatedWebScene = true; }
+              else if (op === 'animInspect') data = ops.animInspect(a);
+              else if (op === 'animKey') { data = await ops.animKey(a); mutatedWebScene = true; }
+              else if (op === 'animSeek') { data = await ops.animSeek(a); mutatedWebScene = true; }
+              else if (op === 'animSampleTransforms') data = ops.animSampleTransforms(a);
+              else if (op === 'animTangent') { data = await ops.animTangent(a); mutatedWebScene = true; }
+              else if (op === 'animTrajectory') data = ops.animTrajectory(a);
+              else deps.fail('UNSUPPORTED', 'Unsupported morph/physics/anim op: ' + op);
+            } else {
+              deps.fail('UNAVAILABLE', 'HostEffect kind ' + req.kind + ' not bound');
+            }
+            if (data && typeof data.then === 'function') data = await data;
+            replies[i] = { slot: req.slot, kind: req.kind, ok: true, data: data === undefined ? null : data, blob };
+          } catch (err) {
+            replies[i] = { slot: req.slot, kind: req.kind, ok: false,
+              errorCode: typeof err?.code === 'string' ? err.code : 'COMMAND_FAILED',
+              errorMessage: err?.message || String(err) };
+          }
+        }
+        if (mutatedWebScene) {
+          try { syncWebToSession(h, { entities: true, selection: true, deferDeletes: !purgeOldEntities, purgeOld: purgeOldEntities }); } catch {}
+        }
+        return replies;
+      };
+      const flushDeferredDeletes = h => {
+        if (!hasDeferredDeletes) return;
+        try { syncWebToSession(h, { entities: true, selection: true }); } catch {}
+      };
+      const augmentResult = (name, data, authorScope = null) => {
+        if (name === 'scene.catalogue' && deps.augmentCatalogue) return deps.augmentCatalogue(data);
+        if (name === 'app.describe' && deps.augmentDescribe) return deps.augmentDescribe(data);
+        if (name === 'authorData.inspect' && deps.applyInspectFieldStatuses && authorScope?.byHash) {
+          return deps.applyInspectFieldStatuses(data, authorScope.byHash);
+        }
+        return data;
+      };
+      const exec = async (name, args = {}, context = null, interruption = undefined) => {
+        const h = FrameWasmCore.editorSession();
+        resetSyncCachesIfHandleChanged(h);
+        if (name === 'diagnostics.import') syncImportReport(h);
+        const norm = normalizeArgs(name, args || {});
+        let authorScope = null;
+        if (name.startsWith('docs.')) {
+          if (deps.syncDocs) deps.syncDocs(h);
+          if (name === 'docs.inspect' && deps.syncCollabOwners) deps.syncCollabOwners(h);
+        } else if (name.startsWith('collab.')) {
+          if (deps.syncCollabStamp) deps.syncCollabStamp(h);
+          if ((name === 'collab.claims' || name === 'collab.claim') && deps.syncCollabOwners) deps.syncCollabOwners(h);
+        } else if (name.startsWith('authorData.')) {
+          if (deps.syncAuthorScope) authorScope = deps.syncAuthorScope(norm.owner, name === 'authorData.inspect');
+        }
+        const needEnt = !skipEntitySync.has(name) && !name.startsWith('authorData.');
+        const needView = needsViewSync.has(name);
+        const needAnim = needsAnimSync.has(name);
+        if (needEnt || needView || needAnim) {
+          syncWebToSession(h, { entities: needEnt, selection: needEnt, view: needView, animation: needAnim, focusArgs: norm });
+        }
+        let step = FrameWasmCore.editorSessionExec(h, 0, { name, args: norm }, FrameValue), ranHostEffects = false;
+        while (step.status === 1) {
+          ranHostEffects = true;
+          let replies;
+          try {
+            replies = await executeHostEffects(step.requests || [], context, interruption);
+          } catch (err) {
+            try { FrameWasmCore.editorSessionExec(h, 2, { execId: step.execId }, FrameValue); } catch {}
+            throw err;
+          }
+          step = FrameWasmCore.editorSessionExec(h, 1, { execId: step.execId, replies }, FrameValue);
+        }
+        if (step.evicted?.length && deps.applyEvictions) deps.applyEvictions(step.evicted);
+        if (step.diff || step.postEffects?.length) await applyDocumentDirtyDiff(h, step.diff, step.postEffects, name, ranHostEffects);
+        flushDeferredDeletes(h);
+        if (!step.ok) deps.fail(step.code || 'COMMAND_FAILED', step.message || 'Command failed');
+        return augmentResult(name, step.data, authorScope);
+      };
+      const forceHostNames = [];
+      return {
+        exec, executeHostEffects, applyDocumentDirtyDiff, syncImportReport, syncWebToSession,
+        syncBeforeBatch, normalizeBatchCommands, augmentResult, flushDeferredDeletes, nativeBatchCommands, forceHostNames
+      };
+    }
+
     // Ephemeral, advisory coordination backed directly by live WASM WasmDocumentSession (CommandBus + CollabStore).
-    function createFrameCollaboration({getDocument,getOwners,invoke,clock=Date.now,sessionHandle=0}){
+    function createFrameCollaboration({getDocument,getOwners,invoke,clock=Date.now,sessionHandle=null}){
       const maxBytes=4*1024*1024,pendingPromises=new Map();
       const problem=(code,message)=>{throw Object.assign(Error(message),{code});};
       const pKey=(sid,reqId)=>sid+'\0'+reqId;
       const clean=o=>Object.fromEntries(Object.entries(o||{}).filter(([,v])=>v!==undefined));
-      let handle=sessionHandle>>>0;
-      const storeGc=typeof FinalizationRegistry==='function'?new FinalizationRegistry(h=>{
-        try{if(h&&FrameWasmCore.isReady?.())FrameWasmCore.editorSessionDestroy(h);}catch{}
-      }):null;
       const ensureSession=()=>{
-        if(!handle){handle=FrameWasmCore.editorSessionCreate();storeGc?.register(apiObj,handle);}
-        return handle;
+        const ext=typeof sessionHandle==='function'?sessionHandle():sessionHandle;
+        return (ext||FrameWasmCore.editorSession())>>>0;
       };
       const syncStamp=()=>FrameWasmCore.editorSessionHost(ensureSession(),0,{document:getDocument(),nowMs:clock()},FrameValue);
       const syncOwners=()=>{
@@ -78546,28 +79420,36 @@ return splinePipelinePromise;
         task.then(()=>{pendingPromises.delete(k);},()=>{pendingPromises.delete(k);});
         return await task;
       }
+      function collectTargets(input){
+        const ids=new Set(),inp=input&&typeof input==='object'?input:{};
+        const hint=id=>{if(typeof id==='string')ids.add(id);};
+        hint(inp.id);hint(inp.owner);
+        for(const id of inp.ids||[])hint(id);
+        for(const write of inp.writes||[])hint(write?.owner);
+        return [...ids];
+      }
+      function emitObserve(name,targets,context,phase,errorCode=''){
+        const actor=context?.sessionGuard?.collaboration;
+        syncStamp();
+        FrameWasmCore.editorSessionHost(ensureSession(),7,{
+          phase,name,sessionId:actor?.session||'',requestId:actor?.requestId||'',errorCode,targets
+        },FrameValue);
+      }
+      function observeStep(name,readOnly,input,context,phase,errorCode=''){
+        if(readOnly)return;
+        emitObserve(name,collectTargets(input),context,phase,errorCode);
+      }
       function wrap(name,readOnly,handler){if(readOnly)return handler;return async(input,interruption,context)=>{
         const actor=context?.sessionGuard?.collaboration;if(actor)actor.started=true;
-        const ids=new Set();
-        const hint=id=>{if(typeof id==='string')ids.add(id);};
-        hint(input.id);hint(input.owner);
-        for(const id of input.ids||[])hint(id);
-        for(const write of input.writes||[])hint(write.owner);
-        const targets=[...ids];
-        const observe=(phase,errorCode='')=>{
-          syncStamp();
-          FrameWasmCore.editorSessionHost(ensureSession(),7,{
-            phase,name,sessionId:actor?.session||'',requestId:actor?.requestId||'',errorCode,targets
-          },FrameValue);
-        };
-        observe(0);
+        const targets=collectTargets(input);
+        emitObserve(name,targets,context,0);
         try{
           const value=await handler(input,interruption,context);
           if(actor&&['scene.new','scene.open'].includes(name))actor.document=getDocument().id;
-          observe(1);
+          emitObserve(name,targets,context,1);
           return value;
         }catch(error){
-          observe(2,error.code||'COMMAND_FAILED');
+          emitObserve(name,targets,context,2,error.code||'COMMAND_FAILED');
           throw error;
         }
       };}
@@ -78583,13 +79465,14 @@ return splinePipelinePromise;
         readEvents:a=>dispatch('collab.events',a),
         run,
         request:a=>dispatch('collab.request',a),
+        observeStep,
         wrap
       };
       return apiObj;
     }
 
     function initializeFrameAI(){
-      const version='1.3.0',tools=new Map();let tail=Promise.resolve(),sequence=0;
+      const version='1.3.0',tools=new Map();let tail=Promise.resolve(),sequence=0,sessionBridge=null;
       let documentationWindow=null;const documentationAdmissions=[];
       const Admission={"Accepted":1,"DuringGesture":2,"IoStatus":4,"Replace":8,"Save":16,"Reset":32,"WaitDocument":64,"Detached":128,"Closing":256,"Batch":512,"ReportsCommit":1024}; // generated
       const commandCatalog=(()=>{
@@ -78931,11 +79814,15 @@ return splinePipelinePromise;
         const originalPrimary = originalObjects?.indexOf(node(focusId)?.nativeHash || focusId);
         const h = FrameWasmCore.editorSession();
         syncHostReservations();
+        const useNativeBatch = typeof sessionBridge === 'object' && sessionBridge !== null;
+        const batchCommands = useNativeBatch ? sessionBridge.normalizeBatchCommands(a.commands) : a.commands;
+        if (useNativeBatch) sessionBridge.syncBeforeBatch(h, batchCommands);
         let step = FrameWasmCore.editorSessionBatch(h, 0, {
-          commands: a.commands,
+          commands: batchCommands,
           stopOnError: !a.continueOnError,
           atomic,
-          hostExecutesSteps: true
+          hostExecutesSteps: !useNativeBatch,
+          forceHostNames: useNativeBatch ? sessionBridge.forceHostNames : undefined
         });
         frameApplySessionEvictions(step.evicted);
         if (!step.ok) fail(step.code || 'COMMAND_FAILED', step.message || 'Batch failed');
@@ -78951,10 +79838,53 @@ return splinePipelinePromise;
         const namesOnly = atomic && !FramePlugins.hooks().length && a.commands.every(({ name, args }) =>
           name === 'scene.update' && args?.name !== undefined && args.parent === undefined && args.params === undefined &&
           args.enabled === undefined && args.visible === undefined);
-        let hadPending = false, splineRun;
+        let hadPending = false, hadBatchHostFx = false, splineRun;
         if (atomic) frameBatchContext = { namesOnly };
         try {
-          while (step.kind === 1) {
+          while (step.kind === 1 || step.kind === 4) {
+            if (step.kind === 4) {
+              hadBatchHostFx = true;
+              const index = step.index, stepCallId = ++sequence;
+              const stepTool = tools.get(step.name), stepReadOnly = !!stepTool?.annotations?.readOnlyHint;
+              const stepArgs = step.requests?.[0]?.params?.args || step.requests?.[0]?.params || {};
+              const hasCollabObs = typeof collaboration === 'object' && typeof collaboration?.observeStep === 'function';
+              let replies, stepOk = false, stepErrCode = 'COMMAND_FAILED';
+              window.dispatchEvent(new CustomEvent('frame-ai-call', { detail: { id: stepCallId, name: step.name, state: 'start' } }));
+              if (hasCollabObs) collaboration.observeStep(step.name, stepReadOnly, stepArgs, context, 0);
+              try {
+                context.sessionGuard?.();
+                if (splineRun === undefined && step.name === 'spline.replace' && index + 1 < a.commands.length)
+                  splineRun = planSplineRun(a, index);
+                replies = await sessionBridge.executeHostEffects(
+                  step.requests || [], { ...context, splineRun }, undefined);
+                if (atomic) {
+                  context.sessionGuard?.();
+                  syncHostReservations();
+                  hadPending ||= !!(frameSessionHistory(2)?.pendingCount);
+                }
+                const firstFail = replies.find(r => !r.ok);
+                if (firstFail) stepErrCode = firstFail.errorCode || 'COMMAND_FAILED';
+                else stepOk = true;
+              } catch (err) {
+                stepErrCode = typeof err?.code === 'string' ? err.code : 'COMMAND_FAILED';
+                const errMsg = err?.message || String(err);
+                replies = (step.requests || []).map(req => ({
+                  slot: req.slot, kind: req.kind, ok: false, errorCode: stepErrCode, errorMessage: errMsg
+                }));
+              }
+              if (hasCollabObs) collaboration.observeStep(step.name, stepReadOnly, stepArgs, context, stepOk ? 1 : 2, stepOk ? '' : stepErrCode);
+              window.dispatchEvent(new CustomEvent('frame-ai-call', {
+                detail: stepOk ? { id: stepCallId, name: step.name, state: 'complete' }
+                               : { id: stepCallId, name: step.name, state: 'error', code: stepErrCode }
+              }));
+              step = FrameWasmCore.editorSessionBatch(h, 5, { replies });
+              frameApplySessionEvictions(step.evicted);
+              if (!step.ok) fail(step.code || 'COMMAND_FAILED', step.message || 'Batch host effect failed');
+              continue;
+            }
+            if (useNativeBatch && (step.diff || step.postEffects?.length)) {
+              await sessionBridge.applyDocumentDirtyDiff(h, step.diff, step.postEffects, step.name);
+            }
             const index = step.index, command = a.commands[index];
             let reply;
             try {
@@ -78968,6 +79898,9 @@ return splinePipelinePromise;
                 syncHostReservations();
               }
               reply = { ok: true, result: value ?? null };
+              if (useNativeBatch && a.commands.slice(index + 1).some(c => sessionBridge.nativeBatchCommands.has(c?.name))) {
+                sessionBridge.syncWebToSession(h, { entities: true, selection: true, view: true, animation: true });
+              }
             } catch (error) {
               reply = {
                 ok: false,
@@ -79013,8 +79946,21 @@ return splinePipelinePromise;
               globalThis.__frameSuppressHistoryEvent = false;
               replayingHistoryGroup = null;
             }
+            if (useNativeBatch) sessionBridge.syncWebToSession(h, { entities: true, selection: true });
           }
+          if (useNativeBatch && (step.diff || step.postEffects?.length)) {
+            const batchTag = a.commands.some(c => c?.name === 'view.solo') ? '__batchSolo__' : '';
+            await sessionBridge.applyDocumentDirtyDiff(h, step.diff, step.postEffects, batchTag, hadBatchHostFx);
+          }
+          if (useNativeBatch) sessionBridge.flushDeferredDeletes(h);
           const receipt = step.receipt;
+          if (useNativeBatch && Array.isArray(receipt?.results)) {
+            for (const row of receipt.results) {
+              if (row?.ok && (row.name === 'scene.catalogue' || row.name === 'app.describe')) {
+                row.result = sessionBridge.augmentResult(row.name, row.result);
+              }
+            }
+          }
           if (atomic) {
             const rollbacks = frameBatchContext?.authorRollbacks;
             frameBatchContext = null;
@@ -79046,8 +79992,9 @@ return splinePipelinePromise;
           throw err;
         }
       });
-      register('tag.list', async()=>{await FramePlugins.open();return FramePlugins.tagList();});
-      register('tag.set', async a => {
+      register('tag.list', async()=>{return sessionBridge.exec('tag.list', {});});
+      register('tag.set', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('tag.set', a, _c, _i);
           const targets = refs(a.ids);
           if (!targets.length)
             fail('INVALID_ARGUMENT', 'Choose at least one object');
@@ -79066,7 +80013,8 @@ return splinePipelinePromise;
           return { objects: describeMany(targets) };
         }
       );
-      register('tag.read', async a => {
+      register('tag.read', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('tag.read', a, _c, _i);
           const targets = refs(a.ids);
           if (!targets.length)
             fail('INVALID_ARGUMENT', 'Choose at least one object');
@@ -79078,26 +80026,11 @@ return splinePipelinePromise;
             fail('INVALID_ARGUMENT', e.message); }
         }
       );
-      register('plugins.list', async()=>{await FramePlugins.open();return FramePlugins.list();});
-      register('plugins.describe', async a => ({ plugin: a.plugin, operations: await FramePlugins.operations(a.plugin) })
-      );
-      register('plugins.command', async(a, interruption) => {
-          const n = resolve(a.id);
-          await FramePlugins.ensureType(n.type);
-          const operation = FramePlugins.owner(n)?.operations?.get(a.operation);
-          if (!operation)
-            fail('UNKNOWN_TOOL', 'Unknown plugin operation: ' + a.operation);
-          validatePlugin(operation.inputSchema, a.args || {});
-          return operation.run(n.nativeHash, a.args || {}, interruption);
-        }
-      );
-      register('plugins.create', async a => {
-          const n = await FramePlugins.create(a.plugin, a.type);
-          await settle();
-          return describe(n);
-        }
-      );
-      register('curves.inspect', () => {
+      register('plugins.list', () => sessionBridge.exec('plugins.list', {}));
+      register('plugins.describe', a => sessionBridge.exec('plugins.describe', a));
+      register('plugins.command', (a, interruption, context) => sessionBridge.exec('plugins.command', a, context, interruption));
+      register('plugins.create', a => sessionBridge.exec('plugins.create', a));
+      const runCurvesInspect = () => {
           const c = frameCurves, raw = c.open ? frameCurvesChannels() : [],
             channels = raw.map((ch, index) => ({
                 index, id: ch.id, label: frameCurvesChannelLabel(ch), path: ch.path, axis: ch.axis,
@@ -79115,9 +80048,10 @@ return splinePipelinePromise;
             triangles: dep?.triangles.length ?? 0,
             bounds: dep?.bounds || null
           };
-        }
-      );
-      register('curves.view', a => {
+        };
+      register('curves.inspect', () => sessionBridge.exec('curves.inspect', {}));
+      register('curves.view', (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('curves.view', a, _c, _i);
           const c = frameCurves;
           const openNow = a.open === true ? true : (a.open === false ? false : !!c.open);
           const openedHere = a.open === true && !c.open;
@@ -79416,6 +80350,7 @@ return splinePipelinePromise;
           ? FramePlugins.parameterPatch(n, checked) : checked;
       }
       register('scene.catalogue', a => {
+          if (typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('scene.catalogue', a);
           const req = { type: a.type, ...(a.params ? { params: a.params } : {}) };
           const res = FrameWasmCore.editorSessionDispatch(FrameWasmCore.editorSession(), 'scene.catalogue', req);
           if (!res.ok) fail(res.code || 'INVALID_ARGUMENT', res.message || 'Invalid catalogue request');
@@ -79445,36 +80380,31 @@ return splinePipelinePromise;
           sceneFrameDirty = true;
         }
       );
-      register('programs.describe', ()=>FrameScenePrograms.describe());
-      register('programs.status', a => FrameScenePrograms.status(a)
+      register('programs.describe', ()=>sessionBridge.exec('programs.describe', {}));
+      register('programs.status', a => sessionBridge.exec('programs.status', a));
+      register('programs.panel', a => sessionBridge.exec('programs.panel', a));
+      register('programs.surfaces', a => sessionBridge.exec('programs.surfaces', a));
+      register('programs.start', a => sessionBridge.exec('programs.start', a));
+      register('programs.stop', a => sessionBridge.exec('programs.stop', a));
+      register('programs.restart', a => sessionBridge.exec('programs.restart', a));
+      register('programs.invoke', a => sessionBridge.exec('programs.invoke', a));
+      register('programs.job', a => sessionBridge.exec('programs.job', a));
+      register('programs.terminateContext', a => sessionBridge.exec('programs.terminateContext', a));
+      register('authorData.get', a => typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('authorData.get', a) : FrameAuthorData.get(a.owner));
+      register('authorData.inspect', a => typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('authorData.inspect', a) : FrameAuthorData.inspect(a.owner));
+      register('authorData.replace', a => typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('authorData.replace', a) : FrameAuthorData.replace(a.owner, a.expected, a.records)
       );
-      register('programs.panel',a=>runControlCommand(FrameSceneControl,'panel',a,fail));
-      register('programs.surfaces',a=>runControlCommand(FrameSceneControl,'surfaces',a,fail));
-      register('programs.start', a => FrameScenePrograms.start(a)
+      register('fields.list', (a, _i, _c, _fh) => _fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('fields.list', a, _c, _i) : FrameFields.list(a.owner)
       );
-      register('programs.stop', a => FrameScenePrograms.stop(a)
+      register('fields.read', (a, _i, _c, _fh) => _fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('fields.read', a, _c, _i) : FrameFields.read(a.owner, a.field)
       );
-      register('programs.restart', a=>FrameScenePrograms.restart(a));
-      register('programs.invoke', a => FrameScenePrograms.invoke(a)
+      register('fields.readBatch', (a, _i, _c, _fh) => _fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('fields.readBatch', a, _c, _i) : FrameFields.readBatch(a.reads, a.epoch)
       );
-      register('programs.job', a => FrameScenePrograms.poll(a)
-      );
-      register('programs.terminateContext', a => FrameScenePrograms.terminateContext(a)
-      );
-      register('authorData.get', a=>FrameAuthorData.get(a.owner));
-      register('authorData.inspect', a=>FrameAuthorData.inspect(a.owner));
-      register('authorData.replace', a => FrameAuthorData.replace(a.owner, a.expected, a.records)
-      );
-      register('fields.list', a => FrameFields.list(a.owner)
-      );
-      register('fields.read', a => FrameFields.read(a.owner, a.field)
-      );
-      register('fields.readBatch', a => FrameFields.readBatch(a.reads, a.epoch)
-      );
-      register('fields.write', a => FrameFields.write(a.writes)
+      register('fields.write', (a, _i, _c, _fh) => _fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('fields.write', a, _c, _i) : FrameFields.write(a.writes)
       );
 
       register('app.describe', () => {
+        if (typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('app.describe', {});
         const res = FrameWasmCore.editorSessionDispatch(FrameWasmCore.editorSession(), 'app.describe', {});
         if (!res.ok) fail(res.code || 'COMMAND_FAILED', res.message);
         const meta = res.data;
@@ -79503,11 +80433,9 @@ return splinePipelinePromise;
           };
         }
       );
-      register('view.solo', a => ({ enabled: frameSetSolo(a.enabled, true) })
-      );
-      register('diagnostics.import', () => copy(lastImportReport)
-      );
-      register('diagnostics.softSelection', async a => {
+      register('view.solo', a => sessionBridge.exec('view.solo', a));
+      register('diagnostics.import', () => sessionBridge.exec('diagnostics.import', {}));
+      const runDiagnosticsSoftSelection = async a => {
           const n = resolve(a.id), mesh = meshOf(n);
           if (!mesh || a.vertices.some(v => v >= mesh.vertexCount))
             fail('INVALID_ARGUMENT', 'Address mesh vertex IDs');
@@ -79522,9 +80450,10 @@ return splinePipelinePromise;
             buf => Array.from(new Float32Array(buf).slice(0, a.vertices.length))
           );
           return { enabled: true, influenced: state.count, radius: polygonTools.radius, weights };
-        }
-      );
-      register('scene.inspect', () => {
+        };
+      register('diagnostics.softSelection', a => sessionBridge.exec('diagnostics.softSelection', a));
+      register('scene.inspect', (_a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('scene.inspect', {}, _c, _i);
           const lights=sceneLights();
           const ownerHashes = new Set(poseObjects().map(o => o.hash));
           const all=new Set(),positions=new Set(),indices=new Set();
@@ -79579,7 +80508,8 @@ return splinePipelinePromise;
             });
         }
       );
-      register('scene.create', async a => {
+      register('scene.create', async (a, _i, _c, _fh) => {
+        if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('scene.create', a, _c, _i);
         if (a.name !== undefined) FrameFields.validate('name', a.name);
         await FramePlugins.ensureType(a.type);
         if (!FramePlugins.owner({ type: a.type }) && ![
@@ -79702,7 +80632,8 @@ return splinePipelinePromise;
         await choose([n]);
         return describesBranch(n)?inspectSceneObjects([n],true)[0]:describe(n);
       });
-      register('morph.edit', async a => {
+      register('morph.edit', async (a, _i, _c, _fh) => {
+        if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('morph.edit', a, _c, _i);
         const n=resolve(a.id),existing=FrameMorph.tagOf(n),supported=['mesh','spline','spline_patch'].includes(n.type);
         if(!supported)fail('UNSUPPORTED','Convert to editable geometry before Morph');
         if (a.action === 'inspect') {
@@ -79821,7 +80752,7 @@ return splinePipelinePromise;
       async function fetchChecked(u,prefix='HTTP '){
         const r=await fetch(u);if(!r.ok)fail('IO_ERROR',prefix+r.status);return r;
       }
-      register('morph.importSkeleton', async a => {
+      const runMorphImportSkeleton = async a => {
         if([a.url,a.base64].filter(v=>v!==undefined).length!==1||!(a.url||a.base64))fail('INVALID_ARGUMENT','Provide exactly one of url or base64');
         let bytes,baseURL=null,filename=a.name||'skeleton.glb';
         if(a.url){
@@ -79937,17 +80868,20 @@ return splinePipelinePromise;
         }
         return {id:target?.nativeHash||spec.hash,domain:tag.domain,mode,animation:anim?.name||null,
           duration,poseCount:summary.length,poses:summary,frames};
-      });
+      };
+      register('morph.importSkeleton', a => sessionBridge.exec('morph.importSkeleton', a));
       // Spline cage vertex-mass XPBD physics AI commands
       function resolvePhysicsTarget(id){
         const n=resolve(id),src=FrameSpline.sourceNode(n)||n;
         if(!['spline','spline_patch'].includes(n.type)||!src?.splineData)fail('UNSUPPORTED','Physics requires an editable spline or spline_patch');
         return {n,src};
       }
-      register('physics.inspect', a=>{
+      register('physics.inspect', (a, _i, _c, _fh)=>{
+        if(_fh!=='__hostFx__'&&typeof sessionBridge==='object'&&sessionBridge)return sessionBridge.exec('physics.inspect',a,_c,_i);
         const {n}=resolvePhysicsTarget(a.id);return FrameSplinePhysics.inspect(n);
       });
-      register('physics.configure', async a => {
+      register('physics.configure', async (a, _i, _c, _fh) => {
+        if(_fh!=='__hostFx__'&&typeof sessionBridge==='object'&&sessionBridge)return sessionBridge.exec('physics.configure',a,_c,_i);
         const {n}=resolvePhysicsTarget(a.id);
         if(a.colliders!==undefined&&!Array.isArray(a.colliders))fail('INVALID_ARGUMENT','Invalid physics colliders');
         const plan=FrameWasmCore.physicsPlan('configure',{before:n.physics||null,hasSplineCage:true,patch:a});
@@ -79962,7 +80896,8 @@ return splinePipelinePromise;
         await settle();
         return FrameSplinePhysics.inspect(n);
       });
-      register('physics.setMasses', async a => {
+      register('physics.setMasses', async (a, _i, _c, _fh) => {
+        if(_fh!=='__hostFx__'&&typeof sessionBridge==='object'&&sessionBridge)return sessionBridge.exec('physics.setMasses',a,_c,_i);
         const {n,src}=resolvePhysicsTarget(a.id),verts=Object.keys(src.splineData.vertices);
         const plan=FrameWasmCore.physicsPlan('setMasses',{
           before:n.physics||null,cageVertIds:verts,replace:!!a.replace,
@@ -79974,7 +80909,8 @@ return splinePipelinePromise;
         await settle();
         return FrameSplinePhysics.inspect(n);
       });
-      register('physics.step', async a => {
+      register('physics.step', async (a, _i, _c, _fh) => {
+        if(_fh!=='__hostFx__'&&typeof sessionBridge==='object'&&sessionBridge)return sessionBridge.exec('physics.step',a,_c,_i);
         const steps=a.steps??1,dt=a.dt??(1/60);
         const targets=a.id?[resolvePhysicsTarget(a.id).n]:nodes.filter(n=>n.physics?.enabled);
         if(!targets.length)fail('INVALID_ARGUMENT','No enabled physics spline targets found');
@@ -80011,7 +80947,8 @@ return splinePipelinePromise;
         await settle();
         return a.id?results[0]:{steps,results};
       });
-      register('physics.reset', async a=>{
+      register('physics.reset', async (a, _i, _c, _fh)=>{
+        if(_fh!=='__hostFx__'&&typeof sessionBridge==='object'&&sessionBridge)return sessionBridge.exec('physics.reset',a,_c,_i);
         if(a.id){
           const {n}=resolvePhysicsTarget(a.id);
           FrameSplinePhysics.resetNode(n);
@@ -80029,7 +80966,8 @@ return splinePipelinePromise;
           fail('INVALID_ARGUMENT', 'Address an editable material');
         return { id, nativeHash: m.uid };
       };
-      register('animation.key', async a => {
+      register('animation.key', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('animation.key', a, _c, _i);
           const n = animationOwner(a.id);
           if (FramePlugins.dispatch('forbidAnimation', n, a.path))
             fail('INVALID_ARGUMENT', 'Only Fixed selections can animate internal transforms');
@@ -80100,7 +81038,8 @@ return splinePipelinePromise;
           };
         }
       );
-      register('animation.seek', async a => {
+      register('animation.seek', async (a, _i, _c, _fh) => {
+        if(_fh!=='__hostFx__'&&typeof sessionBridge==='object'&&sessionBridge)return sessionBridge.exec('animation.seek',a,_c,_i);
         const st12=new Float64Array([FRAME_FPS,0,timelineTotal,timelineFrame,0,
           (playing?1:0)|(timelineLoop?2:0)|(frameCurves.morphPose?4:0),0,0,0,0,0,0]);
         const r=FrameWasmCore.animTimeline(0,st12,a.frame,a.fromFrame??0,a.fromFrame!==undefined?1:0);
@@ -80110,8 +81049,9 @@ return splinePipelinePromise;
         await settle();
         return {frame:timelineFrame,...a.includeObjects===false?{}:{objects:describeMany(nodes)}};
       });
-      register('animation.trajectory', a => motionInfo(resolve(a.id), a.frame));
-      register('animation.tangent', async a => {
+      register('animation.trajectory', (a, _i, _c, _fh) => _fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('animation.trajectory', a, _c, _i) : motionInfo(resolve(a.id), a.frame));
+      register('animation.tangent', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('animation.tangent', a, _c, _i);
           const n = resolve(a.id), t = motionTrack(n);
           if (!t?.keys.has(a.frame))
             fail('INVALID_ARGUMENT', 'Address an existing position key');
@@ -80127,7 +81067,8 @@ return splinePipelinePromise;
           return motionInfo(n);
         }
       );
-      register('animation.capture', async a => {
+      register('animation.capture', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('animation.capture', a, _c, _i);
           let ds;
           if (frameCurves.morphPose) {
             const e = frameCurves.morphPose, n = node(e.owner);
@@ -80161,26 +81102,28 @@ return splinePipelinePromise;
           };
         }
       );
-      register('animation.loop', a=>setTimelineLoop(a.enabled));
-      register('animation.play', ()=>{playTimeline();return timelineStatus();});
-      register('animation.pause', async()=>{stop();await timelineWork;return timelineStatus();});
-      register('animation.sampleTransforms', a => pluginSampleTransforms(refs(a.ids).map(n => n.nativeHash), a.timeSec)
+      register('animation.loop', a => sessionBridge.exec('animation.loop', a));
+      register('animation.play', () => sessionBridge.exec('animation.play', {}));
+      register('animation.pause', () => sessionBridge.exec('animation.pause', {}));
+      register('animation.sampleTransforms', (a, _i, _c, _fh) => _fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('animation.sampleTransforms', a, _c, _i) : pluginSampleTransforms(refs(a.ids).map(n => n.nativeHash), a.timeSec)
       );
-      register('animation.inspect', a => ({
+      register('animation.inspect', (a, _i, _c, _fh) => _fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('animation.inspect', a, _c, _i) : ({
             ...timelineStatus(),
             channels: frameSerializeChannels().filter(r => !a.id || r[0] === animationOwner(a.id).id).map(
               ([h, path, track]) => ({ id: node(h)?.nativeHash || h, path, track })
             )
           })
       );
-      register('edit.copy', ()=>copySelection());
-      register('edit.paste', async() => {
+      register('edit.copy', (_a, _i, _c, _fh)=>_fh!=='__hostFx__'&&typeof sessionBridge==='object'&&sessionBridge?sessionBridge.exec('edit.copy',{},_c,_i):copySelection());
+      register('edit.paste', async(_a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('edit.paste', {}, _c, _i);
           const hashes = await pasteSelection();
           await settle();
           return { objects: hashes.length ? inspectSceneObjects(hashes.map(h => resolve(h))) : [] };
         }
       );
-      register('scene.duplicate', async a => {
+      register('scene.duplicate', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('scene.duplicate', a, _c, _i);
           const sources = refs(a.ids).map((n, i) => {
             if (n.nativeHash !== a.ids[i] && frameNodeByHash(a.ids[i]))
               fail('NOT_FOUND', 'Ambiguous object reference');
@@ -80191,7 +81134,8 @@ return splinePipelinePromise;
           return { objects: inspectSceneObjects(nodes.filter(n => selected.has(n.id))) };
         }
       );
-      register('scene.update', async a => {
+      register('scene.update', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('scene.update', a, _c, _i);
           const n = resolve(a.id);
           for (const k of ['name', 'visible'])
             if (a[k] !== undefined) FrameFields.validate(k, a[k]);
@@ -80328,23 +81272,24 @@ return splinePipelinePromise;
           sessionHandle: () => FrameWasmCore.editorSession()
         });
       window.frameDocumentation=Object.freeze({reset:()=>docs.reset(),get:()=>docs.get(),importText:text=>docs.update({text,version:docs.get().version})});
-      register('docs.get', ()=>docs.get());
-      register('docs.create', a=>docs.create(a));
-      register('docs.update', a=>docs.update(a));
-      register('docs.delete', a=>docs.delete(a));
-      register('docs.replace', a => docs.replace(a)
+      register('docs.get', ()=>typeof sessionBridge==='object'&&sessionBridge?sessionBridge.exec('docs.get',{}):docs.get());
+      register('docs.create', a=>typeof sessionBridge==='object'&&sessionBridge?sessionBridge.exec('docs.create',a):docs.create(a));
+      register('docs.update', a=>typeof sessionBridge==='object'&&sessionBridge?sessionBridge.exec('docs.update',a):docs.update(a));
+      register('docs.delete', a=>typeof sessionBridge==='object'&&sessionBridge?sessionBridge.exec('docs.delete',a):docs.delete(a));
+      register('docs.replace', a => typeof sessionBridge==='object'&&sessionBridge?sessionBridge.exec('docs.replace',a):docs.replace(a)
       );
-      register('docs.search', a=>docs.search(a));
-      register('docs.inspect', ()=>docs.inspect());
-      register('instance.files', () => FrameFileSources.inspect()
-      );
-      register('scene.new', async() => {
+      register('docs.search', a=>typeof sessionBridge==='object'&&sessionBridge?sessionBridge.exec('docs.search',a):docs.search(a));
+      register('docs.inspect', ()=>typeof sessionBridge==='object'&&sessionBridge?sessionBridge.exec('docs.inspect',{}):docs.inspect());
+      register('instance.files', () => sessionBridge.exec('instance.files', {}));
+      register('scene.new', async(_a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('scene.new', {}, _c, _i);
           await newFile();
           await settle();
           return { objects: [], name: sceneFileName };
         }
       );
-      register('scene.delete', async a => {
+      register('scene.delete', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('scene.delete', a, _c, _i);
           const list = refs(a.ids);
           if (!list.length) return { deleted: [] };
           const res = remove(list.map(n => n.id));
@@ -80352,7 +81297,8 @@ return splinePipelinePromise;
           return res;
         }
       );
-      register('scene.select', async a=>{
+      register('scene.select', async (a, _i, _c, _fh)=>{
+        if(_fh!=='__hostFx__'&&typeof sessionBridge==='object'&&sessionBridge)return sessionBridge.exec('scene.select',a,_c,_i);
         const requested=refs(a.ids),mode=a.mode||'object';
         const {objects:list,primary}=mode==='object'?FrameWasmCore.orderSelection(nodes,requested,frameLookupNode):
           {objects:requested,primary:requested[0]};
@@ -80424,8 +81370,8 @@ return splinePipelinePromise;
           fail('BUSY', 'The viewport retains its previous frame: ' + frameReplicaViewportStale());
         selectionArea = 'viewport';
       }
-      register('selection.invert', async()=>{await invertSelection();return selectionInfo();});
-      register('selection.rectangle', async a => {
+      register('selection.invert', async(_a, _i, _c, _fh)=>{if(_fh!=='__hostFx__'&&typeof sessionBridge==='object'&&sessionBridge)return sessionBridge.exec('selection.invert',{},_c,_i);await invertSelection();return selectionInfo();});
+      const runSelectionRectangle = async a => {
           const [x, y, u, v] = a.rect, index = frameViewportAt(x, y);
           const vr = index !== null ? frameViewSections.get(index)?.getBoundingClientRect() : null;
           if (index === null || !vr || frameViewportAt(u, v) !== index ||
@@ -80439,9 +81385,9 @@ return splinePipelinePromise;
             ...selectionInfo(),
             rectangle: frameSelectionReports.boxSelection
           };
-        }
-      );
-      register('selection.pick', async a => {
+        };
+      register('selection.rectangle', a => sessionBridge.exec('selection.rectangle', a));
+      const runSelectionPick = async a => {
           if (a.view !== undefined && !frameViewSections.has(a.view))
             fail('INVALID_ARGUMENT', 'Unknown view instance');
           const index = frameViewportAt(a.x, a.y,
@@ -80457,15 +81403,17 @@ return splinePipelinePromise;
             ...selectionInfo(),
             connected: a.connected ? frameSelectionReports.connected : null
           };
-        }
-      );
-      register('material.rename', async a=>{
+        };
+      register('selection.pick', a => sessionBridge.exec('selection.pick', a));
+      register('material.rename', async (a, _i, _c, _fh)=>{
+        if(_fh!=='__hostFx__'&&typeof sessionBridge==='object'&&sessionBridge)return sessionBridge.exec('material.rename',a,_c,_i);
         const m=materials.find(m=>m.uid===a.material);if(!m)fail('NOT_FOUND','Material UID not found');
         const res=FrameWasmCore.validateMaterialRename(a.name,m.uid===frameDefaultMaterials[0].uid);
         if(res.status!==0)fail('INVALID_ARGUMENT',res.error||'Choose an editable material and a nonempty name');
         return {uid:m.uid,name:renameMaterial(m,res.name)};
       });
-      register('material.create', async a => {
+      register('material.create', async (a, _i, _c, _fh) => {
+        if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('material.create', a, _c, _i);
         const res=FrameWasmCore.validateMaterialCreate(a.name,a.params,false,materials.length);
         if(res.status!==0)fail('INVALID_ARGUMENT',res.error||'Invalid material parameter');
         let material;
@@ -80491,7 +81439,8 @@ return splinePipelinePromise;
         await settle();
         return { uid: material.uid, name: material.name };
       });
-      register('material.texture', async a => {
+      register('material.texture', async (a, _i, _c, _fh) => {
+        if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('material.texture', a, _c, _i);
         const m = materials.find(m => m.uid === a.material);
         if (!m) fail('NOT_FOUND', 'Material UID not found');
         const parsedSlot = FrameWasmCore.parseTextureSlot(a.slot);
@@ -80585,7 +81534,8 @@ return splinePipelinePromise;
         if(r.status!==0)fail(r.status===2?'NOT_FOUND':r.status===4?'UNSUPPORTED':'INVALID_ARGUMENT',r.error||'Invalid cells argument');
         return {cells:r.cells,cellKeys:r.cellKeys};
       }
-      register('material.assign', async a => {
+      register('material.assign', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('material.assign', a, _c, _i);
           const picked = resolve(a.id),
             n = frameMaterialOwner(picked, !!a.selection),
             index = materials.findIndex(m => m.uid === a.material);
@@ -80655,7 +81605,8 @@ return splinePipelinePromise;
           return describe(n);
         }
       );
-      register('material.surfaces', async a => {
+      register('material.surfaces', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('material.surfaces', a, _c, _i);
           const n = resolve(a.id), action = a.action || 'list';
           const mesh = meshOf(n), layout = mesh ? splineMaterialLayout(n, mesh) : null;
           const cellKeys = patchCellKeys(layout);
@@ -80751,12 +81702,14 @@ return splinePipelinePromise;
           return emitList();
         }
       );
-      register('diagnostics.materials', async a => {
+      register('diagnostics.materials', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('diagnostics.materials', a, _c, _i);
           const target = a.id ? resolve(a.id) : null;
           return frameDiagnoseMaterials(target);
         }
       );
-      register('material.remove', async a => {
+      register('material.remove', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('material.remove', a, _c, _i);
           const n = resolve(a.id), tags = n.tags.filter(t =>
               t.kind === 'material' && (!a.tag || t.uid === a.tag));
           if (a.tag && !tags.length)
@@ -80882,7 +81835,8 @@ return splinePipelinePromise;
         await settle();FrameUVWindow.refresh(n.nativeHash);
       }
 
-      register('uv.inspect', async a => {
+      register('uv.inspect', async (a, _i, _c, _fh) => {
+        if(_fh!=='__hostFx__'&&typeof sessionBridge==='object'&&sessionBridge)return sessionBridge.exec('uv.inspect',a,_c,_i);
         const n=resolve(a.id),uvTag=n.tags.find(t=>t.kind==='uv'),tex=uvActiveTextureInfo(n);
         const texOut=tex?{uid:tex.uid,width:tex.width,height:tex.height,tier:tex.tier,atlasWidth:tex.atlasWidth,atlasHeight:tex.atlasHeight,hasAlpha:tex.hasAlpha}:null;
         const emptyStats={bounds:{min:[0,0],max:[0,0]},uvArea:0,flippedCount:0,outOfUnitRangeCount:0,islandCount:0};
@@ -80913,7 +81867,8 @@ return splinePipelinePromise;
         };
       });
 
-      register('uv.set', async a => {
+      register('uv.set', async (a, _i, _c, _fh) => {
+        if(_fh!=='__hostFx__'&&typeof sessionBridge==='object'&&sessionBridge)return sessionBridge.exec('uv.set',a,_c,_i);
         const n=resolve(a.id);
         if(a.remove&&(a.cells!==undefined||a.triangles!==undefined))fail('INVALID_ARGUMENT','remove cannot be combined with cells or triangles');
         if(!a.remove&&a.cells===undefined&&a.triangles===undefined)fail('INVALID_ARGUMENT','Provide cells, triangles, or remove: true');
@@ -80951,7 +81906,8 @@ return splinePipelinePromise;
         return {id:n.nativeHash,hasUV:true,domain:'mesh',triangleCount:mesh.triangleCount};
       });
 
-      register('uv.unwrap', async a => {
+      register('uv.unwrap', async (a, _i, _c, _fh) => {
+        if(_fh!=='__hostFx__'&&typeof sessionBridge==='object'&&sessionBridge)return sessionBridge.exec('uv.unwrap',a,_c,_i);
         const n=resolve(a.id),method=a.method||'atlas',axis=a.axis||'y',padding=a.padding??0.01,scale=a.scale??1;
         const plan=FrameWasmCore.uvPlanUnwrap(method,axis,padding,scale);
         if(plan.status!==0)fail('INVALID_ARGUMENT',plan.error||'Unknown UV projection or axis');
@@ -80979,7 +81935,8 @@ return splinePipelinePromise;
         return {id:n.nativeHash,domain:'mesh',method,triangleCount:subset?.length??T,...stats};
       });
 
-      register('uv.transform', async a => {
+      register('uv.transform', async (a, _i, _c, _fh) => {
+        if(_fh!=='__hostFx__'&&typeof sessionBridge==='object'&&sessionBridge)return sessionBridge.exec('uv.transform',a,_c,_i);
         const n=resolve(a.id);
         const tPlan=FrameWasmCore.uvPlanTransform(a);
         if(tPlan.status!==0)fail('INVALID_ARGUMENT',tPlan.error||'Invalid UV transform');
@@ -81013,7 +81970,8 @@ return splinePipelinePromise;
         return {id:n.nativeHash,domain:'mesh',transformed:subset?.length??T,...stats};
       });
 
-      register('uv.renderTemplate', async a => {
+      register('uv.renderTemplate', async (a, _i, _c, _fh) => {
+        if(_fh!=='__hostFx__'&&typeof sessionBridge==='object'&&sessionBridge)return sessionBridge.exec('uv.renderTemplate',a,_c,_i);
         const n=resolve(a.id),w=a.width??1024,h=a.height??1024,patch=n.type==='spline_patch';
         const opt=FrameWasmCore.uvPlanTemplate(w,h,a.lineWidth!==undefined,a.lineWidth??0,a.background||'',a.lineColor||'');
         if(opt.status!==0)fail('INVALID_ARGUMENT',opt.error||'Invalid UV template options');
@@ -81044,22 +82002,24 @@ return splinePipelinePromise;
         return {id:n.nativeHash,width:opt.width,height:opt.height,elements,mime:'image/png',bytes:bytes.length,base64,dataUrl:'data:image/png;base64,'+base64};
       });
 
-      register('uv.window', a=>{
+      const runUvWindow = a => {
         if(a.action==='status')return FrameUVWindow.status();
         if(a.action==='close'){FrameUVWindow.close();return FrameUVWindow.status();}
         if(a.action==='focus')return {focused:FrameUVWindow.focus(),...FrameUVWindow.status()};
         const target=a.id?resolve(a.id):current();
         if(!target)fail('INVALID_ARGUMENT','Specify an object id or select an object first');
         return FrameUVWindow.open(target.nativeHash);
-      });
+      };
+      register('uv.window', a => sessionBridge.exec('uv.window', a));
       function editableSplineOf(id,msg='An editable spline is required'){
         const owner=resolve(id),n=FrameSpline.sourceNode(owner)||owner;
         if(!FrameSpline.isEditable(n)||!n.splineData)fail('UNSUPPORTED',msg);
         return {owner,n};
       }
-      register('spline.outline', async a => FrameGeometry.outline(resolve(a.id), a.distance, a.segments, a.inner)
+      register('spline.outline', async (a, _i, _c, _fh) => _fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('spline.outline', a, _c, _i) : FrameGeometry.outline(resolve(a.id), a.distance, a.segments, a.inner)
       );
-      register('spline.lineCut', async a => {
+      register('spline.lineCut', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('spline.lineCut', a, _c, _i);
           const { owner, n } = editableSplineOf(a.id, 'Choose an editable spline or one Spline Patch source');
           if (a.segments?.some(id => !Object.hasOwn(n.splineData.segments, id)))
             fail('INVALID_ARGUMENT', 'Unknown spline segment');
@@ -81070,7 +82030,7 @@ return splinePipelinePromise;
           return result;
         }
       );
-      register('mesh.inspect', a=>withFullLodLock(async()=>{
+      const runMeshInspect = a=>withFullLodLock(async()=>{
         const started=performance.now(),n=resolve(a.id);
         await settleDiagnosticSurface(a.id);
         const target=meshOf(n),mesh=target?replicaOwner(target):n.emptyMesh?{vertexCount:0,triangleCount:0}:null;
@@ -81099,13 +82059,25 @@ return splinePipelinePromise;
         }
         result.completedMs = performance.now() - started;
         return result;
-      }));
-      register('mesh.replace', async a => {
+      });
+      register('mesh.inspect', a => sessionBridge.exec('mesh.inspect', a));
+      const runMeshReplace = async (a, blob = null) => {
         const n = resolve(a.id), mesh = meshOf(n);
-        const p = Float32Array.from(a.vertices), ix = Uint32Array.from(a.indices), T = ix.length / 3;
+        let p, ix, uvArr = null, sfArr = null;
+        if (blob instanceof Uint8Array && blob.byteLength) {
+          const vFloats = (a.vertexCount || 0) * 3, iCnt = a.indexCount || 0, sfCnt = a.sourceFaceCount || 0, uvCnt = a.uvFloatCount || 0;
+          let off = blob.byteOffset;
+          p = new Float32Array(blob.buffer.slice(off, off + vFloats * 4)); off += vFloats * 4;
+          ix = new Uint32Array(blob.buffer.slice(off, off + iCnt * 4)); off += iCnt * 4;
+          if (sfCnt) { sfArr = new Int32Array(blob.buffer.slice(off, off + sfCnt * 4)); off += sfCnt * 4; }
+          if (uvCnt) { uvArr = new Float32Array(blob.buffer.slice(off, off + uvCnt * 4)); }
+        } else {
+          p = Float32Array.from(a.vertices); ix = Uint32Array.from(a.indices);
+          uvArr = a.uv ? Float32Array.from(a.uv) : null;
+          sfArr = a.sourceFaces ? Int32Array.from(a.sourceFaces.map(f => Number.isSafeInteger(f) && f >= -1 && f <= 0x7fffffff ? f : -2)) : null;
+        }
+        const T = ix.length / 3;
         const source = mesh ? authoredPolygon(mesh) : null;
-        const uvArr = a.uv ? Float32Array.from(a.uv) : null;
-        const sfArr = a.sourceFaces ? Int32Array.from(a.sourceFaces.map(f => Number.isSafeInteger(f) && f >= -1 && f <= 0x7fffffff ? f : -2)) : null;
         const chk = FrameWasmCore.meshValidateReplace({
           isMesh: n.type === 'mesh',
           hasMorph: n.tags.some(t => t.kind === 'morph'),
@@ -81116,10 +82088,10 @@ return splinePipelinePromise;
           newVertexFloatCount: p.length,
           newIndexCount: ix.length,
           allPositionsFinite: p.every(Number.isFinite),
-          allIndicesInRange: !ix.some(i => i >= p.length / 3) && !a.indices.some(i => !Number.isSafeInteger(i) || i < 0 || i > 0xffffffff),
-          hasSourceFaces: !!a.sourceFaces,
+          allIndicesInRange: !ix.some(i => i >= p.length / 3) && (!a.indices || !a.indices.some(i => !Number.isSafeInteger(i) || i < 0 || i > 0xffffffff)),
+          hasSourceFaces: !!sfArr,
           sourceFaces: sfArr,
-          hasUv: !!a.uv,
+          hasUv: !!uvArr,
           uvFloatCount: uvArr ? uvArr.length : 0,
           allUvsFinite: uvArr ? uvArr.every(Number.isFinite) : true
         });
@@ -81136,26 +82108,28 @@ return splinePipelinePromise;
         );
         await settle();
         return { ...result, object: describe(n), completedMs: performance.now() - started };
-      });
-      register('mesh.edit', async a => {
+      };
+      register('mesh.replace', a => sessionBridge.exec('mesh.replace', a));
+      const runMeshEdit = async a => {
           const n = resolve(a.id);
           const result = await polygonEdit(n, a);
           await settle();
           return { ...result, object: describe(n) };
-        }
-      );
-      register('selection.loop', a => polygonLoop(resolve(a.id), a.edge)
-      );
-      register('selection.soft', a => {
+        };
+      register('mesh.edit', a => sessionBridge.exec('mesh.edit', a));
+      const runSelectionLoop = a => polygonLoop(resolve(a.id), a.edge);
+      register('selection.loop', a => sessionBridge.exec('selection.loop', a));
+      const applySoftSelectionFallback = a => {
           const cfg = FrameWasmCore.softSelectionConfig(polygonTools.soft, polygonTools.radius, a.enabled, a.radius);
           if (cfg.status !== 0) fail('INVALID_ARGUMENT', 'Radius must be positive');
           polygonTools.soft = cfg.enabled;
           polygonTools.radius = cfg.radius;
           renderAttributes();
           return { enabled: polygonTools.soft, radius: polygonTools.radius };
-        }
-      );
-      register('geometry.bevel', async a => {
+        };
+      register('selection.soft', a => sessionBridge.exec('selection.soft', a));
+      register('geometry.bevel', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('geometry.bevel', a, _c, _i);
           if (a.edges && a.vertices)
             fail('INVALID_ARGUMENT', 'Choose either vertices or edges');
           const n = resolve(a.id);
@@ -81166,22 +82140,21 @@ return splinePipelinePromise;
           return { ...result, object: describe(resolve(result.id)) };
         }
       );
-      register('mesh.toSplinePatch', async a => {
+      const runMeshToSplinePatch = async a => {
           const n = await FrameGeometry.toPatch(resolve(a.id));
           await settle();
           return n.type === 'group' ? { ...describe(n), children: describeMany(children(n.id)) }: describe(n);
-        }
-      );
-      register('render.start', async()=>{if(!cameraConfig())fail('INVALID_ARGUMENT','Create an enabled Camera first');return renderStart();});
-      register('render.export', async a => {
+        };
+      register('mesh.toSplinePatch', a => sessionBridge.exec('mesh.toSplinePatch', a));
+      const runRenderStart = async () => { if (!cameraConfig()) fail('INVALID_ARGUMENT', 'Create an enabled Camera first'); return renderStart(); };
+      const runRenderExport = async a => {
           if (!cameraConfig() || a.start !== undefined && a.start > timelineTotal ||
               a.end !== undefined && a.end > timelineTotal || a.end !== undefined && a.end < (a.start ?? 0))
             fail('INVALID_ARGUMENT', 'Invalid Camera or render range');
           return renderExport(a.kind, a);
-        }
-      );
-      register('render.stop', (_,interrupted)=>interrupted?renderState():renderStop());
-      register('render.pixels', async a => {
+        };
+      const runRenderStop = interrupted => interrupted ? renderState() : renderStop();
+      const runRenderPixels = async a => {
         const st=renderState();
         if(a.linear&&st.renderer!=='Path tracer')fail('INVALID_ARGUMENT','Viewport pixels are display RGBA');
         if(a.points.some(p=>p.some(v=>v<0||v>1)))fail('INVALID_ARGUMENT','Camera coordinates must be within 0..1');
@@ -81209,23 +82182,30 @@ return splinePipelinePromise;
             src=await pathTracer.readOutput(materialLibraryGPU(renderer).atlas,!!a.linear,'Camera pixel probe',probeView);
         }
         return sample(src);
-      });
-      register('render.inspect', ()=>renderState());
-      register('scene.group', async a => {
+      };
+      register('render.start', () => sessionBridge.exec('render.start', {}));
+      register('render.export', a => sessionBridge.exec('render.export', a));
+      register('render.stop', (_, interrupted) => sessionBridge.exec('render.stop', {}, null, interrupted));
+      register('render.pixels', a => sessionBridge.exec('render.pixels', a));
+      register('render.inspect', () => sessionBridge.exec('render.inspect', {}));
+      register('scene.group', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('scene.group', a, _c, _i);
           const out = commitHierarchy(2,refs(a.ids).map(n=>n.id));
           if (!out) fail('INVALID_ARGUMENT', 'Choose objects');
           await settle();
           return inspectSceneObjects(out)[0];
         }
       );
-      register('scene.ungroup', async a => {
+      register('scene.ungroup', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('scene.ungroup', a, _c, _i);
           const out = commitHierarchy(1,a.ids === undefined ? selected : refs(a.ids).map(n=>n.id));
           if (!out) fail('INVALID_ARGUMENT', 'Choose Group objects');
           await settle();
           return { objects: inspectSceneObjects(out) };
         }
       );
-      register('scene.connect', async a => {
+      register('scene.connect', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('scene.connect', a, _c, _i);
           const ns = refs(a.ids);
           if (!ns.length || ns.some(n => !FrameSpline.supported.has(n.type) &&
                 !['mesh', 'group', 'instance', 'cloner', 'symmetry', 'car', 'tree', 'human'].includes(
@@ -81238,7 +82218,8 @@ return splinePipelinePromise;
           return { objects: describeMany(out) };
         }
       );
-      register('scene.convert', async a => {
+      register('scene.convert', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('scene.convert', a, _c, _i);
           const n = resolve(a.id);
           if (n.type === 'instance') {
             const local = await unpackInstance(n);
@@ -81272,7 +82253,8 @@ return splinePipelinePromise;
           return describe(n);
         }
       );
-      register('spline.inspect', a => {
+      register('spline.inspect', (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('spline.inspect', a, _c, _i);
           const owner = resolve(a.id), n = FrameSpline.sourceNode(owner) || owner,
             d = n.splineData || FrameSpline.states.get(n.id)?.data;
           if (!d) fail('UNSUPPORTED', 'Object has no spline cage');
@@ -81343,7 +82325,9 @@ return splinePipelinePromise;
         n.params['angle approximation']=data.approximation?.angle||10;
         FrameMorph.afterEdit(n);
       }
-      register('spline.replace', async (a,_,{splineRun:run}) => {
+      register('spline.replace', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('spline.replace', a, _c, _i);
+          const run = _c?.splineRun;
           const edit=run?run.edits[run.next++]:prepareSpline(a);
           if(!run||run.next===1){
             const options=run?.options||(edit.owner.type==='spline'&&shapeEditOptions([edit.owner]));
@@ -81353,7 +82337,8 @@ return splinePipelinePromise;
           return describe(edit.owner);
         }
       );
-      register('spline.rebuild', async a => {
+      register('spline.rebuild', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('spline.rebuild', a, _c, _i);
           const n = resolve(a.id);
           if (!FrameSpline.generators.has(n.type) && !FrameSpline.solids.has(n.type))
             fail('UNSUPPORTED', 'A generated spline surface is required');
@@ -81361,7 +82346,8 @@ return splinePipelinePromise;
           return describe(n);
         }
       );
-      register('spline.delete', async a => {
+      register('spline.delete', async (a, _i, _c, _fh) => {
+        if(_fh!=='__hostFx__'&&typeof sessionBridge==='object'&&sessionBridge)return sessionBridge.exec('spline.delete',a,_c,_i);
         const { n } = editableSplineOf(a.id, 'Choose an editable spline or one Spline Patch source');
         const vertices=a.vertices||[],segments=a.segments||[];
         if (!vertices.length && !segments.length || vertices.some(
@@ -81371,7 +82357,8 @@ return splinePipelinePromise;
         FrameSpline.deleteComponents(n,new Set([...vertices,...segments]));await settle();
         return {id:n.nativeHash,removed:!nodes.includes(n)};
       });
-      register('spline.border', async a => {
+      register('spline.border', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('spline.border', a, _c, _i);
           const { owner, n } = editableSplineOf(a.id);
           const morph = FrameMorph.tagOf(n) || FrameMorph.tagOf(node(n.parent));
           const bplan = FrameWasmCore.splineEditPlan(n.splineData, {
@@ -81399,7 +82386,8 @@ return splinePipelinePromise;
           return describe(owner);
         }
       );
-      register('spline.tangents', async a => {
+      register('spline.tangents', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('spline.tangents', a, _c, _i);
           const { n } = editableSplineOf(a.id);
           if (!Array.isArray(a.vertices) || !a.vertices.length)
             fail('INVALID_ARGUMENT', 'Choose valid spline vertices');
@@ -81420,7 +82408,8 @@ return splinePipelinePromise;
         setTransformOptions({ coordinates: coordinates || 'world', pivot: false });
         await selectionQueue;
       }
-      register('transform.set', async a => {
+      register('transform.set', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('transform.set', a, _c, _i);
           await targetTransform(a.ids, a.coordinates);
           if (!selectionBox)
             fail('NO_SELECTION', 'Select objects or components first');
@@ -81441,7 +82430,8 @@ return splinePipelinePromise;
           }
         }
       );
-      register('transform.apply', async a => {
+      register('transform.apply', async (a, _i, _c, _fh) => {
+        if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('transform.apply', a, _c, _i);
         if (!['position', 'rotation', 'size'].some(k => a[k]))
           fail('INVALID_ARGUMENT', 'Provide position, rotation or size');
         if (a.size?.some(v => v < 0)) fail('INVALID_ARGUMENT', 'Invalid size');
@@ -81489,53 +82479,8 @@ return splinePipelinePromise;
           throw error;
         }
       });
-      register('transform.setLiveBatch', a => {
-        const coords=a.coordinates||'local';
-        if(!scene)fail('NOT_READY','Scene is not ready');
-        const nodeHashes=[],hashToIdx=new Map();
-        const addNode=h=>{let i=hashToIdx.get(h);if(i===undefined){i=nodeHashes.length;hashToIdx.set(h,i);nodeHashes.push(h);}return i;};
-        const itemsList=[];
-        for(const item of a.items){
-          const n=resolve(item.id);
-          if(!item.matrix&&!item.position&&!item.rotation&&!item.scale)fail('INVALID_ARGUMENT','Each item requires matrix, position, rotation, or scale');
-          if(item.scale?.some(v=>!(v>0&&Number.isFinite(v))))fail('INVALID_ARGUMENT','Scale components must be positive finite numbers');
-          const idx=addNode(n.nativeHash);
-          itemsList.push({nodeIndex:idx,matrix:item.matrix,position:item.position,rotation:item.rotation,scale:item.scale});
-        }
-        const allObjs=poseObjects(),txKids=new Map();
-        for(const o of allObjs){
-          const tp=transformParent(o.hash);
-          if(tp){let list=txKids.get(tp);if(!list)txKids.set(tp,list=[]);list.push(o.hash);}
-        }
-        const stack=nodeHashes.slice();
-        while(stack.length){
-          const cur=stack.pop();
-          for(const ch of txKids.get(cur)||[]){if(!hashToIdx.has(ch)){addNode(ch);stack.push(ch);}}
-        }
-        for(const h of nodeHashes.slice()){
-          let p=transformParent(h),guard=0;
-          while(p&&guard++<allObjs.length){if(!hashToIdx.has(p))addNode(p);p=transformParent(p);}
-        }
-        const nodesList=nodeHashes.map(h=>{
-          const tp=transformParent(h);
-          return {
-            txParent:tp&&hashToIdx.has(tp)?hashToIdx.get(tp):0xffffffff,
-            local:objectLocal(h),
-            world:objectWorld(h)
-          };
-        });
-        const planned=FrameWasmCore.planLiveBatch(nodesList,itemsList,coords==='world');
-        if(planned.status!==0&&planned.status!==1)fail('INVALID_ARGUMENT',planned.error||'Transform is not finite and invertible');
-        for(const u of planned.updated){
-          const h=nodeHashes[u.index];
-          putFrame(h,'matrix',u.local);
-          liveBatchOverridden.add(h);
-        }
-        syncPoseWorld();notifyTransformUI();draw(false);
-        if(planned.updated.length)notifyProgramTransform();
-        return {updated:itemsList.length,coordinates:coords};
-      });
-      register('measure.gap', async a => {
+      register('transform.setLiveBatch', a => sessionBridge.exec('transform.setLiveBatch', a));
+      const runMeasureGap = async a => {
         const resolveSet = v => (Array.isArray(v) ? v : [v]).map(resolve);
         const fromNodes = resolveSet(a.from), toNodes = resolveSet(a.to);
         await FrameWasmCore.ready;
@@ -81723,8 +82668,10 @@ return splinePipelinePromise;
         out.verticesA = vertsA;
         out.verticesB = vertsB;
         return out;
-      });
-      register('belt.route', async a => {
+      };
+      register('measure.gap', a => sessionBridge.exec('measure.gap', a));
+      register('belt.route', async (a, _i, _c, _fh) => {
+        if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('belt.route', a, _c, _i);
         await FrameWasmCore.ready;
         const resolvedRollers = (a.rollers || []).map(rl => {
           let n = null;
@@ -81818,7 +82765,8 @@ return splinePipelinePromise;
           created
         };
       });
-      register('stock.audit', async a => {
+      register('stock.audit', async (a, _i, _c, _fh) => {
+        if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('stock.audit', a, _c, _i);
         await FrameWasmCore.ready;
         const cutterAllow = a.cutterAllowance ?? 0;
         const edgeAllow = a.edgeAllowance ?? 0;
@@ -81881,7 +82829,8 @@ return splinePipelinePromise;
           clearanceViolations: batch.clearanceViolations
         };
       });
-      register('edit.history', async a=>{
+      register('edit.history', async (a, _i, _c, _fh)=>{
+        if(_fh!=='__hostFx__'&&typeof sessionBridge==='object'&&sessionBridge)return sessionBridge.exec('edit.history',a,_c,_i);
         if(a.action==='undo'||a.action==='redo'){
           const changed=await requestHistory(a.action==='undo',true);
           await settle();
@@ -81894,8 +82843,8 @@ return splinePipelinePromise;
         }
         return historyStatus();
       });
-      register('view.windows', ()=>FrameViewWindows.inspect());
-      register('view.window', async a => {
+      const runViewWindows = () => FrameViewWindows.inspect();
+      const runViewWindow = async a => {
           if (a.action === 'open' ? a.index > 3 : !FrameViewWindows.available(a.index))
             fail('INVALID_ARGUMENT', 'Invalid view instance');
           const actCode = a.action === 'open' ? 1 : a.action === 'focus' ? 2 : a.action === 'close' ? 3 : 6;
@@ -81909,9 +82858,11 @@ return splinePipelinePromise;
               FrameWasmCore.diagnosticsView('VWIN', { action: 3, index: vwin.primaryIndex, flags: 0 });
             throw err;
           }
-        }
-      );
-      register('view.set', async a => {
+        };
+      register('view.windows', () => sessionBridge.exec('view.windows', {}));
+      register('view.window', a => sessionBridge.exec('view.window', a));
+      register('view.set', async (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('view.set', a, _c, _i);
           const targetIdx = a.index !== undefined ? a.index : viewIndex;
           const openDetached = [];
           for (const k of frameViewSections.keys()) if (k >= 4 && FrameViewWindows.available(k)) openDetached.push(k);
@@ -81960,7 +82911,8 @@ return splinePipelinePromise;
           };
         }
       );
-      register('view.project', a => {
+      register('view.project', (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('view.project', a, _c, _i);
           const world = a.id ? objectWorld(resolve(a.id).nativeHash) : null;
           const kind = frameViewKind(viewIndex), isOrtho = !!kind;
           let eyeMm, right, up, forward;
@@ -81983,9 +82935,9 @@ return splinePipelinePromise;
           return FrameWasmCore.projectPoint(world, a.point, isOrtho, eyeMm, right, up, forward, param, [rect.left, rect.top, Math.max(rect.width, 1), Math.max(rect.height, 1)]);
         }
       );
-      register('view.pick', async a => ({ point: await pickWorldPoint(a.x, a.y) })
-      );
-      register('scene.merge', async a => {
+      const runViewPick = async a => ({ point: await pickWorldPoint(a.x, a.y) });
+      register('view.pick', a => sessionBridge.exec('view.pick', a));
+      const runSceneMerge = async a => {
           const u = parseSameOriginURL(a.url, 'Expected same-origin scene URL');
           if (!frameIsModelFile(u.pathname))
             fail('INVALID_ARGUMENT', 'Expected same-origin scene URL');
@@ -81995,9 +82947,9 @@ return splinePipelinePromise;
             ), { baseURL: u.href });
           await settle();
           return { objects: roots.map(h => describe(resolve(h))) };
-        }
-      );
-      register('scene.open', async a => {
+        };
+      register('scene.merge', a => sessionBridge.exec('scene.merge', a));
+      const runSceneOpen = async a => {
           if (a.path !== undefined) {
             if (!a.path.trim())
               fail('INVALID_ARGUMENT', 'A nonempty local path is required');
@@ -82041,10 +82993,11 @@ return splinePipelinePromise;
           if (!status.hidden) fail('IO_ERROR', status.textContent || 'Import failed');
           await settle();
           return { objects: describeMany(nodes) };
-        }
-      );
-      register('scene.share', async()=>({url:await frameShareURL()}));
-      register('diagnostics.pixels', async a => {
+        };
+      register('scene.open', a => sessionBridge.exec('scene.open', a));
+      const runSceneShare = async () => ({ url: await frameShareURL() });
+      register('scene.share', () => sessionBridge.exec('scene.share', {}));
+      const runDiagnosticsPixels = async a => {
         const before = renderer.lastFrameRaw?.id ?? -1, start = performance.now();
         do {
           await drawVisibleMaterials();
@@ -82101,36 +83054,25 @@ return splinePipelinePromise;
           releaseGPU(read);
           sample?.destroy();
         }
-      });
+      };
+      register('diagnostics.pixels', a => sessionBridge.exec('diagnostics.pixels', a));
 
-      register('scene.file', ()=>frameFileInfo());
-      register('scene.file.sync', a => FrameProjectFile.sync(a)
-      );
-      register('scene.file.reload', a => FrameProjectFile.sync({ ...a, reload: true })
-      );
-      register('scene.file.changes', a => FrameProjectFile.changes(a.offset, a.limit, a.cursor)
-      );
-      register('scene.file.request', a => frameRequestFileAccess(a)
-      );
-      register('scene.file.cancel', ()=>frameCancelFileRequest());
-      register('scene.host.connect', a => connectFrameFileHost(a)
-      );
-      register('scene.host.disconnect', async() => {
-          if (window.__frameFileHostConnection)
-            await window.__frameFileHostConnection.close();
-          else if (typeof window.__frameFileHost === 'function')
-            fail('UNSUPPORTED', 'This host is managed by its external adapter');
-          return frameFileInfo();
-        }
-      );
-      register('scene.save', async a => {
+      register('scene.file', () => sessionBridge.exec('scene.file', {}));
+      register('scene.file.sync', a => sessionBridge.exec('scene.file.sync', a));
+      register('scene.file.reload', a => sessionBridge.exec('scene.file.reload', a));
+      register('scene.file.changes', a => sessionBridge.exec('scene.file.changes', a));
+      register('scene.file.request', a => sessionBridge.exec('scene.file.request', a));
+      register('scene.file.cancel', () => sessionBridge.exec('scene.file.cancel', {}));
+      register('scene.host.connect', a => sessionBridge.exec('scene.host.connect', a));
+      register('scene.host.disconnect', () => sessionBridge.exec('scene.host.disconnect', {}));
+      const runSceneSave = async a => {
           const matDiag = typeof frameDiagnoseMaterials === 'function' ? frameDiagnoseMaterials(null) : { warningCount: 0, warnings: [] };
           if (a.strictMaterials && matDiag.warningCount > 0)
             fail('INVALID_STATE', `Pre-save material check failed with ${matDiag.warningCount} warning(s): ${matDiag.warnings[0].message}`);
           const info = await frameSaveBoundFile(a.path);
           return a.strictMaterials || matDiag.warnings.length ? { ...info, materialWarnings: matDiag.warnings } : info;
-        }
-      );
+        };
+      register('scene.save', a => sessionBridge.exec('scene.save', a));
       const exportTransfers=new Map();
       let exportBytes=0;
       function hashPartDependencies(ids, all) {
@@ -82347,7 +83289,7 @@ return splinePipelinePromise;
         }
         return result;
       }
-      register('scene.saveAs', async (a, _, context) => {
+      const runSceneSaveAs = async (a, _, context) => {
           if (a.path !== undefined) {
             if (Object.keys(a).some(k => !['path', 'createOnly', 'strictMaterials'].includes(k)))
               fail('INVALID_ARGUMENT', 'Provide path and optional createOnly/strictMaterials for a bound Save As');
@@ -82360,11 +83302,10 @@ return splinePipelinePromise;
           if (a.createOnly !== undefined)
             fail('INVALID_ARGUMENT', 'createOnly requires an authorized path');
           return exportAsset({ ...a, format: 'hash', transfer: true }, _, context);
-        }
-      );
-      register('scene.export', exportAsset
-      );
-      register('scene.export.read', async a => {
+        };
+      register('scene.saveAs', (a, _, context) => typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('scene.saveAs', a, context) : runSceneSaveAs(a, _, context));
+      register('scene.export', (a, _, context) => typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('scene.export', a, context) : exportAsset(a, _, context));
+      const runExportRead = async a => {
           const t = exportTransfers.get(a.id);
           if (!t) fail('NOT_FOUND', 'Export transfer not found');
           const offset = a.offset || 0, length = a.length || 1024 * 1024;
@@ -82380,18 +83321,19 @@ return splinePipelinePromise;
             eof: end === t.blob.size,
             base64: encodeBase64(new Uint8Array(await t.blob.slice(offset, end).arrayBuffer()))
           };
-        }
-      );
-      register('scene.export.release', a => {
+        };
+      register('scene.export.read', a => typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('scene.export.read', a) : runExportRead(a));
+      const runExportRelease = a => {
           const t = exportTransfers.get(a.id);
           if (t) {
             URL.revokeObjectURL(t.url);
             exportTransfers.delete(a.id);exportBytes-=t.blob.size;
           }
           return { released: !!t };
-        }
-      );
-      register('diagnostics.replicas', a => {
+        };
+      register('scene.export.release', a => typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('scene.export.release', a) : runExportRelease(a));
+      register('diagnostics.replicas', (a, _i, _c, _fh) => {
+          if (_fh !== '__hostFx__' && typeof sessionBridge === 'object' && sessionBridge) return sessionBridge.exec('diagnostics.replicas', a, _c, _i);
           const n = resolve(a.id),
             copies = [
             ...scene.meshes.filter(m => m.hashId === n.nativeHash && m.replicaMatrix && !m.frameSourceHidden),
@@ -82463,7 +83405,7 @@ return splinePipelinePromise;
         if(!mesh)fail('UNSUPPORTED','Object has no mesh');
         return {n,mesh};
       }
-      register('diagnostics.appearance', a => withFullLodLock(async () => {
+      const runDiagnosticsAppearance = a => withFullLodLock(async () => {
           await settleDiagnosticSurface(a.id);
           const { n, mesh } = requireDiagnosticMesh(a.id);
           const uv = importedUV(mesh);
@@ -82484,9 +83426,9 @@ return splinePipelinePromise;
           );
           if (rep.status !== 0) fail('INVALID_ARGUMENT', rep.error || 'Sample is outside mesh');
           return { uv: rep.uv, materials: rep.materials };
-        })
-      );
-      register('diagnostics.mesh', async a => {
+        });
+      register('diagnostics.appearance', a => sessionBridge.exec('diagnostics.appearance', a));
+      const runDiagnosticsMesh = async a => {
         if(a.geometry||a.cells?.length)await settleDiagnosticSurface(a.id);
         const read = editSerial.then(() => withFullLodLock(async () => {
           const { n, mesh: m } = requireDiagnosticMesh(a.id);
@@ -82523,8 +83465,9 @@ return splinePipelinePromise;
         }));
         editSerial = read.catch(() => {});
         return read;
-      });
-      register('diagnostics.normals', a=>withFullLodLock(async()=>{
+      };
+      register('diagnostics.mesh', a => sessionBridge.exec('diagnostics.mesh', a));
+      const runDiagnosticsNormals = a=>withFullLodLock(async()=>{
         await settleDiagnosticSurface(a.id);
         await flushCreasePolicies();
         const {mesh}=requireDiagnosticMesh(a.id);
@@ -82547,11 +83490,20 @@ return splinePipelinePromise;
         if(rep.status!==0)fail('INVALID_ARGUMENT',rep.error||'Invalid mesh normals');
         return {records:rep.records,corners:rep.corners,invalidAliases:rep.invalidAliases,
                 logicalVertexMismatches:rep.logicalVertexMismatches,samples:rep.samples};
-      }));
-      register('mesh.create', async a => {
+      });
+      register('diagnostics.normals', a => sessionBridge.exec('diagnostics.normals', a));
+      const runMeshCreate = async (a, blob = null) => {
+        let verts, idx;
+        if (blob instanceof Uint8Array && blob.byteLength) {
+          const vf = (a.vertexCount || 0) * 3, ic = a.indexCount || 0;
+          verts = new Float32Array(blob.buffer.slice(blob.byteOffset, blob.byteOffset + vf * 4));
+          idx = new Uint32Array(blob.buffer.slice(blob.byteOffset + vf * 4, blob.byteOffset + vf * 4 + ic * 4));
+        } else {
+          verts = Float32Array.from(a.vertices); idx = Uint32Array.from(a.indices);
+        }
         const plan = FrameWasmCore.meshValidateCreate({
-          vertices: a.vertices,
-          indices: a.indices,
+          vertices: verts,
+          indices: idx,
           storage: a.storage,
           creaseAngle: a.creaseAngle,
           positionScale: 1
@@ -82559,8 +83511,8 @@ return splinePipelinePromise;
         if (plan.status !== 0) fail('INVALID_ARGUMENT', plan.error || 'Invalid mesh.create arguments');
         const gpu = renderer,
           raw = {
-          vertices: Float32Array.from(a.vertices),
-          indices: Uint32Array.from(a.indices),
+          vertices: verts,
+          indices: idx,
           vertexCount: plan.vertexCount,
           triangleCount: plan.triangleCount,
           nativeExact: true,
@@ -82591,8 +83543,9 @@ return splinePipelinePromise;
           if (!scene.meshes.includes(mesh)) disposeMesh(mesh);
           throw e;
         }
-      });
-      register('diagnostics.frame', async a => {
+      };
+      register('mesh.create', a => sessionBridge.exec('mesh.create', a));
+      const runDiagnosticsFrame = async a => {
           const frames = [];
           for (let i = 0; i < (a.frames || 3); i++) {
             const before = renderer.lastFrameRaw?.id ?? -1, started = performance.now();
@@ -82631,8 +83584,8 @@ return splinePipelinePromise;
             coreSourceId: FrameWasmCore.coreSourceId,
             wasm: FrameWasmCore.diagnostics()
           };
-        }
-      );
+        };
+      register('diagnostics.frame', a => sessionBridge.exec('diagnostics.frame', a));
       async function call(name, args = {}, bridgeGuard = null, sessionGuard = null, admitted = false,
         signal = null, verified = 0, splineRun = null
       ) {
@@ -82763,24 +83716,269 @@ return splinePipelinePromise;
               revision: FrameAuthorData.generation, ready: FrameAuthorData.ready
             }),
           getOwners: () => nodes.map(n => ({ id: n.id, hash: n.nativeHash, parent: n.parent })),
-          invoke: (name, args, guard) => call(name, args, null, guard)
+          invoke: (name, args, guard) => call(name, args, null, guard),
+          sessionHandle: () => FrameWasmCore.editorSession()
         });
-      register('scene.file.wait', (a, _, context) => FrameProjectFile.wait(a.after, a.timeoutMs ?? 30000, context.signal)
-      );
-      register('collab.join', a => collaboration.join(a));
-      register('collab.update', a => collaboration.update(a));
-      register('collab.leave', a => collaboration.leave(a));
-      register('collab.participants', a => collaboration.participants(a));
-      register('collab.claims', a => collaboration.listClaims(a));
-      register('collab.claim', a => collaboration.claim(a));
-      register('collab.release', a => collaboration.release(a));
-      register('collab.message', a => collaboration.message(a));
-      register('collab.events', a => collaboration.readEvents(a));
+      register('scene.file.wait', (a, _, context) => sessionBridge.exec('scene.file.wait', a, context));
+      register('collab.join', a => typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('collab.join', a) : collaboration.join(a));
+      register('collab.update', a => typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('collab.update', a) : collaboration.update(a));
+      register('collab.leave', a => typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('collab.leave', a) : collaboration.leave(a));
+      register('collab.participants', a => typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('collab.participants', a) : collaboration.participants(a));
+      register('collab.claims', a => typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('collab.claims', a) : collaboration.listClaims(a));
+      register('collab.claim', a => typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('collab.claim', a) : collaboration.claim(a));
+      register('collab.release', a => typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('collab.release', a) : collaboration.release(a));
+      register('collab.message', a => typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('collab.message', a) : collaboration.message(a));
+      register('collab.events', a => typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('collab.events', a) : collaboration.readEvents(a));
       register('collab.run', (a, _, context) => collaboration.run(a, context.sessionGuard));
-      register('collab.request', a => collaboration.request(a));
+      register('collab.request', a => typeof sessionBridge === 'object' && sessionBridge ? sessionBridge.exec('collab.request', a) : collaboration.request(a));
+      const rawHandlers = new Map(Array.from(tools, ([k, v]) => [k, v.run]));
       for(const tool of tools.values())if(!tool.coordination)tool.run=collaboration.wrap(tool.name,tool.annotations.readOnlyHint,tool.run);
 
       const listTools=()=>Array.from(tools.values(),({run,operation,...descriptor})=>copy(descriptor));
+      sessionBridge = createFrameSessionBridge({
+        commandCatalog, FrameScenePrograms, FrameSceneControl, runControlCommand,
+        FramePlugins, resolve, describe, validatePlugin, settle, fail,
+        connectFrameFileHost, frameFileInfo,
+        nodeByRef: ref => frameNodeByReference(ref),
+        getNodes: () => nodes,
+        getLocalFrame: hash => {
+          const v = nativeValue(hash, 'matrix');
+          return v?.length === 12 ? v : null;
+        },
+        getPivotFrame: hash => {
+          const v = nativeValue(hash, 'pivot');
+          return v?.length === 12 ? v : null;
+        },
+        prepareMeshLookup: () => {
+          const meshes = scene?.meshes;
+          if (!meshes?.length) return null;
+          const byHash = new Map();
+          for (let j = 0; j < meshes.length; j++) {
+            const m = meshes[j];
+            if (m && !m.frameSourceHidden && m.hashId && !byHash.has(m.hashId)) byHash.set(m.hashId, m);
+          }
+          return { byHash };
+        },
+        syncMeshMetaCheck: (n, m, idx, prev) => {
+          const vc = m.vertexCount || 0, tc = m.triangleCount || 0;
+          const ca = framePolygonCreaseAngle(n);
+          const bmin = m.boundsMin, bmax = m.boundsMax;
+          const b0 = bmin ? bmin[0] : 0, b1 = bmin ? bmin[1] : 0, b2 = bmin ? bmin[2] : 0;
+          const b3 = bmax ? bmax[0] : 0, b4 = bmax ? bmax[1] : 0, b5 = bmax ? bmax[2] : 0;
+          const flags = 1 | (importedUV(m) ? 2 : 0) | (m.patchHardEdges ? 128 : 0) | (m.paged ? 256 : 0);
+          if (prev && prev.vc === vc && prev.tc === tc && prev.flags === flags && prev.ca === ca &&
+              prev.b0 === b0 && prev.b1 === b1 && prev.b2 === b2 &&
+              prev.b3 === b3 && prev.b4 === b4 && prev.b5 === b5) return null;
+          return {
+            sig: { vc, tc, flags, ca, b0, b1, b2, b3, b4, b5 },
+            meta: {
+              meshIndex: idx, creaseAngleDeg: ca,
+              localBounds: [b0 * 0.001, b1 * 0.001, b2 * 0.001, b3 * 0.001, b4 * 0.001, b5 * 0.001],
+              sphere: [0, 0, 0, 1], vertexCount: vc, triCount: tc, flags
+            }
+          };
+        },
+        getViewState: () => {
+          const detachedViews = [];
+          for (const k of frameViewSections.keys()) if (k >= 4 && FrameViewWindows.available(k)) detachedViews.push({ index: k, kind: frameViewKind(k) });
+          return {
+            activeViewIndex: Math.min(viewIndex, 3),
+            activeViewSingle: FrameViewWindows.single(viewIndex),
+            width: renderer?.width || 1440, height: renderer?.height || 860,
+            pivotEdit: !!pivotEditing, snapEnabled: !!snapping, quantizeEnabled: !!quantize,
+            uvProjection: !!uvEditing, curvesVisible: !!frameCurves.open, uvWindowOpen: !!FrameUVWindow.status()?.open,
+            coordSpace: coordinateMode === 'object' ? 'object' : 'world',
+            curvesMode: frameCurves.mode || 'time', curvesAxes: frameCurves.depAxes || [],
+            camera: scene ? Array.from(nativeCamera()) : [],
+            detachedViews
+          };
+        },
+        getSelectionState: () => {
+          const guids = [...selected].map(id => node(id)?.nativeHash).filter(Boolean);
+          const primaryGuid = node(focusId)?.nativeHash || guids[0] || '';
+          return {
+            guids, primaryGuid, mode: elementMode || 'object',
+            scope: selectionScope || 'objects', components: [],
+            softEnabled: !!polygonTools.soft, softRadius: polygonTools.radius,
+            soloActive: frameSoloActive(), soloRoots: []
+          };
+        },
+        getAnimState: () => ({
+          fps: FRAME_FPS, startFrame: 0, endFrame: timelineTotal, currentFrame: timelineFrame,
+          playing: !!playing, loop: !!timelineLoop, autoKey: false
+        }),
+        getLastImportReport: () => lastImportReport,
+        applyEvictions: frameApplySessionEvictions,
+        onSyncSolo: (active, roots) => {
+          globalThis.frameWasm.solo.set(!!active, roots || []);
+          frameInvalidateSoloCache();
+          frameSyncSoloUI();
+          frameSyncEngineVisibilityFast([], { soloOnly: true });
+        },
+        onSyncSelection: p => {
+          if (p.softEnabled !== undefined) polygonTools.soft = !!p.softEnabled;
+          if (p.softRadiusMm !== undefined && Number.isFinite(p.softRadiusMm)) polygonTools.radius = p.softRadiusMm;
+          renderAttributes();
+        },
+        onAnimTransport: async p => {
+          if (p.op === 'play') playTimeline();
+          else if (p.op === 'pause') { stop(); await timelineWork; }
+          else if (p.op === 'loop') setTimelineLoop(p.loop);
+        },
+        onApplyLocalTransforms: (slots, cmdName) => {
+          for (const s of slots) {
+            putFrame(s.guid, 'matrix', FM.unpack(s.local));
+            if (cmdName === 'transform.setLiveBatch') liveBatchOverridden.add(s.guid);
+          }
+          syncPoseWorld(); notifyTransformUI(); draw(false);
+        },
+        onNotifyProgramTransform: () => notifyProgramTransform(),
+        onDocsNotify: p => docs.applyNotify(p),
+        syncDocs: () => docs.ensureSession(),
+        syncCollabStamp: h => FrameWasmCore.editorSessionHost(h, 0, {
+          document: { id: FrameAuthorData.documentToken, epoch: FrameAuthorData.epoch,
+            revision: FrameAuthorData.generation, ready: FrameAuthorData.ready },
+          nowMs: Date.now()
+        }, FrameValue),
+        syncCollabOwners: h => {
+          const byId = new Map(nodes.map(n => [n.id, n.nativeHash || '']));
+          FrameWasmCore.editorSessionHost(h, 1, {
+            owners: nodes.map(n => ({ hash: n.nativeHash || '', parentHash: (n.parent && byId.get(n.parent)) || '' }))
+          }, FrameValue);
+        },
+        syncAuthorScope: (owner, inspectRefs) => FrameAuthorData.syncScope(owner, inspectRefs),
+        onForgetAuthorGuid: guid => FrameAuthorData.forgetSynced(guid),
+        commitAuthorReplaced: (owner, data) => FrameAuthorData.commitReplaced(owner, data),
+        applyInspectFieldStatuses: (res, byHash) => FrameAuthorData.applyInspectFieldStatuses(res, byHash),
+        augmentCatalogue: out => {
+          if (!out || typeof out !== 'object') return out;
+          const catalogue = FrameSpline.K().catalogue(out.type, out.params);
+          return catalogue ? { ...catalogue, ...out, choices: { ...out.choices } } : out;
+        },
+        augmentDescribe: meta => ({
+          version: meta.version,
+          help: { people: $('frame-help-people').textContent, assistants: $('frame-help-ai').textContent },
+          applicationVersion: document.querySelector('meta[name=frame-version]').content,
+          units: meta.units,
+          objects: Object.fromEntries([
+            ...FramePlugins.list().flatMap(p => p.types),
+            ...FrameSpline.supported,
+            'car', 'tree', 'human', 'group', 'target', 'infinite', 'render',
+            'instance', 'cloner', 'symmetry'
+          ].map(type => [type, { name: definitions[type][0], parameters: definitions[type][2] }])),
+          notes: meta.notes
+        }),
+        hostOps: {
+          instanceFiles: () => FrameFileSources.inspect(),
+          readBytes: async url => {
+            const u = parseSameOriginURL(url, 'Only same-origin glTF/GLB URLs are supported');
+            return new Uint8Array(await (await fetchChecked(u, 'glTF HTTP ')).arrayBuffer());
+          },
+          open: runSceneOpen,
+          merge: runSceneMerge,
+          save: runSceneSave,
+          saveAs: (a, ctx) => runSceneSaveAs(a, null, ctx),
+          exportAsset: (a, ctx) => exportAsset(a, null, ctx),
+          exportRead: runExportRead,
+          exportRelease: runExportRelease,
+          fileChanges: a => FrameProjectFile.changes(a.offset, a.limit, a.cursor),
+          fileWait: (p, ctx) => FrameProjectFile.wait(p.after, p.timeoutMs ?? 30000, ctx?.signal),
+          fileReload: a => FrameProjectFile.sync({ ...a, reload: true }),
+          fileRequest: a => frameRequestFileAccess(a),
+          fileCancel: () => frameCancelFileRequest(),
+          fileSync: a => FrameProjectFile.sync(a),
+          share: runSceneShare,
+          renderStart: runRenderStart,
+          renderStop: runRenderStop,
+          renderInspect: () => renderState(),
+          renderExport: runRenderExport,
+          renderPixels: runRenderPixels,
+          diagnosticsFrame: runDiagnosticsFrame,
+          diagnosticsPixels: runDiagnosticsPixels,
+          curvesInspect: runCurvesInspect,
+          curvesView: a => rawHandlers.get('curves.view')(a, null, null, '__hostFx__'),
+          uvWindow: runUvWindow,
+          viewWindow: runViewWindow,
+          viewWindows: runViewWindows,
+          viewSet: a => rawHandlers.get('view.set')(a, null, null, '__hostFx__'),
+          viewProject: a => rawHandlers.get('view.project')(a, null, null, '__hostFx__'),
+          meshInspect: runMeshInspect,
+          meshToSplinePatch: runMeshToSplinePatch,
+          measureGap: runMeasureGap,
+          diagnosticsNormals: runDiagnosticsNormals,
+          diagnosticsAppearance: runDiagnosticsAppearance,
+          diagnosticsMesh: runDiagnosticsMesh,
+          diagnosticsSoftSelection: runDiagnosticsSoftSelection,
+          diagnosticsMaterials: a => rawHandlers.get('diagnostics.materials')(a, null, null, '__hostFx__'),
+          diagnosticsReplicas: a => rawHandlers.get('diagnostics.replicas')(a, null, null, '__hostFx__'),
+          viewPick: runViewPick,
+          selectionPick: runSelectionPick,
+          selectionRectangle: runSelectionRectangle,
+          meshCreate: runMeshCreate,
+          meshReplace: runMeshReplace,
+          selectionLoop: runSelectionLoop,
+          meshEdit: runMeshEdit,
+          morphImportSkeleton: runMorphImportSkeleton,
+          morphEdit: a => rawHandlers.get('morph.edit')(a, null, null, '__hostFx__'),
+          physicsInspect: a => rawHandlers.get('physics.inspect')(a, null, null, '__hostFx__'),
+          physicsConfigure: a => rawHandlers.get('physics.configure')(a, null, null, '__hostFx__'),
+          physicsReset: a => rawHandlers.get('physics.reset')(a, null, null, '__hostFx__'),
+          physicsSetMasses: a => rawHandlers.get('physics.setMasses')(a, null, null, '__hostFx__'),
+          physicsStep: a => rawHandlers.get('physics.step')(a, null, null, '__hostFx__'),
+          animCapture: a => rawHandlers.get('animation.capture')(a, null, null, '__hostFx__'),
+          animInspect: a => rawHandlers.get('animation.inspect')(a, null, null, '__hostFx__'),
+          animKey: a => rawHandlers.get('animation.key')(a, null, null, '__hostFx__'),
+          animSeek: a => rawHandlers.get('animation.seek')(a, null, null, '__hostFx__'),
+          animSampleTransforms: a => rawHandlers.get('animation.sampleTransforms')(a, null, null, '__hostFx__'),
+          animTangent: a => rawHandlers.get('animation.tangent')(a, null, null, '__hostFx__'),
+          animTrajectory: a => rawHandlers.get('animation.trajectory')(a, null, null, '__hostFx__'),
+          tagRead: a => rawHandlers.get('tag.read')(a, null, null, '__hostFx__'),
+          tagSet: a => rawHandlers.get('tag.set')(a, null, null, '__hostFx__'),
+          fieldsList: a => rawHandlers.get('fields.list')(a, null, null, '__hostFx__'),
+          fieldsRead: a => rawHandlers.get('fields.read')(a, null, null, '__hostFx__'),
+          fieldsReadBatch: a => rawHandlers.get('fields.readBatch')(a, null, null, '__hostFx__'),
+          fieldsWrite: a => rawHandlers.get('fields.write')(a, null, null, '__hostFx__'),
+          sceneNew: () => rawHandlers.get('scene.new')({}, null, null, '__hostFx__'),
+          sceneInspect: () => rawHandlers.get('scene.inspect')({}, null, null, '__hostFx__'),
+          sceneCreate: a => rawHandlers.get('scene.create')(a, null, null, '__hostFx__'),
+          sceneUpdate: a => rawHandlers.get('scene.update')(a, null, null, '__hostFx__'),
+          sceneDelete: a => rawHandlers.get('scene.delete')(a, null, null, '__hostFx__'),
+          sceneGroup: a => rawHandlers.get('scene.group')(a, null, null, '__hostFx__'),
+          sceneUngroup: a => rawHandlers.get('scene.ungroup')(a, null, null, '__hostFx__'),
+          sceneDuplicate: a => rawHandlers.get('scene.duplicate')(a, null, null, '__hostFx__'),
+          sceneConnect: a => rawHandlers.get('scene.connect')(a, null, null, '__hostFx__'),
+          sceneConvert: a => rawHandlers.get('scene.convert')(a, null, null, '__hostFx__'),
+          sceneSelect: a => rawHandlers.get('scene.select')(a, null, null, '__hostFx__'),
+          selectionInvert: () => rawHandlers.get('selection.invert')({}, null, null, '__hostFx__'),
+          clipboardCopy: () => rawHandlers.get('edit.copy')({}, null, null, '__hostFx__'),
+          clipboardPaste: () => rawHandlers.get('edit.paste')({}, null, null, '__hostFx__'),
+          editHistory: a => rawHandlers.get('edit.history')(a, null, null, '__hostFx__'),
+          transformSet: a => rawHandlers.get('transform.set')(a, null, null, '__hostFx__'),
+          transformApply: a => rawHandlers.get('transform.apply')(a, null, null, '__hostFx__'),
+          materialCreate: a => rawHandlers.get('material.create')(a, null, null, '__hostFx__'),
+          materialRename: a => rawHandlers.get('material.rename')(a, null, null, '__hostFx__'),
+          materialTexture: a => rawHandlers.get('material.texture')(a, null, null, '__hostFx__'),
+          materialAssign: a => rawHandlers.get('material.assign')(a, null, null, '__hostFx__'),
+          materialRemove: a => rawHandlers.get('material.remove')(a, null, null, '__hostFx__'),
+          materialSurfaces: a => rawHandlers.get('material.surfaces')(a, null, null, '__hostFx__'),
+          uvInspect: a => rawHandlers.get('uv.inspect')(a, null, null, '__hostFx__'),
+          uvSet: a => rawHandlers.get('uv.set')(a, null, null, '__hostFx__'),
+          uvUnwrap: a => rawHandlers.get('uv.unwrap')(a, null, null, '__hostFx__'),
+          uvTransform: a => rawHandlers.get('uv.transform')(a, null, null, '__hostFx__'),
+          uvRenderTemplate: a => rawHandlers.get('uv.renderTemplate')(a, null, null, '__hostFx__'),
+          splineInspect: a => rawHandlers.get('spline.inspect')(a, null, null, '__hostFx__'),
+          splineBorder: a => rawHandlers.get('spline.border')(a, null, null, '__hostFx__'),
+          splineDelete: a => rawHandlers.get('spline.delete')(a, null, null, '__hostFx__'),
+          splineLineCut: a => rawHandlers.get('spline.lineCut')(a, null, null, '__hostFx__'),
+          splineOutline: a => rawHandlers.get('spline.outline')(a, null, null, '__hostFx__'),
+          splineRebuild: a => rawHandlers.get('spline.rebuild')(a, null, null, '__hostFx__'),
+          splineReplace: (a, ctx) => rawHandlers.get('spline.replace')(a, null, ctx, '__hostFx__'),
+          splineTangents: a => rawHandlers.get('spline.tangents')(a, null, null, '__hostFx__'),
+          geometryBevel: a => rawHandlers.get('geometry.bevel')(a, null, null, '__hostFx__'),
+          beltRoute: a => rawHandlers.get('belt.route')(a, null, null, '__hostFx__'),
+          stockAudit: a => rawHandlers.get('stock.audit')(a, null, null, '__hostFx__')
+        }
+      });
       if(tools.size!==Object.keys(commandCatalog).length)throw Error('Incomplete Frame command bindings');
       window.frameAI=Object.freeze({version,listTools,call:(name,args)=>call(name,args),batch:(commands,options={})=>call('api.batch',{...options,commands}),ready:api.ready});
       // Silent local MCP Hub bridge (connects PWA tab to ws://127.0.0.1:38450/attach when frame-hub.exe is running)

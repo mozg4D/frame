@@ -300,15 +300,20 @@ void addOwnerBox(InspectionRow& row, const SceneStore& scene, const std::vector<
     const auto owner = scene.entityIds()[slot];
     const auto mi = scene.meshIndices()[slot];
     const auto& world = scene.worldTransforms()[slot];
-    const bool mesh = meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty();
+    HostMeshMeta meta{};
+    const bool hasDesktopMesh = meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty();
+    const bool hasHostMesh    = !meshes && scene.resolveMeshMeta(mi, meta) && meta.vertexCount > 0u;
+    const bool mesh = hasDesktopMesh || hasHostMesh;
     if (const auto* rs = scene.resolvedSplineSummary(owner); mesh && rs && rs->controls.valid())
         addLocalBox(row, rs->controls, world);
     else if (!mesh) {
         if (const auto* sd = scene.splineData(owner)) addSplineBox(row, sd->cage, world);
     }
-    if (mesh && (branch || !row.geometry)) {
+    if (hasDesktopMesh && (branch || !row.geometry)) {
         const auto& cm = (*meshes)[mi];
         addLocalBox(row, cm.bounds, cm.placedFrame(world));
+    } else if (hasHostMesh && (branch || !row.geometry)) {
+        addLocalBox(row, meta.localBounds, scene.meshPlacedFrame(mi, world));
     }
 }
 
@@ -319,14 +324,21 @@ bool describesBranch(EntityKind kind) { return inspectionBranch(inspectionKind(k
 struct OccurrenceInspection {
     InspectionRow box;
     u32 first = kInvalidU32;
-    void read(const SceneStore& scene, const std::vector<CanonicalMesh>& meshes, EntityId owner,
+    void read(const SceneStore& scene, const std::vector<CanonicalMesh>* meshes, EntityId owner,
               std::vector<EvaluatedOccurrence>& scratch) {
         scratch.clear();
         if (!scene.collectGeneratorOccurrencesFor(owner, scratch, true)) return;
         for (const auto& occ : scratch) {
-            if (occ.meshIndex >= meshes.size() || meshes[occ.meshIndex].positions.empty()) continue;
-            if (first == kInvalidU32) first = occ.meshIndex;
-            addLocalBox(box, meshes[occ.meshIndex].bounds, occ.world);
+            if (meshes) {
+                if (occ.meshIndex >= meshes->size() || (*meshes)[occ.meshIndex].positions.empty()) continue;
+                if (first == kInvalidU32) first = occ.meshIndex;
+                addLocalBox(box, (*meshes)[occ.meshIndex].bounds, occ.world);
+            } else {
+                HostMeshMeta meta{};
+                if (!scene.resolveMeshMeta(occ.meshIndex, meta) || meta.vertexCount == 0u) continue;
+                if (first == kInvalidU32) first = occ.meshIndex;
+                addLocalBox(box, meta.localBounds, occ.world);
+            }
         }
         if (scene.kinds()[scene.toDense(owner)] == EntityKind::Instance) {
             const auto previous = box;
@@ -379,9 +391,9 @@ struct SceneInspection {
         for (u32 i = 0; i < order.size(); ++i) {
             const u32 slot = order[i], parent = scene.parentSlots()[slot];
             auto& row = rows[i];
-            if (meshes && occurrenceOwner(kinds[slot])) {
+            if (occurrenceOwner(kinds[slot])) {
                 auto& data = occurrences[slot];
-                data.read(scene, *meshes, scene.entityIds()[slot], scratch);
+                data.read(scene, meshes, scene.entityIds()[slot], scratch);
                 row = data.box;
             }
             if (parent != kInvalidU32) row.parent = rank(parent);
@@ -618,6 +630,7 @@ void visitParameters(const SceneStore& scene, const std::vector<CanonicalMesh>* 
     } else if (k == EntityKind::Mesh) {
         const auto mi = scene.meshIndices()[slot];
         if (meshes && mi < meshes->size()) param("crease angle", (*meshes)[mi].creaseAngleDeg);
+        else if (HostMeshMeta meta{}; scene.resolveMeshMeta(mi, meta)) param("crease angle", meta.creaseAngleDeg);
     }
 }
 
@@ -633,11 +646,11 @@ void describeEntity(FrameValue& out, const SceneStore& scene, const std::vector<
     const u32 pSlot = scene.parentSlots()[sl];
     OccurrenceInspection local;
     const OccurrenceInspection* occurrence = nullptr;
-    if (meshes && occurrenceOwner(k)) {
+    if (occurrenceOwner(k)) {
         if (inspection && inspection->occurrences.contains(sl)) occurrence = &inspection->occurrences.at(sl);
         else {
             std::vector<EvaluatedOccurrence> scratch;
-            local.read(scene, *meshes, eid, scratch);
+            local.read(scene, meshes, eid, scratch);
             occurrence = &local;
         }
     }
@@ -745,7 +758,10 @@ void describeEntity(FrameValue& out, const SceneStore& scene, const std::vector<
     if (const auto* ph = scene.physicsTag(eid)) field(tag("physics"), "enabled", !!ph->enabled);
     if (const auto* cts = scene.curvatureTags(eid))
         for (const auto& ct : *cts) field(tag("curvature"), "enabled", !!ct.retopology);
-    if (meshes && mi < meshes->size() && (*meshes)[mi].hasAuthoredUv) tag("uv", 1);
+    if ((meshes && mi < meshes->size() && (*meshes)[mi].hasAuthoredUv) ||
+        (!meshes && scene.meshMeta(mi) && scene.meshMeta(mi)->hasUvs())) {
+        tag("uv", 1);
+    }
     if (plugin) field(out, "plugin", std::move(*plugin));
 
     // Mesh summary (omitted/null when empty Boolean or no triangles)
@@ -763,6 +779,20 @@ void describeEntity(FrameValue& out, const SceneStore& scene, const std::vector<
         auto& mesh = field(out, "mesh", reply::object(5));
         field(mesh, "vertices", vc);
         field(mesh, "triangles", tc);
+        field(mesh, "storage", stName);
+        field(mesh, "generated", isGeneratedMesh);
+        field(mesh, "visible", scene.isSlotVisibleEffective(sl));
+    } else if (!isEmptyBool && !meshes && scene.meshMeta(displayMesh) && scene.meshMeta(displayMesh)->triCount > 0u) {
+        const auto& meta = *scene.meshMeta(displayMesh);
+        const bool isGeneratedMesh = (k != EntityKind::Mesh) || (scene.quadPatchTag(eid) != nullptr);
+        const std::string_view stName = storageHint && !storageHint->empty()
+            ? std::string_view(*storageHint)
+            : ((meta.flags & kHostMeshIsPagedTexture) ? "texture" : "buffer");
+        field(out, "vertices", meta.vertexCount);
+        field(out, "triangles", meta.triCount);
+        auto& mesh = field(out, "mesh", reply::object(5));
+        field(mesh, "vertices", meta.vertexCount);
+        field(mesh, "triangles", meta.triCount);
         field(mesh, "storage", stName);
         field(mesh, "generated", isGeneratedMesh);
         field(mesh, "visible", scene.isSlotVisibleEffective(sl));
@@ -1078,21 +1108,24 @@ FrameValue entityValue(const SceneStore& scene, const std::vector<CanonicalMesh>
 
 namespace ai_detail {
 
-void registerCoreAppAndCatalogue(CommandBus& bus, SceneStore& scene) {
+void registerCoreAppAndCatalogue(CommandBus& bus, SceneStore& scene,
+                                 const std::shared_ptr<FrameAiSessionState>& state) {
     // =========================================================================
     // 1. App & Batch (`app.describe`, `api.batch`)
     // =========================================================================
     bus.registerCommand(
         {"app.describe", "Describe Frame Native runtime capabilities, units, shading modes, and all registered tools", {}},
-        [&bus, &scene](const CommandArgs&) -> CommandResult {
+        [&bus, &scene, state](const CommandArgs&) -> CommandResult {
             const auto meta = collab::appDescribeMeta();
             const auto list = bus.schemas();
             auto names = reply::array(list.size());
             for (const auto* schema : list) reply::item(names, schema->name);
             auto notes = reply::array(meta.notes.size());
             for (std::string_view n : meta.notes) reply::item(notes, std::string(n));
-            return CommandResult::fields({{"version", std::string(meta.version)}, {"app", "Frame Native"},
-                {"engine", "DX12 Agility 621 Slang C++23"},
+            const std::string_view appName = state ? std::string_view(state->hostAppName) : std::string_view("Frame Native");
+            const std::string_view engineName = state ? std::string_view(state->hostEngineName) : std::string_view("DX12 Agility 621 Slang C++23");
+            return CommandResult::fields({{"version", std::string(meta.version)}, {"app", appName},
+                {"engine", engineName},
                 {"units", std::string(meta.units)}, {"toolCount", list.size()},
                 {"entities", scene.count()}, {"materials", scene.materials().size()},
                 {"shadingMode", static_cast<u32>(scene.savedShadingMode())}, {"displayUnit", static_cast<u32>(scene.savedDisplayUnit())},
@@ -1174,13 +1207,19 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                                       SceneStore& scene,
                                       std::vector<CanonicalMesh>* meshes,
                                       PluginHost* plugins,
-                                      HostViewportAccessor viewport) {
-    auto state = std::make_shared<FrameAiSessionState>();
-    state->fileRuntime = viewport.fileRuntime
-        ? viewport.fileRuntime
-        : createDefaultHostFileRuntime(scene, meshes, viewport);
+                                      HostViewportAccessor viewport,
+                                      std::shared_ptr<ai_detail::FrameAiSessionState> sharedState) {
+    auto state = sharedState ? std::move(sharedState) : std::make_shared<FrameAiSessionState>();
+    if (!state->fileRuntime) {
+        state->fileRuntime = viewport.fileRuntime
+            ? viewport.fileRuntime
+            : createDefaultHostFileRuntime(scene, meshes, viewport);
+    } else if (viewport.fileRuntime) {
+        state->fileRuntime = viewport.fileRuntime;
+    }
     state->viewport = std::move(viewport);
     bus.projectReply = [&scene, meshes, state](Operation op, CommandResult& result) {
+        if (!meshes && state->effects && result.value) return;
         if (op == Operation::Convert && scene.isAlive(result.affectedEntity)) {
             const auto id = result.affectedEntity;
             result = CommandResult::data(entityValue(scene, meshes, id, true), id);
@@ -1241,7 +1280,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
     auto resolveEditableSpline = makeResolveEditableSpline(scene);
 
-    ai_detail::registerCoreAppAndCatalogue(bus, scene);
+    ai_detail::registerCoreAppAndCatalogue(bus, scene, state);
 
     // =========================================================================
     // 2. Scene, File & Host (canonical Web schemas!)
@@ -1606,11 +1645,17 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     if (stringField(pj, "color preset", sv) || stringField(pj, "preset", sv)) {
                         const std::string prevPreset = sap.preset.empty() ? "blue" : sap.preset;
                         const u64 matRevBefore = scene.materialRevision();
+                        const u64 palRevBefore = scene.meshPaletteRevision();
                         if (scene.applyStockCarColorPreset(id, sv, false)) {
                             const auto* afterSap = scene.stockAssetParams(id);
                             const std::string afterPreset = (afterSap && !afterSap->preset.empty()) ? afterSap->preset : "blue";
                             if (afterPreset != prevPreset || scene.materialRevision() != matRevBefore) {
                                 changed = true;
+                            }
+                            if (!meshes && state->effects && scene.meshPaletteRevision() != palRevBefore) {
+                                state->effects->emitPostEffect(HostEffectKind::MeshPaletteRemap, reply::record({
+                                    {"id", scene.guids()[scene.toDense(id)].toHex()}
+                                }));
                             }
                         }
                     }
@@ -1667,6 +1712,50 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         changed = true;
                     }
                 }
+            } else {
+                std::vector<EntityId> creaseOwners;
+                const u32 directMi = scene.meshIndices()[scene.toDense(id)];
+                HostMeshMeta probe{};
+                if (scene.resolveMeshMeta(directMi, probe)) creaseOwners.push_back(id);
+                if (scene.kinds()[scene.toDense(id)] == EntityKind::StockAsset) {
+                    for (EntityId subId : scene.subtreeOf(id)) {
+                        if (!scene.isAlive(subId)) continue;
+                        const u32 subMi = scene.meshIndices()[scene.toDense(subId)];
+                        if (scene.resolveMeshMeta(subMi, probe) &&
+                            std::find(creaseOwners.begin(), creaseOwners.end(), subId) == creaseOwners.end()) {
+                            creaseOwners.push_back(subId);
+                        }
+                    }
+                }
+                for (EntityId ownerId : creaseOwners) {
+                    const u32 ownerSlot = scene.toDense(ownerId);
+                    const u32 origMi = scene.meshIndices()[ownerSlot];
+                    HostMeshMeta meta{};
+                    if (!scene.resolveMeshMeta(origMi, meta) || meta.creaseAngleDeg == angle) continue;
+                    u32 targetMi = origMi;
+                    meta.creaseAngleDeg = angle;
+                    if (isMeshSlotShared(scene, ownerId, origMi)) {
+                        const auto pal = scene.meshMaterialPalette(origMi);
+                        const Vec3d orig = scene.meshLocalOrigin(origMi);
+                        targetMi = scene.allocHostMeshSlot(meta, pal, meta.hasLocalOrigin() ? &orig : nullptr);
+                        scene.setMeshIndex(ownerId, targetMi, meta.sphere);
+                        if (state->effects) {
+                            state->effects->emitPostEffect(HostEffectKind::MeshCloneCow, reply::record({
+                                {"id", scene.guids()[ownerSlot].toHex()},
+                                {"srcMeshIndex", origMi}, {"dstMeshIndex", targetMi}
+                            }));
+                        }
+                    } else {
+                        scene.setHostMeshMeta(targetMi, meta);
+                    }
+                    if (state->effects) {
+                        state->effects->emitPostEffect(HostEffectKind::MeshSetCreaseAngle, reply::record({
+                            {"id", scene.guids()[ownerSlot].toHex()},
+                            {"meshIndex", targetMi}, {"creaseAngleDeg", angle}
+                        }));
+                    }
+                    changed = true;
+                }
             }
         }
         return changed;
@@ -1677,6 +1766,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
          {{"type", ArgType::String, true}, {"name", ArgType::String, false}, {"parent", ArgType::EntityId, false},
           {"inputs", ArgType::EntityList, false}, {"params", ArgType::Any, false}}},
         [&scene, meshes, state, normalizeHumanPreset, normalizeHumanPose, applyCanonicalParams](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::MeshCreateUpload, "sceneCreate", args);
+            }
             const std::string t = toLowerCopy(*CommandBus::getArg<std::string>(args, "type"));
             const auto* nameArg = CommandBus::getArg<std::string>(args, "name");
             const std::optional<std::string_view> explicitName = nameArg ? std::optional<std::string_view>(*nameArg) : std::nullopt;
@@ -1805,6 +1897,34 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     d.meshIndex   = static_cast<u32>(meshes->size());
                     d.localSphere = cm.sphere;
                     meshes->push_back(std::move(cm));
+                } else if (state->effects) {
+                    auto* fx = state->effects;
+                    const u32 rSlot = fx->nextRequestSlot();
+                    if (const auto* rep = fx->replyFor(rSlot)) {
+                        if (!rep->ok) {
+                            return {false, rep->errorMessage.empty() ? "Host primitive upload failed" : rep->errorMessage,
+                                    EntityId::invalid(), staticErrorCode(rep->errorCode)};
+                        }
+                        if (const auto* miF = rep->data.findKey("meshIndex"); miF && miF->isNumber()) {
+                            d.meshIndex = static_cast<u32>(miF->asNumber(kInvalidU32));
+                        }
+                        d.localSphere = cm.sphere;
+                    } else {
+                        std::vector<u8> blob(cm.positions.size() * 12u + cm.indices.size() * 4u);
+                        for (size_t i = 0u; i < cm.positions.size(); ++i) {
+                            const f32 p[3] = {cm.positions[i].x * 1000.0f, cm.positions[i].y * 1000.0f, cm.positions[i].z * 1000.0f};
+                            std::memcpy(blob.data() + i * 12u, p, 12u);
+                        }
+                        if (!cm.indices.empty()) {
+                            std::memcpy(blob.data() + cm.positions.size() * 12u, cm.indices.data(), cm.indices.size() * 4u);
+                        }
+                        fx->queueRequest(rSlot, HostEffectKind::MeshCreateUpload, reply::record({
+                            {"op", "createPrimitive"}, {"name", d.name}, {"type", t}, {"storage", "buffer"},
+                            {"creaseAngle", static_cast<f64>(cm.creaseAngleDeg)},
+                            {"vertexCount", cm.positions.size()}, {"indexCount", cm.indices.size()}
+                        }), std::move(blob));
+                        return CommandResult::suspendForHostEffects();
+                    }
                 }
                 const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
                 res = {true, "Created " + d.name, id};
@@ -1860,8 +1980,16 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 } else {
                     res = createFileInstance(scene, file, resolvedName, explicitParent);
                 }
-                if (!file.empty() && res.ok && meshes && state->fileRuntime)
-                    (void)state->fileRuntime->refreshLinkedParts(scene, meshes, false);
+                if (!file.empty() && res.ok) {
+                    if (meshes && state->fileRuntime)
+                        (void)state->fileRuntime->refreshLinkedParts(scene, meshes, false);
+                    else if (!meshes && state->effects && res.affectedEntity.isValid()) {
+                        state->effects->emitPostEffect(HostEffectKind::RefreshLinkedParts, reply::record({
+                            {"ids", reply::list(std::array<std::string, 1>{scene.guids()[scene.toDense(res.affectedEntity)].toHex()})},
+                            {"file", file}
+                        }));
+                    }
+                }
             } else if (objType == creation::ObjectType::Car || objType == creation::ObjectType::Human) {
                 const bool isHuman = (objType == creation::ObjectType::Human);
                 StockAssetParams sap{};
@@ -1871,6 +1999,17 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 stringField(pView, "pose", pose);
                 sap.preset = isHuman ? normalizeHumanPreset(preset) : (preset.empty() ? "blue" : preset);
                 sap.pose = isHuman ? normalizeHumanPose(pose) : "stand";
+                if (!meshes && state->effects) {
+                    auto p = reply::record({
+                        {"op", "create"}, {"kind", sap.kind}, {"preset", sap.preset},
+                        {"pose", sap.pose}, {"name", resolvedName},
+                        {"args", commandArgsToFrameValue(scene, args)}
+                    });
+                    if (explicitParent.isValid() && scene.isAlive(explicitParent)) {
+                        reply::field(p, "parent", scene.guids()[scene.toDense(explicitParent)].toHex());
+                    }
+                    return suspendForHostEffect(*state, HostEffectKind::StockAssetLoad, std::move(p));
+                }
                 hash::LoadedStockAsset loaded{};
                 std::string error;
                 if (!state->fileRuntime || !state->fileRuntime->loadStockAsset(sap, scene, loaded, error, 0.001))
@@ -1946,6 +2085,18 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     JobSystem jobs(1);
                     scene.evaluateHierarchy(jobs);
                     if (meshes) scene.publishCad(*meshes);
+                    else if (state->effects) {
+                        const EntityKind ck = scene.kinds()[scene.toDense(res.affectedEntity)];
+                        if (ck == EntityKind::ParamSolid || ck == EntityKind::SplinePatch ||
+                            ck == EntityKind::Extrude || ck == EntityKind::Lathe || ck == EntityKind::Sweep ||
+                            ck == EntityKind::Boolean || ck == EntityKind::Unite || ck == EntityKind::Plant ||
+                            ck == EntityKind::ParamSpline || ck == EntityKind::Spline) {
+                            state->effects->emitPostEffect(HostEffectKind::CadPublish, reply::record({
+                                {"owners", reply::list(std::array<std::string, 1>{scene.guids()[scene.toDense(res.affectedEntity)].toHex()})},
+                                {"forceFullLod", false}
+                            }));
+                        }
+                    }
                     scene.evaluateHierarchy(jobs);
                 }
                 const EntityId eid = res.affectedEntity;
@@ -1957,7 +2108,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.delete", "Delete specified entities by ids (1 Undo)",
          {{"ids", ArgType::EntityList, true}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::MeshEditKernel, "sceneDelete", args);
+            }
             const auto& targets = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             if (targets.empty()) return CommandResult::fields({{"deleted", reply::array()}});
             std::vector<std::string> deletedHex;
@@ -1969,8 +2123,20 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     deletedHex.push_back(scene.guids()[scene.toDense(id)].toHex());
                 }
             }
+            const u64 cadBefore = scene.cadGeneratorRevision();
+            const u64 palBefore = scene.meshPaletteRevision();
             if (!scene.deleteEntitiesWithUndo(targets, true)) {
                 return {false, "Could not delete the selected entities"};
+            }
+            if (!meshes && state->effects) {
+                if (scene.meshPaletteRevision() != palBefore) {
+                    state->effects->emitPostEffect(HostEffectKind::MeshPaletteRemap, reply::object());
+                }
+                if (scene.cadGeneratorRevision() != cadBefore) {
+                    state->effects->emitPostEffect(HostEffectKind::CadPublish, reply::record({
+                        {"owners", reply::array()}, {"forceFullLod", false}
+                    }));
+                }
             }
             auto deletedArr = reply::array(deletedHex.size());
             for (const auto& hex : deletedHex) reply::item(deletedArr, hex);
@@ -1981,7 +2147,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         {"scene.update", "Update entity name, parent, visible, enabled, or params (1 Undo)",
          {{"id", ArgType::EntityId, true}, {"name", ArgType::String, false}, {"parent", ArgType::EntityId, false},
           {"visible", ArgType::Bool, false}, {"enabled", ArgType::Bool, false}, {"params", ArgType::Any, false}}},
-        [&scene, meshes, applyCanonicalParams](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, applyCanonicalParams](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::MeshEditKernel, "sceneUpdate", args);
+            }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             const u32 sl = scene.toDense(id);
@@ -2031,12 +2200,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         for (const auto& sl : p->librarySlots) {
                             if (auto ug = Guid128::fromHex(sl.materialUid)) captureMat(scene.findMaterialByGuid(*ug));
                         }
-                        if (meshes) {
-                            const u32 mi = scene.meshIndices()[scene.toDense(eid)];
-                            if (mi < meshes->size()) {
-                                for (u32 pm : (*meshes)[mi].materialPalette) captureMat(pm);
-                            }
-                        }
+                        for (u32 pm : scene.meshMaterialPalette(scene.meshIndices()[scene.toDense(eid)])) captureMat(pm);
                         for (EntityId subId : scene.subtreeOf(eid)) {
                             if (!scene.isAlive(subId)) continue;
                             const u32 sSlot = scene.toDense(subId);
@@ -2045,12 +2209,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                                 b.carSubtreeTags.emplace_back(scene.guids()[sSlot], *smt);
                                 for (const auto& tg : *smt) captureMat(tg.materialId);
                             }
-                            if (meshes) {
-                                const u32 sm = scene.meshIndices()[sSlot];
-                                if (sm < meshes->size()) {
-                                    for (u32 pm : (*meshes)[sm].materialPalette) captureMat(pm);
-                                }
-                            }
+                            for (u32 pm : scene.meshMaterialPalette(scene.meshIndices()[sSlot])) captureMat(pm);
                         }
                     }
                 }
@@ -2072,10 +2231,25 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                             if (sm < meshes->size()) b.meshCreases.push_back({scene.guids()[subSlot], sm, (*meshes)[sm].creaseAngleDeg});
                         }
                     }
+                } else {
+                    const u32 slot = scene.toDense(eid);
+                    const u32 mIdx = scene.meshIndices()[slot];
+                    HostMeshMeta meta{};
+                    if (scene.resolveMeshMeta(mIdx, meta)) {
+                        b.meshCreases.push_back({scene.guids()[slot], mIdx, meta.creaseAngleDeg});
+                    }
+                    if (scene.kinds()[slot] == EntityKind::StockAsset) {
+                        for (EntityId subId : scene.subtreeOf(eid)) {
+                            if (!scene.isAlive(subId)) continue;
+                            const u32 subSlot = scene.toDense(subId);
+                            const u32 sm = scene.meshIndices()[subSlot];
+                            if (scene.resolveMeshMeta(sm, meta)) b.meshCreases.push_back({scene.guids()[subSlot], sm, meta.creaseAngleDeg});
+                        }
+                    }
                 }
                 return b;
             };
-            auto restoreParams = [meshes](SceneStore& self, EntityId eid, const ParamStateBag& b) {
+            auto restoreParams = [meshes, state](SceneStore& self, EntityId eid, const ParamStateBag& b) {
                 if (b.plant) {
                     self.setPlantParams(eid, *b.plant, false);
                     if (b.plantMaterialTags) self.setMaterialTags(eid, *b.plantMaterialTags);
@@ -2130,6 +2304,27 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                                 (*meshes)[mc.meshIndex].creaseAngleDeg = mc.creaseAngleDeg;
                                 self.markCadDirty();
                             } else (*meshes)[mc.meshIndex].setPolygonCreaseAngle(mc.creaseAngleDeg);
+                        }
+                    }
+                } else {
+                    for (const auto& mc : b.meshCreases) {
+                        HostMeshMeta meta{};
+                        if (!self.resolveMeshMeta(mc.meshIndex, meta)) continue;
+                        const EntityId ownerEid = self.findByGuid(mc.ownerGuid);
+                        if (ownerEid.isValid() && self.isAlive(ownerEid)) {
+                            if (self.meshIndices()[self.toDense(ownerEid)] != mc.meshIndex) {
+                                self.setMeshIndex(ownerEid, mc.meshIndex, meta.sphere);
+                            }
+                        }
+                        if (meta.creaseAngleDeg != mc.creaseAngleDeg) {
+                            meta.creaseAngleDeg = mc.creaseAngleDeg;
+                            self.setHostMeshMeta(mc.meshIndex, meta);
+                            if (state && state->effects) {
+                                state->effects->emitPostEffect(HostEffectKind::MeshSetCreaseAngle, reply::record({
+                                    {"id", mc.ownerGuid.toHex()}, {"meshIndex", mc.meshIndex},
+                                    {"creaseAngleDeg", mc.creaseAngleDeg}
+                                }));
+                            }
                         }
                     }
                 }
@@ -2298,7 +2493,21 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const bool cadDirty = paramsChanged || instanceSource.has_value() ||
                                   (afterPar != beforePar && scene.hasCadGenerators()) ||
                                   (scene.cadGeneratorRevision() != cadRevBefore);
-            if (cadDirty && meshes) scene.publishCad(*meshes);
+            if (cadDirty) {
+                if (meshes) scene.publishCad(*meshes);
+                else if (state->effects) {
+                    state->effects->emitPostEffect(HostEffectKind::CadPublish, reply::record({
+                        {"owners", reply::list(std::array<std::string, 1>{g.toHex()})},
+                        {"forceFullLod", false}
+                    }));
+                }
+            }
+            if (!meshes && state->effects && instanceSource && !instanceSource->externalFile.empty()) {
+                state->effects->emitPostEffect(HostEffectKind::RefreshLinkedParts, reply::record({
+                    {"ids", reply::list(std::array<std::string, 1>{g.toHex()})},
+                    {"file", instanceSource->externalFile}
+                }));
+            }
 
             if (captureAssets && paramsChanged) {
                 for (size_t mi = matsBeforeParams; mi < scene.materials().size(); ++mi) {
@@ -2351,6 +2560,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         {"scene.select", std::string(commandSpec("scene.select")->description),
          {{"ids", ArgType::EntityList, true}, {"mode", ArgType::String, false}, {"components", ArgType::Any, false}}},
         [&scene, meshes, state, resolveEditableSpline](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::MeshTransformComponents, "sceneSelect", args);
+            }
             const auto& list = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             std::string mode = "object";
             if (const auto* m = CommandBus::getArg<std::string>(args, "mode")) mode = *m;
@@ -2394,7 +2606,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (reqSt != comp_sel::Status::Ok) {
                     return {false, std::string(comp_sel::statusMessage(reqSt))};
                 }
-                if (singleKind == comp_sel::TargetKind::Mesh && (!meshes || meshIdx >= meshes->size())) {
+                HostMeshMeta selMeshMeta{};
+                const bool hasSelMesh = (meshes && meshIdx < meshes->size()) ||
+                                        (!meshes && scene.resolveMeshMeta(meshIdx, selMeshMeta));
+                if (singleKind == comp_sel::TargetKind::Mesh && !hasSelMesh) {
                     return {false, "Object has no mesh"};
                 }
                 if (!components.arrayVal.empty()) {
@@ -2433,9 +2648,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                             }
                         }
                     } else {
-                        const auto& cm = (*meshes)[meshIdx];
-                        const u32 nVerts = mesh_edit::LogicalMeshTopology::build(cm).logicalVertexCount();
-                        const u32 nTris  = static_cast<u32>(cm.indices.size() / 3u);
+                        const u32 nVerts = meshes
+                            ? mesh_edit::LogicalMeshTopology::build((*meshes)[meshIdx]).logicalVertexCount()
+                            : selMeshMeta.vertexCount;
+                        const u32 nTris  = meshes
+                            ? static_cast<u32>((*meshes)[meshIdx].indices.size() / 3u)
+                            : selMeshMeta.triCount;
                         std::vector<i64> ints;
                         if (!integerList(components, ints) || ints.empty()) {
                             return {false, "Invalid mesh component index"};
@@ -2483,7 +2701,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
     bus.registerCommand(
         {"scene.inspect", std::string(commandSpec("scene.inspect")->description), {}},
-        [&scene, meshes, state](const CommandArgs&) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::MeshReadback, "sceneInspect", args);
+            }
             u64 totalVerts = 0, totalTris = 0, totalMeshes = 0;
             const auto& mats = scene.materials();
             const std::string liveMode = getLiveSelectionMode(state);
@@ -2541,12 +2762,17 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     field(light, "intensity", lp->intensity);
                 }
                 const auto mi = scene.meshIndices()[i];
-                if (!meshes || mi >= meshes->size() || (*meshes)[mi].indices.size() < 3u) continue;
                 const auto* br = scene.kinds()[i] == EntityKind::Boolean ? scene.booleanEvalReport(eid) : nullptr;
                 if (br && br->evaluated && br->empty) continue;
-                totalVerts += (*meshes)[mi].positions.size();
-                totalTris += (*meshes)[mi].indices.size() / 3u;
-                ++totalMeshes;
+                if (meshes && mi < meshes->size() && (*meshes)[mi].indices.size() >= 3u) {
+                    totalVerts += (*meshes)[mi].positions.size();
+                    totalTris += (*meshes)[mi].indices.size() / 3u;
+                    ++totalMeshes;
+                } else if (HostMeshMeta meta{}; !meshes && scene.resolveMeshMeta(mi, meta) && meta.triCount > 0u) {
+                    totalVerts += meta.vertexCount;
+                    totalTris += meta.triCount;
+                    ++totalMeshes;
+                }
             }
             for (const auto& fill : studioFillLights(static_cast<u32>(sources.arrayVal.size())))
                 appendLobe(fill.direction, fill.color, fill.sharpness, fill.energy);
@@ -2600,20 +2826,32 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (meshes && mi < meshes->size()) {
                     field(row, "vertices", (*meshes)[mi].positions.size());
                     field(row, "triangles", (*meshes)[mi].indices.size() / 3u);
+                } else if (HostMeshMeta meta{}; !meshes && scene.resolveMeshMeta(mi, meta)) {
+                    field(row, "vertices", meta.vertexCount);
+                    field(row, "triangles", meta.triCount);
                 }
             });
             return result;
         });
 
     const auto localize = [&scene, meshes, state](std::span<const EntityId> ids) -> CommandResult {
-        if (!meshes) return {false, "Mesh store unavailable"};
+        if (!meshes) {
+            if (state->effects) {
+                auto idArr = reply::array(ids.size());
+                for (EntityId eid : ids) if (scene.isAlive(eid)) reply::item(idArr, scene.guids()[scene.toDense(eid)].toHex());
+                return suspendForHostEffect(*state, HostEffectKind::SceneFileIo, reply::record({
+                    {"op", "localizeInstances"}, {"ids", std::move(idArr)}
+                }));
+            }
+            return {false, "Mesh store unavailable"};
+        }
         if (!state->fileRuntime) return {false, "File runtime unavailable"};
         std::string error;
         if (!state->fileRuntime->makeInstancesEditable(scene, *meshes, ids, error))
             return {false, std::move(error)};
         return {true, "Localized Instances", ids.front()};
     };
-    auto runConvertOne = [&scene, meshes, localize](EntityId id) -> CommandResult {
+    auto runConvertOne = [&scene, meshes, state, localize](EntityId id) -> CommandResult {
         using namespace convert;
         if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive", {}, "NOT_FOUND"};
         if (meshes && !scene.ensureFullPatchMeshes(*meshes)) return {false, "Cannot resolve full patch detail"};
@@ -2662,6 +2900,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         }
 
         if (cPlan.action == ConvertAction::QuadPatchToPatch) {
+            if (!meshes && state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::MeshReadback, reply::record({
+                    {"op", "convertQuadPatchToPatch"}, {"id", scene.guids()[slot].toHex()},
+                    {"meshIndex", scene.meshIndices()[slot]}
+                }));
+            }
             if (const QuadPatchTag* qt = scene.quadPatchTag(id); qt != nullptr && meshes) {
                 const u32 mIdx = scene.meshIndices()[slot];
                 if (mIdx < meshes->size()) {
@@ -2688,7 +2932,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         }
 
         if (cPlan.action == ConvertAction::MeshToPatch) {
-            if (!meshes) return {false, "Mesh store unavailable"};
+            if (!meshes) {
+                if (state->effects) {
+                    return suspendForHostEffect(*state, HostEffectKind::MeshReadback, reply::record({
+                        {"op", "meshToSplinePatch"}, {"id", scene.guids()[slot].toHex()},
+                        {"meshIndex", scene.meshIndices()[slot]}
+                    }));
+                }
+                return {false, "Mesh store unavailable"};
+            }
             const u32 mIdx = scene.meshIndices()[slot];
             if (mIdx >= meshes->size()) return {false, "Object cannot be converted", {}, "UNSUPPORTED"};
             SplineCageData cage{};
@@ -2708,6 +2960,17 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             return localize({&id, 1});
         }
 
+        if (!meshes && state->effects) {
+            const EntityKind ck = scene.kinds()[slot];
+            if (ck == EntityKind::Boolean || ck == EntityKind::Unite || ck == EntityKind::Plant ||
+                ck == EntityKind::Cloner || ck == EntityKind::Symmetry || ck == EntityKind::Instance ||
+                ck == EntityKind::StockAsset || ck == EntityKind::SplinePatch ||
+                ck == EntityKind::Extrude || ck == EntityKind::Lathe || ck == EntityKind::Sweep) {
+                return suspendForHostEffect(*state, HostEffectKind::MeshEditKernel, reply::record({
+                    {"op", "convert"}, {"id", scene.guids()[slot].toHex()}
+                }));
+            }
+        }
         const auto baked = scene.bakeGeneratorToEntities(id, true);
         if (baked.empty()) return {false, "Selected entity is not an active generator"};
         CommandResult r{true, "Baked " + std::to_string(baked.size()) + " entity(s)", baked.front()};
@@ -2716,6 +2979,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         if (meshes && scene.hasCadGenerators()) {
             scene.publishCad(*meshes);
             scene.evaluateHierarchy(jobs);
+        } else if (!meshes && state->effects) {
+            auto ownersArr = reply::array(baked.size());
+            for (EntityId eid : baked) if (scene.isAlive(eid)) reply::item(ownersArr, scene.guids()[scene.toDense(eid)].toHex());
+            state->effects->emitPostEffect(HostEffectKind::CadPublish, reply::record({
+                {"owners", std::move(ownersArr)}, {"forceFullLod", false}
+            }));
         }
         r.affectedEntity = (r.affectedEntity.isValid() && scene.isAlive(r.affectedEntity)) ? r.affectedEntity
                          : (scene.isAlive(id) ? id : EntityId::invalid());
@@ -2917,7 +3186,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.connect", "Connect specified meshes/splines/groups into one object or bake generator (1 Undo)",
          {{"ids", ArgType::EntityList, true}}},
-        [&scene, meshes, localize, runConvertOne, mergeSplineCagesInFrame, connectMeshList](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, localize, runConvertOne, mergeSplineCagesInFrame, connectMeshList](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::MeshEditKernel, "sceneConnect", args);
+            }
             using namespace convert;
             const auto& list = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             if (list.empty()) return {false, "No entities provided to connect", {}, "INVALID_ARGUMENT"};
@@ -2955,8 +3227,24 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 instIds.reserve(plan.roots.size());
                 for (u32 r : plan.roots) instIds.push_back(scene.entityIds()[r]);
                 auto result = localize(instIds);
-                if (result.ok) result.projection = ResultType::PromotedObjects;
+                if (result.ok && (meshes || !state->effects)) result.projection = ResultType::PromotedObjects;
                 return result;
+            }
+            if (!meshes && state->effects) {
+                bool needsHostConnect = false;
+                for (const auto& s : plan.steps) {
+                    if (s.kind != ConnectStepKind::MergeSplines && s.kind != ConnectStepKind::MergePatches) {
+                        needsHostConnect = true;
+                        break;
+                    }
+                }
+                if (needsHostConnect) {
+                    auto idArr = reply::array(list.size());
+                    for (EntityId eid : list) reply::item(idArr, scene.guids()[scene.toDense(eid)].toHex());
+                    return suspendForHostEffect(*state, HostEffectKind::MeshEditKernel, reply::record({
+                        {"op", "connect"}, {"ids", std::move(idArr)}
+                    }));
+                }
             }
 
             // Resolve every step's slots to stable EntityIds and preserve root request order!
@@ -3320,14 +3608,20 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.convert", "Convert generator/parametric object or external FileInstance to editable entities (Make Editable)",
          {{"id", ArgType::EntityId, true}}},
-        [runConvertOne](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, runConvertOne](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::MeshEditKernel, "sceneConvert", args);
+            }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             return runConvertOne(id);
         });
 
     bus.registerCommand(
         {"scene.new", "Clear scene to an empty document", {}},
-        [&scene, meshes, state](const CommandArgs&) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::SceneFileIo, "sceneNew", args);
+            }
             if (state->viewport.onNewScene) {
                 auto res = state->viewport.onNewScene();
                 if (res.ok) state->clearExportHandles();
@@ -3357,6 +3651,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             state->selectedComponents.clear();
             state->meshStorageHints.clear();
             if (state->fileRuntime) state->fileRuntime->noteRootDocumentEvent({}, "reset", scene);
+            if (!meshes && state->effects) {
+                ++state->viewRevision;
+                state->effects->emitPostEffect(HostEffectKind::ViewApply, reply::record({
+                    {"reset", true}, {"index", 0u}, {"single", true}
+                }));
+                state->effects->emitPostEffect(HostEffectKind::ViewportSyncSelection, reply::record({
+                    {"mode", "object"}, {"components", reply::array()}
+                }));
+            }
             return {true, "Created new empty scene"};
         });
 
@@ -3418,9 +3721,30 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 return res;
             }
 
+            if (!meshes) {
+                if (auto* fx = state->effects) {
+                    const u32 slot = fx->nextRequestSlot();
+                    if (const auto* rep = fx->replyFor(slot)) {
+                        if (!rep->ok) {
+                            return {false, rep->errorMessage.empty() ? "Failed to open scene" : rep->errorMessage,
+                                    EntityId::invalid(), staticErrorCode(rep->errorCode)};
+                        }
+                        state->clearExportHandles();
+                        return CommandResult::data(rep->data);
+                    }
+                    auto req = reply::object(4);
+                    reply::field(req, "op", "open");
+                    if (hasPath) reply::field(req, "path", *pa);
+                    if (hasUrl)  reply::field(req, "url", *ua);
+                    if (hasB64)  reply::field(req, "base64", *b64);
+                    if (nm)      reply::field(req, "name", *nm);
+                    fx->queueRequest(slot, HostEffectKind::SceneFileIo, std::move(req));
+                    return CommandResult::suspendForHostEffects();
+                }
+                return {false, "Host file runtime unavailable without mesh storage", {}, "UNAVAILABLE"};
+            }
             JobSystem jobs(2);
-            auto& mv = meshes ? *meshes : *(new std::vector<CanonicalMesh>());
-            std::unique_ptr<std::vector<CanonicalMesh>> ownedGuard(meshes ? nullptr : &mv);
+            auto& mv = *meshes;
 
             auto resetOpenedDocument = [&](std::string_view boundPathUtf8, const char* eventKind) {
                 if (meshes) scene.setSurfaceClonerMeshes(*meshes);
@@ -3505,9 +3829,23 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (state->viewport.onLoadSceneFile) {
                 return state->viewport.onLoadSceneFile(fp, true, {}, p);
             }
+            if (!meshes) {
+                if (auto* fx = state->effects) {
+                    const u32 slot = fx->nextRequestSlot();
+                    if (const auto* rep = fx->replyFor(slot)) {
+                        if (!rep->ok) {
+                            return {false, rep->errorMessage.empty() ? "Merge failed" : rep->errorMessage,
+                                    EntityId::invalid(), staticErrorCode(rep->errorCode)};
+                        }
+                        return CommandResult::data(rep->data);
+                    }
+                    fx->queueRequest(slot, HostEffectKind::SceneFileIo, reply::record({{"op", "merge"}, {"url", p}}));
+                    return CommandResult::suspendForHostEffects();
+                }
+                return {false, "File runtime unavailable", {}, "UNAVAILABLE"};
+            }
             if (!state->fileRuntime) return {false, "File runtime unavailable"};
-            auto& mv = meshes ? *meshes : *(new std::vector<CanonicalMesh>());
-            std::unique_ptr<std::vector<CanonicalMesh>> ownedGuard(meshes ? nullptr : &mv);
+            auto& mv = *meshes;
             const std::string ext = toLowerCopy(pathToUtf8(fp.extension()));
             bool ok = false;
             std::string err;
@@ -3582,10 +3920,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.save", "Save scene to current file path (or provided path). Set strictMaterials:true to reject unresolved material surfaces/masks before saving.",
          {{"path", ArgType::String, false}, {"strictMaterials", ArgType::Bool, false}}},
-        [state, doSaveHash, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, doSaveHash, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
             std::vector<MaterialDiagnosticWarning> warns;
             if (!checkStrictMaterialsBeforeSave(args, warns)) {
                 return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
+            }
+            if (!meshes && state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::SceneFileIo, reply::record({
+                    {"op", "save"}, {"args", commandArgsToFrameValue(scene, args)}
+                }));
             }
             const auto* explicitPath = CommandBus::getArg<std::string>(args, "path");
             const std::string p = (explicitPath && !explicitPath->empty())
@@ -3606,10 +3949,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
          {{"path", ArgType::String, false}, {"name", ArgType::String, false}, {"ids", ArgType::EntityList, false},
           {"includeData", ArgType::Bool, false}, {"download", ArgType::Bool, false}, {"createOnly", ArgType::Bool, false},
           {"strictMaterials", ArgType::Bool, false}}},
-        [&bus, doSaveHash, exportHashBytesForIds, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
+        [&bus, &scene, meshes, state, doSaveHash, exportHashBytesForIds, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
             std::vector<MaterialDiagnosticWarning> warns;
             if (!checkStrictMaterialsBeforeSave(args, warns)) {
                 return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
+            }
+            if (!meshes && state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::SceneFileIo, reply::record({
+                    {"op", "saveAs"}, {"args", commandArgsToFrameValue(scene, args)}
+                }));
             }
             const bool createOnly = CommandBus::getArg<bool>(args, "createOnly") && *CommandBus::getArg<bool>(args, "createOnly");
             const auto* idsArg = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
@@ -3653,6 +4001,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
             if (pst != io::policy::FileError::Ok) {
                 return {false, policyErr};
+            }
+            if (!meshes && state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::SceneFileIo, reply::record({
+                    {"op", "export"}, {"format", fmt}, {"args", commandArgsToFrameValue(scene, args)}
+                }));
             }
             if (bus.beforeSave) bus.beforeSave(fmt);
             // Resolve uncached FileInstances before export.
@@ -3730,10 +4083,17 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.export.read", "Read a base64 chunk from an active export handle",
          {{"id", ArgType::String, true}, {"offset", ArgType::Int, false}, {"length", ArgType::Int, false}}},
-        [state](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             const std::string& idS = *CommandBus::getArg<std::string>(args, "id");
             auto it = state->exportHandles.find(idS);
-            if (it == state->exportHandles.end()) return {false, "Export handle not found"};
+            if (it == state->exportHandles.end()) {
+                if (!meshes && state->effects) {
+                    return suspendForHostEffect(*state, HostEffectKind::SceneFileIo, reply::record({
+                        {"op", "exportRead"}, {"args", commandArgsToFrameValue(scene, args)}
+                    }));
+                }
+                return {false, "Export handle not found"};
+            }
             const auto& buf = it->second;
             const auto* offset = CommandBus::getArg<i64>(args, "offset");
             const auto* length = CommandBus::getArg<i64>(args, "length");
@@ -3754,15 +4114,23 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.export.release", "Release an in-memory export handle",
          {{"id", ArgType::String, true}}},
-        [state](const CommandArgs& args) -> CommandResult {
+        [meshes, state](const CommandArgs& args) -> CommandResult {
             const std::string& idS = *CommandBus::getArg<std::string>(args, "id");
+            if (state->exportHandles.find(idS) == state->exportHandles.end() && !meshes && state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::SceneFileIo, reply::record({
+                    {"op", "exportRelease"}, {"id", idS}
+                }));
+            }
             const bool existed = state->releaseExportHandle(idS);
             return CommandResult::fields({{"released", existed}});
         });
 
     bus.registerCommand(
         {"scene.file", "Inspect active scene file path and watcher state", {}},
-        [&scene, state](const CommandArgs&) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs&) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::SceneFileIo, reply::record({{"op", "file"}}));
+            }
             if (!state->fileRuntime) return {false, "File runtime unavailable"};
             return CommandResult::data(state->fileRuntime->projectChanges(scene, 0, SIZE_MAX, std::nullopt));
         });
@@ -3770,12 +4138,17 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.file.changes", "Report detected external file changes for root document and FileInstances",
          {{"offset", ArgType::Int, false}, {"limit", ArgType::Int, false}, {"cursor", ArgType::Int, false}}},
-        [&scene, state](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             const auto* offset = CommandBus::getArg<i64>(args, "offset");
             const auto* limit = CommandBus::getArg<i64>(args, "limit");
             const auto* cursor = CommandBus::getArg<i64>(args, "cursor");
             if ((offset && *offset < 0) || (limit && *limit < 1) || (cursor && *cursor < 0))
                 return {false, "Invalid file change range"};
+            if (!meshes && state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::SceneFileIo, reply::record({
+                    {"op", "fileChanges"}, {"args", commandArgsToFrameValue(scene, args)}
+                }));
+            }
             if (!state->fileRuntime) return {false, "File runtime unavailable"};
             return CommandResult::data(state->fileRuntime->projectChanges(scene,
                 offset ? static_cast<size_t>(*offset) : 0, limit ? static_cast<size_t>(*limit) : SIZE_MAX,
@@ -3789,6 +4162,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const auto after = *CommandBus::getArg<i64>(args, "after");
             const auto* timeout = CommandBus::getArg<i64>(args, "timeoutMs");
             if (after < 0 || (timeout && *timeout < 0)) return {false, "Invalid after or timeoutMs"};
+            if (!meshes && state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::SceneFileIo, reply::record({
+                    {"op", "fileWait"}, {"after", after}, {"timeoutMs", timeout ? *timeout : 30000}
+                }));
+            }
             if (!state->fileRuntime) return {false, "File runtime unavailable"};
             auto res = state->fileRuntime->waitForProjectChange(scene,
                 static_cast<u64>(after), timeout ? static_cast<u64>(*timeout) : 30000);
@@ -3800,7 +4178,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.file.reload", "Reload current root file from disk",
          {{"baseVersion", ArgType::String, true}, {"version", ArgType::String, true}}},
-        [&bus, &scene, state](const CommandArgs& args) -> CommandResult {
+        [&bus, &scene, meshes, state](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::SceneFileIo, reply::record({
+                    {"op", "fileReload"}, {"args", commandArgsToFrameValue(scene, args)}
+                }));
+            }
             if (!state->fileRuntime) return {false, "File runtime unavailable"};
             const std::string rp = state->fileRuntime->rootScenePathUtf8();
             const std::string& reqBase = *CommandBus::getArg<std::string>(args, "baseVersion");
@@ -3820,11 +4203,16 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.file.request", "Queue a file action request (open|save|saveAs|export)",
          {{"action", ArgType::String, true}, {"name", ArgType::String, false}}},
-        [state](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             const std::string& act = *CommandBus::getArg<std::string>(args, "action");
             std::string reqErr;
             if (io::policy::validateFileRequest(act, &reqErr) != io::policy::FileError::Ok) {
                 return {false, reqErr + ": " + act};
+            }
+            if (!meshes && state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::SceneFileIo, reply::record({
+                    {"op", "fileRequest"}, {"args", commandArgsToFrameValue(scene, args)}
+                }));
             }
             state->requestedFilePath = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : act;
             state->pendingFileReq    = true;
@@ -3833,7 +4221,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
     bus.registerCommand(
         {"scene.file.cancel", "Cancel any pending file request", {}},
-        [state](const CommandArgs&) -> CommandResult {
+        [meshes, state](const CommandArgs&) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::SceneFileIo, reply::record({{"op", "fileCancel"}}));
+            }
             state->pendingFileReq = false;
             state->requestedFilePath.clear();
             return {true, "Cancelled file request"};
@@ -3843,7 +4234,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         {"scene.file.sync", "Synchronize current document with disk",
          {{"verify", ArgType::Bool, false}}},
         [&bus, &scene, meshes, state](const CommandArgs& args) -> CommandResult {
-            if (!state->fileRuntime) return {false, "File runtime unavailable"};
+            if (!meshes && state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::SceneFileIo, reply::record({
+                    {"op", "fileSync"}, {"args", commandArgsToFrameValue(scene, args)}
+                }));
+            }
             auto& files = *state->fileRuntime;
             const std::string rp = files.rootScenePathUtf8();
             files.pollProjectChanges(scene);
@@ -3873,7 +4268,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.host.connect", "Connect to a local Frame host or collaboration session",
          {{"url", ArgType::String, true}, {"token", ArgType::String, true}}},
-        [state](const CommandArgs& args) -> CommandResult {
+        [&scene, state](const CommandArgs& args) -> CommandResult {
+            if (state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::SceneFileIo,
+                    reply::record({{"op", "hostConnect"}, {"args", commandArgsToFrameValue(scene, args)}}));
+            }
             state->hostConnected   = true;
             state->hostEndpoint    = *CommandBus::getArg<std::string>(args, "url");
             state->collabSessionId = *CommandBus::getArg<std::string>(args, "token");
@@ -3884,6 +4283,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.host.disconnect", "Disconnect from local Frame host / collaboration session", {}},
         [state](const CommandArgs&) -> CommandResult {
+            if (state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::SceneFileIo,
+                    reply::record({{"op", "hostDisconnect"}}));
+            }
             state->hostConnected = false;
             return CommandResult::fields({{"connected", false}});
         });
@@ -3891,6 +4294,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.share", "Encode current scene to a #scene=v1. gzip+base64url share link", {}},
         [&bus, &scene, meshes, state](const CommandArgs&) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::SceneFileIo, reply::record({{"op", "share"}}));
+            }
             if (bus.beforeSave) bus.beforeSave("hash");
             const auto ms = meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
             std::string url;

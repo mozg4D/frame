@@ -2242,4 +2242,65 @@ bool SceneStore::stepSplinePhysics(f64 dtSec,
     return true;
 }
 
+bool SceneStore::stepSplinePhysicsCagesOnly(f64 dtSec,
+                                            std::vector<Guid128>& outDirtyOwners,
+                                            EntityId onlyEntity,
+                                            PhysicsProgress* progress) {
+    outDirtyOwners.clear();
+    if (physicsTags_.empty()) return false;
+    std::vector<BoundPhysicsSphere> spheres;
+    bool anyMoved = false;
+    for (auto& [rawId, pt] : physicsTags_) {
+        if (!pt.enabled) continue;
+        const EntityId id{rawId};
+        if (onlyEntity.isValid() && id != onlyEntity) continue;
+        if (!isAlive(id)) continue;
+        const EntityId splineOwner = resolveSplineSource(id);
+        if (!splineOwner.isValid()) continue;
+        if (auto* sd = splineDataMut(splineOwner)) {
+            const u32 slot = handles_.toDense(splineOwner);
+            const Mat4d invOwnerW = Mat4d::inverseAffine(worldTransforms_[slot].metres());
+            spheres.clear();
+            pt.meshColliders.clear();
+            for (const Guid128& cg : pt.colliderEntityGuids) {
+                const EntityId cid = findByGuid(cg);
+                if (!cid.isValid() || !isAlive(cid) || cid == id || cid == splineOwner) continue;
+                const u32 cSlot = handles_.toDense(cid);
+                const auto& ls = localSpheres_[cSlot];
+                const Mat4d colliderW = placedEntityWorld(cid, worldTransforms_[cSlot].metres());
+                const Vec3d cw = colliderW.transformPoint({ls.x, ls.y, ls.z});
+                const Vec3d scl = colliderW.columnLengths();
+                const f64 maxS = std::max({scl.x, scl.y, scl.z, 1e-4});
+                const Vec3d ownerScl = worldTransforms_[slot].metres().columnLengths();
+                const f64 minOwnS = std::max(std::min({ownerScl.x, ownerScl.y, ownerScl.z}), 1e-4);
+                spheres.push_back({invOwnerW.transformPoint(cw),
+                                   std::max(static_cast<f64>(ls.r) * maxS / minOwnS, 0.05)});
+            }
+            std::vector<Vec3d> morphTargets;
+            const std::vector<Vec3d>* targetsPtr = nullptr;
+            const EntityId mOwner = resolveMorphOwner(id).isValid() ? resolveMorphOwner(id) : resolveMorphOwner(splineOwner);
+            if (mOwner.isValid()) {
+                if (const MorphTag* mt = morphTag(mOwner); mt && mt->enabled && mt->isSplineDomain && mt->mode == MorphMode::Solve && !mt->poses.empty()) {
+                    SplineCageData morphedCage = sd->cage;
+                    if (mt->evaluateSpline(morphedCage) && morphedCage.vertices.size() == sd->cage.vertices.size()) {
+                        morphTargets.resize(morphedCage.vertices.size());
+                        for (size_t vi = 0; vi < morphedCage.vertices.size(); ++vi) morphTargets[vi] = morphedCage.vertices[vi].pos;
+                        targetsPtr = &morphTargets;
+                    }
+                }
+            }
+            const bool ok = pt.step(sd->cage, dtSec, targetsPtr, spheres, progress);
+            pt.meshColliders.clear();
+            if (!ok && progress) return false;
+            if (ok) {
+                anyMoved = true;
+                outDirtyOwners.push_back(guids_[slot]);
+            }
+        }
+    }
+    if (!anyMoved) return false;
+    ++cadGeneratorRevision_;
+    return true;
+}
+
 } // namespace frame

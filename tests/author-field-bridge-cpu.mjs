@@ -62,20 +62,14 @@ test('B2-05 UTF-16 names and write preflight preserve order on shared scratch', 
 
 test('B2-06 author wire operations honor byte ranges in local and cross-realm views', () => {
   const previous = {version: 1, revision: 0, records: []};
-  const request = {
-    previous, allocated: [], records: [],
-    currentEpoch: 'epoch', expectedEpoch: 'epoch', expectedRevision: 0
-  };
   const remap = {input: previous, ownerMap: [], rootMap: [], hasRootMap: false};
   for (const [value, invoke] of [
     [previous, bytes => frameWasm.authorValidate(3, bytes)],
-    [remap, bytes => FrameValue.decode(frameWasm.authorTransform(0, bytes))],
-    [request, bytes => FrameValue.decode(frameWasm.authorPlanReplace(bytes))]
+    [remap, bytes => FrameValue.decode(frameWasm.authorTransform(0, bytes))]
   ]) {
     const wire = FrameValue.encode(value), expected = invoke(wire);
     if (value === previous) assert.equal(expected, '');
     if (value === remap) assert.deepEqual(expected.value, previous);
-    if (value === request) assert.equal(expected.status, 0);
     const padded = new Uint8Array(wire.length + 7).fill(255);
     padded.set(wire, 3);
     const foreign = runInNewContext('new Uint8Array(input).subarray(3, -4)', {input: padded});

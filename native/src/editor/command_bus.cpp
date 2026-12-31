@@ -1,5 +1,6 @@
 #include "editor/command_bus.hpp"
 #include "editor/frame_ai_bridge.hpp"
+#include "editor/frame_ai_internal.hpp"
 #include "editor/physics_edit.hpp"
 #include "io/hash_codec.hpp"
 #include "frame_core_id.hpp"
@@ -9,6 +10,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <sstream>
 
@@ -201,6 +203,10 @@ CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& arg
         res = it->second.handler(normalized ? *normalized : args);
     }
 
+    if (!res.ok && res.code && std::strcmp(res.code, "__HOST_EFFECTS__") == 0) {
+        return res;
+    }
+
     if (spec && spec->result != ResultType::Handler && !res.ok && !res.code) res.code = "INVALID_ARGUMENT";
     if (log_.size() >= kMaxLogEntries) {
         log_.erase(log_.begin());
@@ -262,7 +268,8 @@ void registerCoreSceneCommands(CommandBus& bus,
                                SceneClipboard* clipboard,
                                std::vector<CanonicalMesh>* meshes,
                                PluginHost* plugins,
-                               HostViewportAccessor viewport) {
+                               HostViewportAccessor viewport,
+                               std::shared_ptr<ai_detail::FrameAiSessionState> sharedState) {
     auto readDouble = [](const CommandArgs& args, const std::string& key, f64 def) -> f64 {
         auto it = args.find(key);
         if (it == args.end()) return def;
@@ -274,7 +281,10 @@ void registerCoreSceneCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.group", std::string(commandSpec("scene.group")->description),
          {{"ids", ArgType::EntityList, true}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, sharedState](const CommandArgs& args) -> CommandResult {
+            if (!meshes && sharedState && sharedState->effects) {
+                return ai_detail::suspendHostCommand(*sharedState, scene, ai_detail::HostEffectKind::MeshEditKernel, "sceneGroup", args);
+            }
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             const EntityId gid = scene.group(ids, defaultGroupName, true);
             if (!gid.isValid()) return {false, "Choose objects"};
@@ -284,7 +294,10 @@ void registerCoreSceneCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.ungroup", std::string(commandSpec("scene.ungroup")->description),
          {{"ids", ArgType::EntityList, false}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, sharedState](const CommandArgs& args) -> CommandResult {
+            if (!meshes && sharedState && sharedState->effects) {
+                return ai_detail::suspendHostCommand(*sharedState, scene, ai_detail::HostEffectKind::MeshEditKernel, "sceneUngroup", args);
+            }
             const auto* ids = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             const u32 cnt = ids ? scene.ungroup(*ids) : scene.ungroupSelected();
             if (cnt == 0) return {false, "Choose Group objects"};
@@ -294,7 +307,10 @@ void registerCoreSceneCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.duplicate", std::string(commandSpec("scene.duplicate")->description),
          {{"ids", ArgType::EntityList, true}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, sharedState](const CommandArgs& args) -> CommandResult {
+            if (!meshes && sharedState && sharedState->effects) {
+                return ai_detail::suspendHostCommand(*sharedState, scene, ai_detail::HostEffectKind::MeshCreateUpload, "sceneDuplicate", args);
+            }
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             if (ids.empty()) return {false, "No entities provided to duplicate"};
             for (EntityId id : ids) if (!scene.isAlive(id)) return {false, "Entity not alive"};
@@ -307,12 +323,27 @@ void registerCoreSceneCommands(CommandBus& bus,
 
     bus.registerCommand(
         {"edit.copy", "Copy selected root hierarchies into scene clipboard", {}},
-        [&scene, clipboard](const CommandArgs&) -> CommandResult {
+        [&scene, clipboard, meshes, sharedState](const CommandArgs& args) -> CommandResult {
+            if (!meshes && sharedState && sharedState->effects) {
+                return ai_detail::suspendHostCommand(*sharedState, scene, ai_detail::HostEffectKind::SceneFileIo, "clipboardCopy", args);
+            }
             if (!clipboard) return {false, "Clipboard unavailable"};
             if (scene.selectedRoots().empty()) {
                 return CommandResult::fields({{"objects", static_cast<i64>(0)}, {"roots", static_cast<i64>(0)}});
             }
             if (!clipboard->copySelected(scene)) return {false, "Copy failed"};
+            if (!meshes && sharedState && sharedState->effects && !clipboard->frozenHostMeshes().empty()) {
+                auto leases = reply::array(clipboard->frozenHostMeshes().size());
+                for (const auto& [k, fm] : clipboard->frozenHostMeshes()) {
+                    reply::item(leases, reply::record({
+                        {"key", k}, {"meshIndex", fm.srcMeshIndex},
+                        {"hostHandle", static_cast<u64>(fm.meta.hostHandle)}
+                    }));
+                }
+                sharedState->effects->emitPostEffect(ai_detail::HostEffectKind::ClipboardMeshLease, reply::record({
+                    {"op", "copy"}, {"leases", std::move(leases)}
+                }));
+            }
             return CommandResult::fields({
                 {"objects", static_cast<i64>(clipboard->count())},
                 {"roots", static_cast<i64>(clipboard->rootCount())}
@@ -321,20 +352,54 @@ void registerCoreSceneCommands(CommandBus& bus,
 
     bus.registerCommand(
         {"edit.paste", "Paste clipboard hierarchies into scene (one Undo)", {}},
-        [&scene, clipboard](const CommandArgs&) -> CommandResult {
+        [&scene, clipboard, meshes, sharedState](const CommandArgs& args) -> CommandResult {
+            if (!meshes && sharedState && sharedState->effects) {
+                return ai_detail::suspendHostCommand(*sharedState, scene, ai_detail::HostEffectKind::SceneFileIo, "clipboardPaste", args);
+            }
             if (!clipboard) return {false, "Clipboard unavailable"};
-            if (clipboard->empty()) return {true, "Pasted 0 root(s)", EntityId::invalid()};
+            if (clipboard->empty()) {
+                if (!meshes && sharedState && sharedState->effects) {
+                    return ai_detail::suspendForHostEffect(*sharedState, ai_detail::HostEffectKind::SceneFileIo,
+                        reply::record({{"op", "clipboardPaste"}}));
+                }
+                return {true, "Pasted 0 root(s)", EntityId::invalid()};
+            }
+            const u64 cadBefore = scene.cadGeneratorRevision();
             AuthorTransferError error;
             const auto pasted = clipboard->paste(scene, true, &error);
             if (error.code) return {false, std::move(error.message), EntityId::invalid(), error.code};
             if (pasted.empty()) return {false, "Paste produced no nodes"};
+            if (!meshes && sharedState && sharedState->effects) {
+                if (!clipboard->lastPastedHostCopies().empty()) {
+                    auto copies = reply::array(clipboard->lastPastedHostCopies().size());
+                    for (const auto& c : clipboard->lastPastedHostCopies()) {
+                        reply::item(copies, reply::record({
+                            {"srcMeshIndex", c.srcMeshIndex},
+                            {"srcHostHandle", static_cast<u64>(c.srcHostHandle)},
+                            {"dstMeshIndex", c.dstMeshIndex},
+                            {"dstGuid", c.dstGuid.toHex()}
+                        }));
+                    }
+                    sharedState->effects->emitPostEffect(ai_detail::HostEffectKind::ClipboardMeshLease, reply::record({
+                        {"op", "paste"}, {"copies", std::move(copies)}
+                    }));
+                }
+                if (scene.cadGeneratorRevision() != cadBefore) {
+                    sharedState->effects->emitPostEffect(ai_detail::HostEffectKind::CadPublish, reply::record({
+                        {"owners", reply::array()}, {"forceFullLod", false}
+                    }));
+                }
+            }
             return {true, "Pasted " + std::to_string(pasted.size()) + " root(s)", pasted[0]};
         });
 
     bus.registerCommand(
         {"material.rename", "Rename a non-default material (1 Undo)",
          {{"material", ArgType::String, true}, {"name", ArgType::String, true}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, sharedState](const CommandArgs& args) -> CommandResult {
+            if (!meshes && sharedState && sharedState->effects) {
+                return ai_detail::suspendHostCommand(*sharedState, scene, ai_detail::HostEffectKind::ImageDecode, "materialRename", args);
+            }
             const auto& mats = scene.materials();
             std::vector<material::LookupRow> rows;
             rows.reserve(mats.size());
@@ -363,7 +428,10 @@ void registerCoreSceneCommands(CommandBus& bus,
           {"bendStiffness", ArgType::Double, false}, {"followStiffness", ArgType::Double, false},
           {"substeps", ArgType::Int, false}, {"groundY", ArgType::Any, false},
           {"colliders", ArgType::Any, false}, {"remove", ArgType::Bool, false}}},
-        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, sharedState, readDouble](const CommandArgs& args) -> CommandResult {
+            if (!meshes && sharedState && sharedState->effects) {
+                return ai_detail::suspendHostCommand(*sharedState, scene, ai_detail::HostEffectKind::MorphPolygonOp, "physicsConfigure", args);
+            }
             const EntityId target = *CommandBus::getArg<EntityId>(args, "id");
             if (!target.isValid() || !scene.isAlive(target)) return {false, "Entity not alive"};
             const EntityId splineSrc = scene.resolveSplineSource(target);
@@ -530,7 +598,10 @@ void registerCoreSceneCommands(CommandBus& bus,
     bus.registerCommand(
         {"material.create", "Create a new PBR material with optional name and params object",
          {{"name", ArgType::String, false}, {"params", ArgType::Any, false}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, sharedState](const CommandArgs& args) -> CommandResult {
+            if (!meshes && sharedState && sharedState->effects) {
+                return ai_detail::suspendHostCommand(*sharedState, scene, ai_detail::HostEffectKind::ImageDecode, "materialCreate", args);
+            }
             const auto* nameArg = CommandBus::getArg<std::string>(args, "name");
             std::optional<std::string_view> rawName;
             if (nameArg) rawName = *nameArg;
@@ -548,7 +619,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             return CommandResult::fields({{"id", idx}, {"uid", uidHex}, {"material", uidHex}, {"name", scene.materials()[idx].name}});
         });
 
-    registerCanonicalFrameAiCommands(bus, scene, meshes, plugins, std::move(viewport));
+    registerCanonicalFrameAiCommands(bus, scene, meshes, plugins, std::move(viewport), std::move(sharedState));
 }
 
 } // namespace frame::editor

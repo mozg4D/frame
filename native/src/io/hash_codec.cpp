@@ -19,7 +19,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#ifndef __EMSCRIPTEN__
 #include <fstream>
+#endif
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -1037,6 +1039,11 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
 }
 
 bool loadHashFile(const std::filesystem::path& path, HashDocument& outDoc, std::string* outError) {
+#ifdef __EMSCRIPTEN__
+    (void)path; (void)outDoc;
+    if (outError) *outError = "Filesystem HASH I/O unavailable in WASM";
+    return false;
+#else
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) {
         if (outError) *outError = "Cannot open HASH file: " + pathToUtf8(path);
@@ -1062,6 +1069,7 @@ bool loadHashFile(const std::filesystem::path& path, HashDocument& outDoc, std::
         return false;
     }
     return decodeHashBytes({bytes.get(), static_cast<size_t>(n)}, outDoc, outError);
+#endif
 }
 
 constexpr size_t kHashCompressionMin = 128;
@@ -1158,6 +1166,11 @@ bool saveHashFile(const std::filesystem::path& path,
                   std::span<const RawHashRecord> records,
                   bool compress,
                   std::string* outError) {
+#ifdef __EMSCRIPTEN__
+    (void)path; (void)records; (void)compress;
+    if (outError) *outError = "Filesystem HASH I/O unavailable in WASM";
+    return false;
+#else
     std::vector<u8> bytes;
     if (!encodeHashRecords(records, bytes, compress)) {
         if (outError) *outError = "Failed to encode HASH records";
@@ -1170,6 +1183,7 @@ bool saveHashFile(const std::filesystem::path& path,
     }
     f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     return static_cast<bool>(f);
+#endif
 }
 
 // ============================================================================

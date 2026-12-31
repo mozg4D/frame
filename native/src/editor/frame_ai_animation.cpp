@@ -108,7 +108,8 @@ static void patchStats(reply::Value& out, const uv_tools::LoopStats& s) {
 }
 
 static CommandResult patchCommand(SceneStore& scene, EntityId id, const CommandArgs& args, Operation op,
-    uv_tools::UvFaces projection = {}, const std::function<bool(std::span<Vec2d>)>& transform = {}) {
+    uv_tools::UvFaces projection = {}, const std::function<bool(std::span<Vec2d>)>& transform = {},
+    FrameAiSessionState* state = nullptr, bool hasMeshes = true) {
     const auto hash = scene.guids()[scene.toDense(id)].toHex();
     const auto* current = scene.splinePatchParams(id);
     const auto* table = current && current->hasPatchUV ? &current->patchUV : nullptr;
@@ -121,6 +122,12 @@ static CommandResult patchCommand(SceneStore& scene, EntityId id, const CommandA
                 next.hasPatchUV = false;
                 next.patchUV = {};
                 scene.setSplinePatchParams(id, next, true);
+                if (!hasMeshes && state && state->effects) {
+                    state->effects->emitPostEffect(HostEffectKind::CadPublish, reply::record({
+                        {"owners", reply::list(std::array<std::string, 1>{hash})},
+                        {"forceFullLod", false}
+                    }));
+                }
             }
             return CommandResult::fields({{"id", hash}, {"hasUV", false}}, id);
         }
@@ -237,6 +244,12 @@ static CommandResult patchCommand(SceneStore& scene, EntityId id, const CommandA
         ++uv.revision;
         next.hasPatchUV = true;
         scene.setSplinePatchParams(id, next, true);
+        if (!hasMeshes && state && state->effects) {
+            state->effects->emitPostEffect(HostEffectKind::CadPublish, reply::record({
+                {"owners", reply::list(std::array<std::string, 1>{hash})},
+                {"forceFullLod", false}
+            }));
+        }
     }
     if (op == Operation::UvSet)
         return CommandResult::fields({{"id", hash}, {"hasUV", true}, {"domain", "patch"}, {"cellCount", cells.size()},
@@ -264,7 +277,10 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     bus.registerCommand(
         {"animation.capture", "Capture PSR keyframes for entity at current frame",
          {{"id", ArgType::EntityId, false}, {"vertices", ArgType::Any, false}}},
-        [&scene, resolveEntity](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, resolveEntity](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::MorphPolygonOp, "animCapture", args);
+            }
             const EntityId id = resolveEntity(args, "id");
             if (!scene.isAlive(id)) return {false, "Select an entity to keyframe"};
             const f64 frame = scene.animation().timeline().currentFrame;
@@ -274,11 +290,23 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
 
     bus.registerCommand(
         {"animation.inspect", "Inspect timeline range, playhead, FPS, playback state, and tracks",
-         {{"id", ArgType::EntityId, false}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+         {{"id", ArgType::Any, false}}},
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::MorphPolygonOp, "animInspect", args);
+            }
             const auto& tl = scene.animation().timeline();
-            const EntityId filterId = CommandBus::getArg<EntityId>(args, "id") ? *CommandBus::getArg<EntityId>(args, "id") : EntityId::invalid();
-            const Guid128 filterGuid = (filterId.isValid() && scene.isAlive(filterId)) ? scene.guids()[scene.toDense(filterId)] : Guid128{};
+            Guid128 filterGuid{};
+            if (const auto* eid = CommandBus::getArg<EntityId>(args, "id"); eid && eid->isValid() && scene.isAlive(*eid)) {
+                filterGuid = scene.guids()[scene.toDense(*eid)];
+            } else if (const auto* sid = CommandBus::getArg<std::string>(args, "id"); sid && !sid->empty()) {
+                if (sid->starts_with("mat:")) {
+                    if (const auto mg = Guid128::fromHex(sid->substr(4))) filterGuid = *mg;
+                } else if (const auto g = Guid128::fromHex(*sid)) {
+                    const EntityId e = scene.findByGuid(*g);
+                    if (e.isValid() && scene.isAlive(e)) filterGuid = *g;
+                }
+            }
             const auto& tracks = scene.animation().tracks();
             auto channels = reply::array(filterGuid.isValid() ? 0 : tracks.size());
             for (const auto& tr : tracks) {
@@ -296,7 +324,10 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
         {"animation.key", "Set a keyframe on an entity or material channel/path at frame",
          {{"id", ArgType::Any, true}, {"path", ArgType::String, true},
           {"frame", ArgType::Int, true}, {"value", ArgType::Any, true}, {"interpolation", ArgType::String, false}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::MorphPolygonOp, "animKey", args);
+            }
             EntityId id = EntityId::invalid();
             Guid128 g{};
             bool isMatTarget = false;
@@ -506,7 +537,7 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             return CommandResult::fields({{"id", g.toHex()}, {"path", path}, {"frame", fInt}}, id);
         });
 
-    auto applyTimelineTransportCmd = [&scene](anim_edit::TransportOp op, bool loopVal, const char* msg) -> CommandResult {
+    auto applyTimelineTransportCmd = [&scene, state](anim_edit::TransportOp op, bool loopVal, const char* msg) -> CommandResult {
         auto& tl = scene.animation().timeline();
         anim_edit::TimelineClock clock{};
         clock.fps = tl.fps;
@@ -521,6 +552,16 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
         else if (op == anim_edit::TransportOp::Pause) scene.animation().stopPlayback();
         tl.playing = (clock.flags & anim_edit::kClockPlaying) != 0u;
         tl.loop    = (clock.flags & anim_edit::kClockLoop) != 0u;
+        if (state) {
+            ++state->timelineRevision;
+            if (state->effects) {
+                const char* opStr = (op == anim_edit::TransportOp::Play) ? "play"
+                                  : (op == anim_edit::TransportOp::Pause) ? "pause" : "loop";
+                state->effects->emitPostEffect(HostEffectKind::AnimTransport, reply::record({
+                    {"op", opStr}, {"frame", tl.currentFrame}, {"loop", tl.loop}, {"playing", tl.playing}
+                }));
+            }
+        }
         auto res = CommandResult::fields({
             {"frame", tl.currentFrame}, {"currentFrame", tl.currentFrame},
             {"startFrame", tl.startFrame}, {"endFrame", tl.endFrame},
@@ -551,7 +592,10 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     bus.registerCommand(
         {"animation.seek", "Seek timeline to frame and evaluate animation",
          {{"frame", ArgType::Int, true}, {"fromFrame", ArgType::Int, false}, {"includeObjects", ArgType::Bool, false}}},
-        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::MorphPolygonOp, "animSeek", args);
+            }
             const i64 fInt = *CommandBus::getArg<i64>(args, "frame");
             auto& tl = scene.animation().timeline();
             anim_edit::TimelineClock clock{};
@@ -579,9 +623,22 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             scene.animation().evaluateIntoScene(scene, clock.currentFrame);
             if (meshes) {
                 scene.animation().evaluatePointDeforms(scene, *meshes, clock.currentFrame);
+                if (physAction == anim_edit::PhysicsClockAction::ResetAtZero && scene.hasActivePhysics()) {
+                    scene.publishCad(*meshes);
+                }
+            } else if (state && state->effects) {
+                state->effects->emitPostEffect(HostEffectKind::AnimEvaluatePointDeforms, reply::record({
+                    {"frame", clock.currentFrame},
+                    {"forcePublish", physAction == anim_edit::PhysicsClockAction::ResetAtZero && scene.hasActivePhysics()}
+                }));
             }
-            if (meshes && physAction == anim_edit::PhysicsClockAction::ResetAtZero && scene.hasActivePhysics()) {
-                scene.publishCad(*meshes);
+            if (state) {
+                ++state->timelineRevision;
+                if (state->effects) {
+                    state->effects->emitPostEffect(HostEffectKind::AnimTransport, reply::record({
+                        {"op", "seek"}, {"frame", clock.currentFrame}, {"loop", tl.loop}, {"playing", false}
+                    }));
+                }
             }
             JobSystem jobs(1);
             scene.evaluateHierarchy(jobs);
@@ -591,7 +648,10 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     bus.registerCommand(
         {"animation.sampleTransforms", "Sample entity world transforms at timeSec",
          {{"ids", ArgType::EntityList, true}, {"timeSec", ArgType::Double, true}}},
-        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, readDouble](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::MorphPolygonOp, "animSampleTransforms", args);
+            }
             if (scene.hasActiveMorphEditSession()) {
                 return {false, "Physical transforms require the normal animation timeline", {}, "BUSY"};
             }
@@ -625,7 +685,10 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
         {"animation.tangent", "Configure keyframe tangent handle vector on an entity's tracks",
          {{"id", ArgType::EntityId, true}, {"frame", ArgType::Int, true},
           {"side", ArgType::String, true}, {"vector", ArgType::Vec3d, true}, {"independent", ArgType::Bool, false}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::MorphPolygonOp, "animTangent", args);
+            }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             const Guid128 g = scene.guids()[scene.toDense(id)];
@@ -719,7 +782,10 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     bus.registerCommand(
         {"animation.trajectory", "Sample 3D motion path trajectory and keyframe points for an entity",
          {{"id", ArgType::EntityId, true}, {"frame", ArgType::Int, false}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::MorphPolygonOp, "animTrajectory", args);
+            }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             const f64 reqFrame = CommandBus::getArg<i64>(args, "frame")
@@ -746,6 +812,10 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     bus.registerCommand(
         {"curves.inspect", "Inspect Curves Editor visibility, mode, and animated track count", {}},
         [&scene, state](const CommandArgs&) -> CommandResult {
+            if (!state->viewport.getCurvesState && state->effects) {
+                return suspendForHostEffect(*state, HostEffectKind::ViewWindowOp,
+                    reply::record({{"op", "curvesInspect"}}));
+            }
             bool open = state->curvesVisible;
             std::string mode = state->curvesMode;
             std::vector<u32> axes = state->curvesAxes;
@@ -763,7 +833,10 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
         {"curves.view", "Configure Curves Editor visibility, mode, axes, and fit",
          {{"open", ArgType::Bool, false}, {"mode", ArgType::String, false},
           {"axes", ArgType::Any, false}, {"fit", ArgType::Bool, false}}},
-        [&scene, state](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::ViewWindowOp, "curvesView", args);
+            }
             anim_edit::CurvesViewState cvState{};
             cvState.open = state->curvesVisible;
             cvState.mode = (state->curvesMode == "3d") ? 2u : (state->curvesMode == "2d" ? 1u : 0u);
@@ -811,6 +884,12 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             for (u32 i = 0; i < cvState.depAxisCount; ++i) state->curvesAxes.push_back(cvState.axes[i]);
             if (state->viewport.setCurvesView) {
                 state->viewport.setCurvesView(state->curvesVisible, state->curvesMode, state->curvesAxes, cvState.fit);
+            } else if (state->effects) {
+                ++state->viewRevision;
+                state->effects->emitPostEffect(HostEffectKind::CurvesViewUpdate, reply::record({
+                    {"open", state->curvesVisible}, {"mode", state->curvesMode},
+                    {"axes", reply::list(state->curvesAxes)}, {"fit", cvState.fit}
+                }));
             }
 
             return CommandResult::fields({{"open", state->curvesVisible}, {"mode", state->curvesMode},
@@ -824,11 +903,21 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
         {"uv.inspect", "Inspect UV diagnostics (islands, coverage, flipped tris, texel density, custom cubic box projection)",
          {{"id", ArgType::EntityId, true}, {"includeCells", ArgType::Bool, false},
           {"includeTriangles", ArgType::Bool, false}, {"maxItems", ArgType::Int, false}}},
-        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::UvBufferOp, "uvInspect", args);
+            }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
-            if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
+            if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             if (scene.kinds()[scene.toDense(id)] == EntityKind::SplinePatch)
                 return patchCommand(scene, id, args, Operation::UvInspect);
+            if (!meshes) {
+                if (state && state->effects) {
+                    return suspendForHostEffect(*state, HostEffectKind::UvBufferOp,
+                        reply::record({{"op", "inspect"}, {"args", commandArgsToFrameValue(scene, args)}}));
+                }
+                return {false, "Mesh not available"};
+            }
             const u32 slot = scene.toDense(id);
             const u32 mi = scene.meshIndices()[slot];
             if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
@@ -1021,7 +1110,10 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
          {{"id", ArgType::EntityId, true}, {"method", ArgType::String, false}, {"axis", ArgType::String, false},
           {"padding", ArgType::Double, false}, {"scale", ArgType::Double, false},
           {"cells", ArgType::Any, false}, {"faces", ArgType::Any, false}}},
-        [&scene, meshes, commitMeshUndo, readDouble, remapPolygonMorphForUvMesh](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, commitMeshUndo, readDouble, remapPolygonMorphForUvMesh](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::UvBufferOp, "uvUnwrap", args);
+            }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!scene.isAlive(id)) return {false, "Mesh not available"};
             const u32 slot = scene.toDense(id);
@@ -1040,9 +1132,30 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             faces.padding = plan.padding;
             faces.scale = plan.scale;
             if (scene.kinds()[slot] == EntityKind::SplinePatch)
-                return patchCommand(scene, id, args, Operation::UvUnwrap, faces);
+                return patchCommand(scene, id, args, Operation::UvUnwrap, faces, {}, state.get(), meshes != nullptr);
             const u32 origMi = scene.meshIndices()[slot];
-            if (!meshes || origMi >= meshes->size()) return {false, "Entity has no polygon mesh"};
+            if (!meshes) {
+                HostMeshMeta meta{};
+                if (!scene.resolveMeshMeta(origMi, meta)) return {false, "Entity has no polygon mesh"};
+                const bool partial = args.contains("faces");
+                std::vector<u32> subset;
+                if (partial && !uvSubset(args, "faces", meta.triCount, subset))
+                    return {false, "Invalid face index", {}, "INVALID_ARGUMENT"};
+                if (partial && subset.empty()) return CommandResult::fields({{"id", scene.guids()[slot].toHex()},
+                    {"domain", "mesh"}, {"method", name}, {"triangleCount", 0}}, id);
+                if (state->effects) {
+                    hash::FrameValue params = commandArgsToFrameValue(scene, args);
+                    params.set("op", hash::FrameValue::makeString("unwrap"));
+                    params.set("meshIndex", hash::FrameValue::makeNumber(static_cast<f64>(origMi)));
+                    params.set("method", hash::FrameValue::makeString(name));
+                    params.set("axis", hash::FrameValue::makeString(direction));
+                    params.set("padding", hash::FrameValue::makeNumber(plan.padding));
+                    params.set("scale", hash::FrameValue::makeNumber(plan.scale));
+                    return suspendForHostEffect(*state, HostEffectKind::UvBufferOp, std::move(params));
+                }
+                return {false, "Entity has no polygon mesh"};
+            }
+            if (origMi >= meshes->size()) return {false, "Entity has no polygon mesh"};
             const auto& source = (*meshes)[origMi];
             faces.positions = source.positions;
             faces.indices = source.indices;
@@ -1098,11 +1211,21 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
         {"uv.set", "Set or remove explicit cell/triangle UVs on entity mesh (1 Undo)",
          {{"id", ArgType::EntityId, true}, {"cells", ArgType::Any, false},
           {"triangles", ArgType::Any, false}, {"remove", ArgType::Bool, false}}},
-        [&scene, meshes, commitMeshUndo, remapPolygonMorphForUvMesh](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, commitMeshUndo, remapPolygonMorphForUvMesh](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::UvBufferOp, "uvSet", args);
+            }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
-            if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
+            if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             if (scene.kinds()[scene.toDense(id)] == EntityKind::SplinePatch)
                 return patchCommand(scene, id, args, Operation::UvSet);
+            if (!meshes) {
+                if (state && state->effects) {
+                    return suspendForHostEffect(*state, HostEffectKind::UvBufferOp,
+                        reply::record({{"op", "set"}, {"args", commandArgsToFrameValue(scene, args)}}));
+                }
+                return {false, "Mesh not available"};
+            }
             const u32 origMi = scene.meshIndices()[scene.toDense(id)];
             if (origMi >= meshes->size()) return {false, "Entity has no polygon mesh"};
             const bool hasRemove = (CommandBus::getArg<bool>(args, "remove") && *CommandBus::getArg<bool>(args, "remove"));
@@ -1190,9 +1313,12 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
           {"rotate", ArgType::Double, false}, {"pivot", ArgType::Any, false}, {"flipU", ArgType::Bool, false},
           {"flipV", ArgType::Bool, false}, {"normalize", ArgType::Bool, false}, {"padding", ArgType::Double, false},
           {"cells", ArgType::Any, false}, {"faces", ArgType::Any, false}}},
-        [&scene, meshes, commitMeshUndo, readDouble, remapPolygonMorphForUvMesh](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, commitMeshUndo, readDouble, remapPolygonMorphForUvMesh](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::UvBufferOp, "uvTransform", args);
+            }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
-            if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
+            if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             std::vector<f64> tNums, sNums, pNums;
             if (const ValueArgument tStr{args, "translate"}; tStr && !tStr.emptyText()) {
                 tNums = tStr.numbers();
@@ -1223,6 +1349,13 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             if (scene.kinds()[scene.toDense(id)] == EntityKind::SplinePatch)
                 return patchCommand(scene, id, args, Operation::UvTransform, {}, transform);
             if (args.contains("cells")) return {false, "cells is only supported on spline_patch", {}, "INVALID_ARGUMENT"};
+            if (!meshes) {
+                if (state && state->effects) {
+                    return suspendForHostEffect(*state, HostEffectKind::UvBufferOp,
+                        reply::record({{"op", "transform"}, {"args", commandArgsToFrameValue(scene, args)}}));
+                }
+                return {false, "Mesh not available"};
+            }
             const u32 origMi = scene.meshIndices()[scene.toDense(id)];
             if (origMi >= meshes->size()) return {false, "Entity has no polygon mesh"};
             CanonicalMesh before = (*meshes)[origMi];
@@ -1325,6 +1458,9 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
           {"background", ArgType::String, false}, {"lineColor", ArgType::String, false}, {"lineWidth", ArgType::Double, false},
           {"fillIslands", ArgType::Bool, false}, {"includeTexture", ArgType::Bool, false}, {"labels", ArgType::Bool, false}}},
         [&scene, meshes, state, readDouble](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                return suspendHostCommand(*state, scene, HostEffectKind::UvBufferOp, "uvRenderTemplate", args);
+            }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!scene.isAlive(id)) return {false, "Mesh not available"};
             const u32 slot = scene.toDense(id);
@@ -1367,7 +1503,19 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 }
             } else {
                 const u32 mi = scene.meshIndices()[slot];
-                const auto* mesh = meshes && mi < meshes->size() ? &(*meshes)[mi] : nullptr;
+                if (!meshes) {
+                    HostMeshMeta meta{};
+                    if (!scene.resolveMeshMeta(mi, meta) || !meta.hasUvs())
+                        return {false, "Object has no UV coordinates", {}, "INVALID_ARGUMENT"};
+                    if (state->effects) {
+                        hash::FrameValue params = commandArgsToFrameValue(scene, args);
+                        params.set("op", hash::FrameValue::makeString("renderTemplate"));
+                        params.set("meshIndex", hash::FrameValue::makeNumber(static_cast<f64>(mi)));
+                        return suspendForHostEffect(*state, HostEffectKind::UvBufferOp, std::move(params));
+                    }
+                    return {false, "Object has no UV coordinates", {}, "INVALID_ARGUMENT"};
+                }
+                const auto* mesh = mi < meshes->size() ? &(*meshes)[mi] : nullptr;
                 if (!mesh || !mesh->hasAuthoredUv || mesh->uvs.size() != mesh->positions.size())
                     return {false, "Object has no UV coordinates", {}, "INVALID_ARGUMENT"};
                 layout.points = mesh->uvs;
@@ -1375,10 +1523,29 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             }
             std::vector<u8> texture;
             if (const auto* asset = enabled("includeTexture") ? uvTexture(scene, id) : nullptr) {
-                if (asset->encodedBytes.empty() || !state->viewport.decodeImage || !state->viewport.decodeImage(*asset, texture,
-                    layout.textureWidth, layout.textureHeight))
+                if (state->viewport.decodeImage && !asset->encodedBytes.empty() &&
+                    state->viewport.decodeImage(*asset, texture, layout.textureWidth, layout.textureHeight)) {
+                    layout.texture = texture;
+                } else if (!state->viewport.decodeImage && state->effects) {
+                    auto* fx = state->effects;
+                    const u32 rSlot = fx->nextRequestSlot();
+                    if (const auto* rep = fx->replyFor(rSlot)) {
+                        if (!rep->ok || rep->blob.empty())
+                            return {false, rep->errorMessage.empty() ? "Cannot decode UV template texture" : rep->errorMessage,
+                                    {}, staticErrorCode(rep->errorCode.empty() ? "INVALID_ARGUMENT" : rep->errorCode)};
+                        layout.textureWidth  = static_cast<u32>(rep->data.findKey("width") ? rep->data.findKey("width")->asNumber(0) : 0);
+                        layout.textureHeight = static_cast<u32>(rep->data.findKey("height") ? rep->data.findKey("height")->asNumber(0) : 0);
+                        texture = rep->blob;
+                        layout.texture = texture;
+                    } else {
+                        fx->queueRequest(rSlot, HostEffectKind::ImageDecode, reply::record({
+                            {"op", "decodeRgba"}, {"assetUid", asset->uid.toHex()}, {"path", asset->path}
+                        }), asset->encodedBytes);
+                        return CommandResult::suspendForHostEffects();
+                    }
+                } else {
                     return {false, "Cannot decode UV template texture", {}, "INVALID_ARGUMENT"};
-                layout.texture = texture;
+                }
             }
 
             std::vector<u8> png;
@@ -1400,8 +1567,10 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             if (act != "open" && act != "focus" && act != "close" && act != "status" && act != "inspect" && act != "toggle") {
                 return {false, "Invalid uv.window action: " + act, {}, "INVALID_ARGUMENT"};
             }
-            if (const auto* eid = CommandBus::getArg<EntityId>(args, "id"); eid && eid->isValid() && scene.isAlive(*eid)) {
-                scene.selectSingle(*eid);
+            if (!state->effects) {
+                if (const auto* eid = CommandBus::getArg<EntityId>(args, "id"); eid && eid->isValid() && scene.isAlive(*eid)) {
+                    scene.selectSingle(*eid);
+                }
             }
             if (const auto& uv = state->viewport.uvWindow; uv && uv->isOpen) {
                 if (act == "open" || act == "focus") {
@@ -1415,6 +1584,26 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 const bool open = uv->isOpen();
                 state->uvWindowOpen = open;
                 return CommandResult::fields({{"open", open}});
+            }
+            if (state->effects) {
+                auto* fx = state->effects;
+                const u32 rSlot = fx->nextRequestSlot();
+                if (const auto* rep = fx->replyFor(rSlot)) {
+                    if (!rep->ok) {
+                        return {false, rep->errorMessage.empty() ? "UV window operation failed" : rep->errorMessage,
+                                {}, staticErrorCode(rep->errorCode)};
+                    }
+                    if (const auto* o = rep->data.findKey("open"); o && o->kind == FrameValue::Kind::Bool) {
+                        state->uvWindowOpen = o->boolVal;
+                    }
+                    ++state->viewRevision;
+                    return CommandResult::data(rep->data);
+                }
+                hash::FrameValue params = commandArgsToFrameValue(scene, args);
+                params.set("op", hash::FrameValue::makeString("uvWindow"));
+                params.set("action", hash::FrameValue::makeString(act));
+                fx->queueRequest(rSlot, HostEffectKind::ViewWindowOp, std::move(params));
+                return CommandResult::suspendForHostEffects();
             }
             if (act == "open" || act == "focus") state->uvWindowOpen = true;
             else if (act == "close") state->uvWindowOpen = false;

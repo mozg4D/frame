@@ -61,6 +61,9 @@ struct CommandResult {
     static CommandResult fields(reply::Member (&&members)[N], EntityId entity = EntityId::invalid()) {
         return data(reply::record(std::move(members)), entity);
     }
+    static CommandResult suspendForHostEffects() {
+        return {false, {}, EntityId::invalid(), "__HOST_EFFECTS__"};
+    }
 };
 
 // Synchronous declared command input. Only the protocol adapter knows the
@@ -68,6 +71,7 @@ struct CommandResult {
 struct DeclaredArguments {
     bool empty;
     std::function<CommandResult(const std::string&)> invoke;
+    const hash::FrameValue* raw = nullptr;
 };
 
 // A command handler borrows the request tree for the synchronous dispatch.
@@ -402,18 +406,22 @@ EntityId createSelectedEntityWithUndo(SceneStore& scene,
 
 CommandResult sceneDiagnostics(const SceneStore& scene);
 
+namespace ai_detail { struct FrameAiSessionState; }
+
 // Hosts replace GPU and window implementations under the same canonical names.
 void registerCoreSceneCommands(CommandBus& bus,
                                SceneStore& scene,
                                SceneClipboard* clipboard = nullptr,
                                std::vector<CanonicalMesh>* meshes = nullptr,
                                PluginHost* plugins = nullptr,
-                               HostViewportAccessor viewport = {});
+                               HostViewportAccessor viewport = {},
+                               std::shared_ptr<ai_detail::FrameAiSessionState> sharedState = nullptr);
 
 void registerCanonicalFrameAiCommands(CommandBus& bus,
                                       SceneStore& scene,
                                       std::vector<CanonicalMesh>* meshes = nullptr,
                                       PluginHost* plugins = nullptr,
-                                      HostViewportAccessor viewport = {});
+                                      HostViewportAccessor viewport = {},
+                                      std::shared_ptr<ai_detail::FrameAiSessionState> sharedState = nullptr);
 
 } // namespace frame::editor

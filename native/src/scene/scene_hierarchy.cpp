@@ -2036,10 +2036,8 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
                     candidatePruneMats[pit->second.foliageMatId] = 1u;
                 }
             }
-            if (canonicalMeshesMut_ && meshIndices_[slot] < canonicalMeshesMut_->size()) {
-                for (u32 pm : (*canonicalMeshesMut_)[meshIndices_[slot]].materialPalette) {
-                    if (pm < origMatCount && !(hasDefaultMat && pm == 0u)) candidatePruneMats[pm] = 1u;
-                }
+            for (u32 pm : meshMaterialPalette(meshIndices_[slot])) {
+                if (pm < origMatCount && !(hasDefaultMat && pm == 0u)) candidatePruneMats[pm] = 1u;
             }
         }
     }
@@ -2056,10 +2054,8 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
         for (u32 i = 0; i < count(); ++i) {
             const u32 mid = materialIds_[i];
             if (mid < origMatCount) stillUsed[mid] = 1u;
-            if (canonicalMeshesMut_ && meshIndices_[i] < canonicalMeshesMut_->size()) {
-                for (u32 pm : (*canonicalMeshesMut_)[meshIndices_[i]].materialPalette) {
-                    if (pm < origMatCount) stillUsed[pm] = 1u;
-                }
+            for (u32 pm : meshMaterialPalette(meshIndices_[i])) {
+                if (pm < origMatCount) stillUsed[pm] = 1u;
             }
         }
         for (const auto& [rawId, tags] : materialTags_) {
@@ -2141,6 +2137,22 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
             if (canonicalMeshesMut_) {
                 for (u32 mi = 0; mi < canonicalMeshesMut_->size(); ++mi) {
                     auto& pal = (*canonicalMeshesMut_)[mi].materialPalette;
+                    bool changed = false;
+                    std::vector<u32> oldPal;
+                    for (u32& pm : pal) {
+                        if (pm < matRemap.size() && matRemap[pm] != pm && matRemap[pm] != kInvalidU32) {
+                            if (!changed) { oldPal = pal; changed = true; }
+                            pm = matRemap[pm];
+                        }
+                    }
+                    if (changed) {
+                        beforePals.emplace_back(mi, std::move(oldPal));
+                        afterPals.emplace_back(mi, pal);
+                    }
+                }
+                if (!afterPals.empty()) ++meshPaletteRevision_;
+            } else if (!hostMeshPalettes_.empty()) {
+                for (auto& [mi, pal] : hostMeshPalettes_) {
                     bool changed = false;
                     std::vector<u32> oldPal;
                     for (u32& pm : pal) {

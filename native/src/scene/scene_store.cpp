@@ -183,6 +183,136 @@ SceneStore::~SceneStore() {
     }
 }
 
+bool SceneStore::resolveMeshMeta(u32 meshIndex, HostMeshMeta& out) const noexcept {
+    if (canonicalMeshesMut_) {
+        if (meshIndex >= canonicalMeshesMut_->size()) return false;
+        const auto& cm = (*canonicalMeshesMut_)[meshIndex];
+        out = {};
+        out.creaseAngleDeg = cm.creaseAngleDeg;
+        out.hostHandle     = static_cast<u64>(meshIndex) + 1u;
+        out.provenanceId   = cm.provenanceId;
+        out.localBounds    = cm.bounds;
+        out.sphere         = cm.sphere;
+        out.vertexCount    = cm.hasSourceRows()
+            ? static_cast<u32>(cm.sourceRows.count)
+            : static_cast<u32>(cm.positions.size());
+        out.triCount       = static_cast<u32>(cm.indices.size() / 3u);
+        out.cellCount      = static_cast<u32>(cm.triCellIds.empty() ? 0u : 1u);
+        u32 fl = kHostMeshValid;
+        if (cm.hasAuthoredUv) fl |= kHostMeshHasUvs;
+        if (!cm.vertexSoftWeights.empty()) fl |= kHostMeshHasColors;
+        if (!cm.triEdgeFlags.empty() || !cm.vertexEdgeFlags.empty()) fl |= kHostMeshHasEdgeFlags;
+        if (cm.hasCustomUvProjection) fl |= kHostMeshHasCustomUvProj;
+        if (!cm.triCellIds.empty()) fl |= kHostMeshHasTriCellIds;
+        if (!cm.triMaterialIds.empty()) fl |= kHostMeshHasDirectTriSlots;
+        if (cm.patchHardEdges) fl |= kHostMeshHasPatchHardEdges;
+        if (cm.hasSourceRows()) fl |= kHostMeshHasSourceRows;
+        if (cm.localOrigin.x != 0.0 || cm.localOrigin.y != 0.0 || cm.localOrigin.z != 0.0) fl |= kHostMeshHasLocalOrigin;
+        out.flags          = fl;
+        out.revision       = 0u;
+        out.directTriBytes = static_cast<u32>(std::min<u64>(cm.triMaterialIds.byteSize(), UINT32_MAX));
+        return true;
+    }
+    if (meshIndex < hostMeshMeta_.size() && hostMeshMeta_[meshIndex].valid()) {
+        out = hostMeshMeta_[meshIndex];
+        return true;
+    }
+    return false;
+}
+
+u32 SceneStore::allocHostMeshSlot(const HostMeshMeta& meta,
+                                  std::span<const u32> palette,
+                                  const Vec3d* localOrigin) {
+    u32 slot = kInvalidU32;
+    for (u32 i = 0u; i < hostMeshMeta_.size(); ++i) {
+        if (!hostMeshMeta_[i].valid()) { slot = i; break; }
+    }
+    if (slot == kInvalidU32) {
+        slot = static_cast<u32>(hostMeshMeta_.size());
+        hostMeshMeta_.push_back({});
+    }
+    setHostMeshMeta(slot, meta, localOrigin);
+    if (!palette.empty()) {
+        hostMeshPalettes_[slot].assign(palette.begin(), palette.end());
+    } else {
+        hostMeshPalettes_.erase(slot);
+    }
+    return slot;
+}
+
+void SceneStore::setHostMeshMeta(u32 meshIndex, const HostMeshMeta& meta, const Vec3d* localOrigin) {
+    if (meshIndex == kInvalidU32) return;
+    if (meshIndex >= hostMeshMeta_.size()) hostMeshMeta_.resize(static_cast<size_t>(meshIndex) + 1u);
+    HostMeshMeta next = meta;
+    next.flags |= kHostMeshValid;
+    if (localOrigin && (localOrigin->x != 0.0 || localOrigin->y != 0.0 || localOrigin->z != 0.0)) {
+        next.flags |= kHostMeshHasLocalOrigin;
+        hostMeshLocalOrigins_[meshIndex] = *localOrigin;
+    } else {
+        next.flags &= ~kHostMeshHasLocalOrigin;
+        hostMeshLocalOrigins_.erase(meshIndex);
+    }
+    hostMeshMeta_[meshIndex] = next;
+    ++hostMeshMetaRevision_;
+}
+
+void SceneStore::setHostMeshPalette(u32 meshIndex, std::vector<u32> palette) {
+    if (meshIndex == kInvalidU32) return;
+    if (palette.empty()) hostMeshPalettes_.erase(meshIndex);
+    else hostMeshPalettes_[meshIndex] = std::move(palette);
+    ++meshPaletteRevision_;
+}
+
+void SceneStore::releaseHostMeshSlot(u32 meshIndex) {
+    if (meshIndex < hostMeshMeta_.size()) {
+        hostMeshMeta_[meshIndex] = {};
+    }
+    hostMeshPalettes_.erase(meshIndex);
+    hostMeshLocalOrigins_.erase(meshIndex);
+    ++hostMeshMetaRevision_;
+}
+
+Vec3d SceneStore::meshLocalOrigin(u32 meshIndex) const noexcept {
+    if (canonicalMeshesMut_) {
+        return (meshIndex < canonicalMeshesMut_->size()) ? (*canonicalMeshesMut_)[meshIndex].localOrigin : Vec3d{0.0, 0.0, 0.0};
+    }
+    if (meshIndex < hostMeshMeta_.size() && hostMeshMeta_[meshIndex].hasLocalOrigin()) {
+        if (auto it = hostMeshLocalOrigins_.find(meshIndex); it != hostMeshLocalOrigins_.end()) return it->second;
+    }
+    return {0.0, 0.0, 0.0};
+}
+
+Mat4d SceneStore::meshPlacedFrame(u32 meshIndex, const Mat4d& world) const noexcept {
+    const Vec3d origin = meshLocalOrigin(meshIndex);
+    if (origin.x == 0.0 && origin.y == 0.0 && origin.z == 0.0) return world;
+    Mat4d out = world;
+    const Vec3d shift = world.transformVector(origin);
+    out.m[12] += shift.x;
+    out.m[13] += shift.y;
+    out.m[14] += shift.z;
+    return out;
+}
+
+std::span<const u32> SceneStore::meshMaterialPalette(u32 meshIndex) const noexcept {
+    if (canonicalMeshesMut_) {
+        return (meshIndex < canonicalMeshesMut_->size())
+            ? std::span<const u32>((*canonicalMeshesMut_)[meshIndex].materialPalette)
+            : std::span<const u32>{};
+    }
+    if (auto it = hostMeshPalettes_.find(meshIndex); it != hostMeshPalettes_.end()) {
+        return it->second;
+    }
+    return {};
+}
+
+std::vector<u32>* SceneStore::meshMaterialPaletteMut(u32 meshIndex) {
+    if (canonicalMeshesMut_) {
+        return (meshIndex < canonicalMeshesMut_->size()) ? &(*canonicalMeshesMut_)[meshIndex].materialPalette : nullptr;
+    }
+    if (meshIndex >= hostMeshMeta_.size() || !hostMeshMeta_[meshIndex].valid()) return nullptr;
+    return &hostMeshPalettes_[meshIndex];
+}
+
 Guid128 SceneStore::allocateFreshGuid() {
     for (;;) {
         const u64 s = splitMix64(nextGuidSeed_++);
@@ -445,6 +575,18 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
                 for (u32 pm : frozenCopy.materialPalette) freezeMaterialById(pm);
                 frozenMeshes_.emplace(frozenKey, std::move(frozenCopy));
                 snap.meshIndex = frozenKey;
+            } else if (HostMeshMeta meta{}; scene.resolveMeshMeta(snap.meshIndex, meta)) {
+                const u32 frozenKey = static_cast<u32>(frozenHostMeshes_.size());
+                FrozenHostMesh fm{};
+                fm.srcMeshIndex   = snap.meshIndex;
+                fm.meta           = meta;
+                const auto pal    = scene.meshMaterialPalette(snap.meshIndex);
+                fm.palette.assign(pal.begin(), pal.end());
+                for (u32 pm : fm.palette) freezeMaterialById(pm);
+                fm.hasLocalOrigin = meta.hasLocalOrigin();
+                if (fm.hasLocalOrigin) fm.localOrigin = scene.meshLocalOrigin(snap.meshIndex);
+                frozenHostMeshes_.emplace(frozenKey, std::move(fm));
+                snap.meshIndex = frozenKey;
             } else {
                 const u32 frozenIdx = scene.cloneMeshIndex(snap.meshIndex);
                 if (frozenIdx != kInvalidU32) snap.meshIndex = frozenIdx;
@@ -488,6 +630,7 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
 
 std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, AuthorTransferError* error) const {
     if (error) *error = {};
+    lastPastedHostCopies_.clear();
     std::vector<EntityId> newRoots;
     if (entries_.empty()) return newRoots;
 
@@ -799,6 +942,16 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
                     const u32 clonedIdx = scene.cloneMeshIndex(copy.meshIndex);
                     if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
                 }
+            } else if (auto hfit = frozenHostMeshes_.find(copy.meshIndex); hfit != frozenHostMeshes_.end()) {
+                const FrozenHostMesh& fm = hfit->second;
+                std::vector<u32> remappedPal = fm.palette;
+                for (u32& pm : remappedPal) {
+                    if (auto mit = matIdRemap.find(pm); mit != matIdRemap.end()) pm = mit->second;
+                }
+                const u32 newMi = scene.allocHostMeshSlot(fm.meta, remappedPal,
+                    fm.hasLocalOrigin ? &fm.localOrigin : nullptr);
+                copy.meshIndex = newMi;
+                lastPastedHostCopies_.push_back({fm.srcMeshIndex, fm.meta.hostHandle, newMi, copy.guid});
             } else {
                 const u32 clonedIdx = scene.cloneMeshIndex(copy.meshIndex);
                 if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
@@ -990,7 +1143,15 @@ void SceneStore::clear() {
     hierarchyWork_.clear();
     dirtyTransformList_.clear();
     dirtyGpuList_.clear();
+    deltaCreatedGuids_.clear();
+    deltaDeletedGuids_.clear();
+    deltaStructureOverflow_ = false;
     surfaceCdfCache_.clear();
+    hostMeshMeta_.clear();
+    hostMeshPalettes_.clear();
+    hostMeshLocalOrigins_.clear();
+    hostSurfaceSamples_.clear();
+    ++hostMeshMetaRevision_;
     guidMap_.clear();
     clearMaterials();
     cancelTransfer();
@@ -1331,7 +1492,13 @@ bool SceneStore::materialHasUv(u32 materialId, std::span<const CanonicalMesh> me
     if (meshes.empty() && canonicalMeshesMut_) meshes = *canonicalMeshesMut_;
     for (u32 i = 0; i < count(); ++i) {
         const u32 mi = meshIndices_[i];
-        if (mi >= meshes.size() || !meshes[mi].hasAuthoredUv || meshes[mi].uvs.empty()) {
+        bool meshHasUv = false;
+        if (!meshes.empty()) {
+            meshHasUv = (mi < meshes.size() && meshes[mi].hasAuthoredUv && !meshes[mi].uvs.empty());
+        } else if (HostMeshMeta meta{}; resolveMeshMeta(mi, meta)) {
+            meshHasUv = meta.hasUvs();
+        }
+        if (!meshHasUv) {
             const auto* patch = splinePatchParams(entityIds_[i]);
             if (!patch || !patch->hasPatchUV) continue;
         }
@@ -1834,6 +2001,16 @@ bool SceneStore::deleteMaterialsBatchWithUndo(std::span<const u32> materialIds) 
                 }
             }
             if (palMod) ++meshPaletteRevision_;
+        } else if (!hostMeshPalettes_.empty()) {
+            bool palMod = false;
+            for (auto& [mi, pal] : hostMeshPalettes_) {
+                for (u32& pm : pal) {
+                    const u32 nm = (pm < idxRemap.size()) ? idxRemap[pm] : pm;
+                    const u32 safeM = (nm == kInvalidU32) ? 0u : nm;
+                    if (safeM != pm) { pm = safeM; palMod = true; }
+                }
+            }
+            if (palMod) ++meshPaletteRevision_;
         }
         fullGpuUploadPending_ = true;
         ++materialRevision_;
@@ -1924,6 +2101,16 @@ bool SceneStore::deleteMaterialsBatchWithUndo(std::span<const u32> materialIds) 
             for (auto& m : *self.canonicalMeshesMut_) {
                 if (store_detail::remapOrCompactMeshPalette(m, mapIdx)) {
                     palMod = true;
+                }
+            }
+            if (palMod) ++self.meshPaletteRevision_;
+        } else if (!self.hostMeshPalettes_.empty()) {
+            bool palMod = false;
+            for (auto& [mi, pal] : self.hostMeshPalettes_) {
+                for (u32& pm : pal) {
+                    const u32 nm = mapIdx(pm);
+                    const u32 safeM = (nm == kInvalidU32) ? 0u : nm;
+                    if (safeM != pm) { pm = safeM; palMod = true; }
                 }
             }
             if (palMod) ++self.meshPaletteRevision_;
@@ -2040,19 +2227,36 @@ u32 SceneStore::applyMaterialAliasesWithUndo(std::span<CanonicalMesh> meshes, st
             if (bind.barkMatId < remap.size()) bind.barkMatId = remap[bind.barkMatId];
             if (bind.foliageMatId < remap.size()) bind.foliageMatId = remap[bind.foliageMatId];
         }
-        for (u32 mi = 0; mi < meshes.size(); ++mi) {
-            auto& pal = meshes[mi].materialPalette;
-            bool palChanged = false;
-            std::vector<u32> oldPal;
-            for (u32& gMid : pal) {
-                if (gMid < remap.size() && remap[gMid] != gMid) {
-                    if (!palChanged) { oldPal = pal; palChanged = true; }
-                    gMid = remap[gMid];
+        if (canonicalMeshesMut_) {
+            for (u32 mi = 0; mi < meshes.size(); ++mi) {
+                auto& pal = meshes[mi].materialPalette;
+                bool palChanged = false;
+                std::vector<u32> oldPal;
+                for (u32& gMid : pal) {
+                    if (gMid < remap.size() && remap[gMid] != gMid) {
+                        if (!palChanged) { oldPal = pal; palChanged = true; }
+                        gMid = remap[gMid];
+                    }
+                }
+                if (palChanged) {
+                    beforeMeshPalettes.emplace_back(mi, std::move(oldPal));
+                    afterMeshPalettes.emplace_back(mi, pal);
                 }
             }
-            if (palChanged) {
-                beforeMeshPalettes.emplace_back(mi, std::move(oldPal));
-                afterMeshPalettes.emplace_back(mi, pal);
+        } else {
+            for (auto& [mi, pal] : hostMeshPalettes_) {
+                bool palChanged = false;
+                std::vector<u32> oldPal;
+                for (u32& gMid : pal) {
+                    if (gMid < remap.size() && remap[gMid] != gMid) {
+                        if (!palChanged) { oldPal = pal; palChanged = true; }
+                        gMid = remap[gMid];
+                    }
+                }
+                if (palChanged) {
+                    beforeMeshPalettes.emplace_back(mi, std::move(oldPal));
+                    afterMeshPalettes.emplace_back(mi, pal);
+                }
             }
         }
         fullGpuUploadPending_ = true;
@@ -2093,6 +2297,27 @@ u32 SceneStore::applyMaterialAliasesWithUndo(std::span<CanonicalMesh> meshes, st
                 if (restoredMeshes.contains(mi)) continue;
                 auto& pal = (*self.canonicalMeshesMut_)[mi].materialPalette;
                 if (pal.empty()) continue;
+                for (u32& pm : pal) {
+                    if (pm < prevMatUids.size() && prevMatUids[pm].isValid()) {
+                        const u32 resolved = self.findMaterialByGuid(prevMatUids[pm]);
+                        const u32 nextM = (resolved != kInvalidU32) ? resolved : 0u;
+                        if (nextM != pm) { pm = nextM; palChanged = true; }
+                    } else if (pm >= self.materials_.size()) {
+                        pm = 0u; palChanged = true;
+                    }
+                }
+                restoredMeshes.insert(mi);
+            }
+            if (palChanged) ++self.meshPaletteRevision_;
+        } else if (!beforeMeshPalettes.empty() || !self.hostMeshPalettes_.empty()) {
+            bool palChanged = false;
+            for (const auto& [mi, pal] : beforeMeshPalettes) {
+                self.hostMeshPalettes_[mi] = pal;
+                restoredMeshes.insert(mi);
+                palChanged = true;
+            }
+            for (auto& [mi, pal] : self.hostMeshPalettes_) {
+                if (restoredMeshes.contains(mi) || pal.empty()) continue;
                 for (u32& pm : pal) {
                     if (pm < prevMatUids.size() && prevMatUids[pm].isValid()) {
                         const u32 resolved = self.findMaterialByGuid(prevMatUids[pm]);
@@ -2174,6 +2399,23 @@ u32 SceneStore::applyMaterialAliasesWithUndo(std::span<CanonicalMesh> meshes, st
                 restoredMeshes.insert(mi);
             }
             if (palChanged) ++self.meshPaletteRevision_;
+        } else if (!afterMeshPalettes.empty() || !self.hostMeshPalettes_.empty()) {
+            bool palChanged = false;
+            for (const auto& [mi, pal] : afterMeshPalettes) {
+                self.hostMeshPalettes_[mi] = pal;
+                restoredMeshes.insert(mi);
+                palChanged = true;
+            }
+            for (auto& [mi, pal] : self.hostMeshPalettes_) {
+                if (restoredMeshes.contains(mi) || pal.empty()) continue;
+                for (u32& pm : pal) {
+                    const u32 nm = mapIdx(pm);
+                    const u32 safeM = (nm != kInvalidU32 && nm < self.materials_.size()) ? nm : 0u;
+                    if (safeM != pm) { pm = safeM; palChanged = true; }
+                }
+                restoredMeshes.insert(mi);
+            }
+            if (palChanged) ++self.meshPaletteRevision_;
         }
         if (!extRemap.empty()) self.remapExternalMaterialReferences(extRemap, &restoredMeshes);
         self.fullGpuUploadPending_ = true;
@@ -2240,15 +2482,27 @@ std::unordered_map<u32, u32> SceneStore::replaceMaterialsPreservingExternal(cons
 
 void SceneStore::remapExternalMaterialReferences(const std::unordered_map<u32, u32>& extRemap,
                                                  const std::unordered_set<u32>* skipMeshIndices) {
-    if (extRemap.empty() || !canonicalMeshesMut_) return;
+    if (extRemap.empty()) return;
     bool palMod = false;
-    for (u32 mi = 0; mi < static_cast<u32>(canonicalMeshesMut_->size()); ++mi) {
-        if (skipMeshIndices && skipMeshIndices->contains(mi)) continue;
-        auto& pal = (*canonicalMeshesMut_)[mi].materialPalette;
-        for (u32& gMid : pal) {
-            if (auto it = extRemap.find(gMid); it != extRemap.end() && it->second != gMid) {
-                gMid = it->second;
-                palMod = true;
+    if (canonicalMeshesMut_) {
+        for (u32 mi = 0; mi < static_cast<u32>(canonicalMeshesMut_->size()); ++mi) {
+            if (skipMeshIndices && skipMeshIndices->contains(mi)) continue;
+            auto& pal = (*canonicalMeshesMut_)[mi].materialPalette;
+            for (u32& gMid : pal) {
+                if (auto it = extRemap.find(gMid); it != extRemap.end() && it->second != gMid) {
+                    gMid = it->second;
+                    palMod = true;
+                }
+            }
+        }
+    } else {
+        for (auto& [mi, pal] : hostMeshPalettes_) {
+            if (skipMeshIndices && skipMeshIndices->contains(mi)) continue;
+            for (u32& gMid : pal) {
+                if (auto it = extRemap.find(gMid); it != extRemap.end() && it->second != gMid) {
+                    gMid = it->second;
+                    palMod = true;
+                }
             }
         }
     }
@@ -2306,6 +2560,15 @@ void SceneStore::eraseMaterialAtAndRemap(u32 removeIdx, std::vector<CanonicalMes
             }
         }
         if (palMod) ++meshPaletteRevision_;
+    } else if (!hostMeshPalettes_.empty()) {
+        bool palMod = false;
+        for (auto& [mi, pal] : hostMeshPalettes_) {
+            for (u32& oldM : pal) {
+                if (oldM == removeIdx) { oldM = 0u; palMod = true; }
+                else if (oldM != kInvalidU32 && oldM > removeIdx) { --oldM; palMod = true; }
+            }
+        }
+        if (palMod) ++meshPaletteRevision_;
     }
     ++materialRevision_;
     fullGpuUploadPending_ = true;
@@ -2347,6 +2610,14 @@ void SceneStore::insertMaterialAtAndRemap(u32 insertIdx, MaterialRecord mat) {
                     ++gMid;
                     palMod = true;
                 }
+            }
+        }
+        if (palMod) ++meshPaletteRevision_;
+    } else if (!hostMeshPalettes_.empty()) {
+        bool palMod = false;
+        for (auto& [mi, pal] : hostMeshPalettes_) {
+            for (u32& gMid : pal) {
+                if (gMid != kInvalidU32 && gMid >= clamped) { ++gMid; palMod = true; }
             }
         }
         if (palMod) ++meshPaletteRevision_;
@@ -2798,6 +3069,10 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc, Insert insert) {
     }
 
     guidMap_.emplace(guid, id);
+    if (deltaTrackEnabled_) {
+        if (deltaCreatedGuids_.size() < 4096u) deltaCreatedGuids_.push_back(guid);
+        else deltaStructureOverflow_ = true;
+    }
     depthOrderDirty_      = true;
     allTransformsDirty_   = true;
     fullGpuUploadPending_ = true;
@@ -2905,6 +3180,10 @@ void SceneStore::destroyEntity(EntityId id, bool freezeTargetOwner) {
     }
 
     const Guid128 doomedGuid = guids_[slot];
+    if (deltaTrackEnabled_) {
+        if (deltaDeletedGuids_.size() < 4096u) deltaDeletedGuids_.push_back(doomedGuid);
+        else deltaStructureOverflow_ = true;
+    }
     guidMap_.erase(doomedGuid);
     authorData_.eraseOwner(doomedGuid);
     fields_.eraseOwner(doomedGuid);
