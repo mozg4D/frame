@@ -116,15 +116,6 @@ inline float fpAngularBlend(float3 dA, float3 dB, float t) {
     return wB / max(wA + wB, 1e-12f);
 }
 
-inline float3 fpAimInPlane(float3 tangent, float3 targetDir, float3 fallback) {
-    float3 proj = targetDir - tangent * dot(targetDir, tangent);
-    float l = length(proj);
-    if (l > 1e-8f) return proj / l;
-    float3 fb = fallback - tangent * dot(fallback, tangent);
-    float fl = length(fb);
-    return fl > 1e-8f ? (fb / fl) : fpPerpVec(tangent);
-}
-
 inline float3 fpLagrange5(float3 p0, float3 p1, float3 p2, float3 p3, float3 p4, float t) {
     float u = clamp(t, 0.0f, 1.0f) * 4.0f;
     float u0 = u;

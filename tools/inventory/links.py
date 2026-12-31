@@ -320,7 +320,7 @@ def require_patch_drag_links(pc, web, objects, functions, exports, refs):
     entry = 'frame::app::SplineDragPreview::draw'
     dispatch = 'frame::render::Dx12SplinePatchGenerator::recordPlan'
     preview = 'frame::render::Dx12SplinePatchGenerator::recordPreview'
-    names = ['frame_wasm_fast_patch_jobs_v1', 'frame_wasm_fast_patch_edge_v2', 'frame_wasm_fast_patch_origin_v1']
+    names = ['frame_wasm_fast_patch_jobs_v1', 'frame_wasm_spline_samples_v1', 'frame_wasm_fast_patch_controls_v1']
     if ({'fast_patch_topology.cpp', 'rmf_ribbon_plan.cpp', 'gpu_spline_patch.cpp', 'scene_evaluation.cpp',
          'visbuf_renderer.cpp', 'main.cpp'} - objects
             or {begin, update, start, entry, dispatch, origin} - pc or origin not in web
@@ -378,7 +378,7 @@ def require_spline_links(pc, web, objects, functions, exports, refs, *, tangent_
         'tangentEdit': ('spline_authoring::editTangents', 'spline_edit::setVertexHandles',
                         ['tangent_ends', 'set_soft']),
         'tangentCarry': ('spline_authoring::TangentCarry::apply', 'spline_edit::ControlDrag::setHandle',
-                         ['carry_handles']),
+                         ['carry_handles', 'transform_v1']),
         'splineBoundary': ('(anonymous namespace)::readBoundaries', 'decodeSplineBlob', ['boundaries', 'delete_elements', 'set_sequence']),
     }
     result = {}
@@ -393,6 +393,8 @@ def require_spline_links(pc, web, objects, functions, exports, refs, *, tangent_
             proof = {caller, 'frame::spline_edit::subdivideSegmentAt'} <= pc and decision in web
         elif key == 'splineResolver' and caller not in pc:
             proof = resolver_calls and 'frame::resolveSplineCells' in pc and decision in pc and decision in web
+        elif key == 'tangentCarry':
+            proof = {decision, caller, 'frame::spline_edit::ControlDrag::apply'} <= pc
         elif key == 'tangentEdit' and caller not in pc:
             proof = tangent_calls and decision in pc and decision in web
         elif key == 'splineBoundary':

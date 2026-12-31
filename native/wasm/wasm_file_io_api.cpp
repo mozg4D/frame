@@ -1,5 +1,6 @@
 #include "frame_wasm_abi.hpp"
 #include "io/web_io.hpp"
+#include "io/field_reader.hpp"
 #include "io/polygon_import.hpp"
 #include "io/mesh_io.hpp"
 #include "core/expansion_budget.hpp"
@@ -75,76 +76,161 @@ struct WireWriter {
 } // namespace
 
 // =============================================================================
-// 1. SVG Decoder: returns "SVGO" binary wire response
+// SVG, DXF and STEP carry canonical SPL1 data and placed meshes in CAD1.
 // =============================================================================
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_decode_svg(const uint8_t* dataPtr,
-                                                 uint32_t byteLen,
-                                                 const uint8_t* namePtr,
-                                                 uint32_t nameLen) {
+FRAME_WASM_EXPORT u32 frame_wasm_read_cad(const u8* data, u32 length, u32 format,
+                                           const u8* name, u32 nameLength) {
     setLastError("");
-    if (!readableRange(dataPtr, byteLen, 1u) || !readableRange(namePtr, nameLen, 1u)) {
-        setLastError("Invalid SVG input buffer");
-        return 0u;
+    if (format < 1 || format > 3 || !readableRange(data, length) || !readableRange(name, nameLength)) {
+        setLastError("Invalid drawing input");
+        return 0;
     }
-    const std::span<const u8> bytes(dataPtr, byteLen);
-    const std::string_view fileName =
-        (namePtr && nameLen) ? std::string_view(reinterpret_cast<const char*>(namePtr), nameLen)
-                             : std::string_view("scene.svg");
-    io::ParsedSvgScene parsed{};
-    std::string err;
-    io::SvgDecodeOptions opts{};
-    opts.strictNamespace = true;
-    opts.preserveGroups  = true;
-    if (!io::decodeSvgWeb(bytes, fileName, parsed, &err, opts)) {
-        setLastError(err.empty() ? "SVG decode failed" : err);
-        return 0u;
-    }
-
+    const std::span<const u8> bytes(data, length);
+    const std::string_view file = nameLength ? std::string_view(reinterpret_cast<const char*>(name), nameLength)
+                                             : format == 1u ? "scene.svg" : "scene.dxf";
+    std::string error;
     WireWriter w;
-    w.buf.reserve(256u + parsed.objects.size() * 128u);
-    w.writeTag("SVGO");
-    w.writeU32(static_cast<uint32_t>(parsed.objects.size()));
-    for (const auto& o : parsed.objects) {
-        w.writeI32(o.parentIndex);
-        w.writeU8(o.isSpline ? 1u : 0u);
-        w.writeStr(o.name);
-        for (int k = 0; k < 12; ++k) w.writeF64(o.matrix[static_cast<size_t>(k)]);
-        if (o.isSpline) {
-            const auto& c = o.cage;
-            w.writeU32(c.nextId);
-            w.writeF64(c.approxAngle);
-            w.writeU32(static_cast<uint32_t>(c.vertices.size()));
-            for (const auto& v : c.vertices) {
-                w.writeStr(v.id);
-                w.writeF64(v.pos.x);
-                w.writeF64(v.pos.y);
-                w.writeF64(v.pos.z);
+    w.writeTag("CAD1");
+    w.writeU8(format == 2u);
+    auto row = [&](i32 parent, std::string_view title, bool visible, u8 kind) {
+        w.writeI32(parent);
+        w.writeStr(title);
+        w.writeU8(visible ? 3u : 2u);
+        w.writeU8(kind);
+    };
+    auto polygon = [&](std::span<const f32> positions, std::span<const u32> indices, const Mat4d* local) {
+        w.writeU32(static_cast<u32>(positions.size() / 3));
+        w.writeU32(static_cast<u32>(indices.size() / 3));
+        w.align4();
+        if (!local) w.writeRaw(positions.data(), positions.size_bytes());
+        else {
+            for (size_t j = 0; j < positions.size(); j += 3) {
+                const auto v = local->transformPoint({positions[j], positions[j + 1], positions[j + 2]});
+                constexpr auto max = std::numeric_limits<f32>::max();
+                if (!(std::abs(v.x) <= max && std::abs(v.y) <= max && std::abs(v.z) <= max)) {
+                    setLastError("STEP: placement exceeds Float32 range");
+                    return false;
+                }
+                const f32 xyz[]{static_cast<f32>(v.x), static_cast<f32>(v.y), static_cast<f32>(v.z)};
+                w.writeRaw(xyz, sizeof(xyz));
             }
-            w.writeU32(static_cast<uint32_t>(c.segments.size()));
-            for (const auto& s : c.segments) {
-                w.writeStr(s.id);
-                w.writeU32(s.a);
-                w.writeU32(s.b);
-                w.writeF64(s.ha.x); w.writeF64(s.ha.y); w.writeF64(s.ha.z);
-                w.writeF64(s.hb.x); w.writeF64(s.hb.y); w.writeF64(s.hb.z);
-                w.writeStr(s.sequence);
+        }
+        if (local && local->determinant3x3() < 0) {
+            for (size_t j = 0; j < indices.size(); j += 3) {
+                w.writeU32(indices[j]);
+                w.writeU32(indices[j + 2]);
+                w.writeU32(indices[j + 1]);
             }
-            w.writeU32(static_cast<uint32_t>(c.sequences.size()));
-            for (const auto& q : c.sequences) {
-                w.writeStr(q.id);
-                w.writeU8(q.closed ? 1u : 0u);
-                w.writeU32(q.first);
-                w.writeU32(static_cast<uint32_t>(q.segments.size()));
-                for (u32 si : q.segments) w.writeU32(si);
+        } else w.writeRaw(indices.data(), indices.size_bytes());
+        return true;
+    };
+    std::vector<u8> shape;
+    auto spline = [&](SplineCageData& cage) {
+        const SplineParamEntry angle{"angle approximation", cage.approxAngle};
+        const std::span<const SplineParamEntry> params(&angle, cage.approxAngle == SplineCageData{}.approxAngle ? 0 : 1);
+        if (!encodeSplineBlob(SplineShapeType::Spline, params, &cage, 1.0, shape, &error)) {
+            setLastError(error.empty() ? "Invalid drawing spline" : error);
+            return false;
+        }
+        cage = {};
+        w.writeU32(static_cast<u32>(shape.size()));
+        w.writeRaw(shape.data(), shape.size());
+        return true;
+    };
+    if (format == 1u) {
+        io::ParsedSvgScene scene;
+        if (!io::decodeSvgWeb(bytes, file, scene, &error)) {
+            setLastError(error.empty() ? "SVG decode failed" : error);
+            return 0;
+        }
+        w.writeU32(static_cast<u32>(scene.objects.size()));
+        for (auto& o : scene.objects) {
+            row(o.parentIndex, o.name, true, (o.isSpline ? 2u : 0u) | (o.parentIndex < 0 ? 4u : 0u));
+            if (o.parentIndex < 0) w.writeRaw(o.matrix.data(), sizeof(o.matrix));
+            if (o.isSpline && !spline(o.cage)) return 0;
+        }
+    } else if (format == 2u) {
+        io::ParsedDxfScene scene;
+        if (!io::parseDxfWeb(bytes, scene, &error)) {
+            setLastError(error.empty() ? "DXF parse failed" : error);
+            return 0;
+        }
+        w.writeStr(file);
+        const auto& r = scene.report;
+        w.writeStr(r.version);
+        w.writeStr(r.encoding);
+        w.writeU8(r.hasUnits);
+        w.writeI32(r.units);
+        w.writeF64(r.scale);
+        w.writeF64(static_cast<f64>(r.entities));
+        w.writeF64(static_cast<f64>(r.expanded));
+        w.writeF64(static_cast<f64>(r.curves));
+        w.writeF64(static_cast<f64>(r.triangles));
+        w.writeU8(r.partial);
+        auto counts = [&](const auto& fields) {
+            w.writeU32(static_cast<u32>(fields.size()));
+            for (const auto& [key, value] : fields) {
+                w.writeStr(key);
+                w.writeF64(static_cast<f64>(value));
             }
+        };
+        counts(r.skipped);
+        counts(r.features);
+        w.writeU32(static_cast<u32>(scene.items.size()) + 1);
+        auto title = file;
+        if (title.size() >= 4 && io::equalsIgnoreCase(title.substr(title.size() - 4), ".dxf")) title.remove_suffix(4);
+        row(-1, title, true, 0u);
+        for (auto& item : scene.items) {
+            row(0, item.name, item.visible, item.isMesh ? 1u : 2u);
+            if (item.isMesh) {
+                if (!polygon(item.vertices, item.indices, nullptr)) return 0;
+            } else if (!spline(item.cage)) return 0;
+        }
+    } else {
+        io::ParsedStepScene scene;
+        if (!io::parseStepWeb(bytes, scene, &error)) {
+            setLastError(error.empty() ? "STEP: parse failed" : error);
+            return 0;
+        }
+        // Keep shared prototypes until writing. Preflight all occurrences,
+        // including record headers, names and four-byte mesh alignment.
+        const bool assembly = !scene.instances.empty();
+        const size_t count = assembly ? scene.instances.size() : scene.parts.size();
+        auto part = [&](size_t i) -> const io::StepPart& {
+            return scene.parts[assembly ? scene.instances[i].part : i];
+        };
+        auto title = [&](size_t i) -> std::string_view {
+            return assembly ? scene.instances[i].name : scene.parts[i].name;
+        };
+        w.writeU32(static_cast<u32>(count));
+        u64 storage = w.buf.size();
+        constexpr u64 header = sizeof(i32) + sizeof(u32) + 2 + 2 * sizeof(u32);
+        for (size_t i = 0; i < count; ++i) {
+            const auto& p = part(i);
+            storage = (storage + header + title(i).size() + 3) & ~u64{3};
+            storage += u64{p.vertices.size()} * sizeof(f32) + u64{p.indices.size()} * sizeof(u32);
+            if (storage > UINT32_MAX || storage > w.buf.max_size()) {
+                setLastError("STEP: result exceeds addressable storage");
+                return 0;
+            }
+        }
+        if (storage > ExpansionBudget::available()) {
+            setLastError("STEP: insufficient memory for placed meshes");
+            return 0;
+        }
+        w.buf.reserve(static_cast<size_t>(storage));
+        for (size_t i = 0; i < count; ++i) {
+            const auto& p = part(i);
+            row(-1, title(i), true, 1u);
+            if (!polygon(p.vertices, p.indices, assembly ? &scene.instances[i].local : nullptr)) return 0;
         }
     }
     return storeBytesResult(std::move(w.buf));
 }
 
 // =============================================================================
-// 2. 3MF Decoder: returns "3MFO" binary wire response
+// 3MF Decoder: returns "3MFO" binary wire response
 // =============================================================================
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_decode_3mf(const uint8_t* dataPtr,
@@ -197,158 +283,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_decode_3mf(const uint8_t* dataPtr,
         w.writeStr(o.name);
         for (int k = 0; k < 12; ++k) w.writeF64(o.matrix[static_cast<size_t>(k)]);
         w.writeI32(o.meshIndex);
-    }
-    return storeBytesResult(std::move(w.buf));
-}
-
-// =============================================================================
-// 3. DXF Decoder: returns "DXFO" binary wire response
-// =============================================================================
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_parse_dxf(const uint8_t* dataPtr,
-                                                uint32_t byteLen) {
-    setLastError("");
-    if (!readableRange(dataPtr, byteLen, 1u)) {
-        setLastError("Invalid DXF input buffer");
-        return 0u;
-    }
-    io::ParsedDxfScene parsed{};
-    std::string err;
-    if (!io::parseDxfWeb(std::span<const u8>(dataPtr, byteLen), parsed, &err)) {
-        setLastError(err.empty() ? "DXF parse failed" : err);
-        return 0u;
-    }
-
-    WireWriter w;
-    w.buf.reserve(1024u + parsed.items.size() * 256u);
-    w.writeTag("DXFO");
-    const auto& r = parsed.report;
-    w.writeStr(r.version);
-    w.writeStr(r.encoding);
-    w.writeU8(r.hasUnits ? 1u : 0u);
-    w.writeI32(r.units);
-    w.writeF64(r.scale);
-    w.writeF64(static_cast<double>(r.entities));
-    w.writeF64(static_cast<double>(r.expanded));
-    w.writeF64(static_cast<double>(r.curves));
-    w.writeF64(static_cast<double>(r.triangles));
-    w.writeU8(r.partial ? 1u : 0u);
-    w.writeU32(static_cast<uint32_t>(r.skipped.size()));
-    for (const auto& [k, v] : r.skipped) {
-        w.writeStr(k);
-        w.writeF64(static_cast<double>(v));
-    }
-    w.writeU32(static_cast<uint32_t>(r.features.size()));
-    for (const auto& [k, v] : r.features) {
-        w.writeStr(k);
-        w.writeF64(static_cast<double>(v));
-    }
-
-    w.writeU32(static_cast<uint32_t>(parsed.items.size()));
-    for (const auto& it : parsed.items) {
-        w.writeStr(it.name);
-        w.writeU8(it.visible ? 1u : 0u);
-        w.writeU8(it.isMesh ? 1u : 0u);
-        if (it.isMesh) {
-            const uint32_t vc = static_cast<uint32_t>(it.vertices.size() / 3u);
-            const uint32_t tc = static_cast<uint32_t>(it.indices.size() / 3u);
-            w.writeU32(vc);
-            w.writeU32(tc);
-            w.align4();
-            w.writeRaw(it.vertices.data(), static_cast<size_t>(vc) * 12u);
-            w.writeRaw(it.indices.data(), static_cast<size_t>(tc) * 12u);
-        } else {
-            w.writeU32(static_cast<uint32_t>(it.paths.size()));
-            for (const auto& path : it.paths) {
-                w.writeU8(path.closed ? 1u : 0u);
-                w.writeU32(static_cast<uint32_t>(path.curves.size()));
-                w.align8();
-                for (const auto& c : path.curves) {
-                    for (int k = 0; k < 4; ++k) {
-                        w.writeF64(c[static_cast<size_t>(k)].x);
-                        w.writeF64(c[static_cast<size_t>(k)].y);
-                        w.writeF64(c[static_cast<size_t>(k)].z);
-                    }
-                }
-            }
-        }
-    }
-    return storeBytesResult(std::move(w.buf));
-}
-
-// =============================================================================
-// 4. STEP Decoder: returns "STPO" binary wire response
-// =============================================================================
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_parse_step(const uint8_t* dataPtr,
-                                                 uint32_t byteLen) {
-    setLastError("");
-    if (!readableRange(dataPtr, byteLen, 1u)) {
-        setLastError("Invalid STEP input buffer");
-        return 0u;
-    }
-    io::ParsedStepScene parsed{};
-    std::string err;
-    if (!io::parseStepWeb(std::span<const u8>(dataPtr, byteLen), parsed, &err)) {
-        setLastError(err.empty() ? "STEP: parse failed" : err);
-        return 0u;
-    }
-
-    // STPO carries placed meshes. Keep prototype sharing through decoding and
-    // write transformed positions directly into the final payload.
-    const bool assembly = !parsed.instances.empty();
-    const size_t count = assembly ? parsed.instances.size() : parsed.parts.size();
-    auto partAt = [&](size_t i) -> const io::StepPart& {
-        return parsed.parts[assembly ? parsed.instances[i].part : i];
-    };
-    auto nameAt = [&](size_t i) -> std::string_view {
-        return assembly ? parsed.instances[i].name : parsed.parts[i].name;
-    };
-    WireWriter w;
-    u64 bytes = 8;
-    for (size_t i = 0; i < count; ++i) {
-        const auto& p = partAt(i);
-        bytes = (bytes + 12 + nameAt(i).size() + 3) & ~u64{3};
-        bytes += static_cast<u64>(p.vertices.size()) * sizeof(f32) + static_cast<u64>(p.indices.size()) * sizeof(u32);
-        if (bytes > UINT32_MAX || bytes > w.buf.max_size()) {
-            setLastError("STEP: result exceeds addressable storage");
-            return 0u;
-        }
-    }
-    if (bytes > ExpansionBudget::available()) {
-        setLastError("STEP: insufficient memory for placed meshes");
-        return 0u;
-    }
-    w.buf.reserve(static_cast<size_t>(bytes));
-    w.writeTag("STPO");
-    w.writeU32(static_cast<u32>(count));
-    for (size_t i = 0; i < count; ++i) {
-        const auto& p = partAt(i);
-        w.writeStr(nameAt(i));
-        w.writeU32(static_cast<u32>(p.vertices.size() / 3));
-        w.writeU32(static_cast<u32>(p.indices.size() / 3));
-        w.align4();
-        const auto* local = assembly ? &parsed.instances[i].local : nullptr;
-        if (!local) w.writeRaw(p.vertices.data(), p.vertices.size() * sizeof(f32));
-        else {
-            for (size_t j = 0; j < p.vertices.size(); j += 3) {
-                const auto v = local->transformPoint({p.vertices[j], p.vertices[j + 1], p.vertices[j + 2]});
-                constexpr auto max = std::numeric_limits<f32>::max();
-                if (!(std::abs(v.x) <= max && std::abs(v.y) <= max && std::abs(v.z) <= max)) {
-                    setLastError("STEP: placement exceeds Float32 range");
-                    return 0u;
-                }
-                const f32 xyz[]{static_cast<f32>(v.x), static_cast<f32>(v.y), static_cast<f32>(v.z)};
-                w.writeRaw(xyz, sizeof(xyz));
-            }
-        }
-        if (local && local->determinant3x3() < 0) {
-            for (size_t j = 0; j < p.indices.size(); j += 3) {
-                w.writeU32(p.indices[j]);
-                w.writeU32(p.indices[j + 2]);
-                w.writeU32(p.indices[j + 1]);
-            }
-        } else w.writeRaw(p.indices.data(), p.indices.size() * sizeof(u32));
     }
     return storeBytesResult(std::move(w.buf));
 }
@@ -475,7 +409,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_obj_materials(uint32_t handle, const uint8
 }
 
 // =============================================================================
-// 5. glTF 2.0 / GLB Decoder: returns "GLTO" binary wire response
+// glTF 2.0 / GLB Decoder: returns "GLTO" binary wire response
 // =============================================================================
 
 // The worker keeps the primary allocation alive until this handle is freed.

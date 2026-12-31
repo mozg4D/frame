@@ -6,7 +6,6 @@
 #include "core/utf8_path.hpp"
 #include "core/protocol_json.hpp"
 #include "editor/plugin_contract.hpp"
-#include "geometry/spline_authoring.hpp"
 #include "geometry/spline_font.hpp"
 #include "geometry/spline_edit.hpp"
 #include "io/gltf_io.hpp"
@@ -684,6 +683,13 @@ bool exportSceneTo3mfBytes(const SceneStore& scene, std::span<const CanonicalMes
 // 4. SVG (Unified C++23 Web-Contract Decoder -> SceneStore)
 // =============================================================================
 
+static bool scaleDrawing(SplineCageData& cage, f64 scale) {
+    rescaleSplineCage(cage, scale);
+    for (const auto& v : cage.vertices) if (!finitePosition(v.pos)) return false;
+    for (const auto& e : cage.segments) if (!finitePosition(e.ha) || !finitePosition(e.hb)) return false;
+    return true;
+}
+
 static bool importSvgBytesImpl(std::span<const u8> bytes, const std::string& name, SceneStore& scene,
                     JobSystem& jobs, MeshImportResult& outResult,
                     bool merge, f64 mmToSceneScale, std::string* outError) {
@@ -706,18 +712,9 @@ static bool importSvgBytesImpl(std::span<const u8> bytes, const std::string& nam
         if (!o.isSpline) continue;
         ++splineCount;
         soleSplineIdx = i;
-        rescaleSplineCage(o.cage, mmToSceneScale);
-        for (const auto& v : o.cage.vertices) {
-            if (!finitePosition(v.pos)) {
-                if (outError) *outError = "Malformed or nonfinite SVG geometry";
-                return false;
-            }
-        }
-        for (const auto& e : o.cage.segments) {
-            if (!finitePosition(e.ha) || !finitePosition(e.hb)) {
-                if (outError) *outError = "Malformed or nonfinite SVG geometry";
-                return false;
-            }
+        if (!scaleDrawing(o.cage, mmToSceneScale)) {
+            if (outError) *outError = "Malformed or nonfinite SVG geometry";
+            return false;
         }
     }
     if (splineCount == 0u) {
@@ -919,90 +916,7 @@ static bool importDxfBytesImpl(std::span<const u8> bytes, const std::string& nam
     ParsedDxfScene parsed{};
     if (!parseDxfWeb(bytes, parsed, outError)) return false;
 
-    struct PreparedItem {
-        std::string    name;
-        bool           visible = true;
-        bool           isMesh  = false;
-        SplineCageData cage{};
-        CanonicalMesh  mesh{};
-    };
-    std::vector<PreparedItem> prepared;
-    prepared.reserve(parsed.items.size());
-
-    for (const auto& item : parsed.items) {
-        PreparedItem pi{};
-        pi.name    = item.name;
-        pi.visible = item.visible;
-        pi.isMesh  = item.isMesh;
-        if (item.isMesh) {
-            pi.mesh.positions.resize(item.vertices.size() / 3u);
-            for (size_t v = 0; v < pi.mesh.positions.size(); ++v) {
-                const Vec3d p{static_cast<f64>(item.vertices[v * 3u + 0u]) * mmToSceneScale,
-                              static_cast<f64>(item.vertices[v * 3u + 1u]) * mmToSceneScale,
-                              static_cast<f64>(item.vertices[v * 3u + 2u]) * mmToSceneScale};
-                if (!finitePosition(p)) {
-                    if (outError) *outError = "DXF mesh vertex outside finite Float32 range";
-                    return false;
-                }
-                pi.mesh.positions[v] = {static_cast<f32>(p.x), static_cast<f32>(p.y), static_cast<f32>(p.z)};
-            }
-            pi.mesh.indices = item.indices;
-            pi.mesh.name    = item.name;
-            pi.mesh.computeCreaseNormals();
-            pi.mesh.recomputeBounds();
-        } else {
-            pi.cage.version     = 2;
-            pi.cage.approxAngle = 5.0;
-            pi.cage.nextId      = 1;
-            for (const auto& path : item.paths) {
-                if (path.curves.empty()) continue;
-                SplineSequence seq{};
-                seq.id     = spline_authoring::nextBase36Id(pi.cage.nextId, 'q');
-                seq.closed = path.closed;
-                seq.first  = kInvalidU32;
-                u32 firstV = kInvalidU32, lastV = kInvalidU32;
-                for (size_t ci = 0; ci < path.curves.size(); ++ci) {
-                    const auto& c = path.curves[ci];
-                    const Vec3d p0 = c[0] * mmToSceneScale;
-                    const Vec3d p3 = c[3] * mmToSceneScale;
-                    const Vec3d ha = (c[1] - c[0]) * mmToSceneScale;
-                    const Vec3d hb = (c[2] - c[3]) * mmToSceneScale;
-                    if (!finitePosition(p0) || !finitePosition(p3) || !finitePosition(ha) || !finitePosition(hb)) {
-                        if (outError) *outError = "DXF curve outside finite Float32 range";
-                        return false;
-                    }
-                    if (lastV == kInvalidU32) {
-                        firstV = lastV = static_cast<u32>(pi.cage.vertices.size());
-                        pi.cage.vertices.push_back({spline_authoring::nextBase36Id(pi.cage.nextId, 'v'), p0});
-                    }
-                    u32 endV = kInvalidU32;
-                    if (path.closed && ci + 1 == path.curves.size()) {
-                        endV = firstV;
-                    } else {
-                        endV = static_cast<u32>(pi.cage.vertices.size());
-                        pi.cage.vertices.push_back({spline_authoring::nextBase36Id(pi.cage.nextId, 'v'), p3});
-                    }
-                    if (lastV != endV) {
-                        SplineSegment seg{};
-                        seg.id       = spline_authoring::nextBase36Id(pi.cage.nextId, 's');
-                        seg.a        = lastV;
-                        seg.b        = endV;
-                        seg.ha       = ha;
-                        seg.hb       = hb;
-                        seg.sequence = seq.id;
-                        const u32 segIdx = static_cast<u32>(pi.cage.segments.size());
-                        pi.cage.segments.push_back(std::move(seg));
-                        seq.segments.push_back(segIdx);
-                        if (seq.first == kInvalidU32) seq.first = lastV;
-                    }
-                    lastV = endV;
-                }
-                if (!seq.segments.empty()) pi.cage.sequences.push_back(std::move(seq));
-            }
-        }
-        prepared.push_back(std::move(pi));
-    }
-    if (prepared.empty()) {
+    if (parsed.items.empty()) {
         if (outError) *outError = "DXF contained no supported geometry";
         return false;
     }
@@ -1021,29 +935,45 @@ static bool importDxfBytesImpl(std::span<const u8> bytes, const std::string& nam
     ++outResult.importedEntities;
 
     Aabb3f totalBounds{};
-    for (auto& pi : prepared) {
+    for (auto& item : parsed.items) {
         EntityCreateDesc desc{};
         desc.guid    = nextImportGuid();
-        desc.name    = pi.name.empty() ? "0" : pi.name;
+        desc.name    = item.name.empty() ? "0" : item.name;
         desc.parent  = parentGroup;
-        desc.flags   = pi.visible ? (kEntityVisible | kEntityEnabled) : kEntityEnabled;
-        if (pi.isMesh) {
-            const u32 meshIdx = static_cast<u32>(meshBase + meshes.size());
-            const BoundingSphere4f sp = pi.mesh.sphere;
-            totalBounds.expand(pi.mesh.bounds.min);
-            totalBounds.expand(pi.mesh.bounds.max);
-            pi.mesh.name = desc.name;
-            meshes.push_back(std::move(pi.mesh));
-            desc.kind        = EntityKind::Mesh;
-            desc.meshIndex   = meshIdx;
-            desc.localSphere = sp;
+        desc.flags   = item.visible ? (kEntityVisible | kEntityEnabled) : kEntityEnabled;
+        if (item.isMesh) {
+            desc.kind = EntityKind::Mesh;
+            desc.meshIndex = static_cast<u32>(meshBase + meshes.size());
+            auto& mesh = meshes.emplace_back();
+            mesh.positions.resize(item.vertices.size() / 3u);
+            for (size_t v = 0; v < mesh.positions.size(); ++v) {
+                const Vec3d p{static_cast<f64>(item.vertices[v * 3u + 0u]) * mmToSceneScale,
+                              static_cast<f64>(item.vertices[v * 3u + 1u]) * mmToSceneScale,
+                              static_cast<f64>(item.vertices[v * 3u + 2u]) * mmToSceneScale};
+                if (!finitePosition(p)) {
+                    if (outError) *outError = "DXF mesh vertex outside finite Float32 range";
+                    return false;
+                }
+                mesh.positions[v] = {static_cast<f32>(p.x), static_cast<f32>(p.y), static_cast<f32>(p.z)};
+            }
+            mesh.indices = std::move(item.indices);
+            mesh.name = desc.name;
+            mesh.computeCreaseNormals();
+            mesh.recomputeBounds();
+            totalBounds.expand(mesh.bounds.min);
+            totalBounds.expand(mesh.bounds.max);
+            desc.localSphere = mesh.sphere;
             ++outResult.importedMeshes;
         } else {
-            const Aabb3f cb = spline_edit::computeCageAabb(pi.cage);
+            if (!scaleDrawing(item.cage, mmToSceneScale)) {
+                if (outError) *outError = "DXF curve outside finite Float32 range";
+                return false;
+            }
+            const Aabb3f cb = spline_edit::computeCageAabb(item.cage);
             totalBounds.expand(cb.min);
             totalBounds.expand(cb.max);
             desc.kind            = EntityKind::Spline;
-            desc.splineData.cage = std::move(pi.cage);
+            desc.splineData.cage = std::move(item.cage);
             desc.localSphere     = spline_edit::computeCageSphere(desc.splineData.cage);
         }
         const EntityId eid = scene.createEntity(desc);

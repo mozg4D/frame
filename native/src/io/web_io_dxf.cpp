@@ -4,6 +4,8 @@
 #include "geometry/position_index.hpp"
 
 #include "io/dxf_codepages.hpp"
+#include "io/drawing_cage.hpp"
+#include "core/rounding.hpp"
 #include "io/polygon_import.hpp"
 
 #include <algorithm>
@@ -622,7 +624,7 @@ bool parseDxfWeb(std::span<const u8> bytes,
     struct Bucket {
         std::string                                     name;
         bool                                            visible = true;
-        std::vector<DxfCurvePath>                       paths;
+        DrawingPath                                    path{5};
         std::vector<f32>                                vertices;
         std::vector<u32>                                indices;
         geometry::PositionIndex                         weld;
@@ -713,39 +715,43 @@ bool parseDxfWeb(std::span<const u8> bytes,
         return DxfStatus::Ok;
     };
 
-    auto addPath = [&](Bucket& target, const std::vector<std::array<Vec3d, 4>>& curves,
+    auto addPath = [&](Bucket& target, std::span<std::array<Vec3d, 4>> curves,
                        const Affine12& m, bool closed) -> DxfStatus {
         if (curves.empty()) return DxfStatus::Ok;
-        if (!active.empty() && !expansion.take(u64{curves.size()} * sizeof(curves[0]))) return overflow();
-        std::vector<std::array<Vec3d, 4>> res(curves.size());
-        for (size_t i = 0; i < curves.size(); ++i) {
-            for (int k = 0; k < 4; ++k) {
-                if (!axisConvert(dxfTransform(m, curves[i][k]), res[i][k])) {
-                    return DxfStatus::EntityError;
-                }
+        constexpr u64 spanBytes = sizeof(SplineSegment) + sizeof(SplineVertex) + sizeof(u32);
+        if (!active.empty() && !expansion.take(u64{curves.size()} * spanBytes)) return overflow();
+        // The entity gives up its control points after this call.
+        for (auto& cubic : curves) {
+            for (auto& p : cubic) {
+                if (!axisConvert(dxfTransform(m, p), p)) return DxfStatus::EntityError;
+                p = {canonicalZero(p.x), canonicalZero(p.y), canonicalZero(p.z)};
             }
         }
         auto sameP = [&](Vec3d a, Vec3d b) -> bool {
             return norm3(a - b) <= std::max(1e-6, norm3(a) * 1e-12);
         };
-        std::vector<std::vector<std::array<Vec3d, 4>>> runs;
-        std::vector<std::array<Vec3d, 4>> run;
-        for (auto c : res) {
-            if (!run.empty() && !sameP(c[0], run.back()[3])) {
-                runs.push_back(std::move(run));
-                run.clear();
-            }
-            if (!run.empty()) c[0] = run.back()[3];
-            run.push_back(c);
-        }
-        if (!run.empty()) runs.push_back(std::move(run));
-        if (runs.size() > 1) feature("disconnectedCurveSequences");
-        for (auto& r : runs) {
-            const bool join = sameP(r.front()[0], r.back()[3]);
-            if (join && closed) r.back()[3] = r.front()[0];
-            out.report.curves += r.size();
-            target.paths.push_back({closed && join, std::move(r)});
+        auto& path = target.path;
+        auto emit = [&](const auto& controls, bool close) {
+            return path.append(controls[1], controls[2], controls[3], close);
+        };
+        for (size_t start = 0; start < curves.size();) {
+            size_t end = start + 1;
+            while (end < curves.size() && sameP(curves[end][0], curves[end-1][3])) ++end;
+            if (!start && end < curves.size()) feature("disconnectedCurveSequences");
+            const Vec3d origin = curves[start][0];
+            const bool join = closed && sameP(origin, curves[end-1][3]);
             if (closed && !join) feature("openBoundaryPreserved");
+            if (!path.beginPath(origin)) return overflow();
+            path.cage.sequences.back().closed = join;
+            for (size_t i = start; i < end; ++i) {
+                const bool close = join && i + 1 == end;
+                const auto& c = curves[i];
+                if (close && i == start) {
+                    if (!DrawingPath::splitLoop(origin, c[1], c[2], emit)) return overflow();
+                } else if (!emit(c, close)) return overflow();
+            }
+            out.report.curves += end - start;
+            start = end;
         }
         return DxfStatus::Ok;
     };
@@ -1236,7 +1242,7 @@ bool parseDxfWeb(std::span<const u8> bytes,
             }
 
             if (t == "LINE") {
-                std::vector<std::array<Vec3d, 4>> c = {makeLine(ptOf(a), ptOf(a, 11))};
+                std::array<Vec3d, 4> c[]{makeLine(ptOf(a), ptOf(a, 11))};
                 est = addPath(buckets[bIdx], c, m, false);
             } else if (t == "CIRCLE" || t == "ARC") {
                 const f64 radius = oneNum(a, 40, 0.0);
@@ -1485,12 +1491,12 @@ bool parseDxfWeb(std::span<const u8> bytes,
     if (vst == DxfStatus::Fatal) return bad(fatalMsg.empty() ? "fatal error" : fatalMsg);
 
     for (auto& b : buckets) {
-        if (!b.paths.empty()) {
+        if (!b.path.cage.segments.empty()) {
             DxfItem it{};
             it.name = b.name;
             it.visible = b.visible;
             it.isMesh = false;
-            it.paths = std::move(b.paths);
+            it.cage = std::move(b.path.cage);
             out.items.push_back(std::move(it));
         }
         if (!b.indices.empty()) {

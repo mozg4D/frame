@@ -58,7 +58,7 @@ void EditorUi::resetForNewScene() {
     activeMapSlot_       = 0;
     selectedMaterials_.clear();
     materialAnchor_      = kInvalidU32;
-    renameMatIdx_        = kInvalidU32;
+    renameMaterial_      = {};
     selectedTexCardIdx_  = kInvalidU32;
     editFieldId_         = kNumNone;
     editDirty_           = false;
@@ -223,11 +223,16 @@ bool EditorUi::handleShelfShortcut(SceneStore& scene, const gpu::WindowInputStat
 void EditorUi::beginRenameSelectedEntity(const SceneStore& scene) {
     const EntityId sel = scene.selectedEntity();
     if (!sel.isValid() || !scene.isAlive(sel)) return;
-    editFieldId_       = kNumNone;
-    editingDoc_        = false;
-    textEditMode_      = TextEditMode::RenameEntity;
-    textEditEntity_    = sel;
-    textEditBuffer_    = scene.names()[scene.toDense(sel)];
+    beginNameEdit(TextEditMode::RenameEntity, scene.names()[scene.toDense(sel)], sel);
+}
+
+void EditorUi::beginNameEdit(TextEditMode mode, const std::string& name, EntityId entity, Guid128 material) {
+    editFieldId_ = kNumNone;
+    editingDoc_ = textPointer_ = false;
+    textEditMode_ = mode;
+    textEditEntity_ = entity;
+    renameMaterial_ = material;
+    textEditBuffer_ = name;
     textHistory_.clear();
     textField_ = {0,textEditBuffer_.size(),false,true};
 }
@@ -261,6 +266,10 @@ u32 EditorUi::entityPaletteColor(const SceneStore& scene, u32 denseSlot) {
     return palette::kErrorRed;
 }
 
+bool EditorUi::hasMenuActivation(u32 key) const {
+    return menuOpen_ && menuFocusIdx_ >= 0 && (key == VK_RETURN || key == VK_SPACE);
+}
+
 void EditorUi::openMenu(f32 xPx, f32 yPx, std::string owner, std::vector<PopupMenuItem> items) {
     menuItems_.clear();
     for (auto& it : items) {
@@ -275,6 +284,9 @@ void EditorUi::openMenu(f32 xPx, f32 yPx, std::string owner, std::vector<PopupMe
     menuPosPx_              = {xPx, yPx};
     menuScrollDip_          = 0;
     menuOwner_              = std::move(owner);
+    ++menuRevision_;
+    menuMaterial_ = {};
+    menuHeldKey_ = 0;
     menuFocusIdx_           = -1;
     hoverMenuLeaveStartSec_ = -1.0;
 }

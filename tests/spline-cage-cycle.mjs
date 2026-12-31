@@ -4,13 +4,12 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {H} from './hash-codec-fixture.mjs';
 import {extractBetween} from './source-extract.mjs';
-import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
+import {loadActualBrowserFrameWasmCore,loadSplineCodec} from './wasm-browser-core.mjs';
 import {connectNativeBridge, option, repoRoot} from './native-test-harness.mjs';
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const frameWasm=await loadActualBrowserFrameWasmCore();
-const codec=Function('globalThis','defaults','definitions',extractBetween(html,'function frameCellLoops(','// The cubic kernel')
-  +';return createFrameSplineCodec(["spline"]);')({frameWasm},type=>({...frameWasm.creationCatalog().byKey.get(type).defaults}),{spline:['Spline','',{'angle approximation':10}]});
+const codec=loadSplineCodec(html,frameWasm);
 const id='123456789abcdef0123456789abcdef0';
 const expected={
   version:2,next:73,approximation:{angle:13},vertices:{v1:[1.123456789012345,0,0],v2:[8,0,0]},

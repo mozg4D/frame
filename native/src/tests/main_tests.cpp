@@ -22,6 +22,7 @@
 #include "editor/spline_ops_edit.hpp"
 #include "editor/mesh_ops_edit.hpp"
 #include "editor/animation_edit.hpp"
+#include "scene/curves_dependency.hpp"
 #include "editor/morph_edit.hpp"
 #include "editor/physics_edit.hpp"
 #include "editor/solo_edit.hpp"
@@ -6268,7 +6269,9 @@ static void testCadInteractiveSplinesAndGenerators(JobSystem& jobs) {
     CHECK(length(splitPt25 - origPt25) < 1e-6 && length(splitPt75 - origPt75) < 1e-6, "Split halves match original cubic curve");
 
     // 2. Smooth handle mirroring, toggle smooth, extrude segments & auto-weld
-    CHECK(spline_edit::moveSplineHandle(circle, 0, false, {-0.4, 0.3, 0.0}, true), "moveSplineHandle succeeds");
+    spline_edit::ControlDrag circleDrag;
+    CHECK(circleDrag.bind(circle,{.activeHandle={0,false}}) &&
+          circleDrag.setHandle(circle,{-0.4,0.3,0.0},false), "Editing the segment end succeeds");
     const Vec3d h0 = normalize(circle.segments[0].hb);
     const Vec3d h4 = normalize(circle.segments[4].ha);
     CHECK(dot(h0, h4) < -0.999, "Mirrored opposite Bezier handle stays C1 collinear");
@@ -7482,18 +7485,65 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
         sibling.a = 2; sibling.b = 0; sibling.hb = {0, 0.001, 0};
         cage.freeHandles = {{0, {0.003, 0, 0}, {0, 1e-13, 0}}};
         auto& free = cage.freeHandles.front();
-        CHECK(spline_edit::moveSplineHandle(cage, 0, true, {0, 0, -0.002}, true) &&
+        spline_edit::ControlDrag drag;
+        CHECK(!drag.bind(cage,{.activeHandle={2,true}}) && !drag.relatch(cage) &&
+              !drag.setHandle(cage,{0,0,1},false) && driver.ha.z == 0.001,
+              "An invalid handle cannot relatch or mutate the cage");
+        auto changed=cage;
+        changed.segments[1].b=1;
+        CHECK(drag.bind(cage,{.activeHandle={0,true}}) && !drag.relatch(changed) &&
+              !drag.setHandle(changed,{0,0,1},false) && changed.segments[0].ha.z == 0.001,
+              "Stale endpoint references reject before any driver is changed");
+        CHECK(drag.bind(cage,{.activeHandle={0,true}}) &&
+              drag.setHandle(cage,{0,0,-0.002},false) &&
               std::abs(sibling.hb.y - 0.002) < 1e-15 && std::abs(free.in.x + 0.006) < 1e-15 &&
               std::abs(free.out.y - 2e-13) < 1e-26, "U4 180-degree reversal preserves the Web branch convention");
-        CHECK(spline_edit::moveSplineHandle(cage, 0, true, {0, 0, 0}, true) &&
-              spline_edit::moveSplineHandle(cage, 0, true, {0.001, 0, 0}, true) &&
+        CHECK(drag.relatch(cage) && drag.setHandle(cage, {0, 0, 0}, false) &&
+              drag.relatch(cage) && drag.setHandle(cage, {0.001, 0, 0}, false) &&
               std::abs(sibling.hb.y - 0.002) < 1e-15, "U4 a degenerate driver does not reorient siblings");
-        CHECK(spline_edit::moveSplineHandle(cage, 0, true, {0, 0.001, 0}, false) &&
+        CHECK(drag.relatch(cage) && drag.setHandle(cage, {0, 0.001, 0}, true) &&
               std::abs(free.in.x + 0.006) < 1e-15 && std::abs(sibling.hb.y - 0.002) < 1e-15,
               "U4 independent motion leaves all siblings alone");
-        CHECK(spline_edit::moveSplineHandle(cage, 0, true, {0, 0, 0.003}, true) &&
+        CHECK(drag.relatch(cage) && drag.setHandle(cage, {0, 0, 0.003}, false) &&
               std::abs(sibling.hb.z - 0.006) < 1e-15 && std::abs(free.in.x + 0.018) < 1e-15,
               "U4 quarter turn scales free and segment handles together");
+    }
+
+    // Selected anchors transform all incident vectors. Unselected anchors
+    // keep their original positions when only the handle tip moves.
+    {
+        SplineCageData cage;
+        cage.vertices.resize(3);
+        cage.vertices[0].pos = {1,2,3};
+        cage.vertices[1].pos = {4,5,6};
+        cage.vertices[2].pos = {7,8,9};
+        cage.segments.resize(2);
+        auto& first = cage.segments[0];
+        auto& second = cage.segments[1];
+        first.a=0; first.b=1; first.ha={0,0,1}; first.hb={1,0,0};
+        second.a=2; second.b=0; second.ha={0,2,0}; second.hb={0,1,0};
+        cage.freeHandles={{0,{1,2,3},{1,-1,2}}, {2,{5,4,3},{3,4,5}}};
+        const auto initial=cage;
+        spline_edit::SplineSelection selection;
+        selection.selectSegment(0,false,false);
+        spline_edit::ControlDrag drag;
+        Mat4d affine=Mat4d::scale({2,3,4});
+        affine.m[4]=1;affine.m[12]=7;affine.m[13]=-2;affine.m[14]=0.125;
+        const auto same=[](Vec3d a,Vec3d b){return length(a-b)==0;};
+        CHECK(drag.bind(cage,selection)&&drag.apply(cage,affine)&&drag.apply(cage,affine)&&
+              same(cage.vertices[0].pos,{11,4,12.125})&&same(cage.vertices[1].pos,{20,13,24.125})&&
+              same(first.ha,{0,0,4})&&same(first.hb,{2,0,0})&&same(second.hb,{1,3,0})&&same(second.ha,{0,2,0})&&
+              same(cage.freeHandles[0].in,{4,6,12})&&same(cage.freeHandles[0].out,{1,-3,8})&&
+              same(cage.freeHandles[1].in,{5,4,3})&&same(cage.freeHandles[1].out,{3,4,5}),
+              "Absolute affine edit transforms incident and free vectors once and keeps untouched ends");
+        CHECK(drag.apply(cage,Mat4d::identity())&&drag.unchanged(cage,initial),
+              "Identity restores the exact selected control state");
+        selection.clear();
+        selection.selectHandle({0,true});
+        cage.vertices[0].pos={1e16,1e16,1e16};
+        CHECK(drag.bind(cage,selection)&&drag.apply(cage,Mat4d::translation({0.25,-0.5,0.125}),true)&&
+              same(first.ha,{0.25,-0.5,1.125})&&same(second.hb,{0,1,0})&&same(cage.freeHandles[0].in,{1,2,3}),
+              "Independent tangent translation preserves sub-ULP handle motion at distant anchors");
     }
 
     // Replaying the same absolute gizmo delta must not keep scaling a free handle.
@@ -7586,11 +7636,11 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
         cage.segments.resize(1);
         cage.segments[0].a = 0; cage.segments[0].b = 1;
         cage.segments[0].ha = {0, 1e-7, 0};
-        spline_edit::setVertexHandlesSoft(cage, 0);
+        spline_edit::setVertexHandles(cage, std::array{0u}, spline_edit::TangentMode::Soft);
         CHECK(cage.segments[0].ha.x == 0 && cage.segments[0].ha.y == 1e-7,
               "U4 Soft preserves a usable 0.0001 mm handle");
         cage.segments[0].ha = {0, 1e-10, 0};
-        spline_edit::setVertexHandlesSoft(cage, 0);
+        spline_edit::setVertexHandles(cage, std::array{0u}, spline_edit::TangentMode::Soft);
         CHECK(std::abs(cage.segments[0].ha.x - 0.001 / 3) < 1e-15 && cage.segments[0].ha.y == 0,
               "U4 Soft regenerates a sub-threshold handle from its chord");
         cage.segments.resize(2);
@@ -7598,7 +7648,7 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
         cage.segments[0].id = "a"; cage.segments[1].id = "b";
         cage.segments[0].ha = cage.segments[1].ha = {0.001, 0, 0};
         cage.segments[0].hb = {0, 1e-11, 1e-11};
-        spline_edit::setVertexHandlesSoft(cage, 0);
+        spline_edit::setVertexHandles(cage, std::array{0u}, spline_edit::TangentMode::Soft);
         const auto& h = cage.segments[0].ha;
         CHECK(std::abs(h.y - 0.001 / std::sqrt(2.0)) < 1e-15 && std::abs(h.z - h.y) < 1e-15,
               "U4 Soft uses the opposite handles for coincident incoming directions");
@@ -7627,11 +7677,11 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
         CHECK(std::abs(cage.freeHandles[2].out.z - 0.004) < 1e-15 &&
               !spline_edit::setVertexHandles(cage, selection, Mode::Equal),
               "U4 floating handles equalize and a repeated Equal is a no-op");
-        CHECK(spline_edit::setVertexHandlesHard(cage, 2) &&
+        CHECK(spline_edit::setVertexHandles(cage, std::array{2u}, spline_edit::TangentMode::Hard) &&
               length(cage.freeHandles[2].in) == 0 && length(cage.freeHandles[2].out) == 0 &&
-              !spline_edit::setVertexHandlesHard(cage, 2), "U4 free-only Hard edits count exactly once");
+              !spline_edit::setVertexHandles(cage, std::array{2u}, spline_edit::TangentMode::Hard), "U4 free-only Hard edits count exactly once");
         edge.ha = {};
-        CHECK(!spline_edit::equalizeVertexHandles(cage, 0) && cage.freeHandles[0].out.x == 0.09,
+        CHECK(!spline_edit::setVertexHandles(cage, std::array{0u}, spline_edit::TangentMode::Equal) && cage.freeHandles[0].out.x == 0.09,
               "U4 a zero segment still masks its free side");
     }
 
@@ -10481,9 +10531,23 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
         input.releaseLeft(mx, panel.y + 69, true, false); tick();
         CHECK(browser.isEditingText() && !shelfKey('D') && scene.materials().size() == 6,
               "Inline shelf rename owns shortcuts and cannot duplicate the material");
-
-
-
+        const auto renameDepth = scene.undoDepth();
+        input.textInput = "  Painted  "; tick();
+        input.focusLost = true; tick();
+        CHECK(!browser.isEditingText() && scene.materials()[1].name == "Painted" && scene.undoDepth() == renameDepth + 1,
+              "Leaving an inline material name trims and commits exactly once");
+        CHECK(scene.undo() && scene.materials()[1].name == "mat3", "Inline material rename undoes in one step");
+        tick();
+        input.pressLeft(mx, panel.y + 69, true); tick();
+        input.releaseLeft(mx, panel.y + 69, true, false); tick();
+        const auto other = scene.materials()[2];
+        input.textInput = "Stale"; tick();
+        CHECK(browser.isEditingText() && scene.deleteMaterialWithUndo(1), "Remove a material while editing its label");
+        const auto removedAt = scene.undoDepth();
+        input.keyPressed = VK_RETURN; tick();
+        CHECK(!browser.isEditingText() && scene.materials()[1].uid == other.uid &&
+              scene.materials()[1].name == other.name && scene.undoDepth() == removedAt,
+              "Late Enter cannot rename a replacement material in the same slot");
     }
 
     // A command and its item are a single hit target. Distinct item numbers
@@ -10491,6 +10555,7 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
     {
         ui::UiContext tree;
         gpu::WindowInputState input;
+        ui::UiContext::ActionOwner owner{{1, 0}};
         const auto frameButton = [&](ui::UiAction action) {
             uiRenderer.beginFrame(256, 128, 1.0f);
             tree.beginLayout(uiRenderer, 256, 128, 1.0f);
@@ -10500,6 +10565,7 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
             tree.beginBox(button, action);
             tree.endBox();
             tree.endLayoutAndEmit(input);
+            tree.matchOwner([&](ui::UiAction) { return owner; });
             input.beginFrame();
         };
         for (const u32 index : {32u, 64u, 512u, 2000u, 100000u, kInvalidU32}) {
@@ -10531,6 +10597,18 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
         input.keyPressed = VK_ESCAPE; frameButton(first);
         contextRelease(); frameButton(first);
         CHECK(!tree.rightClickedAction(), "Escape disarms a held context button");
+        input.pressLeft(8, 8); frameButton(first);
+        ++owner.object.lo;
+        input.releaseLeft(8, 8, true, false); frameButton(first);
+        CHECK(!tree.clickedAction(), "Release cannot target another object at the same row");
+        input.pressLeft(8, 8, true); frameButton(first);
+        ++owner.asset.lo;
+        input.releaseLeft(8, 8, true, false); frameButton(first);
+        CHECK(!tree.doubleClickedAction(), "Double click cannot target a replacement material");
+        contextPress(); frameButton(first);
+        ++owner.revision;
+        contextRelease(); frameButton(first);
+        CHECK(!tree.rightClickedAction(), "An identically numbered command on a new menu cannot take a pending release");
     }
     {
         SceneStore scene;
@@ -10558,8 +10636,19 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
         CHECK(browser.contextMenuOwner() == "recents" && browser.contextMenuItems().size() == paths.size(),
               "Recent menu retains all paths");
         tick(VK_END);
-        CHECK(tick(VK_RETURN) == ui::EditorHostEvent::OpenRecentFile && browser.pendingRecentFilePath() == paths.back(),
-              "End and Enter dispatch recent item beyond the first 64 rows");
+        CHECK(tick(VK_RETURN) == ui::EditorHostEvent::None && browser.pendingRecentFilePath().empty(),
+              "Enter waits for key-up on the focused menu row");
+        tick(VK_HOME);
+        input.keyReleased = VK_RETURN;
+        CHECK(tick(0) == ui::EditorHostEvent::None && browser.pendingRecentFilePath().empty(),
+              "Moving menu focus cancels the held Enter");
+        input.keyReleased = 0;
+        tick(VK_END);
+        tick(VK_RETURN);
+        input.keyReleased = VK_RETURN;
+        CHECK(tick(0) == ui::EditorHostEvent::OpenRecentFile && browser.pendingRecentFilePath() == paths.back(),
+              "End and Enter release dispatch the matching recent item beyond the first 64 rows");
+        CHECK(tick(0) == ui::EditorHostEvent::None, "A second release never repeats the menu command");
     }
 
     {
@@ -17104,38 +17193,40 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
             CHECK(nearSplit != kInvalidU32, "W6.3 OP-09.02 subdivideSegmentAt supports near-endpoint t=5e-4");
         }
 
-        // OP-09.04: moveSplineHandle proportional scaling, valence>=3, 180-deg flip, Soft/Hard/Equal, & mid-drag Ctrl latch!
+        // OP-09.04: ControlDrag proportional scaling, valence>=3, 180-deg flip, Soft/Hard/Equal, & mid-drag Ctrl latch!
         {
             SplineCageData circ = spline_edit::makeCircleSpline(1.0, 2);
             // Initially seg0.ha and seg3.hb meet at vert 0 with equal length k = 0.5522847...
             const f64 origLen = length(circ.segments[3].hb);
             const Vec3d doubledHa = circ.segments[0].ha * 2.0;
-            CHECK(spline_edit::moveSplineHandle(circ, 0u, true, doubledHa, true), "W6.3 OP-09.04 moveSplineHandle doubled");
+            spline_edit::ControlDrag drag;
+            CHECK(drag.bind(circ,{.activeHandle={0,true}}) && drag.setHandle(circ,doubledHa,false),
+                  "W6.3 OP-09.04 doubled driver");
             CHECK(std::abs(length(circ.segments[3].hb) - origLen * 2.0) < 1e-6,
-                  "W6.3 OP-09.04 moveSplineHandle scales sibling handle proportionally (newLen/oldLen)");
+                  "W6.3 OP-09.04 ControlDrag scales sibling handle proportionally (newLen/oldLen)");
 
             // 180-deg flip
             const Vec3d flippedHa = -doubledHa;
-            CHECK(spline_edit::moveSplineHandle(circ, 0u, true, flippedHa, true), "W6.3 OP-09.04 180-deg flip");
+            CHECK(drag.relatch(circ) && drag.setHandle(circ,flippedHa,false), "W6.3 OP-09.04 180-deg flip");
             CHECK(dot(normalize(circ.segments[0].ha), normalize(circ.segments[3].hb)) < -0.9999,
                   "W6.3 OP-09.04 180-deg handle flip keeps sibling strictly opposite collinear");
 
             // Hard -> Soft -> broken corner -> Soft -> Equal
-            CHECK(spline_edit::setVertexHandlesHard(circ, 0u) && length(circ.segments[0].ha) < 1e-9,
+            CHECK(spline_edit::setVertexHandles(circ, std::array{0u}, spline_edit::TangentMode::Hard) && length(circ.segments[0].ha) < 1e-9,
                   "W6.3 OP-09.04 Hard zeroes incident handles");
-            CHECK(spline_edit::setVertexHandlesSoft(circ, 0u) &&
+            CHECK(spline_edit::setVertexHandles(circ, std::array{0u}, spline_edit::TangentMode::Soft) &&
                   dot(normalize(circ.segments[0].ha), normalize(circ.segments[3].hb)) < -0.999,
                   "W6.3 OP-09.04 Soft restores collinear tangents from hard corner");
             // Break corner explicitly (non-collinear) -> Soft MUST smooth it too!
             circ.segments[0].ha = {0.3, 0.3, 0.0};
             circ.segments[3].hb = {0.3, -0.3, 0.0};
-            CHECK(spline_edit::setVertexHandlesSoft(circ, 0u) &&
+            CHECK(spline_edit::setVertexHandles(circ, std::array{0u}, spline_edit::TangentMode::Soft) &&
                   dot(normalize(circ.segments[0].ha), normalize(circ.segments[3].hb)) < -0.999,
                   "W6.3 OP-09.04 Soft also smooths broken non-collinear degree-2 corners");
             // Equal ignores zero-length or equalizes asymmetric opposite handles to 0.5*(h0-h1)
             circ.segments[0].ha = {0.0, 0.8, 0.0};
             circ.segments[3].hb = {0.0, -0.2, 0.0};
-            CHECK(spline_edit::equalizeVertexHandles(circ, 0u) &&
+            CHECK(spline_edit::setVertexHandles(circ, std::array{0u}, spline_edit::TangentMode::Equal) &&
                   std::abs(length(circ.segments[0].ha) - 0.5) < 1e-6 &&
                   std::abs(length(circ.segments[3].hb) - 0.5) < 1e-6,
                   "W6.3 OP-09.04 Equal sets exact symmetric 0.5*(h0-h1) handle lengths");
@@ -18243,6 +18334,60 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
               "OP-13.01 Animation evaluates all material tracks (s/l/emm/bump/ior/sss/sssRadius)");
     }
 
+    {
+        hash::HashDocument layered{};
+        SceneStore ids;
+        for (u32 i = 0; i < 4; ++i) {
+            auto& material = layered.materials.emplace_back();
+            material.uid = ids.allocateFreshGuid();
+            material.name = "Layer " + std::to_string(i);
+            material.params = {i * 45.0, 80, 50};
+        }
+        auto& owner = layered.objects.emplace_back();
+        owner.name = "Mask precedence";
+        owner.id = ids.allocateFreshGuid();
+        owner.positions = {0,0,0, 100,0,0, 100,100,0, 0,100,0, -100,0,0, 0,-100,0};
+        owner.indices = {0,1,2, 0,2,3, 0,3,4, 0,4,5};
+        owner.projection = {1250,0,0, 0,375,0, 0,0,-800, 20,40,60};
+        owner.materialTags = {
+            {ids.allocateFreshGuid(), layered.materials[0].uid, {15}},
+            {ids.allocateFreshGuid(), layered.materials[1].uid, {}},
+            {ids.allocateFreshGuid(), layered.materials[2].uid, {6}},
+            {ids.allocateFreshGuid(), layered.materials[3].uid, {4}},
+            {ids.allocateFreshGuid(), layered.materials[0].uid, {0}}
+        };
+        std::vector<u8> encoded;
+        const auto verify = [&](const hash::HashDocument& source, bool save) {
+            SceneStore loaded;
+            std::vector<CanonicalMesh> meshData;
+            hash::HashImportResult report;
+            if (!hash::importHashToScene(source, loaded, meshData, jobs, report) || meshData.size() != 1 ||
+                report.importedFaceMasks != 4) return false;
+            const auto key = loaded.findByGuid(owner.id);
+            const auto* tags = loaded.materialTags(key);
+            const auto& polygon = meshData.front();
+            if (!tags || tags->size() != 5 || tags->back().authoredFaceMaskBytes != 1 ||
+                !tags->back().faceIndices.empty() || polygon.triMaterialIds.size() != 4 ||
+                !polygon.hasCustomUvProjection || polygon.uvProjectionMatrix.m[0] != 1.25 ||
+                polygon.uvProjectionMatrix.m[12] != .02) return false;
+            const auto face = [&](u32 f) {
+                const auto slot = polygon.triMaterialIds[f];
+                return slot ? polygon.materialPalette[slot-1] : loaded.materialIds()[loaded.toDense(key)];
+            };
+            const u32 expected[] = {1,2,3,1};
+            for (u32 f = 0; f < 4; ++f)
+                if (face(f) != loaded.findMaterialByGuid(layered.materials[expected[f]].uid)) return false;
+            if (save) return hash::exportSceneToHash(loaded, meshData, encoded);
+            return true;
+        };
+        for (u8 state : {u8{0}, u8{1}, u8{2}, u8{3}}) {
+            owner.flags = state;
+            hash::HashDocument restored;
+            CHECK(verify(layered, true) && hash::decodeHashBytes(encoded, restored) && verify(restored, false),
+                  "Rightmost HASH material wins across a base reset, overlap, empty mask, visibility and enable flags");
+        }
+    }
+
     // =========================================================================
     // OP-13.02 & OP-13.03 & OP-13.04: Map Slots, Channels, Hidden Cards, Shelf Batch Delete & Masked Tags
     // =========================================================================
@@ -18320,9 +18465,9 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
               sc.materials()[id1].metalChannel == 2u &&
               sc.materials()[id1].mapAssets[kMapRough] == a0,
               "OP-13.02 Unpacking MetalRough preserves B->Metal (2) and binds new Roughness map");
-        CHECK(sc.setMaterialMapChannelWithUndo(id1, kMapRough, 0u) &&
+        CHECK(sc.setMaterialMapAssetWithUndo(id1, kMapRough, a0, {.channel = 0u}) &&
               sc.materials()[id1].roughChannel == 0u,
-              "OP-13.02 setMaterialMapChannelWithUndo switches Roughness channel");
+              "OP-13.02 Existing map assignment switches Roughness channel");
         CHECK(sc.undo() && sc.materials()[id1].roughChannel == 1u,
               "OP-13.02 Undo restores previous Roughness channel");
 
@@ -19893,7 +20038,7 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
                 SplineCageData softCube{};
                 CHECK(parametric::generateParamSolidCage(cb, softCube) && softCube.vertices.size() == 8u,
                       "Cube generates 8-vertex cage");
-                for (u32 vi = 0; vi < 8u; ++vi) spline_edit::setVertexHandlesSoft(softCube, vi);
+                for (u32 vi = 0; vi < 8u; ++vi) spline_edit::setVertexHandles(softCube, {&vi, 1}, spline_edit::TangentMode::Soft);
                 CanonicalMesh scCad{}, scOrg{};
                 CHECK(evaluateSplinePatch(softCube, SplinePatchOptions{.mode = SplinePatchMode::Cad, .subdiv = 6}, scCad) &&
                       evaluateSplinePatch(softCube, SplinePatchOptions{.mode = SplinePatchMode::Organic, .subdiv = 10}, scOrg),
@@ -20828,7 +20973,8 @@ static void testCadFileDepth() {
     dxf += "0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nB255\n10\n1\n20\n0\n70\n3\n44\n10\n0\nENDSEC\n0\nEOF\n";
     io::ParsedDxfScene drawing;
     CHECK(io::parseDxfWeb(bytes(dxf), drawing, &error) && drawing.items.size() == 1 &&
-          drawing.items[0].paths.size() == 3 && drawing.items[0].paths[2].curves[0][0].x == 276,
+          drawing.items[0].cage.sequences.size() == 3 && drawing.items[0].cage.vertices.size() == 6 &&
+          drawing.items[0].cage.sequences[2].first == 4 && drawing.items[0].cage.vertices[4].pos.x == 276,
           "DXF traverses nested block arrays in order without changing placement");
     dxf.replace(dxf.find("2\nB254\n10\n1"), 6, "2\nB255");
     CHECK(!io::parseDxfWeb(bytes(dxf), drawing, &error) && error.find("cyclic") != std::string::npos,
@@ -23990,6 +24136,38 @@ static void testU6aAnimationMorphPhysics(JobSystem& jobs) {
               "U6a exitMorphEditClock restores exact saved frame and duration");
     }
 
+    {
+        AnimationTrack uneven, flat;
+        constexpr f64 duration = 49152;
+        uneven.keys.resize(2);
+        auto& firstKey = uneven.keys.front();
+        auto& lastKey = uneven.keys.back();
+        firstKey.autoTangent = lastKey.autoTangent = false;
+        lastKey.frame = duration;
+        firstKey.outTangent = {duration / 3, 1};
+        lastKey.inTangent = {-duration / 3, -1};
+        const auto curve = anim::curvesDependency(uneven, flat);
+        f64 maxDeviation = 0;
+        for (size_t i = 1; i < curve.points.size(); ++i) {
+            const auto& a = curve.points[i-1];
+            const auto& b = curve.points[i];
+            for (f64 f = a.frame + 1; f < b.frame; ++f) {
+                const auto t = f / duration;
+                const auto linear = std::lerp(a.value[0], b.value[0], (f - a.frame) / (b.frame - a.frame));
+                maxDeviation = std::max(maxDeviation, std::abs(linear - 3 * t * (1 - t) * (1 - 2 * t)));
+            }
+        }
+        CHECK(curve.points.size() > 200 && curve.bounds[0].lo < -.2886 && curve.bounds[0].hi > .2886 &&
+              maxDeviation <= 1e-4 * curve.bounds[0].span, "Dependency curve resolves both sides of an inflection");
+        firstKey.interp = InterpMode::Step;
+        lastKey.frame = 9007199254740992.;
+        lastKey.value = 1;
+        const auto hold = anim::curvesDependency(uneven, flat);
+        CHECK(hold.points.size() == 3 && hold.points[1].frame == lastKey.frame - 1 &&
+              hold.points[1].value[0] == 0 && hold.points.back().value[0] == 1,
+              "Step holds through the last integer before a distant key");
+    }
+
     // Exercise the same AnimationTrack adapters as the native Curves panel.
     {
         AnimationTrack track;
@@ -26527,7 +26705,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
             c6.fills = {{{{{0,false},{1,false},{2,false},{3,false},{4,false},{5,false}}}}};
             FastPatchTopologyResult res;
             CHECK(compileFastPatchTopology(c6, {}, res, &fpErr) && res.gpuCellCount == 1u &&
-                  res.cellDefs[0] == 4u && res.virtualEdgeEndpoints.size() == 4u,
+                  res.cellDefs[0] == 4u && res.edgeEndpoints.size() == res.baseEdgeCount * 2u + 4u,
                   "FastPatch collinear 6-sided cell collapses to 4-sided with 2 virtual edges");
         }
         // 4. Flat cap with hole + custom patchUV (byIndex & byKey) + ringEdges + reuse + standalone hard edges
@@ -26576,6 +26754,19 @@ static void testSharedPwaCore(JobSystem& jobs) {
                                             nullptr, standaloneHard, &fpErr) &&
                   standaloneHard == cold.patchHardEdges,
                   "FastPatch standalone computeFastPatchHardEdges matches compiled result");
+            const u32 ids[] = {0xff700001u, 0xff70000du};
+            const Vec3d pts[] = {{1e7,0,0}, {1e7+.125,1,0}}, handles[] = {{2,3,4},{-2,1,-4}};
+            const u32 localEnds[] = {0,1};
+            Vec4f localPts[2], sparsePts[2], localEdges[6], sparseEdges[6];
+            ControlBounds localBounds{}, sparseBounds{};
+            localBounds.origin = sparseBounds.origin = {1e7,0,0};
+            CHECK(packControls({pts, localEnds, {}, handles, {}, true}, localPts, localEdges, &localBounds) &&
+                  packControls({pts, ids, {}, handles, ids, true}, sparsePts, sparseEdges, &sparseBounds) &&
+                  sparsePts[1].x == .125f && localPts[1].x == sparsePts[1].x &&
+                  std::bit_cast<u32>(sparseEdges[0].w) == ids[0] && std::bit_cast<u32>(sparseEdges[1].w) == ids[1] &&
+                  std::memcmp(localEdges+2, sparseEdges+2, 4*sizeof(Vec4f)) == 0 &&
+                  sparseBounds.min.x == localBounds.min.x && sparseBounds.max.z == localBounds.max.z,
+                  "Compact Organic controls retain distant local offsets, global IDs and exact density rows");
             FastPatchReuseInput reuseIn;
             constexpr u32 dirtyEdges[] = {0u, 2u}, dirtyCells[] = {0u};
             reuseIn.dirtyEdges = dirtyEdges;
@@ -28700,8 +28891,9 @@ static void testSharedPwaCore(JobSystem& jobs) {
             CHECK(io::parseDxfWeb({reinterpret_cast<const u8*>(dxfCp.data()), dxfCp.size()}, dxfRes, &dxfErr),
                   "Phase 5b-1 parseDxfWeb parses ANSI_1251 + \\U+03A9 + inch DXF");
             CHECK(dxfRes.items.size() == 1u && dxfRes.items[0].name == expectedUtf8Layer &&
-                  !dxfRes.items[0].paths.empty() && !dxfRes.items[0].paths[0].curves.empty() &&
-                  std::abs(dxfRes.items[0].paths[0].curves[0][3].x - 25.4) < 1e-9,
+                  dxfRes.items[0].cage.sequences.size() == 1 && dxfRes.items[0].cage.segments.size() == 1 &&
+                  dxfRes.items[0].cage.vertices.size() == 2 && dxfRes.items[0].cage.segments[0].b == 1 &&
+                  std::abs(dxfRes.items[0].cage.vertices[1].pos.x - 25.4) < 1e-9,
                   "Phase 5b-1 parseDxfWeb decodes Cyrillic+Omega layer name and 1 in = 25.4 mm");
 
             SceneStore sDxfUni; std::vector<CanonicalMesh> mDxfUni; io::MeshImportResult rDxfUni{};

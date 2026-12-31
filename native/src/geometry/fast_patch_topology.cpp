@@ -254,6 +254,73 @@ bool controlOrigin(Vec3d lo, Vec3d hi, Vec3d& offset, f64 unitsPerMm) {
     return true;
 }
 
+bool packControls(const PatchControls& in, std::span<Vec4f> positions, std::span<Vec4f> edges,
+                  ControlBounds* bounds, bool chooseOrigin) {
+    const size_t nv = in.vertices.size(), ne = in.endpoints.size() / 2;
+    const bool sparse = !in.vertexIds.empty();
+    if (nv > UINT32_MAX || ne > UINT32_MAX || in.endpoints.size() % 2 ||
+        in.edges.size() > ne || (!in.handles.empty() && in.handles.size() != 2 * ne) ||
+        positions.size() != nv || edges.size() != in.edgeRows() ||
+        (sparse && (in.vertexIds.size() != nv || chooseOrigin))) return false;
+
+    const auto finite = [](Vec3d p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); };
+    Vec3d origin = bounds ? bounds->origin : Vec3d{};
+    if (!finite(origin)) return false;
+    SplineCageData::Bounds box;
+    if (bounds && sparse) box = {bounds->min, bounds->max};
+    else if (nv) {
+        const Vec3d p = chooseOrigin ? in.vertices[0] : in.vertices[0] - origin;
+        box = {p, p};
+    } else box = {{}, {}};
+
+    for (size_t i = 0; i < nv; ++i) {
+        if (sparse && i && in.vertexIds[i-1] >= in.vertexIds[i]) return false;
+        const Vec3d p = in.vertices[i];
+        if (!finite(p)) return false;
+        positions[i] = packControl(p - origin);
+        if (bounds) box.expand(chooseOrigin ? p : p - origin);
+    }
+    // Density uses compact Float32 vertex rows. Shaders receive global IDs.
+    for (size_t k = 0; k < 2 * ne; ++k) {
+        const u32 id = in.endpoints[k];
+        size_t i = id;
+        if (sparse) {
+            const auto it = std::lower_bound(in.vertexIds.begin(), in.vertexIds.end(), id);
+            if (it == in.vertexIds.end() || *it != id) return false;
+            i = static_cast<size_t>(it - in.vertexIds.begin());
+        } else if (i >= nv) return false;
+        Vec3d h{};
+        if (!in.handles.empty()) h = in.handles[k];
+        else if (k / 2 < in.edges.size()) h = (k & 1u) ? in.edges[k / 2].hb : in.edges[k / 2].ha;
+        if (!finite(h)) return false;
+        edges[k] = packControl(h, in.organic ? static_cast<u32>(i) : id);
+        if (bounds) box.expand((chooseOrigin ? in.vertices[i] : in.vertices[i] - origin) + h);
+    }
+
+    if (bounds) {
+        if (chooseOrigin) {
+            Vec3d next{};
+            const bool shifted = controlOrigin(box.min, box.max, next);
+            const Vec3d d = next - origin;
+            if (shifted != bounds->shifted() || std::max({std::abs(d.x), std::abs(d.y), std::abs(d.z)}) > 1e-3) {
+                bounds->origin = origin = next;
+                for (size_t i = 0; i < nv; ++i) positions[i] = packControl(in.vertices[i] - origin);
+            }
+            box.min = box.min - origin;
+            box.max = box.max - origin;
+        }
+        if (!finite(box.min) || !finite(box.max)) return false;
+        bounds->min = box.min;
+        bounds->max = box.max;
+    }
+    if (in.organic && ne) {
+        if (!spline_sampling::packOrganicEdgeDensities(&positions[0].x, static_cast<u32>(nv),
+                &edges[0].x, static_cast<u32>(ne), 0, static_cast<u32>(ne))) return false;
+        if (sparse) for (size_t k = 0; k < 2 * ne; ++k) edges[k].w = std::bit_cast<f32>(in.endpoints[k]);
+    }
+    return true;
+}
+
 IncidentJobs& IncidentJobs::begin() {
     static thread_local IncidentJobs scratch;
     scratch.edges.clear();
@@ -1070,88 +1137,69 @@ std::string buildSortedEdgeKey(const FastPatchCageInput& cage, const FastPatchCe
     return key;
 }
 
-} // namespace
-
-FastPatchWirePackResult packFastPatchWire(const u32* indicesPtr,
-                                          u32 triCount,
-                                          const u32* cageEdgePairsPtr,
-                                          const u32* cageEdgeRefsPtr,
-                                          u32 cagePairCount) {
-    FastPatchWirePackResult out;
-    out.triCount = triCount;
-
-    FlatMapU64ToU64 cageMap(cagePairCount);
-    for (u32 i = 0; i < cagePairCount; ++i) {
-        const u64 k = packUndirectedEdge(cageEdgePairsPtr[i * 2u], cageEdgePairsPtr[i * 2u + 1u]);
-        const u64 ref = (static_cast<u64>(cageEdgeRefsPtr[i * 2u]) << 32) |
-                        static_cast<u64>(cageEdgeRefsPtr[i * 2u + 1u]);
-        cageMap.insert(k, ref, true);
-    }
-
-    const size_t estEdges = (size_t(triCount) * 3 + cagePairCount + 1) / 2;
-    FlatMapU64ToU64<false> edgeMap(estEdges);
-    out.lines.reserve(estEdges * 2u);
-    out.triWireFlags.resize(triCount, 0u);
-
-    u32 uniqueEdges = 0u;
-    for (u32 f = 0; f < triCount; ++f) {
-        const u32 a = indicesPtr[f * 3u];
-        const u32 b = indicesPtr[f * 3u + 1u];
-        const u32 c = indicesPtr[f * 3u + 2u];
-        const u64 k0 = packUndirectedEdge(b, c);
-        const u64 k1 = packUndirectedEdge(c, a);
-        const u64 k2 = packUndirectedEdge(a, b);
-        u32 mask = 0u;
-        if (cageMap.find(k0)) mask |= 1u;
-        if (cageMap.find(k1)) mask |= 2u;
-        if (cageMap.find(k2)) mask |= 4u;
-        out.triWireFlags[f] = mask;
-
-        const u32 eu[3] = {b, c, a};
-        const u32 ev[3] = {c, a, b};
-        const u64 ek[3] = {k0, k1, k2};
-        for (int s = 0; s < 3; ++s) {
-            if (edgeMap.insert(ek[s], uniqueEdges, false)) {
-                const u32 u = eu[s], v = ev[s];
-                out.lines.push_back(u < v ? u : v);
-                out.lines.push_back(u < v ? v : u);
-                ++uniqueEdges;
+// Classify each triangle once against the canonical rim. DX12 needs the
+// compact byte, WebGPU also needs a unique line stream and lookup by edge.
+bool classifyWire(FastPatchTopologyResult& out, const FlatMapU64ToU64<>& rim,
+                  size_t boundary, bool emitLines) {
+    const auto visit = [&](auto* flags, auto&& edge) {
+        for (size_t t = 0; t < out.triangleCount; ++t) {
+            const u32* tri = out.indices.data() + t * 3;
+            u8 mask = 0;
+            for (unsigned s = 0; s < 3; ++s) {
+                const u32 a = tri[(s + 1) % 3], b = tri[(s + 2) % 3];
+                const u64 key = packUndirectedEdge(a, b);
+                u64 ref = 0;
+                const bool hit = rim.find(key, &ref);
+                if (hit) mask |= static_cast<u8>(1u << s);
+                edge(key, a, b, hit, ref);
             }
+            flags[t] = mask;
         }
+    };
+    if (!emitLines) {
+        out.triEdgeFlags.resize(out.triangleCount);
+        visit(out.triEdgeFlags.data(), [](u64, u32, u32, bool, u64) {});
+        return true;
     }
 
-    out.uniqueEdges = uniqueEdges;
-    const u32 blocks = (uniqueEdges + 31u) / 32u;
-    out.wireMasks.assign(1u + static_cast<size_t>(triCount) + static_cast<size_t>(blocks) * 2u, 0u);
-    out.wireMasks[0] = 1u;
-    if (triCount > 0u) {
-        std::memcpy(out.wireMasks.data() + 1u, out.triWireFlags.data(), static_cast<size_t>(triCount) * sizeof(u32));
-    }
-
-    std::vector<u32> cageLineIndices;
-    cageLineIndices.reserve(static_cast<size_t>(cagePairCount) * 2u);
-    out.cageSubEdges.reserve(static_cast<size_t>(cagePairCount) * 3u);
-    for (u32 e = 0; e < uniqueEdges; ++e) {
-        const u64 k = packUndirectedEdge(out.lines[e * 2u], out.lines[e * 2u + 1u]);
-        u64 ref = 0u;
-        if (cageMap.find(k, &ref)) {
-            out.wireMasks[1u + triCount + (e >> 5u)] |= (1u << (e & 31u));
-            cageLineIndices.push_back(e * 2u);
-            cageLineIndices.push_back(e * 2u + 1u);
-            out.cageSubEdges.push_back(e);
+    const size_t estimate = (out.indices.size() + boundary + 1) / 2;
+    FlatMapU64ToU64<false> seen(estimate);
+    out.lines.reserve(estimate * 2);
+    out.lineStream.reserve(5 + 2 * boundary);
+    out.lineStream.resize(5);
+    out.lineStream[1] = 1;
+    out.cageSubEdges.reserve(2 * boundary);
+    const size_t firstBlock = 1 + size_t(out.triangleCount);
+    out.wireMasks.reserve(firstBlock + 2 * ((estimate + 31) / 32));
+    out.wireMasks.resize(firstBlock);
+    out.wireMasks[0] = 1; // No highlight table attached.
+    visit(out.wireMasks.data() + 1, [&](u64 key, u32 a, u32 b, bool hit, u64 ref) {
+        if (!seen.insert(key, 0)) return;
+        const u32 start = static_cast<u32>(out.lines.size());
+        out.lines.push_back(std::min(a, b));
+        out.lines.push_back(std::max(a, b));
+        if (hit) {
+            out.lineStream.push_back(start);
+            out.lineStream.push_back(start + 1);
             out.cageSubEdges.push_back(static_cast<u32>(ref >> 32));
-            out.cageSubEdges.push_back(static_cast<u32>(ref & 0xffffffffu));
+            out.cageSubEdges.push_back(static_cast<u32>(ref));
         }
+    });
+    if (out.lines.size() > UINT32_MAX) return false;
+    out.uniqueEdges = static_cast<u32>(out.lines.size() / 2);
+    out.lineStream[0] = static_cast<u32>(out.lineStream.size() - 5);
+    const size_t blocks = (size_t(out.uniqueEdges) + 31) / 32;
+    out.wireMasks.resize(firstBlock + 2 * blocks);
+    for (size_t i = 5; i < out.lineStream.size(); i += 2) {
+        const u32 e = out.lineStream[i] / 2;
+        const size_t block = firstBlock + (e >> 5);
+        if (!out.wireMasks[block]) out.wireMasks[block + blocks] = static_cast<u32>((i - 5) / 2) + 1;
+        out.wireMasks[block] |= 1u << (e & 31);
     }
-
-    out.lineStream.resize(5u + cageLineIndices.size(), 0u);
-    out.lineStream[0] = static_cast<u32>(cageLineIndices.size());
-    out.lineStream[1] = 1u;
-    if (!cageLineIndices.empty()) {
-        std::memcpy(out.lineStream.data() + 5u, cageLineIndices.data(), cageLineIndices.size() * sizeof(u32));
-    }
-    return out;
+    return true;
 }
+
+} // namespace
 
 bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
                                const u32* edgeSubdivs,
@@ -1874,7 +1922,8 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
     }
 
     const u64 totalCageSubEdges64 = u64(boundaryVertCount) - Vcage + Ecage;
-    if (totalCageSubEdges64 > std::min<u64>(UINT32_MAX / 3, SIZE_MAX / 32)) {
+    if (totalCageSubEdges64 > SIZE_MAX / 32 ||
+        (options.computeWirePack && totalCageSubEdges64 > (UINT32_MAX - 5) / 2)) {
         if (outError) *outError = "FastPatch cage edge index overflow";
         return false;
     }
@@ -1953,21 +2002,13 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
         return edgeVertOffset[eid] + (idx - 1u);
     };
 
-    FlatMapU64ToU64<false> cageSubEdgeSet(totalCageSubEdges);
-    std::vector<u32> cageEdgePairs;
-    std::vector<u32> cageEdgeRefs;
-    cageEdgePairs.reserve(totalCageSubEdges * 2);
-    cageEdgeRefs.reserve(totalCageSubEdges * 2);
+    FlatMapU64ToU64<> rim(totalCageSubEdges);
     for (size_t eid = 0; eid < Ecage; ++eid) {
         const u32 n = edgeSubdivs[eid];
         for (u32 k = 0; k < n; ++k) {
             const u32 va = edgeVert(static_cast<u32>(eid), false, k);
             const u32 vb = edgeVert(static_cast<u32>(eid), false, k + 1u);
-            cageSubEdgeSet.insert(packUndirectedEdge(va, vb), 1u, true);
-            cageEdgePairs.push_back(va);
-            cageEdgePairs.push_back(vb);
-            cageEdgeRefs.push_back(static_cast<u32>(eid));
-            cageEdgeRefs.push_back(k);
+            rim.insert(packUndirectedEdge(va, vb), (u64(eid) << 32) | k, true);
         }
     }
 
@@ -1987,7 +2028,6 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
     std::vector<u32> faceRanges(Fcage * 2, 0u);
     std::vector<u32> cellRanges(Fcage * 2, 0u);
     std::vector<f32> uvList;
-    std::vector<u32> virtualEdgeEndpoints;
 
     const bool hasUV = options.hasPatchUv;
     if (!angular && effOrgSubdiv > 1 && std::all_of(cage.fills.begin(), cage.fills.end(),
@@ -2224,9 +2264,13 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
                 S[k].rev = rev;
             } else {
                 anyMerged = true;
-                const u32 vEid = static_cast<u32>(Ecage + virtualEdgeEndpoints.size() / 2);
-                virtualEdgeEndpoints.push_back(g.startVert);
-                virtualEdgeEndpoints.push_back(g.endVert);
+                if (edgeEndpoints.size() > edgeEndpoints.max_size() - 2 || edgeEndpoints.size() / 2 > UINT32_MAX / 2) {
+                    if (outError) *outError = "FastPatch virtual edge index overflow";
+                    return false;
+                }
+                const u32 vEid = static_cast<u32>(edgeEndpoints.size() / 2);
+                edgeEndpoints.push_back(g.startVert);
+                edgeEndpoints.push_back(g.endVert);
                 packed[k] = vEid << 1;
                 const Vec3d& p0 = cage.vertices[g.startVert];
                 const Vec3d& p3 = cage.vertices[g.endVert];
@@ -2362,8 +2406,8 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
             };
 
             if (nu == 1u && nv == 1u) {
-                const bool b02 = cageSubEdgeSet.find(packUndirectedEdge(cv0[0], cv0[2]));
-                const bool b13 = cageSubEdgeSet.find(packUndirectedEdge(cv0[1], cv0[3]));
+                const bool b02 = rim.find(packUndirectedEdge(cv0[0], cv0[2]));
+                const bool b13 = rim.find(packUndirectedEdge(cv0[1], cv0[3]));
                 if (!b02) {
                     emitTri(cv0[0], ca0[0], cv0[1], ca0[1], cv0[2], ca0[2], flip, hasUV ? &cuv0[0] : nullptr, hasUV ? &cuv0[1] : nullptr, hasUV ? &cuv0[2] : nullptr);
                     emitTri(cv0[0], ca0[0], cv0[2], ca0[2], cv0[3], ca0[3], flip, hasUV ? &cuv0[0] : nullptr, hasUV ? &cuv0[2] : nullptr, hasUV ? &cuv0[3] : nullptr);
@@ -3262,7 +3306,7 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
                 patchHardEdges.push_back(p.second);
             }
         } else {
-            const FastPatchReuseInput* hardReuse = (virtualEdgeEndpoints.empty() && deferredFlatCaps.empty()) ? reuse : nullptr;
+            const FastPatchReuseInput* hardReuse = (edgeEndpoints.size() == 2 * Ecage && deferredFlatCaps.empty()) ? reuse : nullptr;
             if (!computeFastPatchHardEdges(cage, edgeSubdivs.data(), static_cast<u32>(Ecage),
                                            edgeEndpoints.data(), edgeVertOffset.data(), hardReuse,
                                            patchHardEdges, outError, parameters)) {
@@ -3280,7 +3324,7 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
     bool hasIncidence = false;
     std::vector<u32> incStarts;
     std::vector<u32> incCells;
-    if (virtualEdgeEndpoints.empty() && deferredFlatCaps.empty() && jobOffsets.size() == 2u * (gpuCellCount + 1u)) {
+    if (edgeEndpoints.size() == 2 * Ecage && deferredFlatCaps.empty() && jobOffsets.size() == 2u * (gpuCellCount + 1u)) {
         incStarts.assign(Ecage + 1, 0u);
         size_t totalSides = 0;
         for (size_t i = 0; i < cellDefsList.size(); i += 8) {
@@ -3325,11 +3369,6 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
         std::memcpy(aliasTasks.data() + start, knotTBits.data(), knotCount * sizeof(u32));
     }
 
-    std::vector<u32> allEdgeEndpoints = std::move(edgeEndpoints);
-    if (!virtualEdgeEndpoints.empty()) {
-        allEdgeEndpoints.insert(allEdgeEndpoints.end(), virtualEdgeEndpoints.begin(), virtualEdgeEndpoints.end());
-    }
-
     out.mode = mode;
     out.subdiv = effSubdiv;
     out.rawSubdiv = rawSubdiv;
@@ -3345,12 +3384,9 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
     out.knotCount = knotCount;
     out.hasIncidence = hasIncidence;
     out.baseEdgeCount = static_cast<u32>(Ecage);
-    out.virtualEdgeEndpoints = std::move(virtualEdgeEndpoints);
-    out.edgeEndpoints = std::move(allEdgeEndpoints);
+    out.edgeEndpoints = std::move(edgeEndpoints);
     out.edgeSubdivs = std::move(edgeSubdivs);
     out.edgeVertOffset = std::move(edgeVertOffset);
-    out.cageEdgePairs = std::move(cageEdgePairs);
-    out.cageEdgeRefs = std::move(cageEdgeRefs);
     out.patchHardEdges = std::move(patchHardEdges);
     out.cellDefs = std::move(cellDefsList);
     out.cellToFill = std::move(cellToFill);
@@ -3368,21 +3404,10 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
     out.cellRanges = std::move(cellRanges);
     out.uv = std::move(uvList);
 
-    if (options.computeWirePack) {
-        auto wire = packFastPatchWire(
-            out.indices.empty() ? nullptr : out.indices.data(),
-            out.triangleCount,
-            out.cageEdgePairs.empty() ? nullptr : out.cageEdgePairs.data(),
-            out.cageEdgeRefs.empty() ? nullptr : out.cageEdgeRefs.data(),
-            static_cast<u32>(out.cageEdgePairs.size() / 2));
-        out.uniqueEdges = wire.uniqueEdges;
-        out.lines = std::move(wire.lines);
-        out.wireMasks = std::move(wire.wireMasks);
-        out.triWireFlags = std::move(wire.triWireFlags);
-        out.lineStream = std::move(wire.lineStream);
-        out.cageSubEdges = std::move(wire.cageSubEdges);
+    if (!classifyWire(out, rim, totalCageSubEdges, options.computeWirePack)) {
+        if (outError) *outError = "FastPatch line index overflow";
+        return false;
     }
-
     return true;
 }
 

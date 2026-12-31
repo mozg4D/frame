@@ -65,7 +65,6 @@ enum class EditorHostEvent : u32 {
     ToggleIsolate,
     ToggleSplineDraw,
     ToggleSplineLineCut,
-    QuadPatchAttachToggle,
     LoadMaterialMap,
     ApplyLibraryTexture,
     AssignMaterialAtViewport,
@@ -138,7 +137,6 @@ enum class EditorHostEvent : u32 {
     MorphUpdateActivePose,
     PhysicsPinSelectedVerts,
     PhysicsUnpinSelectedVerts,
-    CurvatureAttachToggle,
     CameraExportViewPng,
     CameraCancelExport,
     CameraRenderPng,
@@ -368,11 +366,13 @@ public:
         menuItems_.clear();
         menuOwner_.clear();
         menuFocusIdx_           = -1;
+        menuHeldKey_            = 0;
         hoverMenuLeaveStartSec_ = -1.0;
         menuDragReleaseArmed_   = false;
         menuPressOriginAct_     = 0u;
     }
     bool isContextMenuOpen() const { return menuOpen_; }
+    bool hasMenuActivation(u32 key) const;
     const std::vector<PopupMenuItem>& contextMenuItems() const { return menuItems_; }
     const std::string& contextMenuOwner() const { return menuOwner_; }
 
@@ -531,11 +531,6 @@ public:
     bool        pendingCreaseRecordUndo() const { return pendingCreaseRecordUndo_; }
     f64         pendingCreaseBeforeDeg() const { return pendingCreaseBeforeDeg_; }
     f64         pendingSoftSelRadius() const { return pendingSoftSelRadius_; }
-    void        selectQuadPatchTag(EntityId owner) {
-        selectedTagKind_  = SelectedTagKind::QuadPatch;
-        selectedTagOwner_ = owner;
-        activeTab_        = PanelTab::Attributes;
-    }
     bool        deleteSelectedTag(SceneStore& scene, EditorHostEvent* outHostEvent = nullptr);
     bool        consumeBrowserClearedComponents() {
         const bool v = browserClearedComponents_;
@@ -567,7 +562,10 @@ public:
 
     const std::filesystem::path& pendingTexturePath() const { return pendingTexturePath_; }
     const std::filesystem::path& pendingRecentFilePath() const { return pendingRecentFile_; }
-    void        setRecentFiles(std::vector<std::filesystem::path> paths) { recentFiles_ = std::move(paths); }
+    void setRecentFiles(std::vector<std::filesystem::path> paths) {
+        if (menuOwner_ == "recents" && paths != recentFiles_) closeContextMenu();
+        recentFiles_ = std::move(paths);
+    }
     u32         pendingDetachedPaneIdx() const { return pendingDetachedPaneIdx_; }
 
     void scrollToSelected(SceneStore& scene);
@@ -861,6 +859,7 @@ private:
     f32                   assetDragStartX_      = 0.0f;
     f32                   assetDragStartY_      = 0.0f;
     u32                   assetDragMatIdx_      = 0;
+    Guid128               assetDragUid_{};
     u32                   assetDragSrcSlot_     = kInvalidU32;
     bool                  suppressNextAssetClick_ = false;
     std::filesystem::path assetDragTexPath_;
@@ -956,6 +955,10 @@ private:
     u32                        menuContextSlot_   = 0;
     f64                        motionContextFrame_ = -1e9;
     i32                        menuFocusIdx_      = -1;
+    u32                        menuHeldKey_       = 0;
+    i32                        menuHeldRow_       = -1;
+    u64                        menuRevision_      = 0;
+    Guid128                    menuMaterial_{};
 
     // Auto-fading Toast notice (#shareNotice / status)
     std::string toastText_;
@@ -986,7 +989,8 @@ private:
     u64 materialSerial_ = 0;
     void applyShelfSelection(SceneStore& scene);
     void executeShelfCommand(SceneStore& scene, editor::material::ShelfCommand command);
-    u32 renameMatIdx_       = kInvalidU32;
+    Guid128 renameMaterial_{};
+    void beginNameEdit(TextEditMode mode, const std::string& name, EntityId entity, Guid128 material = {});
     u32 renameMorphPoseIdx_ = kInvalidU32;
     u32 selectedTexCardIdx_ = kInvalidU32;
     int hslBarDragging_     = -1; // 0=H, 1=S, 2=L

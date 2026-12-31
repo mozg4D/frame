@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -22,6 +23,47 @@ inline std::vector<Range> ranges(std::span<const u32> ids, size_t cells) {
         ++count;
     }
     return out;
+}
+
+inline bool markFaces(std::span<u8> bits, std::span<const u32> faces,
+                      u64 limit = std::numeric_limits<u64>::max()) {
+    limit = std::min(limit, u64(bits.size()) * 8);
+    for (u32 f : faces) {
+        if (f >= limit) return false;
+        bits[f >> 3] |= static_cast<u8>(1u << (f & 7u));
+    }
+    return true;
+}
+
+// HASH stores bytes and the GPU reads little-endian words. Visit selected
+// runs relative to the requested window, clipping both partial boundaries.
+template<typename Word, class Fn>
+inline void selected(std::span<const Word> bits, size_t first, size_t count, Fn emit) {
+    constexpr u32 width = std::numeric_limits<Word>::digits;
+    const u64 total = u64(bits.size()) * width;
+    if (first >= total || !count) return;
+    const u64 end = first + std::min<u64>(count, total - first);
+    for (u64 base = first - first % width; base < end; base += width) {
+        u32 word = bits[static_cast<size_t>(base / width)];
+        if (!word) continue;
+        if (base < first) word &= ~0u << (first - base);
+        if (end - base < width) word &= (1u << (end - base)) - 1;
+        while (word) {
+            const u32 low = std::countr_zero(word);
+            const u32 n = std::countr_one(word >> low);
+            emit(static_cast<size_t>(base + low - first), n);
+            if (low + n == width) break;
+            word &= ~0u << (low + n);
+        }
+    }
+}
+
+template<class Word, class Slot>
+inline void overlay(std::span<const Word> mask, size_t first, std::span<Slot> slots, Slot value) {
+    selected(mask, first, slots.size(), [&](size_t index, u32 count) {
+        if (count == 1) slots[index] = value;
+        else std::fill_n(slots.data() + index, count, value);
+    });
 }
 
 // K.faces is a little-endian bit set. A partially painted cell must never

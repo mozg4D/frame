@@ -472,8 +472,6 @@ bool ControlDrag::bind(const SplineCageData& cage, const SplineSelection& sel) {
         if (handle.segIdx >= cage.segments.size()) return false;
         const auto& e = cage.segments[handle.segIdx];
         vertices.push_back(handle.isStart ? e.a : e.b);
-        for (size_t k = 0; k < cage.freeHandles.size(); ++k)
-            if (cage.freeHandles[k].vertex == vertices.front()) free.emplace_back(k, cage.freeHandles[k]);
     } else {
         vertices = sel.affectedVertices(cage);
     }
@@ -483,6 +481,8 @@ bool ControlDrag::bind(const SplineCageData& cage, const SplineSelection& sel) {
         positions.push_back(cage.vertices[v].pos);
     }
     const auto selected = [&](u32 v) { return std::binary_search(vertices.begin(), vertices.end(), v); };
+    for (size_t k = 0; k < cage.freeHandles.size(); ++k)
+        if (selected(cage.freeHandles[k].vertex)) free.emplace_back(k, cage.freeHandles[k]);
     for (u32 i = 0; i < cage.segments.size(); ++i) {
         const auto& e = cage.segments[i];
         if (selected(e.a)) ends.push_back({i, e.a, true, e.ha});
@@ -538,17 +538,21 @@ bool ControlDrag::setHandle(SplineCageData& cage, Vec3d value, bool breakHandle)
 }
 
 bool ControlDrag::apply(SplineCageData& cage, const Mat4d& delta, bool breakHandle) const {
+    const spline_authoring::ControlTransform motion{delta, 1.0};
     if (handle.isValid()) {
         if (ends.empty() || positions.empty()) return false;
-        const Vec3d offset = delta.transformPoint(positions.front()) - positions.front();
-        return setHandle(cage, delta.transformVector(ends.front().value) + offset, breakHandle);
+        return setHandle(cage, motion.handle(positions.front(), ends.front().value), breakHandle);
     }
     if (!valid(cage)) return false;
     for (size_t i = 0; i < vertices.size(); ++i)
-        cage.vertices[vertices[i]].pos = delta.transformPoint(positions[i]);
+        cage.vertices[vertices[i]].pos = motion.point(positions[i]);
     for (const auto& e : ends) {
         auto& seg = cage.segments[e.edge];
-        (e.start ? seg.ha : seg.hb) = delta.transformVector(e.value);
+        (e.start ? seg.ha : seg.hb) = motion.vector(e.value);
+    }
+    for (const auto& [k, f] : free) {
+        cage.freeHandles[k].in = motion.vector(f.in);
+        cage.freeHandles[k].out = motion.vector(f.out);
     }
     return true;
 }
@@ -570,13 +574,6 @@ bool ControlDrag::unchanged(const SplineCageData& cage, const SplineCageData& or
         if (!same(a.in, b.in) || !same(a.out, b.out)) return false;
     }
     return true;
-}
-
-bool moveSplineHandle(SplineCageData& cage, u32 segIdx, bool isStart, Vec3d value, bool mirrorOpposite) {
-    SplineSelection sel;
-    sel.activeHandle = {segIdx, isStart};
-    ControlDrag drag;
-    return drag.bind(cage, sel) && drag.setHandle(cage, value, !mirrorOpposite);
 }
 
 bool toggleVertexSmooth(SplineCageData& cage, u32 vertIdx) {
@@ -1013,19 +1010,6 @@ bool setVertexHandles(SplineCageData& cage, std::span<const u32> vertices, Tange
     if (vertices.empty()) return false;
     if (mode == TangentMode::Soft) ensureCanonicalCageIds(cage);
     return spline_authoring::editTangents(cage, vertices, mode, 0.001);
-}
-
-bool equalizeVertexHandles(SplineCageData& cage, u32 vertIdx) {
-    return setVertexHandles(cage, {&vertIdx, 1}, TangentMode::Equal);
-}
-
-bool setVertexHandlesHard(SplineCageData& cage, u32 vertIdx) {
-    return setVertexHandles(cage, {&vertIdx, 1}, TangentMode::Hard);
-}
-
-bool setVertexHandlesSoft(SplineCageData& cage, u32 vertIdx) {
-    if (vertIdx >= cage.vertices.size()) return false;
-    return setVertexHandles(cage, {&vertIdx, 1}, TangentMode::Soft);
 }
 
 bool convertMeshToSplinePatch(const CanonicalMesh& mesh, MeshToPatchPlan& out) {

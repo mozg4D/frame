@@ -106,21 +106,16 @@ struct PolyEditSlot {
     WasmPolyEditHeader                         header{};
 };
 
-struct FastPatchWireSlot {
-    frame::fast_patch::FastPatchWirePackResult packed;
-    WasmFastPatchWireHeader header{};
-};
-
 struct FastPatchPlanSlot {
     frame::fast_patch::FastPatchTopologyResult result;
     WasmFastPatchPlanHeader header{};
+    std::vector<frame::Vec4f> controls;
 };
 
 std::unordered_map<uint32_t, std::unique_ptr<BlasSlot>>          gBlas;
 std::unordered_map<uint32_t, std::unique_ptr<TlasSlot>>          gTlas;
 std::unordered_map<uint32_t, std::unique_ptr<DeleteSlot>>        gDeletes;
 std::unordered_map<uint32_t, std::unique_ptr<PolyEditSlot>>      gPolyEdits;
-std::unordered_map<uint32_t, std::unique_ptr<FastPatchWireSlot>> gFastPatchWires;
 std::unordered_map<uint32_t, std::unique_ptr<FastPatchPlanSlot>> gFastPatchPlans;
 std::unordered_map<uint32_t, std::unique_ptr<frame::ClonerPathPlan>> gClonerPaths;
 
@@ -1779,51 +1774,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_sample_points_range(
     return 1u;
 }
 
-// =============================================================================
-// 7. FastPatch Unique-Edge & Wire-Mask Packer
-// =============================================================================
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_wire_pack(
-    const uint32_t* indicesPtr, uint32_t triCount,
-    const uint32_t* cageEdgePairsPtr, const uint32_t* cageEdgeRefsPtr, uint32_t cagePairCount) {
-    setLastError("");
-    if ((triCount > 0u && !readableStrideRange(indicesPtr, static_cast<uint64_t>(triCount), 3u, sizeof(uint32_t), alignof(uint32_t))) ||
-        (cagePairCount > 0u && (!readableStrideRange(cageEdgePairsPtr, static_cast<uint64_t>(cagePairCount), 2u, sizeof(uint32_t), alignof(uint32_t)) ||
-                                !readableStrideRange(cageEdgeRefsPtr, static_cast<uint64_t>(cagePairCount), 2u, sizeof(uint32_t), alignof(uint32_t))))) {
-        setLastError("Invalid FastPatch wire pack buffers");
-        return 0u;
-    }
-
-    auto slot = std::make_unique<FastPatchWireSlot>();
-    slot->packed = frame::fast_patch::packFastPatchWire(
-        indicesPtr, triCount, cageEdgePairsPtr, cageEdgeRefsPtr, cagePairCount);
-
-    WasmFastPatchWireHeader& h = slot->header;
-    h.uniqueEdges = slot->packed.uniqueEdges;
-    h.triCount = slot->packed.triCount;
-    h.wireMasksLen = static_cast<uint32_t>(slot->packed.wireMasks.size());
-    h.lineStreamLen = static_cast<uint32_t>(slot->packed.lineStream.size());
-    h.cageSubEdgeCount = static_cast<uint32_t>(slot->packed.cageSubEdges.size() / 3u);
-    h.linesPtr = slot->packed.lines.empty() ? 0u : ptrToU32(slot->packed.lines.data());
-    h.triWireFlagsPtr = slot->packed.triWireFlags.empty() ? 0u : ptrToU32(slot->packed.triWireFlags.data());
-    h.wireMasksPtr = slot->packed.wireMasks.empty() ? 0u : ptrToU32(slot->packed.wireMasks.data());
-    h.lineStreamPtr = slot->packed.lineStream.empty() ? 0u : ptrToU32(slot->packed.lineStream.data());
-    h.cageSubEdgesPtr = slot->packed.cageSubEdges.empty() ? 0u : ptrToU32(slot->packed.cageSubEdges.data());
-
-    const uint32_t handle = gNextAccelHandle++;
-    gFastPatchWires.emplace(handle, std::move(slot));
-    return handle;
-}
-
-FRAME_WASM_EXPORT const WasmFastPatchWireHeader* frame_wasm_fast_patch_wire_header(uint32_t handle) {
-    auto it = gFastPatchWires.find(handle);
-    return it != gFastPatchWires.end() ? &it->second->header : nullptr;
-}
-
-FRAME_WASM_EXPORT void frame_wasm_fast_patch_wire_free(uint32_t handle) {
-    gFastPatchWires.erase(handle);
-}
-
 namespace {
 
 bool patchLimits(frame::patch_lod::Resources& limits, double bytes, double binding) {
@@ -2083,17 +2033,26 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_levels_v1(double* data, uint32_
     return rows;
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_origin_v1(double* bounds) {
-    if (!readableRange(bounds, 6u, sizeof(double), alignof(double))) return 0;
-    for (int i = 0; i < 3; ++i)
-        if (!std::isfinite(bounds[i]) || !std::isfinite(bounds[i+3]) || bounds[i] > bounds[i+3]) return 0;
-    frame::Vec3d origin{};
-    if (!frame::fast_patch::controlOrigin({bounds[0], bounds[1], bounds[2]},
-                                          {bounds[3], bounds[4], bounds[5]}, origin)) return 0;
-    bounds[0] = origin.x;
-    bounds[1] = origin.y;
-    bounds[2] = origin.z;
-    return 1;
+// Live edits carry Float64 positions and handles, global endpoint IDs,
+// optional sorted vertex IDs and aligned output rows in one allocation.
+FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_controls_v1(
+    uint32_t* p, uint32_t words, uint32_t nv, uint32_t ne, uint32_t flags) {
+    using namespace frame::fast_patch;
+    static_assert(sizeof(ControlBounds) == 9 * sizeof(double) && sizeof(frame::Vec3d) == 3 * sizeof(double));
+    static_assert(sizeof(frame::Vec4f) == 4 * sizeof(float) && alignof(frame::Vec4f) == alignof(uint32_t));
+    const bool organic = flags & 1u, sparse = flags & 2u, fit = flags & 4u;
+    const uint64_t need = 18ull + (sparse ? 11ull : 10ull) * nv + (organic ? 38ull : 22ull) * ne;
+    if (flags & ~7u || (sparse && (!nv || fit)) || words != need ||
+        !readableRange(p, words, sizeof(uint32_t), alignof(double))) return 0;
+    auto* bounds = reinterpret_cast<ControlBounds*>(p);
+    const auto* positions = reinterpret_cast<const frame::Vec3d*>(p + 18);
+    auto* ends = p + 18 + 6 * nv + 12 * ne;
+    const uint32_t ids = sparse ? nv : 0;
+    const PatchControls input{{positions, nv}, {ends, 2 * ne}, {}, {positions + nv, 2 * ne},
+                              {ends + 2 * ne, ids}, organic};
+    auto* out = reinterpret_cast<frame::Vec4f*>(ends + 2 * ne + ids);
+    if (!packControls(input, {out, nv}, {out + nv, input.edgeRows()}, bounds, fit)) return 0;
+    return bounds->shifted() ? 2u : 1u;
 }
 
 // Only touched rows cross the boundary. Read every row before reusing the
@@ -2132,23 +2091,51 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_jobs_v1(uint32_t* p, uint32_t w
     return required;
 }
 
-// p0, p3 and the two relative handles. kind 0 returns only the CAD
-// parameters for a live knot update, 1 and 2 return complete display samples.
-// 3 and 4 read the CAD or planar Extrude knots from that same scratch buffer.
-// A display row is t, bezierT, position.xyz. Mode 5 samples an authoring
-// span and returns break flags in place of bezierT.
-FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_edge_v2(const double* controls, double angle,
-                                                        uint32_t kind, uint32_t count,
-                                                        double* output, uint32_t capacity) {
+// P0, P3, both relative handles, angle and fixed subdivision count.
+// A live CAD update batches rows and emits only their interior parameters.
+// Other requests sample one display edge (CAD/Organic), replay supplied knots
+// (CAD/planar Extrude), or return an authoring span with break flags.
+struct WasmSplineSampleRow {
+    frame::Vec3d points[4];
+    double angle, count;
+
+    bool valid() const {
+        if (!std::isfinite(angle) || !(count >= 0 && count <= UINT32_MAX && count == std::floor(count))) return false;
+        for (const auto& p : points)
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+        return true;
+    }
+};
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_samples_v1(const WasmSplineSampleRow* controls, uint32_t rows,
+                                                        uint32_t kind, double* output, uint32_t capacity) {
     using namespace frame::fast_patch;
-    static_assert(sizeof(EdgeArcSample) == 5 * sizeof(double));
-    const uint32_t stride = kind == 0 ? 1 : 5;
-    if (kind > 5 || (kind == 5 ? count != 0 : kind >= 2 && count == 0) || !std::isfinite(angle) ||
-        !readableRange(controls, 12u, sizeof(double), alignof(double)) ||
+    static_assert(sizeof(EdgeArcSample) == 5 * sizeof(double) && sizeof(WasmSplineSampleRow) == 14 * sizeof(double));
+    if (!rows || kind > 5 || (kind && rows != 1) ||
+        !readableRange(controls, rows, sizeof(*controls), alignof(double)) ||
         !readableRange(output, capacity, sizeof(double), alignof(double))) return 0;
+    const uint64_t input = reinterpret_cast<uintptr_t>(controls), out = reinterpret_cast<uintptr_t>(output);
+    if (out < input + sizeof(*controls) * rows && input < out + sizeof(double) * capacity) return 0;
+    std::vector<double> scratch;
+    if (!kind) {
+        uint32_t written = 0;
+        for (uint32_t i = 0; i < rows; ++i) {
+            const auto& row = controls[i];
+            if (!row.valid() || row.count < 2 || row.count - 1 > capacity - written) return 0;
+            const auto count = static_cast<uint32_t>(row.count);
+            const auto& pts = row.points;
+            const auto knots = cadEdgeKnots(pts[0], pts[1], pts[2], pts[3], row.angle, count, scratch);
+            std::copy_n(knots.data() + 1, count - 1, output + written);
+            written += count - 1;
+        }
+        return written;
+    }
+    if (!controls->valid()) return 0;
+    const auto count = static_cast<uint32_t>(controls->count);
+    const auto& pts = controls->points;
+    const auto angle = controls->angle;
+    constexpr uint32_t stride = 5;
+    if (kind == 5 ? count != 0 : kind >= 2 && count == 0) return 0;
     if (count && count >= capacity / stride) return count == UINT32_MAX ? 0 : count + 1;
-    const auto* pts = reinterpret_cast<const frame::Vec3d*>(controls);
-    for (uint32_t i = 0; i < 12; ++i) if (!std::isfinite(controls[i])) return 0;
     if (kind == 5) {
         std::vector<frame::spline_sampling::SampledCubicPoint> samples;
         if (!frame::spline_sampling::sampleCubicSegment(pts[0], pts[1], pts[2], pts[3], angle, samples)) return 0;
@@ -2169,7 +2156,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_edge_v2(const double* controls,
         std::memcpy(output, samples.data(), samples.size() * sizeof(EdgeArcSample));
         return static_cast<uint32_t>(samples.size());
     }
-    std::vector<double> scratch;
     std::span<const double> knots;
     if (kind >= 3) {
         if (output[0] != 0.0 || output[count] != 1.0) return 0;
@@ -2179,21 +2165,18 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_edge_v2(const double* controls,
         knots = cadEdgeKnots(pts[0], pts[1], pts[2], pts[3], angle, count, scratch);
     }
     if (knots.size() <= capacity / stride) {
-        if (!kind) std::copy(knots.begin(), knots.end(), output);
-        else {
-            // Expand backwards: the uploaded knots can occupy the start of output.
-            const CadEdgeSampler curve{pts[0], pts[1], pts[2], pts[3]};
-            for (size_t i = knots.size(); i--;) {
-                const auto row = curve.sample(knots[i], kind == 4);
-                std::memcpy(output + stride * i, &row, sizeof(row));
-            }
+        // Expand backwards: the uploaded knots can occupy the start of output.
+        const CadEdgeSampler curve{pts[0], pts[1], pts[2], pts[3]};
+        for (size_t i = knots.size(); i--;) {
+            const auto row = curve.sample(knots[i], kind == 4);
+            std::memcpy(output + stride * i, &row, sizeof(row));
         }
     }
     return static_cast<uint32_t>(knots.size());
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_compile(const uint8_t* inputPtr, uint32_t inputLen,
-        double bytes, double binding) {
+        double bytes, double binding, uint32_t controls) {
     setLastError("");
     frame::fast_patch::FastPatchCageInput cage;
     frame::fast_patch::FastPatchCompileOptions opts;
@@ -2207,10 +2190,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_compile(const uint8_t* inputPtr
         setLastError("Invalid FastPatch device limits");
         return 0u;
     }
-    opts.rewriteBoundaryKnotTasks = true;
-    opts.computeBoundaryPositions = false;
-    opts.computeWirePack = true;
-    opts.computeHardEdges = true;
 
     auto slot = std::make_unique<FastPatchPlanSlot>();
     if (!frame::fast_patch::compileFastPatchTopology(cage, opts, slot->result, &err)) {
@@ -2236,20 +2215,37 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_compile(const uint8_t* inputPtr
     h.uniqueEdges = res.uniqueEdges;
     h.knotCount = res.knotCount;
     h.baseEdgeCount = res.baseEdgeCount;
-    h.virtualEdgeCount = static_cast<uint32_t>(res.virtualEdgeEndpoints.size() / 2u);
+    h.virtualEdgeCount = static_cast<uint32_t>(res.edgeEndpoints.size() / 2u) - res.baseEdgeCount;
     h.fillCount = static_cast<uint32_t>(res.faceRanges.size() / 2u);
     h.patchHardEdgesLen = static_cast<uint32_t>(res.patchHardEdges.size());
     h.cellDefsLen = static_cast<uint32_t>(res.cellDefs.size());
     h.aliasTasksLen = static_cast<uint32_t>(res.aliasTasks.size());
     h.wireMasksLen = static_cast<uint32_t>(res.wireMasks.size());
     h.lineStreamLen = static_cast<uint32_t>(res.lineStream.size());
-    h.cageSubEdgeCount = static_cast<uint32_t>(res.cageSubEdges.size() / 3u);
     h.incStartsLen = static_cast<uint32_t>(res.incidenceStarts.size());
     h.incCellsLen = static_cast<uint32_t>(res.incidenceCells.size());
     h.jobOffsetsLen = static_cast<uint32_t>(res.jobOffsets.size());
     h.uvLen = static_cast<uint32_t>(res.uv.size());
     h.paramsLen = static_cast<uint32_t>(res.parameters.size());
-    h.virtualEdgeEndpointsPtr = res.virtualEdgeEndpoints.empty() ? 0u : ptrToU32(res.virtualEdgeEndpoints.data());
+    if (controls) {
+        const frame::fast_patch::PatchControls in{cage.vertices, res.edgeEndpoints, cage.edges, {}, {}, h.mode != 0};
+        const uint64_t rows = uint64_t{cage.vertices.size()} + in.edgeRows();
+        if (rows > slot->controls.max_size() || rows * sizeof(frame::Vec4f) > frame::ExpansionBudget::remainingBytes()) {
+            setLastError("FastPatch controls exceed available memory");
+            return 0u;
+        }
+        slot->controls.resize(static_cast<size_t>(rows));
+        frame::fast_patch::ControlBounds bounds{};
+        std::span packed{slot->controls};
+        const size_t v = cage.vertices.size();
+        if (!frame::fast_patch::packControls(in, packed.first(v), packed.subspan(v), &bounds, true)) {
+            setLastError("Invalid FastPatch controls");
+            return 0u;
+        }
+        if (bounds.shifted()) h.flags |= 16u;
+        std::memcpy(h.controlBounds, &bounds, sizeof(bounds));
+        h.controlsPtr = ptrToU32(packed.data());
+    }
     h.edgeEndpointsPtr = res.edgeEndpoints.empty() ? 0u : ptrToU32(res.edgeEndpoints.data());
     h.edgeSubdivsPtr = res.edgeSubdivs.empty() ? 0u : ptrToU32(res.edgeSubdivs.data());
     h.edgeVertOffsetPtr = res.edgeVertOffset.empty() ? 0u : ptrToU32(res.edgeVertOffset.data());
@@ -2260,7 +2256,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_compile(const uint8_t* inputPtr
     h.renderIndicesPtr = res.renderIndices.empty() ? 0u : ptrToU32(res.renderIndices.data());
     h.linesPtr = res.lines.empty() ? 0u : ptrToU32(res.lines.data());
     h.wireMasksPtr = res.wireMasks.empty() ? 0u : ptrToU32(res.wireMasks.data());
-    h.triWireFlagsPtr = res.triWireFlags.empty() ? 0u : ptrToU32(res.triWireFlags.data());
     h.lineStreamPtr = res.lineStream.empty() ? 0u : ptrToU32(res.lineStream.data());
     h.cageSubEdgesPtr = res.cageSubEdges.empty() ? 0u : ptrToU32(res.cageSubEdges.data());
     h.faceRangesPtr = res.faceRanges.empty() ? 0u : ptrToU32(res.faceRanges.data());
@@ -2562,6 +2557,65 @@ FRAME_WASM_EXPORT int32_t frame_wasm_glb_pixels(uint8_t* data, uint32_t pixels, 
     return 0;
 }
 
+// One borrowed slot vector is updated in authored order. The mask is a
+// word-aligned slice of a GPU readback; a truncated tail leaves slots intact.
+FRAME_WASM_EXPORT int32_t frame_wasm_overlay_faces(uint32_t* data, uint32_t count, uint32_t first,
+                                                   uint32_t words, uint32_t value) {
+    if (!count) return 0;
+    if (first >= 32 || !readableRange(data, uint64_t(count) + words, 4, 4)) return -1;
+    frame::patch_mask::overlay(std::span<const uint32_t>(data + count, words), first,
+                               std::span<uint32_t>(data, count), value);
+    return 0;
+}
+
+// Range rows [first,count,id] and Boolean per-face IDs share first-use
+// grouping. Reuse the ID field as a reverse link, with one temporary mask for
+// the entire batch. Groups after the input are [id, lastRow + 1, rowCount].
+FRAME_WASM_EXPORT int32_t frame_wasm_material_masks(uint32_t* data, uint32_t rows, uint32_t faces,
+                                                    uint32_t base, uint32_t registry, uint32_t cursor) {
+    using namespace frame;
+    const auto words = (u64(faces) + 31) / 32;
+    const auto stride = registry ? 1u : 3u;
+    const auto groups = registry ? std::min(rows, registry) : rows;
+    const auto size = u64(rows) * stride + u64(groups) * 3 + words;
+    if (!rows || !faces || (registry && rows != faces) || !readableRange(data, size, 4, 4)) return -1;
+    auto* table = data + rows * stride;
+    if (cursor == kInvalidU32) {
+        std::unordered_map<u32, u32> used;
+        for (u32 i = 0; i < rows; ++i) {
+            auto* item = data + stride * i;
+            const u32 id = item[stride - 1];
+            if (id == kInvalidU32 || id == base || (registry ? id >= registry : !item[1])) continue;
+            if (!registry && u64(item[0]) + item[1] > faces) return -1;
+            const auto [it, added] = used.try_emplace(id, static_cast<u32>(used.size()));
+            auto* group = table + 3 * it->second;
+            if (added) { group[0] = id; group[1] = group[2] = 0; }
+            item[stride - 1] = group[1];
+            group[1] = i + 1;
+            ++group[2];
+        }
+        return static_cast<int32_t>(used.size());
+    }
+    if (cursor >= groups) return -1;
+    auto mask = std::span<u8>(reinterpret_cast<u8*>(table + 3 * groups), size_t(words) * 4);
+    std::ranges::fill(mask, u8{});
+    const auto* group = table + 3 * cursor;
+    u32 row = group[1];
+    for (u32 i = 0; i < group[2]; ++i) {
+        if (!row || row > rows) return -1;
+        const auto* item = data + (row - 1) * stride;
+        if (registry) patch_mask::visit<true>({row - 1, 1}, mask);
+        else {
+            if (u64(item[0]) + item[1] > faces) return -1;
+            patch_mask::visit<true>({item[0], item[1]}, mask);
+        }
+        const auto prev = item[stride - 1];
+        if (prev >= row) return -1;
+        row = prev;
+    }
+    return row ? -1 : 0;
+}
+
 FRAME_WASM_EXPORT int32_t frame_wasm_patch_mask(const frame::patch_mask::Range* layout, uint32_t length,
     uint8_t* bits, uint32_t bytes, uint32_t* cells, uint32_t count, uint32_t capture) {
     if (!readableRange(layout, length, sizeof(*layout), alignof(frame::patch_mask::Range)) ||
@@ -2745,6 +2799,32 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_tangent_ends(double* rows, uint32_t
     return 1u;
 }
 
+// A translation or full affine delta, followed by positions, relative
+// vectors, then individually selected [handle, anchor] pairs.
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_transform_v1(double* rows, uint32_t width, uint32_t points,
+                                                          uint32_t vectors, uint32_t handles, double scale) {
+    static_assert(sizeof(frame::Vec3d) == 3 * sizeof(double));
+    const uint64_t size = width + 3ull * points + 3ull * vectors + 6ull * handles;
+    if ((width != 3 && width != 16) || size == width || !(scale > 0.0) || !std::isfinite(scale) ||
+        !readableRange(rows, size, sizeof(double), alignof(double))) return 0;
+    frame::Mat4d delta;
+    if (width == 3) delta = frame::Mat4d::translation({rows[0], rows[1], rows[2]});
+    else std::copy_n(rows, 16, delta.m);
+    for (double x : delta.m) if (!std::isfinite(x)) return 0;
+    const frame::spline_authoring::ControlTransform motion{delta, scale};
+    auto* p = reinterpret_cast<frame::Vec3d*>(rows + width);
+    const auto finite = [](frame::Vec3d v) {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    };
+    for (uint32_t i = 0; i < points; ++i, ++p)
+        if (!finite(*p = motion.point(*p))) return 0;
+    for (uint32_t i = 0; i < vectors; ++i, ++p)
+        if (!finite(*p = motion.vector(*p))) return 0;
+    for (uint32_t i = 0; i < handles; ++i, p += 2)
+        if (!finite(*p = motion.handle(p[1], *p))) return 0;
+    return 1;
+}
+
 // In-place Float64 triples in the existing spline scratch area. Each row
 // carries the previous driver, current driver and one unselected sibling.
 FRAME_WASM_EXPORT uint32_t frame_wasm_spline_carry_handles(double* rows, uint32_t count) {
@@ -2758,28 +2838,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_carry_handles(double* rows, uint32_
         rows[6] = v.x;
         rows[7] = v.y;
         rows[8] = v.z;
-    }
-    return 1u;
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_organic_edge_density_pack(const float* verts,
-                                                                uint32_t vertCount,
-                                                                float* edges,
-                                                                uint32_t edgeCount) {
-    if (!edgeCount) return 1u;
-    const size_t vertsFloats = static_cast<size_t>(vertCount) * 4u;
-    const size_t edgesFloats = static_cast<size_t>(edgeCount) * (8u + frame::spline_sampling::kOrganicDensitySteps);
-    if (!verts || !edges ||
-        vertCount > std::numeric_limits<size_t>::max() / (4u * sizeof(float)) ||
-        edgeCount > std::numeric_limits<size_t>::max() / ((8u + frame::spline_sampling::kOrganicDensitySteps) * sizeof(float)) ||
-        !readableRange(verts, vertsFloats, sizeof(float), alignof(float)) ||
-        !readableRange(edges, edgesFloats, sizeof(float), alignof(float))) {
-        setLastError("Invalid organic edge density buffer");
-        return 0u;
-    }
-    if (!frame::spline_sampling::packOrganicEdgeDensities(verts, vertCount, edges, edgeCount, 0, edgeCount)) {
-        setLastError("Organic edge density vertex index out of range");
-        return 0u;
     }
     return 1u;
 }

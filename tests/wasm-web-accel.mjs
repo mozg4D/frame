@@ -51,6 +51,31 @@ function samplesOf(core, raw, kind, min, max, base, times) {
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HTML = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
 
+function checkDrawOrder({wireMasks, triangleCount, uniqueEdges, lineStream, cageSubEdgeRefs, cageEdgeIds}) {
+    const first = 1 + triangleCount, blocks = Math.ceil(uniqueEdges / 32);
+    assert.equal(wireMasks.length, first + blocks*2);
+    assert.equal(wireMasks[0], 1);
+    assert.equal(lineStream.length, 5 + cageSubEdgeRefs.length);
+    assert.deepEqual(Array.from(lineStream.subarray(0,5)), [cageSubEdgeRefs.length, 1, 0, 0, 0]);
+    const refs = [];
+    for (let b=0; b<blocks; ++b) {
+        let bits = wireMasks[first+b];
+        assert.equal(wireMasks[first+blocks+b], bits ? 1+refs.length/2 : 0, 'First cage rank per block');
+        while (bits) {
+            const e = b*32 + 31-Math.clz32(bits & -bits), k = refs.length;
+            assert.ok(e < uniqueEdges);
+            assert.equal(lineStream[5+k], 2*e);
+            assert.equal(lineStream[6+k], 2*e+1);
+            const id = cageEdgeIds[cageSubEdgeRefs[k]];
+            assert.notEqual(id, undefined);
+            refs.push(e, [id, cageSubEdgeRefs[k+1]]);
+            bits &= bits-1;
+        }
+    }
+    assert.equal(refs.length, cageSubEdgeRefs.length);
+    return {refs, flags:wireMasks.subarray(1,first), rankStart:first+blocks};
+}
+
 function bench(fn, warmup = 1, runs = 3) {
     let res;
     for (let i = 0; i < warmup; i++) res = fn();
@@ -1128,62 +1153,25 @@ async function main() {
     }
 
     // =========================================================================
-    // 7. FastPatch Unique-Edge & Wire-Mask Packer
+    // 7. Draw the complete boundary of a 51,200-triangle Organic plan.
     // =========================================================================
     {
-        const grid = makeGridMesh(160, 160, 100); // 51,200 tris
-        const nx = 160, ny = 160;
-        const cagePairs = [], cageRefs = [];
-        const cageMap = new Map();
-        const pairKey = (a, b) => a < b ? a * 67108864 + b : b * 67108864 + a;
-        let eid = 0;
-        for (let x = 0; x < nx; x++) {
-            const a = x, b = x + 1;
-            cagePairs.push(a, b); cageRefs.push(eid, x); cageMap.set(pairKey(a, b), [eid, x]);
-        }
-        eid++;
-        for (let y = 0; y < ny; y++) {
-            const a = y * (nx + 1), b = (y + 1) * (nx + 1);
-            cagePairs.push(a, b); cageRefs.push(eid, y); cageMap.set(pairKey(a, b), [eid, y]);
-        }
-        const pairsU32 = Uint32Array.from(cagePairs), refsU32 = Uint32Array.from(cageRefs);
-
-        const jsPack = (indices) => {
-            const triangleCount = indices.length / 3;
-            const edgeIndexMap = new Map(), linesList = [], triWireFlags = new Uint32Array(triangleCount);
-            for (let f = 0; f < triangleCount; f++) {
-                const a = indices[f * 3], b = indices[f * 3 + 1], c = indices[f * 3 + 2];
-                const k0 = pairKey(b, c), k1 = pairKey(c, a), k2 = pairKey(a, b);
-                let mask = 0;
-                if (cageMap.has(k0)) mask |= 1;
-                if (cageMap.has(k1)) mask |= 2;
-                if (cageMap.has(k2)) mask |= 4;
-                triWireFlags[f] = mask;
-                for (const [u, v, k] of [[b, c, k0], [c, a, k1], [a, b, k2]]) {
-                    if (!edgeIndexMap.has(k)) { edgeIndexMap.set(k, linesList.length / 2); linesList.push(u < v ? u : v, u < v ? v : u); }
-                }
-            }
-            const uniqueEdges = linesList.length / 2, blocks = Math.ceil(uniqueEdges / 32);
-            const wireMasks = new Uint32Array(1 + triangleCount + blocks * 2), cageLineIndices = [], cageSubEdges = [];
-            wireMasks[0] = 1; wireMasks.set(triWireFlags, 1);
-            for (let e = 0; e < uniqueEdges; e++) {
-                const a = linesList[e * 2], b = linesList[e * 2 + 1], ref = cageMap.get(pairKey(a, b));
-                if (ref) { wireMasks[1 + triangleCount + (e >> 5)] |= 1 << (e & 31); cageLineIndices.push(e * 2, e * 2 + 1); cageSubEdges.push(e, ref[0], ref[1]); }
-            }
-            const lineStream = new Uint32Array(5 + cageLineIndices.length);
-            lineStream[0] = cageLineIndices.length; lineStream[1] = 1; lineStream.set(cageLineIndices, 5);
-            return { uniqueEdges, lines: Uint32Array.from(linesList), triWireFlags, wireMasks, lineStream, cageSubEdges: Uint32Array.from(cageSubEdges) };
-        };
-
-        const bJs = bench(() => jsPack(grid.indices));
-        const bWasm = bench(() => core.fastPatchWirePack(grid.indices, pairsU32, refsU32));
-        assert.equal(bWasm.res.uniqueEdges, bJs.res.uniqueEdges);
-        assertBitExact(bWasm.res.lines, bJs.res.lines, 'FastPatch lines');
-        assertBitExact(bWasm.res.triWireFlags, bJs.res.triWireFlags, 'FastPatch triWireFlags');
-        assertBitExact(bWasm.res.wireMasks, bJs.res.wireMasks, 'FastPatch wireMasks');
-        assertBitExact(bWasm.res.lineStream, bJs.res.lineStream, 'FastPatch lineStream');
-        assertBitExact(bWasm.res.cageSubEdges, bJs.res.cageSubEdges, 'FastPatch cageSubEdges');
-        results.push({ name: 'FastPatch Wire Pack (51k tris)', jsMs: bJs.ms, wasmMs: bWasm.ms });
+        const {data} = core.splinePrimitive('square', {'side 1':100, 'side 2':100}, true, true);
+        const resolved = core.resolveCage(data), n = 160;
+        const {res:plan, ms} = bench(() => core.compileFastPatchTopology(data, resolved, {mode:'organic', subdiv:n}));
+        const {indices, lines, uniqueEdges, vertexCount, triangleCount, lineStream} = plan;
+        assert.equal(vertexCount, (n+1)**2);
+        assert.equal(uniqueEdges, 3*n*n + 2*n);
+        assert.equal(triangleCount, 2*n*n);
+        const {flags, refs} = checkDrawOrder(plan);
+        assert.equal(refs.length, 8*n);
+        assert.equal(new Set(plan.cageSubEdgeRefs.filter((_,i) => !(i%2))).size, 4);
+        assert.equal(flags.reduce((sum,x) => sum + (x&1) + (x>>1&1) + (x>>2&1), 0), 4*n);
+        // SHA of the same topology on embedded core sha256-B7B7Je7HRTgZJ245giuxhM6JYSYygHFeLeLps8xkUlE=.
+        const hash = createHash('sha256');
+        for (const row of [indices, lines, lineStream, flags]) hash.update(row);
+        assert.equal(hash.digest('base64'), '6JlYRhipY785TXq6EUL4FO49vmkL81B3ZDUdshCeuwQ=');
+        results.push({ name:'FastPatch Organic topology and wire (51k tris)', wasmMs:ms });
     }
 
     // =========================================================================
@@ -1302,6 +1290,34 @@ async function main() {
         core.patchMask(materialLayout,bits,[0]);
         assert.deepEqual([...bits],[0xffffffe0,31]);
         assert.throws(()=>core.patchMask(materialLayout,bits,[3]),/material layout/);
+        {
+            const rows=[
+                {start:2,count:2,material:1},
+                {start:22,count:16,material:70000},
+                {start:32,count:33,material:3},
+                {start:66,count:3,material:70000},
+                {start:47,count:7},{start:58,count:0,material:21}
+            ];
+            const groups=[];
+            core.materialMasks(rows,1,69,(id,words)=>groups.push([id,...words()]));
+            assert.deepEqual(groups,[[70000,0xffc00000,63,28],[3,0,0xffffffff,1]]);
+            assert.throws(()=>core.materialMasks([{start:92,count:4,material:17}],1,95,()=>{}),/face range/);
+            for(let first=0;first<32;first++){
+                const slots=core.materialSlots(70,first,8);
+                try{
+                    slots.overlay(Uint32Array.of(0xffffffff),0,17);
+                    slots.reset(5);
+                    for(const [id,...words]of groups)
+                        slots.overlay(Uint32Array.from(words),0,id);
+                    assert.deepEqual(slots.snapshot(),Uint32Array.from({length:70},(_,i)=>{
+                        const f=first+i;
+                        if(f>=32&&f<65)return 3;
+                        if(f>=22&&f<32||f>=66&&f<69)return 70000;
+                        return 5;
+                    }),'Compound masks, rightmost wins across word and range boundaries');
+                }finally{slots.close();}
+            }
+        }
         const patch=[[[0,0,13],[9,0,-29]],[[3,4,0],[2,4,-3],[0,0,0]],[[0,0,0],[2,0,0],[2,1,0],[0,1,0]],
             [[1,2,3],[2,4,6],[3,6,9],[2,4,9],[0,1,1]]];
         for (const method of ['atlas','box','planar','cylindrical','spherical','grid']) for (const axis of ['x','y','z']) {
@@ -1770,9 +1786,7 @@ async function main() {
         }
 
         // Organic density tables feed the same shader for full and incident edits.
-        const orgVerts = new Float32Array([
-            0,0,0,1,   10,0,0,1,   10,12,3,1,   0,15,-2,1,   25,5,1,1,
-        ]);
+        const orgVerts=[[0,0,0],[10,0,0],[10,12,3],[0,15,-2],[25,5,1]];
         const orgSpecs = [
             { a: 0, b: 1, ha: [2, 5, 1], hb: [-2, 4, -1] },      // curved
             { a: 1, b: 2, ha: [0, 0, 0], hb: [-3, -6, 2] },      // zero start handle
@@ -1781,19 +1795,15 @@ async function main() {
             { a: 0, b: 4, ha: [8, 12, -4], hb: [-9, 7, 6] },     // asymmetric 3D
         ];
         const edgeCount = orgSpecs.length;
-        const buildOrgEdges = () => {
-            const arr = new Float32Array(edgeCount * (8 + ORGANIC_DENSITY_STEPS));
-            const u32 = new Uint32Array(arr.buffer);
-            for (let i = 0; i < edgeCount; i++) {
-                const s = orgSpecs[i], k = 8 * i;
-                arr[k] = s.ha[0]; arr[k+1] = s.ha[1]; arr[k+2] = s.ha[2]; u32[k+3] = s.a;
-                arr[k+4] = s.hb[0]; arr[k+5] = s.hb[1]; arr[k+6] = s.hb[2]; u32[k+7] = s.b;
-            }
-            return arr;
-        };
-        const cBatch = buildOrgEdges(), lBatch = buildOrgEdges();
-        core.packOrganicDensity(orgVerts,cBatch,edgeCount);
-        loader.packOrganicDensity(orgVerts,lBatch,edgeCount);
+        const organic=()=>({mode:'organic',data:{vertices:orgVerts,segments:orgSpecs},
+            cageVertIds:Object.keys(orgVerts),cageEdgeIds:Object.keys(orgSpecs),
+            edgeEndpoints:Uint32Array.from(orgSpecs.flatMap(e=>[e.a,e.b])),
+            cageVerts:new Float32Array(4*orgVerts.length),cageEdges:new Float32Array(24*edgeCount)});
+        const full=organic(),other=organic();
+        full.bounds=core.packPatchControls(full);
+        other.bounds=loader.packPatchControls(other);
+        assert.deepEqual(other.bounds,full.bounds);
+        const cBatch=full.cageEdges,lBatch=other.cageEdges;
         assertBitExact(lBatch,cBatch,'Organic density batch, loader vs browser');
         // Packed values from the original full-table operation, S18 c11834c84399.
         assert.equal(createHash('sha256').update(cBatch).digest('hex'),
@@ -1806,19 +1816,22 @@ async function main() {
             assert.ok(row.every((x,j)=>x>(j?row[j-1]:0)));
         }
         for(const api of [core,loader]){
-            const rows=buildOrgEdges();
-            rows.fill(-1,edgeCount*8);
-            api.packOrganicDensity(orgVerts,rows,edgeCount,Uint32Array.of(4,3,1));
+            const fp=organic(),rows=fp.cageEdges;
+            fp.bounds=full.bounds;
+            rows.fill(-1);
+            api.packPatchControls(fp,{edges:[4,3,1],verts:[0,1,2,3,4]});
             for(let i=0;i<edgeCount;i++){
                 const offset=8*edgeCount+i*ORGANIC_DENSITY_STEPS;
                 const row=rows.subarray(offset,offset+ORGANIC_DENSITY_STEPS);
                 if(i===0||i===2)assert.ok(row.every(x=>x===-1),'Untouched rows remain in place');
                 else assertBitExact(row,cBatch.subarray(offset,offset+row.length),'Sparse density row '+i);
             }
-            for(const i of [0,2])api.packOrganicDensity(orgVerts,rows,edgeCount,Uint32Array.of(i));
+            for(const i of [0,2])api.packPatchControls(fp,{edges:[i],verts:[i,i+1]});
             assertBitExact(rows,cBatch,'Sparse, single-edited and complete Organic rows agree');
-            assert.throws(()=>api.packOrganicDensity(orgVerts,rows,edgeCount,Uint32Array.of(1,edgeCount)));
-            assert.throws(()=>api.packOrganicDensity(orgVerts.subarray(0,4),rows,edgeCount,Uint32Array.of(0)));
+            assertBitExact(fp.cageVerts,full.cageVerts,'Compact vertex rows retain global endpoints');
+            assert.throws(()=>api.packPatchControls(fp,{edges:[1,edgeCount],verts:[1,2]}));
+            assert.throws(()=>api.packPatchControls(fp,{edges:[0],verts:[0]}));
+            assert.throws(()=>api.packPatchControls(fp,{edges:[0],verts:[1,0]}));
             assertBitExact(rows,cBatch,'Out-of-range incident edge cannot publish a partial update');
         }
 
@@ -1865,16 +1878,21 @@ async function main() {
             // Check dimensions separately so a failure names the affected part.
             function planDigest(plan, key = '') {
                 const hash = createHash('sha256');
+                const {refs,flags,rankStart} = checkDrawOrder(plan);
+                // The archived signature predates the precomputed ranks. Verify
+                // those above, then reproduce its zero-initialized rank tail.
+                const masks = plan.wireMasks.slice();
+                masks.fill(0,rankStart);
                 hash.update(FrameHash.values.encode([
                     key, plan.mode, plan.subdiv, plan.rawSubdiv, plan.maxEdgeSubdiv, plan.closed,
                     plan.vertexCount, plan.triangleCount, plan.aliasCount, plan.gpuCellCount,
                     plan.uniqueEdges, plan.knotCount, plan.cageVertIds, plan.cageEdgeIds,
-                    plan.cageSubEdgeRefs, plan.faceRanges, plan.cellRanges
+                    refs, plan.faceRanges, plan.cellRanges
                 ]));
                 const incidence = plan.incidence;
                 for (const row of [plan.edgeEndpoints, plan.edgeSubdivs, plan.edgeVertOffset,
                     plan.patchHardEdges, plan.cellDefs, plan.aliasTasks, plan.indices, plan.renderIndices,
-                    plan.lines, plan.wireMasks, plan.triWireFlags, plan.lineStream,
+                    plan.lines, masks, flags, plan.lineStream,
                     incidence?.starts, incidence?.cells, incidence?.offsets, plan.parameters, plan.uv]) {
                     if (!row) { hash.update('-'); continue; }
                     hash.update(row.constructor.name + '/' + row.length + '/');
@@ -2047,12 +2065,23 @@ async function main() {
             fpCases.push(['quad-ring-one', quad, { mode: 'cad', ringEdges: [qSeg0] }]);
 
             for (const [name, fx, opts] of fpCases) {
-                const planOpts = {...opts, captureSubdivKey:true};
+                const planOpts = {...opts, captureSubdivKey:true, controls:true};
                 const gotC = core.compileFastPatchTopology(fx.data, fx.resolved, planOpts);
                 const gotL = loader.compileFastPatchTopology(fx.data, fx.resolved, planOpts);
                 const average = meanOuterDiagonal(fx.data, fx.resolved.fills);
                 const { edgeSubdivs, cellCodes } = core.fastPatchSubdivKey(fx.data, fx.resolved.fills, !!opts.patchUV);
                 for (const plan of [gotC, gotL]) {
+                    const fp={...plan,data:fx.data,localOrigin:plan.bounds.origin,
+                      cageVerts:new Float32Array(plan.cageVerts.length),cageEdges:new Float32Array(plan.cageEdges.length)};
+                    const points=Float64Array.from(plan.cageVertIds.flatMap(id=>[...fx.data.vertices[id]]));
+                    const handles=Float64Array.from(Object.values(fx.data.segments).flatMap(s=>[...s.ha,...s.hb]));
+                    for(const args of [[],[null,points,handles]]){
+                      fp.cageVerts.fill(-42);fp.cageEdges.fill(-42);
+                      const bounds=core.packPatchControls(fp,...args);
+                      assertBitExact(fp.cageVerts,plan.cageVerts,'Compiled and live vertices '+name);
+                      assertBitExact(fp.cageEdges,plan.cageEdges,'Compiled and live handles, virtual edges and densities '+name);
+                      assert.deepEqual(bounds,plan.bounds);
+                    }
                     if (opts.mode === 'organic') assert.equal(plan.cellCodes, undefined);
                     else {
                         assert.deepEqual(plan.edgeSubdivs, edgeSubdivs, 'Compiled CAD edge counts ' + name);
@@ -2102,10 +2131,12 @@ async function main() {
                             'A changed layout cannot reuse prior ' + field);
                     }
                 }
-                assert.equal(core.fastPatchOrigin([-1000, -4, -3], [29000, 4, 3]), null);
-                assert.deepEqual(Array.from(core.fastPatchOrigin([9999000, -1000, -1000], [10029000, 29000, 1000])),
+                const packedOrigin=(lo,hi)=>core.packPatchControls({mode:'cad',data:{vertices:[lo,hi]},
+                    edgeEndpoints:new Uint32Array(),cageVertIds:[0,1],cageEdgeIds:[],cageVerts:new Float32Array(8),cageEdges:new Float32Array()}).origin;
+                assert.equal(packedOrigin([-1000, -4, -3], [29000, 4, 3]), null);
+                assert.deepEqual(Array.from(packedOrigin([9999000, -1000, -1000], [10029000, 29000, 1000])),
                     [10014000, 14000, 0], 'Large distant assemblies retain sub-millimetre positions');
-                assert.deepEqual(Array.from(core.fastPatchOrigin([21000, 0, 0], [21000.1, 0, 0])),
+                assert.deepEqual(Array.from(packedOrigin([21000, 0, 0], [21000.1, 0, 0])),
                     [21000.05, 0, 0], 'Near tiny parts retain the relative precision bound');
                 // Projected from the five retained fields of each original CAD,
                 // Organic and planar ring row. The reference module's SHA-256
@@ -2146,7 +2177,9 @@ async function main() {
                 };
                 for (const count of [0, 1, 4, 23, 256]) {
                     const held = core.fastPatchEdge(d2, e0, count, 1);
-                    assert.deepEqual([...core.fastPatchEdge(d2, e0, count)], held.map(row => row.t));
+                    const out = new Float64Array(held.length-2);
+                    core.fastPatchKnots({data:d2,cageEdgeIds:[e0]}, {edgeSubdivs:[held.length-1]}, null, 0, 1, out);
+                    assert.deepEqual([...out], held.slice(1,-1).map(row => row.t));
                     assert.equal(splineDigest(samples(held).map(x => Math.round(x*1e9))), cad[count], 'Held CAD cage line');
                     if (!count) continue;
                     const rows = core.fastPatchEdge(d2, e0, count, 2);
@@ -2252,11 +2285,14 @@ async function main() {
                         const hard = core.fastPatchHardEdges(...args, {jobs, lod});
                         assertBitExact(hard, core.fastPatchHardEdges(...args), 'Sparse angular fans match all 2,304 cells');
                         const vertexCount=plan.cageVertIds.length;
+                        const knots=new Float64Array(jobs.edges.reduce((a,e)=>a+plan.edgeSubdivs[e]-1,0));
+                        core.fastPatchKnots({data:uData,cageEdgeIds:plan.cageEdgeIds}, plan, jobs.edges, 0, jobs.edges.length, knots);
+                        let k=0;
                         for(const e of jobs.edges){
-                          const n=plan.edgeSubdivs[e], knots=core.fastPatchEdge(uData,plan.cageEdgeIds[e],n);
-                          assert.equal(knots.length,n+1);
-                          for(let k=1;k<n;k++)parameters[plan.edgeVertOffset[e]-vertexCount+k-1]=knots[k];
+                          const first=plan.edgeVertOffset[e]-vertexCount;
+                          for(let j=1;j<plan.edgeSubdivs[e];j++)parameters[first+j-1]=knots[k++];
                         }
+                        assert.equal(k,knots.length);
                         assertBitExact(core.fastPatchHardEdges(...args,{jobs,lod,parameters,vertexCount}),hard,
                             'The live parameter rows match independent seam evaluation');
                         lod.patchHardEdges = hard;
@@ -3072,10 +3108,9 @@ async function main() {
         const objBuf = fs.readFileSync(path.join(ROOT, 'tests/scenes/obj-import/box.obj'));
         const vtkBuf = fs.readFileSync(path.join(ROOT, 'tests/scenes/print-formats/vtk/polyEx.vtk'));
         const memCp = [[146.972,-9.03,.904],[149.797,36.63,-2.313],[163.929,107.56,-9.098],[157.84,188.783,-12.784]];
-        const memOrgV = new Float32Array([0,0,0,1, 10,0,0,1]);
-        const memOrgE = new Float32Array(8 + ORGANIC_DENSITY_STEPS);
-        new Uint32Array(memOrgE.buffer)[7] = 1;
-        memOrgE[0] = 2; memOrgE[1] = 5; memOrgE[4] = -2; memOrgE[5] = 4;
+        const memOrg={mode:'organic',cageVertIds:[0,1],cageEdgeIds:[0],edgeEndpoints:Uint32Array.of(0,1),
+            data:{vertices:[[0,0,0],[10,0,0]],segments:[{ha:[2,5,0],hb:[-2,4,0]}]},
+            cageVerts:new Float32Array(8),cageEdges:new Float32Array(24)};
         const memFpData = {
             version: 2, approximation: { angle: 10 }, next: 10,
             vertices: { v0: [0,0,0], v1: [10,0,0], v2: [10,10,3], v3: [0,10,0] },
@@ -3675,8 +3710,8 @@ async function main() {
                 if (!memSvgBuf) memSvgBuf = buf;
                 const wc = await decodeWorkerFile(core,'svg',buf, null, f.name);
                 const wl = await decodeWorkerFile(loader,'svg',buf, null, f.name);
-                assert(wc.objects.some(o => o.isSpline), `SVG ${f.name} has splines`);
-                assert.deepEqual(plain(wl), plain(wc), `SVG ${f.name} loader vs core`);
+                assert(wc.objects.some(o => o.spline?.length), `SVG ${f.name} has splines`);
+                assert.deepEqual(wl, wc, `SVG ${f.name} loader vs core`);
             }
             await assert.rejects(() => decodeWorkerFile(core,'svg',Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" transform="rotate(30)"><path d="M0 0L1 1"/></svg>'), null, 'bad.svg'), /root transforms/);
 
@@ -3707,16 +3742,18 @@ async function main() {
                     continue;
                 }
                 if (!memDxfBuf) memDxfBuf = buf;
-                const wc = await decodeWorkerFile(core,'dxf',buf);
-                const wl = await decodeWorkerFile(loader,'dxf',buf);
-                assert(wc.items.length > 0, `DXF ${f.name} non-empty`);
-                assert.deepEqual(plain(wl.report), plain(wc.report), `DXF ${f.name} report loader vs core`);
-                assert.equal(wl.items.length, wc.items.length, `DXF ${f.name} item count`);
+                const wc = await decodeWorkerFile(core,'dxf',buf,null,f.name);
+                const wl = await decodeWorkerFile(loader,'dxf',buf,null,f.name);
+                assert.equal(wc.importReport.name, f.name);
+                assert.equal(wc.objects[0].name, f.name.replace(/\.dxf$/i, ''));
+                assert(wc.objects.length > 1, `DXF ${f.name} non-empty`);
+                assert.deepEqual(plain(wl.importReport), plain(wc.importReport), `DXF ${f.name} report loader vs core`);
+                assert.deepEqual(wl.objects, wc.objects, `DXF ${f.name} objects`);
                 if (f.name.startsWith('unicode-')) {
-                    assert(wc.items.some(it => it.name === 'Контур_Ω'), `DXF ${f.name} Cyrillic+Omega layer name`);
+                    assert(wc.objects.some(it => it.name === 'Контур_Ω'), `DXF ${f.name} Cyrillic+Omega layer name`);
                 }
                 if (f.name === 'uncommon.dxf') {
-                    assert(wc.report.partial && wc.report.skipped['3DSOLID'] === 1, 'DXF uncommon.dxf partial report');
+                    assert(wc.importReport.partial && wc.importReport.skipped['3DSOLID'] === 1, 'DXF uncommon.dxf partial report');
                 }
             }
             const dt5b = performance.now() - t5b;
@@ -3751,17 +3788,20 @@ async function main() {
                 if (!memStepBuf) memStepBuf = buf;
                 const wc = await decodeWorkerFile(core,'step',buf);
                 const wl = await decodeWorkerFile(loader,'step',buf);
-                assert.ok(wc.parts.length > 0, `STEP ${f.name} produces parts`);
-                assert.equal(wl.parts.length, wc.parts.length, `STEP ${f.name} part count loader vs core`);
-                for (let pi = 0; pi < wc.parts.length; pi++) {
-                    assertBitExact(wl.parts[pi].raw.vertices, wc.parts[pi].raw.vertices, `STEP ${f.name} part[${pi}] verts`);
-                    assertBitExact(wl.parts[pi].raw.indices, wc.parts[pi].raw.indices, `STEP ${f.name} part[${pi}] idx`);
+                assert.equal(wc.objects.length, wc.meshes.length);
+                assert.deepEqual(wl.objects, wc.objects);
+                assert(wc.objects.every((o, i) => o.parentIndex === -1 && o.meshIndex === i && o.flags === 3));
+                assert.ok(wc.meshes.length > 0, `STEP ${f.name} produces parts`);
+                assert.equal(wl.meshes.length, wc.meshes.length, `STEP ${f.name} part count loader vs core`);
+                for (let pi = 0; pi < wc.meshes.length; pi++) {
+                    assertBitExact(wl.meshes[pi].vertices, wc.meshes[pi].vertices, `STEP ${f.name} part[${pi}] verts`);
+                    assertBitExact(wl.meshes[pi].indices, wc.meshes[pi].indices, `STEP ${f.name} part[${pi}] idx`);
                 }
                 const ref = stepRef.find(r => r.name === f.name);
                 if (ref) {
                     const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
-                    for (const p of wc.parts) {
-                        const v = p.raw.vertices;
+                    for (const p of wc.meshes) {
+                        const v = p.vertices;
                         for (let i = 0; i < v.length; i += 3) {
                             for (let k = 0; k < 3; k++) { mn[k] = Math.min(mn[k], v[i + k]); mx[k] = Math.max(mx[k], v[i + k]); }
                         }
@@ -3773,12 +3813,12 @@ async function main() {
                 }
             }
             const washerStp = await decodeWorkerFile(core,'step',fs.readFileSync(path.join(stepDir, 'washer.step')));
-            assert.equal(washerStp.parts.length, 1, 'STEP washer.step 1 part');
+            assert.equal(washerStp.meshes.length, 1, 'STEP washer.step 1 part');
             const mixedStp = await decodeWorkerFile(core,'step',fs.readFileSync(path.join(stepDir, 'mixed.step')));
-            assert.equal(mixedStp.parts.length, 2, 'STEP mixed.step 2 parts');
+            assert.equal(mixedStp.meshes.length, 2, 'STEP mixed.step 2 parts');
             const bulge = fs.readFileSync(path.join(stepDir, 'interior-bulge.step'));
             // Bicubic 30 mm sheet, four central controls raised by 10 mm.
-            const {vertices: bv, indices: bi} = (await decodeWorkerFile(core,'step',bulge)).parts[0].raw;
+            const {vertices: bv, indices: bi} = (await decodeWorkerFile(core,'step',bulge)).meshes[0];
             let peak = 0, maxError = 0;
             for (let i = 0; i < bv.length; i += 3) peak = Math.max(peak, bv[i + 1]);
             for (let i = 0; i < bi.length; i += 3) {
@@ -3794,7 +3834,7 @@ async function main() {
                 .replace(/ENDSEC;\s*END-ISO/, "#210=CARTESIAN_POINT('',(-15.,0.,0.));#211=CARTESIAN_POINT('',(-15.,30.,0.));" +
                     "#216=POLY_LOOP('',(#23,#25,#211,#210));#217=FACE_OUTER_BOUND('',#216,.T.);" +
                     "#218=FACE('',(#217));ENDSEC;END-ISO");
-            const {vertices: sv, indices: si} = (await decodeWorkerFile(core,'step',Buffer.from(joined))).parts[0].raw;
+            const {vertices: sv, indices: si} = (await decodeWorkerFile(core,'step',Buffer.from(joined))).meshes[0];
             const seam = new Map();
             for (let i = 0; i < si.length; i += 3) for (let j = 0; j < 3; ++j) {
                 const a = si[i+j], b = si[i+(j+1)%3];
@@ -4118,7 +4158,7 @@ async function main() {
             core.softSelectionWeights(box.positions, box.indices, [0], 15, null);
             core.meshDelete(box.positions, box.indices, null, 'polygon', [0]);
             surface.sample(0, 64, 7);
-            core.fastPatchWirePack(box.indices, Uint32Array.of(0, 1), Uint32Array.of(0, 0));
+            core.compileFastPatchTopology(memFpData, memFpResolved, {mode:'organic', subdiv:3});
             const u = core.uvUnwrapMesh(box.positions, box.indices, 'atlas', 'y', 0.01, 1, null);
             core.uvStats(u, 12);
             await decodeWorkerFile(core,'ply', plyBuf);
@@ -4138,7 +4178,7 @@ async function main() {
             } finally { cpPlan.dispose(); }
             splineKnots(core, memCp, 1);
             splineKnots(core, [[0,0,0],[1,0,0],[0,0,0],[1,0,0]], 10);
-            core.packOrganicDensity(memOrgV, memOrgE, 1);
+            core.packPatchControls(memOrg);
             core.compileFastPatchTopology(memFpData, memFpResolved, { mode: 'cad', cacheParameters: true });
             core.fastPatchHardEdges(memFpData, memFpResolved.fills, memFpCold.edgeMap, memFpCold.edgeSubdivs, memFpCold.edgeVertOffset, memFpCold.edgeEndpoints, null);
             core.fastPatchSubdivKey(memFpData, memFpResolved.fills, false);

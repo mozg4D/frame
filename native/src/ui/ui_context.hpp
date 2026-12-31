@@ -90,6 +90,22 @@ public:
         node.text=text;
     }
 
+    // A virtual list can reuse the exact same item index during a
+    // press. Consult the current binding only when arming or committing
+    // the action, without adding owner records to every layout node.
+    struct ActionOwner {
+        Guid128 object{}, asset{};
+        u64 revision = 0;
+        bool operator==(const ActionOwner&) const = default;
+    };
+    void matchOwner(auto&& identify) {
+        if (armedNow_) armedOwner_ = identify(armedAction_);
+        else if ((clickedAction_ || rightClickedAction_ || doubleClickedAction_) &&
+                 armedOwner_ != identify(armedAction_)) {
+            clickedAction_ = rightClickedAction_ = doubleClickedAction_ = {};
+        }
+    }
+
     UiAction clickedAction() const { return clickedAction_; }
     UiAction pressedAction() const { return pressedAction_; }
     UiAction doubleClickedAction() const { return doubleClickedAction_; }
@@ -133,6 +149,8 @@ private:
     f32  scale_         = 1.0f;
     f32  mouseX_        = -1.0f;
     f32  mouseY_        = -1.0f;
+    ActionOwner armedOwner_{};
+    bool armedNow_ = false;
     UiAction armedAction_         = 0;
     UiAction clickedAction_       = 0;
     UiAction pressedAction_       = 0;

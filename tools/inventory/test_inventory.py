@@ -148,7 +148,7 @@ class InventoryTests(unittest.TestCase):
 
     def test_spline_adapters_require_live_consumers_and_native_algorithms(self):
         pc = {'frame::' + name for name in ('spline_authoring::editTangents', 'spline_edit::setVertexHandles',
-              'spline_authoring::TangentCarry::apply', 'spline_edit::ControlDrag::setHandle',
+              'spline_authoring::TangentCarry::apply', 'spline_edit::ControlDrag::setHandle', 'spline_edit::ControlDrag::apply',
               'spline_edit::subdivideSegmentAt', 'spline_authoring::splitSegment',
               'cage_resolver::resolveCage', 'cage_resolver::resolveCageCells',
               'surface_builder::classifyQuad', 'surface_builder::classifySurfaceCell',
@@ -157,7 +157,7 @@ class InventoryTests(unittest.TestCase):
         objects = {'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp', 'spline_line_cut.cpp',
                    'cage_resolver.cpp', 'spline_generators.cpp', 'surface_builder.cpp'}
         abi = {'frame_wasm_spline_' + name for name in
-               ('tangent_ends', 'set_soft', 'carry_handles', 'boundaries', 'delete_elements', 'set_sequence', 'split', 'split_edit', 'line_cut', 'extrude_v1')}
+               ('tangent_ends', 'set_soft', 'carry_handles', 'transform_v1', 'boundaries', 'delete_elements', 'set_sequence', 'split', 'split_edit', 'line_cut', 'extrude_v1')}
         abi.update({'frame_wasm_spline_surface_kinds', 'frame_wasm_cage_resolve',
                     'frame_wasm_cage_translated_rings', 'frame_wasm_cage_ring_candidate'})
         reader = 'frame::(anonymous namespace)::readBoundaries'
@@ -469,7 +469,7 @@ class InventoryTests(unittest.TestCase):
                             'frame::render::Dx12SplinePatchGenerator::recordPlan'}
         objects = {'fast_patch_topology.cpp', 'rmf_ribbon_plan.cpp', 'gpu_spline_patch.cpp', 'scene_evaluation.cpp',
                    'visbuf_renderer.cpp', 'main.cpp'}
-        abi = {'frame_wasm_fast_patch_jobs_v1', 'frame_wasm_fast_patch_edge_v2', 'frame_wasm_fast_patch_origin_v1'}
+        abi = {'frame_wasm_fast_patch_jobs_v1', 'frame_wasm_spline_samples_v1', 'frame_wasm_fast_patch_controls_v1'}
         args = [pc, calculators, objects, abi, abi, abi]
         proof = require_patch_drag_links(*args)
         self.assertEqual(set(proof), {'patchIncidence', 'patchSampling', 'patchOrigin'})

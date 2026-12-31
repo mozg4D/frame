@@ -1109,7 +1109,7 @@ void addSplineTests(Suite& suite) {
         cage.segments[1].ha = {2, 0.8, -0.4};
         cage.segments[1].hb = {-0.3, 0.1, 0.2};
         const auto original = cage;
-        REQUIRE(spline_edit::setVertexHandlesHard(cage, 1));
+        REQUIRE(spline_edit::setVertexHandles(cage, std::array{1u}, spline_edit::TangentMode::Hard));
         splineTestNear(t, cage.segments[0].hb, {}, 0);
         splineTestNear(t, cage.segments[1].ha, {}, 0);
         splineTestNear(t, cage.segments[0].ha, original.segments[0].ha, 0);
@@ -1125,12 +1125,12 @@ void addSplineTests(Suite& suite) {
         cage.segments[0].ha = {0.2, 0.3, 0.4};
         cage.segments[1].hb = {-0.3, 0.1, 0.2};
         const auto original = cage;
-        REQUIRE(spline_edit::setVertexHandlesSoft(cage, 1));
+        REQUIRE(spline_edit::setVertexHandles(cage, std::array{1u}, spline_edit::TangentMode::Soft));
         splineTestNear(t, cage.segments[0].hb, {-1, 0, 0}, 1e-12);
         splineTestNear(t, cage.segments[1].ha, {2, 0, 0}, 1e-12);
         splineTestNear(t, cage.segments[0].ha, original.segments[0].ha, 0);
         splineTestNear(t, cage.segments[1].hb, original.segments[1].hb, 0);
-        CHECK(!spline_edit::setVertexHandlesSoft(cage, 1));
+        CHECK(!spline_edit::setVertexHandles(cage, std::array{1u}, spline_edit::TangentMode::Soft));
         splineTestNear(t, cage.segments[0].hb, {-1, 0, 0}, 1e-12);
         splineTestNear(t, cage.segments[1].ha, {2, 0, 0}, 1e-12);
         splineTestReferences(t, cage);
@@ -1140,7 +1140,7 @@ void addSplineTests(Suite& suite) {
         auto cage = splineTestPolyline({{-3, 0, 0}, {0, 0, 0}, {0, 3, 0}});
         cage.segments[0].hb = {-3, 0, 0};
         cage.segments[1].ha = {0, 1, 0};
-        REQUIRE(spline_edit::equalizeVertexHandles(cage, 1));
+        REQUIRE(spline_edit::setVertexHandles(cage, std::array{1u}, spline_edit::TangentMode::Equal));
         const double inv = 2.0 / std::sqrt(10.0);
         splineTestNear(t, cage.segments[0].hb, {-3 * inv, -inv, 0}, 1e-12);
         splineTestNear(t, cage.segments[1].ha, {3 * inv, inv, 0}, 1e-12);
@@ -1151,7 +1151,7 @@ void addSplineTests(Suite& suite) {
 
     suite.add("spline/handles.equal_branch_lengths_preserve_directions", [](Test& t) {
         auto cage = splineTestThreeBranchStar();
-        REQUIRE(spline_edit::equalizeVertexHandles(cage, 0));
+        REQUIRE(spline_edit::setVertexHandles(cage, std::array{0u}, spline_edit::TangentMode::Equal));
         splineTestNear(t, cage.segments[0].ha, {2, 0, 0}, 1e-12);
         splineTestNear(t, cage.segments[1].ha, {0, 2, 0}, 1e-12);
         splineTestNear(t, cage.segments[2].ha, {0, 0, 2}, 1e-12);
@@ -1167,7 +1167,9 @@ void addSplineTests(Suite& suite) {
             cage.segments[0].ha = {0.5, 0.1, 0};
             cage.segments[1].hb = {-0.5, -0.1, 0};
             const auto original = cage;
-            REQUIRE(spline_edit::moveSplineHandle(cage, 0, false, {0, 3, 4}, mirror));
+            spline_edit::ControlDrag drag;
+            REQUIRE(drag.bind(cage,{.activeHandle={0,false}}));
+            REQUIRE(drag.setHandle(cage,{0,3,4},!mirror));
             splineTestNear(t, cage.segments[0].hb, {0, 3, 4}, 0);
             splineTestNear(t, cage.segments[1].ha,
                           mirror ? Vec3d{0, -1.2, -1.6} : Vec3d{2, 0, 0}, 1e-12);
@@ -1181,7 +1183,9 @@ void addSplineTests(Suite& suite) {
 
     suite.add("spline/handles.branch_rotation_preserves_angles_and_lengths", [](Test& t) {
         auto cage = splineTestThreeBranchStar();
-        REQUIRE(spline_edit::moveSplineHandle(cage, 0, true, {0, 1, 0}, true));
+        spline_edit::ControlDrag drag;
+        REQUIRE(drag.bind(cage,{.activeHandle={0,true}}));
+        REQUIRE(drag.setHandle(cage,{0,1,0},false));
         splineTestNear(t, cage.segments[0].ha, {0, 1, 0}, 1e-12);
         splineTestNear(t, cage.segments[1].ha, {-2, 0, 0}, 1e-12);
         splineTestNear(t, cage.segments[2].ha, {0, 0, 3}, 1e-12);

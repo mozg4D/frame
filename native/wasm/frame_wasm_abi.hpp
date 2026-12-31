@@ -107,28 +107,13 @@ struct alignas(8) WasmPolyEditHeader {
 };
 static_assert(sizeof(WasmPolyEditHeader) == 32);
 
-// FastPatch unique-edge / wire-mask / line-stream pack result
-struct alignas(8) WasmFastPatchWireHeader {
-    uint32_t uniqueEdges;
-    uint32_t triCount;
-    uint32_t wireMasksLen;
-    uint32_t lineStreamLen;
-    uint32_t cageSubEdgeCount;
-    uint32_t linesPtr;         // u32[uniqueEdges * 2]
-    uint32_t triWireFlagsPtr;  // u32[triCount]
-    uint32_t wireMasksPtr;     // u32[wireMasksLen]
-    uint32_t lineStreamPtr;    // u32[lineStreamLen]
-    uint32_t cageSubEdgesPtr;  // u32[cageSubEdgeCount * 3] = (edgeIdx, eid, k)
-};
-static_assert(sizeof(WasmFastPatchWireHeader) == 40);
-
 // Full FastPatch CAD/Organic topology compile result
 struct alignas(8) WasmFastPatchPlanHeader {
     uint32_t mode;                    // 0 = cad, 1 = organic
     uint32_t subdiv;
     uint32_t rawSubdiv;
     uint32_t maxEdgeSubdiv;
-    uint32_t flags;                   // bit0=closed, bit1=hasIncidence, bit2=hasUv, bit3=hasParams
+    uint32_t flags;                   // bit0=closed, bit1=hasIncidence, bit2=hasUv, bit3=hasParams, bit4=shifted
     uint32_t vertexCount;
     uint32_t boundaryVertCount;
     uint32_t triangleCount;
@@ -144,13 +129,12 @@ struct alignas(8) WasmFastPatchPlanHeader {
     uint32_t aliasTasksLen;
     uint32_t wireMasksLen;
     uint32_t lineStreamLen;
-    uint32_t cageSubEdgeCount;
     uint32_t incStartsLen;
     uint32_t incCellsLen;
     uint32_t jobOffsetsLen;
     uint32_t uvLen;
     uint32_t paramsLen;
-    uint32_t virtualEdgeEndpointsPtr; // u32[virtualEdgeCount * 2]
+    uint32_t controlsPtr;             // optional Float32 vertex and edge rows
     uint32_t edgeEndpointsPtr;        // u32[(baseEdgeCount + virtualEdgeCount) * 2]
     uint32_t edgeSubdivsPtr;          // u32[baseEdgeCount]
     uint32_t edgeVertOffsetPtr;       // u32[baseEdgeCount]
@@ -161,9 +145,8 @@ struct alignas(8) WasmFastPatchPlanHeader {
     uint32_t renderIndicesPtr;        // u32[triangleCount * 3]
     uint32_t linesPtr;                // u32[uniqueEdges * 2]
     uint32_t wireMasksPtr;            // u32[wireMasksLen]
-    uint32_t triWireFlagsPtr;         // u32[triangleCount]
     uint32_t lineStreamPtr;           // u32[lineStreamLen]
-    uint32_t cageSubEdgesPtr;         // u32[cageSubEdgeCount * 3]
+    uint32_t cageSubEdgesPtr;         // u32[lineStream[0]], (edge, span) in draw order
     uint32_t faceRangesPtr;           // u32[fillCount * 2]
     uint32_t cellRangesPtr;           // u32[fillCount * 2]
     uint32_t incStartsPtr;            // u32[incStartsLen]
@@ -174,8 +157,9 @@ struct alignas(8) WasmFastPatchPlanHeader {
     uint32_t cellCodesPtr;            // optional u8[fillCount], CAD subdivision key
     double   lodScale;
     double   avgPatchSize;
+    double   controlBounds[9];        // min, max, local origin
 };
-static_assert(sizeof(WasmFastPatchPlanHeader) == 208);
+static_assert(sizeof(WasmFastPatchPlanHeader) == 272);
 
 // Direct WebGPU-layout procedural plant result (FramePlants.makePlant)
 struct alignas(8) WasmWebPlantHeader {

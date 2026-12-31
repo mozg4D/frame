@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {extractFunction} from "./source-extract.mjs";
 import {loadFrameWasm} from "../native/wasm/frame_wasm_loader.mjs";
+import {loadActualBrowserFrameWasmCore} from "./wasm-browser-core.mjs";
 
 // Unite deviation
   // Compare the actual published surfaces. Samples are deterministic and stratified
@@ -113,9 +114,10 @@ export async function booleanMaterialGroupsChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-const boolMaterialsSrc=extractFunction(html,'installBooleanMaterials');
+const boolMaterialsSrc=extractFunction(html,'uploadMaterialMask')+'\n'+extractFunction(html,'installBooleanMaterials');
+const FrameWasmCore=await loadActualBrowserFrameWasmCore();
 const mesh={hashId:'result'},copy={replicaSource:mesh},other={},sets=new Map(),released=[];
-const env={scene:{meshes:[mesh,copy,other]},polygonResources:sets,renderer:{device:{queue:{
+const env={FrameWasmCore,scene:{meshes:[mesh,copy,other]},polygonResources:sets,renderer:{device:{queue:{
  writeBuffer(buffer,offset,words){assert.equal(offset,0);buffer.words=words.slice();}
 }}},GPUBufferUsage:{STORAGE:1,COPY_SRC:2,COPY_DST:4},FrameHash:{newId:()=>String(++serial)},
  makeGPUBuffer:(_device,descriptor)=>({size:descriptor.size}),setPolygonRecord(mask,buffer,byteLength){sets.set(mask,{resource:buffer,byteLength});},

@@ -1109,6 +1109,8 @@ public:
     bool remapEntityMaterialFaceTags(EntityId id, std::span<const u32> oldToNewTriMap, u32 newTriCount);
     bool remapEntityMaterialFaceTagsBySourceFaces(EntityId id, std::span<const i32> sourceFaces);
     void applyMaterialTagsToMesh(EntityId id, CanonicalMesh& mesh, const PatchCellIndex* index = nullptr) const;
+    bool applyMaterialTagListToMesh(std::span<const MaterialFaceTag> tags, CanonicalMesh& mesh,
+                                    EntityId owner = {}, const PatchCellIndex* index = nullptr) const;
     u32  effectiveMaterialId(EntityId id) const; // Resolves own unmasked material or inherited ancestor material!
 
     // Scene Documentation (Doc) & AuthorData stores
@@ -1476,7 +1478,6 @@ public:
     bool materialHasUv(u32 materialId, std::span<const CanonicalMesh> meshes = {}) const;
     bool setMaterialMapAssetWithUndo(u32 materialId, u32 mapSlot, u32 assetIdx, MaterialMapEdit edit = {});
     bool clearMaterialMapWithUndo(u32 materialId, u32 mapSlot);
-    bool setMaterialMapChannelWithUndo(u32 materialId, u32 mapSlot, u8 channel);
     void updateMaterial(u32 materialId, const MaterialRecord& mat);
     void updateMaterialWithUndo(u32 materialId, const MaterialRecord& beforeMat, const MaterialRecord& afterMat);
     u32  findMaterialByGuid(Guid128 guid) const;

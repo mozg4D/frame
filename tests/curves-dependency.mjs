@@ -67,7 +67,16 @@ function compare(baseline,plot) {
     fixtures.push(['seed'+i,channels(points,points.map((_,k)=>k*3),i%3===0,i%3===1)]);
   }
   for (const [name,tracks] of fixtures) {
-    for (const mode of ['2d','3d']) assert.deepEqual(plot(tracks,mode),baseline(tracks,mode),name+' '+mode);
+    for (const mode of ['2d','3d']) {
+      const candidate=plot(tracks,mode),prior=baseline(tracks,mode);
+      if(tracks[0].readOnly) assert.deepEqual(candidate,prior,name+' '+mode);
+      else {
+        // Sampling density now follows the geometry. Compare all authored
+        // inputs against the original solver, independently of tessellation.
+        const authored=result=>result.points.filter(p=>tracks[0].t.keys.has(p.frame)).map(p=>[p.frame,...p.v]);
+        assert.deepEqual(authored(candidate),authored(prior),name+' '+mode);
+      }
+    }
   }
   for (const [name,mode] of [['bezier','2d'],['bezier','3d'],['sine','3d']]) {
     const tracks=fixtures.find(([id])=>id===name)[1],{points,triangles}=plot(tracks,mode);
@@ -91,9 +100,56 @@ export function checkCurvesMath(core,baselineHtml,baselineCore=core) {
   assert.deepEqual(plot(channels([[0,0,1],[1,1,1],[2,2.00001,1]])).triangles,[]);
   assert.deepEqual(plot(channels([[42,0,0]])).bounds[0],{lo:42,hi:42,span:4.2});
   assert.deepEqual(plot(channels([])).bounds,Array(3).fill({lo:0,hi:1,span:1}));
-  const sparse=plot(channels(square,[-1.5,.5,4.25,409]));
-  assert.equal(sparse.points.length,141);
-  assert.deepEqual(sparse.points.slice(0,5).map(p=>p.frame),[-1.5,-1,.5,2,4.25]);
+  const frames=[-1.5,.5,4.25,409],sparse=plot(channels(square,frames));
+  assert.deepEqual(sparse.points.filter(p=>frames.includes(p.frame)).map(p=>p.v),square);
+  assert.ok(sparse.points.every((p,i)=>(frames.includes(p.frame)||Number.isInteger(p.frame))&&
+    (!i||p.frame>sparse.points[i-1].frame)&&p.v.every(Number.isFinite)));
+  assert.deepEqual(sparse.points.slice(0,5).map(p=>p.frame),[-1.5,-1,0,.5,1]);
+  // These four samples form a cyclic isosceles trapezoid. Certify
+  // deterministic winding and diagonal for both generated and exact keys.
+  const circle=channels([[-3,0,0],[3,0,3]],[0,3]);
+  Object.assign(circle[0].t.keys.get(0),{interp:'soft',tout:[1,1,1],hout:[2,3,1]});
+  Object.assign(circle[0].t.keys.get(3),{interp:'soft',tin:[1,1,1],hin:[-2,3,-1]});
+  const cyclic=plot(circle);
+  assert.deepEqual(cyclic.points.map(p=>p.frame),[0,1,2,3]);
+  assert.deepEqual(cyclic.triangles,[[0,3,1],[3,2,1]]);
+  assert.deepEqual(plot(circle),cyclic);
+  const exact=channels([[-3,0,0],[-1,2,1],[1,2,2],[3,0,3]]);
+  assert.deepEqual(plot(exact).triangles,[[1,0,3],[2,1,3]]);
+  const length=49152;
+  const cubic=(out,inc,a,b)=>{
+    const tracks=channels([[0,0,0],[0,0,0]],[0,length]);
+    Object.assign(tracks[0].t.keys.get(0),{interp:'soft',tout:[out,0],hout:[a,0]});
+    Object.assign(tracks[0].t.keys.get(length),{interp:'soft',tin:[inc,0],hin:[b,0]});
+    return plot(tracks,'2d');
+  };
+  function checkInterpolation({points,bounds},exact){
+    assert.equal(points[0].frame,0);assert.equal(points.at(-1).frame,length);
+    let error=0;
+    for(let f=0,k=1;f<=length;f++){
+      while(points[k].frame<f) ++k;
+      const a=points[k-1],b=points[k],t=(f-a.frame)/(b.frame-a.frame);
+      error=Math.max(error,Math.abs((1-t)*a.v[0]+t*b.v[0]-exact(f/length)));
+    }
+    assert.ok(error<=bounds[0].span*1e-4,'Normalized approximation error '+error/bounds[0].span);
+  }
+  // S with its exact center on the chord. A midpoint test alone misses both extrema.
+  const inflection=cubic(length/3,length/3,1,-1);
+  assert.ok(inflection.points.length>200&&inflection.bounds[0].lo<-.2886&&inflection.bounds[0].hi>.2886);
+  checkInterpolation(inflection,t=>3*t*(1-t)*(1-2*t));
+  // Time(u)=u^3 compresses the peak into the first 4% of the interval.
+  const early=cubic(0,length,1,0);
+  assert.ok(early.points.find(p=>p.v[0]>.4444).frame<length*.04);
+  checkInterpolation(early,t=>{const u=Math.cbrt(t);return 3*u*(1-u)**2;});
+  const steady=[[7,8,9],[7,8,9],[7,8,9]],huge=2**53;
+  assert.deepEqual(plot(channels(steady,[-huge,0,huge])).points.map(p=>p.frame),[-huge,0,huge]);
+  const hold=channels([[0,0,0],[1,0,0],[1,0,0]],[0,huge,huge+2]);
+  hold[0].t.keys.get(0).interp='step';
+  assert.deepEqual(plot(hold,'2d').points.map(p=>[p.frame,p.v[0]]),[[0,0],[huge-1,0],[huge,1],[huge+2,1]]);
+  const skew=channels([[0,1e16,0],[Number.MIN_VALUE,1e16+2,0]],[-huge,huge],false,true);
+  const close=plot(skew,'2d');
+  assert.ok(close.points.every((p,i)=>p.v.every(Number.isFinite)&&(!i||p.frame>close.points[i-1].frame)));
+  assert.equal(close.points.at(-1).frame,huge);
   const a=channels(square.map(v=>new Float64Array(v)),[0,1,2,4],true)[0];
   const b=channels([[0,4,0],[0,NaN,0],[0,1,0],[0,8,0]],[0,1,3,4],true)[1];
   const c=channels([[0,0,4],[0,0,5]],[0,5])[2];
@@ -115,7 +171,8 @@ export function checkCurvesMath(core,baselineHtml,baselineCore=core) {
     assert.deepEqual(plot(mixed),original(mixed));
     assert.deepEqual(plot([c,b,a]),original([c,b,a]));
     assert.deepEqual(dense,original(repeatedXY));
-    assert.deepEqual(plot(masked),original(masked));
+    assert.deepEqual(plot(masked).points,original(masked).points);
+    assert.deepEqual(plot(exact),original(exact));
     assert.deepEqual(plot(quantized),original(quantized));
     compare(original,plot);
   }

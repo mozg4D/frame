@@ -84,6 +84,25 @@ struct SoftAnchor {
     bool isStart = true; // true = "a", false = "b"
 };
 
+// Relative handles follow their selected vertex as vectors. A handle moved
+// independently follows the displayed tip, leaving its anchor fixed.
+struct ControlTransform {
+    const Mat4d& delta;
+    f64 handleScale;
+    Vec3d point(Vec3d p) const { return delta.transformPoint(p); }
+    Vec3d vector(Vec3d h) const { return delta.transformVector(h); }
+    Vec3d handle(Vec3d anchor, Vec3d h) const {
+        // Evaluate the displacement directly so a tiny handle survives even
+        // when the origin is too distant to represent anchor + h exactly.
+        Mat4d motion = delta;
+        motion.m[0] -= 1.0;
+        motion.m[5] -= 1.0;
+        motion.m[10] -= 1.0;
+        const Vec3d d = motion.transformPoint(anchor);
+        return vector(h) + Vec3d{d.x / handleScale, d.y / handleScale, d.z / handleScale};
+    }
+};
+
 // Transport unselected tangent handles with the edited direction and length.
 struct TangentCarry {
     Vec3d axis{};

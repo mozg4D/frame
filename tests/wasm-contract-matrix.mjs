@@ -9,7 +9,7 @@ import {loadFrameWasm, WasmBooleanOp} from '../native/wasm/frame_wasm_loader.mjs
 import {sceneCommandPlan,projectView} from './scene-command-plan.mjs';
 import {H, codecSource} from './hash-codec-fixture.mjs';
 import {printSuiteResult} from './test-policy.mjs';
-import {loadActualBrowserFrameWasmCore, freshBrowserCore, decodeWorkerGltf, decodeWorkerFile, validatedBooleanVolume} from './wasm-browser-core.mjs';
+import {loadActualBrowserFrameWasmCore, freshBrowserCore, loadSplineCodec, decodeWorkerGltf, decodeWorkerFile, validatedBooleanVolume} from './wasm-browser-core.mjs';
 import {embeddedCore} from '../tools/embedded-core.mjs';
 import {extractCommandCatalog} from './source-extract.mjs';
 
@@ -70,6 +70,7 @@ export async function wasmContractMatrix() {
 
   await check('DXF Bezier and explicit B-spline retain high degrees', async () => {
     const core = await loadActualBrowserFrameWasmCore(), degree = 64;
+    const codec = loadSplineCodec(await readFile(new URL('index.html', root), 'utf8'), core);
     for (const explicit of [false, true]) {
       const fields = ['0', 'SECTION', '2', 'ENTITIES', '0', 'SPLINE', '70', '0'];
       if (explicit) {
@@ -81,11 +82,23 @@ export async function wasmContractMatrix() {
       for (let i = 0; i <= degree; ++i) fields.push('10', String(i), '20', String(2 * i), '30', '0');
       fields.push('0', 'ENDSEC', '0', 'EOF');
       const drawing = await decodeWorkerFile(core,'dxf',Buffer.from(fields.join('\n') + '\n'));
-      assert.equal(drawing.report.curves, 1);
-      const cubic = drawing.items[0].paths[0].curves[0];
-      assert.deepEqual(cubic[3], [64, 0, -128]);
-      assert.ok(Math.abs(cubic[1][0] - degree / 3) < 1e-10);
+      assert.equal(drawing.importReport.curves, 1);
+      const shape = codec.decode(drawing.objects[1].spline), {vertices, segments} = shape.data;
+      const cubic = Object.values(segments)[0];
+      assert.equal(shape.params['angle approximation'], 5);
+      assert.deepEqual(vertices[cubic.a], [0, 0, 0]);
+      assert.deepEqual(vertices[cubic.b], [64, 0, -128]);
+      assert.ok(Math.abs(cubic.ha[0] - degree / 3) < 1e-10);
+      equalBytes(codec.encode(shape), drawing.objects[1].spline, 'DXF canonical SPL1');
     }
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 C5 0 -5 0 0 0 Z"/></svg>';
+    const drawing = await decodeWorkerFile(core, 'svg', Buffer.from(svg), null, 'Closed Ω.svg');
+    assert.equal(drawing.objects[0].name, 'Closed Ω');
+    const bytes = drawing.objects.find(o => o.spline).spline, shape = codec.decode(bytes);
+    assert.equal(shape.data.sequences.length, 1);
+    assert.ok(shape.data.sequences[0].closed);
+    assert.equal(shape.data.sequences[0].segments.length, 4);
+    equalBytes(codec.encode(shape), bytes, 'SVG coincident-midpoint loop canonical SPL1');
   });
 
   await check('3MF streaming preserves hierarchy, masks, winding and alpha', async () => {
@@ -372,8 +385,8 @@ export async function wasmContractMatrix() {
   });
 
   await check('Patch control rows reject invalid spans before writing and respect capacity',()=>{
-    const {frame_wasm_fast_patch_jobs_v1:jobs,frame_wasm_fast_patch_origin_v1:origin,
-      frame_wasm_fast_patch_edge_v2:edge}=api.exports;
+    const {frame_wasm_fast_patch_jobs_v1:jobs,frame_wasm_fast_patch_controls_v1:pack,
+      frame_wasm_spline_samples_v1:edge}=api.exports;
     const raw=api.exports.frame_wasm_alloc(384);
     try{
       const p=((raw+7)&~7)>>>0,end=api.memory.buffer.byteLength;
@@ -391,37 +404,66 @@ export async function wasmContractMatrix() {
       assert.equal(jobs(p,9,64,2,8),12);
       assert.deepEqual(Array.from(words.slice(0,12)),[1,2,1,6,2,9,10,1,8,6,12,12]);
       assert.deepEqual(words.slice(12),initial.slice(12));
-      const controls=new Float64Array(api.memory.buffer,p,12),out=p+128;
+      const controls=new Float64Array(api.memory.buffer,p,14),out=p+128;
       controls.fill(0);controls[3]=5;
       const untouched=words.slice(32);
-      assert.equal(origin(end-8),0);
-      assert.equal(origin(p+1),0);
-      assert.equal(edge(p,10,1,4,out,16),5);
-      for(const args of [[end-8,10,1,1,out,16],[p,10,2,0,out,16],[p,10,3,1,out,16],[p,10,0,1,end-8,16]])
+      assert.equal(pack(end-8,60,2,1,4),0);
+      assert.equal(pack(p+1,60,2,1,4),0);
+      controls[12]=10;controls[13]=4;
+      assert.equal(edge(p,1,1,out,16),5);
+      for(const args of [[end-8,1,1,out,16],[p,2,1,out,16],[p,1,6,out,16],[p,1,0,end-8,16],
+                          [p,0,1,out,16],[p+1,1,0,out,16],[p,1,0,p+8,16],[p,1,0,out,2]])
         assert.equal(edge(...args),0);
+      for(const n of [NaN,1.25,0,1,-1,0xffffffff]){
+        controls[13]=n;
+        assert.equal(edge(p,1,0,out,16),0);
+      }
+      controls[13]=0;assert.equal(edge(p,1,2,out,16),0);
+      controls[13]=1;assert.equal(edge(p,1,3,out,16),0);
       controls[1]=NaN;
-      assert.equal(origin(p),0);
-      assert.equal(edge(p,10,1,1,out,16),0);
+      assert.equal(edge(p,1,1,out,16),0);
       assert.deepEqual(words.slice(32),untouched);
       // Expanding knots in the output buffer must preserve rows not yet read.
-      controls[1]=0;
+      controls[1]=0;controls[13]=2;
       const rows=new Float64Array(api.memory.buffer,out,16);
       rows.fill(-123);
       for(const mode of [3,4]){
         rows.set([0,.25,1]);
         const unexpanded=rows.slice();
-        assert.equal(edge(p,10,mode,2,out,14),3);
+        assert.equal(edge(p,1,mode,out,14),3);
         assert.deepEqual(rows,unexpanded,'A short buffer reports the required rows without writing');
-        assert.equal(edge(p,10,mode,2,out,15),3);
+        assert.equal(edge(p,1,mode,out,15),3);
         assert.deepEqual(Array.from(rows),[
           0,0,0,0,0, .25,.25,.78125,0,0, 1,1,5,0,0, -123]);
         for(const mid of [0,1,NaN]){
           rows.set([0,mid,1]);
           const prior=rows.slice();
-          assert.equal(edge(p,10,mode,2,out,15),0);
+          assert.equal(edge(p,1,mode,out,15),0);
           assert.deepEqual(rows,prior);
         }
       }
+      // Interior rows are concatenated directly, with no endpoint padding.
+      const second=new Float64Array(api.memory.buffer,p+112,14);
+      second.set(controls);second[13]=4;
+      const result=new Float64Array(api.memory.buffer,p+224,5);
+      result.fill(-123);
+      assert.equal(edge(p,2,0,p+224,4),4);
+      assert.deepEqual(Array.from(result),[.5,.25,.5,.75,-123]);
+      // Two vertices and one CAD segment. The packet stops before the sentinel.
+      words.fill(0); words[60]=0xabcdef01;
+      const packet=new Float64Array(api.memory.buffer,p,21);
+      packet[9]=21000;packet[12]=21000.1;words[43]=1;
+      const untouchedPacket=words.slice();
+      for(const args of [[59,2,1,4],[61,2,1,4],[60,0xffffffff,1,4],[60,2,1,8],[60,2,1,1]]){
+        assert.equal(pack(p,...args),0);
+        assert.deepEqual(words,untouchedPacket);
+      }
+      packet[9]=NaN;assert.equal(pack(p,60,2,1,4),0);packet[9]=21000;
+      assert.equal(pack(p,60,2,1,4),2);
+      assert.equal(packet[6],21000.05);
+      assert.equal(words[55],0);
+      assert.equal(words[59],1);
+      assert.equal(words[60],0xabcdef01);
       // Count fields cannot reserve storage beyond the packet, including
       // optional rows whose flags are read from the same FPP1 header.
       for(const [flags,slot,len] of [[0,3,48],[0,4,48],[0,5,48],[0,6,48],[4,7,48],[16,16,80]]){

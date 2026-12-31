@@ -621,6 +621,52 @@ async function objectEnableChecks(page){
   }
   await call('edit.history',{action:'undo'});check('Undo restores disabled state',!(await get()).enabled);verify('Undo',await read(),false);
   await call('edit.history',{action:'redo'});check('Redo restores enabled state',(await get()).enabled);verify('Redo',await read(),true);
+  const label=row.locator('.ob-name'),field=page.getByRole('textbox',{name:'Object name',exact:true});
+  const oldName=(await get()).name;
+  await label.dblclick();await field.fill('Provisional');
+  const selected=await field.evaluate(el=>{
+    el.setSelectionRange(1,6);
+    el.addEventListener('pointerdown',e=>{
+      window.__abortName=()=>el.dispatchEvent(new PointerEvent('pointercancel',e));
+    },{once:true});
+    return [el.selectionStart,el.selectionEnd];
+  });
+  await field.hover();await page.mouse.down();await page.evaluate(()=>{window.__abortName();delete window.__abortName;});await page.mouse.up();
+  check('Cancelling a caret drag restores the selection without renaming',
+    await field.evaluate((el,range)=>el.selectionStart===range[0]&&el.selectionEnd===range[1],selected)&&(await get()).name===oldName);
+  await field.press('Escape');
+  check('Escape leaves the original object name',(await get()).name===oldName);
+  await label.dblclick();await field.fill('  Edited  ');await field.evaluate(el=>el.blur());
+  check('Ordinary blur commits the trimmed object name',(await get()).name==='Edited');
+  await call('edit.history',{action:'undo'});
+  check('One Undo restores the original label',(await get()).name===oldName);
+  await label.hover();await page.mouse.down({button:'right'});
+  check('Object context menu waits for right release',await page.locator('#menu').isHidden());
+  await page.mouse.up({button:'right'});
+  const group=page.getByRole('menuitem',{name:'Group',exact:true});
+  await group.waitFor({state:'visible'});
+  await group.focus();await page.keyboard.down('Enter');
+  check('A held menu key is inert',(await call('scene.inspect')).objects.length===1&&await group.isVisible());
+  await page.keyboard.press('Escape');await page.keyboard.up('Enter');
+  check('A closed menu cannot consume a late key release',(await call('scene.inspect')).objects.length===1);
+  for(const reason of ['pointercancel','blur']){
+    await label.click({button:'right'});
+    await group.hover();
+    if(reason==='pointercancel')await group.evaluate(el=>el.addEventListener('pointerdown',e=>{
+      window.__abortItem=()=>el.dispatchEvent(new PointerEvent('pointercancel',e));
+    },{once:true}));
+    await page.mouse.down();
+    if(reason==='pointercancel')await page.evaluate(()=>{window.__abortItem();delete window.__abortItem;});
+    else await page.evaluate(()=>window.dispatchEvent(new Event('blur')));
+    await page.mouse.up();
+    check('A menu item cancelled by '+reason+' cannot group the row',(await call('scene.inspect')).objects.length===1);
+    await page.keyboard.press('Escape');
+  }
+  await label.click({button:'right'});
+  await call('scene.select',{ids:[]});
+  await group.click();
+  check('A stale context item never applies to a new selection',(await call('scene.inspect')).objects.length===1);
+
   await call('scene.new');return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }

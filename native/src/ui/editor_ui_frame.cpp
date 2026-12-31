@@ -551,6 +551,20 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         }
     };
 
+    const auto endTextEdit = [&]() {
+        textEditMode_ = TextEditMode::None;
+        textEditEntity_ = EntityId::invalid();
+        renameMaterial_ = {};
+        renameMorphPoseIdx_ = kInvalidU32;
+        textEditBuffer_.clear();
+        textField_ = {};
+        textHistory_.clear();
+        textPointer_ = false;
+    };
+    const bool wasEditingText = isEditingText();
+    if ((textEditMode_ == TextEditMode::RenameMaterial &&
+         scene.findMaterialByGuid(renameMaterial_) >= scene.materials().size()) ||
+        (textEditMode_ == TextEditMode::RenameEntity && !scene.isAlive(textEditEntity_))) endTextEdit();
     auto commitActiveTextEdit = [&]() {
         if (textEditMode_ == TextEditMode::None) return;
         auto trimWs = [](std::string s) -> std::string {
@@ -566,12 +580,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 scene.setNameWithUndo(textEditEntity_, trimmed);
             }
         } else if (textEditMode_ == TextEditMode::RenameMaterial) {
-            const u32 targetMat = (renameMatIdx_ < scene.materials().size()) ? renameMatIdx_ : activeMaterial_;
-            const std::string trimmed = trimWs(textEditBuffer_);
-            if (targetMat < scene.materials().size() && !scene.isDefaultMaterial(targetMat) &&
-                !trimmed.empty() && trimmed != scene.materials()[targetMat].name) {
+            const auto targetMat = scene.findMaterialByGuid(renameMaterial_);
+            std::string trimmed, error;
+            if (targetMat < scene.materials().size() &&
+                editor::material::validateRename(textEditBuffer_, scene.isDefaultMaterial(targetMat), trimmed, error) ==
+                    editor::material::Status::Ok && trimmed != scene.materials()[targetMat].name)
                 scene.renameMaterialWithUndo(targetMat, trimmed);
-            }
         } else if (textEditMode_ == TextEditMode::ParamSplineText) {
             scene.finishAttributes(textBefore_,"Edit Text");
         } else if (textEditMode_ == TextEditMode::RenameMorphPose && textEditEntity_.isValid() && scene.isAlive(textEditEntity_)) {
@@ -607,14 +621,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 scene.commitHistory(std::move(he));
             }
         }
-        textEditMode_      = TextEditMode::None;
-        textEditEntity_    = EntityId::invalid();
-        renameMatIdx_      = kInvalidU32;
-        renameMorphPoseIdx_ = kInvalidU32;
-        textEditBuffer_.clear();
-        textField_ = {};
-        textHistory_.clear();
-        textPointer_ = false;
+        endTextEdit();
     };
 
     // -------------------------------------------------------------------------
@@ -670,12 +677,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             modified=textHistory_.change(buffer,field.anchor,field.caret,first,last,{});
         };
         if (key==VK_ESCAPE) {
-            textEditMode_=TextEditMode::None;
-            textEditEntity_=EntityId::invalid();
-            renameMatIdx_=renameMorphPoseIdx_=kInvalidU32;
             scene.finishAttributes(textBefore_);
-            textHistory_.clear();
-            buffer.clear();field={};textPointer_=false;
+            endTextEdit();
         } else if (ctrl && (key=='Z'||key=='Y')) {
             modified=textHistory_.replay(buffer,field.anchor,field.caret,key=='Y'||shift);
         } else if (key==VK_RETURN) {
@@ -875,8 +878,19 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         }
     }
 
-    // Popup menu keyboard navigation (ArrowUp/Down/Home/End/Enter/Escape, HTML index.html:18909)
-    if (menuOpen_ && !menuItems_.empty() && input.keyPressed != 0) {
+    // Keyboard focus belongs to the original menu and selected row.
+    // Text-field Enter must never trigger a second menu activation.
+    if (menuOpen_ && ((menuMaterial_.isValid() && (activeMaterial_ >= scene.materials().size() ||
+            scene.materials()[activeMaterial_].uid != menuMaterial_)) ||
+        ((menuOwner_ == "browser" || menuOwner_ == "tag" || menuOwner_ == "morph-row" || menuOwner_ == "motion") &&
+         !scene.isAlive(menuContextEntity_)))) closeContextMenu();
+    if (input.leftJustPressed || input.rightJustPressed || wasEditingText) menuHeldKey_ = 0;
+    if (menuOpen_ && input.keyPressed && !wasEditingText) {
+        menuHeldKey_ = hasMenuActivation(input.keyPressed) && !input.keyPressedCtrl && !input.keyPressedAlt &&
+                       !input.keyPressedMeta ? input.keyPressed : 0;
+        menuHeldRow_ = menuFocusIdx_;
+    }
+    if (menuOpen_ && !wasEditingText && !menuItems_.empty() && input.keyPressed != 0) {
         const i32 nItems = static_cast<i32>(menuItems_.size());
         if (input.keyPressed == VK_ESCAPE) {
             closeContextMenu();
@@ -1573,6 +1587,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         EntityId owner;
         u32 chipIdx, matId, node, box;
         bool masked;
+        Guid128 uid;
     };
     std::vector<std::pair<u32, u32>> visibleRowNodes;     // (rowOffset, layoutNodeIdx)
     std::vector<std::pair<u32, u32>> visibleRowNameNodes; // (rowOffset, nameBoxNodeIdx)
@@ -1919,7 +1934,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         auto tag = tagStyle(ci, own && selectedTagKind_ == SelectedTagKind::Material && selectedTagChipIdx_ == ci);
                         tag.radiusDip = 8.0f;
                         const auto tn = uiTree.beginBox(tag, {kActRowTagMat, static_cast<u32>(rowMatTagNodes.size())});
-                        rowMatTagNodes.push_back({eid, ci, chips[ci].materialId, tn, tbNode, !chips[ci].isUnmasked});
+                        rowMatTagNodes.push_back({eid, ci, chips[ci].materialId, tn, tbNode, !chips[ci].isUnmasked, chips[ci].tagUid});
                         uiTree.endBox();
                     }
                     u32 next = static_cast<u32>(chips.size());
@@ -3323,8 +3338,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 for (u32 mi = 0; mi < static_cast<u32>(mats.size()); ++mi) {
                     if (scene.isDefaultMaterial(mi)) continue;
                     const bool selM = selected[mi] != 0;
-                    const bool renM = (textEditMode_ == TextEditMode::RenameMaterial &&
-                                       ((renameMatIdx_ < mats.size()) ? (renameMatIdx_ == mi) : (activeMaterial_ == mi)));
+                    const bool renM = textEditMode_ == TextEditMode::RenameMaterial && mats[mi].uid == renameMaterial_;
                     BoxStyle card{};
                     card.dir                 = FlexDir::Column;
                     card.align               = Align::Center;
@@ -5314,8 +5328,42 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     // -------------------------------------------------------------------------
     // 10. Handle Divider Dragging, Browser DnD, Asset DnD, Press & Click Actions
     // -------------------------------------------------------------------------
-    const auto press = uiTree.pressedAction(), dbl = uiTree.doubleClickedAction(), right = uiTree.rightClickedAction();
-    auto click = uiTree.clickedAction();
+    uiTree.matchOwner([&](UiAction action) -> UiContext::ActionOwner {
+        const auto row = [&](u32 slot) { return slot < scene.count() ? scene.guids()[slot] : Guid128{}; };
+        const auto material = [&](u32 slot) {
+            return slot < scene.materials().size() ? scene.materials()[slot].uid : Guid128{};
+        };
+        switch (action.id) {
+        case kActRowSelect: return {row(slotForRow(action.index))};
+        case kActRowFold: case kActRowEnable: case kActRowShow: case kActRowTagMorph:
+        case kActRowTagCurv: case kActRowTagPhys: case kActRowTagQuadPatch: case kActRowTagUv:
+            return {row(action.index)};
+        case kActRowTagMat:
+            if (action.index < rowMatTagNodes.size()) {
+                const auto& tag = rowMatTagNodes[action.index];
+                if (scene.isAlive(tag.owner)) return {row(scene.toDense(tag.owner)), tag.uid};
+            }
+            break;
+        case kActMatCard: case kActMatCardRename: return {{}, material(action.index)};
+        case kActTexCard:
+            if (action.index < sceneTexAssetIndices.size())
+                return {{}, scene.textureAssets()[sceneTexAssetIndices[action.index]].uid};
+            return {{}, {}, action.index - sceneTexAssetIndices.size() + 1};
+        case kActMenu: return {{}, menuMaterial_, menuRevision_};
+        default:
+            if (action.id == kActMatPreviewDrag ||
+                (action.id >= kActMatSlotBase && action.id < kActMatSlotBase + lastMatTexSlotRects_.size()) ||
+                (action.id >= kActMatPalBase && action.id < kActMatPalBase + std::size(kMaterialPaletteHsl)))
+                return {{}, material(activeMaterial_)};
+        }
+        return {};
+    });
+    const bool textHit = textEditMode_ != TextEditMode::None && (textPointer_ ||
+        (lastTextEditRect_.z > lastTextEditRect_.x && insideRect(input.mouseX, input.mouseY, lastTextEditRect_)));
+    const auto press = textHit ? UiAction{} : uiTree.pressedAction();
+    const auto dbl = textHit ? UiAction{} : uiTree.doubleClickedAction();
+    const auto right = textHit ? UiAction{} : uiTree.rightClickedAction();
+    auto click = textHit ? UiAction{} : uiTree.clickedAction();
     const u32 actPressed = press.id, actDbl = dbl.id, actRight = right.id;
 
     const auto startBrowserMarquee = [&] {
@@ -5356,10 +5404,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     if (input.leftJustPressed && editFieldId_ != kNumNone && press != UiAction{kActNumEdit, editFieldId_}) {
         commitActiveNumericField(false);
     }
-    if (input.leftJustPressed && textEditMode_ != TextEditMode::None) {
-        const bool insideEdit = (lastTextEditRect_.z > lastTextEditRect_.x) &&
-                                insideRect(input.mouseX, input.mouseY, lastTextEditRect_);
-        if (!insideEdit) commitActiveTextEdit();
+    if ((input.leftJustPressed || right) && textEditMode_ != TextEditMode::None) {
+        if (!textHit) commitActiveTextEdit();
         else {
             textPointer_=true;
             textField_.caret=textField_.hit;
@@ -5495,6 +5541,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             assetDragStartX_ = input.mouseX;
             assetDragStartY_ = input.mouseY;
             assetDragMatIdx_ = activeMaterial_;
+            assetDragUid_ = scene.materials()[activeMaterial_].uid;
         } else if (actPressed == kActMatCard || actPressed == kActMatCardRename) {
             const u32 mi = press.index;
             if (mi < scene.materials().size()) {
@@ -5503,6 +5550,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 assetDragStartX_ = input.mouseX;
                 assetDragStartY_ = input.mouseY;
                 assetDragMatIdx_ = mi;
+                assetDragUid_ = scene.materials()[mi].uid;
             }
         } else if (actPressed >= kActMatSlotBase && actPressed < kActMatSlotBase + 8u) {
             const u32 slotIdx = actPressed - kActMatSlotBase;
@@ -5517,6 +5565,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     assetDragStartX_      = input.mouseX;
                     assetDragStartY_      = input.mouseY;
                     assetDragTexAssetIdx_ = ai;
+                    assetDragUid_ = scene.textureAssets()[ai].uid;
                     assetDragTexPath_     = scene.textureAssets()[ai].path;
                     assetDragTexSrv_      = matSys.textureSrvForAsset(scene, ai);
                 }
@@ -5530,11 +5579,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             assetDragStartX_      = input.mouseX;
             assetDragStartY_      = input.mouseY;
             assetDragTexPath_.clear();
+            assetDragUid_ = {};
             assetDragTexAssetIdx_ = kInvalidU32;
             assetDragTexSrv_      = kInvalidU32;
             if (ci < sceneTexAssetIndices.size()) {
                 const u32 ai = sceneTexAssetIndices[ci];
                 assetDragTexAssetIdx_ = ai;
+                assetDragUid_ = scene.textureAssets()[ai].uid;
                 assetDragTexSrv_ = matSys.textureSrvForAsset(scene, ai);
                 if (ai < scene.textureAssets().size()) assetDragTexPath_ = scene.textureAssets()[ai].path;
             } else {
@@ -5601,7 +5652,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             const bool cancel = input.keyPressed == VK_ESCAPE || input.focusLost || input.touchPanning ||
                                 input.rightDown || input.middleDown || !scene.isAlive(first);
             const auto owner = rowOwner(uiTree.hoveredAction(), treePaintIsEnable_);
-            if (!cancel && owner.isValid() && treePaintSeen_.insert(owner.raw).second)
+            const bool moved = input.mouseX != input.pressStartX || input.mouseY != input.pressStartY;
+            if (!cancel && moved && owner.isValid() && treePaintSeen_.insert(owner.raw).second)
                 treePaintWrites_.emplace_back(owner, value);
             if (!cancel && input.leftJustReleased && (owner == first || treePaintWrites_.size() > 1u)) {
                 if (treePaintIsEnable_) scene.setEnabledBatchWithUndo(treePaintWrites_);
@@ -5626,7 +5678,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             selectionArea_ = SelectionArea::Materials;
         }
     };
-    if (input.leftJustPressed && !menuWasOpen && !menuOpen_ && !treeResizing_ && !matMarqueeActive_ &&
+    if (input.leftJustPressed && !textHit && !menuWasOpen && !menuOpen_ && !treeResizing_ && !matMarqueeActive_ &&
         activeTab_ == PanelTab::Materials && actPressed == 0 &&
         insideRect(input.pressStartX, input.pressStartY, lastPanelsRect_)) {
         matMarqueeActive_ = true;
@@ -5678,7 +5730,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     }
 
     // Start Objects Browser rectangle marquee when dragging inside empty space of #obWrap!
-    if (input.leftJustPressed && !menuWasOpen && !menuOpen_ && !treeResizing_ && !browserMarqueeActive_ &&
+    if (input.leftJustPressed && !textHit && !menuWasOpen && !menuOpen_ && !treeResizing_ && !browserMarqueeActive_ &&
         !browserDragEntity_.isValid() && treePaintWrites_.empty() && !browserMatTagDragSrc_.isValid() &&
         actPressed == 0 && insideRect(input.pressStartX, input.pressStartY, lastBrowserRect_)) {
         startBrowserMarquee();
@@ -5797,7 +5849,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
 
     // Drop a material or texture only after the gesture completes.
     if (assetDragKind_ != DragAssetKind::None) {
-        if (input.keyPressed == VK_ESCAPE || input.touchPanning || (!input.leftDown && !input.leftJustReleased)) {
+        const bool stale = assetDragKind_ == DragAssetKind::Material
+            ? assetDragMatIdx_ >= scene.materials().size() || scene.materials()[assetDragMatIdx_].uid != assetDragUid_
+            : assetDragTexAssetIdx_ != kInvalidU32 && (assetDragTexAssetIdx_ >= scene.textureAssets().size() ||
+                scene.textureAssets()[assetDragTexAssetIdx_].uid != assetDragUid_);
+        if (stale || input.keyPressed == VK_ESCAPE || input.touchPanning || (!input.leftDown && !input.leftJustReleased)) {
             if (assetDragging_) suppressNextAssetClick_ = true;
             assetDragKind_        = DragAssetKind::None;
             assetDragging_        = false;
@@ -6085,6 +6141,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 }
             }
             openMenu(input.mouseX, input.mouseY, "tex-slot", std::move(items));
+            if (activeMaterial_ < scene.materials().size()) menuMaterial_ = scene.materials()[activeMaterial_].uid;
         } else if (actRight == kActMatCard || actRight == kActMatCardRename) {
             const u32 mi = right.index;
             if (mi < scene.materials().size() && !scene.isDefaultMaterial(mi)) {
@@ -6100,6 +6157,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 items.push_back({"Rename",    EditorHostEvent::None, kActMenuMatRen});
                 items.push_back({"Delete",    EditorHostEvent::None, kActMenuMatDel});
                 openMenu(input.mouseX, input.mouseY, "mat-card", std::move(items));
+                menuMaterial_ = scene.materials()[mi].uid;
             }
         } else if (actRight == kActRowTagCurv || actRight == kActRowTagPhys || actRight == kActRowTagQuadPatch) {
             if (right.index < scene.count()) {
@@ -6345,10 +6403,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     if (actDbl != 0 && !menuOpen_) {
         if (actDbl == kActRowSelect) {
             if (const auto sl = slotForRow(dbl.index); sl < scene.count() && rowNameHit(dbl.index, input.mouseX, input.mouseY)) {
-                textEditMode_      = TextEditMode::RenameEntity;
-                textEditEntity_    = scene.entityIds()[sl];
-                textEditBuffer_    = scene.names()[sl];
-                textHistory_.clear(); textField_ = {0,textEditBuffer_.size(),false,true};
+                beginNameEdit(TextEditMode::RenameEntity, scene.names()[sl], scene.entityIds()[sl]);
             }
         } else if (const auto* tag = materialTag(dbl)) {
             selectMaterialTag(*tag);
@@ -6372,12 +6427,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             if (mi < scene.materials().size() && !scene.isDefaultMaterial(mi)) {
                 selectionArea_ = SelectionArea::Materials;
                 activeMaterial_ = mi;
-                renameMatIdx_   = mi;
                 selectedMaterials_ = {mi};
                 materialAnchor_ = mi;
-                textEditMode_      = TextEditMode::RenameMaterial;
-                textEditBuffer_    = scene.materials()[mi].name;
-                textHistory_.clear(); textField_ = {0,textEditBuffer_.size(),false,true};
+                const auto& material = scene.materials()[mi];
+                beginNameEdit(TextEditMode::RenameMaterial, material.name, EntityId::invalid(), material.uid);
             }
         } else if (actDbl == kActMatCard) {
             const u32 mi = dbl.index;
@@ -6463,8 +6516,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
 
     if (camWasDragged && click.id == kActCamBtn) click = {};
     if (dragMenuAct) click = dragMenuAct;
-    if (!click && menuOpen_ && input.keyPressed == VK_RETURN && menuFocusIdx_ >= 0)
-        click = {kActMenu, static_cast<u32>(menuFocusIdx_)};
+    if (menuHeldKey_ && input.keyReleased == menuHeldKey_) {
+        if (!click && menuOpen_ && menuFocusIdx_ == menuHeldRow_)
+            click = {kActMenu, static_cast<u32>(menuFocusIdx_)};
+        menuHeldKey_ = 0;
+    }
     const u32 actClicked = click.id;
     if (actClicked != 0) {
         if (actClicked == kActMenu) {
@@ -6827,10 +6883,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     } else if (item.uiAction == kActMenuMatDup) {
                         executeShelfCommand(scene, editor::material::ShelfCommand::Duplicate);
                     } else if (item.uiAction == kActMenuMatRen && activeMaterial_ < scene.materials().size()) {
-                        renameMatIdx_   = activeMaterial_;
-                        textEditMode_   = TextEditMode::RenameMaterial;
-                        textEditBuffer_ = scene.materials()[activeMaterial_].name;
-                        textHistory_.clear(); textField_ = {0,textEditBuffer_.size(),false,true};
+                        const auto& material = scene.materials()[activeMaterial_];
+                        beginNameEdit(TextEditMode::RenameMaterial, material.name, EntityId::invalid(), material.uid);
                     } else if (item.uiAction == kActMenuMatDel) {
                         executeShelfCommand(scene, editor::material::ShelfCommand::Delete);
                     } else if (item.uiAction == kActMenuRecent) {

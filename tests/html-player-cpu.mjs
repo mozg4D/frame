@@ -241,7 +241,7 @@ check('Player skips editor input while retaining direct scene input and lifecycl
 control.register(mount);await Promise.resolve();window.dispatchEvent(new Event('pagehide'));
 check('Page retirement cleans inline UI without closing its host', state.cleanup === 4 && state.close === 0 && control.inspect().panels === 0);
 
-const startSource = extract('async function start(){', 'async function decodeSTEP(file){', findCode(html, 'async function newFile(){').start);
+const startSource = extract('async function start(){', 'let lastImportReport=null;', findCode(html, 'async function newFile(){').start);
 let releaseResources, releaseScene, releaseLoad;
 const loadCalls = [], startContext = vm.createContext({frameHTMLPlayer: {name: 'Example.hash', ready: new Promise(resolve => {releaseResources = resolve;}), scene: new Promise(resolve => {releaseScene = resolve;})}, document: {title: 'Frame'}, loadHash: async (...args) => {loadCalls.push(args);await new Promise(resolve => {releaseLoad = resolve;});}});
 const start = vm.runInContext(startSource + '\nstart', startContext), pendingStart = start();

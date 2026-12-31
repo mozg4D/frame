@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {extractFunction} from './source-extract.mjs';
+import {extractBetween, extractFunction} from './source-extract.mjs';
 import {createActualBrowserFrameWasmBridge} from '../native/wasm/frame_wasm_loader.mjs';
 export {createActualBrowserFrameWasmBridge};
 
@@ -8,6 +8,13 @@ let cachedCorePromise = null;
 
 export function loadActualBrowserFrameWasmCore() {
     return cachedCorePromise ??= createActualBrowserFrameWasmBridge().then(({core}) => core);
+}
+
+export function loadSplineCodec(html, frameWasm) {
+    const defaults = frameWasm.creationCatalog().byKey.get('spline').defaults;
+    const source = extractBetween(html,'function frameCellLoops(','// The cubic kernel');
+    return Function('globalThis', 'defaults', 'definitions', source + ';return createFrameSplineCodec(["spline"]);')(
+        {frameWasm}, () => ({...defaults}), {spline:['Spline', '', defaults]});
 }
 
 // Keep unrelated document fixtures in separate instances of one compiled binary.

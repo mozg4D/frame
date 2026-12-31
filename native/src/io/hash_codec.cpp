@@ -1678,55 +1678,14 @@ bool importHashToSceneImpl(const HashDocument& doc,
         return depths[a] < depths[b];
     });
 
-    // Preserve explicit per-object material tags strictly; do NOT bake ancestor materials onto untagged children (BUG-P033).
-    // SceneStore::effectiveMaterialId dynamically resolves group/ancestor material inheritance at render/export time.
-    auto resolveEffectiveTags = [&](const HashObject& obj) -> std::vector<HashMaterialTag> {
-        return obj.materialTags;
-    };
-
-    auto applyMaterialMasksToMesh = [&](CanonicalMesh& cm,
-                                        const std::vector<HashMaterialTag>& tags,
-                                        u32& outBaseMatId) {
-        outBaseMatId = kInvalidU32;
-        if (tags.empty()) return true;
-
-        for (const auto& t : tags) {
-            auto mit = matIdByGuid.find(t.materialUid);
-            if (mit == matIdByGuid.end()) continue;
-            if (t.faceMaskBits.empty()) outBaseMatId = mit->second;
-        }
-
-        const size_t triCount = cm.indices.size() / 3;
-        if (triCount == 0) return true;
-
-        bool anyMasked = false;
-        for (const auto& t : tags) {
-            if (!t.faceMaskBits.empty()) { anyMasked = true; break; }
-        }
-        if (!anyMasked) return true;
-
-        cm.triMaterialIds.assign(triCount, 0u);
-        cm.materialPalette.clear();
-        MaterialSlotMap matToLocalSlot;
-
-        for (const auto& t : tags) {
-            if (t.faceMaskBits.empty()) continue;
-            auto mit = matIdByGuid.find(t.materialUid);
-            if (mit == matIdByGuid.end()) continue;
-            const auto localSlot = cm.materialSlot(mit->second, matToLocalSlot);
-            if (!localSlot) return false;
-            const size_t maxBits = std::min(triCount, t.faceMaskBits.size() * 8u);
-            cm.triMaterialIds.write(localSlot, [&](auto& ids, auto value) {
-                for (size_t b = 0; b < (maxBits + 7) / 8; ++b) {
-                    for (unsigned bits = t.faceMaskBits[b]; bits; bits &= bits - 1) {
-                        const size_t f = b * 8 + std::countr_zero(bits);
-                        if (f < maxBits) ids[f] = value;
-                    }
-                }
-            });
-            ++outResult.importedFaceMasks;
-        }
-        return true;
+    // K::projection scales the three axes as well as the translation.
+    const auto applyProjection = [mmToSceneScale](auto& owner, const HashObject& obj) {
+        if (obj.projection.size() != 12) return;
+        auto matrix = unpackFrameMatrix12(obj.projection);
+        for (int c = 0; c < 4; ++c)
+            for (int r = 0; r < 3; ++r) matrix.m[c * 4 + r] *= mmToSceneScale;
+        owner.uvProjectionMatrix = matrix;
+        owner.hasCustomUvProjection = true;
     };
 
     HistoryEntry mergeHist{};
@@ -1760,7 +1719,6 @@ bool importHashToSceneImpl(const HashDocument& doc,
     std::unordered_map<Guid128, EntityId, Guid128Hash> entityByGuid;
     for (size_t idx : order) {
         const HashObject& obj = doc.objects[idx];
-        const std::vector<HashMaterialTag> effTags = resolveEffectiveTags(obj);
         u32 meshIdx = kInvalidU32;
         u32 baseMatId = kInvalidU32;
         BoundingSphere4f localSphere{0.0f, 0.0f, 0.0f, 0.0f};
@@ -1785,7 +1743,6 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 }
             }
 
-            if (!applyMaterialMasksToMesh(cm, effTags, baseMatId)) return false;
             // QuadPatch consumes authored topology. Splitting it for shading
             // before the non-destructive generator changes its source mesh.
             cm.captureSourceRows();
@@ -1794,54 +1751,22 @@ bool importHashToSceneImpl(const HashDocument& doc,
             } else {
                 cm.computeCreaseNormalsPreservingRows(obj.uv);
             }
-            // Canonical web K::projection (12 Float64s in mm): local Cubic UV projection box matrix!
-            // Keep hasAuthoredUv untouched so non-unwrapped meshes stay in GPU cubic projection mode.
-            if (obj.projection.size() == 12) {
-                Mat4d projM = unpackFrameMatrix12(obj.projection);
-                for (int c = 0; c < 4; ++c) {
-                    projM.m[c * 4 + 0] *= mmToSceneScale;
-                    projM.m[c * 4 + 1] *= mmToSceneScale;
-                    projM.m[c * 4 + 2] *= mmToSceneScale;
-                }
-                cm.uvProjectionMatrix    = projM;
-                cm.hasCustomUvProjection = true;
-            }
+            applyProjection(cm, obj);
             cm.recomputeBounds();
             localSphere = cm.sphere;
             meshIdx = static_cast<u32>(outMeshes.size());
             outMeshes.push_back(std::move(cm));
             ++outResult.importedMeshes;
-        } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::SplinePatch) {
-            // Handled live by EntityKind::SplinePatch in SceneStore::evaluateCadGenerators (with SYNC-009 CAD/Organic & GPU ComputeQueue!).
-            // If this SplinePatch has inline cage data or child spline cages AND material masks, we preserve tags so evaluateCadGenerators keeps them.
-            if (obj.spline->data.has_value() && !effTags.empty()) {
-                SplinePatchOptions opts{};
-                if (!readSplinePatchSettings(*obj.spline, opts.mode, opts.subdiv, opts.autoLod)) return false;
-                PatchUvTable puv{};
-                const bool hasPuv = extractPatchUv(obj.parameters ? &(*obj.parameters) : nullptr, puv);
-                opts.patchUV = hasPuv ? &puv : nullptr;
-                CanonicalMesh cm{};
-                if (evaluateSplinePatch(*obj.spline->data, opts, cm)) {
-                    for (Vec3f& p : cm.positions) p = p * static_cast<f32>(mmToSceneScale);
-                    cm.hasAuthoredUv = hasPuv;
-                    if (!applyMaterialMasksToMesh(cm, effTags, baseMatId)) return false;
-                    cm.recomputeBounds();
-                    cm.name = obj.name;
-                    localSphere = cm.sphere;
-                    meshIdx = static_cast<u32>(outMeshes.size());
-                    outMeshes.push_back(std::move(cm));
-                    ++outResult.evaluatedSplines;
-                    ++outResult.importedMeshes;
-                }
-            }
         }
 
-        if (baseMatId == kInvalidU32 && !effTags.empty()) {
-            for (const auto& t : effTags) {
-                if (!t.faceMaskBits.empty()) continue; // Masked tags apply only to their K::faces bits (BUG-P025)!
-                auto mit = matIdByGuid.find(t.materialUid);
-                if (mit != matIdByGuid.end()) baseMatId = mit->second;
-            }
+        // Resolve the last unmasked assignment without baking inherited tags.
+        // Patches evaluate only after the scene owns their complete cage and tags.
+        for (auto it = obj.materialTags.rbegin(); it != obj.materialTags.rend(); ++it) {
+            if (!it->faceMaskBits.empty()) continue;
+            auto mat = matIdByGuid.find(it->materialUid);
+            if (mat == matIdByGuid.end()) continue;
+            baseMatId = mat->second;
+            break;
         }
 
         const auto readFrame = [mmToSceneScale](Mat4d mm) {
@@ -2039,16 +1964,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
             desc.splinePatchParams.hasPatchUV = extractPatchUv(obj.parameters ? &(*obj.parameters) : nullptr, desc.splinePatchParams.patchUV);
             if (desc.splinePatchParams.hasPatchUV && !desc.splinePatchParams.patchUV.uid.isValid())
                 desc.splinePatchParams.patchUV.uid = scene.allocateFreshGuid();
-            if (obj.projection.size() == 12) {
-                Mat4d projM = unpackFrameMatrix12(obj.projection);
-                for (int c = 0; c < 4; ++c) {
-                    projM.m[c * 4 + 0] *= mmToSceneScale;
-                    projM.m[c * 4 + 1] *= mmToSceneScale;
-                    projM.m[c * 4 + 2] *= mmToSceneScale;
-                }
-                desc.splinePatchParams.uvProjectionMatrix    = projM;
-                desc.splinePatchParams.hasCustomUvProjection = true;
-            }
+            applyProjection(desc.splinePatchParams, obj);
             if (obj.spline->data.has_value()) {
                 SplineCageData scaled = *obj.spline->data;
                 rescaleSplineCage(scaled, mmToSceneScale);
@@ -2284,6 +2200,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
         // precedence), even when their evaluated mesh will be rebuilt.
         if (!obj.materialTags.empty()) {
             std::vector<MaterialFaceTag> tags;
+            tags.reserve(obj.materialTags.size());
             for (const auto& authored : obj.materialTags) {
                 const auto mat = matIdByGuid.find(authored.materialUid);
                 if (mat == matIdByGuid.end()) continue;
@@ -2294,15 +2211,22 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 }
                 if (merge && tag.tagUid.isValid()) usedMatTagUids.insert(tag.tagUid);
                 tag.materialId = mat->second;
+                if (authored.faceMaskBits.size() > UINT32_MAX) return false;
                 tag.authoredFaceMaskBytes = static_cast<u32>(authored.faceMaskBits.size());
-                for (size_t byte = 0; byte < authored.faceMaskBits.size(); ++byte) {
-                    for (u32 bit = 0; bit < 8u; ++bit) {
-                        if (authored.faceMaskBits[byte] & (1u << bit)) tag.faceIndices.push_back(static_cast<u32>(byte * 8u + bit));
-                    }
-                }
+                if (tag.authoredFaceMaskBytes) ++outResult.importedFaceMasks;
+                bool tooWide = false;
+                patch_mask::selected(std::span<const u8>(authored.faceMaskBits), 0, std::numeric_limits<size_t>::max(),
+                    [&](size_t first, u32 count) {
+                        if (first > UINT32_MAX - (count - 1)) { tooWide = true; return; }
+                        for (u32 offset = 0; offset < count; ++offset)
+                            tag.faceIndices.push_back(static_cast<u32>(first + offset));
+                    });
+                if (tooWide) return false;
                 tags.push_back(std::move(tag));
             }
             scene.setMaterialTags(eid, std::move(tags));
+            if (!obj.indices.empty() && !obj.positions.empty() && meshIdx < outMeshes.size())
+                scene.applyMaterialTagsToMesh(eid, outMeshes[meshIdx]);
         } else if (!loadedStockTags.empty()) {
             if (merge) {
                 for (auto& st : loadedStockTags) {
@@ -3301,7 +3225,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
         if (scene.evaluateCadGenerators(outMeshes, rebuilt)) {
             outResult.importedMeshes += static_cast<u32>(rebuilt.size());
         }
-        // Count live evaluated SplinePatch owners & re-apply K::faces material masks if present on SplinePatch objects
+        // Generated meshes inherit authored projections after evaluation.
         for (const HashObject& obj : doc.objects) {
             auto eit = entityByGuid.find(obj.id);
             if (eit == entityByGuid.end()) continue;
@@ -3309,23 +3233,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
             if (slot >= scene.count()) continue;
             const u32 mi = scene.meshIndices()[slot];
             if (mi < outMeshes.size() && !outMeshes[mi].indices.empty()) {
-                if (obj.projection.size() == 12 && !outMeshes[mi].hasCustomUvProjection) {
-                    Mat4d projM = unpackFrameMatrix12(obj.projection);
-                    for (int c = 0; c < 4; ++c) {
-                        projM.m[c * 4 + 0] *= mmToSceneScale;
-                        projM.m[c * 4 + 1] *= mmToSceneScale;
-                        projM.m[c * 4 + 2] *= mmToSceneScale;
-                    }
-                    outMeshes[mi].uvProjectionMatrix    = projM;
-                    outMeshes[mi].hasCustomUvProjection = true;
-                }
-                if (scene.kinds()[slot] == EntityKind::SplinePatch) {
-                    ++outResult.evaluatedSplines;
-                    if (outMeshes[mi].triMaterialIds.empty() && !obj.materialTags.empty()) {
-                        u32 bMat = scene.materialIds()[slot];
-                        if (!applyMaterialMasksToMesh(outMeshes[mi], obj.materialTags, bMat)) return false;
-                    }
-                }
+                if (!outMeshes[mi].hasCustomUvProjection) applyProjection(outMeshes[mi], obj);
+                if (scene.kinds()[slot] == EntityKind::SplinePatch) ++outResult.evaluatedSplines;
             }
         }
     }
@@ -5366,8 +5275,8 @@ bool exportSceneToHash(const SceneStore& scene,
                         // Canonical web binary bitmask at address(tagUid, K::faces) (index.html:40697!)
                         u32 maxFace = 0;
                         for (u32 fi : ct.maskedFaces) maxFace = std::max(maxFace, fi);
-                        std::vector<u8> maskBytes((static_cast<size_t>(maxFace) + 8u) / 8u, 0u);
-                        for (u32 fi : ct.maskedFaces) maskBytes[fi >> 3] |= static_cast<u8>(1u << (fi & 7u));
+                        std::vector<u8> maskBytes(static_cast<size_t>(maxFace / 8u) + 1u, 0u);
+                        patch_mask::markFaces(maskBytes, ct.maskedFaces);
                         emit(address(tagUid, K::faces), RecordType::Bytes, maskBytes);
                         tv.objectVal.push_back({"mask", makeStr(tagUid.toHex())});
                     }
@@ -5727,9 +5636,9 @@ bool exportSceneToHash(const SceneStore& scene,
                 }
                 const auto& faces = tag.faceIndices;
                 if (!faces.empty() || tag.authoredFaceMaskBytes != 0u) {
-                    const size_t needed = faces.empty() ? 0u : (static_cast<size_t>(*std::max_element(faces.begin(), faces.end())) + 8u) / 8u;
+                    const size_t needed = faces.empty() ? 0u : static_cast<size_t>(*std::max_element(faces.begin(), faces.end()) / 8u) + 1u;
                     std::vector<u8> mask(std::max<size_t>(needed, tag.authoredFaceMaskBytes), 0u);
-                    for (u32 face : faces) mask[face >> 3u] |= static_cast<u8>(1u << (face & 7u));
+                    patch_mask::markFaces(mask, faces);
                     emit(address(uid, K::faces), RecordType::Bytes, mask);
                 }
             }
@@ -5776,7 +5685,7 @@ bool exportSceneToHash(const SceneStore& scene,
                     mask.resize(maskBytes);
                     if (!groups.empty()) {
                         std::fill(mask.begin(), mask.end(), u8{0});
-                        for (u32 f : groups[s]) mask[f >> 3] |= static_cast<u8>(1u << (f & 7u));
+                        patch_mask::markFaces(mask, groups[s]);
                     } else {
                         const auto any = cm.triMaterialIds.visit([&](const auto& ids) {
                             unsigned bitsSet = 0;
@@ -6153,20 +6062,11 @@ bool loadStockAssetCombinedMesh(const StockAssetParams& sap,
                 outAsset.materialTags.push_back(std::move(tag));
             }
             if (anyOverridden) {
-                const size_t triCount = outAsset.mesh.indices.size() / 3u;
-                outAsset.mesh.triMaterialIds.assign(triCount, 0u);
+                outAsset.mesh.triMaterialIds.clear();
                 outAsset.mesh.materialPalette.clear();
-                MaterialSlotMap matToLocalSlot;
-                for (const auto& tag : outAsset.materialTags) {
-                    if (tag.faceIndices.empty()) continue;
-                    const auto localSlot = outAsset.mesh.materialSlot(tag.materialId, matToLocalSlot);
-                    if (!localSlot) {
-                        if (outError) *outError = "Invalid stock material";
-                        return false;
-                    }
-                    outAsset.mesh.triMaterialIds.write(localSlot, [&](auto& ids, auto value) {
-                        for (u32 f : tag.faceIndices) if (f < triCount) ids[f] = value;
-                    });
+                if (!targetScene.applyMaterialTagListToMesh(outAsset.materialTags, outAsset.mesh)) {
+                    if (outError) *outError = "Invalid stock material";
+                    return false;
                 }
             }
         } else {

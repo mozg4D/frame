@@ -138,13 +138,6 @@ private:
     bool valid(const SplineCageData& cage) const;
 };
 
-// Optionally rotate and scale siblings at the edited endpoint, preserving branch angles.
-bool moveSplineHandle(SplineCageData& cage,
-                      u32 segIdx,
-                      bool isStart,
-                      Vec3d newRelHandle,
-                      bool mirrorOpposite = true);
-
 // Toggles vertex between smooth Bezier (auto Catmull-Rom chord handles) and hard corner (zero handles)
 bool toggleVertexSmooth(SplineCageData& cage, u32 vertIdx);
 
@@ -214,9 +207,6 @@ bool toggleBorderOnSegments(SplineCageData& cage, std::span<const u32> segIndice
 
 using spline_authoring::TangentMode;
 bool setVertexHandles(SplineCageData& cage, std::span<const u32> vertices, TangentMode mode);
-bool equalizeVertexHandles(SplineCageData& cage, u32 vertIdx);
-bool setVertexHandlesHard(SplineCageData& cage, u32 vertIdx);
-bool setVertexHandlesSoft(SplineCageData& cage, u32 vertIdx);
 
 // A patch consumes direct spline children. Closed solids and open sheets
 // are assembled separately. Unrecognized triangles remain an editable mesh.

@@ -132,21 +132,39 @@ export async function navigationLodCPU() {
   const wire = extractFunction(source, 'applyFastPatchWireTable', begin);
   for (const active of [false, true]) {
     const {env, gpu} = fixture();
-    const prior = {size: 16}, next = {}, freed = [];
-    const lod = {edgeCounts: [4], triangleCount: 2, triWireFlags: [0, 0],
-      splineLineStream: {}, splineWireEdges: prior, buffers: [prior]};
+    const prior = {size:20, words:Uint32Array.of(1,2,5,10,1)}, next = {}, freed = [];
+    const lod = {maskWords:5, cageEdgeIds:['a','b'], cageSubEdgeRefs:Uint32Array.of(0,0,1,7),
+      splineLineStream:{}, splineWireEdges:prior, buffers:[prior]};
     const shown = active ? lod : {splineWireEdges: {}};
     const mesh = {buffers: [prior], splineWireEdges: shown.splineWireEdges,
       fastPatch: {activeLod: 8, lods: new Map([[8, shown]])}};
     const visible = mesh.splineWireEdges;
-    let retired = 0, groups = 0;
+    let retired = 0, groups = 0, copied = 0;
+    const upload = (dst, offset, values) => dst.words.set(values,offset/4);
+    gpu.device.createCommandEncoder = () => ({
+      copyBufferToBuffer(old,src,dst,at,n) {
+        assert.equal(old,prior);
+        assert.equal(dst,next);
+        assert.deepEqual([src,at,n],[4,4,16]);
+        upload(dst,at,old.words.subarray(src/4,(src+n)/4));
+      },
+      finish:()=>({})
+    });
+    gpu.device.queue = {writeBuffer:upload, submit(){copied++}};
     Object.assign(env, {
-      splineLineStreams: new WeakMap(), makeGPUBuffer: () => next, GPUBufferUsage: {},
-      releaseGPU: b => freed.push(b), writeBufferChunked() {},
+      splineLineStreams: new WeakMap(), makeGPUBuffer: (_, {size}) => Object.assign(next,{size,words:new Uint32Array(size/4)}),
+      GPUBufferUsage: {}, releaseGPU:b=>freed.push(b), writeBufferChunked(_, ...args){upload(...args)},
       meshRenderGroups: () => groups++, retireOrderedReplicas: () => retired++
     });
     vm.runInContext(wire, env);
-    env.applyFastPatchWireTable(gpu, mesh, lod, {wireTable: new Uint32Array(8), wireSlots: []});
+    const display = {wireTable:new Uint32Array(4*8), wireSlots:[2,0,1,3],
+      ranges:new Map([['a',{line:0,length:6}],['b',{line:12,length:12}]])};
+    env.applyFastPatchWireTable(gpu,mesh,lod,display);
+    assert.deepEqual(Array.from(next.words.subarray(0,8)),[7,2,5,10,1,3,4,3]);
+    display.wireSlots[3]=0;
+    env.applyFastPatchWireTable(gpu,mesh,lod,display);
+    assert.deepEqual(Array.from(next.words.subarray(0,8)),[7,2,5,10,1,3,1,3]);
+    assert.equal(copied,1);
     assert.equal(lod.splineWireEdges, next);
     assert.equal(mesh.splineWireEdges, active ? next : visible);
     assert.deepEqual(freed, [prior]);

@@ -302,14 +302,11 @@ set(CORE_IO_EXPORTS
     _frame_wasm_pack_object_frames_v1
     _frame_wasm_replica_pick_v1
     _frame_wasm_cloner_placements
-    _frame_wasm_fast_patch_wire_pack
-    _frame_wasm_fast_patch_wire_header
-    _frame_wasm_fast_patch_wire_free
     _frame_wasm_fast_patch_admit_v1
     _frame_wasm_fast_patch_levels_v1
-    _frame_wasm_fast_patch_origin_v1
+    _frame_wasm_fast_patch_controls_v1
     _frame_wasm_fast_patch_jobs_v1
-    _frame_wasm_fast_patch_edge_v2
+    _frame_wasm_spline_samples_v1
     _frame_wasm_fast_patch_compile
     _frame_wasm_fast_patch_plan_header
     _frame_wasm_fast_patch_plan_free
@@ -332,19 +329,21 @@ set(CORE_IO_EXPORTS
     _frame_wasm_appearance_report_v1
     _frame_wasm_uv_plan_v1
     _frame_wasm_normal_map_settings_v1
+    _frame_wasm_overlay_faces
+    _frame_wasm_material_masks
     _frame_wasm_patch_mask
     _frame_wasm_uv_template
     _frame_wasm_uv_stats
     _frame_wasm_parse_mesh
     _frame_wasm_write_stl
     _frame_wasm_spline_carry_handles
+    _frame_wasm_spline_transform_v1
     _frame_wasm_spline_tangent_ends
     _frame_wasm_spline_points_v1
     _frame_wasm_spline_pick_v1
     _frame_wasm_spline_split
     _frame_wasm_spline_split_edit
     _frame_wasm_spline_boundaries
-    _frame_wasm_organic_edge_density_pack
     _frame_wasm_spline_primitive
     _frame_wasm_spline_font_control_bytes
     _frame_wasm_spline_font_needed
@@ -407,11 +406,9 @@ set(CORE_IO_EXPORTS
     _frame_wasm_morph_plan_v1
     _frame_wasm_morph_sync_tracks_v1
     _frame_wasm_morph_skeleton_plan_v1
-    _frame_wasm_decode_svg
+    _frame_wasm_read_cad
     _frame_wasm_decode_3mf
     _frame_wasm_write_3mf_v1
-    _frame_wasm_parse_dxf
-    _frame_wasm_parse_step
     _frame_wasm_prepare_gltf
     _frame_wasm_finish_gltf
     _frame_wasm_eval_expr

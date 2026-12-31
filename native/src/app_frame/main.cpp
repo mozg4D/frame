@@ -2162,33 +2162,6 @@ int main(int argc, char** argv) {
         pendingDroppedFiles.clear();
     };
 
-    auto attachQuadPatchTagWithUndo = [&](EntityId target) {
-        if (!target.isValid() || !scene.isAlive(target)) return;
-        if (scene.quadPatchTag(target)) {
-            scene.selectSingle(target);
-            editorUi.selectQuadPatchTag(target);
-            return;
-        }
-        const Guid128 g = scene.guids()[scene.toDense(target)];
-        auto& qt = scene.ensureQuadPatchTag(target);
-        qt.cells = 64u;
-        scene.selectSingle(target);
-        editorUi.selectQuadPatchTag(target);
-        HistoryEntry he{};
-        he.label = "Add Quad Patch";
-        HistoryCustomOp op{};
-        op.approxBytes = 64u;
-        op.undoFn = [s = &scene, g]() {
-            if (EntityId e = s->findByGuid(g); e.isValid()) s->removeQuadPatchTag(e);
-        };
-        op.redoFn = [s = &scene, g]() {
-            if (EntityId e = s->findByGuid(g); e.isValid()) { auto& q = s->ensureQuadPatchTag(e); q.cells = 64u; }
-        };
-        he.ops.push_back(std::move(op));
-        scene.commitHistory(std::move(he));
-        statusBanner = "Applied Quad Patch to " + scene.names()[scene.toDense(target)];
-    };
-
     auto performMeshCloseHole = [&]() {
         EntityId owner{}; u32 mIdx = kInvalidU32;
         if (!ensureComponentTopology(owner, mIdx)) return;
@@ -2820,53 +2793,6 @@ int main(int argc, char** argv) {
             scene.setSplineData(sid, next, true);
             statusBanner = equal ? "Equalized spline handles" : "Set hard spline corners";
         }
-    };
-
-    auto toggleCurvatureTagWithUndo = [&](EntityId target, bool fromViewport) {
-        if (!target.isValid() || !scene.isAlive(target)) return;
-        const Guid128 g = scene.guids()[scene.toDense(target)];
-        const auto* beforePtr = scene.curvatureTags(target);
-        const bool hadBefore = (beforePtr != nullptr && !beforePtr->empty());
-        const std::vector<CurvatureTag> beforeTags = hadBefore ? *beforePtr : std::vector<CurvatureTag>{};
-        if (hadBefore) {
-            scene.removeCurvatureTag(target);
-            statusBanner = fromViewport
-                               ? ("Removed Curvature from " + scene.names()[scene.toDense(target)])
-                               : "Removed Curvature tag";
-        } else {
-            scene.ensureCurvatureTag(target);
-            statusBanner = fromViewport
-                               ? ("Applied Curvature to " + scene.names()[scene.toDense(target)])
-                               : "Attached Curvature tag";
-        }
-        const auto* afterPtr = scene.curvatureTags(target);
-        const std::vector<CurvatureTag> afterTags = afterPtr ? *afterPtr : std::vector<CurvatureTag>{};
-        scene.markCadDirty();
-        HistoryEntry he{};
-        he.label = hadBefore ? "Remove Curvature Tag" : "Add Curvature Tag";
-        HistoryCustomOp op{};
-        op.approxBytes = 128u;
-        op.undoFn = [s = &scene, g, hadBefore, beforeTags]() {
-            if (EntityId e = s->findByGuid(g); e.isValid()) {
-                s->removeCurvatureTag(e);
-                if (hadBefore) {
-                    for (const auto& t : beforeTags) s->addCurvatureTag(e, t);
-                }
-                s->markCadDirty();
-            }
-        };
-        op.redoFn = [s = &scene, g, hadBefore, afterTags]() {
-            if (EntityId e = s->findByGuid(g); e.isValid()) {
-                s->removeCurvatureTag(e);
-                if (!hadBefore) {
-                    for (const auto& t : afterTags) s->addCurvatureTag(e, t);
-                }
-                s->markCadDirty();
-            }
-        };
-        he.ops.push_back(std::move(op));
-        scene.commitHistory(std::move(he));
-        editorUi.showToast(statusBanner);
     };
 
     auto performMorphAddTag = [&](bool recordUndo = true) {
@@ -5242,7 +5168,8 @@ int main(int argc, char** argv) {
         if (kin.keyReleased == 'P' || kin.keyReleased == 'L') {
             gizmo.onPivotKeyUp(Clock::nowSeconds());
         }
-        if (kin.keyPressed == 0u) return;
+        if (kin.keyPressed == 0u || (editorUi.hasMenuActivation(kin.keyPressed) &&
+            !kin.keyPressedAlt && !kin.keyPressedCtrl && !kin.keyPressedMeta)) return;
 
         if (exePlayerMode) {
             if ((kin.keyPressedAlt && !kin.keyPressedCtrl && !kin.keyPressedMeta && kin.keyPressed == VK_RETURN) ||
@@ -6865,9 +6792,6 @@ int main(int argc, char** argv) {
             if (splineLineCutActive) { splineDrawActive = false; meshLineCutActive = false; }
             statusBanner = splineLineCutActive ? "Spline Line Cut: click 2 points across spline" : "Spline Line Cut OFF";
             break;
-        case ui::EditorHostEvent::QuadPatchAttachToggle:
-            attachQuadPatchTagWithUndo(scene.selectedEntity());
-            break;
         case ui::EditorHostEvent::LoadMaterialMap:
             loadMaterialTexture(editorUi.activeMapSlot());
             break;
@@ -7502,10 +7426,6 @@ int main(int argc, char** argv) {
                     editorUi.showToast(statusBanner);
                 }
             }
-            break;
-        }
-        case ui::EditorHostEvent::CurvatureAttachToggle: {
-            toggleCurvatureTagWithUndo(scene.selectedEntity(), false);
             break;
         }
         case ui::EditorHostEvent::CameraCancelExport: {

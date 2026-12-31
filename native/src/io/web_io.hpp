@@ -138,16 +138,11 @@ struct DxfImportReport {
     bool                       partial   = false;
 };
 
-struct DxfCurvePath {
-    bool                              closed = false;
-    std::vector<std::array<Vec3d, 4>> curves; // [p0, c1, c2, p3] in Frame Y-up mm
-};
-
 struct DxfItem {
     std::string               name;
     bool                      visible = true;
     bool                      isMesh  = false;
-    std::vector<DxfCurvePath> paths;
+    SplineCageData            cage;
     std::vector<f32>          vertices; // vertexCount * 3
     std::vector<u32>          indices;  // triangleCount * 3
 };

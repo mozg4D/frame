@@ -2,6 +2,7 @@
 
 #include "core/types.hpp"
 
+#include <array>
 #include <cstdint>
 
 namespace frame::anim {
@@ -74,7 +75,17 @@ f64 keySecantSlope(const AxisKey* keys, u32 count, u32 idx);
 
 // Computes the 8 cubic Bezier control coordinates [fa, va, x1, y1, x2, y2, fb, vb] for segment [segIdx, segIdx+1].
 // Applies proportional handle clamping whenever da + db > span.
-bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8]);
+bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8], f64* unitTimes = nullptr);
+
+// Monotone time coordinates stay normalized so small handles are not
+// swallowed when an authored segment sits at a large absolute frame.
+struct SegmentHull {
+    KeyMode mode = KeyMode::Hard;
+    f64 first = 0, last = 0;
+    f64 t1 = 0, t2 = 1;
+    std::array<f64, 4> values{};
+};
+SegmentHull segmentHull(const AxisKey* keys, u32 count, u32 index, TrackKind kind);
 
 // Extend a Time Fit range with finite keys and interior cubic extrema.
 // A selected-key subset or a discrete readout has no interpolated segments.

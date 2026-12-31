@@ -3,7 +3,7 @@
 #include "io/uri.hpp"
 #include "core/text_encoding.hpp"
 
-#include "geometry/spline_authoring.hpp"
+#include "io/drawing_cage.hpp"
 #include "io/gzip_codec.hpp"
 
 #include <algorithm>
@@ -605,99 +605,47 @@ bool finiteF32Vec3(Vec3d v) {
            std::abs(v.x) <= kF32MaxD && std::abs(v.y) <= kF32MaxD && std::abs(v.z) <= kF32MaxD;
 }
 
-struct SvgPathBuilder {
-    SplineCageData cage{};
-    SvgMat         mat{};
-    i32            curSeqIdx     = -1;
-    Vec2d          current{0.0, 0.0};
-    Vec2d          start{0.0, 0.0};
-    u32            firstVert = kInvalidU32;
-    u32            lastVert  = kInvalidU32;
-    bool           ok        = true;
+struct SvgPathBuilder : DrawingPath {
+    SvgMat mat;
+    Vec2d current{}, start{};
+    bool ok = true;
 
-    explicit SvgPathBuilder(const SvgMat& m) : mat(m) {
-        cage.version     = 2;
-        cage.approxAngle = 10.0;
-        cage.nextId      = 1;
-    }
+    explicit SvgPathBuilder(const SvgMat& m) : DrawingPath(10), mat(m) {}
 
     static bool same2(Vec2d a, Vec2d b) { return a.x == b.x && a.y == b.y; }
     static Vec2d lerp2(Vec2d a, Vec2d b, f64 t) { return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t}; }
 
     void dropEmptySeq() {
-        if (curSeqIdx >= 0 && cage.sequences[static_cast<size_t>(curSeqIdx)].segments.empty()) {
-            cage.sequences.erase(cage.sequences.begin() + curSeqIdx);
-            if (firstVert != kInvalidU32 && firstVert + 1 == cage.vertices.size()) {
-                cage.vertices.pop_back();
-            }
-            curSeqIdx = -1;
+        if (!cage.sequences.empty() && cage.sequences.back().segments.empty()) {
+            cage.sequences.pop_back();
+            cage.vertices.pop_back();
             firstVert = lastVert = kInvalidU32;
         }
     }
-
     bool move(Vec2d p) {
         if (!ok) return false;
         dropEmptySeq();
-        const Vec3d world = svgPoint(mat, p);
-        if (!finiteF32Vec3(world)) { ok = false; return false; }
-        SplineSequence seq{};
-        seq.id     = spline_authoring::nextBase36Id(cage.nextId, 'q');
-        seq.closed = false;
-        seq.first  = kInvalidU32;
-        curSeqIdx  = static_cast<i32>(cage.sequences.size());
-        cage.sequences.push_back(std::move(seq));
+        const auto world = svgPoint(mat, p);
         current = start = p;
-        const u32 vi = static_cast<u32>(cage.vertices.size());
-        cage.vertices.push_back({spline_authoring::nextBase36Id(cage.nextId, 'v'), world});
-        firstVert = lastVert = vi;
-        return true;
+        return ok = finiteF32Vec3(world) && beginPath(world);
     }
-
-    bool emit(Vec2d end, Vec2d c1, Vec2d c2, int depth = 0) {
+    bool emit(Vec2d end, Vec2d c1, Vec2d c2) {
         if (!ok) return false;
-        if (curSeqIdx < 0 || cage.sequences[static_cast<size_t>(curSeqIdx)].closed) {
-            if (!move(current)) return false;
-        }
+        if ((lastVert == kInvalidU32 || cage.sequences.back().closed) && !move(current)) return false;
+        auto emitSpan = [&](Vec2d a, Vec2d b, Vec2d e) {
+            const auto ca = svgPoint(mat, a), cb = svgPoint(mat, b), p = svgPoint(mat, e);
+            return finiteF32Vec3(p) && finiteF32Vec3(ca) && finiteF32Vec3(cb) &&
+                   append(ca, cb, p, same2(e, start));
+        };
         if (same2(current, end)) {
-            if (same2(c1, current) && same2(c2, current)) return true;
-            if (depth >= 4) { ok = false; return false; }
-            const Vec2d a = lerp2(current, c1, 0.5);
-            const Vec2d b = lerp2(c1, c2, 0.5);
-            const Vec2d c = lerp2(c2, end, 0.5);
-            const Vec2d ab = lerp2(a, b, 0.5);
-            const Vec2d bc = lerp2(b, c, 0.5);
-            const Vec2d mid = lerp2(ab, bc, 0.5);
-            return emit(mid, a, ab, depth + 1) && emit(end, bc, c, depth + 1);
+            if (same2(c1, end) && same2(c2, end)) return true;
+            return ok = splitLoop({end.x, end.y, 0}, {c1.x, c1.y, 0}, {c2.x, c2.y, 0},
+                [&](const auto& span, bool) {
+                    return emitSpan({span[1].x, span[1].y}, {span[2].x, span[2].y}, {span[3].x, span[3].y});
+                });
         }
-        if (cage.segments.size() >= kInvalidU32) { ok = false; return false; }
-        const Vec3d a  = cage.vertices[lastVert].pos;
-        const Vec3d p  = svgPoint(mat, end);
-        const Vec3d ca = svgPoint(mat, c1);
-        const Vec3d cb = svgPoint(mat, c2);
-        if (!finiteF32Vec3(p) || !finiteF32Vec3(ca) || !finiteF32Vec3(cb)) { ok = false; return false; }
-        u32 bVert = kInvalidU32;
-        if (same2(end, start)) {
-            bVert = firstVert;
-        } else {
-            bVert = static_cast<u32>(cage.vertices.size());
-            cage.vertices.push_back({spline_authoring::nextBase36Id(cage.nextId, 'v'), p});
-        }
-        if (lastVert == bVert) { ok = false; return false; }
-        auto& seq = cage.sequences[static_cast<size_t>(curSeqIdx)];
-        SplineSegment seg{};
-        seg.id       = spline_authoring::nextBase36Id(cage.nextId, 's');
-        seg.a        = lastVert;
-        seg.b        = bVert;
-        seg.ha       = ca - a;
-        seg.hb       = cb - p;
-        seg.sequence = seq.id;
-        const u32 segIdx = static_cast<u32>(cage.segments.size());
-        cage.segments.push_back(std::move(seg));
-        seq.segments.push_back(segIdx);
-        if (seq.first == kInvalidU32) seq.first = lastVert;
-        lastVert = bVert;
-        current  = end;
-        return true;
+        current = end;
+        return ok = emitSpan(c1, c2, end);
     }
 
     bool emitLine(Vec2d end) {
@@ -736,9 +684,10 @@ struct SvgPathBuilder {
         f64 delta = std::atan2(u.x * v.y - u.y * v.x, u.x * v.x + u.y * v.y);
         if (!sweep && delta > 0.0) delta -= 2.0 * kPiD;
         if (sweep  && delta < 0.0) delta += 2.0 * kPiD;
+        if (!std::isfinite(delta)) return ok = false;
         const int count = static_cast<int>(std::ceil(std::abs(delta) / (kPiD * 0.5)));
-        if (count <= 0 || count > 4 || !std::isfinite(center.x) || !std::isfinite(center.y) ||
-            !std::isfinite(theta) || !std::isfinite(delta)) {
+        if (count <= 0 || !std::isfinite(center.x) || !std::isfinite(center.y) ||
+            !std::isfinite(theta)) {
             ok = false;
             return false;
         }
@@ -768,11 +717,11 @@ struct SvgPathBuilder {
     }
 
     bool closePath() {
-        if (!ok || curSeqIdx < 0) return false;
+        if (!ok || lastVert == kInvalidU32) return false;
         if (!same2(current, start)) {
             if (!emitLine(start)) return false;
         }
-        cage.sequences[static_cast<size_t>(curSeqIdx)].closed = true;
+        cage.sequences.back().closed = true;
         current  = start;
         lastVert = firstVert;
         return true;
@@ -804,7 +753,7 @@ struct SvgPathBuilder {
                 return true;
             };
 
-            if (curSeqIdx < 0 && op != 'M') return false;
+            if (lastVert == kInvalidU32 && op != 'M') return false;
             if (op == 'M') {
                 Vec2d p{};
                 if (!readPair(p) || !move(p)) return false;

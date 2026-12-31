@@ -1644,16 +1644,6 @@ bool SceneStore::clearMaterialMapWithUndo(u32 materialId, u32 mapSlot) {
     return true;
 }
 
-bool SceneStore::setMaterialMapChannelWithUndo(u32 materialId, u32 mapSlot, u8 channel) {
-    if (materialId >= materials_.size() || isDefaultMaterial(materialId)) return false;
-    const MaterialRecord before = materials_[materialId];
-    MaterialRecord after = before;
-    if (!after.setMapChannel(mapSlot, channel)) return false;
-    updateMaterialWithUndo(materialId, before, after);
-    return true;
-}
-
-
 u32 SceneStore::findIdenticalMaterial(u32 matId, bool includeDefault) const {
     if (matId >= materials_.size()) return kInvalidU32;
     for (u32 i = 0; i < materials_.size(); ++i) {

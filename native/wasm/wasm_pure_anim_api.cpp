@@ -260,6 +260,12 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_curves_dependency(const frame::anim::AxisK
         std::span<const AxisKey> keys;
         TrackKind kind;
         double base;
+        SegmentHull dependencyHull(size_t i) const {
+            return segmentHull(keys.data(), static_cast<uint32_t>(keys.size()), static_cast<uint32_t>(i), kind);
+        }
+        void extendValueBounds(double& lo, double& hi) const {
+            extendAxisValueBounds(keys.data(), static_cast<uint32_t>(keys.size()), kind == TrackKind::Discrete, lo, hi);
+        }
         double evaluate(double f) const {
             constexpr auto inf = std::numeric_limits<double>::infinity();
             return evalTrackAxis(keys.data(), static_cast<uint32_t>(keys.size()), kind, -inf, inf, base, f);

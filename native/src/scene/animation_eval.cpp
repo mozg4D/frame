@@ -341,7 +341,7 @@ bool curveHandles(const AxisKey* keys, u32 count, u32 index, const CurveChange& 
     return true;
 }
 
-bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8]) {
+bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8], f64* unitTimes) {
     if (!keys || !out8 || count < 2u || segIdx >= count - 1u) return false;
     const f64 fa = keys[segIdx].frame, fb = keys[segIdx + 1u].frame;
     const f64 va = keys[segIdx].value, vb = keys[segIdx + 1u].value;
@@ -352,6 +352,10 @@ bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8]) {
     Handles handles = resolveHandles(keys, count, segIdx);
     f64 u1, u2;
     limitHandles(fa, fb, handles, u1, u2);
+    if (unitTimes) {
+        unitTimes[0] = u1;
+        unitTimes[1] = u2;
+    }
     const auto& [da, ha, db, hb] = handles;
     out8[0] = fa;
     out8[1] = va;
@@ -362,6 +366,19 @@ bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8]) {
     out8[6] = fb;
     out8[7] = vb;
     return true;
+}
+
+SegmentHull segmentHull(const AxisKey* keys, u32 count, u32 index, TrackKind kind) {
+    if (!keys || count < 2 || index >= count - 1) return {};
+    const auto mode = static_cast<KeyMode>(keys[index].mode);
+    if (kind == TrackKind::Discrete || mode == KeyMode::Step) return {KeyMode::Step};
+    const auto& a = keys[index];
+    const auto& b = keys[index + 1];
+    if (mode == KeyMode::Hard && b.mode == static_cast<u8>(KeyMode::Hard))
+        return {mode, a.frame, b.frame, 0, 1, {a.value, a.value, b.value, b.value}};
+    f64 p[8], times[2];
+    if (!segmentControl(keys, count, index, p, times)) return {};
+    return {KeyMode::Soft, p[0], p[6], times[0], times[1], {p[1], p[3], p[5], p[7]}};
 }
 
 f64 solveBezierTime(f64 x0, f64 x1, f64 x2, f64 x3, f64 targetF) {
@@ -392,15 +409,22 @@ f64 solveBezierTime(f64 x0, f64 x1, f64 x2, f64 x3, f64 targetF) {
         if (evalX(hi) < target) hi = 1.0;
     }
     f64 u = target;
-    for (int iter = 0; iter < 64; ++iter) {
+    f64 previousError = std::numeric_limits<f64>::infinity();
+    for (;;) {
         const f64 err = evalX(u) - target;
         if (err == 0.0) break;
         if (err < 0.0) lo = u;
         else           hi = u;
         const f64 dx = evalDX(u);
         const f64 cand = (dx > 0.0) ? (u - err / dx) : lo;
-        const f64 next = (cand > lo && cand < hi) ? cand : std::midpoint(lo, hi);
-        if (next == u) break;
+        // Only accept Newton while it improves the residual. Otherwise
+        // halve the bracket. An endpoint midpoint means the roots are
+        // bracketed by adjacent representable parameters.
+        const f64 next = cand > lo && cand < hi && std::abs(err) < previousError ?
+            cand : std::midpoint(lo, hi);
+        if (!(lo < next && next < hi))
+            return std::abs(evalX(lo) - target) <= std::abs(evalX(hi) - target) ? lo : hi;
+        previousError = std::abs(err);
         u = next;
     }
     return u;

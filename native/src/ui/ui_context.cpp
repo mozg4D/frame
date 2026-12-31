@@ -127,7 +127,8 @@ void UiContext::endLayoutAndEmit(const gpu::WindowInputState& input) {
     layout_.solve(static_cast<f32>(viewW_), static_cast<f32>(viewH_));
     for (u32 i=0; i<nodes_.size(); ++i) paint(i);
 
-    if (pressed || rightPressed) {
+    armedNow_ = pressed || rightPressed;
+    if (armedNow_) {
         // Motion and release can arrive before the next layout. Hit the
         // original point using the same stacking and clipping as paint().
         armed_ = pressed ? Button::Left : Button::Right;

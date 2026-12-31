@@ -111,6 +111,11 @@ async function allocatorProbe() {
     };
     return {exports: {
       ...ex,
+      frame_wasm_spline_samples_v1(p,rows,kind,out,capacity) {
+        const n=ex.frame_wasm_spline_samples_v1(p,rows,kind,out,capacity);
+        if(kind===0&&state.knotBatches){state.knotBatches.push(rows);ex.memory.grow(1);}
+        return n;
+      },
       frame_wasm_clearance_closest: capture(ex.frame_wasm_clearance_closest),
       frame_wasm_clearance_swept: capture(ex.frame_wasm_clearance_swept),
       frame_wasm_alloc(size) {
@@ -357,13 +362,12 @@ export async function wasmGeometryBridgeCPU() {
   check('Primitive bridge preserves authored origins and complete cell plans in one allocation across heap growth');
   const {data,resolved} = core.splinePrimitive('bolt', bolt, true, true);
   for (const fill of resolved.fills) Object.freeze(fill);
-  const planOpts = {mode:'cad',cacheParameters:true,captureSubdivKey:true};
+  const planOpts = {mode:'cad',cacheParameters:true,captureSubdivKey:true,controls:true};
   assert.throws(() => probe.core.compileFastPatchTopology(data,resolved,{...planOpts,bytes:1}), /capacity/);
   assert.equal(probe.live.size,0);
   const plan = core.compileFastPatchTopology(data,resolved,planOpts);
-  const rows = Uint32Array.of(9,0,1,2,0,2,3).subarray(1);
-  const pairs = Uint32Array.of(0,1,1,2), refs = Uint32Array.of(4,0xffffffff,2,0x80000000);
-  const wire = core.fastPatchWirePack(rows,pairs,refs);
+  assert.equal(plan.cageSubEdgeRefs.length, plan.lineStream[0]);
+  assert.ok(plan.cageSubEdgeRefs instanceof Uint32Array && plan.cageSubEdgeRefs.length);
   // A bolt has deferred caps. Exercise full rebuilds there and sparse
   // recomputation on a closed sphere with a real adjacency table.
   const sphere = core.splinePrimitive('sphere',{diameter:10},true,true);
@@ -373,7 +377,6 @@ export async function wasmGeometryBridgeCPU() {
   assert.equal(jobs.cells.length,2);
   const replay = {lod,jobs}, cached = {lod,jobs,parameters:lod.parameters,vertexCount:lod.cageVertIds.length};
   const calls = [
-    m => m.fastPatchWirePack(rows,pairs,refs),
     m => m.fastPatchSubdivKey(data,resolved.fills,false,plan),
     m => m.fastPatchHardEdges(data,resolved.fills,plan.edgeMap,plan.edgeSubdivs,plan.edgeVertOffset,plan.edgeEndpoints),
     m => m.compileFastPatchTopology(data,resolved,planOpts),
@@ -427,20 +430,64 @@ export async function wasmGeometryBridgeCPU() {
       assert.deepEqual(result,lod.patchHardEdges);
     } finally { ex.frame_wasm_free(ptr); }
   }
+  {
+    const fresh=await allocatorProbe(), {ex}=fresh;
+    const points=lod.cageVertIds.flatMap(id=>[...sphere.data.vertices[id]]);
+    const handles=lod.cageEdgeIds.flatMap(id=>{
+      const e=sphere.data.segments[id];
+      return e?[...e.ha,...e.hb]:[0,0,0,0,0,0];
+    });
+    const bytes=8*(points.length+handles.length),p=ex.frame_wasm_alloc(bytes+lod.edgeEndpoints.byteLength);
+    try {
+      const before=ex.memory.buffer, pos=new Float64Array(before,p,points.length);
+      const controls=new Float64Array(before,p+pos.byteLength,handles.length);
+      const ends=new Uint32Array(before,p+bytes,lod.edgeEndpoints.length);
+      pos.set(points);controls.set(handles);ends.set(lod.edgeEndpoints);
+      const fp={...lod,edgeEndpoints:ends,localOrigin:lod.bounds.origin,
+        cageVerts:new Float32Array(lod.cageVerts.length),cageEdges:new Float32Array(lod.cageEdges.length)};
+      Object.assign(fresh,{step:0,fail:1,grow:0});
+      assert.throws(()=>fresh.core.packPatchControls(fp,null,pos,controls),/OOM/);
+      assert.ok(fp.cageVerts.every(x=>x===0)&&fp.cageEdges.every(x=>x===0));
+      Object.assign(fresh,{step:0,fail:0,grow:1});
+      assert.deepEqual(fresh.core.packPatchControls(fp,null,pos,controls),lod.bounds);
+      assert.notEqual(before,ex.memory.buffer);
+      assert.deepEqual(fp.cageVerts,lod.cageVerts);
+      assert.deepEqual(fp.cageEdges,lod.cageEdges);
+      assert.equal(fresh.live.size,0);
+    } finally {ex.frame_wasm_free(p);}
+  }
+  {
+    const fresh=await allocatorProbe(),ids=lod.cageEdgeIds,edgeSubdivs=Uint32Array.from({length:709},(_,i)=>
+      i===355?1025:i===398?5001:i%7+1);
+    const fp={data:sphere.data,cageEdgeIds:Array.from(edgeSubdivs,(_,i)=>ids[i%ids.length])};
+    const n=edgeSubdivs.reduce((a,b)=>a+b-1,0),values=new Float64Array(n+1).fill(-1);
+    Object.assign(fresh,{step:0,grow:1,knotBatches:[]});
+    fresh.core.fastPatchKnots(fp,{edgeSubdivs},null,0,edgeSubdivs.length,values.subarray(0,n));
+    assert.equal(values[n],-1);
+    assert.ok(fresh.knotBatches.some(rows=>rows>1));
+    assert.equal(fresh.knotBatches.reduce((a,b)=>a+b,0),edgeSubdivs.filter(n=>n>1).length);
+    let k=0;
+    for(let i=0;i<edgeSubdivs.length;i++){
+      const count=edgeSubdivs[i],id=fp.cageEdgeIds[i];
+      const row=core.fastPatchEdge(sphere.data,id,count,1);
+      for(let j=1;j<count;j++)assert.equal(values[k++],row[j].t);
+    }
+    assert.equal(k,n);
+    assert.equal(fresh.live.size,1,'Only the shared spline scratch allocation remains');
+    check('Batched CAD interiors survive allocation and per-call memory growth with varying row lengths');
+  }
   const scratch = ex.frame_wasm_alloc(96);
   try {
-    const words = new Uint32Array(ex.memory.buffer,scratch+4,rows.length+pairs.length+refs.length);
-    words.set(rows); words.set(pairs,rows.length); words.set(refs,rows.length+pairs.length);
-    probe.step=0;
-    assert.deepEqual(probe.core.fastPatchWirePack(words.subarray(0,6),words.subarray(6,10),words.subarray(10)),wire);
     const id = Object.keys(data.vertices)[0], xyz = new Float64Array(ex.memory.buffer,scratch+8,3);
     xyz.set(data.vertices[id]);
     const borrowed = {...data,vertices:{...data.vertices,[id]:xyz}};
     probe.step=0;
     assert.deepEqual(probe.core.compileFastPatchTopology(borrowed,resolved,planOpts),plan);
   } finally { ex.frame_wasm_free(scratch); }
-  assert.throws(()=>probe.core.fastPatchWirePack({length:0xffffffff},[],[]),/address/);
-  assert.throws(()=>probe.core.fastPatchWirePack(rows,pairs,refs.subarray(1)),/Incomplete/);
+  const invalid = entries => probe.core.compileFastPatchTopology(data,resolved,{...planOpts,reuse:{lod:plan,jobs:{edges:entries}}});
+  assert.throws(()=>invalid({length:0xffffffff}), /address/);
+  assert.throws(()=>probe.core.compileFastPatchTopology(data,resolved,{...planOpts,
+    reuse:{lod:{...plan,edgeSubdivs:plan.edgeSubdivs.subarray(1)}}}), /Incomplete/);
   assert.equal(probe.live.size,0);
   check('Fast Patch plans, partial keys, hard edges and wire survive growth and allocation faults in one input block');
   const allowance = 2 ** 21, fits = () => probe.core.organicPatchFits(16,1,4,4,false,allowance,2 ** 33);

@@ -115,7 +115,7 @@ static bool compileRibbonTopology(const SplineCageData& cage, const SplinePatchO
 
 static bool takeIncidence(fast_patch::FastPatchTopologyResult& result, size_t cells, RmfRibbonLayout& layout) {
     if (!result.hasIncidence || result.gpuCellCount < 2 || result.gpuCellCount != cells ||
-        !result.virtualEdgeEndpoints.empty()) return false;
+        result.edgeEndpoints.size() / 2 != result.baseEdgeCount) return false;
     layout.boundaryVertCount = result.boundaryVertCount;
     layout.aliasCount = result.aliasCount;
     layout.baseEdgeCount = result.baseEdgeCount;
@@ -137,54 +137,25 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
     fast_patch::FastPatchTopologyResult result;
     if (!compileRibbonTopology(cage, options, input, result, true, outError)) return false;
 
-    const u32 totalEdgeCount = result.baseEdgeCount + static_cast<u32>(result.virtualEdgeEndpoints.size() / 2);
     outPlan.mode = options.mode;
     outPlan.effectiveSubdiv = result.subdiv;
     if (options.outLodProfile && options.lodScale == 1.0f)
         *options.outLodProfile = {result.subdiv, result.avgPatchSize};
     outPlan.lodScale = options.lodScale;
-    outPlan.edgeCount = totalEdgeCount;
+    outPlan.edgeCount = static_cast<u32>(result.edgeEndpoints.size() / 2);
     outPlan.cellCount = result.gpuCellCount;
     outPlan.aliasCount = result.aliasCount;
     outPlan.triCount = result.triangleCount;
     outPlan.hasAuthoredUv = (options.patchUV != nullptr);
 
+    const fast_patch::PatchControls controls{input.vertices, result.edgeEndpoints, input.edges, {}, {},
+                                             options.mode == SplinePatchMode::Organic};
     outPlan.cageVerts.resize(input.vertices.size());
-    for (size_t i = 0; i < input.vertices.size(); ++i) {
-        const Vec3d& p = input.vertices[i];
-        outPlan.cageVerts[i] = {static_cast<f32>(p.x), static_cast<f32>(p.y), static_cast<f32>(p.z), 0.0f};
-    }
-
-    const bool isOrganic = (options.mode == SplinePatchMode::Organic);
-    // Organic mode appends 16 cumulative length+tangent-turn density floats (4 Vec4f) per edge
-    // right after the 2*totalEdgeCount handle records, matching index.html packOrganicDensity 1:1.
-    outPlan.cageEdges.assign(static_cast<size_t>(totalEdgeCount) * (isOrganic ? 6u : 2u), {0.0f, 0.0f, 0.0f, 0.0f});
-    for (u32 i = 0; i < result.baseEdgeCount; ++i) {
-        const auto& e = input.edges[i];
-        outPlan.cageEdges[static_cast<size_t>(i) * 2u] = {
-            static_cast<f32>(e.ha.x), static_cast<f32>(e.ha.y), static_cast<f32>(e.ha.z), std::bit_cast<f32>(e.a)};
-        outPlan.cageEdges[static_cast<size_t>(i) * 2u + 1u] = {
-            static_cast<f32>(e.hb.x), static_cast<f32>(e.hb.y), static_cast<f32>(e.hb.z), std::bit_cast<f32>(e.b)};
-    }
-    const size_t virtCount = result.virtualEdgeEndpoints.size() / 2;
-    for (size_t i = 0; i < virtCount; ++i) {
-        const u32 va = result.virtualEdgeEndpoints[i * 2];
-        const u32 vb = result.virtualEdgeEndpoints[i * 2 + 1];
-        const size_t base = (static_cast<size_t>(result.baseEdgeCount) + i) * 2u;
-        outPlan.cageEdges[base] = {0.0f, 0.0f, 0.0f, std::bit_cast<f32>(va)};
-        outPlan.cageEdges[base + 1u] = {0.0f, 0.0f, 0.0f, std::bit_cast<f32>(vb)};
-    }
-    if (isOrganic && totalEdgeCount > 0u && !outPlan.cageVerts.empty()) {
-        if (!spline_sampling::packOrganicEdgeDensities(&outPlan.cageVerts[0].x,
-                                                       static_cast<u32>(outPlan.cageVerts.size()),
-                                                       &outPlan.cageEdges[0].x,
-                                                       totalEdgeCount,
-                                                       0u,
-                                                       totalEdgeCount)) {
-            if (outError) *outError = "Failed to pack Organic edge density tables";
-            outPlan = RmfRibbonPlan{};
-            return false;
-        }
+    outPlan.cageEdges.resize(controls.edgeRows());
+    if (!fast_patch::packControls(controls, outPlan.cageVerts, outPlan.cageEdges)) {
+        if (outError) *outError = "Invalid FastPatch controls";
+        outPlan = RmfRibbonPlan{};
+        return false;
     }
 
     const bool keepSource = retain && takeIncidence(result, input.fills.size(), *retain);
@@ -237,26 +208,8 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
         std::fill_n(outPlan.triCellIds.begin() + first, count, static_cast<u32>(fi));
     }
 
-    using geometry::edgeKey;
     outPlan.patchHardEdges = geometry::remapHardEdges(result.patchHardEdges, result.indices, result.renderIndices);
-    std::unordered_set<u64> rim;
-    rim.reserve(result.cageEdgePairs.size() / 2);
-    for (size_t i = 0; i + 1 < result.cageEdgePairs.size(); i += 2) {
-        rim.insert(edgeKey(result.cageEdgePairs[i], result.cageEdgePairs[i + 1]));
-    }
-
-    outPlan.triEdgeFlags.assign(outPlan.triCount, 0u);
-    for (u32 t = 0; t < outPlan.triCount; ++t) {
-        const u32 v0 = result.indices[static_cast<size_t>(t) * 3u];
-        const u32 v1 = result.indices[static_cast<size_t>(t) * 3u + 1u];
-        const u32 v2 = result.indices[static_cast<size_t>(t) * 3u + 2u];
-        u8 mask = 0u;
-        if (rim.contains(edgeKey(v1, v2))) mask |= 1u;
-        if (rim.contains(edgeKey(v2, v0))) mask |= 2u;
-        if (rim.contains(edgeKey(v0, v1))) mask |= 4u;
-        outPlan.triEdgeFlags[t] = mask;
-    }
-
+    outPlan.triEdgeFlags = std::move(result.triEdgeFlags);
     outPlan.indices = std::move(result.renderIndices);
     return true;
 }
@@ -412,12 +365,9 @@ bool RmfRibbonDrag::update(const SplineCageData& current) {
     const u32 lookup = lookupRows(plan.aliasCount);
     if (current.vertices.size() != sourceVertices || current.segments.size() != sourceEdges ||
         plan.cellCount == 0 || plan.edgeCount == 0) return false;
-    auto pack = [](Vec3d v, u32 i = 0u) -> Vec4f {
-        return {static_cast<f32>(v.x), static_cast<f32>(v.y), static_cast<f32>(v.z), std::bit_cast<f32>(i)};
-    };
     for (u32 i = 0; i < vertices.size(); ++i) {
         points[i] = (relative.transformPoint(current.vertices[vertices[i]].pos) - origin) * 1000.0;
-        boundary[lookup + i] = plan.cageVerts[i] = pack(points[i]);
+        boundary[lookup + i] = plan.cageVerts[i] = fast_patch::packControl(points[i]);
     }
     std::vector<fast_patch::EdgeArcSample> samples;
     for (u32 i = 0; i < edges.size(); ++i) {
@@ -427,8 +377,8 @@ bool RmfRibbonDrag::update(const SplineCageData& current) {
         if (vertices[e.a] != seg.a || vertices[e.b] != seg.b) return false;
         const Vec3d ha = relative.transformVector(seg.ha) * 1000.0;
         const Vec3d hb = relative.transformVector(seg.hb) * 1000.0;
-        plan.cageEdges[2u*i] = pack(ha, e.a);
-        plan.cageEdges[2u*i + 1u] = pack(hb, e.b);
+        plan.cageEdges[2u*i] = fast_patch::packControl(ha, e.a);
+        plan.cageEdges[2u*i + 1u] = fast_patch::packControl(hb, e.b);
         if (plan.mode == SplinePatchMode::Organic) {
             if (!spline_sampling::packOrganicEdgeDensities(&plan.cageVerts[0].x, static_cast<u32>(vertices.size()),
                                                            &plan.cageEdges[0].x, plan.edgeCount, i, i + 1u)) return false;
@@ -442,7 +392,7 @@ bool RmfRibbonDrag::update(const SplineCageData& current) {
             for (u32 j = 1; j < e.count; ++j)
                 plan.aliasTasks[start + j - 1] = std::bit_cast<u32>(static_cast<f32>(samples[j].t));
         }
-        for (u32 j = 1; j < e.count; ++j) boundary[lookup + e.start + j - 1] = pack(samples[j].position);
+        for (u32 j = 1; j < e.count; ++j) boundary[lookup + e.start + j - 1] = fast_patch::packControl(samples[j].position);
     }
     ready = true;
     return true;

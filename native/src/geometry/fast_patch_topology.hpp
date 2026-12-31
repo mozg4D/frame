@@ -5,6 +5,7 @@
 #include "geometry/patch_lod.hpp"
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -77,6 +78,32 @@ struct FastPatchCageInput {
     std::vector<FastPatchCellInput> fills;
 };
 
+// Positions use millimetres in both GPU pipelines. The topology supplies
+// endpoint IDs, including virtual edges with no authored handles.
+struct PatchControls {
+    std::span<const Vec3d> vertices;
+    std::span<const u32> endpoints;
+    std::span<const FastPatchEdgeInput> edges;
+    std::span<const Vec3d> handles;
+    std::span<const u32> vertexIds; // Compact edits in sorted global order.
+    bool organic = false;
+    size_t edgeRows() const {
+        return endpoints.size() / 2 * (organic ? (2u + kFastRmfSteps / 4) : 2u);
+    }
+};
+
+struct ControlBounds {
+    Vec3d min, max, origin;
+    bool shifted() const { return origin.x != 0 || origin.y != 0 || origin.z != 0; }
+};
+
+inline Vec4f packControl(Vec3d p, u32 id = 0) {
+    return {static_cast<f32>(p.x), static_cast<f32>(p.y), static_cast<f32>(p.z), std::bit_cast<f32>(id)};
+}
+
+bool packControls(const PatchControls& input, std::span<Vec4f> positions, std::span<Vec4f> edges,
+                  ControlBounds* bounds = nullptr, bool chooseOrigin = false);
+
 struct FastPatchReuseInput {
     std::span<const u32> dirtyEdges;
     std::span<const u32> dirtyCells;
@@ -113,17 +140,6 @@ struct FastPatchCompileOptions {
     bool captureSubdivKey = false;
 };
 
-struct FastPatchWirePackResult {
-    u32 uniqueEdges = 0u;
-    u32 triCount = 0u;
-    std::vector<u32> lines;
-    std::vector<u32> triWireFlags;
-    std::vector<u32> wireMasks;
-    std::vector<u32> lineStream;
-    // Flat triples: (lineEdgeIdx, cageEdgeIdx, subEdgeIdx).
-    std::vector<u32> cageSubEdges;
-};
-
 struct FastPatchTopologyResult {
     FastPatchMode mode = FastPatchMode::Cad;
     u32 subdiv = 1u;
@@ -142,13 +158,10 @@ struct FastPatchTopologyResult {
     bool hasIncidence = false;
 
     u32 baseEdgeCount = 0u;
-    // Virtual edge endpoints appended after baseEdgeCount (pairs of vertex indices).
-    std::vector<u32> virtualEdgeEndpoints;
+    // One pair per edge, with virtual edges following authored ones.
     std::vector<u32> edgeEndpoints;
     std::vector<u32> edgeSubdivs;
     std::vector<u32> edgeVertOffset;
-    std::vector<u32> cageEdgePairs;
-    std::vector<u32> cageEdgeRefs;
     std::vector<u32> patchHardEdges;
 
     std::vector<u32> cellDefs;
@@ -166,9 +179,9 @@ struct FastPatchTopologyResult {
     std::vector<u32> renderIndices;
     std::vector<u32> lines;
     std::vector<u32> wireMasks;
-    std::vector<u32> triWireFlags;
+    std::vector<u8> triEdgeFlags; // Compact DX12 mask. WebGPU stores the same bits in wireMasks.
     std::vector<u32> lineStream;
-    std::vector<u32> cageSubEdges;
+    std::vector<u32> cageSubEdges; // (cage edge, span) in draw order.
 
     // Flat pairs per original fill: [firstTri, triCount] and [firstVert, vertCount].
     std::vector<u32> faceRanges;
@@ -189,12 +202,6 @@ struct FastPatchSubdivKeyData {
     std::vector<f64> parameters;
     std::vector<u32> patchHardEdges;
 };
-
-FastPatchWirePackResult packFastPatchWire(const u32* indicesPtr,
-                                          u32 triCount,
-                                          const u32* cageEdgePairsPtr,
-                                          const u32* cageEdgeRefsPtr,
-                                          u32 cagePairCount);
 
 bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
                                const u32* edgeSubdivs,

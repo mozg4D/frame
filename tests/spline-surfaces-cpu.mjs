@@ -308,7 +308,7 @@ const entries=Object.keys(data.segments);
   const core=globalThis.frameWasm,id=entries[0],count=11;
   const display=core.fastPatchEdge(data,id,count,1),calls=[],writes=[];
   const refresh=Function('FrameWasmCore',extractFunction(html,'cadRefreshKnots')+';return cadRefreshKnots;')({
-    fastPatchEdge(...args){calls.push(args[1]);return core.fastPatchEdge(...args);}
+    fastPatchKnots(...args){calls.push(args.slice(3,5));return core.fastPatchKnots(...args);}
   });
   const gpu={device:{queue:{writeBuffer:(_,start,row)=>writes.push([start,Array.from(row)])}}};
   const fp={data,cageVertIds:ids,cageEdgeIds:[id]},edges=Uint32Array.of(0);
@@ -320,8 +320,37 @@ const entries=Object.keys(data.segments);
   assert.deepEqual(Array.from(lod.parameters),Array.from(knots));
   assert.deepEqual(writes[0],[8*16+8,Array.from(Float32Array.from(knots))]);
   refresh(gpu,fp,lod,{edges});
-  assert.deepEqual(calls,[id]);
+  assert.deepEqual(calls,[[0,1]]);
   assert.deepEqual(writes[1],writes[0],'The controls-only path emits exactly the same GPU rows');
+  const controls={...fp,cageEdgeIds:entries};
+  const counts=[5,3,4,9],offsets=[4,8,10,13],start=8*16+4*8;
+  const table={...lod,edgeSubdivs:counts,edgeVertOffset:offsets,knotCount:17,parameters:new Float64Array(17).fill(-1)};
+  const values=entries.map((id,i)=>core.fastPatchEdge(data,id,counts[i],1));
+  const interior=values=>values.slice(1,-1).map(p=>p.t),single=values=>Array.from(Float32Array.from(values));
+  const joined=values.slice(0,2).flatMap(interior),tail=interior(values[3]);
+  const sparse=Uint32Array.of(0,1,3);
+  calls.length=writes.length=0;
+  refresh(gpu,controls,table,{edges:sparse,samples:new Map([[entries[3],values[3]]])});
+  assert.deepEqual(calls,[[0,2]]);
+  assert.deepEqual(writes,[[start,single(joined)],[start+36,single(tail)]]);
+  assert.deepEqual([...table.parameters],[...joined,-1,-1,-1,...tail]);
+  const flat=structuredClone(data);
+  const packed={...controls,flatControls:true,cageVerts:new Float32Array(16),cageEdges:new Float32Array(32),
+    edgeEndpoints:Uint32Array.of(0,1,1,2,2,3,3,0)};
+  ids.forEach((v,i)=>packed.cageVerts.set(flat.vertices[v]=flat.vertices[v].map((x,k)=>Math.fround(x+i*(k+1)*.033)),4*i));
+  entries.forEach((id,i)=>{
+    const e=flat.segments[id];
+    packed.cageEdges.set(e.ha=e.ha.map(Math.fround),8*i);
+    packed.cageEdges.set(e.hb=e.hb.map(Math.fround),8*i+4);
+  });
+  const expected=entries.flatMap((id,i)=>interior(core.fastPatchEdge(flat,id,counts[i],1)));
+  for(const parameters of [null,new Float64Array(17)]){
+    calls.length=writes.length=0;
+    refresh(gpu,packed,{...table,parameters},null);
+    assert.deepEqual(calls,[[0,4]]);
+    assert.deepEqual(writes,[[start,single(expected)]]);
+    if(parameters)assert.deepEqual([...parameters],expected);
+  }
 }
 const samples=new Map(entries.map(id=>[id,K.sampleSplineSegment(data,id)]));
 const before=structuredClone(samples);

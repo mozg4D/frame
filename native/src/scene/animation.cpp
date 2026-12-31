@@ -375,6 +375,12 @@ bool AnimationTrack::setCurveHandles(size_t i, const anim::CurveHandles& h) {
     return true;
 }
 
+anim::SegmentHull AnimationTrack::dependencyHull(size_t index) const {
+    if (keys.size() < 2 || index >= keys.size() - 1) return {};
+    const anim::AxisKey pair[] = {packedKey(keys[index]), packedKey(keys[index + 1])};
+    return anim::segmentHull(pair, 2, 0, anim::TrackKind::Number);
+}
+
 void AnimationTrack::extendValueBounds(f64& lo, f64& hi) const {
     if (keys.empty()) return;
     anim::AxisKey pair[2]{packedKey(keys.front()), {}};

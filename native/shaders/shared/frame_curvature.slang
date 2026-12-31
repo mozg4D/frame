@@ -4,14 +4,6 @@
 // Compiles identically via Slang -> DXIL (SM 6.6 native DX12) and Slang -> WGSL (WebGPU).
 // Formulas match index.html frame-surface-wgsl & CURV_TRIII_WGSL identically.
 
-inline float3 curvDecodeOct(float2 e) {
-    float3 v = float3(e.x, e.y, 1.0f - abs(e.x) - abs(e.y));
-    float t = max(-v.z, 0.0f);
-    v.x += (v.x >= 0.0f) ? -t : t;
-    v.y += (v.y >= 0.0f) ? -t : t;
-    return normalize(v);
-}
-
 inline float3 curvTangentU(float3 n) {
     float3 a = abs(n);
     float3 t = float3(0.0f, 0.0f, 0.0f);
@@ -20,12 +12,6 @@ inline float3 curvTangentU(float3 n) {
     else                               t = float3(n.y, -n.x, 0.0f);
     float l = length(t);
     return (l > 1e-12f) ? (t / l) : float3(1.0f, 0.0f, 0.0f);
-}
-
-inline float3 curvRotateTo(float3 x, float3 fromN, float3 toN) {
-    float c = dot(fromN, toN);
-    if (c > -0.9995f) return x - (dot(x, toN) / (1.0f + c)) * (fromN + toN);
-    return -x;
 }
 
 struct CurvTriII {

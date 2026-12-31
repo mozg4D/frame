@@ -1115,10 +1115,7 @@ static bool capturePatchMask(MaterialFaceTag& tag, const CanonicalMesh& mesh, co
     if (layout.empty()) return false;
     std::vector<u8> bits((mesh.triCellIds.size() + 7) / 8);
     if (tag.authoredFaceMaskBytes > bits.size()) return false;
-    for (u32 f : tag.faceIndices) {
-        if (f >= mesh.triCellIds.size()) return false;
-        bits[f >> 3] |= u8(1u << (f & 7));
-    }
+    if (!patch_mask::markFaces(bits, tag.faceIndices, mesh.triCellIds.size())) return false;
     std::vector<u32> cells;
     if (!patch_mask::capture(layout, bits, cells)) return false;
     for (u32 ci : cells) if (index.find(index.keys[ci]) != ci) return false;
@@ -1270,30 +1267,34 @@ std::vector<MaterialDiagnosticWarning> SceneStore::validateMaterials(const std::
 
 void SceneStore::applyMaterialTagsToMesh(EntityId id, CanonicalMesh& mesh, const PatchCellIndex* index) const {
     auto it = materialTags_.find(id.raw);
-    if (it == materialTags_.end() || it->second.empty()) return;
+    if (it != materialTags_.end()) applyMaterialTagListToMesh(it->second, mesh, id, index);
+}
+
+bool SceneStore::applyMaterialTagListToMesh(std::span<const MaterialFaceTag> tags, CanonicalMesh& mesh,
+                                            EntityId id, const PatchCellIndex* index) const {
     const size_t triCount = mesh.indices.size() / 3u;
-    if (triCount == 0) return;
-
-    bool anyMasked = false;
-    for (const auto& t : it->second) {
-        if (t.materialId != kInvalidU32 && t.materialId < materials_.size() && !isUnmaskedMaterialTag(t)) {
-            anyMasked = true;
-            break;
-        }
+    if (triCount == 0 || tags.empty()) return true;
+    // The last valid whole-object assignment replaces all earlier bindings.
+    // Keep the authored list intact for reorder, removal and Undo.
+    for (size_t i = tags.size(); i > 0; --i) {
+        if (tags[i - 1].materialId >= materials_.size() || !isUnmaskedMaterialTag(tags[i - 1])) continue;
+        tags = tags.subspan(i);
+        mesh.materialPalette.clear();
+        mesh.triMaterialIds.clear();
+        break;
     }
-    if (!anyMasked) return;
-
+    if (tags.empty()) return true;
     if (mesh.triMaterialIds.size() != triCount) mesh.triMaterialIds.assign(triCount, 0u);
     MaterialSlotMap slots;
     for (size_t i = 0; i < mesh.materialPalette.size(); ++i)
         slots.emplace(mesh.materialPalette[i], static_cast<u32>(i + 1));
     std::optional<PatchCellIndex> local;
     std::vector<patch_mask::Range> ranges;
-    for (const auto& tag : it->second) {
-        if (tag.materialId == kInvalidU32 || tag.materialId >= materials_.size()) continue;
-        if (isUnmaskedMaterialTag(tag)) continue;
+    for (const auto& tag : tags) {
+        if (tag.materialId >= materials_.size()) continue;
         const u32 slot1 = mesh.materialSlot(tag.materialId, slots);
-        if (tag.hasCells()) {
+        if (!slot1) return false;
+        if (tag.hasCells() && id.isValid()) {
             if (mesh.triCellIds.size() != triCount) continue;
             if (!index) index = &local.emplace(patchCellKeysForEntity(id));
             if (ranges.empty()) ranges = patch_mask::ranges(mesh.triCellIds, index->keys.size());
@@ -1309,6 +1310,7 @@ void SceneStore::applyMaterialTagsToMesh(EntityId id, CanonicalMesh& mesh, const
             });
         }
     }
+    return true;
 }
 u32 SceneStore::effectiveMaterialId(EntityId id) const {
     if (!isAlive(id)) return kInvalidU32;

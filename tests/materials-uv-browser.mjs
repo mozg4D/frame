@@ -559,6 +559,20 @@ export async function materialShelfSelectionChecks(page){
  check('Inline rename never dispatches Duplicate',await input.evaluate(i=>!i.readOnly&&i.value==='Temporary')&&
    (await library()).join()===pasted.join(),await library());
  await input.press('Escape');
+ const old=await input.inputValue();
+ await input.dblclick();await input.fill('  Paint  ');
+ await input.evaluate(el=>{
+   el.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+   el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+ });
+ check('Composition Enter does not confirm a shelf label',await input.evaluate(i=>!i.readOnly&&i.value==='  Paint  '));
+ await input.evaluate(el=>el.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true})));
+ await cards.nth(1).click({position:{x:18,y:18}});
+ check('Blur updates the label without unmounting the next press target',
+   await input.inputValue()==='Paint'&&await cards.first().getAttribute('aria-label')==='Paint material');
+ await expect('The newly pressed card receives its release after rename',[2],2,2);
+ await call('edit.history',{action:'undo'});
+ check('A single Undo restores the original shelf label',await input.inputValue()===old,await input.inputValue());
  return {pass:true,checks};
 }
 
@@ -981,6 +995,9 @@ try{
   const data=await page.evaluate(offset=>{const K=FrameSpline.K(),d=K.createSplineData(),v=[];for(let y=0;y<2;y++)for(let x=0;x<3;x++)v.push(K.addSplineVertex(d,[offset+x*60,y*60,0]));for(const [a,b]of [[0,1],[1,2],[3,4],[4,5],[0,3],[1,4],[2,5]])K.addSplineSegment(d,K.addSplineSequence(d),v[a],v[b]);return d;},source*180);
   await call('spline.replace',{id:n.hash,data});
  }
+ const grouped=(await call('scene.inspect')).objects.find(n=>n.hash===patch.hash);
+ check('A group grandchild contributes no Patch cells',grouped.evaluation.report.cells===2,grouped.evaluation);
+ await call('scene.update',{id:sources[1].hash,parent:patch.hash});
  const patchInfo=(await call('scene.inspect')).objects.find(n=>n.hash===patch.hash);
  check('Two independent cages build four cells',patchInfo.evaluation.report.cells===4,patchInfo.evaluation);
  const colors=await page.evaluate(()=>({patch:objectColor('spline_patch'),extrude:objectColor('extrude'),mesh:objectColor('mesh')}));

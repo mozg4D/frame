@@ -243,7 +243,7 @@ def public_rows(scan, sources, registry):
             locate(sources, 'editor/command_bus.cpp', 'material::validateCreate(', 'material::validateRename(') +
             locate(sources, 'editor/frame_ai_materials.cpp', 'material::parseTextureSlot(', 'material::parseTextureChannel(', 'material::planAndApplyTextureEdit(') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_material_validate_v1(') +
-            locate(sources, WEB, 'FrameWasmCore.validateMaterialCreate(', 'FrameWasmCore.validateMaterialRename(',
+            locate(sources, WEB, 'FrameWasmCore.validateMaterialCreate(', 'frameWasm.validateMaterialRename(',
                    'FrameWasmCore.parseTextureSlot(', 'FrameWasmCore.materialTexture(', 'ex.frame_wasm_material_validate_v1('),
             'Share material creation defaults/aliases, rename trimming, Default protection, numeric ranges and texture slot/channel edits.',
             'U5', 'shared')
@@ -1012,7 +1012,7 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'globalThis.frameWasm.curvesDependency(', 'ex.frame_wasm_curves_dependency(') +
         locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_curves_dependency(', 'curvesDependency(axes[0]') +
         locate(sources, 'scene/curves_dependency.hpp', 'CurvePlot curvesDependency(', 'plot.normalizeAndTriangulate(') +
-        locate(sources, 'scene/curves_dependency.cpp', 'void CurvePlot::normalizeAndTriangulate(', 'triangulate(points, triangles)') +
+        locate(sources, 'scene/curves_dependency.cpp', 'void CurvePlot::normalizeAndTriangulate(', 'triangulate(points, keys, triangles)') +
         locate(sources, 'ui/editor_ui_fields.cpp', 'anim::curvesDependency(*visible') +
         locate(sources, 'ui/editor_ui_frame.cpp', 'anim::curvesDependency(trX, trY, &trZ)'),
         'Check selected-axis samples, normalized coordinates, coincident values and stable Delaunay triangles on both hosts.',
@@ -1192,7 +1192,11 @@ def public_rows(scan, sources, registry):
         locate(sources, edit, 'const spline_authoring::TangentCarry carry(') +
         locate(sources, 'editor/transform_gizmo.cpp', 'splineControls_.relatch(', 'splineControls_.apply(') +
         locate(sources, wire, 'frame_wasm_spline_carry_handles(', 'frame::spline_authoring::TangentCarry carry(') +
-        locate(sources, WEB, 'applyTangentCarry(d, tangents, t.plan', 'applyTangentCarry(d, tangents, g.plan',
+        locate(sources, 'geometry/spline_authoring.hpp', 'struct ControlTransform') +
+        locate(sources, edit, 'const spline_authoring::ControlTransform motion') +
+        locate(sources, wire, 'frame_wasm_spline_transform_v1(', 'const frame::spline_authoring::ControlTransform motion') +
+        locate(sources, WEB, 'ex.frame_wasm_spline_transform_v1(', 'applyTangentCarry(d,tangents,t.plan',
+               'moveSplineControls(t,m,!!t.independent)', 'moveSplineControls(g,delta,',
                'ex.frame_wasm_spline_carry_handles('),
         'Rotate and scale sibling handles from the latched source. Include reversals and free ends.', 'U4', 'shared')
     add('spline.delete', 'portable oriented boundary check',
@@ -1241,24 +1245,25 @@ def public_rows(scan, sources, registry):
     add('Spline control drag', 'portable patch edge sampling',
         locate(sources, patch_file, 'cadEdgeKnots(Vec3d', 'EdgeArcSample CadEdgeSampler::sample(', 'void sampleCadKnots(', 'void cadEdgeSamples(Vec3d', 'void organicEdgeSamples(') +
         locate(sources, ribbon, 'bool RmfRibbonDrag::update(', 'fast_patch::cadEdgeSamples(', 'fast_patch::organicEdgeSamples(') +
-        locate(sources, wire, 'frame_wasm_fast_patch_edge_v2(', 'cadEdgeKnots(pts[0]', 'curve.sample(knots[i]', 'organicEdgeSamples(pts[0]') +
-        locate(sources, WEB, 'ex.frame_wasm_fast_patch_edge_v2(', 'FrameWasmCore.fastPatchEdge(data,id,n)',
+        locate(sources, wire, 'frame_wasm_spline_samples_v1(', 'cadEdgeKnots(pts[0]', 'curve.sample(knots[i]', 'organicEdgeSamples(pts[0]') +
+        locate(sources, WEB, 'ex.frame_wasm_spline_samples_v1(', 'FrameWasmCore.fastPatchKnots(fp,lod,edges,first,j,out)',
                'FrameWasmCore.fastPatchEdge(data,id,frameSplineDisplayCount(patchInfo,id)',
                'FrameWasmCore.fastPatchEdge(data,id,end-at+1,4,parameters,at)'),
         'Share compiled CAD and planar Extrude knots on first display, reuse live CAD rows for GPU updates and evaluate Organic boundaries.', 'U3', 'shared')
     add('Spline control drag', 'portable patch control origin',
-        locate(sources, patch_file, 'bool controlOrigin(') +
+        locate(sources, patch_file, 'bool controlOrigin(', 'bool packControls(') +
+        locate(sources, 'geometry/rmf_ribbon_plan.cpp', 'fast_patch::packControls(', 'fast_patch::packControl(') +
         locate(sources, 'scene/scene_evaluation.cpp', 'fast_patch::controlOrigin(') +
         locate(sources, 'geometry/spline_generators.cpp', 'fast_patch::controlOrigin(minMm', 'fast_patch::controlOrigin(wMin') +
-        locate(sources, wire, 'frame_wasm_fast_patch_origin_v1(', 'frame::fast_patch::controlOrigin(') +
-        locate(sources, WEB, 'ex.frame_wasm_fast_patch_origin_v1(', 'FrameWasmCore.fastPatchOrigin(min,max)'),
-        'Choose a local origin before packing Float32 vertices for small features and large distant parts.', 'U3', 'shared')
+        locate(sources, wire, 'frame_wasm_fast_patch_controls_v1(', 'frame::fast_patch::packControls(') +
+        locate(sources, WEB, 'ex.frame_wasm_fast_patch_controls_v1(', 'FrameWasmCore.packPatchControls('),
+        'Pack the control hull, Float32 vertices, exact endpoint IDs and Organic densities in one shared pass.', 'U3', 'shared')
     add('Spline control drag', 'host input, mesh updates and settlement',
         locate(sources, APP, 'splinePreview.hold(', 'splinePreview.draw(') +
         locate(sources, 'app_frame/viewport_tools.hpp', 'renderer.beginSplinePreview(', 'renderer.drawSplinePreview(') +
         locate(sources, 'render/visbuf_renderer.cpp', 'generator.recordPreview(') +
         locate(sources, 'render/gpu_spline_patch.cpp', 'Dx12SplinePatchGenerator::recordPreview(', 'recordPlan(cmd, drag.plan') +
-        locate(sources, WEB, 'function packIncidentControls(', 'function dispatchFastPatchLod(', 'function finishTransform('),
+        locate(sources, WEB, 'function uploadPatchControls(', 'function dispatchFastPatchLod(', 'function finishTransform('),
         'Hosts own gesture latching, eligibility, GPU dispatch, normal updates and history.', 'U3')
     add('view.set', 'portable patch detail',
         locate(sources, 'geometry/patch_lod.hpp', 'inline u32 tier(', 'inline u32 select(', 'f64 averageSize(') +
