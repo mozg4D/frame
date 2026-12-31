@@ -102,7 +102,7 @@ function numericChecks() {
       callbacks.push(fn); globalEvents[scope].set(name, callbacks);
     };
     const context = load(numbers + '\n' + bindings, {
-      document, unitMillimeters: units, displayUnitIndex: unit,
+      document, FrameDock:{invalidate:noop}, unitMillimeters: units, displayUnitIndex: unit,
       numericSession: null, framePointerLock: null, input,
       FrameWasmCore: frameWasm,
       cancelNumericDrag: e => context.input._scrubCancel(e),
@@ -260,7 +260,7 @@ function numericChecks() {
     x.input.focus(); x.type('123+456'); x.input.selectionStart = x.input.selectionEnd = 3;
     x.input._sync(); assert.equal(x.input.value, '123+456'); assert.equal(x.input.selectionStart, 3);
     const source = take('function renderAttributes(){', '\nfunction syncHUD()');
-    const owner = {}, input = {}, context = load(source, {selectedTag: null,
+    const owner = {}, input = {}, context = load(source, {selectedTag: null, FrameEdit:{active:()=>false},
       node: () => null, current: () => owner, $: () => ({contains: value => value === input}),
       numericSession: {input}, attributesNumberOwner: owner, attributesNumberTag: null,
       attributesRefreshPending: false});

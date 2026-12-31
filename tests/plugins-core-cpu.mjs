@@ -33,7 +33,7 @@ function harness(source,atomic){
  const draw=sourceLine(source,'function drawOverlays('),overlay=sourceLine(atomic,'function overlay()'),cancel=sourceLine(atomic,'function cancelPlacement()'),request=requestAttributesSource(source);
  return vm.runInNewContext(`(()=>{
   ${keySource}
-  const metrics={nodeScans:0,otherOverlays:0,rebuilds:0,attributes:0,draws:0},panels=new Map();
+  const metrics={nodeScans:0,rowReads:0,otherOverlays:0,rebuilds:0,attributes:0,draws:0},panels=new Map();
   const createElement=()=>({dataset:{},children:[],attributes:{},style:{setProperty(){}},classList:{toggle(){}},ownerDocument:{defaultView:{innerWidth:1000}},setAttribute(k,v){this.attributes[k]=v;},getAttribute(k){return this.attributes[k];},replaceChildren(){metrics.rebuilds++;this.children=[];},append(el){this.children.push(el);},remove(){panels.delete(this.id);}});
   const node={nativeHash:'atomic-owner',type:'atomic'},D={current:node,nodes:[node]},elements=new Map([[6,{z:6,sym:'C'}]]);
   let addMode={hash:node.nativeHash,species:6},elementsVisible=true,overlayOwner=node.nativeHash;
@@ -41,6 +41,7 @@ function harness(source,atomic){
   ${overlay}
   const entry={manifest:{id:'atomic'},editor:{overlay}},other={manifest:{id:'other'},editor:{overlay(){metrics.otherOverlays++;return null;}}},entries=new Map([['atomic',entry],['other',other]]);
   const nodes=new Proxy([node],{get(target,key,receiver){if(key===Symbol.iterator)metrics.nodeScans++;return Reflect.get(target,key,receiver);}});
+  const frameBrowserWindow={mounted:new Map([[0,{ink:''}]]),rows:[{get n(){metrics.rowReads++;return node;}}]};
   const owner=()=>entry,dispatch=()=>null,objectColor=()=>'',document={createElement},$=id=>panels.get(id),framePlaceOverlay=panel=>panels.set(panel.id,panel),fileOperationError=e=>{throw e;};
   const window={frameEngine:{pluginView:()=>({instance:0,rect:{left:0,top:0,width:800,height:600}})}};
   const refreshAttributes=()=>metrics.attributes++;
@@ -52,13 +53,13 @@ function harness(source,atomic){
 }
 function pluginOverlayRefreshChecks(source,atomic){
  const checks=[],check=(name,pass)=>{assert.ok(pass,name);checks.push({name:'Plugin overlay refresh: '+name,pass:true});};
- const h=harness(source,atomic);h.draw();check('Existing full draw visits scene rows and all overlay descriptors',h.metrics.nodeScans===1&&h.metrics.otherOverlays===1&&h.state().aria==='true');
+ const h=harness(source,atomic);h.draw();check('Full draw visits mounted rows and overlay descriptors without scanning the scene',h.metrics.nodeScans===0&&h.metrics.rowReads===1&&h.metrics.otherOverlays===1&&h.state().aria==='true');
  h.reset();h.cancel();check('Working Atomic cancellation immediately clears native pressed state',!h.state().placing&&h.state().aria==='false');
- check('Attribute refresh updates only its owner overlay without scanning scene rows',h.metrics.nodeScans===0&&h.metrics.otherOverlays===0&&h.metrics.rebuilds===1&&h.metrics.attributes===1&&h.metrics.draws===1);
- h.reset();h.refresh();check('An unchanged owner descriptor retains the existing DOM stamp cache',h.metrics.rebuilds===0&&h.metrics.nodeScans===0&&h.metrics.otherOverlays===0&&h.state().aria==='false');
+ check('Attribute refresh updates only its owner overlay without scanning scene rows',h.metrics.nodeScans===0&&h.metrics.rowReads===0&&h.metrics.otherOverlays===0&&h.metrics.rebuilds===1&&h.metrics.attributes===1&&h.metrics.draws===1);
+ h.reset();h.refresh();check('An unchanged owner descriptor retains the existing DOM stamp cache',h.metrics.rebuilds===0&&h.metrics.nodeScans===0&&h.metrics.rowReads===0&&h.metrics.otherOverlays===0&&h.state().aria==='false');
  h.activate();h.refresh();check('Reactivation publishes pressed state through the same owner refresh',h.state().aria==='true');
  h.hide();h.refresh();check('An absent owner descriptor removes its previous overlay',h.state().aria===undefined);
- h.reset();h.withoutOverlay();h.refresh();check('Plugins without overlay hooks keep attribute refresh without overlay work',h.metrics.attributes===1&&h.metrics.nodeScans===0&&h.metrics.otherOverlays===0&&h.metrics.rebuilds===0);
+ h.reset();h.withoutOverlay();h.refresh();check('Plugins without overlay hooks keep attribute refresh without overlay work',h.metrics.attributes===1&&h.metrics.nodeScans===0&&h.metrics.rowReads===0&&h.metrics.otherOverlays===0&&h.metrics.rebuilds===0);
  check('High-frequency plugin requestDraw remains unchanged',hasCode(source,'requestDraw:()=>window.frameEngine?.draw(true)'));
  return checks;
 }
@@ -68,7 +69,7 @@ function pluginOverlayRefreshNegatives(source,atomic){
  const stale=harness(replaced,atomic);stale.draw();stale.reset();stale.cancel();assert.equal(stale.state().placing,false);assert.equal(stale.state().aria,'true');
  assert.throws(()=>pluginOverlayRefreshChecks(replaced,atomic),/Working Atomic cancellation/);
  const mutations=[
-  ['Owner refresh cannot scan the scene Browser',s=>replaceCode(s,'if(!only)for(const n of nodes)','for(const n of nodes)')],
+  ['Owner refresh cannot scan the scene Browser',s=>replaceCode(s,'if(!only&&frameBrowserWindow)','if(frameBrowserWindow)')],
   ['Owner refresh cannot visit unrelated overlays',s=>replaceCode(s,'for(const entry of only?[only]:entries.values())','for(const entry of entries.values())')],
   ['The unchanged-descriptor DOM stamp cache must remain active',s=>replaceCode(s,'if(panel?.dataset.stamp===stamp)continue;','')]
  ];

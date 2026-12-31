@@ -288,6 +288,7 @@ const snippets=part('function bindNumber(input,o){',"FrameViewWindows.onDocument
  part('const frameClonerCountFields=',"FrameViewWindows.onDocument('pointerdown',");
 const numericCore=await (await import('./wasm-browser-core.mjs')).loadActualBrowserFrameWasmCore();
 const setup=new Function('stat','FrameWasmCore',`
+ const FrameDock={invalidate(){}};
  ${snippets}
  class Control extends EventTarget {
    constructor(){super();this.open=false;this.textContent='Cancel';this.dataset={};this.style={};this.value='';}
