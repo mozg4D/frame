@@ -5,6 +5,7 @@
 #include <cmath>
 #include <limits>
 #include <vector>
+#include "../../native/src/geometry/spline_font_pack.hpp"
 
 namespace {
 struct P {
@@ -67,8 +68,8 @@ bool certify(Cubic s,Cubic f,double limit,double& bound,int depth=0) {
     return certify(l,u,limit,bound,depth+1) && certify(r,v,limit,bound,depth+1);
 }
 
-bool verify(const Cubic* src,int n,Cubic fit,double limit,double& bound) {
-    if (fit.a!=src[0].a || fit.d!=src[n-1].d) return false;
+bool verify(const Cubic* src,int n,Cubic fit,double limit,double& bound,bool fixed=true) {
+    if (fixed && (fit.a!=src[0].a || fit.d!=src[n-1].d)) return false;
     for (int i=0;i<n-1;i++) {
         double t=fit.nearest(src[i].d,1./(n-i));
         if (t<=0 || t>=1) return false;
@@ -296,32 +297,273 @@ FONT_EXPORT int checkSpacing(const Cubic* data,int n,const unsigned char* change
     return 1;
 }
 
-// Check decoded bytes against the exact input. Reconstruct runs from their
-// endpoints, without using the optimizer's plan or a stored error estimate.
-FONT_EXPORT int checkContour(const Cubic* src,int n,const Cubic* packed,int m,
-                             double limit,double* maxError) {
-    if (m<2 || m>n) return 0;
-    for (int i=0;i<n;i++) {
-        if (src[i].a!=packed[0].a) continue;
-        int visited=0;
-        double bound=0;
-        bool valid=true;
-        for (int j=0;j<m && valid;j++) {
-            const auto& arc=packed[j];
-            if (visited>=n || src[(visited+i)%n].a!=arc.a) {valid=false;break;}
-            if (src[(visited+i)%n]==arc) {visited++;continue;}
-            std::vector<Cubic> run;
-            do {
-                run.push_back(src[(visited+i)%n]);
-                visited++;
-            } while (visited<n && run.back().d!=arc.d);
-            if (run.size()<2 || !verify(run.data(),static_cast<int>(run.size()),arc,limit,bound))
-                valid=false;
+namespace {
+namespace fp = frame::font_pack;
+using Buffer = std::vector<unsigned char>;
+
+void put(Buffer& b, unsigned n) {
+    while (n>=128) {b.push_back((n&127u)|128u);n>>=7;}
+    b.push_back(n);
+}
+void putDelta(Buffer& b,int n) {
+    put(b,n>=0?2*n:-2*n-1);
+}
+
+P incoming(const Cubic& c) {
+    for (auto d:{c.c,c.b,c.a}) if (d!=c.d) return c.d-d;
+    return {};
+}
+P outgoing(const Cubic& c) {
+    for (auto d:{c.b,c.c,c.d}) if (d!=c.a) return d-c.a;
+    return {};
+}
+double cross(P a,P b) {return a.x*b.y-a.y*b.x;}
+bool smooth(P a,P b) {
+    return dot(a,b)>0 && std::abs(cross(a,b))<=1e-4*norm(a)*norm(b);
+}
+
+// A font already rounded on its source grid can have a slight kink
+// between otherwise tangent spans. Never soften line/line corners.
+// A candidate must still pass the full error and separation tests.
+bool canAlign(P a,P b,const Cubic& left,const Cubic& right) {
+    if (dot(a,b)<0.9993908270190958*norm(a)*norm(b)) return false; // 2 degrees
+    bool in=left.c!=left.d, out=right.b!=right.a;
+    return (in || out) && (in || left.line()) && (out || right.line());
+}
+
+// Align cyclic source and simplified contours by surviving anchors. A
+// repeated contact may occur twice, so check the entire ordered cycle.
+struct Run { int first, size; };
+P snap(P p,double step) {
+    return quantize(p*(1./step))*step;
+}
+struct Source {
+    std::vector<Cubic> spans;
+    std::vector<Run> runs;
+
+    bool align(const Cubic* src,int n,const Cubic* result,int m,double step=1) {
+        if (m<2 || m>n) return false;
+        spans.assign(src,src+n);
+        spans.insert(spans.end(),src,src+n);
+        for (int first=0;first<n;first++) {
+            if (snap(src[first].a,step)!=result[0].a) continue;
+            runs.clear();
+            int at=first;
+            for (int i=0;i<m && at<n+first;i++) {
+                if (result[i].a!=snap(spans[at].a,step)) break;
+                int begin=at;
+                do {at++;} while (at<first+n && snap(spans[at-1].d,step)!=result[i].d);
+                if (snap(spans[at-1].d,step)!=result[i].d) break;
+                runs.push_back({begin,at-begin});
+            }
+            if (at==n+first && int(runs.size())==m) return true;
         }
-        if (valid && visited==n) {
-            *maxError=std::max(*maxError,bound);
-            return 1;
+        return false;
+    }
+    std::pair<P,P> directions(int i) const {
+        int j=runs[i].first;
+        return {incoming(spans[j?j-1:spans.size()-1]),outgoing(spans[j])};
+    }
+};
+
+void putAngle(Buffer& bytes,P p,unsigned bits) {
+    const unsigned turns=1u<<bits;
+    unsigned k=static_cast<unsigned>(std::llround(std::atan2(p.y,p.x)*(turns/6.2831853071795864769)))&(turns-1);
+    for (unsigned i=0;i<bits;i+=8) bytes.push_back(k>>i);
+}
+
+// The decision to share a direction belongs to the original joint, before
+// either adjacent curve was fitted or its controls rounded to a grid.
+void encode(Buffer& b,const Source& ref,const Cubic* curves,int n,int quality,int grid,int face,bool align) {
+    put(b,(n<<4)|(quality<<2)|grid);
+    const auto tags=b.size();
+    b.resize(tags+n);
+    P p{},origin{};
+    for (int i=0;i<n;i++) {
+        const auto step=int(fp::stepFor(face,grid));
+        const auto knot=snap(curves[i].a,step);
+        const auto d=knot-p;
+        if (!i) origin=knot;
+        if (i && d.x && knot.x==origin.x) b[tags+i]|=32;
+        else if (!i||d.x) {b[tags+i]|=8;putDelta(b,int(d.x)/step);}
+        if (i && d.y && knot.y==origin.y) b[tags+i]|=64;
+        else if (!i||d.y) {b[tags+i]|=16;putDelta(b,int(d.y)/step);}
+        p=knot;
+    }
+    const auto bits=fp::angleBits[quality];
+    auto putLength=[&](P v){
+        put(b,std::max(1l,std::lround(norm(v)/fp::lengthUnit(quality,grid,face))));
+    };
+    for (int i=0;i<n;i++) {
+        const auto& left=curves[(i+n-1)%n];
+        const auto& right=curves[i];
+        P a=left.d-left.c, d=right.b-right.a;
+        bool in=a!=P{}, out=d!=P{};
+        if (!in && !out) continue;
+        const auto [u,v]=ref.directions(i);
+        bool g1=(align || smooth(u,v)) && canAlign(u,v,left,right);
+        b[tags+i]|=(in?1:0)|(out?2:0)|(g1?4:0);
+        if (in) putLength(a);
+        if (out) putLength(d);
+        if (g1) {
+            if (in && out) putAngle(b,unit(u)*norm(a)+unit(v)*norm(d),bits);
+        } else {
+            bool reversed=cross(u,v)*cross(incoming(left),outgoing(right))<=0 && dot(u,v)>0;
+            if (in) putAngle(b,reversed?u:a,bits);
+            if (out) putAngle(b,reversed?v:d,bits);
         }
     }
-    return 0;
+}
+
+std::vector<Cubic> absolute(std::span<const fp::Edge> loop) {
+    std::vector<Cubic> result;
+    result.reserve(loop.size());
+    for (size_t i=0;i<loop.size();i++) {
+        const auto& e=loop[i];
+        auto end=loop[(i+1)%loop.size()].p;
+        P a{e.p.x,e.p.y}, d{end.x,end.y};
+        result.push_back({a,a+P{e.ha.x,e.ha.y},d+P{e.hb.x,e.hb.y},d});
+    }
+    return result;
+}
+
+bool proof(const Source& ref,const Cubic* output,int m,double limit,double& bound) {
+    for (int i=0;i<m;i++) {
+        const auto& c=output[i];
+        const auto [at,count]=ref.runs[i];
+        const auto* src=&ref.spans[at];
+        if (count!=1 || *src!=c) {
+            if (!verify(src,count,c,limit,bound,false)) return false;
+        }
+        const auto [a,b]=ref.directions(i);
+        P u=incoming(output[(i+m-1)%m]), v=outgoing(c);
+        if (smooth(a,b) || (smooth(u,v) && canAlign(a,b,output[(i+m-1)%m],c))) {
+            if (dot(u,v)<=0 || std::abs(cross(unit(u),unit(v)))>1e-10) return false;
+        } else {
+            if (smooth(u,v)) return false;
+            // Keep small, deliberate turns on their original side.
+            if (dot(a,b)>0 && cross(a,b)*cross(u,v)<=0) return false;
+        }
+    }
+    return true;
+}
+
+bool accurate(const Cubic* input,const Cubic* output,int n,double height) {
+    for (int i=0;i<n;i++) {
+        const auto& a=input[i];
+        const auto& b=output[i];
+        if (norm(b.d-b.a)*100<height) return false;
+        if (dot(a.b-a.a,a.d-a.a)>0 && dot(b.b-b.a,b.d-b.a)<=0) return false;
+        if (dot(a.c-a.d,a.a-a.d)>0 && dot(b.c-b.d,b.a-b.d)<=0) return false;
+    }
+    return true;
+}
+struct Box {
+    double l,r,b,t;
+    explicit Box(const Cubic& c):l(c.a.x),r(l),b(c.a.y),t(b) {
+        for(auto p:{c.b,c.c,c.d}) {
+            l=std::min(l,p.x); r=std::max(r,p.x);
+            b=std::min(b,p.y); t=std::max(t,p.y);
+        }
+    }
+    bool touches(const Box& q) const {return l<=q.r && r>=q.l && b<=q.t && t>=q.b;}
+};
+
+bool consistent(const Cubic* old,const std::vector<Cubic>& now) {
+    std::vector<Box> boxes;
+    boxes.reserve(now.size());
+    for (const auto& e:now) boxes.emplace_back(e);
+    for (size_t i=0;i<now.size();i++) for (size_t j=0;j<i;j++) {
+        const auto& a=now[i];
+        const auto& b=now[j];
+        if ((a.a==b.a)!=(old[i].a==old[j].a)) return false;
+        if (!boxes[i].touches(boxes[j]) || (old[i]==a && old[j]==b)) continue;
+        if (!separate(a,b) && separate(old[i],old[j])) return false;
+    }
+    return true;
+}
+
+bool attempt(Buffer& out,const Cubic* src,const int* counts,const Cubic* fitted,
+             const int* sizes,int paths,double height,double limit,int maxGrid,int minQ,bool align) {
+    const auto* original=fitted;
+    int face=height==fp::height[0]*32?0:height==fp::height[1]*32?1:2;
+    std::vector<Cubic> result;
+    out.clear();
+    for (int j=0;j<paths;j++) {
+        const int n=counts[j], m=sizes[j];
+        Source ref;
+        if (!ref.align(src,n,fitted,m)) return false;
+        int mask=0;
+        for (int i=0;i<m;i++) mask|=int(fitted[i].a.x)|int(fitted[i].a.y);
+        const auto start=out.size();
+        bool ok=false;
+        for (int g=maxGrid;g>=0 && !ok;g--) {
+            // Preserve all surviving Droid knots, including half steps on
+            // the 0.1-unit lattice. Handles still use their own precision.
+            if (face==0 && g==2 && (mask&63)) continue;
+            const int grid=(!g && (mask&31))?3:g;
+            for (int q=minQ;q<(g?1:4);q++) {
+                out.resize(start);
+                encode(out,ref,fitted,m,q,grid,face,align);
+                fp::Reader r{fp::Bytes(out).subspan(start)};
+                std::vector<fp::Edge> loop;
+                if (!fp::readLoop(r,loop,face)) continue;
+                auto decoded=absolute(loop);
+                double bound=0;
+                if (!accurate(fitted,decoded.data(),m,height) ||
+                    !proof(ref,decoded.data(),m,limit,bound)) continue;
+                result.insert(result.end(),decoded.begin(),decoded.end());
+                ok=true;
+                break;
+            }
+        }
+        if (!ok) return false;
+        src+=n;
+        fitted+=m;
+    }
+    return consistent(original,result);
+}
+} // namespace
+
+// Both the builder and verifier pass through the candidate C++ reader.
+FONT_EXPORT int encodePolar(const Cubic* src,const int* counts,const Cubic* fitted,
+                            const int* sizes,int paths,double height,double limit,
+                            unsigned char* dest,int capacity) {
+    Buffer out;
+    for (bool align:{true,false}) for (int trial=2;trial>=-3;trial--) {
+        if (!attempt(out,src,counts,fitted,sizes,paths,height,limit,std::max(0,trial),std::max(0,-trial),align)) continue;
+        if (out.size()>size_t(capacity)) return -3;
+        if (!out.empty()) std::copy(out.begin(),out.end(),dest);
+        return static_cast<int>(out.size());
+    }
+    return -1;
+}
+
+FONT_EXPORT int auditPolar(const unsigned char* data,int length,const Cubic* src,
+                           const int* counts,int paths,double limit,double* bound,
+                           Cubic* dst,int* sizes,int* stats) {
+    fp::Glyph decoded;
+    if (!fp::decode({data,size_t(length)},decoded) || int(decoded.ends.size())!=paths) return -1;
+    stats[0]=decoded.face;
+    stats[1]=decoded.advance;
+    size_t start=0;
+    for (int j=0;j<paths;j++) {
+        const int n=counts[j], m=int(decoded.ends[j]-start);
+        auto loop=absolute(std::span(decoded.edges).subspan(start,m));
+        Source ref;
+        if (!(ref.align(src,n,loop.data(),m) || ref.align(src,n,loop.data(),m,fp::stepFor(decoded.face,1))
+              || ref.align(src,n,loop.data(),m,fp::stepFor(decoded.face,2))) ||
+              !proof(ref,loop.data(),m,limit,*bound)) return -10-j;
+        for (int i=0;i<m;i++) {
+            auto [a,b]=ref.directions(i);
+            if (smooth(a,b)) stats[2]++;
+            else if (smooth(incoming(loop[(i+m-1)%m]),outgoing(loop[i]))) stats[4]++;
+            else stats[3]++;
+        }
+        std::copy(loop.begin(),loop.end(),dst+start);
+        sizes[j]=m;
+        start+=m;
+        src+=n;
+    }
+    return int(start);
 }

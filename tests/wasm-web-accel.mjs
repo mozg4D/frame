@@ -2786,7 +2786,7 @@ async function main() {
         const loaderFontBytes = loader.splineFontControlBytes();
         assertBitExact(fontBytes, loaderFontBytes, 'splineFontControlBytes loader vs core');
         const fontSha = createHash('sha256').update(fontBytes).digest('hex');
-        assert.equal(fontSha, '98b4b25d0d3123b1675477661270bfbade1c48dbf17f023424ab6bc58d0ed0be', 'WASM splineFontControlBytes SHA-256');
+        assert.equal(fontSha, '5740a76b1e60d7fbe962251db1b619a4ce28072397cfb94379cd4d74e9e6ac99', 'WASM splineFontControlBytes SHA-256');
         const txtCore = core.splinePrimitive('text', { text: 'Frame\nТекст 42', height: 28 }, false);
         const txtLoad = loader.splinePrimitive('text', { text: 'Frame\nТекст 42', height: 28 }, false);
         assert.deepEqual(txtCore, txtLoad, 'splinePrimitive(text) loader vs core');

@@ -1,87 +1,127 @@
-"""Read prepared glyph data independently of FontTools for offline checks."""
+"""Inspect the binary directory and extract packed records for offline checks."""
 
 import struct
 import zlib
+from math import cos, hypot, sin, tau
 
 
-def read_glyph(data, start, stop):
-    stream = iter(data[start:stop])
+def number(stream):
+    result = 0
+    for shift in range(0, 32, 7):
+        x = next(stream)
+        result |= (x & 127) << shift
+        if x < 128:
+            return result
+    raise ValueError("Invalid varint")
 
-    def uint():
-        value = 0
-        for shift in range(0, 32, 7):
-            b = next(stream)
-            value |= (b & 127) << shift
-            if b < 128:
-                return value
-        raise ValueError("Oversized integer")
+
+def metrics(record):
+    src = iter(record)
+    advance, face = divmod(number(src), 4)
+    return face, advance, number(src)
+
+
+def read_glyph(record):
+    """Independent reference using standard trigonometry."""
+    src = iter(record)
+    width, face = divmod(number(src), 4)
+    paths = []
 
     def delta():
-        v = uint()
-        return (v >> 1) ^ -(v & 1)
+        n = number(src)
+        return (n >> 1) ^ -(n & 1)
 
-    width, code = divmod(uint(), 4)
-    if code == 3:
-        raise ValueError("Unknown glyph grid")
-    step = (32, 16, 1)[code]
-    paths = []
-    for _ in range(uint()):
-        n = uint()
-        pos = first = (step * delta(), step * delta())
-        path = []
-        for i in range(n):
-            tag = next(stream)
-            if tag == 5:
-                end = pos[0] + step * delta(), pos[1] + step * delta()
-                a = pos[0] + delta(), pos[1] + delta()
-                b = end[0] + delta(), end[1] + delta()
-                path.append((pos, a, b, end))
-            elif tag == 4:
-                a = pos[0] + step * delta(), pos[1] + step * delta()
-                b = a[0] + step * delta(), a[1] + step * delta()
-                end = b[0] + step * delta(), b[1] + step * delta()
-                path.append((pos, a, b, end))
-            else:
-                if tag == 0 and i == n - 1:
-                    end = first
-                elif tag in (1, 2, 3):
-                    end = (pos[0] + (0 if tag == 3 else step * delta()),
-                           pos[1] + (0 if tag == 2 else step * delta()))
+    def heading():
+        angle = sum(next(src) << shift for shift in range(0, bits, 8))
+        if angle >= 1 << bits:
+            raise ValueError("Invalid angle")
+        t = angle*tau/(1 << bits)
+        return cos(t), sin(t)
+
+    for _ in range(number(src)):
+        info = number(src)
+        n, q, grid = info >> 4, (info >> 2) & 3, info & 3
+        coarse = (64, 714, 128)[face]
+        step = (32, coarse//2, coarse, 1)[grid]
+        bits = (8, 10, 14, 24)[q]
+        unit = (160, 357, 64)[face] if not q and grid in (1, 2) else 32/(1, 2, 16, 8192)[q]
+        if n < 2 or n > len(record):
+            raise ValueError("Invalid knot count")
+        tags = [next(src) for _ in range(n)]
+        knots = []
+        x = y = 0
+        for tag in tags:
+            if tag >= 128 or not tag & 120:
+                raise ValueError("Invalid anchor tag")
+            if tag & 32:
+                x = knots[0][0]
+            elif tag & 8:
+                x += step*delta()
+            if tag & 64:
+                y = knots[0][1]
+            elif tag & 16:
+                y += step*delta()
+            knots.append((x, y))
+        edges = [[p, p, knots[(i+1) % n], knots[(i+1) % n]] for i, p in enumerate(knots)]
+        for i, tag in enumerate(tags):
+            x, y = knots[i]
+            a = unit*number(src) if tag & 1 else 0
+            b = unit*number(src) if tag & 2 else 0
+            if tag & 4:
+                if a and b:
+                    common = heading()
                 else:
-                    raise ValueError("Invalid span tag")
-                path.append((pos, pos, end, end))
-            pos = end
-        if pos != first or not path:
-            raise ValueError("Broken closure")
-        paths.append(path)
-    if next(stream, None) is not None:
-        raise ValueError("Unconsumed glyph data")
-    return width, paths
+                    u, v = knots[(i+1) % n] if a else knots[i-1]
+                    dx, dy = (u-x, v-y) if a else (x-u, y-v)
+                    d = hypot(dx, dy)
+                    common = dx/d, dy/d
+            if a:
+                u, v = common if tag & 4 else heading()
+                edges[i-1][2] = x-u*a, y-v*a
+            if b:
+                u, v = common if tag & 4 else heading()
+                edges[i][1] = x+u*b, y+v*b
+        paths.append(list(map(tuple, edges)))
+    if next(src, None) is not None:
+        raise ValueError("Trailing glyph data")
+    return face, width, paths
 
 
 def read_pack(data):
-    magic, height, count, pages = struct.unpack_from("<4sIII", data)
-    if magic != b"FGP1" or not height:
+    magic, reserved, count, pages = struct.unpack_from("<4sIII", data)
+    if magic != b"FGP2" or reserved:
         raise ValueError("Bad glyph header")
-    expected, last, seen = 16 + 20 * pages, -1, 0
+    expected, last, seen = 16 + 20*pages, -1, 0
     for i in range(pages):
-        page, offset, size, length, crc = struct.unpack_from("<5I", data, 16 + 20 * i)
+        page, offset, size, length, crc = struct.unpack_from("<5I", data, 16 + 20*i)
         if page <= last or offset != expected or offset + size > len(data):
             raise ValueError("Bad glyph directory")
-        last, expected = page, offset + size
+        last, expected = page, offset+size
         raw = zlib.decompress(data[offset:expected], wbits=-15)
         if len(raw) != length or zlib.crc32(raw) != crc:
             raise ValueError("Bad glyph page")
-        slots = [(j, x) for j, x in enumerate(struct.unpack_from("<256I", raw)) if x]
-        if not slots or slots[0][1] != 1024:
-            raise ValueError("Bad glyph offsets")
-        for j, (slot, start) in enumerate(slots):
-            cp = page * 256 + slot
-            stop = slots[j + 1][1] if j + 1 < len(slots) else length
-            if not start < stop <= length or 0xD800 <= cp <= 0xDFFF or cp > 0x10FFFF:
-                raise ValueError("Invalid glyph index")
-            width, paths = read_glyph(memoryview(raw), start, stop)
-            yield cp, height * 32, width * 32, paths
+        at, sizes = 0, []
+        for _ in range(256):
+            n = 0
+            for shift in range(0, 32, 7):
+                x = raw[at]
+                at += 1
+                n |= (x & 127) << shift
+                if x < 128:
+                    break
+            else:
+                raise ValueError("Bad glyph size")
+            sizes.append(n)
+        if not any(sizes) or at + sum(sizes) != length:
+            raise ValueError("Bad page size")
+        for slot, size in enumerate(sizes):
+            if not size:
+                continue
+            cp = page*256 + slot
+            if 0xD800 <= cp <= 0xDFFF or cp > 0x10FFFF:
+                raise ValueError("Invalid code point")
+            yield cp, raw[at:at+size]
             seen += 1
+            at += size
     if seen != count or expected != len(data):
         raise ValueError("Bad glyph totals")

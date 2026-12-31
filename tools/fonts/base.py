@@ -1,19 +1,19 @@
 """Prepare a standalone 812-glyph C++ header without replacing the live font."""
 
 import argparse
-from collections import Counter
 from hashlib import sha256
 from math import dist
 from pathlib import Path
 import struct
 import subprocess
 
-from read_pack import read_pack
+from read_pack import metrics, read_pack
 
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE = -49.300000000000004
 LINE_HEIGHT = 184.20000000000002
 CONTROL_SHA = "98b4b25d0d3123b1675477661270bfbade1c48dbf17f023424ab6bc58d0ed0be"
+ORIGINAL = "944eb7b7024443408b7e6327e5b07560cffeda41:wasm/frame-core.wasm"
 
 
 def plus(a, b):
@@ -60,13 +60,16 @@ def restore(loop, stats):
 
 
 def original(stats):
+    # The runtime may already contain the packed font. Always fit from the
+    # canonical Float64 source in Git, never from a lossy previous build.
+    module = subprocess.check_output(["git", "show", ORIGINAL], cwd=ROOT)
     script = """
 import fs from 'node:fs';
 import {loadFrameWasm} from './native/wasm/frame_wasm_loader.mjs';
-const core = await loadFrameWasm(fs.readFileSync('wasm/frame-core.wasm'));
+const core = await loadFrameWasm(fs.readFileSync(0));
 process.stdout.write(core.splineFontControlBytes());
 """
-    raw = subprocess.check_output(["node", "--input-type=module", "-e", script], cwd=ROOT)
+    raw = subprocess.check_output(["node", "--input-type=module", "-e", script], cwd=ROOT, input=module)
     if sha256(raw).hexdigest() != CONTROL_SHA:
         raise ValueError("The original 591-glyph reference changed")
     pos = 0
@@ -89,95 +92,30 @@ process.stdout.write(core.splineFontControlBytes());
         yield cp, advance, paths
 
 
-def convert(packed):
-    for cp, height, w, paths in packed:
-        scale = 100 / height
-        contours = []
-        for path in paths:
-            loop = []
-            for a, b, c, d in path:
-                p = ((a[0]-w/2)*scale, a[1]*scale+BASELINE)
-                ha = ((b[0]-a[0])*scale, (b[1]-a[1])*scale)
-                hb = ((c[0]-d[0])*scale, (c[1]-d[1])*scale)
-                loop.append((p, ha, hb, a!=b or c!=d))
-            contours.append(loop)
-        yield cp, w*scale, contours
-
-
-def base(directory):
-    stats = Counter()
-    glyphs = list(original(stats))
-    if stats["undoSplit"] != 148 or stats["short"] != 6:
-        raise ValueError(f"Unexpected legacy geometry {stats}")
-    print("Existing glyphs", len(glyphs), dict(stats))
-    glyphs.extend(convert(read_pack((directory / "additions.fgp").read_bytes())))
-    if len(glyphs) != 812 or len({cp for cp, _, _ in glyphs}) != 812:
-        raise ValueError("Unexpected base coverage")
-    return glyphs
-
-
-def write_header(glyphs, destination):
-    # Emit the same dictionary, contour and character tables as the existing
-    # C++ reader. Store a contour only once, even for repeated accents.
-    numbers, unique = {}, {}
-    contours, chars = bytearray(), bytearray()
-    nodes = digons = 0
-
-    def index(out, n):
-        while n >= 128:
-            out.append(128 | (n & 127))
-            n >>= 7
-        out.append(n)
-
-    def number(out, value):
-        index(out, numbers.setdefault(value, len(numbers)))
-
-    for cp, advance, paths in glyphs:
-        index(chars, cp)
-        number(chars, advance)
-        index(chars, len(paths))
-        for loop in paths:
-            nodes += len(loop)
-            digons += len(loop) == 2
-            if len(loop) < 2 or any(dist(p[0],loop[i-1][0]) < 1-1e-10 for i,p in enumerate(loop)):
-                raise ValueError(f"U+{cp:04X} violates knot spacing")
-            key = tuple(loop)
-            if key not in unique:
-                unique[key] = len(unique)
-                index(contours, len(loop))
-                for point, ha, hb, soft in loop:
-                    number(contours, point[0])
-                    number(contours, point[1])
-                    index(contours, int(soft) | (int(any(ha)) << 1) | (int(any(hb)) << 2))
-                    for handle in (ha, hb):
-                        if any(handle):
-                            number(contours, handle[0])
-                            number(contours, handle[1])
-            index(chars, unique[key])
-
-    def array(t, name, values, width):
-        rows = [f"inline constexpr {t} {name}[{len(values)}] = {{"]
-        rows += ["    " + ",".join(map(str, values[i:i+width])) + "," for i in range(0, len(values), width)]
-        return "\n".join(rows + ["};"])
-
-    lines = ['#pragma once', '// Prepared spline data. See fonts/README.md and fonts/OFL.txt.',
+def write_header(directory, destination):
+    # Keep the optional East Asian pages out of the embedded data.
+    packed = (directory / 'base.fgp').read_bytes()
+    records = list(read_pack(packed))
+    pages = struct.unpack_from('<I', packed, 12)[0]
+    contours = sum(metrics(record)[2] for _, record in records)
+    if len(records) != 812:
+        raise ValueError("Unexpected base repertoire")
+    if destination.resolve() == (ROOT / 'native/src/geometry/frame_font_data.hpp').resolve():
+        raise ValueError("Choose a staging path")
+    lines = ['#pragma once', '// Generated by tools/fonts/base.py. See fonts/README.md and fonts/OFL.txt.',
              '#include "core/types.hpp"', 'namespace frame::parametric::embedded_font {',
              f'inline constexpr f64 kLineHeight = {LINE_HEIGHT};',
              f'inline constexpr f64 kBaseline = {BASELINE};',
-             f'inline constexpr u32 kCharacterCount = {len(glyphs)}u;',
-             f'inline constexpr u32 kContourCount = {len(unique)}u;',
-             f'inline constexpr u32 kNumberCount = {len(numbers)}u;',
-             array('f64', 'kNumbers', list(numbers), 8),
-             f'inline constexpr u32 kContoursSize = {len(contours)}u;',
-             array('u8', 'kContours', contours, 24),
-             f'inline constexpr u32 kCharactersSize = {len(chars)}u;',
-             array('u8', 'kCharacters', chars, 24), '}']
-    if destination.resolve() == (ROOT / 'native/src/geometry/frame_font_data.hpp').resolve():
-        raise ValueError("Choose a staging path")
+             f'inline constexpr u32 kCharacterCount = {len(records)}u;',
+             f'inline constexpr u32 kPageCount = {pages}u;',
+             f'inline constexpr u32 kContourCount = {contours}u;',
+             f'inline constexpr u8 kData[{len(packed)}] = {{']
+    for i in range(0, len(packed), 24):
+        lines.append('    ' + ','.join(map(str, packed[i:i+24])) + ',')
+    lines.extend(['};', '}'])
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text("\n".join(lines)+"\n", encoding="utf-8", newline="\n")
-    print(len(glyphs), "characters,", nodes, "knots,", digons, "digons,",
-          8*len(numbers)+len(contours)+len(chars), "table bytes")
+    print(len(records), "characters,", len(packed), "packed bytes")
 
 
 if __name__ == "__main__":
@@ -185,4 +123,4 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--directory", type=Path, default=ROOT / "fonts")
     args = parser.parse_args()
-    write_header(base(args.directory), args.output)
+    write_header(args.directory, args.output)

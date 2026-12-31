@@ -2822,7 +2822,7 @@ bool resolveTranslatedRingCells(const SplineCageData& cage, ResolveResult& outRe
     for (size_t qi = 0; qi < cage.sequences.size(); ++qi) {
         const auto& q = cage.sequences[qi];
         if (!q.closed) continue;
-        if (q.segments.size() < 3u || q.first >= nVerts) return false;
+        if (q.segments.size() < 2u || q.first >= nVerts) return false;
         const bool bottom = rails[q.first] >= 0;
         u32 at = q.first;
         for (u32 sid : q.segments) {
@@ -2848,6 +2848,12 @@ bool resolveTranslatedRingCells(const SplineCageData& cage, ResolveResult& outRe
             at = e.b;
         }
         if (at != q.first) return false;
+        // Two different cubic arcs enclose a valid ring. Reject a retraced
+        // span before sampling (the two approximation angles can differ).
+        // The projected polygon below still has to enclose nonzero area.
+        if (q.segments.size() == 2u &&
+            makeSpanKey(cage, cage.segments[q.segments[0]]) ==
+            makeSpanKey(cage, cage.segments[q.segments[1]])) return false;
         if (bottom) rings.push_back(qi);
     }
     if (baseCount != railCount || topCount != baseCount || seenTotal != nSegs) return false;

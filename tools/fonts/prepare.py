@@ -1,18 +1,15 @@
-"""Build the two additive spline data sets. FontTools is an offline dependency."""
+"""Build the base and optional CJK spline data. FontTools is an offline dependency."""
 
 import argparse
 import ctypes as ct
 from collections import Counter
 from hashlib import sha256
-from itertools import groupby
 from pathlib import Path
-import struct
-import zlib
 
 from fontTools.pens.basePen import BasePen
 from fontTools.ttLib import TTFont
 
-from curves import is_line, line, reduce_contour
+from curves import line, reduce_contour
 from spacing import prepare_spacing, too_close
 
 HERE = Path(__file__).resolve().parent
@@ -145,95 +142,23 @@ def glyphs(name, path, stats, library):
             yield cp, height, g.width * grid, paths, spent
 
 
-def uint(out, n):
-    if n < 0:
-        raise ValueError("Negative unsigned field")
-    while n >= 128:
-        out.append(128 | (n & 127))
-        n >>= 7
-    out.append(n)
+def records(name, directory, fit, stats, simplify=True):
+    from polar import legacy_glyphs
+    def additions():
+        face = 1 if name == "base" else 2
+        group = "additions" if face == 1 else "cjk"
+        for cp, height, width, paths, spent in glyphs(group, directory, stats, fit.library):
+            fitted = fit(paths, SUBGRID*height, spent, stats) if simplify else paths
+            yield cp, face, width, paths, spent, fitted
 
-
-def delta(out, n):
-    uint(out, 2 * n if n >= 0 else -2 * n - 1)
-
-
-def record(out, advance, paths):
-    # Most anchors still use the original font grid. A moved midpoint
-    # may need a half unit, or the full subgrid to keep a tight clearance.
-    mask = 0
-    for path in paths:
-        for edge in path:
-            mask |= edge[0][0] | edge[0][1]
-    code = 0 if not mask % 32 else 1 if not mask % 16 else 2
-    step = (32, 16, 1)[code]
-    uint(out, 4*advance + code)
-    uint(out, len(paths))
-    for path in paths:
-        uint(out, len(path))
-        x, y = (v // step for v in path[0][0])
-        delta(out, x)
-        delta(out, y)
-        for i, edge in enumerate(path):
-            a, b = (v // step for v in edge[3])
-            if is_line(edge):
-                if i == len(path) - 1:
-                    out.append(0)  # close to the existing first vertex
-                elif b == y:
-                    out.append(2)
-                    delta(out, a - x)
-                elif a == x:
-                    out.append(3)
-                    delta(out, b - y)
-                else:
-                    out.append(1)
-                    delta(out, a - x)
-                    delta(out, b - y)
-                x, y = a, b
-            elif any(v % step for p in edge[1:3] for v in p):
-                out.append(5)
-                delta(out, a - x)
-                delta(out, b - y)
-                for handle, anchor in ((edge[1], edge[0]), (edge[2], edge[3])):
-                    delta(out, handle[0] - anchor[0])
-                    delta(out, handle[1] - anchor[1])
-                x, y = a, b
-            else:
-                out.append(4)
-                for point in edge[1:]:
-                    u, v = (w // step for w in point)
-                    delta(out, u - x)
-                    delta(out, v - y)
-                    x, y = u, v
-
-
-def build(name, source, fit):
-    stats = Counter()
-    pages = []
-    count = 0
-    for page, members in groupby(glyphs(name, source, stats, fit.library), key=lambda g: g[0] >> 8):
-        # Each offset is relative to the start of the inflated page.
-        raw = bytearray(256 * 4)
-        for cp, height, advance, original, spent in members:
-            paths = fit(original, SUBGRID*height, spent, stats)
-            stats["output"] += sum(map(len, paths))
-            struct.pack_into("<I", raw, 4 * (cp & 255), len(raw))
-            record(raw, advance, paths)
-            count += 1
-        pages.append((page, len(raw), zlib.crc32(raw), zlib.compress(raw, level=9, wbits=-15)))
-    data = bytearray(struct.pack("<4sIII", b"FGP1", height, count, len(pages)))
-    offset = len(data) + 20 * len(pages)
-    for page, size, crc, compressed in pages:
-        data.extend(struct.pack("<5I", page, offset, len(compressed), size, crc))
-        offset += len(compressed)
-    for _, _, _, compressed in pages:
-        data.extend(compressed)
-    print(name, count, "glyphs,", len(data), "bytes,", len(pages), "pages,",
-          max(p[1] for p in pages), "max inflated bytes,", dict(stats), flush=True)
-    return data
+    if name == "base":
+        yield from sorted([*legacy_glyphs(), *additions()])
+    else:
+        yield from additions()
 
 
 if __name__ == "__main__":
+    from polar import Codec, write_pack
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sources", type=Path)
     parser.add_argument("destination", type=Path)
@@ -241,5 +166,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     args.destination.mkdir(parents=True, exist_ok=True)
     fit = Fitter(args.library)
-    for group in SOURCES:
-        (args.destination / (group + ".fgp")).write_bytes(build(group, args.sources, fit))
+    codec = Codec(fit.library)
+    for group in ("base", "cjk"):
+        stats = Counter()
+        series = records(group, args.sources, fit, stats)
+        write_pack(((item[0], codec.pack(*item)) for item in series),
+                   args.destination / (group + ".fgp"))
+        print(group, dict(stats), flush=True)

@@ -408,6 +408,32 @@ Byte changes since U3bg were +1,693 application JS, +541 common C++, −2,638 de
 
 After the release build, run `python tests/native-idle.py` at DPR 1 on a private desktop. The test covers idle intervals after Save and file polling, Hub inspection, hover, selection, playback, zoom and Render. Changed highlights must still produce feedback. The [Windows measurements](https://github.com/mozg4D/frame/blob/38b61e421742d13dc57330692f6a157432fa7efe/native/WEB_SYNC.md#2026-12-28--windows-pointer-motion) record the earlier and updated GPU work.
 
+## Shared Text splines
+
+The [FGP2 reader](src/geometry/spline_font_pack.hpp) supplies the same
+812 glyphs to both hosts. Pages are inflated on first use. Smooth joints
+use one direction and two lengths. An isolated two-arc profile derives its
+plane from the controls when its anchors alone do not determine a plane.
+No generator crease thresholds changed. The optional CJK pack stays outside
+the embedded font and still requires a delivery path.
+
+In `2026 31 dec 04:05`, the optimized WASM shrank from 11,120,171 to
+11,058,807 bytes versus `46312a91`. The 35,753-byte embedded data keeps
+all remaining original knots exact. MSVC and release WASM produced identical
+866,368-byte control streams. The [source check](../fonts/README.md)
+verified all 44,318 code points, spacing, winding and the 0.5% deviation
+bound. `tools/fonts/digons.mjs` exercised 660 capped meshes and 7,700 CAD
+and Organic topology plans through WASM. Native matrix Text cases passed
+101 assertions. A separate NVIDIA WebGPU probe at DPR 1 checked finite,
+indexed geometry on 11 Text cases including isolated two-arc dots in both
+Patch modes, Extrude, Sweep and Lathe.
+
+The translated-ring fast path accepts a two-arc loop only when the spans
+are distinct and the sampled ring has nonzero projected area. The dense
+probe checks 512 dots in both offset directions and retraced arcs with
+different sampling angles. `curvedTextSweep` and `planarExtrude` passed
+55 browser checks, including conversion to an editable cage and HASH reopen.
+
 ## Shared file and shader contracts
 
 - Use [hash_codec.hpp](src/io/hash_codec.hpp) and `FrameHash` in [index.html](../index.html) for record types, flags, property keys and chunk sizes. Each little-endian header contains a 16-bit encoding, a 16-byte XOR address and a 64-bit payload length. Preserve Float64 authored frames and binary FrameValue data. Verify both transfer directions with [web-sync-contract](../tests/web-sync-contract.mjs) and the [release pair](../tests/runtime-pair.mjs).

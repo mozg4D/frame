@@ -3079,6 +3079,20 @@ Vec3d profileNormal(const SplineCageData& cage) {
     for (const auto& v : cage.vertices) pts.push_back(v.pos);
     const FittedPlane pl = fitPlaneNe(pts);
     if (pl.planar) return pl.normal;
+    // Collinear anchors (in particular, a two-arc loop) do not determine
+    // a plane. Use the Bezier controls if the whole profile is planar.
+    // Keep the original covariance fallback for spatial curves and lines.
+    if (pl.tolerance == 0.0 && !cage.segments.empty()) {
+        const auto count = pts.size();
+        for (const auto& s : cage.segments) {
+            if (s.a >= count || s.b >= count) continue;
+            pts.push_back(cage.vertices[s.a].pos + s.ha);
+            pts.push_back(cage.vertices[s.b].pos + s.hb);
+        }
+        const FittedPlane controls = fitPlaneNe(pts);
+        if (controls.planar) return controls.normal;
+        pts.resize(count);
+    }
     Vec3d center{};
     const f64 invN = 1.0 / static_cast<f64>(pts.size());
     for (const auto& p : pts) center = center + p * invN;

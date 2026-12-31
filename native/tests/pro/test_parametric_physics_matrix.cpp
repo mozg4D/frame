@@ -400,10 +400,10 @@ void testSolids(Suite& s) {
         SceneStore scene;std::vector<CanonicalMesh> meshes;std::vector<u32> rebuilt;
         EntityCreateDesc ed;ed.kind=EntityKind::ParamSolid;ed.name="origin";ed.local=Mat4d::translation({2,3,4});ed.paramSolidDesc.shape=shape;
         const auto id=scene.createEntity(ed);s.check(scene.evaluateCadGenerators(meshes,rebuilt),"initial evaluation","false","true");
-        u32 slot=scene.toDense(id);s.check(soSameMatrix(scene.localTransforms()[slot],ed.local),"creation preserves placement","changed","original transform");s.check(soSameMatrix(scene.localPivots()[slot],Mat4d::identity()),"default authored pivot is identity","changed","identity");
+        u32 slot=scene.toDense(id);s.check(soSameMatrix(scene.localTransforms()[slot],ed.local.metres()),"creation preserves placement","changed","original transform");s.check(soSameMatrix(scene.localPivots()[slot],Mat4d::identity()),"default authored pivot is identity","changed","identity");
         const Mat4d pivot=Mat4d::translation({.013,-.007,.019});scene.setLocalPivot(id,pivot);
         auto d=ed.paramSolidDesc;d.sizeX=d.sizeY=d.sizeZ=d.diameter=d.outerDiameter=d.height=.17;d.innerDiameter=.085;d.totalHeight=.34;scene.setParamSolidDesc(id,d);rebuilt.clear();s.check(scene.evaluateCadGenerators(meshes,rebuilt),"parameter reevaluation","false","true");
-        slot=scene.toDense(id);s.check(soSameMatrix(scene.localTransforms()[slot],ed.local),"edit preserves placement","changed","original transform");s.check(soSameMatrix(scene.localPivots()[slot],pivot),"edit preserves explicit pivot","changed","explicit pivot");
+        slot=scene.toDense(id);s.check(soSameMatrix(scene.localTransforms()[slot],ed.local.metres()),"edit preserves placement","changed","original transform");s.check(soSameMatrix(scene.localPivots()[slot],pivot),"edit preserves explicit pivot","changed","explicit pivot");
         const u32 meshId=scene.meshIndices()[slot];s.check(meshId<meshes.size(),"evaluated mesh exists",std::to_string(meshId),"valid index");
         if(meshId<meshes.size()){
             const auto q=measureMesh(meshes[meshId],false);
@@ -411,7 +411,7 @@ void testSolids(Suite& s) {
             if(shape==SplineShapeType::Cylinder||shape==SplineShapeType::Tube)s.near("edited bottom origin",q.lo.y,0,1e-7);
         }
         const auto baked=scene.bakeGeneratorToEntities(id,false);s.check(baked.size()==1,"Make Editable result count",std::to_string(baked.size()),"1");
-        if(baked.size()==1){u32 b=scene.toDense(baked[0]);s.check(soSameMatrix(scene.localTransforms()[b],ed.local),"bake preserves placement","changed","original transform");s.check(soSameMatrix(scene.localPivots()[b],pivot),"bake preserves explicit pivot","changed","explicit pivot");s.check(scene.meshIndices()[b]==meshId,"bake retains local geometry without origin shift",std::to_string(scene.meshIndices()[b]),std::to_string(meshId));}
+        if(baked.size()==1){u32 b=scene.toDense(baked[0]);s.check(soSameMatrix(scene.localTransforms()[b],ed.local.metres()),"bake preserves placement","changed","original transform");s.check(soSameMatrix(scene.localPivots()[b],pivot),"bake preserves explicit pivot","changed","explicit pivot");s.check(scene.meshIndices()[b]==meshId,"bake retains local geometry without origin shift",std::to_string(scene.meshIndices()[b]),std::to_string(meshId));}
     }
 }
 // END SOLIDS SECTION
@@ -809,21 +809,21 @@ void testSplines(Suite& s) {
         s.check(c.segments.size()==n&&c.vertices.size()==n+1&&c.sequences.size()==1,"helix connected open-chain counts",std::to_string(c.segments.size())+" segments",std::to_string(n)+" segments; vertices=segments+1");
         if(p.startDiameter==p.endDiameter)s.near("analytic constant-radius helix length",psSequenceLength(c,c.sequences[0]),p.turns*std::hypot(pi*p.startDiameter,p.pitch),0,0.0003);
     }
-    struct PsText {const char* text;const char* label;size_t firstGlyphVertices;size_t totalVertices;};
-    // Independent contour counts and the L/П bearings come from the committed
-    // original-font fixtures, tests/scenes/text-glyph-reference.json, not from
-    // the native builder's output. Descenders are not the authored baseline.
-    for(const PsText t:std::array<PsText,3>{{{"Line1","ASCII Line1",6,42},{"Привет мир","Cyrillic Привет мир",8,100},{"Line1\nLine2","multiline Line1\\nLine2",6,87}}}) {
+    struct PsText {const char* text;const char* label;size_t firstGlyphVertices;size_t totalVertices;double baseline;};
+    // The independent Python reader (tools/fonts/reference.py) gives the
+    // counts and distances from the bottom of the ink to the first baseline.
+    // The two-arc dot of each i no longer needs a redundant third knot.
+    for(const PsText t:std::array<PsText,3>{{{"Line1","ASCII Line1",6,41,0.014},{"Привет мир","Cyrillic Привет мир",8,100,0.334},{"Line1\nLine2","multiline Line1\\nLine2",6,85,1.856}}}) {
         parametric::ParamSplineDesc p;p.shape=SplineShapeType::Text;p.text=t.text;p.textHeight=0.1;
         if(!s.begin("Splines",std::string("Text ")+t.label+" textHeight=0.1",src))continue;
         SplineCageData c;if(!psBuildSpline(s,p,c))continue;
         psCheckPlanarity(s,c);
-        s.check(c.vertices.size()==t.totalVertices&&c.segments.size()==t.totalVertices,"original glyph contour counts",std::to_string(c.vertices.size())+" vertices, "+std::to_string(c.segments.size())+" segments",std::to_string(t.totalVertices)+" of each");
+        s.check(c.vertices.size()==t.totalVertices&&c.segments.size()==t.totalVertices,"packed glyph contour counts",std::to_string(c.vertices.size())+" vertices, "+std::to_string(c.segments.size())+" segments",std::to_string(t.totalVertices)+" of each");
         if(c.vertices.size()>=t.firstGlyphVertices) {
             double minX=INFINITY,minY=INFINITY;
             for(size_t i=0;i<t.firstGlyphVertices;++i){minX=std::min(minX,c.vertices[i].pos.x);minY=std::min(minY,c.vertices[i].pos.y);}
-            s.near("first glyph left bearing from left-baseline origin",minX,0.135*p.textHeight,3e-8*p.textHeight);
-            s.near("first-line baseline Y",minY,0,3e-8*p.textHeight);
+            s.near("first glyph at left ink boundary",minX,0,1e-14);
+            s.near("first-line baseline Y",minY,t.baseline*p.textHeight,1e-14);
         }
         if(p.text.find('\n')!=std::string::npos) {
             parametric::ParamSplineDesc first=p;first.text="Line1";
@@ -832,16 +832,14 @@ void testSplines(Suite& s) {
             s.check(ok,"separate line fixtures generate");
             if(ok&&s.check(c.vertices.size()==a.vertices.size()+b.vertices.size(),"multiline concatenates glyph controls")) {
                 double firstError=0,secondError=0;
-                for(size_t i=0;i<a.vertices.size();++i)firstError=std::max(firstError,length(c.vertices[i].pos-a.vertices[i].pos));
-                for(size_t i=0;i<b.vertices.size();++i)secondError=std::max(secondError,length(c.vertices[a.vertices.size()+i].pos-(b.vertices[i].pos+Vec3d{0,-1.842*p.textHeight,0})));
-                s.near("multiline first-line origin unchanged",firstError,0,0);
-                s.near("multiline left reset and independent baseline advance",secondError,0,1e-14);
+                for(size_t i=0;i<a.vertices.size();++i)firstError=std::max(firstError,length(c.vertices[i].pos-(a.vertices[i].pos+Vec3d{0,1.842*p.textHeight,0})));
+                for(size_t i=0;i<b.vertices.size();++i)secondError=std::max(secondError,length(c.vertices[a.vertices.size()+i].pos-b.vertices[i].pos));
+                s.near("multiline first-line advance",firstError,0,1e-14);
+                s.near("multiline last line retains the bottom-left origin",secondError,0,1e-14);
             }
         }
     }
-    // The origin placement above tolerates Float32 scalar precision; this
-    // separate assertion explicitly checks the stronger Float64 font contract.
-    if(s.begin("Splines","Text exact-font-baseline L textHeight=0.1","AGENTS.md:111; native/src/geometry/frame_font_data.hpp:kNumbers; native/src/geometry/frame_parametric.cpp:EmbeddedFontCache::readNum")) {
+    if(s.begin("Splines","Text exact-font-baseline L textHeight=0.1","native/src/geometry/spline_primitives.cpp:FontPage and ProfileKind::Text")) {
         parametric::ParamSplineDesc p;p.shape=SplineShapeType::Text;p.text="L";p.textHeight=0.1;
         SplineCageData c;if(psBuildSpline(s,p,c)) {
             double minY=INFINITY;for(const auto& v:c.vertices)minY=std::min(minY,v.pos.y);
@@ -967,7 +965,7 @@ void testPlants(Suite& s) {
                 s.check(mesh.materialPalette==std::vector<u32>{101,202},"explicit material palette retained");
                 bool slots=mesh.triMaterialIds.size()==mesh.indices.size()/3;
                 size_t bark=0,foliage=0;
-                for(auto slot:mesh.triMaterialIds){slots=slots&&(slot==1||slot==2);bark+=slot==1;foliage+=slot==2;}
+                for(size_t i=0;i<mesh.triMaterialIds.size();++i){const auto slot=mesh.triMaterialIds[i];slots=slots&&(slot==1||slot==2);bark+=slot==1;foliage+=slot==2;}
                 s.check(slots,"valid per-triangle bark/foliage material slots");
                 if(ground)s.check(bark==0&&foliage>0,"ground plants contain foliage only",std::to_string(bark)+" bark, "+std::to_string(foliage)+" foliage triangles","0 bark and >0 foliage");
                 else {

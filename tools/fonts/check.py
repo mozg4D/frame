@@ -2,17 +2,15 @@
 
 import argparse
 from collections import Counter
-import ctypes as ct
-from itertools import zip_longest
 import json
 from math import dist
 from pathlib import Path
 import struct
 import subprocess
 
-from base import base, convert
+from base import BASELINE
 from curves import combine, flat, line, reduce_contour, signed_area20
-from read_pack import read_pack
+from read_pack import read_pack, read_glyph
 from spacing import spaced, too_close
 
 HERE = Path(__file__).resolve().parent
@@ -58,74 +56,68 @@ def regression():
             "Retain a short corner within the error budget")
 
 
-def check_shape(path, label):
-    require(len(path) >= 2 and all(s[0] != s[-1] for s in path), label + " collapsed edge")
-    if len(path) == 2:
-        require(path[0] != path[1][::-1], label + " retraced digon")
-    stats = Counter()
-    reduce_contour(path, stats)
-    require(not stats, f"{label} redundant nodes {stats}")
-
-
-def audit(name, directory, original, sources, library, glyphs_to_test):
-    actual = read_pack((directory / (name + ".fgp")).read_bytes())
-    stats, raw_stats, codes = Counter(), Counter(), set()
-    bounds = {}
-    if sources:
-        from prepare import glyphs
-        dll = ct.CDLL(str(library.resolve()))
-        expected = glyphs(name, sources, raw_stats, dll)
-        comparator = dll.checkContour
-        comparator.argtypes = (ct.POINTER(ct.c_double), ct.c_int, ct.POINTER(ct.c_double),
-                               ct.c_int, ct.c_double, ct.POINTER(ct.c_double))
-        comparator.restype = ct.c_int
-
-        def controls(path):
-            return (ct.c_double * (8 * len(path)))(*(v for e in path for p in e for v in p))
-
-    pairs = zip_longest(actual, expected) if sources else ((item, None) for item in actual)
-    for packed, reference in pairs:
-        cp, height, width, paths = packed
+def audit(name, args, covered, digons):
+    from polar import HEIGHT
+    records = read_pack((args.directory / (name + ".fgp")).read_bytes())
+    stats, verified, codes = Counter(), Counter(), set()
+    bound = 0.
+    if args.sources:
+        from prepare import Fitter, records as source_records
+        from polar import Codec
+        fitter = Fitter(args.library)
+        codec = Codec(fitter.library)
+        expected = source_records(name, args.sources, fitter, Counter(), simplify=False)
+        pairs = zip(records, expected, strict=True)
+    else:
+        pairs = ((record, None) for record in records)
+    for (cp, data), source in pairs:
         label = f"U+{cp:04X}"
-        require(cp not in original and cp not in codes, label + " duplicate")
+        require(cp not in covered and cp not in codes, label + " duplicate")
         codes.add(cp)
-        if name == "cjk" and any(len(path) == 2 for path in paths):
-            glyphs_to_test.extend(convert([packed]))
-        require(bool(paths) == (cp not in {0x115F, 0x1160, 0x3000, 0x3164, 0xFFA0}),
-                label + " unexpected blank")
-        if sources:
-            code, h, w, old, spent = reference
-            require((cp, height, width, len(paths)) == (code, h*32, w*32, len(old)), label + " metrics")
-        require(not too_close(paths, height), label + " spacing below 1%")
-        for j, path in enumerate(paths):
-            check_shape(path, label)
+        face, width, paths = read_glyph(data)
+        require((face == 2) == (name == 'cjk'), label + " face")
+        scale = 100/(32*HEIGHT[face])
+        if source:
+            code, group, advance, old, spent, _ = source
+            require((cp, face, width) == (code, group, advance), label + " metrics")
+            checked, error = codec.verify(data, cp, face, width, old, spent, verified)
+            require(len(paths) == len(checked), label + " contour count")
+            bound = max(error, bound)
+            for a, b in zip(paths, checked):
+                require(len(a) == len(b) and all(dist(u, v) < 1e-7 for e, f in zip(a,b)
+                        for u, v in zip(e, f)), label + " C++ reader disagreement")
+        if name == "cjk":
+            require(bool(paths) == (cp not in {0x115F, 0x1160, 0x3000, 0x3164, 0xFFA0}),
+                    label + " unexpected blank")
+        require(not too_close(paths, 32*HEIGHT[face]), label + " spacing below 1%")
+        for path in paths:
+            require(len(path) >= 2 and signed_area20(path) != 0, label + " collapsed loop")
             stats["contours"] += 1
-            stats["digons"] += int(len(path) == 2)
             stats["nodes"] += len(path)
             stats["revisits"] += len(path) - len({c[0] for c in path})
-            if sources:
-                require(signed_area20(old[j]) * signed_area20(path) > 0, label + " winding")
-                bound = ct.c_double()
-                valid = comparator(controls(old[j]), len(old[j]), controls(path), len(path),
-                                   height * 0.005 - spent, ct.byref(bound))
-                require(valid, f"{label} contour {j} outside tolerance")
-                bounds[cp] = max(bounds.get(cp, 0), 100 * (spent + bound.value) / height)
-    if name == "additions":
-        chars = "".join((HERE / "additions.txt").read_text(encoding="utf-8").split())
-        require(codes == set(map(ord, chars)) and len(codes | original) == 812, "Base coverage")
-        require(all(ord(c) in codes for c in "ȚțҚҒӘҰỮệ"), "Missing additions")
-        require(stats["digons"] == 14 and stats["revisits"] == 0 and stats["nodes"] <= 3900,
-                "Alphabet node budget")
+            if len(path) == 2:
+                require(path[0] != path[1][::-1], label + " retraced loop")
+                stats["digons"] += 1
+                digons.extend(struct.pack("<I", cp))
+                for a, b, c, d in path:
+                    x, y = (a[0]-16*width)*scale, a[1]*scale+BASELINE
+                    digons.extend(struct.pack("<6d", x, y, (b[0]-a[0])*scale, (b[1]-a[1])*scale,
+                                             (c[0]-d[0])*scale, (c[1]-d[1])*scale))
+    if name == "base":
+        chars = (HERE / "additions.txt").read_text(encoding="utf-8").split()
+        fixture = ROOT / "tests/scenes/text-glyph-reference.json"
+        old = {ord(s) for s in json.loads(fixture.read_text(encoding="utf-8"))["glyphs"]}
+        require(codes == old | set(map(ord, "".join(chars))) and len(codes) == 812, "Base coverage")
+        require(stats["digons"] == 162 and stats["nodes"] == 11600, "Base topology")
     else:
         require(len(codes) == 43506 and all(ord(c) in codes for c in "中文日本語かなカナ한글\U0002000B"),
                 "CJK coverage")
-        require(stats["digons"] == 3 and stats["revisits"] == 59 and stats["nodes"] <= 2450000,
-                "CJK node budget")
+        require(stats["digons"] == 3 and stats["revisits"] == 59 and stats["nodes"] == 2441375,
+                "CJK topology")
+    if args.sources:
+        print("Certified against sources", dict(verified), "max bound", bound, flush=True)
     print(name, len(codes), dict(stats), flush=True)
-    if sources:
-        worst = max(bounds, key=bounds.get)
-        print(f"Source nodes {raw_stats['source']}, max bound {bounds[worst]:.10f} / 100 at U+{worst:04X}")
-    return codes
+    covered.update(codes)
 
 
 if __name__ == "__main__":
@@ -133,28 +125,16 @@ if __name__ == "__main__":
     parser.add_argument("--directory", type=Path, default=ROOT / "fonts")
     parser.add_argument("--sources", type=Path)
     parser.add_argument("--library", type=Path)
-    parser.add_argument("--wasm", type=Path, help="Also test Extrude with the candidate module")
+    parser.add_argument("--wasm", type=Path, help="Run generator tests with a candidate module")
     args = parser.parse_args()
     if bool(args.sources) != bool(args.library):
         parser.error("--sources and --library go together")
     regression()
-    fixture = ROOT / "tests/scenes/text-glyph-reference.json"
-    covered = {ord(s) for s in json.loads(fixture.read_text(encoding="utf-8"))["glyphs"]}
-    require(len(covered) == 591, "Unexpected reference")
-    glyphs_to_test = base(args.directory)
-    for cp, _, paths in glyphs_to_test:
-        for path in paths:
-            require(len(path) >= 2 and all(dist(v[0], path[i-1][0]) >= 1-1e-10
-                                          for i, v in enumerate(path)), f"U+{cp:04X} base spacing")
-    for pack in ("additions", "cjk"):
-        covered |= audit(pack, args.directory, covered, args.sources, args.library, glyphs_to_test)
-    loops = bytearray()
-    for cp, _, paths in glyphs_to_test:
-        for path in paths:
-            if len(path) == 2:
-                loops.extend(struct.pack("<I12d", cp, *(v for e in path for p in e[:3] for v in p)))
-    require(len(loops) == 165 * struct.calcsize("<I12d"), "Unexpected digon count")
+    covered, digons = set(), bytearray()
+    for name in ("base", "cjk"):
+        audit(name, args, covered, digons)
+    require(len(digons) == 165 * struct.calcsize("<I12d"), "Unexpected digon count")
     if args.wasm:
         subprocess.run(["node", str(HERE / "digons.mjs"), str(args.wasm.resolve())],
-                       input=loops, check=True)
+                       input=digons, check=True)
     print("PASS", len(covered), "unique codepoints")

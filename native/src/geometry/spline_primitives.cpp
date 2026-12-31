@@ -2,7 +2,9 @@
 
 #include "core/math.hpp"
 #include "geometry/frame_font_data.hpp"
+#include "geometry/spline_font_pack.hpp"
 #include "geometry/spline_sampling.hpp"
+#include "io/gzip_codec.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,9 +12,9 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace frame::spline_primitives {
@@ -361,77 +363,71 @@ struct FontContourVertex {
 struct FontGlyph {
     u32 codepoint = 0;
     f64 advance = 0.0;
-    std::vector<u32> contourIndices;
+    std::vector<std::vector<FontContourVertex>> contours;
 };
 
-struct EmbeddedFontCache {
-    std::vector<std::vector<FontContourVertex>> contours;
-    std::vector<u32>                            codepointOrder;
-    std::unordered_map<u32, FontGlyph>          glyphs;
+struct FontPage {
+    std::array<u16, 256> index{};
+    std::vector<FontGlyph> glyphs;
 
-    EmbeddedFontCache() {
+    bool load(const font_pack::Entry& entry) {
         namespace ef = frame::parametric::embedded_font;
-        auto readUint = [](const u8* bytes, size_t len, size_t& at) -> u32 {
-            u32 value = 0;
-            u32 shift = 0;
-            for (int k = 0; k < 5 && at < len; ++k) {
-                const u8 b = bytes[at++];
-                value |= static_cast<u32>(b & 0x7Fu) << shift;
-                if ((b & 0x80u) == 0u) break;
-                shift += 7u;
-            }
-            return value;
-        };
-        auto readNum = [&](const u8* bytes, size_t len, size_t& at) -> f64 {
-            const u32 idx = readUint(bytes, len, at);
-            return idx < ef::kNumberCount ? static_cast<f64>(ef::kNumbers[idx]) : 0.0;
-        };
-
-        contours.resize(ef::kContourCount);
-        size_t atC = 0;
-        const size_t cLen = sizeof(ef::kContours);
-        for (u32 i = 0; i < ef::kContourCount && atC < cLen; ++i) {
-            const u32 count = readUint(ef::kContours, cLen, atC);
-            auto& ctr = contours[i];
-            ctr.resize(count);
-            for (u32 j = 0; j < count && atC < cLen; ++j) {
-                const f64 px = readNum(ef::kContours, cLen, atC);
-                const f64 py = readNum(ef::kContours, cLen, atC);
-                const u32 fl = readUint(ef::kContours, cLen, atC);
-                ctr[j].point = {px, py, 0.0};
-                ctr[j].soft  = (fl & 1u) != 0u;
-                if (fl & 2u) {
-                    const f64 hax = readNum(ef::kContours, cLen, atC);
-                    const f64 hay = readNum(ef::kContours, cLen, atC);
-                    ctr[j].ha = {hax, hay, 0.0};
-                }
-                if (fl & 4u) {
-                    const f64 hbx = readNum(ef::kContours, cLen, atC);
-                    const f64 hby = readNum(ef::kContours, cLen, atC);
-                    ctr[j].hb = {hbx, hby, 0.0};
+        std::vector<u8> bytes;
+        font_pack::Page page;
+        if (!io::rawDeflateDecompress(entry.compressed, bytes, entry.size) ||
+            bytes.size() != entry.size || io::crc32(bytes) != entry.crc || !page.open(bytes)) return false;
+        font_pack::Glyph input;
+        for (u32 slot = 0; slot < 256; ++slot) {
+            const auto record = page.lookup(static_cast<u8>(slot));
+            if (record.empty()) continue;
+            if (!font_pack::decode(record, input)) return false;
+            const f64 scale = 100.0 / (font_pack::height[input.face] * 32);
+            auto& g = glyphs.emplace_back();
+            index[slot] = static_cast<u16>(glyphs.size());
+            g.codepoint = (entry.key << 8) | slot;
+            g.advance = input.advance * (32 * scale);
+            const f64 originX = -g.advance * 0.5;
+            const f64 originY = ef::kBaseline;
+            g.contours.reserve(input.ends.size());
+            size_t start = 0;
+            for (const u32 end : input.ends) {
+                auto& loop = g.contours.emplace_back();
+                loop.reserve(end - start);
+                for (; start < end; ++start) {
+                    const auto& e = input.edges[start];
+                    loop.push_back({{e.p.x * scale + originX, e.p.y * scale + originY, 0},
+                                    {e.ha.x * scale, e.ha.y * scale, 0}, {e.hb.x * scale, e.hb.y * scale, 0},
+                                    e.ha.x != 0 || e.ha.y != 0 || e.hb.x != 0 || e.hb.y != 0});
                 }
             }
         }
+        return true;
+    }
+};
 
-        glyphs.reserve(ef::kCharacterCount * 2u);
-        codepointOrder.reserve(ef::kCharacterCount);
-        size_t atCh = 0;
-        const size_t chLen = sizeof(ef::kCharacters);
-        for (u32 i = 0; i < ef::kCharacterCount && atCh < chLen; ++i) {
-            const u32 cp      = readUint(ef::kCharacters, chLen, atCh);
-            const f64 advance = readNum(ef::kCharacters, chLen, atCh);
-            const u32 pCount  = readUint(ef::kCharacters, chLen, atCh);
-            FontGlyph g{};
-            g.codepoint = cp;
-            g.advance   = advance;
-            g.contourIndices.reserve(pCount);
-            for (u32 k = 0; k < pCount && atCh < chLen; ++k) {
-                const u32 ci = readUint(ef::kCharacters, chLen, atCh);
-                if (ci < contours.size()) g.contourIndices.push_back(ci);
-            }
-            codepointOrder.push_back(cp);
-            glyphs.emplace(cp, std::move(g));
-        }
+// Publish one immutable page per Unicode block on first use. Ordinary
+// modeling sessions never inflate a font or build any Text contours.
+struct EmbeddedFontCache {
+    static constexpr u32 count = frame::parametric::embedded_font::kPageCount;
+    const font_pack::Pack pack{frame::parametric::embedded_font::kData};
+    const bool valid = pack.valid() && pack.pages() == count;
+    mutable std::array<std::once_flag, count> ready{};
+    mutable std::array<FontPage, count> pages{};
+
+    const FontPage& page(u32 i) const {
+        std::call_once(ready[i], [this, i] {
+            FontPage decoded;
+            if (valid && decoded.load(pack.entry(i))) pages[i] = std::move(decoded);
+        });
+        return pages[i];
+    }
+    const FontGlyph* find(u32 cp) const {
+        if (!valid) return nullptr;
+        const u32 i = pack.find(cp);
+        if (i == count) return nullptr;
+        const auto& p = page(i);
+        const u32 slot = p.index[cp & 255];
+        return slot ? &p.glyphs[slot - 1] : nullptr;
     }
 };
 
@@ -481,7 +477,7 @@ EmbeddedFontInfo embeddedFontInfo() {
     return EmbeddedFontInfo{
         ef::kCharacterCount,
         ef::kContourCount,
-        ef::kNumberCount,
+        0u,
         ef::kLineHeight,
         ef::kBaseline,
     };
@@ -490,7 +486,7 @@ EmbeddedFontInfo embeddedFontInfo() {
 std::vector<u8> serializeEmbeddedFontControlBytes() {
     const auto& font = embeddedFont();
     std::vector<u8> out;
-    out.reserve(400000u);
+    out.reserve(866368u);
     auto appendLeU32 = [&](u32 v) {
         u8 b[4];
         std::memcpy(b, &v, 4);
@@ -501,27 +497,11 @@ std::vector<u8> serializeEmbeddedFontControlBytes() {
         std::memcpy(b, &v, 8);
         out.insert(out.end(), b, b + 8);
     };
-    // Exact canonical JS object iteration order: integer-indexed properties (none) then insertion order (codepointOrder)
-    // Wait: JS Object.entries(splines) orders array-index keys ("0".."9") numerically first, then remaining in insertion order!
-    std::vector<u32> orderedCps;
-    orderedCps.reserve(font.codepointOrder.size());
-    std::vector<u32> digitCps;
-    std::vector<u32> otherCps;
-    for (u32 cp : font.codepointOrder) {
-        if (cp >= static_cast<u32>('0') && cp <= static_cast<u32>('9')) digitCps.push_back(cp);
-        else otherCps.push_back(cp);
-    }
-    std::sort(digitCps.begin(), digitCps.end());
-    orderedCps.insert(orderedCps.end(), digitCps.begin(), digitCps.end());
-    orderedCps.insert(orderedCps.end(), otherCps.begin(), otherCps.end());
-
-    for (u32 cp : orderedCps) {
-        const auto& g = font.glyphs.at(cp);
-        appendLeU32(cp);
+    for (u32 i = 0; i < font.count; ++i) for (const auto& g : font.page(i).glyphs) {
+        appendLeU32(g.codepoint);
         appendLeF64(g.advance);
-        appendLeU32(static_cast<u32>(g.contourIndices.size()));
-        for (u32 ci : g.contourIndices) {
-            const auto& ctr = font.contours[ci];
+        appendLeU32(static_cast<u32>(g.contours.size()));
+        for (const auto& ctr : g.contours) {
             appendLeU32(static_cast<u32>(ctr.size()));
             for (const auto& edge : ctr) {
                 appendLeF64(edge.point.x);
@@ -869,13 +849,12 @@ bool buildProfilePrimitive(ProfileKind kind,
     }
 
     case ProfileKind::Text: {
-        // Exact unified Droid Sans cubic Bezier spline layout (matches index.html cachedText 1:1).
+        // Shared cubic spline layout for the embedded Text repertoire.
         namespace ef = frame::parametric::embedded_font;
         const auto& font = embeddedFont();
         auto findGlyph = [&](u32 cp) -> const FontGlyph* {
-            if (auto it = font.glyphs.find(cp); it != font.glyphs.end()) return &it->second;
-            if (auto it = font.glyphs.find(static_cast<u32>('?')); it != font.glyphs.end()) return &it->second;
-            return nullptr;
+            const auto* glyph = font.find(cp);
+            return glyph ? glyph : font.find(static_cast<u32>('?'));
         };
 
         // Split UTF-8 text on '\n' exactly like JS String.split('\n')
@@ -908,8 +887,7 @@ bool buildProfilePrimitive(ProfileKind kind,
                 if (!g) continue;
                 const f64 advance = g->advance;
                 const f64 dx = x + advance * 0.5;
-                for (u32 ci : g->contourIndices) {
-                    const auto& ctr = font.contours[ci];
+                for (const auto& ctr : g->contours) {
                     if (ctr.empty()) continue;
                     if (ctr.size() > kCageSpanCapacity - cb.out.cage.vertices.size()) return tooLarge();
                     const u32 seq = cb.addSeq(true, ctr.size());

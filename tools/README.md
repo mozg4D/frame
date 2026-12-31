@@ -186,7 +186,7 @@ Material/camera updates:
 
 ## Embedded Text spline conversion
 
-The 591-character Droid Sans cubic Bezier font is embedded once in `native/src/geometry/frame_font_data.hpp` and served to both Native DX12 and Web PWA through `frame-core.wasm` (`frame_wasm_spline_primitive` kind=7 and `frame_wasm_spline_font_control_bytes`). `node tests/spline-surfaces-cpu.mjs --only=textPresets` checks every curve and the canonical Float64 control-byte SHA-256 against the immutable original reference (`tests/scenes/text-glyph-reference.json`) and a completed large-Text latency budget.
+The shared C++ Text decoder uses the [embedded 812-character FGP2 pack](../fonts/README.md) in the desktop and WASM builds. `node tests/spline-surfaces-cpu.mjs --only=textPresets` checks each outline against `tests/scenes/text-packed-reference.json`, the Float64 control bytes against the native digest, the baseline and the large-Text latency budget. The original 591-character reference remains available for source comparisons.
 
 `mesh.create` stores explicit Float32 coordinates and triangle indices without a distance weld. It intentionally preserves raw winding/duplicate geometry so diagnostics and preparation operate on the requested input. Distinct representable nearby vertices remain distinct.
 

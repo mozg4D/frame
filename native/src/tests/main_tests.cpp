@@ -26054,7 +26054,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
         // 7. Phase 1 single-codebase: unified Text spline primitive, DIN/ISO JSON catalogue, Car paint presets & single-node StockAsset
         {
             const auto fontInfo = spline_primitives::embeddedFontInfo();
-            CHECK(fontInfo.characterCount == 591u && fontInfo.lineHeight > 0.0, "Embedded spline font exposes 591 glyphs");
+            CHECK(fontInfo.characterCount == 812u && fontInfo.contourCount == 1644u && fontInfo.lineHeight > 0.0, "Embedded spline font exposes 812 glyphs");
             const std::vector<u8> ctrlBytes = spline_primitives::serializeEmbeddedFontControlBytes();
             CHECK(ctrlBytes.size() > 100000u,
                   "serializeEmbeddedFontControlBytes serializes all embedded glyph control points");
@@ -26066,6 +26066,18 @@ static void testSharedPwaCore(JobSystem& jobs) {
             CHECK(spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Text, tp, txtCage) &&
                   txtCage.vertices.size() > 100u && txtCage.sequences.size() > 10u,
                   "Unified spline_primitives::buildProfilePrimitive(Text) builds multiline Cyrillic+Latin cage");
+            tp.text = ".";
+            CHECK(spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Text, tp, txtCage) &&
+                  txtCage.vertices.size() == 2u && txtCage.segments.size() == 2u &&
+                  txtCage.sequences.size() == 1u && txtCage.sequences[0].closed,
+                  "Text dot preserves its two cubic arcs without a seam knot");
+            if (txtCage.segments.size() == 2u) {
+                const auto& a = txtCage.segments[0];
+                const auto& b = txtCage.segments[1];
+                CHECK(a.a == b.b && a.b == b.a && dot(a.ha, b.hb) < 0 && dot(a.hb, b.ha) < 0 &&
+                      length(cross(a.ha, b.hb)) < 1e-10 && length(cross(a.hb, b.ha)) < 1e-10,
+                      "Both dot joins share a tangent direction including at closure");
+            }
 
             const auto presets = parametric::carPaintPresets();
             CHECK(presets.size() == 10u && std::string_view(presets[0].name) == "red" && std::string_view(presets[2].name) == "blue",

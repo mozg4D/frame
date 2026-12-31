@@ -1,52 +1,67 @@
 # Frame Text spline data
 
-These are offline inputs for the shared Text geometry. The current editor still
-uses its embedded 591 glyphs. Neither pack is fetched at startup. Loading a CJK
-page on a missing code point and updating the editor are separate integration work.
+The two packs contain precomputed contours for the shared C++ Text geometry.
+The base lives in the shared C++ module with lazy per-page decoding. The CJK
+directory can be searched by Unicode code point without loading any outlines.
+The optional CJK pack has no editor download path yet.
 
-| Data | Code points | Knots | Bytes | Pages | Largest inflated page |
+| File | Code points | Knots | Bytes | Pages | Largest inflated page |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [additions.fgp](additions.fgp) | 221 | 3,870 | 15,058 | 7 | 20,261 |
-| [cjk.fgp](cjk.fgp) | 43,506 | 2,441,375 | 8,166,719 | 374 | 112,280 |
+| [base.fgp](base.fgp) | 812 | 11,600 | 35,753 | 16 | 15,338 |
+| [cjk.fgp](cjk.fgp) | 43,506 | 2,441,375 | 6,364,171 | 374 | 96,449 |
 
-[base.py](../tools/fonts/base.py) combines the existing Frame Droid Sans
-controls and [221 extra letters](../tools/fonts/additions.txt) into a candidate
-header compatible with the shared C++ reader. Its 812 glyphs have 11,600 knots
-and 147,067 bytes of uncompressed tables. The CJK pack stays separate. It uses
-one horizontal form per code point from the Simplified Chinese face, including
-kana, Hangul and some supplementary ideographs. Five spacing or filler characters
-have an advance and no contours. This data has no shaping or language selection.
+The base includes 591 existing Frame Droid Sans glyphs and [221 extra
+letters](../tools/fonts/additions.txt). The CJK pack uses one horizontal
+form per code point from the Simplified Chinese face, including kana,
+Hangul and some supplementary ideographs. Five spacing or filler characters
+have an advance and no contours. No contextual shaping or regional selection
+is performed.
 
 ## Geometry
 
 Distances use the nominal Text height (100 units). The minimum chord between
-consecutive knots is 1 unit, including the closing chord. This rule applies
-within one contour. Nearby strokes, holes, control handles and nonconsecutive
-contacts are independent. Two distinct arcs may close a contour with two knots.
+consecutive knots is 1 unit including the closing chord. Nearby strokes,
+holes, control handles and nonconsecutive contacts are independent. Two
+distinct arcs can close a contour with two knots. Exteriors and holes retain
+their winding.
 
-The maximum deviation is 0.5 units. First recover exact lines and cubic joins,
-including across the seam. A short span can collapse only when its whole control
-hull fits the displacement budget. Where needed, adjust the knots and translate
-their handles. Spend only the remaining budget on fitting smooth cubic runs.
-The verifier subdivides corresponding source and decoded curves and bounds
-their difference using the control hull after quantization. It checks winding,
-closure, spacing and retraced two-edge loops.
+All processing shares a maximum deviation of 0.5 units. Recover exact lines
+and cubic joins across the seam, then collapse a short span only when its
+control hull fits the displacement budget. Translate the handles when moving
+a knot. The fitter spends only the remaining budget on simplifying runs.
+For the original 591 glyphs, undo 148 midpoint splits from the original
+Float64 controls and merge six short straight seams (at most 0.25 units).
+Every surviving original knot stays on its source coordinates. Quantizing
+from the left edge of the advance and the baseline keeps flat feet aligned
+across glyphs of different widths.
 
-For the existing 591 glyphs, reconstruct 148 midpoint splits from the original
-Float64 controls and merge six short straight seams (maximum movement 0.25 units).
-The original controls are pinned by SHA-256. Changing these contours can change
-editable vertex counts. Review the existing Text fixtures before integration.
+Decide tangent continuity from the source runs before fitting. A smooth
+curve joint uses one direction for both handles and two independent lengths.
+At a smooth line/curve transition the line supplies the exact direction.
+Deliberate corners retain independent headings. The encoder can align a
+turn of up to two degrees at a curved join when the decoded geometry passes
+the same error and separation tests. It leaves line/line corners alone.
+The verifier constructs corresponding subcurves of the source and the actual
+decoded outline, then bounds their difference using the Bézier control hull.
+The surface generators keep their existing crease thresholds.
 
 ## Reproduce
 
-Run from the repository root with Python 3.11+ and Node. The default check
-reads the current 591-glyph reference from the repository WASM. The second
-command writes a staging header.
+Run from the repository root with Python 3.11+. The default check uses the
+standard library and the packed assets. The second command writes a staging
+header containing the base pack only.
 
 ```powershell
 python -B tools/fonts/check.py
 python -B tools/fonts/base.py work/fonts/include/geometry/frame_font_data.hpp
 ```
+
+`python -B tools/fonts/reference.py` regenerates the independent Text test
+fixture from the repository's `fonts/base.fgp` with the Python reader.
+
+Rebuilding or rechecking from source also requires Git, Node and the original
+591-glyph module from commit `944eb7b7` in local Git history. Its canonical
+Float64 control stream is pinned by SHA-256.
 
 To rebuild, put [NotoSans-Regular.ttf](https://raw.githubusercontent.com/notofonts/noto-fonts/ffebf8c1ee449e544955a7e813c54f9b73848eac/hinted/ttf/NotoSans/NotoSans-Regular.ttf)
 and [NotoSansCJKsc-Regular.otf](https://raw.githubusercontent.com/notofonts/noto-cjk/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf)
@@ -67,39 +82,49 @@ python -B tools/fonts/check.py --directory work/fonts/packed --sources work/font
 python -B tools/fonts/base.py work/fonts/include/geometry/frame_font_data.hpp --directory work/fonts/packed
 ```
 
-Use `check.py --wasm <candidate.wasm>` to exercise all 165 isolated two-arc
-loops with positive and negative Extrude offsets, directly and via editable
-cages. The candidate must determine the plane from the Bézier handles when
-the knots alone are collinear. The original editor can extrude a whole
-multi-contour glyph yet fail on a single isolated dot.
+Use `python -B tools/fonts/check.py --wasm <candidate.wasm>` with a module
+embedding the new base. The check exercises 165 isolated two-arc loops in
+both Extrude directions, directly and via editable cages, as well as a hole
+and three adjacent two-arc cells. It runs all 797 nonempty base profiles
+through Spline Patch, Sweep, Lathe and Extrude in CAD and Organic modes.
+These checks cover WASM topology, not GPU shading. The candidate needs to
+infer a plane from the Bézier controls if the anchors alone are collinear.
 
-## FGP1 layout
+## FGP2 format
 
-All fixed-width integers are little-endian unsigned 32-bit values. The header
-contains four ASCII bytes `FGP1`, the cap height in pack units, the code point
-count and the page count. Each sorted directory entry contains five integers
-giving `codepoint >> 8`, the absolute byte offset, compressed size, inflated
-size and CRC32 of the inflated page.
+The [C++23 decoder](../native/src/geometry/spline_font_pack.hpp) borrows
+a byte span. Validate a directory before searching it. A page borrows its
+inflated data until the selected glyphs are decoded. No CJK bytes belong
+in the startup bundle.
 
-Each page is an independent raw DEFLATE stream. Its first 256 integers are
-offsets from the inflated page start, indexed by `codepoint & 255`. Zero means
-absent. Records follow in slot order. See [read_pack.py](../tools/fonts/read_pack.py).
+All fixed-width fields are unsigned little-endian 32-bit integers. The header
+contains four ASCII bytes `FGP2`, zero, the code point count and the page count.
+Each sorted directory row contains five integers giving `codepoint >> 8`, the
+absolute byte offset, compressed byte count, inflated byte count and CRC32 of
+the inflated page. Each stream is raw DEFLATE. On inflation, 256 unsigned
+LEB128 record lengths precede the concatenated records in low-byte order.
+Zero length means absent.
 
-A record starts with unsigned LEB128 values `advance * 4 + grid` and contour
-count. Grid codes 0, 1 and 2 use steps of 1, 1/2 and 1/32 pack unit. Advance
-always uses whole pack units. Each contour starts with an unsigned LEB128
-span count and absolute first x and y. All coordinates and deltas use ZigZag
-LEB128 on the selected grid unless indicated below.
+A glyph starts with unsigned LEB128 values `4 * advance + face` and loop count.
+Face 0 uses 2,000 units per nominal height, face 1 uses 4,284 and face 2
+uses 733. For all three faces subtract half the advance from x and add
+the Frame baseline after scaling y.
 
-| Tag byte | Payload |
-| ---: | --- |
-| 0 | Final straight span back to the first knot |
-| 1 | Line endpoint delta x, y |
-| 2 | Horizontal line delta x |
-| 3 | Vertical line delta y |
-| 4 | Successive x, y deltas to control 1, control 2 and endpoint |
-| 5 | Endpoint delta x, y followed by control offsets from start and end respectively, both in 1/32 pack units |
+A loop starts with `16 * knotCount + 4 * precision + grid` as unsigned LEB128,
+one tag byte per knot, all anchor coordinates, then all handle records.
+Coordinates use signed ZigZag LEB128 deltas on the selected grid. The first
+anchor is absolute. Closure always reuses it.
 
-The last span reuses the first vertex. After converting to pack units, multiply
-by `100 / capHeight`, subtract half the scaled advance from x and add the
-existing Frame baseline to y.
+| Tag bits | Meaning |
+| --- | --- |
+| 0, 1 | Incoming and outgoing handle present |
+| 2 | Use the shared direction or the adjoining straight chord |
+| 3, 4 | Read a delta x or y, respectively |
+| 5, 6 | Reuse the first anchor's x or y, respectively |
+
+A knot stores present lengths as unsigned LEB128, incoming first, then the
+required headings in that order. Headings are fractions of one turn in
+8, 10, 14 or 24 bits, little-endian in whole bytes. Incoming handles use
+the negative of the forward direction. See `stepFor` and `lengthUnit` for the
+exact position and length grids. [read_pack.py](../tools/fonts/read_pack.py)
+is an independent reference reader.
