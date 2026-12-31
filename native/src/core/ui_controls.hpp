@@ -41,6 +41,15 @@ inline ButtonAppearance buttonAppearance(bool selected,bool hover) {
     return {hover?palette::kBgHover:0,0,0};
 }
 
+inline ButtonAppearance choiceAppearance(bool selected,bool hover) {
+    if (selected) return buttonAppearance(true,hover);
+    return {hover ? 0xff333333u : 0xff1a1a1au,0,0};
+}
+
+inline u32 animatedInk(u32 color,bool tracked,bool keyed) {
+    return keyed?palette::kAnimKeyed:tracked?palette::kAnimTrack:color;
+}
+
 inline constexpr f32 kPanelWidth=256.f, kToolSize=32.f, kObjectRowHeight=17.f;
 
 } // namespace frame::ui

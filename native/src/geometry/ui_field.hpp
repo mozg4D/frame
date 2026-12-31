@@ -3,6 +3,8 @@
 
 namespace frame::ui {
 
+enum class FieldMotion : u32 { Pointer, Up, Down, Home, End, PageUp, PageDown };
+
 // The platform editor retains composition, clipboard and undo. Coordinates,
 // wrapping, clipping, selection, scrolling and the caret all use glyph metrics.
 // Offsets are UTF-8 bytes on desktop, UTF-16 code units on the web.
@@ -15,6 +17,9 @@ struct FieldState {
     size_t hit = 0;
     Vec2f cursor{};
     f32 extentY = 0;
+    FieldMotion motion = FieldMotion::Pointer;
+    f32 goalX = -1;
+    bool alignEnd = false;
 };
 
 template<class Sink>
@@ -59,12 +64,31 @@ void drawField(GlyphAtlas& atlas, Sink&& emit, FieldState& f, Vec4f r, Vec4f cli
     }
     f.scrollX=f.multiline?0.f:std::clamp(f.scrollX,0.f,std::max(0.f,x-width+1));
     f.scrollY=std::round(std::clamp(f.scrollY,0.f,std::max(0.f,f.extentY-height)));
-    const auto ox=r.x-f.scrollX, oy=r.y-f.scrollY+std::floor(f.multiline?0.f:(height-line)/2);
+    const auto inset=f.alignEnd&&!f.multiline?std::max(0.f,width-x-1):0.f;
+    const auto ox=r.x+inset-f.scrollX, oy=r.y-f.scrollY+std::floor(f.multiline?0.f:(height-line)/2);
     auto bar=[&](Vec4f rect,u32 fill){
         GpuUiQuad q{};q.rectPx=rect;q.clipRectPx=clip;q.colorRgba8=fill;emit(q);
     };
     const auto [start,end]=std::minmax(f.anchor,f.caret);
-    const size_t pick=size_t(std::clamp(std::floor((f.pointer.y-oy)/line),0.f,f32(lines.size()-1)));
+    f32 pickRow=std::floor((f.pointer.y-oy)/line),pickX=f.pointer.x;
+    if (f.motion!=FieldMotion::Pointer) {
+        pickRow=f.cursor.y/line;
+        const f32 page=std::max(1.f,std::floor(height/line));
+        if (f.goalX<0) f.goalX=f.cursor.x;
+        pickX=ox+f.goalX;
+        switch (f.motion) {
+            case FieldMotion::Up: --pickRow; break;
+            case FieldMotion::Down: ++pickRow; break;
+            case FieldMotion::PageUp: pickRow-=page; break;
+            case FieldMotion::PageDown: pickRow+=page; break;
+            case FieldMotion::Home: pickX=ox-1; f.goalX=-1; break;
+            case FieldMotion::End: pickX=ox+lines[size_t(pickRow)].width; f.goalX=-1; break;
+            default: break;
+        }
+        if (pickRow<0) pickX=ox-1;
+        if (pickRow>=f32(lines.size())) pickX=ox+lines.back().width;
+    }
+    const size_t pick=size_t(std::clamp(pickRow,0.f,f32(lines.size()-1)));
     for (size_t k=0;k<lines.size();k++) {
         const auto& l=lines[k];
         const f32 y=oy+line*f32(k);
@@ -79,7 +103,7 @@ void drawField(GlyphAtlas& atlas, Sink&& emit, FieldState& f, Vec4f r, Vec4f cli
             if (at<start) left+=dx;
             if (at<end) right+=dx;
             at+=step(cp,i-a);
-            if (k==pick && pen+dx*.5f<=f.pointer.x) f.hit=at;
+            if (k==pick && pen+dx*.5f<=pickX) f.hit=at;
             pen+=dx;
         }
         if (end>l.limit && start<=l.limit && k+1<lines.size() && lines[k+1].offset>l.limit) right+=pad;

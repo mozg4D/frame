@@ -198,6 +198,7 @@ void EditorUi::openMenu(f32 xPx, f32 yPx, std::string owner, std::vector<PopupMe
     }
     menuOpen_               = true;
     menuPosPx_              = {xPx, yPx};
+    menuScrollDip_          = 0;
     menuOwner_              = std::move(owner);
     menuFocusIdx_           = -1;
     hoverMenuLeaveStartSec_ = -1.0;

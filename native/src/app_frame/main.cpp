@@ -6431,6 +6431,7 @@ int main(int argc, char** argv) {
         notifySceneControlLifecycleEvents();
 
         const auto& in = mainWin.input();
+        if (in.displayChanged || in.focusGained) uiRenderer.refreshTextSettings();
         const f64 nowActivitySec = Clock::nowSeconds();
         const bool userInteracting =
             in.leftDown || in.middleDown || in.rightDown ||

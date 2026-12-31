@@ -9,15 +9,27 @@ namespace frame::ui {
 namespace {
 struct UiPushConstants {
     u32 quadsSrv;
-    u32 atlasSrv;
+    u32 stripes;
     f32 invWidth;
     f32 invHeight;
     u32 baseQuadIdx;
 };
 } // namespace
 
+void UiRenderer::refreshTextSettings() {
+    BOOL enabled=FALSE;
+    UINT type=0,order=0;
+    systemStripes_=0;
+    if (!SystemParametersInfoW(SPI_GETFONTSMOOTHING,0,&enabled,0) || !enabled ||
+        !SystemParametersInfoW(SPI_GETFONTSMOOTHINGTYPE,0,&type,0) || type!=FE_FONTSMOOTHINGCLEARTYPE ||
+        !SystemParametersInfoW(SPI_GETFONTSMOOTHINGORIENTATION,0,&order,0)) return;
+    if (order==FE_FONTSMOOTHINGORIENTATIONRGB) systemStripes_=1;
+    if (order==FE_FONTSMOOTHINGORIENTATIONBGR) systemStripes_=2;
+}
+
 bool UiRenderer::init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir) {
     ctx_ = &ctx;
+    refreshTextSettings();
     if (!textAtlas_.init(ctx)) return false;
     if (!iconAtlas_.init(ctx)) return false;
 
@@ -30,8 +42,8 @@ bool UiRenderer::init(gpu::Dx12Context& ctx, const std::filesystem::path& shader
     desc.PS = {psBytes.data(), psBytes.size()};
 
     desc.BlendState.RenderTarget[0].BlendEnable           = TRUE;
-    desc.BlendState.RenderTarget[0].SrcBlend              = D3D12_BLEND_SRC_ALPHA;
-    desc.BlendState.RenderTarget[0].DestBlend             = D3D12_BLEND_INV_SRC_ALPHA;
+    desc.BlendState.RenderTarget[0].SrcBlend              = D3D12_BLEND_ONE;
+    desc.BlendState.RenderTarget[0].DestBlend             = D3D12_BLEND_INV_SRC1_COLOR;
     desc.BlendState.RenderTarget[0].BlendOp               = D3D12_BLEND_OP_ADD;
     desc.BlendState.RenderTarget[0].SrcBlendAlpha         = D3D12_BLEND_ONE;
     desc.BlendState.RenderTarget[0].DestBlendAlpha        = D3D12_BLEND_INV_SRC_ALPHA;
@@ -75,6 +87,7 @@ void UiRenderer::shutdown() {
 }
 
 void UiRenderer::beginFrame(u32 viewportWidth, u32 viewportHeight, f32 uiScale) {
+    stripes_=uiScale<1.75f?systemStripes_:0u;
     viewportW_ = std::max(viewportWidth, 1u);
     viewportH_ = std::max(viewportHeight, 1u);
     iconAtlas_.ensureScale(uiScale);
@@ -84,6 +97,7 @@ void UiRenderer::beginFrame(u32 viewportWidth, u32 viewportHeight, f32 uiScale) 
 }
 
 void UiRenderer::beginSubPass(u32 viewportWidth, u32 viewportHeight, f32 uiScale) {
+    stripes_=uiScale<1.75f?systemStripes_:0u;
     viewportW_ = std::max(viewportWidth, 1u);
     viewportH_ = std::max(viewportHeight, 1u);
     if (quads_.empty()) {
@@ -275,7 +289,7 @@ void UiRenderer::render(ID3D12GraphicsCommandList7* cmd,
 
         UiPushConstants push{
             quadBuffers_[frameIdx].srvIndex,
-            textAtlas_.atlasSrvIndex(),
+            stripes_,
             1.0f / static_cast<f32>(viewportW_),
             1.0f / static_cast<f32>(viewportH_),
             passStart_

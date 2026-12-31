@@ -48,7 +48,7 @@ private:
 
     gpu::Dx12Context* ctx_ = nullptr;
     gpu::GpuTexture   gpuAtlas_;
-    std::vector<u8>   cpuAtlas_; // kAtlasSize * kAtlasSize * 4 RGBA8
+    std::vector<u8>   cpuAtlas_; // Color and LCD coverage, populated rows only
     std::array<IconAtlasEntry, static_cast<size_t>(IconId::Count)> entries_{};
 
     f32  currentScale_      = 0.0f;

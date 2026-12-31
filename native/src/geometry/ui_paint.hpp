@@ -34,11 +34,12 @@ struct GlyphInfo {
     f32 widthPx = 0, heightPx = 0, advanceX = 0;
 };
 
-// The same R8 coverage and physical pixel positions feed DX12 and WebGPU.
+// RGB holds filtered coverage for horizontal subpixels. A is independent
+// full-pixel coverage for dense displays and single-source compositors.
 // Only a dirty rectangle of a page is ever copied after its first upload.
 class GlyphAtlas {
 public:
-    static constexpr u32 kAtlasSize = 1024;
+    static constexpr u32 kAtlasSize = 512, kChannels = 4;
     struct Page {
         std::vector<u8> pixels;
         u32 x0 = kAtlasSize, y0 = kAtlasSize, x1 = 0, y1 = 0;

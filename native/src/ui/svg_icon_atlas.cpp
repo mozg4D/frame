@@ -1,4 +1,5 @@
 #include "ui/svg_icon_atlas.hpp"
+#include "geometry/ui_lcd.hpp"
 
 #include <d2d1_3.h>
 #include <objbase.h>
@@ -30,36 +31,6 @@ bool createMemoryStreamFromUtf8(const char* utf8, gpu::ComPtr<IStream>& outStrea
         return false;
     }
     return true;
-}
-
-void convertPbgraToStraightRgba(const u8* srcPbgra, u32 srcStride, u8* dstRgba, u32 width, u32 height) {
-    for (u32 y = 0; y < height; ++y) {
-        const u8* s = srcPbgra + static_cast<size_t>(y) * srcStride;
-        u8*       d = dstRgba  + static_cast<size_t>(y) * width * 4u;
-        for (u32 x = 0; x < width; ++x) {
-            const u8 b = s[x * 4 + 0];
-            const u8 g = s[x * 4 + 1];
-            const u8 r = s[x * 4 + 2];
-            const u8 a = s[x * 4 + 3];
-            if (a == 0) {
-                d[x * 4 + 0] = 0;
-                d[x * 4 + 1] = 0;
-                d[x * 4 + 2] = 0;
-                d[x * 4 + 3] = 0;
-            } else if (a == 255) {
-                d[x * 4 + 0] = r;
-                d[x * 4 + 1] = g;
-                d[x * 4 + 2] = b;
-                d[x * 4 + 3] = 255;
-            } else {
-                const u32 invA = (255u * 256u + a / 2u) / a;
-                d[x * 4 + 0] = static_cast<u8>(std::min<u32>(255u, (static_cast<u32>(r) * invA) >> 8u));
-                d[x * 4 + 1] = static_cast<u8>(std::min<u32>(255u, (static_cast<u32>(g) * invA) >> 8u));
-                d[x * 4 + 2] = static_cast<u8>(std::min<u32>(255u, (static_cast<u32>(b) * invA) >> 8u));
-                d[x * 4 + 3] = a;
-            }
-        }
-    }
 }
 
 D2D1_COLOR_F rgbHex(u32 hex) {
@@ -157,9 +128,8 @@ bool SvgIconAtlas::init(gpu::Dx12Context& ctx) {
     ctx_ = &ctx;
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
-    cpuAtlas_.assign(static_cast<size_t>(kAtlasSize) * kAtlasSize * 4u, 0u);
     gpuAtlas_ = ctx.createTexture2D(
-        kAtlasSize, kAtlasSize, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, 1, nullptr, L"UiSvgIconAtlas");
+        kAtlasSize*2, kAtlasSize, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, 1, nullptr, L"UiSvgIconAtlas");
 
     gpuAtlas_.srvIndex = ctx.bindlessHeap().allocate();
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -208,7 +178,7 @@ bool SvgIconAtlas::rebuildAtScale(f32 scale) {
     }
 
     gpu::ComPtr<IWICBitmap> wicBmp;
-    if (FAILED(wicFactory->CreateBitmap(kAtlasSize, kAtlasSize, GUID_WICPixelFormat32bppPBGRA,
+    if (FAILED(wicFactory->CreateBitmap(3*kAtlasSize, kAtlasSize, GUID_WICPixelFormat32bppPBGRA,
                                         WICBitmapCacheOnLoad, &wicBmp))) {
         return false;
     }
@@ -263,14 +233,14 @@ bool SvgIconAtlas::rebuildAtScale(f32 scale) {
         }
 
         const D2D1_RECT_F clipR = D2D1::RectF(
-            static_cast<f32>(shelfX),
+            static_cast<f32>(3*shelfX),
             static_cast<f32>(shelfY),
-            static_cast<f32>(shelfX + pw),
+            static_cast<f32>(3*(shelfX + pw)),
             static_cast<f32>(shelfY + ph));
         dc5->PushAxisAlignedClip(clipR, D2D1_ANTIALIAS_MODE_ALIASED);
         dc5->SetTransform(
-            D2D1::Matrix3x2F::Scale(scale, scale) *
-            D2D1::Matrix3x2F::Translation(static_cast<f32>(shelfX), static_cast<f32>(shelfY)));
+            D2D1::Matrix3x2F::Scale(3*scale, scale) *
+            D2D1::Matrix3x2F::Translation(static_cast<f32>(3*shelfX), static_cast<f32>(shelfY)));
         drawIconToDc(dc5.Get(), static_cast<IconId>(i), svgDoc.Get());
         dc5->SetTransform(D2D1::Matrix3x2F::Identity());
         dc5->PopAxisAlignedClip();
@@ -295,7 +265,8 @@ bool SvgIconAtlas::rebuildAtScale(f32 scale) {
         return false;
     }
 
-    WICRect lockRect{0, 0, static_cast<INT>(kAtlasSize), static_cast<INT>(kAtlasSize)};
+    const u32 usedRows=std::min(kAtlasSize,shelfY+shelfH+1);
+    WICRect lockRect{0, 0, static_cast<INT>(3*kAtlasSize), static_cast<INT>(usedRows)};
     gpu::ComPtr<IWICBitmapLock> lock;
     if (FAILED(wicBmp->Lock(&lockRect, WICBitmapLockRead, &lock))) {
         return false;
@@ -308,10 +279,9 @@ bool SvgIconAtlas::rebuildAtScale(f32 scale) {
         return false;
     }
 
-    if (cpuAtlas_.size() != static_cast<size_t>(kAtlasSize) * kAtlasSize * 4u) {
-        cpuAtlas_.assign(static_cast<size_t>(kAtlasSize) * kAtlasSize * 4u, 0u);
-    }
-    convertPbgraToStraightRgba(ptr, stride, cpuAtlas_.data(), kAtlasSize, kAtlasSize);
+    if (stride<kAtlasSize*12 || bufSz<size_t(usedRows-1)*stride+kAtlasSize*12) return false;
+    cpuAtlas_.resize(size_t(usedRows)*kAtlasSize*8);
+    packIconRows<true>(ptr,stride,cpuAtlas_.data(),usedRows);
     return count > 0;
 }
 
@@ -319,13 +289,14 @@ void SvgIconAtlas::syncToGpu(ID3D12GraphicsCommandList7* cmd, u32 frameIdx) {
     if (!dirty_ || !ctx_) return;
     dirty_ = false;
 
-    const u32 srcRowBytes = kAtlasSize * 4u;
+    const u32 srcRowBytes = kAtlasSize * 8u;
+    const u32 rows = u32(cpuAtlas_.size()/srcRowBytes);
     const u32 rowPitch    = alignUpU32(srcRowBytes, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
-    const u64 totalBytes  = static_cast<u64>(rowPitch) * kAtlasSize;
+    const u64 totalBytes  = static_cast<u64>(rowPitch) * rows;
 
     auto alloc = ctx_->allocFrameUpload(frameIdx, totalBytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
     auto* dst = static_cast<u8*>(alloc.cpu);
-    for (u32 y = 0; y < kAtlasSize; ++y) {
+    for (u32 y = 0; y < rows; ++y) {
         std::memcpy(dst + static_cast<size_t>(y) * rowPitch,
                     cpuAtlas_.data() + static_cast<size_t>(y) * srcRowBytes,
                     srcRowBytes);
@@ -346,8 +317,8 @@ void SvgIconAtlas::syncToGpu(ID3D12GraphicsCommandList7* cmd, u32 frameIdx) {
     src.Type                               = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     src.PlacedFootprint.Offset             = alloc.offset;
     src.PlacedFootprint.Footprint.Format   = DXGI_FORMAT_R8G8B8A8_UNORM;
-    src.PlacedFootprint.Footprint.Width    = kAtlasSize;
-    src.PlacedFootprint.Footprint.Height   = kAtlasSize;
+    src.PlacedFootprint.Footprint.Width    = 2*kAtlasSize;
+    src.PlacedFootprint.Footprint.Height   = rows;
     src.PlacedFootprint.Footprint.Depth    = 1;
     src.PlacedFootprint.Footprint.RowPitch = rowPitch;
 

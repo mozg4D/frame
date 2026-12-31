@@ -3,7 +3,7 @@
 // Batched Native GPU UI + 3D Gizmo Vector Shader
 // Single instanced DrawCall supporting:
 //   kind 0: Analytic SDF Rounded Rect + Border
-//   kind 1: DirectWrite ClearType R8 Glyph Atlas
+//   kind 1: Frame RGB and grayscale glyph coverage
 //   kind 2: Analytic AA Capsule / Line Segment (uvRect = p0.xy, p1.xy; borderWidthPx = thickness)
 //   kind 3: Analytic AA Filled Triangle (uvRect = a.xy, b.xy; pad0/pad1 = asuint(c.xy))
 //   kind 4: Bindless Texture Swatch inside Rounded SDF Rect (SRV = kindAndTex >> 8u)
@@ -14,7 +14,7 @@
 
 struct UiPush {
     uint  quadsSrv;
-    uint  atlasSrv;
+    uint  stripes;
     float invWidth;
     float invHeight;
     uint  baseQuadIdx;
@@ -182,112 +182,108 @@ inline float4 shadeMaterialSphere(float2 uv, UiQuad q) {
     return float4(saturate(outCol), saturate(outA) * cov);
 }
 
+struct UiPixel {
+    float4 source : SV_Target0;
+    float4 coverage : SV_Target1;
+};
+
+// The second output is a blend factor for this same render target. RGB
+// transmittance preserves the actual selection, panel or viewport beneath.
+UiPixel uiPixel(float3 rgb, float3 mask, float a) {
+    UiPixel p;
+    p.source = float4(rgb*mask,a);
+    p.coverage = float4(mask,a);
+    return p;
+}
+
+float3 orderedMask(float3 rgb, float gray) {
+    return gPush.stripes==1u ? rgb : gPush.stripes==2u ? rgb.bgr : gray.xxx;
+}
+
+// For a signed distance field the x derivative is the horizontal edge
+// normal. Offset the area ramp at the RGB centers, with a chroma guard
+// that keeps aligned edges and the integrated coverage unchanged.
+float3 edgeMask(float gray, float dx) {
+    float limit = min(gray,1.0f-gray);
+    float d = clamp(0.24f*dx,-limit,limit);
+    return orderedMask(float3(gray+d,gray,gray-d),gray);
+}
+
 [shader("pixel")]
-float4 psUiQuad(UiVertOut pin) : SV_Target0 {
+UiPixel psUiQuad(UiVertOut pin) {
     StructuredBuffer<UiQuad> quads = ResourceDescriptorHeap[gPush.quadsSrv];
     UiQuad q = quads[pin.quadIdx];
-
-    // Per-quad clip rect (for scrollable panels / Objects Browser!)
-    if (pin.pxPos.x < q.clipRectPx.x || pin.pxPos.y < q.clipRectPx.y ||
-        pin.pxPos.x > q.clipRectPx.z || pin.pxPos.y > q.clipRectPx.w) {
-        discard;
-    }
-
-    uint kind = q.kindAndTex & 0xFFu;
+    if (any(pin.pxPos<q.clipRectPx.xy) || any(pin.pxPos>=q.clipRectPx.zw)) discard;
+    uint kind = q.kindAndTex & 255u;
     float4 fill = unpackRgba8(q.colorRgba8);
-
-    if (kind == 1u) {
-        // DirectWrite alpha-masked glyph from R8 atlas
-        Texture2D<float> atlas = ResourceDescriptorHeap[NonUniformResourceIndex(q.kindAndTex >> 8u)];
-        float cov = atlas.Sample(gSampPointClamp, pin.uv);
-        if (cov <= 0.002f) discard;
-        return float4(fill.rgb, fill.a * cov);
+    if (kind==1u) {
+        Texture2D<float4> atlas=ResourceDescriptorHeap[NonUniformResourceIndex(q.kindAndTex>>8u)];
+        float4 cov = atlas.SampleLevel(gSampPointClamp,pin.uv,0);
+        return uiPixel(fill.rgb,fill.a*orderedMask(cov.rgb,cov.a),fill.a*cov.a);
+    }
+    if (kind==2u || kind==3u) {
+        float2 p = pin.pxPos;
+        float2 third = float2(asfloat(q.pad0),asfloat(q.pad1));
+        float dist = kind==2u ? sdSegment(p,q.uvRect.xy,q.uvRect.zw)-max(q.borderWidthPx*.5f,.5f) :
+                                sdTriangle(p,q.uvRect.xy,q.uvRect.zw,third);
+        float cov = saturate(.5f-dist);
+        return uiPixel(fill.rgb,fill.a*edgeMask(cov,ddx_fine(dist)),fill.a*cov);
+    }
+    if (kind==5u) {
+        Texture2D<float4> tex=ResourceDescriptorHeap[NonUniformResourceIndex(q.kindAndTex>>8u)];
+        int2 pixel=int2(pin.uv*1024.0f);
+        float4 ts=tex.Load(int3(pixel,0));
+        float3 mask=tex.Load(int3(pixel+int2(1024,0),0)).rgb;
+        return uiPixel(ts.rgb*fill.rgb,fill.a*orderedMask(mask,ts.a),ts.a*fill.a);
+    }
+    if (kind==7u) {
+        float4 sp=shadeMaterialSphere(pin.uv,q);
+        return uiPixel(sp.rgb,edgeMask(sp.a,-ddx_fine(sp.a)),sp.a);
     }
 
-    if (kind == 2u) {
-        // Analytic AA Line / Capsule SDF (Gizmo axes, arcs, borders)
-        float dist = sdSegment(pin.pxPos, q.uvRect.xy, q.uvRect.zw) - max(q.borderWidthPx * 0.5f, 0.5f);
-        float cov  = saturate(0.5f - dist);
-        if (cov <= 0.001f) discard;
-        return float4(fill.rgb, fill.a * cov);
+    float2 center=(q.rectPx.xy+q.rectPx.zw)*.5f;
+    float2 halfSize=(q.rectPx.zw-q.rectPx.xy)*.5f;
+    float radius=min(q.radiusPx,min(halfSize.x,halfSize.y));
+    if(kind==0u && (q.kindAndTex&0x100u)!=0u && pin.pxPos.y>=center.y) radius=0;
+    float dist=sdRoundedBox(pin.pxPos-center,halfSize,radius);
+    float slope=ddx_fine(dist);
+    float outer=saturate(.5f-dist);
+    float3 outside=edgeMask(outer,slope);
+    if(outer==0) discard;
+    float4 col=fill;
+    if(kind==4u) {
+        Texture2D<float4> tex=ResourceDescriptorHeap[NonUniformResourceIndex(q.kindAndTex>>8u)];
+        col=tex.Sample(gSampLinearClamp,pin.uv)*fill;
+    } else if(kind==6u) {
+        float t=pin.uv.x;
+        float h=q.uvRect.x,s=q.uvRect.y,l=q.uvRect.z;
+        int axis=int(q.uvRect.w+.5f);
+        if(axis==0) h+=(t-.5f)*60;
+        else if(axis==1) s=clamp(s+(t-.5f)*100,0.f,100.f);
+        else l=clamp(l+(t-.5f)*100,0.f,100.f);
+        col=float4(uiHslToSrgb(h,s,l),fill.a);
+    } else if(kind==8u) {
+        float cell=max(q.borderWidthPx,4.f);
+        int2 idx=int2(floor((pin.pxPos-q.rectPx.xy)/cell));
+        if (((idx.x+idx.y)&1)!=0) col=unpackRgba8(q.borderRgba8);
     }
-
-    if (kind == 3u) {
-        // Analytic AA Filled Triangle SDF (Gizmo geometry & arrowheads)
-        float2 cPt = float2(asfloat(q.pad0), asfloat(q.pad1));
-        float dist = sdTriangle(pin.pxPos, q.uvRect.xy, q.uvRect.zw, cPt);
-        float cov  = saturate(0.5f - dist);
-        if (cov <= 0.001f) discard;
-        return float4(fill.rgb, fill.a * cov);
+    float4 border=unpackRgba8(q.borderRgba8);
+    float width=kind==8u?0:q.borderWidthPx;
+    float inner=saturate(.5f-dist-width);
+    float3 inside=edgeMask(inner,slope);
+    float3 rim=(outside-inside)*border.a;
+    float3 mask=inside*col.a+rim;
+    float3 rgb=col.rgb*inside*col.a+border.rgb*rim;
+    float alpha=inner*col.a+(outer-inner)*border.a;
+    if(kind==0u && q.pad0!=0u) {
+        float4 line=unpackRgba8(q.pad0);
+        float t=saturate(max(1.f,asfloat(q.pad1))-(pin.pxPos.y-q.rectPx.y)+.5f)*line.a;
+        rgb=lerp(rgb,line.rgb*outside,t);
+        mask=lerp(mask,outside,t);
+        alpha=lerp(alpha,outer,t);
     }
-
-    if (kind == 5u) {
-        // Crisp 1:1 native DPI RGBA SVG Icon Atlas quad
-        uint texSrv = q.kindAndTex >> 8u;
-        Texture2D<float4> tex = ResourceDescriptorHeap[texSrv];
-        float4 ts = tex.Sample(gSampPointClamp, pin.uv);
-        float a = ts.a * fill.a;
-        if (a <= 0.002f) discard;
-        return float4(ts.rgb * fill.rgb, a);
-    }
-
-    if (kind == 7u) {
-        // Analytic 3D PBR Material Sphere Preview
-        float4 sp = shadeMaterialSphere(pin.uv, q);
-        if (sp.a <= 0.001f) discard;
-        return sp;
-    }
-
-    // Analytic SDF rounded rectangle (kind 0 = solid, kind 4 = bindless texture, kind 6 = HSL grad, kind 8 = checker)
-    float2 center   = (q.rectPx.xy + q.rectPx.zw) * 0.5f;
-    float2 halfSize = (q.rectPx.zw - q.rectPx.xy) * 0.5f;
-    float  r        = min(q.radiusPx, min(halfSize.x, halfSize.y));
-    float  effR     = ((kind == 0u) && ((q.kindAndTex & 0x100u) != 0u) && (pin.pxPos.y >= center.y)) ? 0.0f : r;
-    float  dist     = sdRoundedBox(pin.pxPos - center, halfSize, effR);
-
-    float outerCov = saturate(0.5f - dist);
-    if (outerCov <= 0.001f) discard;
-
-    float4 col = fill;
-    if (kind == 4u) {
-        uint texSrv = q.kindAndTex >> 8u;
-        Texture2D<float4> tex = ResourceDescriptorHeap[texSrv];
-        float4 ts = tex.Sample(gSampLinearClamp, pin.uv);
-        col = float4(ts.rgb * fill.rgb, ts.a * fill.a);
-    } else if (kind == 6u) {
-        float t = saturate(pin.uv.x);
-        float h = q.uvRect.x;
-        float s = q.uvRect.y;
-        float l = q.uvRect.z;
-        int axis = int(q.uvRect.w + 0.5f);
-        if (axis == 0)      h = h + (t - 0.5f) * 60.0f;
-        else if (axis == 1) s = saturate((s + (t - 0.5f) * 100.0f) * 0.01f) * 100.0f;
-        else                l = saturate((l + (t - 0.5f) * 50.0f) * 0.01f) * 100.0f;
-        col = float4(uiHslToSrgb(h, s, l), fill.a);
-    } else if (kind == 8u) {
-        float cell = max(q.borderWidthPx, 4.0f);
-        int2 idx = int2(floor((pin.pxPos - q.rectPx.xy) / cell));
-        bool odd = ((idx.x + idx.y) & 1) != 0;
-        float4 cellB = unpackRgba8(q.borderRgba8);
-        col = odd ? cellB : fill;
-        return float4(col.rgb, col.a * outerCov);
-    }
-
-    if (q.borderWidthPx > 0.0f) {
-        float4 borderCol = unpackRgba8(q.borderRgba8);
-        float innerCov = saturate(0.5f - (dist + q.borderWidthPx));
-        float borderMix = saturate(outerCov - innerCov);
-        col.rgb = lerp(col.rgb, borderCol.rgb, borderMix * borderCol.a / max(outerCov, 1e-4f));
-        col.a   = max(col.a * innerCov, borderCol.a * borderMix);
-    } else {
-        col.a *= outerCov;
-    }
-    if (kind == 0u && q.pad0 != 0u) {
-        float4 topCol = unpackRgba8(q.pad0);
-        float  topThick = max(1.0f, asfloat(q.pad1));
-        float  topCov = saturate(topThick - (pin.pxPos.y - q.rectPx.y) + 0.5f) * outerCov * topCol.a;
-        col.rgb = lerp(col.rgb, topCol.rgb, topCov);
-        col.a   = max(col.a, topCov);
-    }
-    return col;
+    UiPixel result;
+    result.source=float4(rgb,alpha);
+    result.coverage=float4(mask,alpha);
+    return result;
 }

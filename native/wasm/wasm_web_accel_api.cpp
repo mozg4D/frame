@@ -24,6 +24,7 @@
 #include "geometry/spline_font.hpp"
 #include "geometry/ui_surface.hpp"
 #include "geometry/ui_tooltip.hpp"
+#include "geometry/ui_lcd.hpp"
 #include "geometry/spline_sampling.hpp"
 #include "geometry/stock_audit.hpp"
 #include "editor/spline_ops_edit.hpp"
@@ -4146,6 +4147,18 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_param_solid_cage(uint32_t shapeKind,
 FRAME_WASM_EXPORT uint32_t frame_wasm_spline_font_install(const uint8_t* p, uint32_t size) {
     if (!p || size != frame::spline_font::kSupplementSize || frame::spline_font::hasSupplement()) return 0;
     return frame::spline_font::installSupplement({p, size}) ? 1u : 0u;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_ui_stripes(const uint8_t* rgba,uint32_t size) {
+    if (!rgba || size!=48*24*4) return 0;
+    return frame::ui::textStripeOrder(rgba,48,24);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_ui_icons(uint8_t* data,uint32_t size) {
+    constexpr uint32_t stride=1024*3*4;
+    if (!data || size%stride || size>512*stride) return 0;
+    frame::ui::packIconRows<false>(data,stride,data,size/stride);
+    return size/3*2;
 }
 
 FRAME_WASM_EXPORT const float* frame_wasm_ui_name_tip(const char* bytes,uint32_t size,

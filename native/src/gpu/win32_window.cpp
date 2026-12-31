@@ -680,6 +680,11 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         redrawRequested_ = true;
     }
     switch (msg) {
+    case WM_SETTINGCHANGE:
+    case WM_DISPLAYCHANGE:
+        input_.displayChanged = true;
+        redrawRequested_ = true;
+        return DefWindowProcW(hwnd_, msg, wp, lp);
     case WM_CLOSE:
         closed_ = true;
         return 0;

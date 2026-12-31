@@ -1018,6 +1018,7 @@ private:
     // Popup Context Menu (#menu)
     bool                       menuOpen_ = false;
     Vec2f                      menuPosPx_{};
+    f32                        menuScrollDip_ = 0;
     Vec4f                      lastMenuRect_{};
     std::string                menuOwner_;
     std::vector<PopupMenuItem> menuItems_;

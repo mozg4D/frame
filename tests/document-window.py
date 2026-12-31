@@ -128,6 +128,12 @@ def act(what, *args):
             time.sleep(.065)
     elif what == 'release':
         dispatch(0x202, 0, point(*args))
+    elif what == 'unicode':
+        key(ord('A'), 17)
+        # A Unicode Win32 window receives one WM_CHAR per UTF-16 code unit.
+        for unit in memoryview(args[0].encode('utf-16-le')).cast('H'):
+            dispatch(0x102, unit, 1)
+        time.sleep(.18)
     elif what in ('number', 'cancel-number'):
         key(ord('A'), 17)  # Replace the field contents, even when the caret starts at the end.
         for ch in ('99' if what == 'cancel-number' else args[0]):
@@ -136,7 +142,7 @@ def act(what, *args):
         key(27 if what == 'cancel-number' else 13)
     else:
         shortcuts = {'editable': (ord('C'),), 'undo': (ord('Z'), 17), 'redo': (ord('Y'), 17), 'group': (ord('G'), 18),
-                     'collapse': (0x25,), 'expand': (0x27,)}
+                     'collapse': (0x25,), 'expand': (0x27,), 'accept': (13, 17), 'escape': (27,)}
         key(*shortcuts[what])
     time.sleep(.14)
 

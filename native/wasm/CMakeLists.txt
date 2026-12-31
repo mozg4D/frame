@@ -364,6 +364,8 @@ set(CORE_IO_EXPORTS
     _frame_wasm_spline_font_control_bytes
     _frame_wasm_spline_font_install
     _frame_wasm_ui_name_tip
+    _frame_wasm_ui_icons
+    _frame_wasm_ui_stripes
     _frame_wasm_ui_paint
     _frame_wasm_ui_sidebar
     _frame_wasm_hardware_catalog_v1

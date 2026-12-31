@@ -439,24 +439,70 @@ different sampling angles. `curvedTextSweep` and `planarExtrude` passed
 The desktop uses [Frame layout](src/core/ui_layout.hpp) for editor windows
 and panels. Both targets use its sidebar limits and Browser columns. The
 [glyph atlas](src/geometry/ui_paint.cpp) rasterizes the spline font into
-bounded R8 pages. Only dirty regions go to the active GPU device. The
+512 × 512 RGBA8 pages. A page still occupies 1 MiB. Only dirty regions
+are updated after upload. The
 [field](src/geometry/ui_field.hpp) measures text, wraps lines, maps pointer
 positions, and draws selection, composition and the caret. The Windows
 adapter uses UTF-8 offsets and the browser uses UTF-16 offsets.
 
 The web [surface](src/geometry/ui_surface.hpp) takes a typed widget array
-and a single UTF-8 pool. WebGPU draws the Browser, dock, Text editor and
-name tips. The browser retains focus targets, clipboard and IME events,
+and a single UTF-8 pool. WebGPU draws the Browser, inline object names,
+dock, editor menus, property labels, choices, numeric fields, Text editor
+and name tips.
+The browser retains focus targets, clipboard and IME events,
 including a temporary textarea for the mobile keyboard. The dock still
 measures HTML control bounds. Other panels and detached editors still have
 host-specific rendering and event handlers.
 
 Use `node tests/ui-browser.mjs` and `node tests/ui-browser.mjs --standalone`
-for the DPR 1 input, name tip and offline Player checks. Touch emulation
-covers keyboard resizing in Chromium. Check platform keyboards separately.
+for DPR 1 pixel readback, input, name tips and offline Player checks.
+`--single-source` withholds the optional blend feature on the same GPU.
+Touch emulation covers keyboard resizing in Chromium. Check platform
+keyboards separately. On Windows `python tests/native-idle.py Frame.exe --ui`
+uses Pillow to inspect DX12 pixels on a private desktop. It also checks
+UTF-16 input, scene history and idle GPU activity with a visible tooltip.
 The native tests in [ui_layout.cpp](tests/ui_layout.cpp) and
 [ui_glyphs.cpp](tests/ui_glyphs.cpp) exercise layout, font data, caret
 positions and clipping without a GPU.
+
+### Display smoothing
+
+Smoothing is automatic. DX12 respects the Windows ClearType setting and
+stripe order, refreshed on focus and display or settings changes. On the
+web, an opaque 48 × 24 offscreen canvas contains only a system-font sample.
+The [shared classifier](src/geometry/ui_lcd.hpp) correlates red and blue
+coverage with the direction of both edges of the strokes. It observes how
+the browser renders text. It cannot measure the physical display. The
+sample stays local, is discarded after classification and is never read
+in the steady-state render loop. Focus or orientation changes invalidate
+the cached result.
+
+Indeterminate or grayscale samples, missing dual-source blending and
+scales of 1.75 or more use the independent grayscale coverage. Coarse
+primary pointers and portrait displays do so on the web as well. The
+renderer has no per-user override or document setting.
+
+The [horizontal filter](src/geometry/ui_lcd.hpp) operates on subpixel
+samples of the outlines and SVGs at their authored size. The glyph texture
+stores three area coverages plus a separate grayscale mask. Vector icons
+keep straight color and the component masks side by side. Analytic UI
+edges derive channel weights from the horizontal gradient of the signed
+distance field. Fully covered pixels and hard aligned edges stay neutral.
+The second fragment output controls destination attenuation per channel
+on the same render target. Web UI layers provide their opaque panel color
+behind the controls before the browser composites the canvas. Keep the
+viewport, material image colors and scene exports independent of this choice.
+
+In a local DPR 1 Chromium comparison on the RTX 2080 Ti, the median
+time to editor readiness was 1,214 ms at `808bd86c` and 1,224 ms with
+automatic smoothing and the shared dock. The ranges overlapped (1,186–1,289
+and 1,203–1,326 ms). Each build had one warm-up and five interleaved
+measurements on a blank document, using the local HTML and WASM responses.
+No startup request fetched the CJK pack. Timings cover readiness of the
+viewport and command API. Pixel readback checks channel order independently
+of the physical panel. In two local runs of 60 warm camera dock redraws
+the median CPU submission took 0.6–0.7 ms. The median GPU timestamp
+interval for its render pass was 0.012 ms. Both exclude scene rendering.
 
 ## Shared file and shader contracts
 

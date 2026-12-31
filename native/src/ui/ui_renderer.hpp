@@ -22,6 +22,8 @@ public:
     bool init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir);
     void shutdown();
 
+    void refreshTextSettings();
+
     void beginFrame(u32 viewportWidth, u32 viewportHeight, f32 uiScale = 1.0f);
     // Starts an additional window/viewport UI pass within the same frame without overwriting earlier windows' quads!
     void beginSubPass(u32 viewportWidth, u32 viewportHeight, f32 uiScale = 1.0f);
@@ -78,6 +80,7 @@ private:
     std::array<gpu::GpuBuffer, gpu::kFramesInFlight> quadBuffers_{};
     std::vector<GpuUiQuad> quads_;
     u32 passStart_ = 0;
+    u32 systemStripes_=0, stripes_=0;
     u32 viewportW_ = 1;
     u32 viewportH_ = 1;
 };

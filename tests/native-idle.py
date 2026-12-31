@@ -1,8 +1,10 @@
-"""Windows DX12 regression. Run python tests/native-idle.py [path to Frame.exe].
+"""Windows DX12 regression. Run python tests/native-idle.py [path to Frame.exe] [--ui].
 
 Use the release Hub, a private desktop and a visible, non-minimized editor.
 Measure the editor's GPU engines, independent of desktop composition and other apps.
+Use --ui for the targeted display and input checks only (requires Pillow).
 """
+import argparse
 import ctypes as c
 from ctypes import wintypes as w
 import json
@@ -20,7 +22,11 @@ if os.name != 'nt':
 
 root = Path(__file__).resolve().parents[1]
 release = root / 'native/build/ReleaseStandalone'
-binary = Path(sys.argv[1] if len(sys.argv) > 1 else root / 'Frame.exe').resolve(strict=True)
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('editor', nargs='?', type=Path, default=root / 'Frame.exe')
+parser.add_argument('--ui', action='store_true')
+options = parser.parse_args()
+binary = options.editor.resolve(strict=True)
 pdh = c.WinDLL('pdh')
 
 
@@ -71,6 +77,98 @@ def rpc(name, **args):
     if result.get('isError'):
         raise RuntimeError(result['content'][0]['text'][:300])
     return json.loads(result['content'][0]['text'])
+
+
+def exercise_ui(call, driver, image, idle):
+    import base64
+    import io
+    from PIL import Image
+
+    def interact(*event):
+        assert send(driver, event), event
+
+    def snapshot():
+        return Image.open(io.BytesIO(base64.b64decode(image().split(',')[-1]))).convert('RGB')
+
+    def pixels(frame, rect):
+        x0, y0, x1, y1 = rect
+        return [frame.getpixel((x, y)) for y in range(y0, y1) for x in range(x0, x1)]
+
+    ready_for_idle = time.monotonic() + 18
+    call('scene.new')
+    call('scene.create', type='text', params={'text': 'Frame'})
+    time.sleep(2)
+    # Neutral labels and two vector icons, clear of the shader progress label.
+    regions = [(1185, 762, 1414, 803), (1188, 1, 1214, 31), (1189, 367, 1214, 389)]
+    def setting(action):
+        result = w.UINT()
+        assert c.windll.user32.SystemParametersInfoW(action, 0, c.byref(result), 0)
+        return result.value
+
+    lcd = setting(0x004a) and setting(0x200a) == 2
+    expected = (1 if setting(0x2012) else -1) if lcd else 0
+    frame = snapshot()
+    for rect in regions:
+        data = pixels(frame, rect)
+        assert any(g > 80 for r, g, b in data)
+        width = rect[2] - rect[0]
+        phase = sum((b - r) * (data[i+1][1] - data[i-1][1])
+                    for i, (r, g, b) in enumerate(data) if 0 < i % width < width-1)
+        if expected:
+            assert phase * expected > 0, (rect, expected, phase)
+        else:
+            assert all(r == g == b for r, g, b in data)
+    print('PASS automatic DX12 text and icon coverage', {0: 'gray', 1: 'RGB', -1: 'BGR'}[expected], flush=True)
+
+    mixed = '中日한𠀋'
+
+    def expect(value, segments):
+        obj = call('scene.inspect')['result']['objects'][0]
+        assert obj['params']['text'] == value and obj['spline']['segments'] == segments
+
+    interact('click', 1202, 375)
+    for key in ['escape', 'accept']:
+        interact('click', 1250, 415)
+        interact('unicode', mixed)
+        interact(key)
+        if key == 'escape':
+            expect('Frame', 61)
+        else:
+            expect(mixed, 94)
+    interact('undo')
+    expect('Frame', 61)
+    interact('redo')
+    expect(mixed, 94)
+    print('PASS Win32 Text, surrogate pair, cancel, commit, undo and redo', flush=True)
+
+    call('scene.new')
+    call('scene.create', type='group', name='Short')
+    call('scene.create', type='group', name='Крышка переднего узла 12 — 物体名称 한글 𠀋 — Assembly ABC xyz 1234567890')
+    call('scene.select', ids=[])
+    # The progress indicator also invalidates the viewport during shader
+    # compilation. Use the same warm-up budget as the regular idle test.
+    time.sleep(max(.3, ready_for_idle - time.monotonic()))
+    # Sample only the portion of the tip that extends out over the viewport.
+    def tip():
+        return pixels(snapshot(), (850, 61, 1168, 82))
+
+    interact('move', 1248, 58)
+    time.sleep(.7)
+    blank = tip()
+    interact('move', 1248, 41)
+    assert tip() == blank
+    time.sleep(.55)
+    visible = tip()
+    assert visible != blank
+    time.sleep(.5)
+    idle('Object tooltip', 1)
+    interact('move', 1255, 41)
+    assert tip() == blank
+    time.sleep(.55)
+    assert tip() == visible
+    interact('move', 200, 330)
+    assert tip() == blank
+    print('PASS clipped name, delayed tooltip, movement and dismissal', flush=True)
 
 
 def exercise():
@@ -133,6 +231,9 @@ def exercise():
             png = rpc('frame_call', target=targets[0]['id'], tool='view.screenshot', args={})['data']
             time.sleep(.3)
             return png
+
+        if options.ui:
+            return exercise_ui(call, driver, image, idle)
 
         call('scene.new')
         assert call('scene.inspect')['result']['count'] == 0

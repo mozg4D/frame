@@ -1,4 +1,5 @@
 #include "geometry/ui_paint.hpp"
+#include "geometry/ui_lcd.hpp"
 #include "geometry/spline_primitives.hpp"
 
 namespace frame::ui {
@@ -33,10 +34,10 @@ struct Coverage {
     }
     void paint(u8* output, u32 stride, u32 w, u32 h) {
         constexpr int steps=8;
-        const f32 x0=std::floor(left), y0=std::floor(top);
+        const f32 x0=std::floor(left)-1, y0=std::floor(top);
         std::sort(edges.begin(),edges.end(),[](auto a, auto b){return a.top<b.top;});
         std::vector<const Edge*> active;
-        std::vector<f32> xs, sums(w);
+        std::vector<f32> xs, sums(w*3+4);
         size_t first=0;
         for (u32 row=0;row<h;row++,output+=stride) {
             std::fill(sums.begin(),sums.end(),0.f);
@@ -46,7 +47,8 @@ struct Coverage {
                 xs.clear();
                 size_t n=0;
                 for (const auto* e:active) if (y<e->bottom) {
-                    xs.push_back(std::clamp(e->x+(y-e->top)*e->slope-x0,0.f,f32(w)));
+                    // Integrate each third of a physical pixel separately.
+                    xs.push_back(3*std::clamp(e->x+(y-e->top)*e->slope-x0,0.f,f32(w)));
                     active[n++]=e;
                 }
                 active.resize(n);
@@ -54,12 +56,26 @@ struct Coverage {
                 for (size_t j=1;j<n;j+=2) {
                     const auto a=xs[j-1], b=xs[j];
                     for (u32 i=u32(a);f32(i)<b;i++)
-                        sums[i]+=std::min(f32(i+1),b)-std::max(f32(i),a);
+                        sums[i+2]+=std::min(f32(i+1),b)-std::max(f32(i),a);
                 }
             }
+            // Each of the three phases has weight 85. A single isolated
+            // subpixel therefore gives equal integrated R, G and B energy.
+            auto filter=[&](u32 j){
+                return lcdFilter(sums[j],sums[j+1],sums[j+2],sums[j+3],sums[j+4])/(255*steps);
+            };
+            auto coverage=[](f32 v) {
+                const f32 a=std::clamp(v,0.f,1.f);
+                return u8(255*(a+.38f*a*(1-a))+.5f);
+            };
             for (u32 i=0;i<w;i++) {
-                const f32 a=std::min(1.f,sums[i]/steps);
-                output[i]=u8(255*(a+.36f*a*(1-a))+.5f);
+                const u32 j=3*i;
+                const f32 gray=(sums[j+2]+sums[j+3]+sums[j+4])/(3*steps);
+                // Preserve hard pixel-aligned edges and temper chromatic
+                // fringes on high-contrast strokes.
+                for (u32 phase=0;phase<3;phase++)
+                    output[4*i+phase]=coverage(.80f*filter(j+phase)+.20f*gray);
+                output[4*i+3]=coverage(gray);
             }
         }
     }
@@ -114,7 +130,7 @@ GlyphInfo GlyphAtlas::rasterize(u32 cp, FontKind font, u32 px) {
             if (hint) {
                 // Snap near pixel edges without changing the modeling outlines.
                 auto snap=[](f32 x){f32 d=std::round(x)-x;return x+d*std::max(0.f,1.f-4.f*d*d);};
-                v.x=snap(v.x); v.y=snap(v.y);
+                v.x=snap(v.x*3)/3; v.y=snap(v.y);
             }
             return v;
         };
@@ -129,23 +145,23 @@ GlyphInfo GlyphAtlas::rasterize(u32 cp, FontKind font, u32 px) {
         }
     }
     if (path.edges.empty()) return g;
-    const u32 w=u32(std::ceil(path.right)-std::floor(path.left));
+    const u32 w=u32(std::ceil(path.right)-std::floor(path.left))+2;
     const u32 h=u32(std::ceil(path.bottom)-std::floor(path.top));
     if (!w || !h || w+2>kAtlasSize || h+2>kAtlasSize) return g;
     if (x_+w+1>kAtlasSize) { x_=1; y_+=h_+2; h_=0; }
     if (pages_.empty() || y_+h+1>kAtlasSize) {
-        pages_.emplace_back().pixels.resize(kAtlasSize*kAtlasSize);
+        pages_.emplace_back().pixels.resize(kAtlasSize*kAtlasSize*kChannels);
         x_=y_=1; h_=0;
     }
     auto& page=pages_.back();
-    path.paint(&page.pixels[y_*kAtlasSize+x_],kAtlasSize,w,h);
+    path.paint(&page.pixels[(y_*kAtlasSize+x_)*kChannels],kAtlasSize*kChannels,w,h);
     page.x0=std::min(page.x0,x_);page.x1=std::max(page.x1,x_+w);
     page.y0=std::min(page.y0,y_);page.y1=std::max(page.y1,y_+h);
     constexpr f32 inv=1.f/kAtlasSize;
     g.page=u32(pages_.size()-1);
     g.u0=f32(x_)*inv; g.u1=f32(x_+w)*inv;
     g.v0=f32(y_)*inv; g.v1=f32(y_+h)*inv;
-    g.bearingX=std::floor(path.left); g.bearingY=std::floor(path.top);
+    g.bearingX=std::floor(path.left)-1; g.bearingY=std::floor(path.top);
     g.widthPx=f32(w);g.heightPx=f32(h);
     x_+=w+2; h_=std::max(h_,h);
     return g;

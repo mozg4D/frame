@@ -1,4 +1,5 @@
 #include "geometry/ui_tooltip.hpp"
+#include "geometry/ui_menu.hpp"
 #include "editor/animation_edit.hpp"
 #include "editor_ui_internal.hpp"
 #include "render/sample_count.hpp"
@@ -653,6 +654,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         handleDocKeyInput(scene, input);
     }
 
+    const bool scrollText=textEditMode_==TextEditMode::ParamSplineText &&
+        !menuOpen_ && input.wheelDelta && insideRect(input.mouseX,input.mouseY,lastTextEditRect_) &&
+        textField_.extentY>lastTextEditRect_.w-lastTextEditRect_.y-8*sc;
     if (textEditMode_ != TextEditMode::None) {
         auto& field=textField_;
         auto& buffer=textEditBuffer_;
@@ -661,6 +665,17 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         const bool ctrl=input.keyPressedCtrl || input.ctrlDown;
         const bool shift=input.shiftDown;
         const auto key=input.keyPressed;
+        const auto motion=key==VK_UP?FieldMotion::Up:key==VK_DOWN?FieldMotion::Down:
+            key==VK_HOME?FieldMotion::Home:key==VK_END?FieldMotion::End:
+            key==VK_PRIOR?FieldMotion::PageUp:key==VK_NEXT?FieldMotion::PageDown:FieldMotion::Pointer;
+        if (key || !input.textInput.empty() || input.leftJustPressed) {
+            field.reveal=true;
+            if (motion==FieldMotion::Pointer || ctrl) field.goalX=-1;
+        }
+        if (scrollText) {
+            field.reveal=false;
+            field.scrollY-=input.wheelDelta*GlyphAtlas::lineHeightPx(14.f*sc)*3;
+        }
         field.anchor=std::min(field.anchor,buffer.size());
         field.caret=std::min(field.caret,buffer.size());
         const size_t a=std::min(field.anchor,field.caret), b=std::max(field.anchor,field.caret);
@@ -711,17 +726,15 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             move(!shift && a!=b ? a : utf8PrevChar(buffer,field.caret));
         } else if (key==VK_RIGHT) {
             move(!shift && a!=b ? b : utf8NextChar(buffer,field.caret));
-        } else if (key==VK_HOME) {
-            const size_t pos=ctrl || !field.caret ? std::string::npos : buffer.rfind('\n',field.caret-1);
-            move(pos==std::string::npos ? 0 : pos+1);
-        } else if (key==VK_END) {
-            move(ctrl ? buffer.size() : std::min(buffer.size(),buffer.find('\n',field.caret)));
-        } else if ((key==VK_UP || key==VK_DOWN) && field.multiline) {
+        } else if ((ctrl || !field.multiline) && (key==VK_HOME || key==VK_END)) {
+            move(key==VK_HOME ? 0 : buffer.size());
+        } else if (motion!=FieldMotion::Pointer && field.multiline) {
             auto probe=field;
-            probe.pointer={field.cursor.x,field.cursor.y+(key==VK_DOWN?1.5f:-.5f)*GlyphAtlas::lineHeightPx(14.f*sc)};
+            probe.motion=motion;
             const auto r=lastTextEditRect_;
             const auto pad=std::round(4.f*sc);
             drawField(uiRenderer.textAtlas(),[](GpuUiQuad){},probe,{r.x+pad*.5f,r.y+pad,r.z-pad*.5f,r.w-pad},r,buffer,0,14.f*sc);
+            field.goalX=probe.goalX;
             move(probe.hit);
         } else if (key==VK_BACK) {
             erase(a==b ? utf8PrevChar(buffer,a) : a,b);
@@ -1606,9 +1619,16 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     u32 docBodyNode         = 0;
     u32 matPreviewNode      = 0;
     u32 refDropNode         = 0;
-    u32 activeNumEditNode   = 0;
+    FieldState numericField;
+    numericField.alignEnd=numericField.focused=true;
+    numericField.anchor=editSelectAll_?0:editCaret_;
+    numericField.caret=editSelectAll_?editBuffer_.size():editCaret_;
+    auto emitNumber=[&](bool editing,bool multiple,u32 id,f64 value,int decimals,u32 color) {
+        if (multiple) uiTree.addText("multiple",FontKind::Mono,14.f,palette::kTextDim);
+        else if (editing) uiTree.field(editBuffer_,0xffffffffu,&numericField);
+        else uiTree.addText(fmtFieldDisplay(id,value,decimals),FontKind::Mono,14.f,color);
+    };
     u32 activeTextEditNode  = 0;
-    f32 activeNumEditPadDip = 3.0f;
     EntityId refDropOwner   = EntityId::invalid();
     std::array<u32, 3> hslBarNodes{0, 0, 0};
     std::array<u32, 8> matTexSlotNodes{0, 0, 0, 0, 0, 0, 0, 0};
@@ -1638,8 +1658,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     auto emitAttrNumRow = [&](const char* label, u32 fieldId, f64 val, int decimals = 2, u32 labelColor = palette::kTextDim, u32 labelActionOverride = 0u) {
         bool animTracked = false, animKeyed = false;
         resolveFieldAnimState(scene, fieldId, animTracked, animKeyed);
-        const u32 effLabCol = animKeyed ? palette::kAnimKeyed : (animTracked ? palette::kAnimTrack : labelColor);
-        const u32 effValCol = animKeyed ? palette::kAnimKeyed : (animTracked ? palette::kAnimTrack : palette::kTextEdit);
+        const u32 effLabCol = animatedInk(labelColor,animTracked,animKeyed);
+        const u32 effValCol = animatedInk(palette::kTextEdit,animTracked,animKeyed);
         BoxStyle row{};
         row.dir         = FlexDir::Row;
         row.align       = Align::Center;
@@ -1676,15 +1696,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             inp.borderWidth = editing ? 1.0f : 0.0f;
             inp.interactive = true;
             inp.blocksViewportInput = true;
-            const u32 nId = uiTree.beginBox(inp, kActNumEditBase + fieldId);
-            if (editing) activeNumEditNode = nId;
-            if (showMultPlaceholder) {
-                uiTree.addText("multiple", FontKind::Mono, 14.0f, palette::kTextDim);
-            } else {
-                uiTree.addText(editing ? editBuffer_ : fmtFieldDisplay(fieldId, val, decimals),
-                             FontKind::Mono, 14.0f,
-                             editing ? packRgba8(255, 255, 255, 255) : effValCol);
-            }
+            uiTree.beginBox(inp, kActNumEditBase + fieldId);
+            emitNumber(editing,showMultPlaceholder,fieldId,val,decimals,effValCol);
             uiTree.endBox();
         }
         uiTree.endBox();
@@ -1743,14 +1756,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             inp.borderWidth = ed ? 1.0f : 0.0f;
             inp.interactive = true;
             inp.blocksViewportInput = true;
-            const u32 nId = uiTree.beginBox(inp, kActNumEditBase + fids[i]);
-            if (ed) activeNumEditNode = nId;
-            if (showMult) {
-                uiTree.addText("multiple", FontKind::Mono, 14.0f, palette::kTextDim);
-            } else {
-                uiTree.addText(ed ? editBuffer_ : fmtFieldDisplay(fids[i], vals[i], dec), FontKind::Mono, 14.0f,
-                             ed ? packRgba8(255, 255, 255, 255) : vCol);
-            }
+            uiTree.beginBox(inp, kActNumEditBase + fids[i]);
+            emitNumber(ed,showMult,fids[i],vals[i],dec,vCol);
             uiTree.endBox();
         }
         uiTree.endBox();
@@ -2961,10 +2968,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 inp.bgColor = ed ? packRgba8(0x11, 0x11, 0x11, 255) : 0; inp.hoverBgColor = 0;
                                 inp.borderColor = ed ? palette::kMatCardSel : 0; inp.borderWidth = ed ? 1.0f : 0.0f;
                                 inp.interactive = true; inp.blocksViewportInput = true;
-                                const u32 nId = uiTree.beginBox(inp, kActNumEditBase + rf[i]);
-                                if (ed) activeNumEditNode = nId;
-                                if (showM) uiTree.addText("multiple", FontKind::Mono, 14.0f, palette::kTextDim);
-                                else uiTree.addText(ed ? editBuffer_ : fmtFieldDisplay(rf[i], rv[i], 0), FontKind::Mono, 14.0f, ed ? packRgba8(255, 255, 255, 255) : palette::kTextEdit);
+                                uiTree.beginBox(inp, kActNumEditBase + rf[i]);
+                                emitNumber(ed,showM,rf[i],rv[i],0,palette::kTextEdit);
                                 uiTree.endBox();
                             }
                             uiTree.endBox(); uiTree.endBox();
@@ -3238,10 +3243,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             inp.borderWidth = ed ? 1.0f : 0.0f;
                             inp.interactive = true;
                             inp.blocksViewportInput = true;
-                            const u32 nId = uiTree.beginBox(inp, kActNumEditBase + hslFids[i]);
-                            if (ed) activeNumEditNode = nId;
-                            uiTree.addText(ed ? editBuffer_ : fmtFieldDisplay(hslFids[i], hslVals[i], 1),
-                                         FontKind::Mono, 14.0f, ed ? packRgba8(255, 255, 255, 255) : hslValCol);
+                            uiTree.beginBox(inp, kActNumEditBase + hslFids[i]);
+                            emitNumber(ed,false,hslFids[i],hslVals[i],1,hslValCol);
                             uiTree.endBox();
 
                             uiTree.endBox();
@@ -3353,10 +3356,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         inp.borderWidth = ed ? 1.0f : 0.0f;
                         inp.interactive = true;
                         inp.blocksViewportInput = true;
-                        const u32 nId = uiTree.beginBox(inp, kActNumEditBase + fieldId);
-                        if (ed) { activeNumEditNode = nId; activeNumEditPadDip = 3.0f; }
-                        uiTree.addText(ed ? editBuffer_ : fmtFieldDisplay(fieldId, val, dec),
-                                     FontKind::Mono, 14.0f, ed ? packRgba8(255, 255, 255, 255) : mValCol);
+                        uiTree.beginBox(inp, kActNumEditBase + fieldId);
+                        emitNumber(ed,false,fieldId,val,dec,mValCol);
                         uiTree.endBox();
 
                         uiTree.endBox();
@@ -3758,9 +3759,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 inp.hoverBgColor = 0;
                 inp.interactive = true;
                 inp.blocksViewportInput = true;
-                const u32 nId = uiTree.beginBox(inp, kActNumEditBase + fid);
-                if (ed) activeNumEditNode = nId;
-                uiTree.addText(ed ? editBuffer_ : fmtFieldDisplay(fid, val, 0), FontKind::Mono, 14.0f, palette::kTextEdit);
+                uiTree.beginBox(inp, kActNumEditBase + fid);
+                emitNumber(ed,false,fid,val,0,palette::kTextEdit);
                 uiTree.endBox();
             };
 
@@ -3979,11 +3979,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     cell.blocksViewportInput = true;
                     const u32 nId = uiTree.beginBox(cell, disabled ? 0u : (kActNumEditBase + fid));
                     hudCellNodes[static_cast<size_t>(a * 3 + colIdx)] = nId;
-                    if (ed) activeNumEditNode = nId;
-                    if (hasSel && !disabled) {
-                        const u32 tc = ed ? packRgba8(255, 255, 255, 255) : channelColor(ch, palette::kTextEdit);
-                        uiTree.addText(ed ? editBuffer_ : fmtFieldDisplay(fid, val, 4), FontKind::Mono, 14.0f, tc);
-                    }
+                    if (hasSel && !disabled) emitNumber(ed,false,fid,val,4,channelColor(ch,palette::kTextEdit));
                     uiTree.endBox();
                 };
 
@@ -4245,21 +4241,21 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     u32 menuNode = 0;
     if (menuOpen_ && !menuItems_.empty()) {
         const bool isCamTools = (menuOwner_ == "camera-tools");
-        f32 maxChars = 14.0f;
-        for (const auto& it : menuItems_) {
-            maxChars = std::max(maxChars, static_cast<f32>(it.label.size() + (it.checked ? 2u : 0u)));
-        }
-        const f32 estW = isCamTools ? 32.0f : std::max(140.0f, maxChars * 8.4f + 24.0f);
-        const f32 estH = isCamTools ? 32.0f : (static_cast<f32>(menuItems_.size()) * 20.0f + 4.0f);
-        const f32 mx = std::clamp(menuPosPx_.x / sc, 0.0f, std::max(0.0f, W / sc - estW));
-        const f32 my = std::clamp(menuPosPx_.y / sc, 0.0f, std::max(0.0f, H / sc - estH));
-
+        const bool checked=std::ranges::any_of(menuItems_,[](const auto& it){return it.checked;});
+        const auto fit=MenuGeometry::fit({menuPosPx_.x/sc,menuPosPx_.y/sc},{W/sc,H/sc},sc,isCamTools,
+            menuItems_,[](const auto& it)->std::string_view{return it.label;},checked?16.f:0.f);
+        if (input.wheelDelta && insideRect(input.mouseX,input.mouseY,lastMenuRect_))
+            menuScrollDip_-=input.wheelDelta*fit.row*3;
+        menuScrollDip_=fit.scroll(menuScrollDip_,input.keyPressed?menuFocusIdx_:-1);
         BoxStyle m{};
         m.dir                 = FlexDir::Column;
-        m.posLeftDip          = mx;
-        m.posTopDip           = my;
-        m.minWidthDip         = estW;
-        m.padY                = isCamTools ? 0.0f : 2.0f;
+        m.posLeftDip          = fit.x;
+        m.posTopDip           = fit.y;
+        m.widthDip            = fit.width;
+        m.heightDip           = fit.height;
+        m.padY                = fit.pad;
+        m.clipChildren        = true;
+        m.scrollOffsetYDip    = menuScrollDip_;
         m.bgColor             = palette::kMenuBg; // #262626
         m.borderColor         = palette::kBgBlack;
         m.borderWidth         = isCamTools ? 0.0f : 1.0f;
@@ -4283,7 +4279,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 BoxStyle ib{};
                 ib.dir          = FlexDir::Row;
                 ib.align        = Align::Center;
-                ib.heightDip    = 20.0f;
+                ib.heightDip    = fit.row;
+                ib.flexShrink   = 0;
                 ib.padX         = 12.0f;
                 ib.bgColor      = isKeyFocused ? palette::kMenuHover : 0;
                 ib.hoverBgColor = palette::kMenuHover;
@@ -4300,31 +4297,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
 
     // Solve Frame layout and emit base quads!
     uiTree.endLayoutAndEmit();
-
-    if (editFieldId_ != kNumNone && activeNumEditNode != 0) {
-        const Vec4f r = uiTree.nodeRectPx(activeNumEditNode);
-        const Vec4f clipR = insideRect(r.x + 2.0f, r.y + 2.0f, lastPanelsRect_) ? lastPanelsRect_ : fullClip;
-        const f32 fontPx = 14.0f * sc;
-        const f32 fullW  = uiRenderer.textAtlas().measureUtf8(editBuffer_, FontKind::Mono, fontPx).x;
-        const size_t cPos = std::min(editCaret_, editBuffer_.size());
-        const f32 prefW  = uiRenderer.textAtlas().measureUtf8(std::string_view(editBuffer_).substr(0, cPos), FontKind::Mono, fontPx).x;
-        const f32 textRight = r.z - activeNumEditPadDip * sc;
-        const f32 textLeft  = textRight - fullW;
-        if (editSelectAll_ && !editBuffer_.empty()) {
-            const Vec4f selR{
-                std::max(r.x + 2.0f * sc, textLeft),
-                r.y + 2.0f * sc,
-                std::min(r.z - 2.0f * sc, textRight),
-                r.w - 2.0f * sc
-            };
-            if (selR.z > selR.x) {
-                uiRenderer.pushRect(selR, clipR, packRgba8(0x4A, 0x7A, 0xC8, 120));
-            }
-        }
-        const f32 caretX = std::clamp(textLeft + prefW, r.x + 2.0f * sc, r.z - 2.0f * sc);
-        uiRenderer.pushRect({caretX, r.y + 2.0f * sc, caretX + std::max(1.0f, sc), r.w - 2.0f * sc},
-                            clipR, packRgba8(255, 255, 255, 235));
-    }
 
     // Record resolved rects for next-frame hit tests & custom post-layout GPU overlays
     lastBrowserRect_   = uiTree.nodeRectPx(browserWrapNode);
@@ -5608,7 +5580,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         }
         return 0u;
     };
-    if (std::abs(input.wheelDelta) > 1e-4f && !menuOpen_) {
+    if (std::abs(input.wheelDelta) > 1e-4f && !menuOpen_ && !scrollText) {
         const u32 hovAct = uiTree.hoveredAction();
         u32 wheelFid = kNumNone;
         if (!input.ctrlDown) {

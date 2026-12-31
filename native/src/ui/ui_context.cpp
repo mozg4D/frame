@@ -87,15 +87,10 @@ u32 UiContext::addButton(std::string label, u32 actionId, bool active, f32 fontS
     s.flexShrink  = 0.0f;
     s.interactive = true;
     s.blocksViewportInput = true;
-    if (active) {
-        s.bgColor      = palette::kBgActiveBtn;  // #293747
-        s.hoverBgColor = palette::kBgActiveBtn;
-        s.borderColor  = palette::kBorderActive; // #6681ad
-    } else {
-        s.bgColor      = packRgba8(0x1A, 0x1A, 0x1A, 255); // #1a1a1a
-        s.hoverBgColor = packRgba8(0x33, 0x33, 0x33, 255); // #333333
-        s.borderColor  = 0;
-    }
+    const auto look=choiceAppearance(active,false);
+    s.bgColor=look.background;
+    s.hoverBgColor=choiceAppearance(active,true).background;
+    s.borderColor=look.border;
     const u32 id = beginBox(s, actionId);
     addText(std::move(label), FontKind::Mono, fontSizeDip,
             active ? packRgba8(0xFF, 0xFF, 0xFF, 255) : palette::kTextEdit);

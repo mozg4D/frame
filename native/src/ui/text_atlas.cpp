@@ -21,11 +21,11 @@ void TextAtlas::addPage() {
     auto& ctx = *ctx_;
     auto& page = textures_.emplace_back();
     page.gpu = ctx.createTexture2D(
-        kAtlasSize, kAtlasSize, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_NONE, 1, nullptr, L"UiGlyphAtlas");
+        kAtlasSize, kAtlasSize, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, 1, nullptr, L"UiGlyphAtlas");
 
     page.gpu.srvIndex = ctx.bindlessHeap().allocate();
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-    srv.Format                  = DXGI_FORMAT_R8_UNORM;
+    srv.Format                  = DXGI_FORMAT_R8G8B8A8_UNORM;
     srv.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srv.Texture2D.MipLevels     = 1;
@@ -56,13 +56,14 @@ void TextAtlas::upload(Texture& page, Page& data, ID3D12GraphicsCommandList7* cm
     const size_t w = size_t(data.x1)-data.x0;
     const u32 h = data.y1-data.y0;
     FRAME_ASSERT_MSG(w <= kAtlasSize && h <= kAtlasSize, "Invalid glyph atlas region");
-    const u32 rowPitch = alignUpU32(u32(w), D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    const size_t lineBytes=w*kChannels;
+    const u32 rowPitch = alignUpU32(u32(lineBytes), D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
     const u64 bytes = static_cast<u64>(rowPitch) * h;
     auto alloc = ctx_->allocFrameUpload(frameIdx, bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
     auto* dstBytes = static_cast<u8*>(alloc.cpu);
     for (u32 y=0;y<h;y++) {
         std::memcpy(dstBytes + static_cast<size_t>(y) * rowPitch,
-                    data.pixels.data() + static_cast<size_t>(data.y0 + y) * kAtlasSize + data.x0, w);
+                    data.pixels.data() + (static_cast<size_t>(data.y0 + y) * kAtlasSize + data.x0)*kChannels, lineBytes);
     }
 
     auto pre = gpu::Dx12Context::makeTextureBarrier(
@@ -79,7 +80,7 @@ void TextAtlas::upload(Texture& page, Page& data, ID3D12GraphicsCommandList7* cm
     src.pResource                         = alloc.resource;
     src.Type                              = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     src.PlacedFootprint.Offset            = alloc.offset;
-    src.PlacedFootprint.Footprint.Format  = DXGI_FORMAT_R8_UNORM;
+    src.PlacedFootprint.Footprint.Format  = DXGI_FORMAT_R8G8B8A8_UNORM;
     src.PlacedFootprint.Footprint.Width   = u32(w);
     src.PlacedFootprint.Footprint.Height  = h;
     src.PlacedFootprint.Footprint.Depth   = 1;

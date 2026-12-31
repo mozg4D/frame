@@ -3,13 +3,14 @@
 #include "core/ui_layout.hpp"
 #include "core/ui_controls.hpp"
 #include "geometry/ui_field.hpp"
+#include "geometry/ui_menu.hpp"
 
 namespace frame::ui {
 
 // Records borrow one UTF-8 pool per submission. Coordinates are logical pixels
 // on input. All rounded clip and raster edges are in physical pixels on output.
 struct Widget {
-    enum Kind : u32 { Box, Label, Icon, BrowserRow, Tag, Field, Button };
+    enum Kind : u32 { Box, Label, Icon, BrowserRow, Tag, Field, Button, Menu, Clip, Property };
     u32 kind, flags, color, accent;
     f32 x, y, width, height;
     u32 offset, length, arg0, arg1;
@@ -100,11 +101,72 @@ struct Surface {
             q.colorRgba8=palette::kTextDim;
         }
     }
+    void menu(std::span<Widget> items,std::string_view pool) {
+        auto& panel=items.front();
+        const auto rows=items.subspan(1);
+        const auto name=[pool](const Widget& w) {
+            return w.offset>pool.size() || w.length>pool.size()-w.offset ? std::string_view{} : pool.substr(w.offset,w.length);
+        };
+        const bool icons=panel.flags&1;
+        const auto fit=MenuGeometry::fit({panel.x,panel.y},{panel.width,panel.height},scale,icons,rows,name);
+        bounds=rect(0,0,fit.width,fit.height);
+        panel.x=fit.x;panel.y=fit.y;panel.width=fit.width;panel.height=fit.height;
+        panel.shift=fit.pad;panel.extra=fit.row;panel.size=fit.extent;
+        box(bounds,bounds,palette::kMenuBg,icons?0.f:4.f,palette::kBgBlack,icons?0.f:1.f);
+        const auto clip=rect(0,fit.pad,fit.width,std::max(0.f,fit.height-fit.pad*2));
+        f32 y=fit.pad-fit.scroll(panel.pan);
+        for (const auto& w:rows) {
+            const auto r=rect(0,y,fit.width,fit.row);
+            y+=fit.row;
+            if (r.w<=clip.y || r.y>=clip.w) continue;
+            if (w.flags&1) box(r,clip,palette::kMenuHover);
+            if (icons) icon(r,clip,w.arg0);
+            else label(name(w),r,clip,w.flags&2?palette::kTabTopLine:palette::kTextEdit,px(14),false,px(12));
+        }
+    }
+
+    void property(Widget& w, Vec4f r, std::string_view value) {
+        const bool hover=w.flags&8,pressed=w.flags&16,focus=w.flags&32;
+        const auto color=animatedInk(w.color,w.flags&64,w.flags&128);
+        const f32 size=px(14);
+        // A transparent OS surface has only one compositing alpha. Supply
+        // the panel under each control before blending its LCD coverage.
+        box(r,bounds,palette::kBgDark);
+        switch(w.flags&7) {
+            case 0:
+                label(value,r,bounds,color,size);
+                break;
+            case 1: {
+                const auto look=choiceAppearance(pressed,hover||focus);
+                box(r,bounds,look.background,5,look.border,look.width);
+                label(value,r,bounds,pressed?0xffffffff:color,size,true);
+                break;
+            }
+            case 2:
+                box(r,bounds,hover?palette::kMenuHover:0xff111111,4);
+                label(value,{r.x,r.y,r.z-px(14),r.w},bounds,color,size,false,px(4));
+                label("↕",{r.z-px(14),r.y,r.z,r.w},bounds,palette::kTextDim,size,true);
+                break;
+            case 3:
+                if (focus) {
+                    box(r,bounds,0xff111111,4,palette::kMatCardSel,1);
+                    w.flags=2|256;
+                    w.color=0xffffffffu;
+                    field(w,r,value,size);
+                } else {
+                    const auto width=atlas.measureUtf8(value,FontKind::Mono,size).x;
+                    label(value,r,bounds,color,size,false,r.z-r.x-width-px(3));
+                }
+                break;
+        }
+    }
     void paint(std::span<Widget> widgets,std::string_view pool,f32 width,f32 height,f32 dpr) {
         atlas.beginFrame();
         quads.clear();
         scale=dpr;
         bounds=rect(0,0,width,height);
+        const auto viewport=bounds;
+        if (!widgets.empty() && widgets.front().kind==Widget::Menu) return menu(widgets,pool);
         tagClip={};
         for (auto& w:widgets) {
             if (w.offset>pool.size() || w.length>pool.size()-w.offset) continue;
@@ -113,6 +175,8 @@ struct Surface {
             const f32 sz=px(w.size>0?w.size:14);
             switch(w.kind) {
                 case Widget::Box: box(r,bounds,w.color,w.shift,w.accent,w.pan);break;
+                case Widget::Clip: bounds=w.flags?crop(viewport,r):viewport;break;
+                case Widget::Property: property(w,r,text);break;
                 case Widget::Button: button(w,r,text,px(14));break;
                 case Widget::Label: {
                     const f32 shift=w.flags&2 ? r.z-r.x-atlas.measureUtf8(text,FontKind::Mono,sz).x-px(w.shift) : px(w.shift);
@@ -145,10 +209,14 @@ struct Surface {
         f.anchor=w.arg0; f.caret=w.arg1;
         f.scrollX=px(w.shift); f.scrollY=px(w.pan);
         f.pointer={px(w.extra),px(w.size)};
+        f.motion=FieldMotion((w.flags>>5)&7);
+        f.alignEnd=w.flags&256;
+        if (f.motion!=FieldMotion::Pointer) f.goalX=px(w.extra);
         if (w.accent) box(r,bounds,w.accent);
         drawField(atlas,[this](const GpuUiQuad& q){quads.push_back(q);},f,r,bounds,text,w.color,size);
         w.arg0=u32(f.hit);w.shift=f.scrollX/scale;w.pan=f.scrollY/scale;
         w.extra=f.cursor.x/scale;w.size=f.cursor.y/scale;w.height=f.extentY/scale;
+        w.x=f.goalX/scale;
     }
 };
 

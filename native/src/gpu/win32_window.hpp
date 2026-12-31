@@ -40,6 +40,7 @@ struct WindowInputState {
     bool dragged            = false;
     bool focusLost          = false; // True on WM_KILLFOCUS / unexpected WM_CAPTURECHANGED -> cancels active gestures
     bool focusGained        = false; // True on WM_SETFOCUS -> triggers immediate FileInstance / project reload check!
+    bool displayChanged     = false;
     bool mouseInside        = false; // True while cursor is inside client area (cleared on WM_MOUSELEAVE / WM_KILLFOCUS)
     bool touchActive        = false; // True when current left press/drag originates from direct touch (bypasses nav on gizmo)
     bool touchPanning       = false; // True during 2-finger pinch/pan gesture
@@ -73,6 +74,7 @@ struct WindowInputState {
         middleClicked      = false;
         focusLost          = false;
         focusGained        = false;
+        displayChanged     = false;
         touchPanDeltaX     = 0.0f;
         touchPanDeltaY     = 0.0f;
         keyPressed         = 0;
