@@ -213,6 +213,10 @@ struct HashDocument {
     size_t                        totalRecordCount = 0;
 };
 
+// A UI history snapshot can be treated as a single parameters record only
+// when it contains no additional records.
+bool readParametersSnapshot(std::span<const u8> bytes, FrameValue& value);
+
 // Reads & validates a binary HASH byte stream or file into a structured HashDocument.
 bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::string* outError = nullptr);
 bool loadHashFile(const std::filesystem::path& path, HashDocument& outDoc, std::string* outError = nullptr);

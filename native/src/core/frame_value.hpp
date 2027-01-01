@@ -138,16 +138,13 @@ struct FrameValueRows {
 };
 bool encodeFrameValueRows(const FrameValue& root, const FrameValueRows& rows,
                           std::vector<u8>& outBytes, std::string* outError = nullptr);
-bool encodeFrameValueWithFlags(const FrameValue& value, ValueEncodeFlags flags,
-                               std::vector<u8>& outBytes, std::string* outError = nullptr);
 // Existing array and value tags, sorted object members for order-insensitive
 // request identity only. Neither caller-owned records nor HASH order change.
 bool encodeFrameValueKey(std::span<const FrameValue* const> fields, std::vector<u8>& outBytes);
-// Thin host marshaling bridge: build canonical FrameValue from an uninterned flat
-// pre-order token stream, flatten decoded FrameValue to a pre-validated "FVT1" tape,
-// or extract unique wire strings as "FVS1" without constructing a host tree.
-bool buildFrameValueFromStream(std::span<const u8> stream, ValueEncodeFlags flags,
-                               FrameValue& out, std::string* outError = nullptr);
+// Encode preorder host tokens into canonical HASH bytes. The input remains
+// borrowed for this call. On malformed input no partial bytes escape.
+bool encodeFrameValueStream(std::span<const u8> stream, ValueEncodeFlags flags,
+                            std::vector<u8>& outBytes, std::string* outError = nullptr);
 bool flattenFrameValueToTape(const FrameValue& value, std::vector<u8>& outTape,
                              std::span<const FrameValueRows> rows = {});
 

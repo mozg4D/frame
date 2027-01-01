@@ -441,17 +441,17 @@ constexpr HardwareFamily kBoltFamilies[] = {
     family<kConfirmat>("Confirmat", "Confirmat", 9, "countersunk", "hex", false, 90.0),
 };
 
-u32 familyIndex(SplineShapeType shape, std::string_view name, bool allowCodes) {
+HardwareChoice hardwareFamily(SplineShapeType shape, std::string_view name, bool allowCodes) {
     if (allowCodes && shape == SplineShapeType::Bolt && name == "DIN7380") name = "ISO7380";
     if (allowCodes && shape == SplineShapeType::Nut && name == "T-slot swivel") name = "tswivel";
     const auto families = hardwareFamilies(shape);
-    u32 fallback = 0;
+    u32 effectiveType = 0;
     for (u32 i = 0; i < families.size(); ++i) {
         const auto& f = families[i];
-        if ((f.label && name == f.label) || (allowCodes && name == f.code)) return i;
-        if (shape == SplineShapeType::Bolt && std::string_view(f.code) == "DIN912") fallback = i;
+        if ((f.label && name == f.label) || (allowCodes && name == f.code)) return {i, 0, 0.0};
+        if (shape == SplineShapeType::Bolt && std::string_view(f.code) == "DIN912") effectiveType = i;
     }
-    return fallback;
+    return {effectiveType, 0, 0.0, true};
 }
 
 // =============================================================================
@@ -854,7 +854,7 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
     const f64 idMm   = std::max(0.0, desc.exactInnerDiameter.resolve(desc.innerDiameter, scToMm));
     const f64 hMm    = std::max(0.0, desc.exactHeight.resolve(desc.height, scToMm));
     const f64 totHMm = std::max(0.0, desc.exactTotalHeight.resolve(desc.totalHeight, scToMm));
-    f64 boltLenMm    = desc.exactBoltLength.resolve(desc.boltLength, scToMm);
+    const f64 boltLenMm = desc.boltLengthMm();
     if (!std::isfinite(sxMm) || !std::isfinite(syMm) || !std::isfinite(szMm) ||
         !std::isfinite(diamMm) || !std::isfinite(odMm) || !std::isfinite(idMm) ||
         !std::isfinite(hMm) || !std::isfinite(totHMm) || !std::isfinite(boltLenMm)) {
@@ -1679,7 +1679,7 @@ std::vector<std::string> hardwareTypesForShape(SplineShapeType shape) {
 std::vector<std::string> hardwareSizesForType(SplineShapeType shape, std::string_view type) {
     const auto families = hardwareFamilies(shape);
     if (families.empty()) return {};
-    const auto& family = families[familyIndex(shape, type, false)];
+    const auto& family = families[hardwareFamily(shape, type, true).family];
     std::vector<std::string> sizes;
     sizes.reserve(family.count);
     for (const auto& size : family.sizes()) sizes.emplace_back(size.key);
@@ -1687,12 +1687,12 @@ std::vector<std::string> hardwareSizesForType(SplineShapeType shape, std::string
 }
 
 std::span<const f64> boltLengthsMmForTypeSize(std::string_view type, std::string_view size) {
-    const auto& family = kBoltFamilies[familyIndex(SplineShapeType::Bolt, type, false)];
-    const auto fallback = std::string_view(family.code) == "DIN7982" ? "ST4.2" : "M6";
+    const auto& family = kBoltFamilies[hardwareFamily(SplineShapeType::Bolt, type, true).family];
+    const auto defaultSize = std::string_view(family.code) == "DIN7982" ? "ST4.2" : "M6";
     std::span<const f64> defaults;
     for (const auto& row : family.sizes()) {
         if (size == row.key) return row.lengthsMm();
-        if (std::string_view(row.key) == fallback) defaults = row.lengthsMm();
+        if (std::string_view(row.key) == defaultSize) defaults = row.lengthsMm();
     }
     return defaults;
 }
@@ -1701,7 +1701,7 @@ HardwareChoice chooseHardware(SplineShapeType shape, std::string_view type, std:
                               f64 lengthMm, bool allowCodes) {
     const auto families = hardwareFamilies(shape);
     if (families.empty()) return {};
-    HardwareChoice result{familyIndex(shape, type, allowCodes), 0, 0};
+    auto result = hardwareFamily(shape, type, allowCodes);
     const auto& family = families[result.family];
     for (u32 i = 0; i < family.count; ++i) {
         const std::string_view key = family.rows[i].key;
@@ -1717,16 +1717,16 @@ HardwareChoice chooseHardware(SplineShapeType shape, std::string_view type, std:
 }
 
 HardwareSelection selectHardware(SplineShapeType shape, std::string_view type, std::string_view size,
-                                 f64 preferredLengthMm) {
+                                 f64 preferredLengthMm, bool retainAuthoredType) {
     const auto families = hardwareFamilies(shape);
     if (families.empty()) return {};
-    const auto selected = chooseHardware(shape, type, size, preferredLengthMm > 0.0 ? preferredLengthMm : 0.0);
+    const auto selected = chooseHardware(shape, type, size, preferredLengthMm > 0.0 ? preferredLengthMm : 0.0, retainAuthoredType);
     const auto& family = families[selected.family];
     const auto& row = family.rows[selected.size];
     HardwareSelection result;
     result.types = hardwareTypesForShape(shape);
-    result.type = family.label;
-    result.sizes = hardwareSizesForType(shape, family.label);
+    result.type = retainAuthoredType ? type : std::string_view(family.label);
+    result.sizes = hardwareSizesForType(shape, result.type);
     result.size = row.key;
     result.lengths = row.lengthsMm();
     result.lengthMm = selected.length;
@@ -1734,15 +1734,14 @@ HardwareSelection selectHardware(SplineShapeType shape, std::string_view type, s
 }
 
 void clampHardwareToCatalogue(ParamSolidDesc& desc) {
-    const f64 scToMm = desc.unitScale > 1e-12 ? 1.0 / desc.unitScale : 1000.0;
-    const auto choice = selectHardware(desc.shape, desc.hardwareType, desc.hardwareSize,
-                                       desc.exactBoltLength.resolve(desc.boltLength, scToMm));
-    if (choice.types.empty()) return;
-    desc.hardwareType = choice.type;
-    desc.hardwareSize = choice.size;
-    if (!choice.lengths.empty()) {
-        desc.boltLength = choice.lengthMm * desc.unitScale;
-        desc.exactBoltLength.record(choice.lengthMm, desc.boltLength);
+    const auto families = hardwareFamilies(desc.shape);
+    if (families.empty()) return;
+    const auto choice = chooseHardware(desc.shape, desc.hardwareType, desc.hardwareSize, desc.boltLengthMm(), true);
+    // Only explicit type edits replace the authored text. Resolve dependent values as geometry does.
+    desc.hardwareSize = families[choice.family].rows[choice.size].key;
+    if (choice.length) {
+        desc.boltLength = choice.length * desc.unitScale;
+        desc.exactBoltLength.record(choice.length, desc.boltLength);
     }
 }
 
@@ -1751,8 +1750,7 @@ std::string hardwareAutoName(const ParamSolidDesc& desc) {
         return desc.hardwareType + " " + desc.hardwareSize;
     }
     if (desc.shape == SplineShapeType::Bolt) {
-        const f64 scToMm = (desc.unitScale > 1e-12) ? (1.0 / desc.unitScale) : 1000.0;
-        const f64 lenMm = desc.exactBoltLength.resolve(desc.boltLength, scToMm);
+        const f64 lenMm = desc.boltLengthMm();
         char buf[32];
         if (std::abs(lenMm - std::round(lenMm)) < 1e-6) {
             std::snprintf(buf, sizeof(buf), "%.0f", std::round(lenMm));

@@ -1483,12 +1483,7 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
                 auto& gn = graphNodes[i];
                 gn.parent = parentSlots_[i];
                 const EntityKind ek = kinds_[i];
-                gn.kind = (ek == EntityKind::Instance) ? editor::replica::NodeKind::Instance
-                        : (ek == EntityKind::Symmetry) ? editor::replica::NodeKind::Symmetry
-                        : (ek == EntityKind::Cloner)   ? editor::replica::NodeKind::Cloner
-                        : (ek == EntityKind::Boolean)  ? editor::replica::NodeKind::Boolean
-                        : (ek == EntityKind::Unite)    ? editor::replica::NodeKind::Unite
-                                                       : editor::replica::NodeKind::Other;
+                gn.kind = ek;
                 if (ek == EntityKind::Instance) {
                     if (const auto* ip = instanceParams(entityIds_[i]); ip && ip->sourceGuid.isValid()) {
                         const EntityId src = findByGuid(ip->sourceGuid);

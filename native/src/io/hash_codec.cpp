@@ -1162,6 +1162,13 @@ bool appendHashRecord(std::vector<u8>& out, Guid128 id, RecordType type, std::sp
     return true;
 }
 
+bool readParametersSnapshot(std::span<const u8> bytes, FrameValue& value) {
+    return bytes.size() >= kHeaderBytes && readU16LE(bytes.data()) == static_cast<u16>(RecordType::Value) &&
+        Guid128::fromWireBytes(bytes.data() + 2) == K::parameters &&
+        readU64LE(bytes.data() + 18) == bytes.size() - kHeaderBytes &&
+        decodeFrameValue(bytes.subspan(kHeaderBytes), value);
+}
+
 bool encodeHashRecords(std::span<const RawHashRecord> records, std::vector<u8>& outBytes, bool compress) {
     outBytes.clear();
     for (const auto& rec : records) {

@@ -552,7 +552,8 @@ ParamStatus validateAndNormalizeParams(ObjectType type,
         readString(effective, "type", curType);
         readString(effective, "size", curSize);
         if (type == ObjectType::Bolt) readNumber(effective, "length", curLen);
-        auto choice = parametric::selectHardware(shape, curType, curSize, curLen);
+        const bool retainAuthoredType = mode == ParamMode::Update && !explicitHwType;
+        auto choice = parametric::selectHardware(shape, curType, curSize, curLen, retainAuthoredType);
         if (explicitHwType && *explicitHwType != choice.type) {
             failParam(out, ParamStatus::HardwareInvalidType, "Type is not listed in this hardware catalogue");
             return out.status;

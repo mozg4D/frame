@@ -699,7 +699,9 @@ def public_rows(scan, sources, registry):
             'U4', 'shared')
     for name in ('scene.update', 'view.solo'):
         add(name, 'portable dirty replica closure',
-            locate(sources, 'editor/replica_graph.cpp', 'computeDirtyReplicaClosure(') +
+            locate(sources, 'editor/profile.hpp', 'bool visitProfiles(', 'bool visitProfileDependencies(') +
+            locate(sources, 'editor/replica_graph.cpp', 'computeDirtyReplicaClosure(', 'visitProfileDependencies(') +
+            locate(sources, 'scene/scene_evaluation.cpp', 'editor::visitProfileDependencies(') +
             locate(sources, 'scene/scene_instances.cpp', 'replica::computeDirtyReplicaClosure(') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_replica_dirty_v1(') +
             locate(sources, WEB, 'globalThis.frameWasm.replicaDirtyOwners(', 'ex.frame_wasm_replica_dirty_v1('),
@@ -759,7 +761,7 @@ def public_rows(scan, sources, registry):
             locate(sources, 'core/frame_value_wire.hpp', 'auto readToken(', 'i64 readUint(', 'int vectorTag(',
                    'bool writeTyped(', 'void writeInteger(', 'void writeString(', 'void writeCollection(') +
             locate(sources, 'core/frame_value.cpp', 'bool encodeFrameValue(', 'bool decodeFrameValue(',
-                   'bool buildFrameValueFromStream(', 'bool flattenFrameValueToTape(',
+                   'bool encodeFrameValueStream(', 'bool flattenFrameValueToTape(',
                    'bool extractFrameValueStrings(', 'wire::readToken(*this, false)',
                    'wire::writeTyped(writer,', 'wire::vectorTag(') +
             locate(sources, 'io/hash_codec.cpp', 'decodeFrameValue(', 'encodeFrameValue(') +

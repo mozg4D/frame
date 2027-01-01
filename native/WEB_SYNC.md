@@ -18,6 +18,8 @@ Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for acceptance criteria.
 
 [StockLayout](src/editor/stock_layout.cpp) resolves the physical blanks on each sheet through nested Instance pivots. Both hosts supply the requested cages, transforms and generator occurrence counts. Explicit references take priority over repeated solids. Only equal placements of the same profile on the same sheet can satisfy additional uses. A spare has no matching consumer in the scene. The label alone cannot identify a part. Run the paired `stock/` cases after changing Instance, Symmetry or Cloner evaluation.
 
+For an unrecognized hardware standard in an imported file, keep its authored value. `scene.inspect` reports the effective catalogue geometry in `hardwareWarning`. Check `creation/hardware-warning` after changing the resolver or the inspection record.
+
 ## Navigation and surface visibility
 
 [Cursor zoom and the UV view](src/core/pure_math.cpp) consume wheel motion, drag deltas and pinch distances in both editors. The window adapters supply pane dimensions, pointer positions and device units. Compare the anchor before and after a gesture with `camera-lines-cpu`, `viewLive` and `highresTexturesUv`. Check projection representability after computing the requested scale.
@@ -29,6 +31,8 @@ Run `twoSidedSurface` in the browser and `Phase4WorklistPaging`, `Meshletizer` a
 ## Scene Control and scene publication
 
 [pack_programs.py](cmake/pack_programs.py) extracts the same program and control mount code from the editor for WebView2. Register input handlers on each panel root, including separate window documents. A program may submit joint and cable changes in successive calls. Keep replies in order and publish the settled pose once. [SceneStore](src/scene/scene_history.cpp) folds compatible samples of an active gesture, retaining its initial and final values. Include live followers in an authored gesture. Live-only transforms stay outside history. Releasing a slider must never publish an intermediate reset.
+
+[Profile dependencies](src/editor/replica_graph.cpp) drive both placement and shape changes. Repeat an input across direct, hidden and replicated profiles when testing invalidation. Keep CAD work out of unrelated branches. Fold joint, path and follower samples in one gesture. A reversal to the starting state preserves Redo.
 
 Run `programs/control-gesture` on both hosts with short and long drags. Compare history bytes and replay the path vertices, tangents and followers. `Wave5SceneControlAndFirstClicks` checks the desktop panel, overlays and child windows. Run `scene-control-ai` in the browser as well.
 

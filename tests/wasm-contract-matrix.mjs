@@ -1250,7 +1250,11 @@ export async function wasmContractMatrix() {
           assert.equal(uri,name+'.mtl');
           return Buffer.from('newmtl '+name+'\nKd 1 1 0\n');
         }), nut:host.hardwareSelection(6,'unknown','',0),
-        bolt:host.hardwareSelection(8,'DIN 912','M6',21)
+        bolt:host.hardwareSelection(8,'DIN 912','M6',21),
+        warning:host.hardwareSelection(8,'DIN 7985','M3',20,true),
+        alias:host.hardwareSelection(8,'DIN7985','M3',20,true),
+        swivel:host.hardwareSelection(6,'T-slot swivel','M3',0,true),
+        washer:host.hardwareSelection(7,'DIN 7985','M3',0,true)
       })));
       result=await api.booleanRun(0,box(),box(1,0.5));
     } finally { JSON.parse=parse; JSON.stringify=stringify; }
@@ -1259,6 +1263,10 @@ export async function wasmContractMatrix() {
     assert.equal(nut.size,'M6');
     assert.equal(bolt.dimensions.d,6);
     assert.equal(bolt.length,20,'tie uses the first listed length');
+    assert.deepEqual(views[0].warning,{unrecognizedType:'DIN 7985',effectiveType:'DIN 912',effectiveSize:'M3',effectiveLength:20});
+    assert.deepEqual(views[0].washer,{unrecognizedType:'DIN 7985',effectiveType:'DIN 125',effectiveSize:'M3'});
+    assert.equal(views[0].alias,null);
+    assert.equal(views[0].swivel,null);
     assert.deepEqual(presets.map(p=>p.presetIndex),Array.from({length:32},(_,i)=>i+1));
     assert(options.mesh && hardware.nutTypes.length && hardware.washerTypes.length);
     assert.equal(mesh.materials[0].name,name);
@@ -3425,18 +3433,18 @@ export async function wasmContractMatrix() {
     const tiny = 2 ** -30;
     // 1. Batched LCA-cancelling relativeFrames at 10 km + Cloner parent boundary
     const rels = core.relativeFrames([
-      { parent: 0xffffffff, kind: 1, flags: 0, local: T(1e7, -2e7, 3e7), world: T(1e7, -2e7, 3e7) },
-      { parent: 0, kind: 2, flags: 0, local: T(10 + tiny, 0, 0), world: T(1e7 + 10 + tiny, -2e7, 3e7) },
-      { parent: 0, kind: 2, flags: 0, local: T(10, 0, 0), world: T(1e7 + 10, -2e7, 3e7) },
-      { parent: 0, kind: 12, flags: 0, local: T(500, 0, 0), world: T(1e7 + 500, -2e7, 3e7) },
-      { parent: 3, kind: 2, flags: 0, local: T(7, 8, 9), world: T(7, 8, 9) }
+      { parent: 0xffffffff, type: "group", flags: 0, local: T(1e7, -2e7, 3e7), world: T(1e7, -2e7, 3e7) },
+      { parent: 0, type: "mesh", flags: 0, local: T(10 + tiny, 0, 0), world: T(1e7 + 10 + tiny, -2e7, 3e7) },
+      { parent: 0, type: "mesh", flags: 0, local: T(10, 0, 0), world: T(1e7 + 10, -2e7, 3e7) },
+      { parent: 0, type: "cloner", flags: 0, local: T(500, 0, 0), world: T(1e7 + 500, -2e7, 3e7) },
+      { parent: 3, type: "mesh", flags: 0, local: T(7, 8, 9), world: T(7, 8, 9) }
     ], [[1, 2], [4, 0xffffffff]]);
     assert.equal(rels.length, 2);
     assert.ok(Math.abs(rels[0][12] - tiny) < 1e-12, '10 km LCA cancellation failed: ' + rels[0][12]);
     assert.deepEqual([rels[1][12], rels[1][13], rels[1][14]], [7, 8, 9]);
 
-    const pending = [{kind:13}, {parent:0,local:T(10+tiny,0,0)}, {parent:0,local:T(10,0,0)},
-      {parent:0,flags:32,sourceSlot:4}, {pivot:T(5,0,0)}, {kind:13,parent:4}];
+    const pending = [{type:"render"}, {parent:0,local:T(10+tiny,0,0)}, {parent:0,local:T(10,0,0)},
+      {parent:0,flags:32,sourceSlot:4}, {pivot:T(5,0,0)}, {type:"render",parent:4}];
     const reads = [], world = i => {
       reads.push(i);
       core.surfaceCofactor(T(7,8,9)); // World evaluation can reuse the host scratch.
@@ -3481,6 +3489,32 @@ export async function wasmContractMatrix() {
     assert.deepEqual(Array.from(affected(tree,[2])), [6,2,1,0,4,4]);
     assert.deepEqual(Array.from(affected(tree,[1,2])), [6,3,1,0,4,4]);
     assert.deepEqual(Array.from(affected(tree,[3])), [2,0,0,1,0,0]);
+    const shapeRows=[
+      {type:'group'}, {type:'spline',parent:0}, {type:'square',parent:0}, {type:'instance',params:{object:0}},
+      {type:'spline_patch'}, {type:'instance',parent:4,params:{object:3}},
+      {type:'instance',params:{object:4}}, {type:'sweep'}, {type:'instance',parent:7,params:{object:0}},
+      {type:'extrude'}, {type:'instance',parent:9,params:{object:1}}, {type:'boolean'}
+    ].map((r,id)=>({...r,id}));
+    const changedShapes=()=>affected(shapeRows,[1],2);
+    let shape=changedShapes();
+    assert.equal(shape.firstPatch[1],4);
+    assert.equal(shape.firstPatch[2],4);
+    assert.deepEqual([1,2,4,6,7,9].map(i=>shape.scope[i]),[1,0,8,4,0,8]);
+    const candidates=ids=>Array.from(affected(shapeRows,ids,true)).flatMap((v,i)=>v&24?[i]:[]);
+    assert.deepEqual(candidates([0]),[4,9]);
+    assert.deepEqual(candidates([3]),[4]);
+    assert.deepEqual(candidates([6]),[]);
+    assert.deepEqual(candidates([7]),[7]);
+    shapeRows[3].enabled=false;
+    shapeRows[9].parent=11;
+    assert.deepEqual(candidates([0]),[9,11]);
+    shape=changedShapes();
+    assert.equal(shape.firstPatch[1],0xffffffff);
+    assert.equal(shape.scope[4],0);
+    assert.equal(shape.scope[11],16);
+    shapeRows[3].enabled=true;
+    shapeRows[3].params.object=5;
+    assert.throws(changedShapes,/Invalid replica dependencies/);
     const movedFan=affected(fan,[0],true);
     assert.deepEqual(Array.from(movedFan.slice(0,2)),[1,1]);
     assert.equal(movedFan.slice(2).every(v=>v===4),true);
@@ -5171,6 +5205,14 @@ export async function wasmContractMatrix() {
       assert.ok(Object.is(back.nums[1], -0));
       const strs = codec.strings(wire);
       assert.ok(strs.has(sample.str) && strs.has(sample.lone) && strs.has('nested'));
+      // Replacers marshal individual number tokens, plain arrays use packed Float64 blocks.
+      for (const numbers of [[1, -2, 3], [0, 2147483647, -2147483648], [1, 5, 2147483648], [1, 2, -0], sample.nums]) {
+        const packed = codec.encode(numbers);
+        assert.deepEqual(codec.encode(numbers, (_key, value) => value), packed);
+        assert.deepEqual(codec.decode(packed), numbers);
+      }
+      const mixed = [1, 2, 3, { [sample.lone]: sample.str, again: sample.lone }, sample.f64.subarray(1)];
+      assert.deepEqual(codec.decode(codec.encode(mixed)), mixed);
       // CommandKey canonical ordering (including UTF-8 supplementary scalar order) & root[3] undefined rule
       const k1 = codec.encode(['scene.update', { '\u{10000}': 1, '\uffff': 2, b: 1, a: 2 }, null, undefined], null, true);
       const k2 = codec.encode(['scene.update', { a: 2, b: 1, '\uffff': 2, '\u{10000}': 1 }, null, undefined], null, true);
@@ -5179,6 +5221,13 @@ export async function wasmContractMatrix() {
       assert.throws(() => codec.encode(['x', { a: NaN }, null, undefined], null, true), /Nonfinite command input/);
       assert.throws(() => codec.encode(['x', { a: new Uint8Array([1]) }, null, undefined], null, true), /Unsupported command view/);
     }
+    // A lone surrogate encoded as UTF-16 must not legitimize an ill-formed UTF-8 reference.
+    const utf16 = [6, 1, 0, 0, 0, 0, 0xd8];
+    const badUtf8 = [5, 3, 0, 0, 0, 0xed, 0xa0, 0x80];
+    assert.throws(() => core.fvEncode(0, Uint8Array.of(8, 2, 0, 0, 0, ...utf16, ...badUtf8)), /Invalid FrameValue string/);
+    assert.throws(() => core.fvEncode(0, Uint8Array.of(7, 7, 7, 0, 0, 0)), /Unsupported HASH typed value/);
+    assert.throws(() => core.fvEncode(0, Uint8Array.of(3, 0)), /Trailing FrameValue stream bytes/);
+    assert.deepEqual(core.fvEncode(0, Uint8Array.of(3)), Uint8Array.of(3));
     // Raw WASM ABI bounds/empty rejection
     const end = api.memory.buffer.byteLength;
     assert.equal(api.exports.frame_wasm_fv_encode_v1(2, 0, 1), 0);

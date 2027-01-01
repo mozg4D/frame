@@ -3,6 +3,9 @@
 #include "editor/command_service.hpp"
 #include "editor/selection.hpp"
 #include "editor/history_edit.hpp"
+#include "io/hash_codec.hpp"
+
+#include <bit>
 
 #include <utility>
 
@@ -330,6 +333,7 @@ void SceneStore::clearHistory() {
         adjustHistoryTextureLeases(entry, false);
     }
     history_.clear();
+    controlHistory_ = {};
     std::vector<HistoryTextureRef>{}.swap(historyTextureRefs_);
     std::unordered_map<u32, HistoryMeshSlotRefs>{}.swap(historyMeshRefs_);
     historyBytes_ = 0;
@@ -535,121 +539,249 @@ void SceneStore::publishHistory(HistoryEntry&& entry) {
     enforceHistoryBudget();
 }
 
-// Repeated changes of the same joints and cages need only the two end states.
-// Check the entire ordered set before moving any after-state. Extra actions
-// (e.g. a Morph update) retain their ordinary ordered inverses.
-static bool follows(const editor::transform::TransformBatch& first, const editor::transform::TransformBatch& last) {
-    if (!last.frozenPivots.empty() || first.edits.size() != last.edits.size()) return false;
-    for (size_t i = 0; i < first.edits.size(); ++i) {
-        const auto& a = first.edits[i];
-        const auto& b = last.edits[i];
-        if (a.owner != b.owner || a.mask != editor::transform::Local || b.mask != a.mask ||
-            a.afterLocal != b.beforeLocal) return false;
-    }
-    return true;
+// A slider can emit several commands per input, including a pose and a
+// separate follower. Fold only two *complete* adjacent copies of the same
+// sequence of absolute writes. A partial repeat remains fully replayable.
+namespace {
+using LocalBatch = editor::transform::TransformBatch;
+using SplineChange = MetaBeforeAfter<SplineNodeData>;
+
+bool sameControlSpline(const SplineNodeData& a, const SplineNodeData& b) {
+    const auto number = [](f64 x, f64 y) { return std::bit_cast<u64>(x) == std::bit_cast<u64>(y); };
+    const auto point = [&](Vec3d p, Vec3d q) { return number(p.x,q.x) && number(p.y,q.y) && number(p.z,q.z); };
+    const auto& x = a.cage;
+    const auto& y = b.cage;
+    return a.isSurfacePatch == b.isSurfacePatch && a.patchMode == b.patchMode && a.subdiv == b.subdiv &&
+        a.autoLod == b.autoLod && number(a.approxAngleDeg,b.approxAngleDeg) &&
+        x.version == y.version && x.nextId == y.nextId && number(x.approxAngle,y.approxAngle) &&
+        std::ranges::equal(x.vertices, y.vertices, [&](const SplineVertex& p, const SplineVertex& q) {
+            return p.id == q.id && point(p.pos,q.pos);
+        }) &&
+        std::ranges::equal(x.segments, y.segments, [&](const SplineSegment& p, const SplineSegment& q) {
+            return p.id == q.id && p.a == q.a && p.b == q.b && point(p.ha,q.ha) && point(p.hb,q.hb) &&
+                p.sequence == q.sequence && p.soft == q.soft && p.hasSoft == q.hasSoft &&
+                p.boundary == q.boundary && p.hasBoundary == q.hasBoundary &&
+                p.approxAngle.has_value() == q.approxAngle.has_value() &&
+                (!p.approxAngle || number(*p.approxAngle,*q.approxAngle));
+        }) &&
+        std::ranges::equal(x.sequences, y.sequences, [](const SplineSequence& p, const SplineSequence& q) {
+            return p.id == q.id && p.first == q.first && p.closed == q.closed && p.segments == q.segments;
+        }) &&
+        std::ranges::equal(x.freeHandles, y.freeHandles, [&](const SplineFreeHandle& p, const SplineFreeHandle& q) {
+            return p.vertex == q.vertex && point(p.in,q.in) && point(p.out,q.out);
+        }) &&
+        std::ranges::equal(x.sourceCells, y.sourceCells, [](const SplineCell& p, const SplineCell& q) {
+            return p.gridKind == q.gridKind && p.hasPlanar == q.hasPlanar && p.planar == q.planar &&
+                std::ranges::equal(p.loops, q.loops, [](const auto& left, const auto& right) {
+                    return std::ranges::equal(left, right, [](const SplineCellEdgeRef& l, const SplineCellEdgeRef& r) {
+                        return l.edge == r.edge && l.reversed == r.reversed;
+                    });
+                });
+        });
 }
 
-static void finishTransform(editor::transform::TransformBatch& first, const editor::transform::TransformBatch& last) {
+void finishTransform(LocalBatch& first, const LocalBatch& last) {
     for (size_t i = 0; i < first.edits.size(); ++i) first.edits[i].afterLocal = last.edits[i].afterLocal;
 }
 
-// FHB1 and the transform codec keep absolute before/after values. A lease
-// may be replaced only if it is fully covered by the ordered endpoint pair.
-static bool joinControlLease(HostLeaseKind kind, SceneStore::ControlLeasePair& pair) {
-    using namespace editor::history;
-    if (kind == HostLeaseKind::TransformMeta) {
-        editor::transform::TransformBatch a, b;
-        if (!decodeTransformBatch(pair.first, a) || !decodeTransformBatch(pair.last, b) || !follows(a, b)) return false;
-        finishTransform(a, b);
-        return encodeTransformBatch(a, pair.combined) && pair.first.size() == pair.combined.size();
-    }
-    HistoryBatch a, b;
-    if (kind != HostLeaseKind::UiSnapshot || !decodeHistoryBatch(pair.first, a) ||
-        !decodeHistoryBatch(pair.last, b) || a.records.size() != b.records.size()) return false;
-    for (size_t j = 0; j < a.records.size(); ++j) {
-        auto* x = std::get_if<ParamDeltaEdit>(&a.records[j]);
-        auto* y = std::get_if<ParamDeltaEdit>(&b.records[j]);
-        if (!x || !y || x->flags != (kParamHasParamsFv | kParamHasSplineBlob) || x->flags != y->flags ||
-            x->owner != y->owner || x->beforeType != x->afterType || y->beforeType != y->afterType ||
-            x->afterType != y->beforeType || x->afterParamsFv != y->beforeParamsFv ||
-            x->afterSplineBlob != y->beforeSplineBlob) return false;
-        x->afterParamsFv = std::move(y->afterParamsFv);
-        x->afterSplineBlob = std::move(y->afterSplineBlob);
-    }
-    return encodeHistoryBatch(a, pair.combined);
+// A wrapper containing selection, hierarchy or any other metadata cannot be
+// replaced by a plain history batch. Keep it intact in the ordered journal.
+std::vector<u8>* controlPayload(std::span<const u8> snapshot, hash::FrameValue& root) {
+    if (!hash::readParametersSnapshot(snapshot, root) || !root.isObject() || root.objectVal.size() != 1) return nullptr;
+    auto& [key, data] = root.objectVal.front();
+    if (key != "historyBatch" || data.kind != hash::FrameValue::Kind::TypedBytes || data.typedVal.arrayKind != 0)
+        return nullptr;
+    return &data.typedVal.bytes;
 }
 
-static bool canFoldControlSample(const HistoryEntry& first, const HistoryEntry& last,
-                                 std::span<SceneStore::ControlLeasePair> leases) {
-    using editor::transform::TransformBatch;
-    if (first.ops.size() != last.ops.size() || first.hasAuthor || last.hasAuthor ||
-        !first.textureLeases.empty() || !last.textureLeases.empty()) return false;
-    if (!leases.empty() && leases.size() != first.ops.size()) return false;
-    for (size_t i = 0; i < first.ops.size(); ++i) {
-        const auto& a = first.ops[i];
-        const auto& b = last.ops[i];
-        if (!leases.empty()) {
+struct ControlFold {
+    // Repeating the same channel twice in one period needs its intermediate
+    // preconditions. A local frame and a spline on the same owner are independent.
+    std::unordered_set<Guid128, Guid128Hash> locals, shapes;
+    bool changed = false;
+    bool returnedLocal = false;
+
+    bool transforms(const LocalBatch& first, const LocalBatch& last) {
+        if (!last.frozenPivots.empty() || first.edits.empty() || first.edits.size() != last.edits.size()) return false;
+        const auto equal = [](const SceneFrame& a, const SceneFrame& b) {
+            return a.metreAxes() == b.metreAxes() &&
+                std::memcmp(a.rawValues().data(), b.rawValues().data(), sizeof(editor::PackedFrame)) == 0;
+        };
+        for (size_t i = 0; i < first.edits.size(); ++i) {
+            const auto& a = first.edits[i];
+            const auto& b = last.edits[i];
+            if (a.owner != b.owner || a.mask != editor::transform::Local || b.mask != a.mask ||
+                !equal(a.afterLocal, b.beforeLocal) || !locals.insert(a.owner).second) return false;
+            if (equal(a.beforeLocal, b.afterLocal)) returnedLocal = true;
+            else changed = true;
+        }
+        // An empty transform cannot carry a pivot freeze or share a mixed
+        // result. Keep those complete commands instead of losing a side effect.
+        return !returnedLocal || (!changed && first.frozenPivots.empty());
+    }
+
+    bool spline(const HistoryOp& a, const HistoryOp& b) {
+        const auto* l = std::get_if<HistoryEntityMetaOp>(&a);
+        const auto* r = std::get_if<HistoryEntityMetaOp>(&b);
+        if (!l || !r || l->field != EntityMetaField::SplineData || r->field != l->field ||
+            l->entityGuid != r->entityGuid || !shapes.insert(l->entityGuid).second) return false;
+        const auto* first = std::get_if<SplineChange>(&l->payload);
+        const auto* last = std::get_if<SplineChange>(&r->payload);
+        if (!first || !last || !sameControlSpline(first->after, last->before)) return false;
+        if (!changed) changed = !sameControlSpline(first->before, last->after);
+        return true;
+    }
+
+    bool join(HostLeaseKind kind, SceneStore::ControlLeasePair& pair) {
+        using namespace editor::history;
+        if (kind == HostLeaseKind::TransformMeta) {
+            LocalBatch a, b;
+            if (!decodeTransformBatch(pair.first, a) || !decodeTransformBatch(pair.last, b) || !transforms(a, b))
+                return false;
+            if (returnedLocal) return true;
+            finishTransform(a, b);
+            return encodeTransformBatch(a, pair.combined);
+        }
+        hash::FrameValue left, right;
+        auto* first = controlPayload(pair.first, left);
+        const auto* last = controlPayload(pair.last, right);
+        HistoryBatch a, b;
+        if (!first || !last || !decodeHistoryBatch(*first, a) || !decodeHistoryBatch(*last, b) ||
+            a.records.empty() || a.records.size() != b.records.size()) return false;
+        for (size_t i = 0; i < a.records.size(); ++i) {
+            auto* x = std::get_if<ParamDeltaEdit>(&a.records[i]);
+            auto* y = std::get_if<ParamDeltaEdit>(&b.records[i]);
+            if (!x || !y || !(x->flags & kParamHasParamsFv) ||
+                (x->flags & ~(kParamHasParamsFv | kParamHasSplineBlob | kParamHasName)) ||
+                x->flags != y->flags || x->owner != y->owner || !shapes.insert(x->owner).second ||
+                x->beforeType != x->afterType || y->beforeType != y->afterType || x->afterType != y->beforeType ||
+                x->afterName != y->beforeName || x->afterParamsFv != y->beforeParamsFv ||
+                x->afterSplineBlob != y->beforeSplineBlob) return false;
+            x->afterName = std::move(y->afterName);
+            x->afterParamsFv = std::move(y->afterParamsFv);
+            x->afterSplineBlob = std::move(y->afterSplineBlob);
+            if (!changed) changed = !x->isNoOp();
+        }
+        // Return the complete HASH snapshot. Its encoded length can cross
+        // a varint boundary independently of the raw FHB1 payload length.
+        std::vector<u8> encoded;
+        return encodeHistoryBatch(a, *first) && hash::encodeFrameValue(left, encoded) &&
+            hash::appendHashRecord(pair.combined, hash::K::parameters, hash::RecordType::Value, encoded, false);
+    }
+};
+} // namespace
+
+SceneStore::ControlSample SceneStore::recordControlSample(u64 gesture, UndoMark first,
+                                                          std::vector<ControlLeasePair>* leases) {
+    auto& undo = history_.branch(true);
+    if (!gesture || !first.seq || history_.recording() || activeTransfer_.active || historyReplay_ ||
+        undo.empty() || undo.back().seq < first.seq) return ControlSample::Recorded;
+    if (undo.back().seq != first.seq) {
+        // A non-atomic API call can issue more than one independent edit.
+        // Group only the completed suffix whose first sequence survived.
+        const auto start = history_.since(first.seq);
+        if (start >= undo.size() || undo[start].seq != first.seq) return ControlSample::Recorded;
+        coalesceUndoEntriesSince(start, "Scene Control");
+        if (undo.empty() || undo.back().seq != first.seq) return ControlSample::Recorded;
+    }
+    auto& src = undo.back();
+    const size_t n = undo.size();
+    if (n < 2 || controlHistory_.gesture != gesture || controlHistory_.replay != historyReplayRevision_ ||
+        controlHistory_.seq != undo[n - 2].seq || controlHistory_.next != first.seq) {
+        controlHistory_ = {gesture, src.seq, historyReplayRevision_, history_.mark(), src.ops.size(), 0};
+        return ControlSample::Recorded;
+    }
+    auto& dst = undo[n - 2];
+    const size_t total = dst.ops.size() + src.ops.size();
+    auto period = controlHistory_.period;
+    // Look for the first sample width at the next possible start. An
+    // unsuccessful complete comparison consumes a doubling of the prefix.
+    // Partial samples cost only their append, even on heterogeneous input.
+    if (period && total - period > period) period = 0;
+    if (!period && src.ops.size() == controlHistory_.firstWidth) period = dst.ops.size();
+    auto append = [&] {
+        coalesceUndoEntriesSince(n - 2, "Scene Control");
+        controlHistory_.period = period;
+        controlHistory_.next = history_.mark();
+        return ControlSample::Recorded;
+    };
+    if (!period || total - period != period) return append();
+    const size_t width = period;
+    period = 0;
+    if (dst.hasAuthor || src.hasAuthor || !dst.textureLeases.empty() || !src.textureLeases.empty())
+        return append();
+    auto next = [&](size_t i) -> HistoryOp& {
+        const size_t j = i + width;
+        return j < dst.ops.size() ? dst.ops[j] : src.ops[j - dst.ops.size()];
+    };
+    // Only the journal knows the exact previous sequence and the replay
+    // barrier. Ask the host for those payloads, never for a guessed ID range.
+    const bool request = leases && leases->empty();
+    if (leases && !request && leases->size() != width) return append();
+    ControlFold fold;
+    for (size_t i = 0; i < width; ++i) {
+        const auto& a = dst.ops[i];
+        const auto& b = next(i);
+        if (leases) {
             const auto* l = std::get_if<HistoryHostLeaseOp>(&a);
             const auto* r = std::get_if<HistoryHostLeaseOp>(&b);
-            auto& pair = leases[i];
-            if (!l || !r || l->kind != r->kind || l->leaseId != pair.retained || r->leaseId != pair.next ||
-                l->flags != kLeaseHasAsyncApply || r->flags != l->flags || pair.first.size() > l->approxBytes ||
-                pair.last.size() > r->approxBytes || !joinControlLease(l->kind, pair)) return false;
-        } else if (auto* x = std::get_if<TransformBatch>(&a)) {
-            const auto* y = std::get_if<TransformBatch>(&b);
-            if (!y || !follows(*x, *y)) return false;
-        } else {
-            const auto* l = std::get_if<HistoryEntityMetaOp>(&a);
-            const auto* r = std::get_if<HistoryEntityMetaOp>(&b);
-            if (!l || !r || l->field != EntityMetaField::SplineData || r->field != l->field ||
-                l->entityGuid != r->entityGuid ||
-                !std::holds_alternative<MetaBeforeAfter<SplineNodeData>>(l->payload) ||
-                !std::holds_alternative<MetaBeforeAfter<SplineNodeData>>(r->payload)) return false;
-        }
-    }
-    return true;
-}
-
-bool SceneStore::recordControlSample(u64 gesture, UndoMark first, std::span<ControlLeasePair> leases) {
-    bool folded = false;
-    auto& undo = history_.branch(true);
-    if (!gesture || history_.recording() || undo.empty() || undo.back().seq != first.seq) return false;
-    const auto n = undo.size();
-    if (n >= 2 && controlHistory_.gesture == gesture && controlHistory_.replay == historyReplayRevision_ &&
-        controlHistory_.seq == undo[n - 2].seq) {
-        auto& dst = undo[n - 2];
-        auto& src = undo.back();
-        if (canFoldControlSample(dst, src, leases)) {
-            folded = true;
-            const u64 oldBytes = computeEntryBytes(dst) + computeEntryBytes(src);
-            const u64 oldUi = dst.uiBytes() + src.uiBytes();
-            for (size_t i = 0; i < dst.ops.size(); ++i) {
-                using editor::transform::TransformBatch;
-                if (!leases.empty()) {
-                    auto& lease = std::get<HistoryHostLeaseOp>(dst.ops[i]);
-                    const auto& pair = leases[i];
-                    lease.approxBytes = lease.approxBytes - pair.first.size() + pair.combined.size();
-                    if (lease.kind == HostLeaseKind::UiSnapshot) lease.uiBytes = lease.approxBytes;
-                } else if (auto* x = std::get_if<TransformBatch>(&dst.ops[i])) {
-                    finishTransform(*x, std::get<TransformBatch>(src.ops[i]));
-                } else {
-                    auto after = [](HistoryOp& op) -> SplineNodeData& {
-                        return std::get<MetaBeforeAfter<SplineNodeData>>(std::get<HistoryEntityMetaOp>(op).payload).after;
-                    };
-                    after(dst.ops[i]) = std::move(after(src.ops[i]));
-                }
+            if (!l || !r || l->kind != r->kind ||
+                (l->kind != HostLeaseKind::UiSnapshot && l->kind != HostLeaseKind::TransformMeta) ||
+                l->flags != kLeaseHasAsyncApply || r->flags != l->flags) return append();
+            if (request) {
+                auto& pair = leases->emplace_back();
+                pair.retained = l->leaseId;
+                pair.next = r->leaseId;
+            } else {
+                auto& pair = (*leases)[i];
+                if (pair.retained != l->leaseId || pair.next != r->leaseId || pair.first.size() > l->approxBytes ||
+                    pair.last.size() > r->approxBytes || !fold.join(l->kind, pair)) return append();
             }
-            if (!leases.empty()) evictHostLeases(src);
-            undo.pop_back();
-            historyBytes_ = satAdd64(historyBytes_ - oldBytes, computeEntryBytes(dst));
-            historyUiBytes_ = satAdd64(historyUiBytes_ - oldUi, dst.uiBytes());
-        } else {
-            coalesceUndoEntriesSince(n - 2, "Scene Control");
+        } else if (const auto* x = std::get_if<LocalBatch>(&a)) {
+            const auto* y = std::get_if<LocalBatch>(&b);
+            if (!y || !fold.transforms(*x, *y)) return append();
+        } else if (!fold.spline(a,b)) {
+            return append();
         }
     }
-    if (undo.empty()) { controlHistory_ = {}; return false; }
-    controlHistory_ = {gesture, undo.back().seq, historyReplayRevision_};
-    return folded;
+    if (request) return ControlSample::NeedLeases;
+    if (fold.changed && fold.returnedLocal) return append();
+
+    const u64 oldBytes = computeEntryBytes(dst) + computeEntryBytes(src);
+    const u64 oldUi = dst.uiBytes() + src.uiBytes();
+    historyBytes_ -= oldBytes;
+    historyUiBytes_ -= oldUi;
+    if (!fold.changed) {
+        evictHostLeases(src);
+        evictHostLeases(dst);
+        undo.resize(n - 2);
+        controlHistory_ = {};
+        return ControlSample::Recorded;
+    }
+    for (size_t i = 0; i < width; ++i) {
+        if (leases) {
+            auto& lease = std::get<HistoryHostLeaseOp>(dst.ops[i]);
+            const auto& pair = (*leases)[i];
+            lease.approxBytes = lease.approxBytes - pair.first.size() + pair.combined.size();
+            if (lease.kind == HostLeaseKind::UiSnapshot) lease.uiBytes = lease.approxBytes;
+            const auto& discarded = std::get<HistoryHostLeaseOp>(next(i));
+            if (hostLeases_.evictLease) hostLeases_.evictLease(discarded.leaseId, discarded.kind);
+        } else if (auto* x = std::get_if<LocalBatch>(&dst.ops[i])) {
+            finishTransform(*x, std::get<LocalBatch>(next(i)));
+        } else {
+            auto after = [](HistoryOp& op) -> SplineNodeData& {
+                return std::get<SplineChange>(std::get<HistoryEntityMetaOp>(op).payload).after;
+            };
+            after(dst.ops[i]) = std::move(after(next(i)));
+        }
+    }
+    dst.ops.resize(width);
+    undo.pop_back();
+    historyBytes_ = satAdd64(historyBytes_, computeEntryBytes(dst));
+    historyUiBytes_ = satAdd64(historyUiBytes_, dst.uiBytes());
+    controlHistory_.period = width;
+    controlHistory_.next = history_.mark();
+    return ControlSample::Replaced;
 }
 
 void SceneStore::coalesceUndoEntriesSince(UndoMark mark, std::string label) {
@@ -660,16 +792,31 @@ void SceneStore::coalesceUndoEntriesSince(size_t startDepth, std::string label) 
     auto& undo = history_.branch(true);
     if (history_.recording() || startDepth >= undo.size() || undo.size() - startDepth < 2u) return;
     auto& dst = undo[startDepth];
-    u64 bytes = computeEntryBytes(dst);
-    size_t ops = dst.ops.size(), textures = dst.textureLeases.size();
-    for (size_t i = startDepth + 1; i < undo.size(); ++i) {
-        bytes = satAdd64(bytes, computeEntryBytes(undo[i]));
-        ops += undo[i].ops.size();
-        textures += undo[i].textureLeases.size();
+    // Moving an inverse keeps its heap payload and all lease charges. Only
+    // entry storage changes. Avoid rescanning or reallocating the entire
+    // retained gesture on every new event.
+    const bool exact = historyBudget_.exactHostLeaseBytes;
+    bool host = false;
+    size_t ops = 0, textures = 0;
+    for (size_t i = startDepth; i < undo.size(); ++i) {
+        const auto& entry = undo[i];
+        ops += entry.ops.size();
+        textures += entry.textureLeases.size();
+        host |= exact && entry.hasHostLease();
     }
-    // Transfer all leases, with their existing reference counts, exactly as for an atomic batch.
-    dst.ops.reserve(ops);
-    dst.textureLeases.reserve(textures);
+    u64 removed = 0;
+    for (size_t i = startDepth; i < undo.size(); ++i) {
+        const auto& entry = undo[i];
+        if (!host) removed += entry.storageBytes();
+        else if (!entry.hasHostLease()) removed += entry.approxBytes();
+    }
+    auto reserve = [](auto& rows, size_t count) {
+        const size_t capacity = rows.capacity();
+        if (count > capacity)
+            rows.reserve(std::max(count, capacity + std::min(capacity / 2, rows.max_size() - capacity)));
+    };
+    reserve(dst.ops, ops);
+    reserve(dst.textureLeases, textures);
     dst.label = std::move(label);
     for (size_t i = startDepth + 1; i < undo.size(); ++i) {
         auto& src = undo[i];
@@ -678,7 +825,7 @@ void SceneStore::coalesceUndoEntriesSince(size_t startDepth, std::string label) 
         dst.textureLeases.insert(dst.textureLeases.end(), src.textureLeases.begin(), src.textureLeases.end());
     }
     undo.resize(startDepth + 1);
-    historyBytes_ = satAdd64(historyBytes_ - bytes, computeEntryBytes(dst));
+    historyBytes_ = satAdd64(historyBytes_ - removed, host ? 0u : dst.storageBytes());
     enforceHistoryBudget();
 }
 

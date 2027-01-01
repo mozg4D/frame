@@ -2,7 +2,7 @@
 // Verifies Web Floating Origin Sector math (Modeling Viewport + FramePathTracer),
 // Slang shared PBR/Curvature parity, and bidirectional binary HASH + SplinePatch interop.
 import assert from 'node:assert/strict';
-import {existsSync} from 'node:fs';
+import {existsSync, statSync} from 'node:fs';
 import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {execFileSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
@@ -335,13 +335,13 @@ export async function webSyncContractChecks(options = {}) {
   // ---------------------------------------------------------------------------
   await check('Bidirectional binary HASH v1 + SplinePatch interop (Web FrameHash <-> Native C++ hash_codec)', async () => {
     const candidates = [
-      options.nativeExe || process.env.FRAME_NATIVE_TESTS,
       join(root, 'native/build/cpu/frame_core_tests' + (process.platform === 'win32' ? '.exe' : '')),
       join(root, 'native/build/ReleaseStandalone/frame_tests.exe'),
       join(root, 'native/build/RelWithDebInfo/frame_tests.exe'),
-    ].filter(Boolean);
+    ].filter(existsSync).sort((a,b)=>statSync(b).mtimeMs-statSync(a).mtimeMs);
+    // A standalone rebuild must not be tested against an older CPU executable.
     // An explicitly selected missing executable must not fall back to another build.
-    const nativeExe = options.nativeExe || process.env.FRAME_NATIVE_TESTS || candidates.find(existsSync);
+    const nativeExe = options.nativeExe || process.env.FRAME_NATIVE_TESTS || candidates[0];
     if (!nativeExe || !existsSync(nativeExe)) {
       return {blocked: 'Native test executable is unavailable; set FRAME_NATIVE_TESTS or build native CPU tests', candidates};
     }
@@ -360,10 +360,12 @@ export async function webSyncContractChecks(options = {}) {
       const allIds = await reader.read(idx.get(H.K.all));
       assert.equal(allIds.length, 2, 'Web decoded 2 entities from native HASH');
       const matIds = await reader.read(idx.get(H.K.materials));
+      let material;
       assert.equal(matIds.length, 2, 'Web decoded 2 materials from native HASH');
       for (const mid of matIds) {
         const mp = await reader.read(idx.get(H.address(mid, 'parameters')));
         assert.equal(mp.length, 20, 'Material parameters must follow canonical 20-element layout');
+        material ??= Float64Array.from(mp);
       }
       // Verify geometry decoded via Web ZIP+PREDICT restore matches native triangle counts!
       const pos0 = await reader.read(idx.get(H.address(allIds[0], 'positions')));
@@ -390,13 +392,16 @@ export async function webSyncContractChecks(options = {}) {
         const a = z * 11 + x, b = a + 1, c = a + 11, d = c + 1;
         tris.push(a, b, d, a, d, c);
       }
+      // Preserve the channels, normal sign and optics from the native writer.
+      // The former fixture used percentages as channel indices and normalY = 0.
+      material.set([24,72,55,0,22,92,0,0]);
       const records = [
         [H.K.version, H.T.uint32, new Uint32Array([1])],
         [H.K.all, H.T.ids, [objA, objB]],
         [H.K.units, H.T.bytes, new Uint8Array([2, 2])],
         [H.K.materials, H.T.ids, [matUid]],
         [H.address(matUid, 'name'), H.T.text, 'WebCopper'],
-        [H.address(matUid, 'parameters'), H.T.float64, new Float64Array([24, 72, 55, 0, 22, 92, 0, 0, 0, 50, 100, 0, 1, 1, 0, 0, 0, 1.5, 0, 0])],
+        [H.address(matUid, 'parameters'), H.T.float64, material],
         [H.address(objA, 'name'), H.T.text, 'WebGrid'],
         [H.address(objA, 'matrix'), H.T.float64, new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 500, 1000, -250])],
         [H.address(objA, 'tags'), H.T.ids, [tagUid]],
@@ -418,6 +423,12 @@ export async function webSyncContractChecks(options = {}) {
       assert.equal(verOut.materials, 1);
       assert.equal(verOut.importedEntities, 2);
       assert.equal(verOut.importedMeshes, 1);
+      const malformed = new Float64Array([24,72,55,0,22,92,0,0,0,50,100,0,1,1,0,0,0,1.5,0,0]);
+      const badPath = join(dir, 'bad-material.hash'), id = H.address(matUid,'parameters');
+      packedBlobs[records.findIndex(r=>r[0]===id)] = (await H.pack({id,type:H.T.float64,value:malformed})).blob;
+      await writeFile(badPath, new Uint8Array(await new Blob(packedBlobs).arrayBuffer()));
+      assert.throws(()=>execFileSync(nativeExe,['--verify-hash='+badPath],{encoding:'utf8',stdio:'pipe'}),
+        e=>e.status===1 && JSON.parse(e.stderr).error==='Invalid HASH material parameters record');
       assert.equal(verOut.totalVertices, 121);
       assert.equal(verOut.totalTriangles, 200);
 

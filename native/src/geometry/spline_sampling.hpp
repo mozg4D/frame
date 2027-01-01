@@ -124,7 +124,13 @@ CubicHit refineCubic(const Vec3d cp[4], Vec2d cursor, f64 lo, f64 hi, const Proj
 
 f64 normalizeAngleDeg(f64 angleDeg);
 f64 splineTurnIntegral(const Vec3d cp[4], f64 lo, f64 hi, f64 tolerance);
-void stationaryParameters(const Vec3d cp[4], std::vector<f64>& outRoots);
+struct InteriorTurns {
+    std::vector<f64> stationary;
+    bool narrow = false;
+};
+
+InteriorTurns stationaryParameters(const Vec3d cp[4]);
+
 // One transient solver per cage. A borrowed row is valid until the next
 // adaptive sampling call on this thread or the end of the batch.
 class AdaptiveBatch {

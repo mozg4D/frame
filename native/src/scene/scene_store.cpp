@@ -63,11 +63,15 @@ u64 snapshotHeapBytes(const EntitySnapshot& snap) {
     return bytes;
 }
 
+u64 HistoryEntry::storageBytes() const {
+    return sizeof(HistoryEntry) + stringHeapBytes(label) + vectorHeapBytes(ops) + vectorHeapBytes(textureLeases);
+}
+
 u64 HistoryEntry::approxBytes() const {
     // Every vector element occupies sizeof(HistoryOp), even if its active
     // alternative is only a transform. The variant's inline objects must not
     // then be added again: only their separately allocated payload is counted.
-    u64 total = sizeof(HistoryEntry) + stringHeapBytes(label) + vectorHeapBytes(ops) + vectorHeapBytes(textureLeases);
+    u64 total = storageBytes();
     for (const auto& op : ops) {
         std::visit([&](const auto& item) {
             using T = std::decay_t<decltype(item)>;

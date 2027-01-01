@@ -3962,7 +3962,8 @@ FRAME_WASM_EXPORT const uint32_t* frame_wasm_hardware_catalog_v1() {
 FRAME_WASM_EXPORT const frame::parametric::HardwareChoice* frame_wasm_hardware_choice_v1(
     uint32_t kind, const char* type, uint32_t typeLen, const char* size, uint32_t sizeLen, double length) {
     using namespace frame::parametric;
-    static_assert(sizeof(HardwareChoice) == 16 && offsetof(HardwareChoice, length) == 8);
+    static_assert(offsetof(HardwareChoice, length) == 8 && offsetof(HardwareChoice, unrecognizedType) == 16 &&
+                  sizeof(HardwareChoice::unrecognizedType) == 1);
     if (kind < 6u || kind > 8u ||
         (typeLen && (!type || !readableRange(type, typeLen, 1u, 1u))) ||
         (sizeLen && (!size || !readableRange(size, sizeLen, 1u, 1u)))) {

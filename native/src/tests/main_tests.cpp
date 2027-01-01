@@ -22260,6 +22260,21 @@ static void testU4iCreationAndParams() {
         CHECK(validateAndNormalizeParams(ObjectType::Bolt, nullptr, badBolt, ParamMode::Create, {}, vr) ==
               ParamStatus::HardwareInvalidSize,
               "U4i Bolt rejects explicit unsupported size for chosen family");
+        const auto badType = hash::FrameValue::makeString("DIN 7985");
+        hash::FrameValue unknownBolt = hash::FrameValue::makeObject();
+        unknownBolt.set("type", badType);
+        for (const auto mode : {ParamMode::Create, ParamMode::Update}) {
+            CHECK(validateAndNormalizeParams(ObjectType::Bolt, &boltBase, unknownBolt, mode, {}, vr) ==
+                  ParamStatus::HardwareInvalidType, "An explicit unknown hardware family is rejected");
+        }
+        boltBase.set("type", badType);
+        boltBase.set("size", hash::FrameValue::makeString("M3"));
+        hash::FrameValue lengthOnly = hash::FrameValue::makeObject();
+        lengthOnly.set("length", hash::FrameValue::makeNumber(20.0));
+        CHECK(validateAndNormalizeParams(ObjectType::Bolt, &boltBase, lengthOnly, ParamMode::Update, {}, vr) ==
+              ParamStatus::Ok && vr.effectiveParams.getString("type") == "DIN 7985" &&
+              !vr.normalizedPatch.findKey("type") && vr.hardware.lengthMm == 20.0,
+              "A length edit keeps an imported label until the author chooses a different type");
 
         hash::FrameValue instConflict = hash::FrameValue::makeObject();
         instConflict.set("object", hash::FrameValue::makeString("Cube"));
@@ -23013,6 +23028,64 @@ static void testU4lHistoryAndBatch() {
               decodeHistoryBatch(bigEnc, bigDec) &&
               std::get<SelectionEdit>(bigDec.records[0]).afterOrdered.size() == 10000u,
               "U4l uncapped 10000-element SelectionEdit round-trips without arbitrary cap");
+    }
+
+    // A non-atomic pose has a cage and a local frame. An independent
+    // follower submits once after each pose under the same control gesture.
+    {
+        SceneStore store;
+        EntityCreateDesc profile{};
+        profile.kind = EntityKind::Spline;
+        profile.splineData.cage.vertices.push_back({"v0", {0., 0., 0.}});
+        const auto path = store.createEntity(profile);
+        EntityCreateDesc joint{};
+        joint.kind = EntityKind::Group;
+        joint.hasExplicitPivot = true;
+        const auto driver = store.createEntity(joint);
+        const auto follower = store.createEntity(joint);
+        store.clearHistory();
+        auto local = [&](EntityId id, f64 x) {
+            const auto before = store.localFrames()[store.toDense(id)];
+            const SceneFrame after(Mat4d::translation({x, 0., 0.}));
+            store.setLocalTransform(id, after);
+            TransformDeltaEntry delta;
+            delta.items.push_back({id, before, after});
+            store.commitTransformDelta(std::move(delta));
+        };
+        auto pose = [&](f64 x) {
+            const auto mark = store.undoMark();
+            auto next = *store.splineData(path);
+            next.cage.vertices[0].pos.x = x;
+            store.setSplineData(path, std::move(next), true);
+            local(driver, x);
+            store.recordControlSample(42, mark);
+        };
+        auto follow = [&](f64 x) {
+            const auto mark = store.undoMark();
+            local(follower, -x);
+            store.recordControlSample(42, mark);
+        };
+        auto matches = [&](f64 x) {
+            return store.splineData(path)->cage.vertices[0].pos.x == x &&
+                store.localTransforms()[store.toDense(driver)].translationVec().x == x &&
+                store.localTransforms()[store.toDense(follower)].translationVec().x == -x;
+        };
+        for (int i = 1; i <= 12; ++i) {
+            pose(i);
+            if (i > 1) CHECK(store.undoDepth() == 1 && store.historyBranch(true).back().ops.size() == 5, "Partial follower keeps its exact inverses");
+            follow(i);
+        }
+        CHECK(store.undoDepth() == 1 && store.historyBranch(true).back().ops.size() == 3 &&
+              store.undo() && matches(0) && store.redo() && matches(12),
+              "Scene Control retains only complete local and cage endpoints through Undo and Redo");
+        pose(13); follow(13);
+        CHECK(store.undoDepth() == 2, "Replay prevents a later input from joining an earlier control gesture");
+        pose(12); follow(12);
+        CHECK(store.undoDepth() == 1 && matches(12) && store.undo() && matches(0),
+              "Exact return removes only the latest gesture, preserving the previous Undo");
+        const auto idle = store.undoMark();
+        store.recordControlSample(42, idle);
+        CHECK(store.redoDepth() == 1 && store.redo() && matches(12), "An idle sample cannot clear Redo");
     }
 
     // 2. U13b SceneStore::HistoryJournal<HistoryEntry> + HistoryHostLeaseOp byte-budget, C-16, stepped transfer & BatchSession
@@ -23812,7 +23885,43 @@ static void testPlaUvRows() {
           "PLA cannot animate an unrelated mesh that reused the slot and indices");
 }
 
+static void testTypedUvColumns() {
+    SceneStore scene;
+    std::vector<CanonicalMesh> meshes;
+    scene.setCanonicalMeshesRef(&meshes);
+    scene.ensureDefaultMaterial();
+    editor::CommandBus bus;
+    editor::registerCoreSceneCommands(bus, scene, nullptr, &meshes);
+    const std::string p = "[0,0,0, 10,0,0, 0,10,0]", i = "[0,1,2]";
+    const auto created = bus.dispatch("mesh.create", {{"name", std::string("UV")}, {"vertices", p}, {"indices", i}});
+    CHECK(created.ok, "Typed UV input fixture");
+    if (!created.ok) return;
+    const auto id = created.affectedEntity;
+    const auto replace = [&](const std::string& uv) {
+        return bus.dispatch("mesh.replace", {{"id", id}, {"vertices", p}, {"indices", i}, {"uv", uv}}).ok;
+    };
+    const auto set = [&](const std::string& uv) {
+        return bus.dispatch("uv.set", {{"id", id}, {"triangles", uv}}).ok;
+    };
+    const auto matches = [&](f32 u) {
+        const auto& m = meshes[scene.meshIndices()[scene.toDense(id)]];
+        return m.hasAuthoredUv && m.uvs.size() == 3 && m.uvs[0].x == u &&
+               std::signbit(m.uvs[0].y) && m.uvs[1].x == .25f && m.uvs[1].y == .5f &&
+               m.uvs[2].x == 1e-35f && m.uvs[2].y == 1.f;
+    };
+    CHECK(replace("[[0.1,-0.0],[0.25,[0.5]],1e-35,1]") && matches(.1f) &&
+          set("+.375, -0 0.25, .50 1e-35 +1") && matches(.375f),
+          "Typed scalar and pair readers accept nested values and strict direct-bus decimals");
+    const auto bytes = scene.historyBytes();
+    for (const char* invalid : {"[1,2,3,4,5]", "[1,2,3,4,5,6,7]", "[1,2,3,4,5,6e40]",
+                                "1 2 3 4 5 6,", "1 2 3 4 5 6x", "[1,2,3,4,5,null]"}) {
+        CHECK(!replace(invalid) && !set(invalid) && matches(.375f) && scene.historyBytes() == bytes,
+              "Malformed or overflowing UV data never publishes geometry or history");
+    }
+}
+
 static void testU5aMaterialsAndUv() {
+    testTypedUvColumns();
     testUvMeshPublication();
     testUvSplitRows();
     testPlaUvRows();
@@ -24215,19 +24324,19 @@ static void testU4nReplicaGraph(JobSystem& jobs) {
         std::vector<SceneNode> nodes(5);
         // 0: distant ancestor at 1e7 mm (10 km)
         nodes[0].parent  = kNone;
-        nodes[0].kind    = NodeKind::Group;
+        nodes[0].kind    = EntityKind::Group;
         nodes[0].localMm = Mat4d::translation({1e7, -2e7, 3e7}).packedAffine();
         nodes[0].worldMm = nodes[0].localMm;
         // 1: child A under ancestor at +2^-30 mm
         const f64 tiny = std::ldexp(1.0, -30);
         nodes[1].parent  = 0u;
-        nodes[1].kind    = NodeKind::Mesh;
+        nodes[1].kind    = EntityKind::Mesh;
         nodes[1].localMm = Mat4d::translation({10.0 + tiny, 0.0, 0.0}).packedAffine();
         nodes[1].worldMm = Mat4d::mulAffine(Mat4d::unpackAffine(nodes[0].worldMm.data()),
                                             Mat4d::unpackAffine(nodes[1].localMm.data())).packedAffine();
         // 2: child B under ancestor at +10.0 mm
         nodes[2].parent  = 0u;
-        nodes[2].kind    = NodeKind::Mesh;
+        nodes[2].kind    = EntityKind::Mesh;
         nodes[2].localMm = Mat4d::translation({10.0, 0.0, 0.0}).packedAffine();
         nodes[2].worldMm = Mat4d::mulAffine(Mat4d::unpackAffine(nodes[0].worldMm.data()),
                                             Mat4d::unpackAffine(nodes[2].localMm.data())).packedAffine();
@@ -24237,12 +24346,12 @@ static void testU4nReplicaGraph(JobSystem& jobs) {
 
         // 3: Cloner parent cuts transform inheritance; 4: child under Cloner
         nodes[3].parent  = 0u;
-        nodes[3].kind    = NodeKind::Cloner;
+        nodes[3].kind    = EntityKind::Cloner;
         nodes[3].localMm = Mat4d::translation({500.0, 0.0, 0.0}).packedAffine();
         nodes[3].worldMm = Mat4d::mulAffine(Mat4d::unpackAffine(nodes[0].worldMm.data()),
                                             Mat4d::unpackAffine(nodes[3].localMm.data())).packedAffine();
         nodes[4].parent  = 3u;
-        nodes[4].kind    = NodeKind::Mesh;
+        nodes[4].kind    = EntityKind::Mesh;
         nodes[4].localMm = Mat4d::translation({7.0, 8.0, 9.0}).packedAffine();
         nodes[4].worldMm = nodes[4].localMm;
         CHECK(objectRelativeFrame(nodes, 4u, kNone, rel) &&
@@ -24367,12 +24476,12 @@ static void testU4nReplicaGraph(JobSystem& jobs) {
         constexpr u32 kInsts = 10000u;
         std::vector<DirtyNode> nodes(kInsts + 3u);
         std::vector<u8> scope(nodes.size());
-        nodes[0].parent = kNone; nodes[0].kind = NodeKind::Group; // src group
-        nodes[1].parent = 0u;    nodes[1].kind = NodeKind::Mesh;  // src child
-        nodes[2].parent = kNone; nodes[2].kind = NodeKind::Cloner; nodes[2].sourceSlot = 0u; // Object Cloner targeting group
+        nodes[0].parent = kNone; nodes[0].kind = EntityKind::Group; // src group
+        nodes[1].parent = 0u;    nodes[1].kind = EntityKind::Mesh;  // src child
+        nodes[2].parent = kNone; nodes[2].kind = EntityKind::Cloner; nodes[2].sourceSlot = 0u; // Object Cloner targeting group
         for (u32 i = 0u; i < kInsts; ++i) {
             nodes[3u + i].parent = kNone;
-            nodes[3u + i].kind = NodeKind::Instance;
+            nodes[3u + i].kind = EntityKind::Instance;
             nodes[3u + i].sourceSlot = 0u;
         }
         std::vector<u32> dirty;
@@ -24396,6 +24505,42 @@ static void testU4nReplicaGraph(JobSystem& jobs) {
               "U4n visibility-only toggle on source descendant dirties dependent Instances");
         CHECK(scope[0] == 2u && scope[1] == 1u && scope[2] == 4u && scope.back() == 4u,
               "U4n changed source leaf keeps strict plugin ancestors separate from changed descendant slots");
+    }
+
+    // Edits on instanced groups reach Patch inputs, including replicas of
+    // the generator. Do not touch siblings or propagate through direct groups.
+    {
+        using E = EntityKind;
+        DirtyNode rows[] = {
+            {kNone, kNone, E::Group}, {0, kNone, E::Spline}, {0, kNone, E::Spline},
+            {kNone, 0, E::Instance}, {kNone, kNone, E::SplinePatch}, {4, 3, E::Instance},
+            {kNone, 4, E::Instance}, {kNone, kNone, E::Sweep}, {7, 0, E::Instance},
+            {kNone, kNone, E::Extrude}, {9, 1, E::Instance}, {kNone, kNone, E::Boolean}
+        };
+        u32 first[std::size(rows)]{};
+        u8 bits[std::size(rows)]{};
+        const u32 edited[] = {1};
+        std::vector<u32> dirty;
+        const DirtyClosureRequest request{{}, {}, bits, edited, first};
+        CHECK(computeDirtyReplicaClosure(rows, request, dirty) && first[1] == 4 && first[2] == 4 &&
+              bits[1] == 1 && !bits[2] && bits[4] == 8 && (bits[6] & 4) && !bits[7] && bits[9] == 8,
+              "A group Instance binds Patch inputs in order and leaves unrelated sweep inputs alone");
+        const u32 moved[] = {0};
+        CHECK(computeDirtyReplicaClosure(rows, DirtyClosureRequest{moved, {}, bits}, dirty) &&
+              bits[0] == 1 && bits[1] == 1 && bits[2] == 1 && bits[4] == 8 && !bits[7] && bits[9] == 8,
+              "Transform admission reaches the group profile but not an unsupported Sweep group");
+        const u32 link[] = {3};
+        CHECK(computeDirtyReplicaClosure(rows, DirtyClosureRequest{link, {}, bits}, dirty) &&
+              bits[4] == 8 && !bits[7] && !bits[9], "Moving a nested input only reaches its consuming Patch");
+        rows[3].disabled = 1;
+        rows[9].parent = 11;
+        CHECK(computeDirtyReplicaClosure(rows, DirtyClosureRequest{moved, {}, bits}, dirty) &&
+              !bits[4] && bits[9] == 8 && bits[11] == 16, "Disabled profile and nested Boolean pose candidates");
+        CHECK(computeDirtyReplicaClosure(rows, request, dirty) && first[1] == kNone &&
+              !bits[4] && (bits[11] & 16), "Disabled Instance and Boolean propagation");
+        rows[3].disabled = 0;
+        rows[3].sourceSlot = 5;
+        CHECK(!computeDirtyReplicaClosure(rows, request, dirty), "Reject a cyclic profile reference");
     }
 
     // 6. Exercise the production hierarchy, material inheritance and pick path.
@@ -27080,7 +27225,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
     // U14a: Portable C++23 FrameValue stream/tape/strings, MTL parser, binary PLY/VTK writers, Plant canopy shapes & garden PNGs
     {
         using namespace frame::hash;
-        // 1. FrameValue stream -> encodeWithFlags -> decode -> flattenToTape -> extractStrings
+        // 1. FrameValue host stream -> wire -> decode -> tape and strings
         std::vector<u8> stream;
         auto pushU32 = [&](u32 v) { const size_t at = stream.size(); stream.resize(at + 4u); std::memcpy(stream.data() + at, &v, 4u); };
         auto pushF64 = [&](f64 v) { const size_t at = stream.size(); stream.resize(at + 8u); std::memcpy(stream.data() + at, &v, 8u); };
@@ -27096,13 +27241,10 @@ static void testSharedPwaCore(JobSystem& jobs) {
         const u16 loneUnits[3] = {0xD800u, static_cast<u16>('x'), 0xDFFFu};
         for (u16 u : loneUnits) { stream.push_back(static_cast<u8>(u & 0xFFu)); stream.push_back(static_cast<u8>(u >> 8u)); }
 
-        FrameValue built{};
         std::string err;
-        CHECK(buildFrameValueFromStream(stream, ValueEncodeFlags::None, built, &err),
-              "U14a buildFrameValueFromStream decodes mixed object, -0.0, numeric array & lone surrogates");
-        std::vector<u8> wire, cmdWire, tape, strBlob;
-        CHECK(encodeFrameValueWithFlags(built, ValueEncodeFlags::None, wire, &err) && !wire.empty(),
-              "U14a encodeFrameValueWithFlags(None) encodes wire bytes");
+        std::vector<u8> wire, cmdWire, tape, strBlob, reference;
+        CHECK(encodeFrameValueStream(stream, ValueEncodeFlags::None, wire, &err) && !wire.empty(),
+              "U14a direct stream accepts mixed records, signed zero, packed numbers and lone surrogates");
         FrameValue roundTripped{};
         CHECK(decodeFrameValue(wire, roundTripped, &err) && roundTripped.isObject() && roundTripped.objectVal.size() == 3u,
               "U14a decodeFrameValue round-trips object cleanly");
@@ -27141,13 +27283,55 @@ static void testSharedPwaCore(JobSystem& jobs) {
         encodeFrameValueStringList(extracted, strBlob);
         CHECK(strBlob.size() > 8u && std::memcmp(strBlob.data(), "FVS1", 4u) == 0,
               "U14a encodeFrameValueStringList emits valid FVS1 payload");
-        normalizeNumericKindsToDouble(roundTripped);
-        CHECK(encodeFrameValueWithFlags(roundTripped, ValueEncodeFlags::CommandKey, cmdWire, &err) && !cmdWire.empty(),
-              "U14a normalizeNumericKindsToDouble + CommandKey encodes sorted keys");
+        CHECK(encodeFrameValue(roundTripped, reference, &err) && reference == wire,
+              "U14a ordered tree and direct host stream produce identical HASH bytes");
+        CHECK(encodeFrameValueStream(stream, ValueEncodeFlags::CommandKey, cmdWire, &err) && !cmdWire.empty(),
+              "U14a direct command stream produces canonical keys");
         FrameValue cmdDec{};
         CHECK(decodeFrameValue(cmdWire, cmdDec, &err) && cmdDec.objectVal[0].first == "a" &&
               cmdDec.objectVal[1].first == "b" && cmdDec.objectVal[2].first == "u",
               "U14a CommandKey sorts object members in UTF-8 scalar order");
+        normalizeNumericKindsToDouble(roundTripped);
+        const FrameValue* fields[] = {&roundTripped};
+        stream.insert(stream.begin(), {8u, 1u, 0u, 0u, 0u});
+        CHECK(encodeFrameValueKey(fields, reference) &&
+              encodeFrameValueStream(stream, ValueEncodeFlags::CommandKey, cmdWire, &err) && cmdWire == reference,
+              "U14a command stream and normalized native fields agree through nested key sorting");
+        stream.pop_back();
+        CHECK(!encodeFrameValueStream(stream, ValueEncodeFlags::None, wire, &err) && wire.empty() &&
+              err == "Invalid FrameValue string", "U14a truncated UTF-16 leaves no partial snapshot");
+        stream.clear();
+        stream.push_back(8u); pushU32(2u);
+        stream.push_back(6u); pushU32(1u); stream.push_back(0u); stream.push_back(0xd8u);
+        pushStr(unpaired.substr(0, 3));
+        CHECK(!encodeFrameValueStream(stream, ValueEncodeFlags::None, wire, &err) && wire.empty() &&
+              err == "Invalid FrameValue string", "U14a UTF-8 validation precedes intern lookup even for an existing WTF-8 key");
+        stream.clear();
+        const std::array values{-0., 4., 2147483648., std::numeric_limits<f64>::infinity()};
+        stream.push_back(10u); pushU32(static_cast<u32>(values.size()));
+        for (f64 value : values) pushF64(value);
+        const bool packed = encodeFrameValueStream(stream, ValueEncodeFlags::None, reference, &err);
+        stream.clear();
+        stream.push_back(8u); pushU32(static_cast<u32>(values.size()));
+        for (f64 value : values) { stream.push_back(4u); pushF64(value); }
+        CHECK(packed && !reference.empty() && reference.front() == 13u &&
+              encodeFrameValueStream(stream, ValueEncodeFlags::None, wire, &err) && wire == reference,
+              "U14a scalar and packed arrays share exact Float64 promotion");
+        stream.push_back(0u);
+        CHECK(!encodeFrameValueStream(stream, ValueEncodeFlags::None, wire, &err) && wire.empty() &&
+              err == "Trailing FrameValue stream bytes", "U14a invalid stream suffix cannot publish a valid prefix");
+        {
+            FrameValue materialized = FrameValue::makeArray(), projected = FrameValue::makeArray();
+            for (size_t i = 0; i < 17; ++i) {
+                auto& row = materialized.arrayVal.emplace_back(FrameValue::makeObject());
+                row.objectVal.emplace_back("name", FrameValue::makeString(i % 2 ? unpaired : "first"));
+                row.objectVal.emplace_back("tag", FrameValue::makeString(std::string(64, char('a' + i % 3))));
+            }
+            const FrameValueRows rows{&projected, materialized.arrayVal.size(),
+                [&](size_t i, FrameValue& slot) { slot = materialized.arrayVal[i]; }};
+            CHECK(encodeFrameValue(materialized, reference) && encodeFrameValueRows(projected, rows, wire) &&
+                  reference == wire, "U14a projected rows retain distinct string IDs when the slot is overwritten");
+        }
 
         {
             io::ObjMaterials tint;
@@ -27811,19 +27995,19 @@ static void testSharedPwaCore(JobSystem& jobs) {
 
         std::vector<f64> roots;
         const Vec3d cuspCp[4] = {{0,0,0}, {1,0,0}, {0,0,0}, {1,0,0}};
-        spline_sampling::stationaryParameters(cuspCp, roots);
+        roots = spline_sampling::stationaryParameters(cuspCp).stationary;
         CHECK(roots.size() == 1 && std::abs(roots[0] - .5) < 1e-12,
               "Cusp cubic reports the repeated zero of its derivative once");
         const Vec3d constant[4] = {{1,2,3}, {1,2,3}, {1,2,3}, {1,2,3}};
-        spline_sampling::stationaryParameters(constant, roots);
+        roots = spline_sampling::stationaryParameters(constant).stationary;
         CHECK(roots.empty(), "A constant segment has no isolated stationary knots");
         constexpr f64 s0 = .47, s1 = .471, product = s0*s1, sum = s0+s1;
         const Vec3d closeRoots[4] = {{}, {product,0,0}, {2*product-sum*.5,0,0}, {3*product-sum*1.5+1,0,0}};
-        spline_sampling::stationaryParameters(closeRoots, roots);
+        roots = spline_sampling::stationaryParameters(closeRoots).stationary;
         CHECK(roots.size() == 2 && std::abs(roots[0] - s0) < 1e-11 && std::abs(roots[1] - s1) < 1e-11,
               "Both stationary knots survive when x'(t) = 3(t-.47)(t-.471)");
         const Vec3d monoCp[4] = {{0,0,0}, {1,0,0}, {2,0,0}, {3,0,0}};
-        spline_sampling::stationaryParameters(monoCp, roots);
+        roots = spline_sampling::stationaryParameters(monoCp).stationary;
         CHECK(roots.empty(), "Monotone cubic has no stationary parameters");
 
         const f64 kArc = 4.0 * (std::sqrt(2.0) - 1.0) / 3.0;
@@ -27847,6 +28031,27 @@ static void testSharedPwaCore(JobSystem& jobs) {
               std::adjacent_find(split.begin(), split.end(), [](const auto& a, const auto& b) {
                   return !(a.t < b.t);
               }) == split.end(), "An isolated endpoint turn creates distinct knot parameters");
+
+        // P'/3 = (-4 + 46z, r(1 - 6z)), z = t(1 - t). Its direction
+        // turns monotonically to the midpoint and retraces the same arc.
+        for (const f64 r : {1e-5, 1e-7, 1e-10}) {
+            const Vec3d reverse[4] = {{}, {-4., r, 0.}, {15., -r, 0.}, {11., 0., 0.}};
+            const f64 expected = 2. * std::atan2(5.5 * r, -30. - .5 * r * r);
+            const f64 turn = spline_sampling::splineTurnIntegral(reverse, 0., 1., 1e-9);
+            CHECK(std::abs(turn - expected) <= 1e-9, "Both narrow reversals contribute their full turn");
+            const auto row = batch.sample(reverse, 13.);
+            bool ordered = row.size() >= 4;
+            f64 left = 0., right = 11.;
+            Vec3d prev{};
+            for (size_t k = 1; k < row.size(); ++k) {
+                const Vec3d point = spline_sampling::cubicPoint(reverse, row[k].t);
+                ordered &= row[k].t > row[k - 1].t && length(point - prev) > 0.;
+                left = std::min(left, point.x);
+                right = std::max(right, point.x);
+                prev = point;
+            }
+            CHECK(ordered && left < -.5 && right > 11.5, "CAD retains both excursions with distinct positions");
+        }
 
         // Shrinking a reused fit must reset both solver boundaries. Mirror the
         // controls to exercise independent cache keys for the reference rows.
@@ -29053,9 +29258,31 @@ static void testSharedPwaCore(JobSystem& jobs) {
                 CHECK(selected.size == size.key && selected.type == family.label &&
                       selected.lengths.data() == lengths.data() && selected.lengthMm == lengths.back(),
                       "Every hardware size borrows its trade length series");
+                for (const auto* label : {family.label, family.code}) {
+                    const auto picked = parametric::chooseHardware(SplineShapeType::Bolt, label, size.key, lengths.back(), true);
+                    CHECK(!picked.unrecognizedType && &bolts[picked.family] == &family &&
+                          &family.rows[picked.size] == &size && picked.length == lengths.back(),
+                          "Recognized hardware labels and stored codes resolve to the same geometry");
+                }
                 ++series;
             }
             CHECK(series == 85, "All nominal bolt sizes");
+            parametric::ParamSolidDesc imported{};
+            imported.shape = SplineShapeType::Bolt;
+            imported.hardwareType = "DIN 7985";
+            imported.hardwareSize = "M3";
+            const auto decoded = parametric::paramSolidFromSplineBlob(parametric::paramSolidToSplineBlob(imported));
+            const auto effective = parametric::chooseHardware(decoded.shape, decoded.hardwareType, decoded.hardwareSize,
+                                                              decoded.boltLengthMm(), true);
+            CHECK(decoded.hardwareType == imported.hardwareType && effective.unrecognizedType &&
+                  std::string_view(bolts[effective.family].label) == "DIN 912" &&
+                  std::string_view(bolts[effective.family].rows[effective.size].key) == "M3" && effective.length == 20,
+                  "SPL1 preserves the authored unknown type and identifies the catalogue row actually built");
+            auto adjusted = decoded;
+            adjusted.boltLength = 0.025;
+            parametric::editHardware(decoded, adjusted, "Imported");
+            CHECK(adjusted.hardwareType == imported.hardwareType && adjusted.boltLengthMm() == 25,
+                  "Changing length preserves the unknown label");
             const auto tie = parametric::selectHardware(SplineShapeType::Bolt, "DIN 912", "M2", 4.5);
             CHECK(tie.lengthMm == 4 && parametric::boltLengthsMmForTypeSize("DIN 7982 C-H", "unknown").data() ==
                   parametric::boltLengthsMmForTypeSize("DIN 7982 C-H", "ST4.2").data(),

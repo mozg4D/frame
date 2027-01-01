@@ -430,6 +430,43 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       closeVector(single.colors[0],linear.colors[1],0),single);
   });
 
+  add('creation/hardware-warning','primitives',async()=>{
+    const type='DIN 7985',params={type,size:'M3',length:20};
+    await rejected('scene.create',{type:'bolt',params});
+    const {hash}=await create('bolt','Imported screw',{params:{...params,type:'DIN 7991'}});
+    const binary=async()=>atob((await call('scene.export',{includeData:true})).base64.replace(/-/g,'+').replace(/_/g,'/'));
+    // Same UTF-8 byte count. Change the authored label in a real HASH without changing record sizes.
+    const saved=await binary();
+    check('HASH stores the original hardware type',saved.includes('DIN 7991'));
+    await call('scene.new');
+    await call('scene.open',{name:'unlisted-bolt.hash',base64:btoa(saved.replaceAll('DIN 7991',type))});
+    const warned=async(length=20)=>{
+      const row=await object(hash),w=row?.hardwareWarning;
+      check('Unknown label survives and identifies the rendered family',row?.params?.type===type&&
+        !row.buildError&&row.mesh?.triangles>0&&w?.unrecognizedType===type&&w.effectiveType==='DIN 912'&&
+        w.effectiveSize==='M3'&&w.effectiveLength===length,row);
+    };
+    await warned();
+    await rejected('scene.update',{id:hash,params:{type}});
+    await warned();
+    await call('scene.update',{id:hash,params:{length:25}});
+    await warned(25);
+    const again=await binary();
+    check('HASH stores only authored hardware data',again.includes(type)&&!again.includes('hardwareWarning'));
+    await call('scene.new');
+    await call('scene.open',{name:'unlisted-bolt-saved.hash',base64:btoa(again)});
+    await warned(25);
+    const corrected=async()=>{
+      const row=await object(hash);
+      check('An explicit valid choice clears the diagnostic',row?.params?.type==='DIN 7985 H'&&
+        !Object.hasOwn(row,'hardwareWarning')&&row.mesh?.triangles>0,row);
+    };
+    await call('scene.update',{id:hash,params:{type:'DIN 7985 H'}});
+    await corrected();
+    await history('undo');await warned(25);
+    await history('redo');await corrected();
+  });
+
   if(!nativeExtensions||managedPrograms)add('creation/bolt-render','primitives',async()=>{
     await create('render','Camera',{params:{renderer:'Viewport','resolution x':480,'resolution y':288,samples:1}});
     const bolt=await create('bolt','Library bolt',{params:{type:'DIN 912',size:'M8',length:40}});
@@ -1037,6 +1074,26 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       check('both stored Morph poses address the original vertex',closeVector(m.vertices[0].position,point,.0001),m);
       await checkRows('Morph evaluation',second);
     }
+  });
+  add('uv/typed-columns','uv',async()=>{
+    const geometry={vertices:[0,0,0,10,0,0,0,10,0],indices:[0,1,2]};
+    const id=await mesh(geometry,'Typed UVs'),uv=[.1,0,.25,.5,1e-5,1];
+    const inspect=async()=>(await call('uv.inspect',{id,includeTriangles:true})).triangles[0].uv.flat();
+    const matches=async expected=>{
+      const actual=await inspect();
+      check('exact Float32 UVs on the original corners',actual.length===6&&actual.every((v,i)=>v===Math.fround(expected[i])),actual);
+    };
+    await call('mesh.replace',{id,...geometry,uv});
+    await matches(uv);
+    const edit=[.375,...uv.slice(1)];
+    await call('uv.set',{id,triangles:edit});
+    for(const bad of [edit.slice(1),[...edit,2],[...edit.slice(0,5),1e40]]){
+      await rejected('mesh.replace',{id,...geometry,uv:bad});
+      await rejected('uv.set',{id,triangles:bad});
+    }
+    await matches(edit);
+    await history('undo');await matches(uv);
+    await history('redo');await matches(edit);
   });
   add('uv/exact-explicit-corners','uv',async()=>{
     const id=await mesh(),corners=Array.from({length:4},(_,i)=>[i+0.125,0.25,i+0.75,0.25,i+0.125,0.875]).flat();

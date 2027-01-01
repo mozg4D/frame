@@ -36,6 +36,8 @@ inline f64 angleBetween(const Vec3d& v0, const Vec3d& v1) {
     return std::atan2(hypot3(cr), o0.x * a0.x + o0.y * a0.y + o0.z * a0.z);
 }
 
+constexpr f64 kInverseTurnTolerance = 1e-10;
+
 struct TurnRate {
     Vec3d a{};
     Vec3d b{};
@@ -43,6 +45,7 @@ struct TurnRate {
     Vec3d d{};
     Vec3d e{};
     bool degenerate = false;
+    bool canReverse = false;
 
     explicit TurnRate(const Vec3d cp[4]) {
         for (i32 k = 0; k < 4; ++k) {
@@ -62,6 +65,45 @@ struct TurnRate {
         c = {hc.x / maxComp, hc.y / maxComp, hc.z / maxComp};
         d = {b.x - a.x, b.y - a.y, b.z - a.z};
         e = {c.x - b.x, c.y - b.y, c.z - b.z};
+
+        // If all velocity controls have a resolved common projection,
+        // their convex combinations cannot lose direction to cancellation.
+        const Vec3d axis = a + b + c;
+        const f64 margin = std::min({dot(a, axis), dot(b, axis), dot(c, axis)});
+        canReverse = margin <= 0. || margin * margin <= 3. * dot(axis, axis) * kResolution * kResolution;
+    }
+
+    static constexpr f64 kResolution = 8. * DBL_EPSILON / kInverseTurnTolerance;
+
+    bool checkTurn(f64 lo, f64 hi, f64 eps, bool converged, f64& theta) const {
+        // Restrict the quadratic velocity to this interval. The middle
+        // control follows from its constant second derivative.
+        bool sensitive = false;
+        const auto velocity = [&](f64 t) {
+            const f64 u = 1. - t;
+            const Vec3d x = a * (3. * u * u), y = b * (6. * u * t), z = c * (3. * t * t);
+            const Vec3d v = x + y + z;
+            if (!converged && dot(v, v) <= kResolution * kResolution * (dot(x, x) + dot(y, y) + dot(z, z))) {
+                sensitive = true;
+            }
+            return v;
+        };
+        const Vec3d p = velocity(lo), r = velocity(hi);
+        const Vec3d q = (p + r - (e - d) * (3. * (hi - lo) * (hi - lo))) * .5;
+        // Sparse quadrature can miss both peaks of a near reversal. Do
+        // not accept a small integral while the controls can turn back.
+        if (converged) return dot(p, q) >= 0. && dot(q, r) >= 0. && dot(p, r) >= 0.;
+        if (!sensitive) velocity((lo + hi) * .5);
+        if (!sensitive || dot(p, p) == 0. || dot(r, r) == 0.) return false;
+
+        // Near cancellation the rate loses relative precision. The arc
+        // of the velocity direction lies between its endpoint angle and
+        // the two control angles (variation diminishing under subdivision).
+        const f64 lower = angleBetween(p, r);
+        const f64 upper = angleBetween(p, q) + angleBetween(q, r);
+        if (upper >= kPiD || std::abs(upper - lower) > std::max(eps, DBL_EPSILON)) return false;
+        theta = lower;
+        return true;
     }
 
     f64 operator()(f64 t) const {
@@ -112,8 +154,12 @@ f64 turnIntegralVisit(const TurnRate& rate,
     // A narrow turn near a stationary control can be much smaller than a
     // fixed parameter step. Integrate it until the angular error is resolved
     // or the interval cannot be bisected in Float64.
-    if (std::abs(sum - whole) <= std::max(15.0 * eps, DBL_EPSILON) || !(a < m && m < b)) {
-        const f64 theta = std::max(0.0, sum + (sum - whole) / 15.0);
+    bool resolved = std::abs(sum - whole) <= std::max(15.0 * eps, DBL_EPSILON);
+    f64 theta = std::max(0.0, sum + (sum - whole) / 15.0);
+    if (rate.canReverse && (!resolved || theta < .5 * kPiD)) {
+        resolved = rate.checkTurn(a, b, eps, resolved, theta);
+    }
+    if (resolved || !(a < m && m < b)) {
         if (table) table->push_back({b, table->back().theta + theta, right});
         return theta;
     }
@@ -150,8 +196,8 @@ f64 splineTurnParameter(const TurnRate& rate,
     // Reuse both endpoint evaluations across the quadrature and its Newton step.
     for (;;) {
         const f64 slope = rate(t);
-        const f64 error = start.theta + turnIntegralRate(rate, start.t, t, start.slope, slope, 1e-10) - target;
-        if (std::abs(error) < 1e-10) return t;
+        const f64 error = start.theta + turnIntegralRate(rate, start.t, t, start.slope, slope, kInverseTurnTolerance) - target;
+        if (std::abs(error) < kInverseTurnTolerance) return t;
         if (error > 0.0) hi = t;
         else lo = t;
         const f64 next = slope > 1e-12 ? t - error / slope : kNaN;
@@ -364,14 +410,14 @@ ChordFit balanceChordTurns(const Vec3d cp[4], std::vector<f64> ts, f64 limit, Fi
     return fit;
 }
 
-bool nearStationarySubdivide(const Vec3d cp[4], f64 angleDeg, const std::vector<f64>& stationary,
+bool nearStationarySubdivide(const Vec3d cp[4], f64 angleDeg, const InteriorTurns& turns,
                              std::vector<AdaptiveBreak>& outBreaks) {
     const f64 scale = std::max({
         hypot3(cp[1] - cp[0]),
         hypot3(cp[2] - cp[0]),
         hypot3(cp[3] - cp[0]),
     });
-    if (!(scale > 0.0) || std::min(hypot3(cp[1] - cp[0]), hypot3(cp[3] - cp[2])) > 1e-5 * scale) {
+    if (!(scale > 0.0) || (!turns.narrow && std::min(hypot3(cp[1] - cp[0]), hypot3(cp[3] - cp[2])) > 1e-5 * scale)) {
         return false;
     }
     const f64 o = 64.0 * DBL_EPSILON * scale;
@@ -447,7 +493,7 @@ bool nearStationarySubdivide(const Vec3d cp[4], f64 angleDeg, const std::vector<
 
     // Preserve isolated reversals in the precision-sensitive endpoint path.
     // A cusp closer than roundoff to an endpoint has no distinct position.
-    for (f64 t : stationary) {
+    for (f64 t : turns.stationary) {
         if (hypot3(cubicDerivative(cp, t)) > o) continue;
         auto next = std::lower_bound(l.begin(), l.end(), t, [](const Entry& e, f64 x) { return e.t < x; });
         const Entry cusp{t, cubicPoint(cp, t), true};
@@ -624,19 +670,25 @@ CubicParameters cubicBernsteinRoots(const std::array<f64, 4>& vIn, f64 separatio
     return solveCubic(v, at, separation, includeStationary);
 }
 
-void stationaryParameters(const Vec3d cp[4], std::vector<f64>& outRoots) {
-    outRoots.clear();
-    const f64 tolerance = 1e-9 * std::max({
-        1.0,
+InteriorTurns stationaryParameters(const Vec3d cp[4]) {
+    InteriorTurns result;
+    auto& outRoots = result.stationary;
+    const f64 extent = std::max({
         hypot3(cp[1] - cp[0]),
         hypot3(cp[2] - cp[1]),
         hypot3(cp[3] - cp[2]),
     });
+    const f64 tolerance = 1e-9 * std::max(1., extent);
+    // At a speed minimum the turn radius is |P'|^2 / |P''|. Each
+    // acceleration control has length <= 12 * extent. Exclude axes that
+    // put the entire velocity hull safely outside a sub-resolution turn.
+    const f64 precision = 64. * DBL_EPSILON * extent;
+    const f64 cutoff = std::max(tolerance, std::sqrt((4. / 3.) * precision * extent));
     for (i32 axis = 0; axis < 3; ++axis) {
         const f64 a = (axis == 0 ? cp[1].x - cp[0].x : axis == 1 ? cp[1].y - cp[0].y : cp[1].z - cp[0].z);
         const f64 b = (axis == 0 ? cp[2].x - cp[1].x : axis == 1 ? cp[2].y - cp[1].y : cp[2].z - cp[1].z);
         const f64 c = (axis == 0 ? cp[3].x - cp[2].x : axis == 1 ? cp[3].y - cp[2].y : cp[3].z - cp[2].z);
-        if (std::min({a, b, c}) > tolerance || std::max({a, b, c}) < -tolerance) return;
+        if (std::min({a, b, c}) > cutoff || std::max({a, b, c}) < -cutoff) return result;
     }
     // Velocity is a quadratic Bezier. Its dot product with acceleration
     // gives the cubic derivative of squared speed, up to a positive factor.
@@ -645,7 +697,7 @@ void stationaryParameters(const Vec3d cp[4], std::vector<f64>& outRoots) {
     std::array<f64, 4> v{dot(a, d), (dot(a, e) + 2. * dot(b, d)) / 3.,
                         (2. * dot(b, e) + dot(c, d)) / 3., dot(c, e)};
     const f64 scale = std::max({std::abs(v[0]), std::abs(v[1]), std::abs(v[2]), std::abs(v[3])});
-    if (!(scale > 0.) || !std::isfinite(scale)) return;
+    if (!(scale > 0.) || !std::isfinite(scale)) return result;
     for (auto& value : v) value /= scale;
     // Keep velocity factored when testing sign near a multiple root.
     const auto velocity = [&](f64 t) {
@@ -654,12 +706,20 @@ void stationaryParameters(const Vec3d cp[4], std::vector<f64>& outRoots) {
     };
     const auto at = [&](f64 t) { return dot(velocity(t), d * (1. - t) + e * t) / scale; };
     const auto roots = solveCubic(v, at, 0., false);
-    const f64 roundoff = 8. * DBL_EPSILON * std::max({hypot3(a), hypot3(b), hypot3(c)});
+    const f64 roundoff = 8. * DBL_EPSILON * extent;
     for (size_t i = 0; i < roots.size(); ++i) {
         const f64 t = roots[i];
-        if (t <= 0. || t >= 1. || 3. * hypot3(velocity(t)) > tolerance) continue;
+        if (t <= 0. || t >= 1.) continue;
+        const f64 speed = hypot3(velocity(t));
+        if (speed > cutoff) continue;
         const f64 lo = i ? roots[i - 1] : 0., hi = i + 1 < roots.size() ? roots[i + 1] : 1.;
         if (at((lo + t) * .5) > 0. || at((t + hi) * .5) < 0.) continue;
+        // P' = 3V and P'' = 6D. A nonzero turn too narrow to place
+        // distinct samples uses the same precision check as short handles.
+        if (speed > roundoff && 3. * speed * speed <= 2. * precision * hypot3(d * (1. - t) + e * t)) {
+            result.narrow = true;
+        }
+        if (3. * speed > tolerance) continue;
         if (!outRoots.empty()) {
             // Cancellation can split a double zero. Distinguish the minima
             // only when the intervening velocity rises above roundoff.
@@ -671,13 +731,14 @@ void stationaryParameters(const Vec3d cp[4], std::vector<f64>& outRoots) {
         }
         outRoots.push_back(t);
     }
+    return result;
 }
 
 static void fitCubicBreaks(const Vec3d rel[4], f64 angle, std::vector<AdaptiveBreak>& outBreaks, FitScratch& scratch) {
-    std::vector<f64> stationary;
-    stationaryParameters(rel, stationary);
+    const auto turns = stationaryParameters(rel);
+    const auto& stationary = turns.stationary;
     std::vector<AdaptiveBreak> nearBreaks;
-    const bool hasNear = nearStationarySubdivide(rel, angle, stationary, nearBreaks);
+    const bool hasNear = nearStationarySubdivide(rel, angle, turns, nearBreaks);
     if (hasNear && (nearBreaks.size() <= 2 || (nearBreaks[0].flags & kBreakFlagPrecisionLimited) != 0u)) {
         outBreaks = std::move(nearBreaks);
         return;

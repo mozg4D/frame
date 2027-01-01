@@ -1980,10 +1980,20 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_history_v1(
             setLastError("Scene Control: unexpected sample data");
             return 0u;
         }
-        const bool folded = doc.scene.recordControlSample(gesture, {seq}, pairs);
+        const auto result = doc.scene.recordControlSample(gesture, {seq}, &pairs);
         auto out = makeHistoryHeader(true);
-        appendU32(out, folded ? count : 0);
-        if (folded) for (const auto& pair : pairs) appendBytes(out, pair.combined);
+        const bool request = result == SceneStore::ControlSample::NeedLeases;
+        const bool folded = result == SceneStore::ControlSample::Replaced;
+        appendU32(out, request ? static_cast<u32>(pairs.size()) : 0u);
+        if (request) for (const auto& pair : pairs) {
+            appendU64(out, pair.retained);
+            appendU64(out, pair.next);
+        }
+        appendU32(out, folded ? count : 0u);
+        if (folded) for (const auto& pair : pairs) {
+            appendU64(out, pair.retained);
+            appendBytes(out, pair.combined);
+        }
         appendPendingEvictions(out, doc);
         return storeBytesResult(std::move(out));
     }

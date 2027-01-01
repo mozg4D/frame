@@ -2196,20 +2196,10 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             std::vector<f32> cornerUvs;
             bool hasUvArg = false;
             bool allUvsFinite = true;
-            u32 uvFloatCount = 0u;
             if (const ValueArgument uvStr{args, "uv"}; uvStr && !uvStr.emptyText()) {
                 hasUvArg = true;
-                const auto uNums = uvStr.numbers();
-                uvFloatCount = static_cast<u32>(uNums.size());
-                if (uNums.size() == static_cast<size_t>(newTriCount) * 6u) {
-                    cornerUvs.reserve(uNums.size());
-                    for (f64 value : uNums) {
-                        const f32 uv = static_cast<f32>(value);
-                        if (!std::isfinite(uv)) allUvsFinite = false;
-                        cornerUvs.push_back(uv);
-                    }
-                    cm.hasAuthoredUv = true;
-                }
+                cornerUvs = uvStr.floats<f32>(allUvsFinite);
+                cm.hasAuthoredUv = true;
             }
 
             mesh_ops::MeshReplaceCheck repChk{};
@@ -2226,8 +2216,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             repChk.hasSourceFaces       = hasSourceFaces;
             repChk.sourceFaces          = sourceFaces;
             repChk.hasUv                = hasUvArg;
-            repChk.uvFloatCount         = uvFloatCount;
-            repChk.allUvsFinite         = allUvsFinite;
+            repChk.uvFloatCount         = static_cast<u32>(cornerUvs.size());
+            repChk.allUvsFinite         = allUvsFinite && cornerUvs.size() == repChk.uvFloatCount;
             std::string repErr;
             const auto repSt = mesh_ops::validateMeshReplace(repChk, &repErr);
             if (repSt != mesh_ops::Status::Ok) {

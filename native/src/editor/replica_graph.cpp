@@ -1,4 +1,5 @@
 #include "editor/replica_graph.hpp"
+#include "editor/profile.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -16,8 +17,8 @@ constexpr u32 kErrRadialCoordNonFinite   = 8u;
 constexpr u32 kErrMatrixCoordNonFinite   = 9u;
 constexpr u32 kErrInvalidSpec            = 12u;
 
-inline bool isReplicaKind(NodeKind k) noexcept {
-    return k == NodeKind::Instance || k == NodeKind::Symmetry || k == NodeKind::Cloner;
+inline bool isReplicaKind(EntityKind k) noexcept {
+    return k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner;
 }
 
 inline Mat4d unpackNodeFrame(const PackedFrame& pf) noexcept {
@@ -39,11 +40,11 @@ bool objectRelativeFrame(std::span<const SceneNode> nodes, u32 source, u32 targe
                          std::span<u8> requestedWorlds) {
     const auto parent = [&](u32 slot) {
         const u32 p = nodes[slot].parent;
-        return p < nodes.size() && nodes[p].kind == NodeKind::Cloner ? kNone : p;
+        return p < nodes.size() && nodes[p].kind == EntityKind::Cloner ? kNone : p;
     };
     const auto local = [&](u32 slot, bool& constrained) {
         const auto& node = nodes[slot];
-        constrained = (node.flags & kConstrainedPose) || node.kind == NodeKind::Camera;
+        constrained = (node.flags & kConstrainedPose) || node.kind == EntityKind::Camera;
         return unpackNodeFrame(node.localMm);
     };
     const auto worlds = [&](Mat4d& from, Mat4d& to) {
@@ -219,7 +220,10 @@ bool computeDirtyReplicaClosure(std::span<const DirtyNode> nodes,
                                 std::vector<u32>& outDirtyReplicaOwners) {
     outDirtyReplicaOwners.clear();
     const u32 n = static_cast<u32>(nodes.size());
-    const bool visibilityOnly = req.changedTransformSlots.empty();
+    const bool shape = !req.firstPatch.empty();
+    const bool visibilityOnly = !shape && req.changedTransformSlots.empty();
+    if (shape && (req.firstPatch.size() != n || !req.changedTransformSlots.empty() ||
+                  !req.changedVisibilitySlots.empty())) return false;
     const auto scope = req.scope;
     if (!scope.empty() && scope.size() != n) return false;
     if (n == 0u) return true;
@@ -238,7 +242,7 @@ bool computeDirtyReplicaClosure(std::span<const DirtyNode> nodes,
         }
     }
     auto childrenOf = [&](u32 slot) noexcept -> std::span<const u32> {
-        return {childIds.data() + childOffsets[slot], childOffsets[slot + 1u] - childOffsets[slot]};
+        return std::span<const u32>(childIds).subspan(childOffsets[slot], childOffsets[slot + 1u] - childOffsets[slot]);
     };
 
     // Step 1: Collect affected nodes.
@@ -251,7 +255,7 @@ bool computeDirtyReplicaClosure(std::span<const DirtyNode> nodes,
     // WITHOUT setting bit 1 on the Group itself (preserving Instance root visibility independence).
     std::vector<u8> affected(n, 0u);
     std::vector<u32> directSeeds;
-    directSeeds.reserve(std::min<size_t>(n, req.changedTransformSlots.size() + req.changedVisibilitySlots.size()));
+    directSeeds.reserve(std::min<size_t>(n, req.changedTransformSlots.size() + req.changedVisibilitySlots.size() + req.changedShapes.size()));
     std::vector<u32> sub;
     auto seedDown = [&](std::span<const u32> seeds, u8 childBit) {
         for (u32 s : seeds) {
@@ -284,11 +288,51 @@ bool computeDirtyReplicaClosure(std::span<const DirtyNode> nodes,
         }
     }
 
+    const bool pose = !req.changedTransformSlots.empty() && !scope.empty();
+    if (shape || pose) {
+        std::fill(req.firstPatch.begin(), req.firstPatch.end(), kNone);
+        const auto seed = [&](u32 slot, u8 bit) {
+            if (!affected[slot]) directSeeds.push_back(slot);
+            affected[slot] = 1;
+            if (!scope.empty()) scope[slot] |= bit;
+        };
+        for (u32 slot : req.changedShapes) {
+            if (slot >= n) return false;
+            seed(slot, 1);
+        }
+        auto read = [&](u32 slot) -> ProfileNode {
+            const auto& row = nodes[slot];
+            const auto source = !row.disabled && row.sourceSlot < n ? row.sourceSlot : kNone;
+            return profileInput(row.kind, source, childrenOf(slot));
+        };
+        for (u32 g = 0; g < n; ++g) {
+            const auto& row = nodes[g];
+            if (!profileGenerator(row.kind)) continue;
+            // A whole moving owner can change the lathe pivot. Otherwise
+            // consult only frames reachable along a real input path.
+            if (pose && affected[g]) {
+                scope[g] |= 8;
+                continue;
+            }
+            if (!visitProfileDependencies(row.kind, childrenOf(g), read, [&](u32 slot, ProfileChange input) {
+                if (pose) {
+                    if (affected[slot]) scope[g] |= 8;
+                    return;
+                }
+                if (input != ProfileChange::Geometry) return;
+                if (affected[slot]) seed(g, 8);
+                if (row.kind == EntityKind::SplinePatch && !row.disabled && req.firstPatch[slot] == kNone)
+                    req.firstPatch[slot] = g;
+            })) return false;
+        }
+        if (directSeeds.empty()) return true;
+    }
+
     // Build reverse sourceSlot -> dependent owner adjacency in O(N).
     std::vector<u32> revOffsets(static_cast<size_t>(n) + 1u, 0u);
     for (u32 i = 0u; i < n; ++i) {
         const u32 src = nodes[i].sourceSlot;
-        if (src < n && (nodes[i].kind == NodeKind::Instance || nodes[i].kind == NodeKind::Cloner)) {
+        if (src < n && (nodes[i].kind == EntityKind::Instance || nodes[i].kind == EntityKind::Cloner)) {
             ++revOffsets[src + 1u];
         }
     }
@@ -298,14 +342,14 @@ bool computeDirtyReplicaClosure(std::span<const DirtyNode> nodes,
         std::vector<u32> cursor = revOffsets;
         for (u32 i = 0u; i < n; ++i) {
             const u32 src = nodes[i].sourceSlot;
-            if (src < n && (nodes[i].kind == NodeKind::Instance || nodes[i].kind == NodeKind::Cloner)) {
+            if (src < n && (nodes[i].kind == EntityKind::Instance || nodes[i].kind == EntityKind::Cloner)) {
                 revEdges[cursor[src]++] = i;
             }
         }
     }
 
     if (visibilityOnly && revEdges.empty() &&
-        std::none_of(nodes.begin(), nodes.end(), [](const auto& n) { return n.kind == NodeKind::Cloner; }))
+        std::none_of(nodes.begin(), nodes.end(), [](const auto& n) { return n.kind == EntityKind::Cloner; }))
         return true;
 
     // Step 2: Upward + reverse-reference BFS in O(N + E).
@@ -323,6 +367,11 @@ bool computeDirtyReplicaClosure(std::span<const DirtyNode> nodes,
 
     for (size_t qi = 0u; qi < upQueue.size(); ++qi) {
         const u32 cur = upQueue[qi];
+        if (shape || pose) {
+            const auto k = nodes[cur].kind;
+            if (!scope.empty() && (k == EntityKind::Boolean || k == EntityKind::Unite)) scope[cur] |= 16;
+            if (shape && isReplicaKind(k)) dirtyReplica[cur] = 1;
+        }
         // Reverse references: Instance / Object Cloner pointing to `cur`.
         const u32 rBeg = revOffsets[cur];
         const u32 rEnd = revOffsets[cur + 1u];
@@ -333,7 +382,7 @@ bool computeDirtyReplicaClosure(std::span<const DirtyNode> nodes,
             // (and ancestors of its source root), EXCEPT when a strict descendant of the source
             // root was directly toggled (`affected[cur] & 2u`). An Object Cloner targeting `cur`
             // is affected whenever `cur`, any ancestor of `cur`, or any descendant of `cur` changed.
-            const bool isObjCloner = (nodes[dep].kind == NodeKind::Cloner);
+            const bool isObjCloner = (nodes[dep].kind == EntityKind::Cloner);
             if (!visibilityOnly || isObjCloner || (affected[cur] & 2u) != 0u) {
                 dirtyReplica[dep] = 1u;
                 affected[dep] |= 1u;
@@ -349,10 +398,10 @@ bool computeDirtyReplicaClosure(std::span<const DirtyNode> nodes,
         if (!visibilityOnly || (affected[cur] & 3u) != 0u || dirtyReplica[cur]) {
             const u32 p = nodes[cur].parent;
             if (p < n) {
-                if (nodes[p].kind == NodeKind::Symmetry || nodes[p].kind == NodeKind::Cloner) {
+                if (nodes[p].kind == EntityKind::Symmetry || nodes[p].kind == EntityKind::Cloner) {
                     if (!visibilityOnly) {
                         dirtyReplica[p] = 1u;
-                    } else if (nodes[p].kind == NodeKind::Cloner && childrenOf(p).size() > 1u &&
+                    } else if (nodes[p].kind == EntityKind::Cloner && childrenOf(p).size() > 1u &&
                                (affected[cur] & 2u) != 0u) {
                         // Multi-family Cloner: toggling visibility of a deep descendant (>=2 below Cloner)
                         // changes whether that family has active leaves.

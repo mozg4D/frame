@@ -722,22 +722,30 @@ console.log('SHA-256 vectors, chunk boundaries, unchanged export receipts, >16 M
 
 function shapeHistoryDriver(html,FrameHash,frameWasm,owners,instrument={}) {
  const code=extractBetween(html,'function frameShapeTypeId(type) {','function framePublishShapes(owners) {')+
+  extractBetween(html,'function frameApplySessionEvictions(evicted){','function frameLastUiLeaseSnapshot(){')+
+  extractBetween(html,'function controlPayload(id) {','async function call(name, args = {}, bridgeGuard')+
+  extractBetween(html,'function measureMetadataBytes(action){','function reserveArchiveBytes(')+
   extractBetween(html,'function checkpoint(before) {','function restore(value, heldAnimation = null) {');
  return Function('FrameHash','globalThis','nodes','structuredClone',`
    const byHash=new Map(nodes.map(n=>[n.nativeHash,n])),frameNodeByHash=id=>byHash.get(id);
    const frameChangedMaterials=new Set(),FrameAuthorData={changed(){}};
    const frameHostLeases=new Map(),frameHistoryPins=new Set(),frameHierarchySnapshots=new WeakSet();
-   const frameHistoryBudget={uiSlot:192},frameRetainedUiBytes=()=>0,FramePluginRecords={bytes:()=>0};
+   const frameHistoryBudget={uiSlot:192},frameRetainedUiBytes=()=>0,FramePluginRecords={bytes:()=>0,collect(){}};
    const window={},frameTrimHistory=()=>{},renderAttributes=()=>{},framePublishShapes=()=>{};
    const frameBatchContext=null,frameBatchDepth=0;
-   let frameUITransaction=0;
-   const frameSessionHistory=(op,options)=>globalThis.frameWasm.editorSessionHistory(globalThis.frameWasm.editorSession(),op,options);
+   const renderer=null,undoReservedBytes=0;
+   let frameUITransaction=0,frameLastHistorySerial=0,undoBytes=0;
    ${code}
    const live=(kind,hash)=>{const n=frameNodeByHash(hash);return n&&{exists:true,type:frameShapeTypeId(n.type),name:n.name};};
    const write=(bytes,undo)=>framePublishHistoryBatch(globalThis.frameWasm.replayHistoryBatch(bytes,live,undo));
    return {commit:action=>commit(action,false,{shapes:nodes}),capture:()=>frameCaptureShapeDelta(nodes),
      pack:framePackShapeDelta,restore:saved=>frameRestoreShapeCapture(saved,nodes),write,
-     last:()=>Array.from(frameHostLeases.values()).at(-1),record:frameSessionHistory};
+     local:blob=>{
+       const action={transformBatch:blob};
+       return commitHostMetadataLease(2,action,measureMetadataBytes(action),'Transform');
+     },
+     last:()=>Array.from(frameHostLeases.values()).at(-1),leases:frameHostLeases,
+     record:frameSessionHistory,sample:recordControlSample};
  `)(FrameHash,{frameWasm},owners,instrument.clone||structuredClone);
 }
 function shapeHistorySpline(count,t,id) {
@@ -795,11 +803,13 @@ export async function hashShapeHistoryChecks() {
   edit(1);const first=lease();
   assert.equal(opened,0);assert.equal(cloned,0);
   const middle=FrameValue.encode(rows);
-  assert.deepEqual(h.record(23,{gesture:41,first:first.id,pairs:[]}).combined,[]);
+  h.sample(41,first.id);
   edit(2);const last=lease(),end=FrameValue.encode(rows);
-  const {combined}=h.record(23,{gesture:41,first:last.id,pairs:[[first,last]]});
-  assert.equal(combined.length,1);
-  h.write(combined[0],true);
+  h.sample(41,last.id);
+  assert.equal(h.leases.size,1);
+  assert.equal(opened,0);
+  const combined=lease().bytes;
+  h.write(combined,true);
   assert.deepEqual(FrameValue.encode(rows),before);
   assert.equal(Object.hasOwn(rows[0].params,'saved'),true);
   assert.equal(Object.hasOwn(rows[0].params,'typed'),false);
@@ -809,7 +819,7 @@ export async function hashShapeHistoryChecks() {
   assert.deepEqual(FrameValue.encode(rows),middle);
   h.write(last.bytes,false);
   assert.deepEqual(FrameValue.encode(rows),end);
-  h.write(combined[0],true);h.write(combined[0],false);
+  h.write(combined,true);h.write(combined,false);
   assert.deepEqual(FrameValue.encode(rows),end);
   const stable=h.last();
   h.commit(()=>{});assert.equal(h.last(),stable);
@@ -828,6 +838,113 @@ export async function hashShapeHistoryChecks() {
   return {pass:true,checks:['Preview rollback preserves aliases and signed zero',
     'Scene Control folds two 15-owner spline updates with exact ordered and typed Undo/Redo',
     'No-op, field and spline removal, name and owner conflicts']};
+}
+
+export async function hashControlHistoryChecks() {
+  const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
+  const core=await freshBrowserCore(),owners=shapeHistoryOwners(2,2);
+  const [cage,solid]=owners;
+  solid.type='extrude';delete solid.splineData;
+  const h=shapeHistoryDriver(html,H,core,owners), op=h.record;
+  const matrix=t=>new Float64Array([1,0,0,0,1,0,0,0,1,t,0,0]);
+  const locals=new Map();
+  const shape=(t,wide=0)=>{
+    cage.params={angle:t};cage.splineData={n:t,text:'x'.repeat(wide)};
+    solid.name='Solid '+t;solid.params={offset:-t};
+  };
+  function reset(){
+    op(8);op(0,{exactHostLeaseBytes:true});shape(0);
+    for(const row of owners)locals.set(row.nativeHash,matrix(0));
+  }
+  function local(row,t){
+    const owner=row.nativeHash,beforeLocal=locals.get(owner),afterLocal=matrix(t);
+    const blob=core.planTransformBatch([{owner,mask:1,beforeLocal,afterLocal}]);
+    if(blob)assert.ok(h.local(blob));
+    locals.set(owner,afterLocal);
+  }
+  function event(fn,{gesture=7,atomic=false}={}){
+    const first=op(2).lastSerial+1;
+    if(atomic)assert.ok(op(17,{calls:2}).value);
+    fn();
+    if(atomic)assert.ok(op(18).committed);
+    h.sample(gesture,first);
+  }
+  function check(depth,count,redo=0){
+    const st=op(2);
+    assert.deepEqual([st.undoDepth,st.redoDepth,h.leases.size],[depth,redo,count]);
+    const all=[...op(22,{branchKind:1}).rows,...op(22,{branchKind:0}).rows];
+    assert.equal(all.length,count);
+    let actual=0,ui=0;
+    for(const row of all){
+      const lease=h.leases.get(row.leaseId);
+      assert.equal(row.approxBytes,lease.bytes);
+      if(lease.kind===1){
+        assert.equal(row.uiBytes,lease.uiSnapshot.byteLength+192);
+        ui+=row.uiBytes;
+      }
+      actual+=lease.bytes;
+    }
+    assert.deepEqual([st.historyBytes,st.uiBytes],[actual,ui]);
+  }
+  function replay(back,rollback=false){
+    let step=rollback?op(19):op(12,{isUndo:back});
+    assert.equal(step.kind,2);
+    while(step.kind===2){
+      const lease=h.leases.get(step.lease.leaseId);
+      if(lease.kind===1)h.write(H.openSnapshot(lease.uiSnapshot).historyBatch,step.isUndo);
+      else {
+        const tx=core.replayTransformBatch(lease.metadata.transformBatch,id=>({local:locals.get(id)}),step.isUndo);
+        for(const edit of tx.edits)locals.set(edit.hash,edit.local);
+      }
+      step=op(13,{hostOk:true});
+    }
+    assert.equal(step.kind,1);
+  }
+  function verify(t){
+    assert.equal(cage.splineData.n,t);
+    assert.equal(solid.name,'Solid '+t);
+    assert.ok(Object.is(solid.params.offset,-t));
+    assert.deepEqual(locals.get(cage.nativeHash),matrix(t));
+  }
+  const pose=(t,wide=0)=>{h.commit(()=>shape(t,wide));local(cage,t);};
+  for(const atomic of [false,true]){
+    reset();
+    for(let i=1;i<=4;i++){
+      event(()=>pose(i,i%2?0:20000),{atomic});check(1,2);
+    }
+    replay(true);verify(0);check(0,2,1);
+    replay(false);verify(4);check(1,2);
+    event(()=>pose(5));check(2,4); // replay is a barrier even with the same gesture ID
+    replay(true);verify(4);
+    event(()=>{});check(1,4,1);
+    assert.ok(op(17,{calls:2}).value);
+    assert.equal(op(17,{calls:2}).value,false);
+    event(()=>pose(7)); // pending inverses cannot join the live gesture
+    replay(true,true);verify(4);check(1,4,1);
+    replay(false);verify(5);
+  }
+  reset();
+  for(let i=1;i<=5;i++){
+    event(()=>pose(i),{atomic:true});
+    if(i>1)check(1,5); // the next follower has not arrived yet
+    event(()=>local(solid,-i));check(1,3);
+  }
+  replay(true);verify(0);assert.deepEqual(locals.get(solid.nativeHash),matrix(0));
+  replay(false);verify(5);assert.deepEqual(locals.get(solid.nativeHash),matrix(-5));
+  reset();
+  event(()=>pose(1));event(()=>pose(0));check(0,0);
+  assert.equal(op(12,{isUndo:true}).kind,0);assert.equal(op(12,{isUndo:false}).kind,0);
+  event(()=>pose(1));h.commit(()=>shape(2));event(()=>pose(3));check(3,5);
+  replay(true);assert.equal(cage.splineData.n,2);assert.deepEqual(locals.get(cage.nativeHash),matrix(1));
+  reset();
+  // An overlap within one period is order-sensitive. Preserve each inverse.
+  for(let t=0;t<3;t++)event(()=>{local(cage,2*t+1);local(cage,2*t+2);});
+  check(1,6);replay(true);assert.deepEqual(locals.get(cage.nativeHash),matrix(0));
+  replay(false);assert.deepEqual(locals.get(cage.nativeHash),matrix(6));
+  reset();
+  event(()=>pose(1));event(()=>pose(2),{gesture:8});check(2,4);
+  return {pass:true,checks:['Atomic and non-atomic mixed batches, partial followers, exact lease bytes',
+    'Return to origin, interrupted gestures, nested cancellation and ordered Undo/Redo']};
 }
 
 function hashValueWireChecks() {
@@ -876,6 +993,7 @@ function hashValueWireChecks() {
 export const hashCpuStages = [
   {id: "hashValueWire", run: hashValueWireChecks},
   {id: "hashShapeHistory", run: hashShapeHistoryChecks},
+  {id: "hashControlHistory", run: hashControlHistoryChecks},
   {id: "hashNativeState", run: hashNativeStateChecks},
   {id: "hashBulkReader", run: hashBulkReaderChecks},
   {id: "hashBinaryContract", run: hashBinaryContractChecks},

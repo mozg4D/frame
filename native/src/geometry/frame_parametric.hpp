@@ -71,6 +71,10 @@ struct ParamSolidDesc {
     ExactMmEntry exactHeight{};
     ExactMmEntry exactTotalHeight{};
     ExactMmEntry exactBoltLength{};
+
+    f64 boltLengthMm() const {
+        return exactBoltLength.resolve(boltLength, unitScale > 1e-12 ? 1.0 / unitScale : 1000.0);
+    }
 };
 
 struct ParamSplineDesc {
@@ -167,7 +171,13 @@ struct HardwareFamily {
     std::span<const HardwareSize> sizes() const { return {rows, count}; }
 };
 std::span<const HardwareFamily> hardwareFamilies(SplineShapeType shape);
-struct HardwareChoice { u32 family, size; f64 length; };
+struct HardwareChoice {
+    u32 family, size;
+    f64 length;
+    // Geometry can still render an imported label outside the catalogue.
+    // The original text remains in the authored descriptor.
+    bool unrecognizedType = false;
+};
 HardwareChoice chooseHardware(SplineShapeType shape, std::string_view type, std::string_view size,
                               f64 lengthMm, bool allowCodes = false);
 
@@ -183,7 +193,7 @@ struct HardwareSelection {
 // Resolve omitted or incompatible dependent values in family, size, length order.
 // Command admission separately requires that every explicit choice is exact.
 HardwareSelection selectHardware(SplineShapeType shape, std::string_view type, std::string_view size,
-                                 f64 preferredLengthMm);
+                                 f64 preferredLengthMm, bool retainAuthoredType = false);
 void                     clampHardwareToCatalogue(ParamSolidDesc& desc);
 std::string              hardwareAutoName(const ParamSolidDesc& desc);
 std::string              editHardware(const ParamSolidDesc& before, ParamSolidDesc& next, std::string_view name);

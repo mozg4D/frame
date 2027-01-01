@@ -7,6 +7,7 @@
 #include "editor/view_state.hpp"
 #include <bit>
 #include <cstring>
+#include <type_traits>
 
 namespace frame::editor::reply {
 
@@ -204,83 +205,131 @@ std::string toLowerCopy(std::string_view s) {
     return out;
 }
 
-std::vector<f64> ValueArgument::numbers() const {
-    const auto& root = value();
-    std::vector<f64> out;
+static bool readDecimal(std::string_view trimmed, size_t& i, f64& v) {
+    const size_t start = i;
+    if (trimmed[i] == '+' || trimmed[i] == '-') ++i;
+    if (i >= trimmed.size()) return false;
+    bool hasDigit = false;
+    if (trimmed[i] == '0' && i + 1 < trimmed.size() && (trimmed[i + 1] == 'x' || trimmed[i + 1] == 'X')) {
+        return false;
+    }
+    while (i < trimmed.size() && std::isdigit(static_cast<unsigned char>(trimmed[i]))) {
+        hasDigit = true;
+        ++i;
+    }
+    if (i < trimmed.size() && trimmed[i] == '.') {
+        ++i;
+        while (i < trimmed.size() && std::isdigit(static_cast<unsigned char>(trimmed[i]))) {
+            hasDigit = true;
+            ++i;
+        }
+    }
+    if (!hasDigit) return false;
+    if (i < trimmed.size() && (trimmed[i] == 'e' || trimmed[i] == 'E')) {
+        ++i;
+        if (i < trimmed.size() && (trimmed[i] == '+' || trimmed[i] == '-')) ++i;
+        const size_t expDigits = i;
+        while (i < trimmed.size() && std::isdigit(static_cast<unsigned char>(trimmed[i]))) ++i;
+        if (i == expDigits) return false;
+    }
+    const std::string tok(trimmed.substr(start, i - start));
+    char* ep = nullptr;
+    v = std::strtod(tok.c_str(), &ep);
+    if (!ep || ep != tok.c_str() + tok.size() || !std::isfinite(v)) return false;
+    if (i >= trimmed.size()) return true;
+    const size_t sepStart = i;
+    while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
+    bool sawComma = false;
+    if (i < trimmed.size() && trimmed[i] == ',') {
+        sawComma = true;
+        ++i;
+        while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
+    }
+    if (sawComma && i >= trimmed.size()) return false; // trailing comma
+    if (!sawComma && i == sepStart) return false;       // trailing garbage attached to number
+    return true;
+}
+
+static bool visitNumbers(const FrameValue& root, const std::string* text, auto&& append) {
     if (root.kind == FrameValue::Kind::Array) {
-        out.reserve(root.arrayVal.size());
         std::vector<std::span<const FrameValue>> parents;
         std::span<const FrameValue> remaining = root.arrayVal;
         for (;;) {
-            if (remaining.empty()) {
+            size_t i = 0;
+            for (; i < remaining.size(); ++i) {
+                const auto& node = remaining[i];
+                if (node.kind != FrameValue::Kind::Double) break;
+                if (!std::isfinite(node.dblVal)) return false;
+                append(node.dblVal);
+            }
+            if (i == remaining.size()) {
                 if (parents.empty()) break;
                 remaining = parents.back();
                 parents.pop_back();
                 continue;
             }
-            const auto& node = remaining.front();
-            remaining = remaining.subspan(1);
-            if (node.kind == FrameValue::Kind::Double && std::isfinite(node.dblVal)) out.push_back(node.dblVal);
-            else if (node.kind == FrameValue::Kind::Array) {
-                if (!remaining.empty()) parents.push_back(remaining);
-                remaining = node.arrayVal;
-            } else return {};
+            const auto& node = remaining[i];
+            if (node.kind != FrameValue::Kind::Array) return false;
+            if (i + 1 < remaining.size()) parents.push_back(remaining.subspan(i + 1));
+            remaining = node.arrayVal;
         }
-        return out;
+        return true;
     }
-    if (!text_) return {};
-    std::string_view trimmed = *text_;
+    if (!text) return false;
+    std::string_view trimmed = *text;
     while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.front()))) trimmed.remove_prefix(1);
     while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back()))) trimmed.remove_suffix(1);
     // Strict plain finite decimal list (e.g. "42" or "0.2,0.3" or "10 20 30"):
     // reject any stray characters, hex floats, NaN/Inf, or empty/trailing commas.
     size_t i = 0;
     while (i < trimmed.size()) {
-        const size_t start = i;
-        if (trimmed[i] == '+' || trimmed[i] == '-') ++i;
-        if (i >= trimmed.size()) return {};
-        bool hasDigit = false;
-        if (trimmed[i] == '0' && i + 1 < trimmed.size() && (trimmed[i + 1] == 'x' || trimmed[i + 1] == 'X')) {
-            return {};
-        }
-        while (i < trimmed.size() && std::isdigit(static_cast<unsigned char>(trimmed[i]))) {
-            hasDigit = true;
-            ++i;
-        }
-        if (i < trimmed.size() && trimmed[i] == '.') {
-            ++i;
-            while (i < trimmed.size() && std::isdigit(static_cast<unsigned char>(trimmed[i]))) {
-                hasDigit = true;
-                ++i;
-            }
-        }
-        if (!hasDigit) return {};
-        if (i < trimmed.size() && (trimmed[i] == 'e' || trimmed[i] == 'E')) {
-            ++i;
-            if (i < trimmed.size() && (trimmed[i] == '+' || trimmed[i] == '-')) ++i;
-            const size_t expDigits = i;
-            while (i < trimmed.size() && std::isdigit(static_cast<unsigned char>(trimmed[i]))) ++i;
-            if (i == expDigits) return {};
-        }
-        const std::string tok(trimmed.substr(start, i - start));
-        char* ep = nullptr;
-        const f64 v = std::strtod(tok.c_str(), &ep);
-        if (!ep || ep != tok.c_str() + tok.size() || !std::isfinite(v)) return {};
-        out.push_back(v);
-        if (i >= trimmed.size()) break;
-        const size_t sepStart = i;
-        while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
-        bool sawComma = false;
-        if (i < trimmed.size() && trimmed[i] == ',') {
-            sawComma = true;
-            ++i;
-            while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
-        }
-        if (sawComma && i >= trimmed.size()) return {}; // trailing comma
-        if (!sawComma && i == sepStart) return {};       // trailing garbage attached to number
+        f64 v;
+        if (!readDecimal(trimmed, i, v)) return false;
+        append(v);
     }
+    return true;
+}
+
+std::vector<f64> ValueArgument::numbers() const {
+    const auto& root = value();
+    std::vector<f64> out;
+    out.reserve(root.arrayVal.size());
+    if (!visitNumbers(root, text_, [&](f64 v) { out.push_back(v); })) return {};
     return out;
 }
+
+template<class T>
+std::vector<T> ValueArgument::floats(bool& finite) const {
+    constexpr bool pairs = std::is_same_v<T, Vec2f>;
+    static_assert(pairs || std::is_same_v<T, f32>);
+    const auto& root = value();
+    std::vector<T> out;
+    if constexpr (pairs) out.resize(root.arrayVal.size() / 2);
+    else out.reserve(root.arrayVal.size());
+    finite = true;
+    size_t written = 0;
+    const bool valid = visitNumbers(root, text_, [&](f64 value) {
+        const f32 v = static_cast<f32>(value);
+        if (!std::isfinite(v)) finite = false;
+        if constexpr (pairs) {
+            if (written / 2 == out.size()) out.emplace_back();
+            auto& pair = out[written / 2];
+            (written & 1u ? pair.y : pair.x) = v;
+            ++written;
+        } else {
+            out.push_back(v);
+        }
+    });
+    if (!valid || (written & 1u)) {
+        finite = true;
+        return {};
+    }
+    if constexpr (pairs) out.resize(written / 2);
+    return out;
+}
+
+template std::vector<f32> ValueArgument::floats<f32>(bool&) const;
+template std::vector<Vec2f> ValueArgument::floats<Vec2f>(bool&) const;
 
 bool resolveMaterialToken(const SceneStore& scene, const std::string& token, u32& outIdx) {
     const auto& mats = scene.materials();

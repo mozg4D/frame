@@ -727,6 +727,20 @@ void describeEntity(FrameValue& out, const SceneStore& scene, const std::vector<
         const auto param = [&](std::string_view name, const auto& value) { field(params, name, value); };
         visitParameters(scene, meshes, eid, type, param);
     }
+    if (k == EntityKind::ParamSolid) {
+        if (const auto* ps = scene.paramSolidDesc(eid)) {
+            const auto choice = parametric::chooseHardware(ps->shape, ps->hardwareType, ps->hardwareSize,
+                                                           ps->boltLengthMm(), true);
+            if (choice.unrecognizedType) {
+                const auto& family = parametric::hardwareFamilies(ps->shape)[choice.family];
+                auto& warning = field(out, "hardwareWarning", reply::object(4));
+                field(warning, "unrecognizedType", ps->hardwareType);
+                field(warning, "effectiveType", family.label);
+                field(warning, "effectiveSize", family.rows[choice.size].key);
+                if (choice.length) field(warning, "effectiveLength", choice.length);
+            }
+        }
+    }
     field(out, "matrix", reply::matrix(localM, 3));
     field(out, "pivot", reply::matrix(pivotM, 3));
     field(out, "worldMatrix", reply::matrix(worldMm, 4));

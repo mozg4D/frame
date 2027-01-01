@@ -5,6 +5,7 @@
 #include "editor/selection.hpp"
 #include "editor/ungroup.hpp"
 #include "scene/cloner.hpp"
+#include "scene/entity_kind.hpp"
 
 #include <array>
 #include <cmath>
@@ -21,26 +22,6 @@ inline constexpr u32 kMaxFaceId   = 0xfffffffeu; // Component selection stores f
 
 inline constexpr PackedFrame kIdentityPackedFrame{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0};
 
-enum class NodeKind : u8 {
-    Other        = 0u,
-    Group        = 1u,
-    Mesh         = 2u,
-    Spline       = 3u,
-    SplinePatch  = 4u,
-    Extrude      = 5u,
-    Lathe        = 6u,
-    Sweep        = 7u,
-    Boolean      = 8u,
-    Unite        = 9u,
-    Instance     = 10u,
-    Symmetry     = 11u,
-    Cloner       = 12u,
-    Camera       = 13u,
-    Target       = 14u,
-    Light        = 15u,
-    StockOrPlant = 16u,
-};
-
 inline constexpr u32 kConstrainedPose = 1u << 5;
 inline constexpr u32 kDeferredWorld   = 1u << 6;
 
@@ -49,7 +30,7 @@ struct SceneNode {
     u32         parent             = kNone;
     u32         sourceSlot         = kNone;
     u32         flags              = 0u;
-    NodeKind    kind               = NodeKind::Other;
+    EntityKind    kind               = EntityKind::Unknown;
     u8          pad_[3]{};
     PackedFrame localMm            = kIdentityPackedFrame; // Authored local affine (mm).
     PackedFrame worldMm            = kIdentityPackedFrame; // Evaluated world affine (mm).
@@ -81,8 +62,9 @@ enum OccurrenceFlag : u32 { kOccCurve = 1u, kOccVisible = 2u };
 struct DirtyNode {
     u32      parent     = kNone;
     u32      sourceSlot = kNone;
-    NodeKind kind       = NodeKind::Other;
-    u8       pad[3]{};
+    EntityKind kind       = EntityKind::Unknown;
+    u8       disabled = 0;
+    u8       pad[2]{};
 };
 
 struct DirtyClosureRequest {
@@ -90,6 +72,11 @@ struct DirtyClosureRequest {
     std::span<const u32> changedVisibilitySlots;
     // Optional output per authoring slot: subtree (1), strict visibility ancestor (2), dirty replica (4).
     std::span<u8> scope{};
+    // Geometry seeds do not move descendants. Consuming CAD generators (8)
+    // also receive transform events when an input path or the owner moves.
+    // Affected Boolean or Unite owners require operand reevaluation (16).
+    std::span<const u32> changedShapes{};
+    std::span<u32> firstPatch{};
 };
 
 struct PickResolution {

@@ -669,7 +669,7 @@ function runtime(html,FrameWasmCore){
 }
 
 async function splineNavigationBoundsChecks(){
- const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),f=runtime(html,await loadActualBrowserFrameWasmCore()),checks=[],details={},check=(name,fn)=>{fn();checks.push({name,pass:true});};
+ const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),core=await loadActualBrowserFrameWasmCore(),f=runtime(html,core),checks=[],details={},check=(name,fn)=>{fn();checks.push({name,pass:true});};
  check('A sloped chord crosses the ray in front of the middle plane in either traversal direction',()=>{
   const a=[-1,0,2.2], b=[9,0,-5.8];
   for(const points of [[a,b],[b,a]]){
@@ -723,6 +723,75 @@ async function splineNavigationBoundsChecks(){
    for(let j=0;j<points.length-1;j++){const a=new Float64Array(3),b=new Float64Array(3);f.api.project(d.cache,points[j],a);f.api.project(d.cache,points[j+1],b);for(const offset of [-8,0,8])f.parity([d],(a[0]+b[0])*.5+offset,(a[1]+b[1])*.5);}
   }details.randomProjectedPoints=projected;
  });
+  check('Transform publication keeps the same dependencies for small and large groups and refits shared leaves once',()=>{
+  const nodes=[{id:0,nativeHash:'root',type:'group'},{id:1,nativeHash:'m1',type:'mesh',parent:0}];
+  const scene={meshes:[],topologyRevision:0},env={FrameWasmCore:core,scene,nodes,navigationScene:null,poseEpoch:0,
+   frameLookupNode:id=>id,frameNodeByHash:h=>byHash.get(h),objectReference:v=>nodes[v],poseObjects:()=>nodes,
+   flushReplicaPublication(){},pluginViewport:()=>false,movesSurfacePlacements:()=>false,splineDisplays:new Map()};
+  const byHash=new Map(nodes.map(n=>[n.nativeHash,n]));
+  const names=['transformPoseScope','fitNavigationBounds','retainObjectPose'];
+  const {scope,retain}=Function('env','with(env){'+names.map(n=>extractFunction(html,n)).join('\n')+
+   ';return {scope:transformPoseScope,retain:retainObjectPose};}')(env);
+  const before={hashes:['root']},run=()=>scope(before,before.hashes);
+  scene.meshes.push({hashId:'m1'});
+  assert.equal(run().retain,true);
+  for(let i=2;i<=1031;i++){
+   const n={id:i,nativeHash:'m'+i,parent:0,type:'mesh'};
+   nodes.push(n);byHash.set(n.nativeHash,n);scene.meshes.push({hashId:n.nativeHash});
+  }
+  const full=run();
+  assert.equal(full.owners.size,1032);assert.equal(full.meshes.length,1031);
+  assert.ok(full.retain);assert.equal(full,run());
+  const segment={rows:[],boundsMin:[],boundsMax:[]};
+  const rows=full.meshes.map((mesh,i)=>{
+   mesh.boundsMin=[i-300, -i, 0];mesh.boundsMax=[i+200,i,1];
+   const row={mesh,min:[0,0,0],max:[0,0,0]};segment.rows.push(row);return row;
+  });
+  const leaves=new Map(),tree=f.api.tree(rows.slice(),(cell,items)=>{
+   for(const row of items)leaves.set(row.mesh,{row,segment,cell,posed:false});
+  });
+  env.navigationScene={scene,epoch:0,ready:true,surfaceTree:tree,surfaceLeaves:leaves};
+  env.poseEpoch=1;assert.equal(retain(full),true);
+  assert.deepEqual(tree.min,[-300,-1030,0]);assert.deepEqual(tree.max,[1230,1030,1]);
+  assert.deepEqual(tree.min,segment.boundsMin);assert.deepEqual(tree.max,segment.boundsMax);
+  const end=rows.at(-1).mesh;
+  end.boundsMin=[0,0,0];end.boundsMax=[1,1,1];
+  env.poseEpoch=2;assert.equal(retain({...full,meshes:[end]}),true);
+  assert.deepEqual(tree.min,[-300,-1029,0]);assert.deepEqual(tree.max,[1229,1029,1]);
+  assert.deepEqual(tree.min,segment.boundsMin);assert.deepEqual(tree.max,segment.boundsMax);
+  nodes[1].type='target';scene.topologyRevision++;
+  assert.equal(run(),null);
+ });
+ check('Exact patch bounds skip detached meshes and update nested copies without rescanning unrelated owners',()=>{
+    const mesh=(x=0)=>({boundsMin:[x,0,0],boundsMax:[x+1,1,1],frameWorld:x||.01});
+    const source={...mesh(),fastPatch:{},frameWorld:0},copy={...mesh(2),replicaSource:source},
+      nested={...mesh(6),replicaSource:copy},rows=[source,copy,nested,...Array.from({length:10000},()=>mesh(4))];
+    let scans=0;
+    const scene={meshes:new Proxy(rows,{get(a,i){if(i===Symbol.iterator)scans++;return a[i];}}),
+      boundsMin:[-5,-5,-5],boundsMax:[10,10,10]};
+    rows.push({boundsMin:[-5,-5,-5],boundsMax:[10,10,10]});
+    const env={scene,navigationScene:null,renderer:null,meshWorldMatrix:m=>m.frameWorld,
+      localMeshBox:m=>({min:m.localBoundsMin,max:m.localBoundsMax}),
+      transformedBox:({min,max},x)=>({min:[min[0]+x,min[1],min[2]],max:[max[0]+x,max[1],max[2]]})};
+    const parts=['replicaOwner','trackSceneBounds','updateSceneBounds','patchReplicaTable','applyFastPatchExactBounds'];
+    const put=Function('env','with(env){const patchReplicaTables=new WeakMap();'+
+      parts.map(n=>extractFunction(html,n)).join('\n')+';return applyFastPatchExactBounds;}')(env);
+    put({...mesh(),fastPatch:{}},[0,0,0],[20,20,20],false);
+    assert.equal(scans,0);
+    for(let i=1;i<=36;i++)put(source,[0,0,0],[i,1,1],true);
+    assert.deepEqual(nested.boundsMax,[42,1,1]);
+    assert.deepEqual(scene.boundsMax,[42,10,10]);
+    assert.equal(scans,1);
+    put(source,[0,0,0],[1,1,1],true);
+    assert.equal(scans,2);
+    assert.deepEqual(scene.boundsMax,[10,10,10]);
+    const replacement={...mesh(7),replicaSource:source};
+    scene.meshes=[source,copy,replacement,...rows.slice(3)];
+    put(source,[0,0,0],[10,1,1],true);
+    assert.deepEqual(nested.boundsMax,[7,1,1]);
+    assert.deepEqual(replacement.boundsMax,[17,1,1]);
+    assert.deepEqual(scene.boundsMax,[17,10,10]);
+  });
  check('Far cages skip their actual segment scans while the full closest-hit result remains exact',()=>{
   const displays=Array.from({length:200},(_,i)=>f.display('cage'+i,[[i*1000,0,0],[i*1000+1,0,0]])),result=f.parity(displays,.5,0);assert(result.original);assert.equal(result.original.hash,'cage0');assert.equal(result.before,200);assert.equal(result.after,1);details.segmentCalls=result;
  });
@@ -1750,6 +1819,7 @@ const hasDense=hasCode(html,'const NAVIGATION_DRAW_WGSL=');
 const source=hasDense
  ?[extractBetween(html,'function opaqueMeshDraw(','const NAVIGATION_DRAW_WGSL='),
    extractFunction(html,'issueNavigationSurfaces'),
+   extractFunction(html,'fitNavigationBounds'),
    extractBetween(html,'function tryRenderGeometryBundles(','function makeWireIDTarget(')].join('\n')
  :extractBetween(html,'function opaqueMeshDraw(','function makeWireIDTarget(');
 const checks=[];

@@ -1312,9 +1312,9 @@ FRAME_WASM_EXPORT u32 frame_wasm_profile_paths_v1(const u32* data, u32 count, u3
         std::memcpy(bytes.data() + offset, &value, sizeof(value));
     };
     for (u32 i = 0; i < roots; ++i) {
-        if (!editor::visitProfiles(i, patch != 0, read, [&](std::span<const u32> path) {
-            for (u32 slot : path) if (data[slot * 3] == Node::Instance) append(slot);
-            append(path.back());
+        if (!editor::visitProfiles(i, patch != 0, read, [&](editor::ProfilePath path) {
+            path.eachInstance(append);
+            append(path.slots.back());
         })) {
             setLastError("Instance/generator dependency cycle");
             return 0;
@@ -4067,16 +4067,20 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_cofactor_v1(
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_replica_dirty_v1(
-    frame::editor::replica::DirtyNode* rows, uint32_t count, uint32_t changedCount, uint32_t transforms) {
+    frame::editor::replica::DirtyNode* rows, uint32_t count, uint32_t changedCount, uint32_t mode) {
     using namespace frame::editor::replica;
-    static_assert(sizeof(DirtyNode) == 12 && offsetof(DirtyNode, kind) == 8);
-    if (transforms > 1u || !count || !readableRange(rows, uint64_t(count) * (sizeof(DirtyNode) + 1u) +
+    static_assert(sizeof(DirtyNode) == 12 && offsetof(DirtyNode, kind) == 8 && offsetof(DirtyNode, disabled) == 9);
+    if (mode > 2u || !count || !readableRange(rows, uint64_t(count) * (sizeof(DirtyNode) + (mode == 2 ? 5u : 1u)) +
                                          uint64_t(changedCount) * sizeof(u32), 1, alignof(DirtyNode))) return 0;
     auto* changed = reinterpret_cast<u32*>(rows + count);
-    auto* scope = reinterpret_cast<u8*>(changed + changedCount);
+    auto* result = changed + changedCount;
     DirtyClosureRequest request{};
-    (transforms ? request.changedTransformSlots : request.changedVisibilitySlots) = {changed, changedCount};
-    request.scope = {scope, count};
+    if (mode == 2) {
+        request.changedShapes = {changed, changedCount};
+        request.firstPatch = {result, count};
+        result += count;
+    } else (mode ? request.changedTransformSlots : request.changedVisibilitySlots) = {changed, changedCount};
+    request.scope = {reinterpret_cast<u8*>(result), count};
     std::vector<u32> dirty;
     return computeDirtyReplicaClosure({rows, count}, request, dirty);
 }
@@ -4793,16 +4797,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fv_encode_v1(uint32_t flags, uint32_t ptr,
         setLastError("frame_wasm_fv_encode_v1: unreadable stream");
         return 0u;
     }
-    frame::hash::FrameValue val;
+    std::vector<uint8_t> out;
     std::string err;
     const auto encFlags = static_cast<frame::hash::ValueEncodeFlags>(flags);
-    if (!frame::hash::buildFrameValueFromStream(std::span<const uint8_t>(raw, len), encFlags, val, &err)) {
+    if (!frame::hash::encodeFrameValueStream({raw, len}, encFlags, out, &err)) {
         setLastError(err.empty() ? "Invalid HASH value" : err);
-        return 0u;
-    }
-    std::vector<uint8_t> out;
-    if (!frame::hash::encodeFrameValueWithFlags(val, encFlags, out, &err)) {
-        setLastError(err.empty() ? "Failed to encode HASH value" : err);
         return 0u;
     }
     return storeBytesResult(std::move(out));

@@ -297,7 +297,10 @@ RETIRED = [
     ('U14b', WEB, 'ex.frame_wasm_plan_live_batch_v1(', 'Duplicate JS planLiveBatch WASM binding retired in favor of WasmDocumentSession transform.setLiveBatch'),
     ('U14b', WEB, 'const runSetLiveBatchLegacy =', 'Duplicate JS transform.setLiveBatch handler retired in favor of C++23 WasmDocumentSession'),
     ('U14a', WEB, '// generated FrameValue wire', 'Generated JS FrameValue wire grammar retired in favor of C++23 frame_wasm_fv_{encode,decode,strings}_v1'),
-    ('U14a', WEB, 'function compareScalarKeys(a,b){', 'Duplicate JS command-key Unicode scalar comparator retired in favor of C++23 encodeFrameValueWithFlags'),
+    ('U14a', WEB, 'scope.generators=nodes.filter(n=>{', 'Browser generator pose search retired in favor of computeDirtyReplicaClosure'),
+    ('U14a', WEB, 'function replicaInheritsMesh(', 'Per-mesh replica scene scan retired in favor of the shared source index'),
+    ('U14a', WEB, 'if(generatorSources(n).some(r=>edited.has(r.node)))', 'JS generator dependency search retired in favor of visitProfileDependencies'),
+    ('U14a', WEB, 'function compareScalarKeys(a,b){', 'Duplicate JS command-key Unicode scalar comparator retired in favor of C++23 encodeFrameValueStream'),
     ('U14a', WEB, 'function broadGenerator(salt) {', 'Duplicate JS broad deciduous foliage generator retired in favor of C++23 frame_wasm_plant_foliage_shapes_v1'),
     ('U14a', WEB, 'function needlePatches(variant,day,density,slender,thickness) {', 'Duplicate JS conifer needle foliage generator retired in favor of C++23 frame_wasm_plant_foliage_shapes_v1'),
     ('U14a', WEB, 'function blade(a,b,width,curve,base,tip){', 'Duplicate JS OffscreenCanvas garden foliage rasterizer retired in favor of C++23 frame_wasm_plant_garden_png_v1'),
@@ -806,7 +809,7 @@ def architecture(rows, links, sources, index):
             + locate(sources, 'editor/frame_ai_animation.cpp', 'bool bindTimedChannels('),
         'FrameValue marshals live JS values to/from the C++23 FrameValue WASM codec':
             locate(sources, WEB, 'function createValues(){', 'function marshal(input,replacer,command){', 'new constructors[kind]') +
-            locate(sources, 'core/frame_value.cpp', 'bool buildFrameValueFromStream(', 'bool flattenFrameValueToTape('),
+            locate(sources, 'core/frame_value.cpp', 'bool encodeFrameValueStream(', 'bool flattenFrameValueToTape('),
         'WebGPU traverses explicit BVH nodes and DXR builds driver acceleration structures':
             locate(sources, WEB, 'function buildWasmBLAS(', 'globalThis.frameWasm.buildTLAS(', 'function makeBVHWorker(')
             + locate(sources, 'render/dxr_accel.cpp', 'BuildRaytracingAccelerationStructure(',
@@ -887,7 +890,7 @@ def architecture(rows, links, sources, index):
             status='shared', owner='native/src/core/frame_value.cpp',
             state='Canonical FrameValue tree, wire grammar, UTF-8/UTF-16LE tag-12 encoding, string interning, vector compaction, command-key Unicode scalar ordering and expansion-budgeted decoding',
             decisions=['portable FrameValue wire rules'],
-            publication='Thin host marshaling emits an uninterned flat pre-order stream into C++23 buildFrameValueFromStream + encodeFrameValueWithFlags and instantiates V8 values from the C++23-validated FVT1 tape; string extraction runs natively via extractFrameValueStrings.',
+            publication='Thin host marshaling emits an uninterned flat pre-order stream into C++23 encodeFrameValueStream and instantiates V8 values from the C++23-validated FVT1 tape; string extraction runs natively via extractFrameValueStrings.',
             results='Byte-for-byte identical wire packets, command digests, error rejections, deep-nesting safety and unique string sets across Desktop and PWA.',
             invalidation='Single C++23 implementation in core/frame_value.cpp + core/frame_value_wire.hpp linked into both Frame.exe and the embedded WASM core; generated JS wire block and duplicate JS codec retired.'),
     }

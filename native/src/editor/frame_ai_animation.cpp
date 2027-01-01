@@ -1106,18 +1106,13 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 return publishUvMesh(id, origMi, std::nullopt, "Remove UVs", CommandResult::fields({{"hasUV", false}}, id));
             }
             if (hasTriangles) {
-                const auto nums = triStr.numbers();
                 const size_t tc = before.indices.size() / 3u;
-                if (nums.size() != tc * 6u) {
+                bool finite;
+                auto corners = triStr.floats<Vec2f>(finite);
+                if (corners.size() != tc * 3u)
                     return {false, "triangles requires exactly 6 * triangleCount finite UV floats"};
-                }
-                std::vector<Vec2f> corners(tc * 3u);
-                for (size_t c = 0; c < corners.size(); ++c) {
-                    const Vec2f uv{static_cast<f32>(nums[c * 2]), static_cast<f32>(nums[c * 2 + 1])};
-                    if (!std::isfinite(uv.x) || !std::isfinite(uv.y))
-                        return {false, "UV coordinates must be finite", {}, "INVALID_ARGUMENT"};
-                    corners[c] = uv;
-                }
+                if (!finite)
+                    return {false, "UV coordinates must be finite", {}, "INVALID_ARGUMENT"};
                 return publishUvMesh(id, origMi, corners, "Set UVs",
                     CommandResult::fields({{"hasUV", true}, {"domain", "mesh"}, {"triangleCount", tc}}, id));
             }

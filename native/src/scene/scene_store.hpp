@@ -829,6 +829,7 @@ struct HistoryEntry {
     std::vector<Guid128>   textureLeases; // One reference per distinct image per contributing command.
     u64                    seq = 0u;      // Monotonic publish sequence for eviction-proof coalescing.
     bool                   hasAuthor = false;
+    u64 storageBytes() const;
     u64 approxBytes() const;
     u64 uiBytes() const noexcept;
     u64 hostLeaseBytes() const noexcept;
@@ -1623,7 +1624,8 @@ public:
         std::span<const u8> first, last;
         std::vector<u8> combined;
     };
-    bool recordControlSample(u64 gesture, UndoMark first, std::span<ControlLeasePair> leases = {});
+    enum class ControlSample { Recorded, NeedLeases, Replaced };
+    ControlSample recordControlSample(u64 gesture, UndoMark first, std::vector<ControlLeasePair>* leases = nullptr);
     bool inAtomicBatch() const noexcept { return history_.recording(); }
     bool beginAtomicBatch(size_t calls, u64 byteLimit = UINT64_MAX);
     bool atomicBatchFailed() const { return history_.failed; }
@@ -1854,7 +1856,7 @@ public:
 
 private:
     editor::ProfileNode profileNode(u32 slot) const;
-    enum class CadChange : u8 { Geometry, Local, Pivot };
+    using CadChange = editor::ProfileChange;
     void changeCadInput(EntityId id, CadChange change);
     void collectPatchSources(EntityId owner, std::vector<SplineCageData>& cages, std::vector<std::string>* paths,
                              std::vector<EntityId>* consumed = nullptr,
@@ -2302,7 +2304,10 @@ private:
     u64 historyTextureBytes_ = 0;
     HistorySelection batchSelection_;
     u64 historyEvictionRevision_ = 1;
-    struct { u64 gesture{}, seq{}, replay{}; } controlHistory_;
+    struct {
+        u64 gesture{}, seq{}, replay{}, next{};
+        size_t firstWidth{}, period{};
+    } controlHistory_;
     u64 historyReplayRevision_   = 0;
     std::string lastHistoryReplayAction_;
     bool historyReplay_ = false;

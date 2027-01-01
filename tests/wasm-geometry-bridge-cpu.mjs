@@ -409,6 +409,18 @@ export async function wasmGeometryBridgeCPU() {
   assert.equal(/frame_wasm_clearance_(plan|measure)_v1/.test(source), false, 'Editor-only mesh serializers in worker');
   check('Worker resolves cells for the editor without carrying mesh serializers or a surface builder');
   const bolt = {type:'DIN 7985 H', size:'M3', length:10, 'angle approximation':12};
+  {
+    const shape = type => core.splinePrimitive('bolt', {...bolt, type, length:20}, true).data;
+    const extent = data => [0,1,2].map(i => {
+      const axis=Object.values(data.vertices).map(p => p[i]);
+      return Math.max(...axis)-Math.min(...axis);
+    });
+    const imported=shape('DIN 7985');
+    assert.deepEqual(imported, shape('DIN 912'));
+    assert.deepEqual(extent(imported), [5.5,23,5.5]);
+    assert.deepEqual(extent(shape('DIN 7985 H')), [6,22.4,6]);
+    check('Imported M3 x 20 geometry matches its effective hardware row, including the head');
+  }
   for (const [type, params] of [
     ['bolt', bolt], ['bolt', {...bolt, type:'DIN 912'}], ['nut', {type:'regular', size:'M5'}],
     ['washer', {type:'DIN 9021', size:'M5'}], ['cube', {'size x':7.125, 'size y':11, 'size z':15}],

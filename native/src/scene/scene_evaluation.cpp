@@ -467,23 +467,16 @@ bool SceneStore::ensureFullPatchMeshes(std::vector<CanonicalMesh>& meshes, Entit
 }
 
 editor::ProfileNode SceneStore::profileNode(u32 slot) const {
-    using Node = editor::ProfileNode;
-    switch (kinds_[slot]) {
-    case EntityKind::Spline:
-    case EntityKind::ParamSpline: return {Node::Curve};
-    case EntityKind::Group: return {Node::Group, kInvalidU32, childSlotsOf(slot)};
-    case EntityKind::Instance:
-        if (flags_[slot] & kEntityEnabled) {
-            const auto* link = instanceParams(entityIds_[slot]);
-            if (link && link->sourceGuid.isValid()) {
-                const auto source = findByGuid(link->sourceGuid);
-                if (isAlive(source)) return {Node::Instance, toDense(source)};
-            }
+    const auto kind = kinds_[slot];
+    u32 source = kInvalidU32;
+    if (kind == EntityKind::Instance && (flags_[slot] & kEntityEnabled)) {
+        const auto* link = instanceParams(entityIds_[slot]);
+        if (link && link->sourceGuid.isValid()) {
+            const auto id = findByGuid(link->sourceGuid);
+            if (isAlive(id)) source = toDense(id);
         }
-        break;
-    default: break;
     }
-    return {};
+    return editor::profileInput(kind, source, kind == EntityKind::Group ? childSlotsOf(slot) : std::span<const u32>{});
 }
 
 void SceneStore::changeCadInput(EntityId id, CadChange change) {
@@ -504,22 +497,15 @@ void SceneStore::changeCadInput(EntityId id, CadChange change) {
         profileUsers_.clear();
         for (u32 g = 0; g < count(); ++g) {
             const auto type = kinds_[g];
-            if (type != EntityKind::SplinePatch && type != EntityKind::Extrude &&
-                type != EntityKind::Lathe && type != EntityKind::Sweep) continue;
-            for (u32 child : childSlotsOf(g)) {
-                if (!editor::visitProfiles(child, type == EntityKind::SplinePatch,
-                    [this](u32 slot) { return profileNode(slot); }, [&](std::span<const u32> path) {
-                        const u32 owner = entityIds_[g].raw;
-                        profileUsers_.emplace(entityIds_[path.back()].raw, CadConsumer{owner, CadChange::Geometry});
-                        bool pivot = false;
-                        for (u32 slot : path) {
-                            profileUsers_.emplace(entityIds_[slot].raw, CadConsumer{owner, pivot ? CadChange::Pivot : CadChange::Local});
-                            pivot = kinds_[slot] == EntityKind::Instance;
-                        }
+            if (!editor::profileGenerator(type)) continue;
+            const auto owner = entityIds_[g].raw;
+            if (!editor::visitProfileDependencies(type, childSlotsOf(g),
+                    [this](u32 slot) { return profileNode(slot); },
+                    [&](u32 slot, CadChange input) {
+                        profileUsers_.emplace(entityIds_[slot].raw, CadConsumer{owner, input});
                     })) {
-                    markCadDirty();
-                    return;
-                }
+                markCadDirty();
+                return;
             }
         }
         profileGraphRevision_ = cadStructureRevision_;
@@ -543,8 +529,9 @@ bool SceneStore::visitProfileCages(EntityId owner, EntityId child,
     const bool groups = !owner.isValid() || kinds_[toDense(owner)] == EntityKind::SplinePatch;
     bool valid = true;
     const bool walked = editor::visitProfiles(toDense(child), groups,
-        [this](u32 slot) { return profileNode(slot); }, [&](std::span<const u32> path) {
+        [this](u32 slot) { return profileNode(slot); }, [&](editor::ProfilePath walk) {
             if (!valid) return;
+            const auto path = walk.slots;
             const EntityId source = entityIds_[path.back()];
             const auto* data = splineData(source);
             if (!data) return;
@@ -555,7 +542,7 @@ bool SceneStore::visitProfileCages(EntityId owner, EntityId child,
             }
             if (sourcePaths && !data->cage.vertices.empty()) {
                 auto& prefix = sourcePaths->emplace_back(guids_[path.back()].toHex());
-                for (u32 slot : path) if (kinds_[slot] == EntityKind::Instance) prefix += "/" + guids_[slot].toHex();
+                walk.eachInstance([&](u32 slot) { prefix += "/" + guids_[slot].toHex(); });
             }
             visit(data->cage, relative->metres());
         });

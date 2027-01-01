@@ -37,6 +37,8 @@ public:
     FrameValue* request() const { return borrowed_ ? borrowed_ : decoded_.get(); }
     const FrameValue& value() const && = delete;
     std::vector<f64> numbers() const;
+    // Read mesh columns directly into their final scalar or UV pair layout.
+    template<class T> std::vector<T> floats(bool& finite) const;
 };
 
 std::string jsonEscapeStr(std::string_view s);
