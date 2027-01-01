@@ -969,6 +969,7 @@ ai_detail::BatchStepResult ai_detail::BatchSession::begin(
     st->rows = reply::array(st->commands.arrayVal.size());
 
     size_t writes = 0u;
+    BatchProjection projection{atomic, atomic && st->plan.size() > 1};
     {
         BatchChecks checks;
         for (size_t i = 0u; i < st->commands.arrayVal.size(); ++i) {
@@ -978,6 +979,19 @@ ai_detail::BatchStepResult ai_detail::BatchSession::begin(
                 return reject(err);
             }
             if (checks.firstError) continue;
+            const auto* spec = checks.symbols.current;
+            if (projection.namesOnly) {
+                const auto* args = st->commands.arrayVal[i].findKey("args");
+                projection.namesOnly = spec && spec->operation == Operation::Update && args &&
+                    args->findKey("name") && !args->findKey("parent") && !args->findKey("params") &&
+                    !args->findKey("enabled") && !args->findKey("visible");
+            }
+            const bool spline = spec && spec->operation == Operation::SplineReplace;
+            projection.groupPresentation &= spline || (spec && (spec->operation == Operation::Transform ||
+                                                                  spec->operation == Operation::TransformApply));
+            projection.hasSolo |= spec && spec->operation == Operation::ViewSolo;
+            projection.literalSplineSuffix = atomic && spline && st->plan[i].refs.empty()
+                ? projection.literalSplineSuffix + 1u : 0u;
             for (auto& leaf : st->plan[i].refs) {
                 auto& source = st->plan[leaf.binding.source];
                 leaf.next = std::exchange(source.pending, &leaf);
@@ -997,7 +1011,9 @@ ai_detail::BatchStepResult ai_detail::BatchSession::begin(
     }
     st->active = true;
     impl_ = std::move(st);
-    return advance({true, {}});
+    auto result = advance({true, {}});
+    result.projection = projection;
+    return result;
 }
 
 ai_detail::BatchStepResult ai_detail::BatchSession::advance(const CommandResult& continuation) {
@@ -1153,7 +1169,8 @@ ai_detail::BatchStepResult ai_detail::BatchSession::stepRollback(bool hostOk, st
 namespace {
 
 std::string dispatchBatch(FrameValue& commands, bool stopOnError, bool atomic, CommandBus& bus,
-                          SceneStore& scene, bool legacy, LocalCallStatus* local) {
+                          SceneStore& scene, bool legacy, LocalCallStatus* local,
+                          ai_detail::BatchProjection* projection = nullptr) {
     CommandResult batchStatus{false, {}, {}, "INVALID_ARGUMENT"};
     const auto reject = [local, &batchStatus](std::string_view error, const char* code = "INVALID_ARGUMENT",
                                               bool reservationFailed = false) {
@@ -1171,6 +1188,7 @@ std::string dispatchBatch(FrameValue& commands, bool stopOnError, bool atomic, C
         }
         // A failed step is part of the completed invocation, including its rollback receipt.
         batchStatus.ok = true;
+        if (projection) *projection = res.projection;
         if (local) {
             local->completed = true;
             local->ok = res.allOk;
@@ -1210,7 +1228,7 @@ CommandResult ai_detail::executeBatchInput(FrameValue& commands, bool stopOnErro
 }
 
 std::string ai_detail::executeCommand(const std::string& tool, FrameValue* input, CommandBus& bus, SceneStore& scene,
-                                       LocalCallStatus* local) {
+                                       LocalCallStatus* local, BatchProjection* projection) {
     if (tool == "api.batch") {
         auto* aV = input;
         if (!aV) return rejectedInput(local, "arguments.commands is required");
@@ -1221,7 +1239,7 @@ std::string ai_detail::executeCommand(const std::string& tool, FrameValue* input
         const FrameValue* atomV = aV->findKey("atomic");
         const bool stopOnError = (!contV || !contV->boolVal);
         const bool atomic = (atomV && atomV->boolVal);
-        return dispatchBatch(*cmdsV, stopOnError, atomic, bus, scene, false, local);
+        return dispatchBatch(*cmdsV, stopOnError, atomic, bus, scene, false, local, projection);
     }
     if (tool == "morph.edit" && !decodeNativeMorph(input))
         return rejectedInput(local, "arguments.values must be object");
@@ -1301,7 +1319,8 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
 }
 
 std::string executeFrameAiRequest(FrameValue& root, u32 isolated, CommandBus& bus,
-                                  SceneStore& scene, LocalCallStatus* local) {
+                                  SceneStore& scene, LocalCallStatus* local,
+                                  ai_detail::BatchProjection* projection) {
     if (root.kind != FrameValue::Kind::Object || (isolated && !validDocumentUnits(root, isolated))) {
         return "{\"ok\":false,\"message\":\"Invalid JSON request object\"}";
     }
@@ -1380,7 +1399,7 @@ std::string executeFrameAiRequest(FrameValue& root, u32 isolated, CommandBus& bu
         if (!name) name = root.findKey("name");
         if (!name || name->kind != FrameValue::Kind::String || (!local && name->strVal.empty()))
             return serializeResult({false, "Missing string field 'tool'"}, scene);
-        return ai_detail::executeCommand(name->strVal, root.findKeyMut("args"), bus, scene, local);
+        return ai_detail::executeCommand(name->strVal, root.findKeyMut("args"), bus, scene, local, projection);
     }
     if (op == "batch" || op == "api.batch") {
         FrameValue* callsV = root.findKeyMut("commands");
@@ -1402,7 +1421,7 @@ std::string executeFrameAiRequest(FrameValue& root, u32 isolated, CommandBus& bu
             stopOnError = stopV->boolVal;
         }
         const bool atomic = (atomV && atomV->boolVal);
-        return dispatchBatch(*callsV, stopOnError, atomic, bus, scene, true, local);
+        return dispatchBatch(*callsV, stopOnError, atomic, bus, scene, true, local, projection);
     }
 
     return "{\"ok\":false,\"message\":" + jsonEscapeStr("Unsupported op: " + op) + "}";

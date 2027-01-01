@@ -249,6 +249,7 @@ struct BatchPathSegment {
 };
 struct BatchSymbols {
     size_t writes = 0;
+    const CommandSpec* current = nullptr;
     const char* validate(Token type, std::string_view text, uint32_t index, bool atomic,
                          BatchBinding* binding = nullptr);
     const char* compilePath(std::string_view fullRef, uint32_t index, BatchBinding* binding,

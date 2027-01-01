@@ -95,7 +95,7 @@ let motionCore;
 function motionPathFixture(source,index=0,kind=0){
 const fn=name=>extractFunction(source,name);
 const fm=extractBetween(source,'const FM=(()=>{','const CAMERA_RELATIVE_WGSL=');
-const names=['drawMotionPaths','motionTrack','motionPoint','motionHandle','animationWorld','animationFrame','frameViewKind','frameViewVisible','frameViewElement','framePlaceOverlay','rotatePoint','inverseView','projectOrbitPoint','worldScreen','cameraFocal','restoreCamera','defaultCamera','viewCamera','createView','matchingPerspective','normalizedPerspective','cameraFrame','cameraPlacement','rememberCameraPose','syncCameraView','frameCurveDimensions','frameKeyNumbers','frameHasAxis','frameKeyMode','frameHandleTime','frameSortedFrames','frameBaseNumbers','frameSampleRaw','frameSampleCurveComponent','frameSegmentControl','frameAxisHandle'];
+const names=['drawMotionPaths','motionTrack','motionPath','motionItems','authorPose','frameTargetRows','buildTimedGraph','timedTracks','frameViewKind','frameViewVisible','frameViewElement','framePlaceOverlay','rotatePoint','inverseView','projectOrbitPoint','worldScreen','cameraFocal','restoreCamera','defaultCamera','viewCamera','createView','matchingPerspective','normalizedPerspective','cameraFrame','cameraPlacement','rememberCameraPose','syncCameraView','frameHasAxis','frameSortedFrames'];
 const parts=names.map(n=>[n,fn(n)]),extracted=Object.fromEntries(parts.map(([n,s])=>[n,{sha256:sha(s),bytes:Buffer.byteLength(s),line:source.slice(0,source.indexOf(s)).split('\n').length}]));extracted.FM={sha256:sha(fm),bytes:Buffer.byteLength(fm)};
 const capture='const '+extractBetween(source,'captureCamera=()=>','function restoreCamera(');
 class Element{
@@ -109,6 +109,8 @@ function environment(index=0,kind=0){
  const writes=[],doc={};doc.body=new Element('body',doc,writes);doc.createElementNS=(ns,t)=>new Element(t,doc,writes);doc.createDocumentFragment=()=>new Element('fragment',doc,writes);
  const rect={left:17,top:23,width:1024,height:744},canvas={getBoundingClientRect:()=>rect,getClientRects:()=>[rect]},owner={id:'camera-node',nativeHash:'camera-hash',visible:true,params:{fov:45}};
  const owned=new Map(index>=4?[[index,{source:kind,ready:true,returning:false}]]:[]),e={Math,Float64Array,Map,Set,console,frameWasm:globalThis.frameWasm,FrameWasmCore:motionCore,document:doc,svgNS:'http://www.w3.org/2000/svg',frameCurves:{morphPose:false},FrameSpline:{drawing:false},FrameViewWindows:{kind:i=>owned.get(i)?.source??0,visible:i=>!!owned.get(i)?.ready&&!owned.get(i)?.returning},selected:new Set([owner.id]),nodes:[owner],node:id=>id===owner.id?owner:null,helperShown:()=>true,frameGetTrack:()=>e.track,transformParent:()=>null,objectLocal:()=>e.world,objectWorld:()=>e.world,frameChannels:new Map(),FRAME_TRANSFORM_FIELDS:['position','rotation','scale'],frameViewSections:new Map([[index,{ownerDocument:doc}]]),frameViewCanvases:new Map([[index,canvas]]),motionViews:new Map(),motionSelection:new Set(),motionDown(){},motionContext(){},motionMove(){},motionUp(){},renderOverlayActive:()=>false,viewIndex:index,mainActiveView:index,single:true,canvas,frameAnimationRevision:1,poseEpoch:1,timelineFrame:0,timelineTotal:60,viewStates:[],viewShadings:[],createViewGizmo(){},scene:{center:[11,-23,37],scale:.0125,meshes:[]},cameraRoll:0,cameraViewKey:'',perspectiveFov:45,viewRevision:0,sceneFrameDirty:false,yaw:0,pitch:0,zoom:1,panX:0,panY:0,orbitOffset:[0,0,0],orbitPivot:[0,0,0],orbitDepth:3.2,cameraConfig:()=>e.active?owner:null,cameraNavigationOwned:()=>false,cancelCameraNavigation:()=>{throw Error('Unexpected input mutation');},nativeValue:()=>true,history:{undo:[1,2],redo:[3]}};
+ Object.defineProperty(e,'track',{get:()=>e.frameChannels.get(owner.id)?.get('position'),set:value=>e.frameChannels.set(owner.id,new Map([['position',value]]))});
+ e.objectPivot=()=>e.F.I();
  Object.assign(e,{authoredPerspectives:new Map(),detachedRenderViews:new Set(),viewHidesHelpers:()=>false,updateRenderProgressUI:()=>{}});
  vm.createContext(e);vm.runInContext(fm+'\n'+capture+'\n'+parts.map(x=>x[1]).join('\n')+'\nglobalThis.F=FM;',e);
  e.restoreCamera(e.defaultCamera(index));e.world=e.F.I();return{e,writes,rect,owner};
@@ -135,14 +137,29 @@ async function motionPathPerspectiveChecks(source){
   assert.equal(sx,f.rect.left+f.rect.width/2);assert.equal(sy,f.rect.top+f.rect.height/2);
  });
  const pointCases={front:[[.1,.2,1]],eye:[[0,0,0]],behind:[[.1,.2,-1]],crossing:[[.1,.2,1],[.1,.2,-1],[.2,.1,1]]};
- test('Copied additional Perspective Camera eye has no invalid SVG attribute writes',()=>{const a=cameraEye(source,0),b=cameraEye(source,4),ra=a.render(),rb=b.render();assert.equal(ra.invalid.length,0);assert.equal(rb.invalid.length,0);parity(ra,rb);assert.equal(circles(rb).length,0);return{eye:Array.from(b.e.world.slice(12,15)),autoTangents:Array.from(b.e.motionHandle(b.e.track,0,'out'))};});
+ test('Copied additional Perspective Camera eye has no invalid SVG attribute writes',()=>{const a=cameraEye(source,0),b=cameraEye(source,4),ra=a.render(),rb=b.render();assert.equal(ra.invalid.length,0);assert.equal(rb.invalid.length,0);parity(ra,rb);assert.equal(circles(rb).length,0);return{eye:Array.from(b.e.world.slice(12,15)),autoTangents:Array.from(b.e.motionPath(b.owner).keys[0].out)};});
  for(const[name,points]of Object.entries(pointCases))for(const[index,kind]of [[0,0],[4,0],[1,1],[5,1],[2,2],[6,2],[3,3],[7,3]])test(name+' projection-kind '+kind+' instance '+index,()=>{const f=axis(source,index,kind,points),r=f.render();assert.equal(r.invalid.length,0);if(!kind){if(name==='eye'||name==='behind'){assert.equal(circles(r).length,0);assert.equal(path(r),'');}if(name==='front'){assert.equal(keys(r).length,1);const focal=1/Math.tan(Math.PI/8);assert(Math.abs(+keys(r)[0].attrs.cx-(512+.1*372*focal))<1e-9);assert(Math.abs(+keys(r)[0].attrs.cy-(372-.2*372*focal))<1e-9);}if(name==='crossing'){assert.equal((path(r).match(/M/g)||[]).length,2,'Visible path must restart after hidden samples');assert.deepEqual(keys(r).map(x=>x.attrs['data-frame']),['0','2']);}}else assert.equal(keys(r).length,points.length,'Orthographic eye/behind samples are valid');if(index>=4)parity(r,axis(source,kind,kind,points).render());});
  // Independent inverse of a yaw/pitch view: rotate chosen view-space point back
  // to world with trig, including Frame's Perspective Z reflection. This is not
  // a call to the implementation's inverseView/rotatePoint to build expectations.
  for(const [yaw,pitch,roll]of [[.63,-.42,.17],[-1.14,.51,-.38],[1.8,-1.05,.9]])test('Signed nontrivial yaw/pitch/roll front-back contract '+[yaw,pitch,roll],()=>{const unrotate=([x,y,z])=>{const y1=Math.cos(pitch)*y+Math.sin(pitch)*z,z1=-Math.sin(pitch)*y+Math.cos(pitch)*z;return[Math.cos(yaw)*x-Math.sin(yaw)*z1,y1,-(Math.sin(yaw)*x+Math.cos(yaw)*z1)];};const points=[[.1,.2,-1],[0,0,0],[.1,.2,1],[.2,.1,-1]].map(unrotate);const a=axis(source,0,0,points,{yaw,pitch,roll}),b=axis(source,4,0,points,{yaw,pitch,roll}),ra=a.render(),rb=b.render();assert.equal(rb.invalid.length,0);assert.deepEqual(keys(rb).map(x=>x.attrs['data-frame']),['0','3']);assert.equal((path(rb).match(/M/g)||[]).length,2);parity(ra,rb);});
  for(const index of [0,4])test('Visible tangent retained, eye/behind tangent ends excluded in Perspective '+index,()=>{const f=axis(source,index,0,[[0,0,1],[.1,.2,1]]),{e}=f;e.track.keys.get(0).interp='soft';e.track.keys.get(0).modes=['soft','soft','soft'];e.track.keys.get(0).tout=[1/3,1/3,1/3];e.track.keys.get(0).hout=[.2,0,0];let r=f.render();assert.equal(r.invalid.length,0);assert(r.elements.some(x=>x.attrs['data-side']==='out'),'Visible handle lost');for(const z of [-1,-2]){e.track.keys.get(0).hout=[0,0,z];e.frameAnimationRevision++;r=f.render();assert.equal(r.invalid.length,0);assert(!r.elements.some(x=>x.attrs['data-side']==='out'),'Eye/behind handle displayed');assert.equal(keys(r).filter(x=>!x.attrs['data-side']).length,2);}});
- test('Selection color, cache hit and authoring/history are retained',()=>{const f=axis(source,4,0,[[.1,.2,1]]),{e}=f;e.motionSelection.add('camera-node|0|');const r=f.render();assert.equal(keys(r)[0].attrs.fill,'#ffcf70');assert.equal(circles(r).find(x=>x.attrs['data-motion-frame']==='0').attrs.fill,'#ffcf70');const count=f.writes.length;f.render();assert.equal(f.writes.length,count,'Unchanged signature rewrites SVG');e.frameAnimationRevision++;parity(f.render(),r);assert.deepEqual(e.history,{undo:[1,2],redo:[3]});});
+ test('Motion editing shares key positions, handles and frozen parent frames',()=>{
+   const f=axis(source,4,0,[[1,2,3],[4,5,6]]),{e}=f;
+   const first=e.track.keys.get(0);
+   first.modes=['soft','hard','hard'];first.tout=[1/3,null,null];first.hout=[.25,null,null];
+   e.motionSelection.add('camera-node|0|out');
+   e.motionSelection.add('camera-node|0|');
+   const direct=e.motionItems(true),gizmo=e.motionItems();
+   assert.equal(direct.length,2);assert.equal(gizmo.length,1);
+   assert.deepEqual(Array.from(direct[0].point),[1.25,2,3]);
+   assert.deepEqual(Array.from(gizmo[0].point),[1,2,3]);
+   assert.deepEqual(Array.from(e.authorPose(f.owner,0).localMm.slice(12,15)),[1,2,3]);
+   first.v[0]=8;e.frameAnimationRevision++;
+   assert.equal(e.motionItems()[0].point[0],8);
+   assert.equal(direct[0].point[0],1.25,'Press values must remain stable until release');
+ });
+ test('Selection color, cache hit and authoring/history are retained' ,()=>{const f=axis(source,4,0,[[.1,.2,1]]),{e}=f;e.motionSelection.add('camera-node|0|');const r=f.render();assert.equal(keys(r)[0].attrs.fill,'#ffcf70');assert.equal(circles(r).find(x=>x.attrs['data-motion-frame']==='0').attrs.fill,'#ffcf70');const count=f.writes.length;f.render();assert.equal(f.writes.length,count,'Unchanged signature rewrites SVG');e.frameAnimationRevision++;parity(f.render(),r);assert.deepEqual(e.history,{undo:[1,2],redo:[3]});});
  test('Empty selection hides existing overlay without authoring state mutation',()=>{const f=axis(source,4,0,[[.1,.2,1]]);f.render();f.e.selected.clear();f.render();assert.equal(f.e.motionViews.get(4).style.display,'none');});
  test('Multiple view passes restore original active Camera and canvas',()=>{const f=axis(source,4,0,[[.1,.2,1],[.1,.2,-1]]),{e}=f;for(const i of [0,1,2,3]){e.frameViewSections.set(i,{ownerDocument:e.document});e.frameViewCanvases.set(i,e.canvas);e.viewStates[i]=[0,0,1,0,0,0,0,0,0,0,3.2,3.2];}e.single=false;const r=f.render();assert.equal(r.invalid.length,0);assert.equal(e.motionViews.size,5);});
  const canonical='clipEye&&!v[2]',body=extractFunction(source,'projectOrbitPoint');
@@ -159,7 +176,11 @@ async function motionPathPerspectiveChecks(source){
      assert.equal(count,0);assert.throws(()=>assert.equal(count,1));
    }else{
      const r=axis(broken,4,0,pointCases.eye).render();
-     assert.equal(r.invalid.length,5);assert.throws(()=>assert.equal(r.invalid.length,0));
+      // A broken host projection affects the SVG path and key only. Tick
+      // pixels have already passed the shared C++ eye-plane test.
+      assert.equal(r.invalid.length,3);
+      assert.equal(circles(r).filter(x=>x.attrs['data-motion-frame']!==undefined).length,0);
+      assert.throws(()=>assert.equal(r.invalid.length,0));
    }
  });
  test('Negative control rejects suppressing only invalid numbers but retaining behind-eye markers',()=>{

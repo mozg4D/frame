@@ -3,7 +3,7 @@ import {readFileSync, readdirSync} from 'node:fs';
 import {embeddedCore} from '../tools/embedded-core.mjs';
 import {loadFrameWasm} from '../native/wasm/frame_wasm_loader.mjs';
 import {isMainModule, printSuiteResult} from './test-policy.mjs';
-import {createActualBrowserFrameWasmBridge, loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
+import {createActualBrowserFrameWasmBridge, loadActualBrowserFrameWasmBridge, measureParts} from './wasm-browser-core.mjs';
 
 // The standalone linker emits no Emscripten JS fixups. Every i32 address
 // needs unsigned interpretation before arithmetic, including worker aliases.
@@ -98,14 +98,14 @@ function checkMemorySection(bytes) {
 // Interpose on JS-facing allocations only. The shipped module still executes every kernel.
 async function allocatorProbe() {
   const live = new Set(), runtime = Object.create(WebAssembly);
-  const state = {step: 0, fail: 0, grow: 0, live, packets: []};
+  const state = {step: 0, fail: 0, grow: 0, live, leases: new Set(), packets: []};
   runtime.instantiate = async (mod, imports) => {
     const {exports: ex} = await WebAssembly.instantiate(mod, imports);
     state.ex = ex;
-    const capture = fn => (p, n) => {
+    const capture = fn => (handle, p, n) => {
       state.packets.push(new Uint8Array(ex.memory.buffer, p, n).slice());
       if (state.packets.length === state.fault) throw Error('Kernel fault');
-      const h = fn(p, n);
+      const h = fn(handle, p, n);
       if (state.growBetween) ex.memory.grow(1);
       return h;
     };
@@ -117,8 +117,20 @@ async function allocatorProbe() {
         if(kind&&state.sampleBatches){state.sampleBatches.push(rows);ex.memory.grow(1);}
         return n;
       },
-      frame_wasm_clearance_closest: capture(ex.frame_wasm_clearance_closest),
-      frame_wasm_clearance_swept: capture(ex.frame_wasm_clearance_swept),
+      frame_wasm_clearance_plan_v1(p,n) {
+        const h = ex.frame_wasm_clearance_plan_v1(p,n) >>> 0;
+        if (h) {
+          assert.ok(!state.leases.has(h));
+          state.leases.add(h);
+          if (state.growBetween) ex.memory.grow(1);
+        }
+        return h;
+      },
+      frame_wasm_clearance_measure_v1: capture(ex.frame_wasm_clearance_measure_v1),
+      frame_wasm_bytes_free(h) {
+        state.leases.delete(h >>> 0);
+        ex.frame_wasm_bytes_free(h);
+      },
       frame_wasm_alloc(size) {
         if (++state.step === state.fail) return 0;
         const p = ex.frame_wasm_alloc(size);
@@ -139,45 +151,69 @@ async function allocatorProbe() {
 
 // Exercise the shipped editor bridge, including the serialized worker factory.
 export async function wasmGeometryBridgeCPU() {
-  const core = await loadActualBrowserFrameWasmCore(), checks = [];
+  const {core,measureClearance: measure} = await loadActualBrowserFrameWasmBridge(), checks = [];
   const loader = await loadFrameWasm(core.compiledModule());
   const check = name => checks.push({name, pass: true});
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   checkAddresses(html, core);
   checkMemorySection(embeddedCore(html));
   check('Standalone wasm32 uses all addressable pages and unsigned offsets across worker and host bindings');
+  const identity = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
   const a = {
-    id: 'AΩ', occurrenceId: 'AΩ#2',
+    id: 'AΩ', worldMatrix: identity,
     positions: Float32Array.of(999, -100,0,-5, 100,0,-5, 100,0,5, -100,0,5, 999).subarray(1, 13),
     indices: Uint32Array.of(999, 0,1,2, 0,2,3, 999).subarray(1, 7)
   };
   const b = {
-    id: 'β', positions: [-5,0,-100, 5,0,-100, 5,0,100, -5,0,100], indices: [0,1,2, 0,2,3],
-    worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,2.25,0,1], coordScale: 2
+    id: 'β', positions: Float32Array.of(-5,0,-100, 5,0,-100, 5,0,100, -5,0,100), indices: Uint32Array.of(0,1,2, 0,2,3),
+    worldMatrix: [2,0,0,0, 0,2,0,0, 0,0,2,0, 0,4.5,0,1]
   };
-  const options = {direction: [0,1,0], travelMin: 1, travelMax: 10, clearanceMargin: 1, tolerance: 1e-5};
+  const options = {direction: [0,1,0], hasSweep: true, travelMin: 1, travelMax: 10, clearanceMargin: 1, tolerance: 1e-5};
   const near = (value, expected) => assert.ok(Math.abs(value - expected) < 1e-5, String(value));
-  const gap = core.clearanceClosest([a], [b], {shiftA: [0,1,0]});
-  assert.deepEqual(loader.clearanceClosest([a], [b], {shiftA: [0,1,0]}), gap);
-  assert.ok(gap.valid && !gap.intersecting && gap.pairsChecked === 1);
+  const query = (op, first, opts = {}) => measureParts(op, opts,
+    [{meshes: first}, {meshes: [b]}], !!opts.direction);
+  const other = (await createActualBrowserFrameWasmBridge(WebAssembly, html, core.compiledModule())).measureClearance;
+  const shiftedMesh = {...a, worldMatrix: identity.slice()};
+  shiftedMesh.worldMatrix[13] = 1;
+  for (const mode of ['constructor','toString','__proto__','unknown','projection\0']) {
+    const invalid=measure.plan({mode});
+    assert.deepEqual(invalid,{status:2,error:'mode must be all, projection, closest or swept'});
+  }
+  const gap = query(measure, [shiftedMesh]);
+  assert.deepEqual(query(other, [shiftedMesh]), gap);
+  assert.ok(!gap.closest.intersecting && gap.closest.pairsChecked === 1);
   near(gap.distance, 3.5);
-  near(gap.pointA[1], 1);
-  near(gap.pointB[1], 4.5);
-  assert.deepEqual([gap.idA, gap.idB, gap.occurrenceA, gap.occurrenceB], [a.id, b.id, a.occurrenceId, b.id]);
+  assert.equal(gap.distanceMeters, gap.distance * .001);
+  assert.equal(gap.distanceMm, gap.distance);
+  assert.deepEqual([gap.a, gap.b], [gap.closest.pointA, gap.closest.pointB].map(v => v.map(x => x * .001)));
+  near(gap.closest.pointA[1], 1);
+  near(gap.closest.pointB[1], 4.5);
+  assert.deepEqual([gap.closest.fromId, gap.closest.toId, gap.closest.occurrenceA, gap.closest.occurrenceB],
+    [a.id, b.id, a.id+'#0', b.id+'#0']);
+  assert.ok(!('gap' in gap) && !('sweep' in gap));
+  for (const id of ['ascii\0tail','a'.repeat(20),'a'.repeat(21),'A\ufeff\u{1f680}','\ufeffΩ','Ω'.repeat(2049)]) {
+    const row=query(measure,[{...a,id},{...shiftedMesh,id}]).closest;
+    assert.deepEqual([row.fromId,row.occurrenceA],[id,id+'#1']);
+  }
   check('Closest points preserve shifted subarrays, scale, Unicode and occurrence identity');
-  const sweep = core.clearanceSwept([a], [b], options);
-  assert.deepEqual(loader.clearanceSwept([a], [b], options), sweep);
+  const {sweep} = query(measure, [a], options);
+  assert.deepEqual(query(other, [a], options).sweep, sweep);
   assert.ok(sweep.valid && !sweep.clear && sweep.firstContact.hit && sweep.minClearance.hit);
   assert.deepEqual([sweep.travelMin, sweep.travelMax, sweep.clearanceMargin], [1, 10, 1]);
   near(sweep.firstContact.travel, 3.5);
   near(sweep.minClearance.travel, 4.5);
-  assert.deepEqual([sweep.firstContact.fromOccurrence, sweep.firstContact.toOccurrence], [a.occurrenceId, b.id]);
+  assert.deepEqual([sweep.firstContact.fromOccurrence, sweep.firstContact.toOccurrence], [a.id+'#0', b.id+'#0']);
   check('Swept contact uses the requested direction, range, margin and tolerance');
-  for (const result of [
-    core.clearanceClosest([a], [b], {excludedIds: [b.id]}),
-    core.clearanceSwept([a], [b], {...options, excludedPairs: [b.id + '|' + a.id]})
-  ]) assert.deepEqual([result.valid, result.pairsChecked, result.excludedPairs], [false, 0, 1]);
-  near(core.clearanceClosest([a], [b]).distance, 4.5);
+  for (const extra of [
+    {excludedIds: [b.id]},
+    {excludedPairTuples: [[a.id,b.id]], excludedPairRaw: [b.id + '|' + a.id]}
+  ]) {
+    const out = query(measure,[a],{...options,...extra});
+    assert.ok(!('closest' in out) && !('distance' in out));
+    assert.deepEqual([out.sweep.valid,out.sweep.pairsChecked,out.sweep.excludedPairs], [false,0,1]);
+    assert.deepEqual([out.sweep.firstContact,out.sweep.minClearance], [null,null]);
+  }
+  near(query(measure, [a]).distance, 4.5);
   check('Excluded owner and reversed pair skip the only candidate without leaking into the next call');
 
   for (const BufferType of [ArrayBuffer, SharedArrayBuffer]) {
@@ -187,11 +223,11 @@ export async function wasmGeometryBridgeCPU() {
     indices.set(a.indices);
     const original = bytes.slice();
     const source = {...a, positions, indices};
-    const copy = {...source, id: 'C', occurrenceId: 'C#2', worldMatrix: [...b.worldMatrix]};
+    const copy = {...source, id: 'C', worldMatrix: identity.slice()};
     copy.worldMatrix[13] = 2;
-    const move = () => core.clearanceSwept([source, copy], [b], {...options, excludedIds: [a.id]});
+    const move = () => query(measure,[source,copy],{...options,excludedIds:[a.id]}).sweep;
     const first = move();
-    assert.equal(first.firstContact.fromOccurrence, copy.occurrenceId);
+    assert.equal(first.firstContact.fromOccurrence, copy.id+'#1');
     near(first.firstContact.travel, 1.5);
     assert.deepEqual(bytes, original);
     for (let k = 1; k < positions.length; k += 3) positions[k] -= 1;
@@ -210,61 +246,96 @@ export async function wasmGeometryBridgeCPU() {
   check('Morph replays point maps, accepts separate polygon buffers and counts each call once');
 
   const probe = await allocatorProbe(), ex = probe.ex;
-  const pair = () => probe.measureClearance([a], [b], options, {nearest: true, swept: true, readback: true});
-  const expected = [probe.core.clearanceClosest([a], [b], options), probe.core.clearanceSwept([a], [b], options)];
-  const packets = probe.packets, ops = probe.core.diagnostics().stats.geometryOps;
+  const pair = () => query(probe.measureClearance,[a],options);
+  const expected = query(measure,[a],options), ops = probe.core.diagnostics().stats.geometryOps;
+  const released = () => {
+    assert.equal(probe.live.size,0);
+    assert.equal(probe.leases.size,0);
+  };
   Object.assign(probe, {step: 0, packets: [], growBetween: true});
   assert.deepEqual(pair(), expected);
   assert.equal(probe.packets.length, 1);
-  const combined = packets[1].slice();
-  combined[3] = 50; // CLS2 requests the initial closest pair as well.
-  assert.deepEqual(probe.packets[0], combined);
-  assert.equal(probe.step, 1);
-  assert.equal(probe.live.size, 0);
+  assert.equal(probe.step, 2); // One options packet and one readback for the whole measurement.
+  released();
   assert.equal(probe.core.diagnostics().stats.geometryOps, ops + 1);
-  assert.deepEqual(probe.measureClearance([a], [b], options, {nearest: true, readback: true}), [expected[0]]);
-  assert.deepEqual(probe.measureClearance([a], [b], options, {swept: true, readback: true}), [null, expected[1]]);
+  assert.deepEqual(query(probe.measureClearance,[a]).closest,expected.closest);
   check('A single editor call returns both clearance results across memory growth');
-  const intervals=[Infinity,-Infinity,Infinity,-Infinity];
-  for (const [nearest,swept] of [[true,false],[false,true],[true,true]]) {
+  for (const [mode,hasSweep] of [['closest',false],['projection',true],['all',true]]) {
     Object.assign(probe,{packets:[],step:0});
-    const measured=probe.measureClearance([a],[b],options,{nearest,swept,readback:true,intervals});
-    assert.deepEqual(measured,[nearest?expected[0]:null,swept?expected[1]:null,
-      [0,0,4.5,4.5,4.5,-4.5,0,4.5*.001,0]]);
+    const measured=query(probe.measureClearance,[a],{...options,mode,hasSweep});
+    assert.deepEqual(measured.closest,mode==='projection'?undefined:expected.closest);
+    assert.deepEqual(measured.sweep,hasSweep?expected.sweep:undefined);
+    assert.deepEqual([measured.intervalA,measured.intervalB,measured.gap,measured.reverseGap,
+      measured.projectionOverlap,measured.signedGapMeters,measured.overlap],[[0,0],[4.5,4.5],4.5,-4.5,0,4.5*.001,false]);
     assert.equal(probe.packets.length,1);
-    assert.equal(probe.step,1);assert.equal(probe.live.size,0);
+    assert.equal(probe.step,2);
+    released();
   }
-  const merged=probe.measureClearance([a],[b],options,{nearest:true,readback:true,intervals:[-1,1,3,6]});
-  assert.deepEqual(merged[2],[-1,1,3,6,2,-7,0,.002,0]);
+  const merged = measureParts(probe.measureClearance,{direction:options.direction},[
+    {meshes:[a],boxes:[{world:identity,min:[0,-1,0],max:[0,1,0]}]},
+    {meshes:[b],boxes:[{world:identity,min:[0,3,0],max:[0,6,0]}]}],true);
+  assert.deepEqual([merged.intervalA,merged.intervalB,merged.gap,merged.reverseGap,merged.signedGapMeters],
+    [[-1,1],[3,6],2,-7,.002]);
   check('Directional clearance reuses transformed vertices and merges conservative ranges in the same packet');
-  const reflected = {...a, id:'mirror', occurrenceId:'mirror#1',
-    worldMatrix:[-1,0,0,0, .25,2,0,0, 0,0,1.5,0, 3,1,0,1]};
-  const copies = readback => probe.measureClearance([a, reflected], [b], options,
-    {nearest:true, swept:true, readback, intervals:[Infinity,-Infinity,Infinity,-Infinity]});
-  const full = copies(false), fullSize = probe.packets.at(-1).length;
-  assert.deepEqual(copies(true), full);
-  assert.equal(full[0].idA, 'mirror');
+  const reflected = {...a, id:'mirror', worldMatrix:[-1,0,0,0, .25,2,0,0, 0,0,1.5,0, 3,1,0,1]};
+  const full = query(probe.measureClearance,[a,{...reflected,positions:a.positions.slice(),indices:a.indices.slice()}],options);
+  const fullSize = probe.packets.at(-1).length;
+  assert.deepEqual(query(probe.measureClearance,[a,reflected],options),full);
+  assert.equal(full.closest.fromId,'mirror');
   const compact = probe.packets.at(-1);
   assert.equal(fullSize-compact.length, a.positions.byteLength+a.indices.byteLength);
-  const view = new DataView(compact.buffer);
+  const view = new DataView(compact.buffer, compact.byteOffset, compact.byteLength);
   const marker = compact.findIndex((v,i) => v===255 && view.getUint32(i,true)===0xffffffff);
   assert.ok(marker>0);
-  view.setUint32(marker+4,1,true); // The second occurrence cannot refer to itself.
+  const solve = ex.frame_wasm_clearance_measure_v1;
   const bad = ex.frame_wasm_alloc(compact.length);
   try {
-    new Uint8Array(ex.memory.buffer,bad,compact.length).set(compact);
-    assert.equal(ex.frame_wasm_clearance_swept(bad,compact.length),0);
+    const good = compact.slice();
+    view.setUint32(marker+4,1,true); // The second occurrence cannot refer to itself.
+    for (const [ptr,length] of [[bad,compact.length],[bad,compact.length-1],[0,compact.length]]) {
+      const lease = probe.measureClearance.plan(options);
+      const handle = lease.handle;
+      try {
+        new Uint8Array(ex.memory.buffer,bad,compact.length).set(ptr===bad&&length===compact.length?compact:good);
+        assert.equal(solve(handle,ptr,length),0);
+        new Uint8Array(ex.memory.buffer,bad,good.length).set(good);
+        assert.equal(solve(handle,bad,good.length),0,'Rejected query retains no plan');
+      } finally { lease.close(); lease.close(); }
+      assert.equal(ex.frame_wasm_bytes_len(handle),0);
+      assert.equal(solve(handle,bad,good.length),0,'Released handle cannot be reused');
+    }
   } finally { ex.frame_wasm_free(bad); }
+  released();
   check('Editor copies borrow one source, preserve nonuniform reflected poses and reject circular references');
-  for (const invoke of [pair, () => probe.core.clearanceClosest([a], [b], options), () => probe.core.clearanceSwept([a], [b], options)]) {
-    Object.assign(probe, {packets: [], growBetween: false, fault: 1});
-    assert.throws(invoke, /Kernel fault/);
-    assert.equal(probe.live.size, 0);
+  const abandoned = probe.measureClearance.plan({...options,excludedIds:[a.id]});
+  const heldQuery = abandoned.handle;
+  try {
+    assert.deepEqual(pair(),expected);
+    assert.equal(probe.leases.size,1);
+    assert.ok(ex.frame_wasm_bytes_len(heldQuery)>0);
+  } finally { abandoned.close(); }
+  assert.equal(ex.frame_wasm_bytes_len(heldQuery),0);
+  for(const side of [0,1]) {
+    const parts=[{meshes:[a]},{meshes:[b]}];
+    parts[side]={};
+    assert.throws(() => measureParts(probe.measureClearance,options,parts,true),/NO_GEOMETRY:/);
+    released();
   }
-  Object.assign(probe, {step: 0, fault: 0, fail: 1});
-  assert.throws(pair, /Frame WASM OOM/);
-  assert.equal(probe.live.size, 0);
-  check('Editor clearance releases the shared input on combined and individual query failures');
+  for (const invoke of [pair, () => query(probe.measureClearance,[a]),
+      () => query(probe.measureClearance,[a],{...options,mode:'projection'})]) {
+    Object.assign(probe,{packets:[],growBetween:false,fault:1});
+    assert.throws(invoke,/Kernel fault/);
+    released();
+  }
+  for (const fail of [1,2]) {
+    Object.assign(probe,{step:0,fault:0,fail});
+    assert.throws(pair,/Frame WASM OOM/);
+    released();
+  }
+  probe.fail=0;
+  assert.deepEqual(pair(),expected);
+  released();
+  check('Editor clearance releases pending, failed and completed measurements without stale exclusions');
 
   const adapt = (pos, idx) => probe.core.morphAdaptPolygon(model, ['a','b','c'], pos, idx);
   const positions = Float32Array.of(0,0,0, 2,0,0, 0,2,0, 1,0,0), indices = Uint32Array.of(0,3,2, 3,1,2);
@@ -335,7 +406,7 @@ export async function wasmGeometryBridgeCPU() {
   assert.equal(core.buildSplineSurface(boxCage,{cells:{fills:[face]}}).indices.length, 6);
   assert.equal('buildSplineSurface' in worker,false);
   assert.doesNotMatch(source,/buildSplineSurface|frame_wasm_spline_build_surface/);
-  assert.equal(/frame_wasm_clearance_(closest|swept)/.test(source), false, 'Editor-only mesh serializers in worker');
+  assert.equal(/frame_wasm_clearance_(plan|measure)_v1/.test(source), false, 'Editor-only mesh serializers in worker');
   check('Worker resolves cells for the editor without carrying mesh serializers or a surface builder');
   const bolt = {type:'DIN 7985 H', size:'M3', length:10, 'angle approximation':12};
   for (const [type, params] of [

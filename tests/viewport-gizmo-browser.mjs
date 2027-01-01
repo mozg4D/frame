@@ -1272,9 +1272,59 @@ export async function componentFeedbackChecks(page){
 export async function viewportFeedbackChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),near=(a,b,e=1e-5)=>a.length===b.length&&a.every((v,i)=>Math.abs(v-b[i])<e),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,fn)=>{const t=performance.now(),r=await fn(),ms=performance.now()-t;timings.push({name,ms,limit:2500});check(name+' latency',ms<2500,{ms});return r;},clear=async()=>{await call('render.stop');await call('view.set',{snap:false,quantize:false,pivot:false,coordinates:'world'});const s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(o=>!o.parent).map(o=>o.hash)});},project=async(id,p)=>(await call('view.project',{...(id?{id}:{}),point:p})).screen,drag=async(a,b)=>{await page.mouse.move(...a);await page.mouse.down();await page.mouse.move(...b,{steps:8});await page.mouse.up();await page.waitForFunction(()=>!frameEngine.transforming);await state();},gizmo=async()=>{await call('diagnostics.frame',{frames:1});return page.evaluate(()=>frameEngine.gizmoState);},handle=async(part)=>{const g=await gizmo(),h=g.handles.find(h=>h.part===part);if(!h)throw Error('Missing '+part+': '+JSON.stringify(g));return h.suggested;};
  try{
-  await clear();await page.locator('#tabMaterials').click();check('Reserved Default has no Materials Library card',await page.locator('.mat-card[aria-label="Default material"]').count()===0);await page.locator('#tabAttributes').click();const tab=await page.locator('#tabAttributes').evaluate(el=>({background:getComputedStyle(el).backgroundColor,panel:getComputedStyle(document.querySelector('#panels')).backgroundColor,shadow:getComputedStyle(el).boxShadow}));check('Pressed tab matches panel and retains only its top blue border',tab.background===tab.panel&&tab.shadow.includes('0px 1px'),tab);
+  await clear();
+  await page.locator('#tabMaterials').click();
+  check('Reserved Default has no Materials Library card',await page.locator('.mat-card[aria-label="Default material"]').count()===0);
+  const attrs=page.locator('#tabAttributes');
+  await attrs.hover();
+  await page.mouse.down();
+  check('Press leaves the current tab selected',await page.locator('#tabMaterials.on').count()===1);
+  await page.mouse.up();
+  await page.waitForSelector('#tabAttributes.on');
+  // The hit target is transparent. Inspect the composited WebGPU dock as seen by the user.
+  await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))));
+  const tab=await page.evaluate(async encoded=>{
+    const bytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
+    const image=await createImageBitmap(new Blob([bytes],{type:'image/png'}));
+    const {width:w,height:h}=image,ctx=new OffscreenCanvas(w,h).getContext('2d');
+    ctx.drawImage(image,0,0);
+    image.close();
+    const pixels=ctx.getImageData(0,0,w,h).data,at=(x,y)=>Array.from(pixels.subarray((y*w+x)*4,(y*w+x)*4+3));
+    const blue=(x,y)=>at(x,y).join(',')==='143,184,255';
+    const top=Array.from({length:w},(_,x)=>blue(x,0)).filter(Boolean).length;
+    const midX=w>>1,midY=h>>1;
+    const sides=[[midX,1],[1,midY],[w-2,midY],[midX,h-2]].map(([x,y])=>at(x,y));
+    return {w,h,top,sides,accent:at(midX,0),panel:getComputedStyle(document.querySelector('#panels')).backgroundColor};
+  },(await attrs.screenshot()).toString('base64'));
+  check('Active tab matches the panel with only a top blue border',tab.top===tab.w&&
+    tab.sides.every(c=>'rgb('+c.join(', ')+')'===tab.panel),tab);
   await call('scene.create',{type:'extrude'});let cube=await call('scene.create',{type:'cube'});for(const cls of ['ob-show','ob-enable']){const style=await page.locator('.'+cls).first().evaluate(el=>({shadow:getComputedStyle(el).boxShadow,background:getComputedStyle(el).backgroundColor}));check(cls+' has no blue pressed border',style.shadow==='none',style);}
-  const persistedMaterial=await call('material.create',{name:'Persisted material'}),savedMaterials=await call('scene.export',{includeData:true}),reopened=await page.context().newPage();try{await reopened.goto(page.url());await ready(reopened);await reopened.evaluate(data=>frameAI.call('scene.open',{name:'persisted-materials.hash',base64:data}),savedMaterials.base64);check('A separate session keeps persisted Default hidden and real materials visible',await reopened.locator('.mat-card[aria-label="Default material"]').count()===0&&await reopened.locator('.mat-card[aria-label="Persisted material material"]').count()===1);const reopenedState=await reopened.evaluate(()=>frameAI.call('scene.inspect'));check('Reopening the library preserves authored material identity',reopenedState.materials.some(m=>m.uid===persistedMaterial.uid));}finally{await reopened.close();}
+  const persistedMaterial=await call('material.create',{name:'Persisted material'});
+  const savedMaterials=await call('scene.export',{includeData:true}),reopened=await page.context().newPage();
+  try{
+    await reopened.goto(page.url());
+    await ready(reopened);
+    await reopened.evaluate(data=>frameAI.call('scene.open',{name:'persisted-materials.hash',base64:data}),savedMaterials.base64);
+    await reopened.locator('#tabMaterials').click();
+    const card=reopened.locator('.mat-card[aria-label="Persisted material material"]');
+    await card.waitFor({state:'visible'});
+    check('A separate session keeps persisted Default hidden and real materials visible',
+      await reopened.locator('.mat-card[aria-label="Default material"]').count()===0&&await card.count()===1);
+    const reopenedState=await reopened.evaluate(()=>frameAI.call('scene.inspect'));
+    check('Reopening the library preserves authored material identity',
+      reopenedState.materials.some(m=>m.uid===persistedMaterial.uid));
+    const edited=await reopened.evaluate(async uid=>{
+      await frameAI.call('material.rename',{material:uid,name:'Default'});
+      const {base64}=await frameAI.call('scene.export',{includeData:true});
+      await frameAI.call('scene.open',{name:'authored-default.hash',base64});
+      const {materials}=await frameAI.call('scene.inspect');
+      const authored=materials.find(m=>m.uid===uid);
+      const renamed=await frameAI.call('material.rename',{material:uid,name:'Still editable'});
+      return {name:authored?.name,uid:renamed.uid,after:renamed.name};
+    },persistedMaterial.uid);
+    check('An authored first material named Default survives another save and remains editable',
+      edited.name==='Default'&&edited.after==='Still editable'&&edited.uid===persistedMaterial.uid,edited);
+  }finally{await reopened.close();}
   await call('view.set',{index:2,single:true,mode:'object',focus:cube.hash});for(const mode of ['vertex','edge','polygon','object']){await call('view.set',{mode});check('Changing to '+mode+' has no yellow bounding flash',await page.locator('.frame-bounds-flash').count()===0);}
   for(const [frame,value]of [[0,[-100,0,0]],[10,[0,60,0]],[20,[100,0,0]]])await call('animation.key',{id:cube.hash,path:'position',frame,value,interpolation:'soft'});await call('animation.seek',{frame:0});const path=page.locator('.frame-motion[data-view="2"]'),key=path.locator('[data-frame="10"]:not([data-side])');await key.click();let trajectory=await call('animation.trajectory',{id:cube.hash}),g=await gizmo();check('Trajectory key click places gizmo at the key',near(g.pivot,trajectory.keys[1].world),g);check('A single trajectory point has only move handles',g.parts.every(p=>p.startsWith('move')),g.parts);check('Trajectory is purple',await path.locator('[data-motion-owner]').getAttribute('stroke')==='#aa86e8');
   await key.click({button:'right'});check('Trajectory point menu contains only its applicable tangent actions',(await page.locator('#menu button').allTextContents()).join('|')==='Hard|Equal Tangents');await measure('Trajectory Hard action',async()=>{await page.getByRole('menuitem',{name:'Hard',exact:true}).click();await state();});trajectory=await call('animation.trajectory',{id:cube.hash});check('Hard removes both spatial handles',near(trajectory.keys[1].in,[0,0,0])&&near(trajectory.keys[1].out,[0,0,0]));await key.click({button:'right'});await page.getByRole('menuitem',{name:'Soft',exact:true}).click();await state();check('Soft restores smooth handles',(await call('animation.trajectory',{id:cube.hash})).keys[1].out.some(v=>Math.abs(v)>1e-6));

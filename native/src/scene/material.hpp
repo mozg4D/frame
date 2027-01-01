@@ -264,6 +264,20 @@ struct MaterialRecord {
         };
     }
 
+    // Only callers that own the generated placeholder can omit it. An
+    // authored UID is meaningful even for a byte-identical first row.
+    static bool omitGeneratedDefault(std::string_view label, std::span<const f64> params,
+                                     bool mapped, bool referenced, bool animated) {
+        return !mapped && !referenced && !animated && label == "Default" &&
+               std::ranges::equal(params, MaterialRecord{}.toParamsArray());
+    }
+
+    bool omitGeneratedDefault(bool referenced = false, bool animated = false) const {
+        const MaterialRecord defaults{};
+        return omitGeneratedDefault(name, toParamsArray(),
+                                    mapAssets != defaults.mapAssets || mapGuids != defaults.mapGuids, referenced, animated);
+    }
+
     bool applyParamsArray(std::span<const f64> p) {
         auto get = [&](size_t i, f64 def) -> f64 {
             return (i < p.size() && std::isfinite(p[i])) ? p[i] : def;

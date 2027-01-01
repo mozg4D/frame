@@ -528,7 +528,7 @@ def require_stock_links(pc, web, objects, functions, exports, refs):
     # their hierarchy and geometric kernels in the shipping symbol table.
     pc_ops = {'frame::editor::projectStock', 'frame::stock_audit::auditStockSheet'}
     kernels = {'frame::editor::projectBrowser', 'frame::stock_audit::(anonymous namespace)::shapeToShapeDistance'}
-    abi = {'frame_wasm_stock_layout_v1', 'frame_wasm_stock_audit', 'frame_wasm_stock_audit_batch_v1'}
+    abi = {'frame_wasm_stock_layout_v1', 'frame_wasm_stock_audit_batch_v1'}
     if ({'ungroup.cpp', 'stock_audit.cpp', 'frame_ai_views.cpp'} - objects or
             pc_ops - pc or kernels - web or abi - (functions & set(exports) & refs)):
         raise ValueError('Missing stock layout, geometry or consumer')
@@ -541,11 +541,12 @@ def require_clearance_links(pc, web, objects, functions, exports, refs):
     shared = {'frame::clearance::' + name for name in
               ('nearestPrepared', 'triangleTriangleDistance', 'computeSweptClearance')}
     impl = shared | {'frame::clearance::groupParts', 'frame::clearance::normalizeDirection'}
-    abi = {'frame_wasm_clearance_parts_v1', 'frame_wasm_clearance_projection_v1', 'frame_wasm_clearance_copies_v1',
-           'frame_wasm_clearance_closest', 'frame_wasm_clearance_swept', 'frame_wasm_clearance_plan_v1'}
-    # Both linkers can fold computeClosestPoints into its caller. Require the
-    # nearest and triangle loops. MSVC inlines projection and WASM folds grouping.
-    loops = shared | {'frame::clearance::ProjectionInterval::project'}
+    abi = {'frame_wasm_clearance_parts_v1', 'frame_wasm_clearance_copies_v1',
+           'frame_wasm_clearance_measure_v1', 'frame_wasm_clearance_plan_v1'}
+    # LTO folds the projection loop into the shared measurement. Trace its
+    # source binding and require the live grouping, projection and motion kernels.
+    loops = shared | {'frame::clearance::groupParts', 'frame::clearance::selectProjectionCopies',
+                      'frame::clearance::projectControlBox', 'frame::clearance::planClearanceQuery'}
     if ({'clearance_kernel.cpp', 'frame_ai_views.cpp'} - objects or impl - pc or loops - web or
             abi - (functions & set(exports) & refs)):
         raise ValueError('Missing mesh clearance implementation or consumer')
@@ -1068,18 +1069,18 @@ def require_uv_edit_links(pc, web, objects, functions, exports, refs):
 
 def require_spline_ops_links(pc, web, objects, functions, exports, refs):
     """Verify portable C++23 spline editing plans, extrude, outline inner rings and patch remap linkage."""
-    # Emscripten -O3 LTO folds single-caller plan* helpers into frame_wasm_spline_edit_plan_v1;
-    # require all surviving desktop planner/outline/extrude symbols, surviving WASM remap/outline
-    # symbols, contributing C++ objects, and all 3 typed binary WASM exports.
+    # The tangent planner can inline on Windows. Require the shared mutation
+    # on both targets and the surviving planner in the browser build.
     desktop_syms = ('frame::editor::spline_ops::planSplineBevel',
                     'frame::editor::spline_ops::planSplineOutline',
                     'frame::editor::spline_ops::planSplineDelete',
                     'frame::editor::spline_ops::planSplineLineCut',
                     'frame::editor::spline_ops::planSplineBorder',
-                    'frame::editor::spline_ops::planSplineTangents',
+                    'frame::spline_authoring::editTangents',
                     'frame::spline_outline_cage::applySplineOutline',
                     'frame::spline_authoring::applySplineCopyOrExtrude')
     wasm_syms = ('frame::editor::spline_ops::planMaterialRemapRanges',
+                 'frame::editor::spline_ops::planSplineTangents', 'frame::spline_authoring::editTangents',
                  'frame::spline_outline_cage::prepareSplineOutline', 'frame::spline_outline_cage::applySplineOutline')
     abis = ('frame_wasm_spline_edit_plan_v1',
             'frame_wasm_spline_extrude_v1', 'frame_wasm_spline_outline_prepare',

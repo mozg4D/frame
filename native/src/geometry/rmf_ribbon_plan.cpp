@@ -39,57 +39,10 @@ static bool compileRibbonTopology(const SplineCageData& cage, const SplinePatchO
         return false;
     }
 
-    input.approxAngle = cage.approxAngle;
-    input.vertices.reserve(cage.vertices.size());
-    for (const auto& v : cage.vertices) {
-        input.vertices.push_back(v.pos * scale);
-    }
-
-    std::unordered_map<std::string, u32> seqMap;
-    input.sequences.reserve(cage.sequences.size());
-    for (size_t i = 0; i < cage.sequences.size(); ++i) {
-        const auto& q = cage.sequences[i];
-        seqMap.emplace(q.id, static_cast<u32>(i));
-        input.sequences.push_back({q.closed, q.segments});
-    }
-
-    input.edges.reserve(cage.segments.size());
-    for (const auto& seg : cage.segments) {
-        fast_patch::FastPatchEdgeInput e;
-        e.id = seg.id;
-        e.a = seg.a;
-        e.b = seg.b;
-        e.ha = seg.ha * scale;
-        e.hb = seg.hb * scale;
-        if (!seg.sequence.empty()) {
-            auto it = seqMap.find(seg.sequence);
-            if (it != seqMap.end()) e.sequenceIndex = it->second;
-        }
-        if (seg.approxAngle.has_value()) {
-            e.hasApproxAngle = true;
-            e.approxAngle = *seg.approxAngle;
-        }
-        input.edges.push_back(std::move(e));
-    }
-
+    input.readControls(cage, scale, options.patchUV && !options.patchUV->byKey.empty());
     input.fills.reserve(resolvedCells.size());
-    for (const auto& cell : resolvedCells) {
-        fast_patch::FastPatchCellInput f;
-        f.grid = cell.gridKind == 2u ? fast_patch::FastPatchGridKind::Lathe
-               : cell.gridKind == 1u ? fast_patch::FastPatchGridKind::Other
-                                     : fast_patch::FastPatchGridKind::None;
-        if (cell.hasPlanar) f.planar = cell.planar;
-        f.loops.reserve(cell.loops.size());
-        for (const auto& loop : cell.loops) {
-            std::vector<fast_patch::FastPatchLoopRef> outLoop;
-            outLoop.reserve(loop.size());
-            for (const auto& ref : loop) {
-                outLoop.push_back({ref.edge, ref.reversed});
-            }
-            f.loops.push_back(std::move(outLoop));
-        }
-        input.fills.push_back(std::move(f));
-    }
+    for (const auto& cell : resolvedCells)
+        input.addCell(cell.loops, cell.gridKind, cell.hasPlanar && cell.planar);
 
     fast_patch::FastPatchCompileOptions fpOpts;
     fpOpts.mode = (options.mode == SplinePatchMode::Organic)

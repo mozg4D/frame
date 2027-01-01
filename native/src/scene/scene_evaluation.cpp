@@ -587,9 +587,11 @@ void SceneStore::collectSplineCagesInGenSpace(EntityId genId, EntityId childId,
 }
 
 void SceneStore::collectPatchSources(EntityId owner, std::vector<SplineCageData>& cages,
-                                     std::vector<std::string>* paths, std::vector<EntityId>* consumed) const {
+                                     std::vector<std::string>* paths, std::vector<EntityId>* consumed,
+                                     std::vector<EntityId>* editable) const {
     if (const auto* sd = splineData(owner); sd && !sd->cage.vertices.empty()) {
         cages.push_back(sd->cage);
+        if (editable) editable->push_back(owner);
         if (paths) paths->push_back(guids_[toDense(owner)].toHex());
     }
     if (kinds_[toDense(owner)] != EntityKind::SplinePatch) return;
@@ -597,12 +599,55 @@ void SceneStore::collectPatchSources(EntityId owner, std::vector<SplineCageData>
         const auto before = cages.size();
         collectSplineCagesInGenSpace(owner, child, cages, paths);
         if (consumed && cages.size() != before) consumed->push_back(child);
+        if (editable) {
+            // An Instance may expand to several cages. Keep their slots so
+            // later direct sources retain their global triangle-cell indices.
+            const auto id = kinds_[toDense(child)] == EntityKind::Spline ? child : EntityId::invalid();
+            editable->resize(cages.size(), id);
+        }
     }
 }
 
 static bool patchControlOrigin(const SplineCageData& cage, Vec3d& origin, SplineCageData::Bounds* controls = nullptr) {
     const auto hull = cage.controlBounds(controls);
     return hull.valid() && fast_patch::controlOrigin(hull.min, hull.max, origin, 0.001);
+}
+
+bool SceneStore::resolvePatchCells(EntityId surface, std::span<const u32> cells,
+    const std::function<bool(EntityId, std::span<const SplineCell>, std::span<const u32>)>& visit,
+    std::string& error) const {
+    if (!isAlive(surface) || cells.empty() || !visit) return false;
+    std::vector<SplineCageData> cages;
+    std::vector<EntityId> sources;
+    collectPatchSources(surface, cages, nullptr, nullptr, &sources);
+    std::vector<u32> ordered(cells.begin(), cells.end());
+    std::sort(ordered.begin(), ordered.end());
+    size_t offset = 0, first = 0;
+    for (size_t i = 0; i < cages.size() && first < ordered.size(); ++i) {
+        auto& cage = cages[i];
+        if (cage.sourceCells.empty()) {
+            // Single-source evaluation rebases before resolving. Merged
+            // surfaces resolve each transformed source before concatenation.
+            Vec3d origin{};
+            if (cages.size() == 1 && patchControlOrigin(cage, origin))
+                for (auto& v : cage.vertices) v.pos = v.pos - origin;
+            rescaleSplineCage(cage, 1000.);
+            cage.sourceCells = resolveSplineCells(cage);
+        }
+        size_t last = first;
+        while (last < ordered.size() && ordered[last] < offset + cage.sourceCells.size()) {
+            ordered[last] -= static_cast<u32>(offset);
+            ++last;
+        }
+        if (last != first) {
+            if (!sources[i].isValid()) { error = "Select an editable spline for these Patch cells"; return false; }
+            if (!visit(sources[i], cage.sourceCells, std::span(ordered).subspan(first, last - first))) return false;
+        }
+        first = last;
+        offset += cage.sourceCells.size();
+    }
+    if (first != ordered.size()) { error = "Choose existing spline cells"; return false; }
+    return true;
 }
 
 // Resolve in millimetres once per source. Keep GUID paths independent of the

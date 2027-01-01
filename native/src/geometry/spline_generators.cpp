@@ -929,7 +929,7 @@ bool finishConstructedSurface(const SplineCageData& data,
         }
         if (!face.planar) {
             auto& loop = face.loops.front();
-            if (face.loops.size() != 1u || loop.size() > 5u) return false;
+            if (!cage_resolver::hasSpatialDomain(face.loops)) return false;
             std::rotate(loop.begin(), firstCorner(loop), loop.end());
         }
     }
@@ -4044,31 +4044,16 @@ bool buildGeneratorCageMeters(const CageGenerator& gen,
     std::vector<SplineCell> sourceCells;
     if (genOut.resolved.present && !genOut.resolved.fills.empty()) {
         sourceCells.reserve(genOut.resolved.fills.size());
-        for (const auto& f : genOut.resolved.fills) {
+        for (auto& f : genOut.resolved.fills) {
             SplineCell cell;
-            cell.loops = f.loops;
+            cell.loops = std::move(f.loops);
             cell.gridKind = f.gridKind;
             cell.hasPlanar = true;
             cell.planar = f.planar;
             sourceCells.push_back(std::move(cell));
         }
     } else {
-        cage_resolver::ResolveResult rr;
-        bool ok = genOut.hasDirect && cage_resolver::resolveTranslatedRingCells(genOut.cage, rr);
-        if (!ok) {
-            cage_resolver::ResolveOptions ropts;
-            ok = cage_resolver::resolveCage(genOut.cage, ropts, rr, nullptr);
-        }
-        if (ok && !rr.fills.empty()) {
-            sourceCells.reserve(rr.fills.size());
-            for (const auto& f : rr.fills) {
-                SplineCell cell;
-                cell.loops = f.loops;
-                cell.hasPlanar = true;
-                cell.planar = f.planar;
-                sourceCells.push_back(std::move(cell));
-            }
-        }
+        sourceCells = cage_resolver::resolveCageCells(genOut.cage);
     }
     if (outPlanarMeters && sourceCells.empty()) {
         if (outError) *outError = "Generator produced no surface cells";

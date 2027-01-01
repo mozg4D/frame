@@ -505,17 +505,27 @@ ShapeDistResult shapeToShapeDistance(const Shape2d& a, const Shape2d& b) {
 
 } // namespace
 
-StockSheetReport auditStockSheet(const StockSheetInput& input) {
+void StockYield::finish() noexcept {
+    totalUsedAreaMm2 = installedAreaMm2 + spareAreaMm2;
+    wasteAreaMm2 = std::max(0.0, sheetAreaMm2 - totalUsedAreaMm2);
+    if (sheetAreaMm2 > 0.0) {
+        installedYieldPct = (installedAreaMm2 / sheetAreaMm2) * 100.0;
+        spareYieldPct     = (spareAreaMm2 / sheetAreaMm2) * 100.0;
+        totalYieldPct     = (totalUsedAreaMm2 / sheetAreaMm2) * 100.0;
+    }
+}
+
+static StockSheetReport auditStockSheet(const StockSheetInput& input, f64 cutterAllowanceMm,
+                                        f64 edgeAllowanceMm, bool checkSheetEdge) {
     StockSheetReport rep{};
     rep.id = input.id;
     rep.name = input.name;
-    if (!std::isfinite(input.cutterAllowanceMm) || !std::isfinite(input.edgeAllowanceMm) ||
-        !std::isfinite(input.coordScale) || input.coordScale <= 0.0) {
-        rep.error = "Stock audit allowances and coordScale must be finite";
+    if (!std::isfinite(input.coordScale) || input.coordScale <= 0.0) {
+        rep.error = "Stock sheet coordScale must be finite and positive";
         return rep;
     }
-    rep.cutterAllowanceMm = std::max(0.0, input.cutterAllowanceMm);
-    rep.edgeAllowanceMm   = std::max(0.0, input.edgeAllowanceMm);
+    rep.cutterAllowanceMm = cutterAllowanceMm;
+    rep.edgeAllowanceMm   = edgeAllowanceMm;
 
     std::vector<std::vector<Vec3d>> sheetLoops3D;
     if (!sampleCageWorld3D(input.sheetCage, input.worldMatrix, input.coordScale, sheetLoops3D)) {
@@ -707,7 +717,7 @@ StockSheetReport auditStockSheet(const StockSheetInput& input) {
                 rep.clearanceViolations.push_back(std::move(v));
             } else {
                 cout.minGapToEdgeMm = std::isfinite(minEdgeDist) ? minEdgeDist : 0.0;
-                if (input.checkSheetEdge && rep.edgeAllowanceMm > 0.0 &&
+                if (checkSheetEdge && rep.edgeAllowanceMm > 0.0 &&
                     cout.minGapToEdgeMm < rep.edgeAllowanceMm - 1e-5) {
                     StockClearanceViolation v{};
                     v.kind = "contour-edge";
@@ -758,11 +768,7 @@ StockSheetReport auditStockSheet(const StockSheetInput& input) {
     }
 
     rep.minContourGapMm = std::isfinite(globalMinGap) ? globalMinGap : -1.0;
-    rep.totalUsedAreaMm2 = rep.installedAreaMm2 + rep.spareAreaMm2;
-    rep.wasteAreaMm2 = std::max(0.0, rep.sheetAreaMm2 - rep.totalUsedAreaMm2);
-    rep.installedYieldPct = (rep.installedAreaMm2 / rep.sheetAreaMm2) * 100.0;
-    rep.spareYieldPct     = (rep.spareAreaMm2 / rep.sheetAreaMm2) * 100.0;
-    rep.totalYieldPct     = (rep.totalUsedAreaMm2 / rep.sheetAreaMm2) * 100.0;
+    rep.finish();
     rep.ok = true;
     return rep;
 }
@@ -782,11 +788,7 @@ StockAuditBatchReport auditStockBatch(std::span<const StockSheetInput> sheets,
     out.sheets.reserve(sheets.size());
 
     for (const auto& sheet : sheets) {
-        StockSheetInput inp = sheet;
-        inp.cutterAllowanceMm = cutterAllowanceMm;
-        inp.edgeAllowanceMm   = edgeAllowanceMm;
-        inp.checkSheetEdge    = checkSheetEdge;
-        auto rep = auditStockSheet(inp);
+        auto rep = auditStockSheet(sheet, cutterAllowanceMm, edgeAllowanceMm, checkSheetEdge);
         if (!rep.ok) continue;
 
         const u32 sheetIdx = static_cast<u32>(out.sheets.size());
@@ -806,14 +808,8 @@ StockAuditBatchReport auditStockBatch(std::span<const StockSheetInput> sheets,
         out.sheets.push_back(std::move(rep));
     }
 
-    out.summary.sheetCount       = static_cast<u32>(out.sheets.size());
-    out.summary.totalUsedAreaMm2 = out.summary.installedAreaMm2 + out.summary.spareAreaMm2;
-    out.summary.wasteAreaMm2     = std::max(0.0, out.summary.sheetAreaMm2 - out.summary.totalUsedAreaMm2);
-    if (out.summary.sheetAreaMm2 > 0.0) {
-        out.summary.installedYieldPct = (out.summary.installedAreaMm2 / out.summary.sheetAreaMm2) * 100.0;
-        out.summary.spareYieldPct     = (out.summary.spareAreaMm2 / out.summary.sheetAreaMm2) * 100.0;
-        out.summary.totalYieldPct     = (out.summary.totalUsedAreaMm2 / out.summary.sheetAreaMm2) * 100.0;
-    }
+    out.summary.sheetCount = static_cast<u32>(out.sheets.size());
+    out.summary.finish();
     out.ok = true;
     return out;
 }

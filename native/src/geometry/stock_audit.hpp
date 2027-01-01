@@ -4,6 +4,7 @@
 #include "core/types.hpp"
 #include "geometry/spline_patch.hpp"
 
+#include <span>
 #include <string>
 #include <vector>
 
@@ -25,9 +26,6 @@ struct StockSheetInput {
     SplineCageData                 sheetCage;
     Mat4d                          worldMatrix        = Mat4d::identity();
     f64                            coordScale         = 1.0;
-    f64                            cutterAllowanceMm  = 0.0;   // Minimum required gap between cut contours (mm)
-    f64                            edgeAllowanceMm    = 0.0;   // Minimum required gap to sheet border (mm)
-    bool                           checkSheetEdge     = false; // If true, also flag edge gaps < edgeAllowanceMm
     std::vector<StockContourInput> contours;
 };
 
@@ -60,37 +58,9 @@ struct StockClearanceViolation {
     Vec3d       pointB{};
 };
 
-struct StockSheetReport {
-    bool                                 ok                = false;
-    std::string                          error;
-    std::string                          id;
-    std::string                          name;
-    f64                                  sheetAreaMm2      = 0.0;
-    f64                                  sheetWidthMm      = 0.0;
-    f64                                  sheetHeightMm     = 0.0;
-    f64                                  installedAreaMm2  = 0.0;
-    f64                                  spareAreaMm2      = 0.0;
-    f64                                  totalUsedAreaMm2  = 0.0;
-    f64                                  wasteAreaMm2      = 0.0;
-    f64                                  installedYieldPct = 0.0;
-    f64                                  spareYieldPct     = 0.0;
-    f64                                  totalYieldPct     = 0.0;
-    u32                                  installedCount    = 0;
-    u32                                  spareCount        = 0;
-    f64                                  cutterAllowanceMm = 0.0;
-    f64                                  edgeAllowanceMm   = 0.0;
-    f64                                  minContourGapMm   = -1.0;
-    std::vector<StockContourReport>      contours;
-    std::vector<StockClearanceViolation> clearanceViolations;
-};
-
-StockSheetReport auditStockSheet(const StockSheetInput& input);
-
-struct StockAuditSummary {
-    u32 sheetCount        = 0;
+struct StockYield {
     u32 installedCount    = 0;
     u32 spareCount        = 0;
-    u32 violationCount    = 0;
     f64 sheetAreaMm2      = 0.0;
     f64 installedAreaMm2  = 0.0;
     f64 spareAreaMm2      = 0.0;
@@ -99,6 +69,27 @@ struct StockAuditSummary {
     f64 installedYieldPct = 0.0;
     f64 spareYieldPct     = 0.0;
     f64 totalYieldPct     = 0.0;
+
+    void finish() noexcept;
+};
+
+struct StockSheetReport : StockYield {
+    bool                                 ok                = false;
+    std::string                          error;
+    std::string                          id;
+    std::string                          name;
+    f64                                  sheetWidthMm      = 0.0;
+    f64                                  sheetHeightMm     = 0.0;
+    f64                                  cutterAllowanceMm = 0.0;
+    f64                                  edgeAllowanceMm   = 0.0;
+    f64                                  minContourGapMm   = -1.0;
+    std::vector<StockContourReport>      contours;
+    std::vector<StockClearanceViolation> clearanceViolations;
+};
+
+struct StockAuditSummary : StockYield {
+    u32 sheetCount     = 0;
+    u32 violationCount = 0;
 };
 
 struct StockBatchSpare {

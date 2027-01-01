@@ -2,7 +2,7 @@
 #include "core/expansion_budget.hpp"
 #include "geometry/belt_routing.hpp"
 #include "geometry/cage_resolver.hpp"
-#include "geometry/clearance_kernel.hpp"
+#include "editor/clearance_measurement.hpp"
 #include "geometry/fast_patch_topology.hpp"
 #include "geometry/frame_parametric.hpp"
 #include "geometry/mesh_edit.hpp"
@@ -2046,17 +2046,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_samples_v1(const WasmSplineSampleRo
     return total;
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_compile(const uint8_t* inputPtr, uint32_t inputLen,
-        double bytes, double binding, uint32_t controls) {
-    setLastError("");
-    frame::fast_patch::FastPatchCageInput cage;
-    frame::fast_patch::FastPatchCompileOptions opts;
-    frame::fast_patch::FastPatchReuseInput reuse;
+static uint32_t compilePatchPlan(const frame::fast_patch::FastPatchCageInput& cage,
+                                 frame::fast_patch::FastPatchCompileOptions& opts,
+                                 double bytes, double binding, bool controls) {
     std::string err;
-    if (!parseFastPatchInput(inputPtr, inputLen, cage, opts, reuse, err)) {
-        setLastError(err);
-        return 0u;
-    }
     if (!patchLimits(opts.available, bytes, binding)) {
         setLastError("Invalid FastPatch device limits");
         return 0u;
@@ -2141,9 +2134,24 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_compile(const uint8_t* inputPtr
     h.lodScale = res.lodScale;
     h.avgPatchSize = res.avgPatchSize;
 
-    const uint32_t handle = gNextAccelHandle++;
-    gFastPatchPlans.emplace(handle, std::move(slot));
-    return handle;
+    for (;;) {
+        const uint32_t handle = gNextAccelHandle++;
+        if (handle && gFastPatchPlans.try_emplace(handle, std::move(slot)).second) return handle;
+    }
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_compile(const uint8_t* inputPtr, uint32_t inputLen,
+        double bytes, double binding, uint32_t controls) {
+    setLastError("");
+    frame::fast_patch::FastPatchCageInput cage;
+    frame::fast_patch::FastPatchCompileOptions opts;
+    frame::fast_patch::FastPatchReuseInput reuse;
+    std::string err;
+    if (!parseFastPatchInput(inputPtr, inputLen, cage, opts, reuse, err)) {
+        setLastError(err);
+        return 0u;
+    }
+    return compilePatchPlan(cage, opts, bytes, binding, controls != 0);
 }
 
 FRAME_WASM_EXPORT const WasmFastPatchPlanHeader* frame_wasm_fast_patch_plan_header(uint32_t handle) {
@@ -2677,34 +2685,40 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_boundaries(uint32_t* rows, uint32_t
 }
 
 // Hard and Equal need no strings, vertex positions or unselected handles.
-// Rows in spline scratch are [selection slot, hb/ha/in/out, x, y, z].
+// Rows in spline scratch are [slot, side, x, y, z]. Side 0/1/2/3 is hb/ha/in/out.
+// Connected ends carry the authored hard flag in bit 2 in both directions.
 FRAME_WASM_EXPORT uint32_t frame_wasm_spline_tangent_ends(double* rows, uint32_t count, uint32_t hard) {
     if (!count || hard > 1 || !readableRange(rows, count, 5u * sizeof(double), alignof(double))) return 0u;
     using namespace frame::spline_authoring;
     const auto mode = hard ? TangentMode::Hard : TangentMode::Equal;
     constexpr double epsilon = 1e-12; // millimetres
-    std::vector<frame::Vec3d> values(count);
+    struct End { frame::Vec3d value; bool hard; };
+    std::vector<End> ends(count);
     std::unordered_map<uint32_t, TangentStar> stars;
     stars.reserve(count / 2);
-    bool freeEnds = false;
+    bool freeEnds = false, changed = false;
     for (uint32_t i = 0; i < count; ++i) {
         const auto* r = rows + 5u * i;
         if (!(r[0] >= 0 && r[0] <= UINT32_MAX && std::trunc(r[0]) == r[0]) ||
-            !(r[1] >= 0 && r[1] <= 3 && std::trunc(r[1]) == r[1]) ||
+            !(r[1] >= 0 && r[1] <= 5 && std::trunc(r[1]) == r[1]) ||
             !std::isfinite(r[2]) || !std::isfinite(r[3]) || !std::isfinite(r[4])) return 0u;
-        const auto side = static_cast<uint32_t>(r[1]);
+        const auto side = static_cast<uint32_t>(r[1]) & 3u;
         if (side >= 2) freeEnds = true;
         else if (freeEnds) return 0u;
-        values[i] = {r[2], r[3], r[4]};
-        stars[static_cast<uint32_t>(r[0])].add(values[i], (side & 1u) != 0, side < 2, mode, epsilon);
+        auto& end = ends[i];
+        end = {{r[2], r[3], r[4]}, r[1] >= 4};
+        changed |= stars[static_cast<uint32_t>(r[0])].add(end.value, (side & 1u) != 0, side < 2,
+                                                          end.hard, mode, epsilon);
     }
-    for (auto& entry : stars) entry.second.finish(epsilon);
-    for (const auto& h : values) {
+    for (auto& entry : stars) changed |= entry.second.finish(epsilon);
+    if (!changed) return 1u;
+    for (const auto& [h, isHard] : ends) {
         if (!std::isfinite(h.x) || !std::isfinite(h.y) || !std::isfinite(h.z)) return 0u;
+        rows[1] = (static_cast<uint32_t>(rows[1]) & 3u) | (isHard ? 4u : 0u);
         rows[2] = h.x; rows[3] = h.y; rows[4] = h.z;
         rows += 5;
     }
-    return 1u;
+    return 2u;
 }
 
 // A translation or full affine delta, followed by positions, relative
@@ -3090,7 +3104,8 @@ void writeCgo1(WireBufWriter& w, const frame::cage_resolver::ResolveResult& res)
     w.u8v((res.sourceClosed ? 1u : 0u) |
           (res.reusedPrevious ? 2u : 0u) |
           (res.hasRingHardEdges ? 4u : 0u) |
-          (res.diagnostics.translatedRings ? 8u : 0u));
+          (res.diagnostics.translatedRings ? 8u : 0u) |
+          (res.reusableByConnectivity() ? 16u : 0u));
     w.str(res.selectionKey);
     writeResolvedCellList(w, res.fills);
     writeResolvedCellList(w, res.discarded);
@@ -3135,7 +3150,8 @@ void writeCgo1(WireBufWriter& w, const frame::cage_resolver::ResolveResult& res)
     w.u32v(dflags);
 
     w.str(d.reason);
-    w.u32v(d.maxCandidateSides);
+    w.u8v(static_cast<uint8_t>(frame::cage_resolver::spatialDomains.size()));
+    for (const auto sides : frame::cage_resolver::spatialDomains) w.u8v(sides);
     w.u32v(d.planes);
     w.u32v(d.planarRegions);
     w.u32v(d.planarHoles);
@@ -3581,7 +3597,8 @@ uint32_t packSgn0() {
 
 } // namespace
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_spline_generate(const uint8_t* inPtr, uint32_t inLen) {
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_generate(uint8_t* inPtr, uint32_t inLen,
+        uint32_t buildPatch, double bytes, double binding) {
     setLastError("");
     if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
         setLastError("Invalid spline generate input buffer");
@@ -3686,7 +3703,29 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_generate(const uint8_t* inPtr, uint
         for (size_t i = 0; i < display->controls.size(); ++i) w.f64v(1.0);
         if (token) w.u32v(token);
     }
-    return storeBytesResult(std::move(w.data));
+
+    // Display generators already own an ordered, resolved cage. Consume it
+    // directly, with the same control and cell binding as the DX12 planner.
+    uint32_t plan = 0;
+    if (buildPatch && !out.hasDirect && out.resolved.present && !out.resolved.fills.empty()) {
+        frame::fast_patch::FastPatchCageInput cage;
+        cage.readControls(out.cage, 1.0, false);
+        cage.fills.reserve(out.resolved.fills.size());
+        for (auto& f : out.resolved.fills) cage.addCell(std::move(f.loops), f.gridKind, f.planar);
+        frame::fast_patch::FastPatchCompileOptions opts;
+        opts.cacheParameters = true;
+        opts.captureSubdivKey = true;
+        plan = compilePatchPlan(cage, opts, bytes, binding, true);
+        if (!plan) return 0;
+    }
+    const uint32_t handle = storeBytesResult(std::move(w.data));
+    if (!handle && plan) gFastPatchPlans.erase(plan);
+    // Return the plan and control count in the consumed SGI1 header.
+    if (buildPatch && handle) {
+        const uint32_t result[] = {plan, static_cast<uint32_t>(out.cage.vertices.size())};
+        std::memcpy(inPtr, result, sizeof(result));
+    }
+    return handle;
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_extrusion_reuse(uint32_t token, double offset, uint32_t startCap,
@@ -4790,35 +4829,58 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_delete_elements(const uint8_t* inPt
         return 0u;
     }
     WireBufReader r{inPtr, inLen, 0u};
-    uint8_t flags = 0u;
-    if (!r.tag("SDL1") || !r.u8v(flags)) { setLastError("Malformed SDL1 header"); return 0u; }
-    frame::SplineCageData cage;
-    if (!readCage(r, cage)) { setLastError("Malformed SDL1 cage"); return 0u; }
-    frame::spline_authoring::DeleteElementsInput req{};
-    req.dissolveDegree2 = (flags & 1u) != 0u;
-    uint32_t vc = 0u, sc = 0u;
-    if (!r.u32v(vc) || !r.canReadCount(vc, 4u)) { setLastError("Malformed SDL1 vertices"); return 0u; }
-    req.vertices.resize(vc);
-    for (uint32_t i = 0; i < vc; ++i) if (!r.str(req.vertices[i])) { setLastError("Truncated SDL1 vertices"); return 0u; }
-    if (!r.u32v(sc) || !r.canReadCount(sc, 4u)) { setLastError("Malformed SDL1 segments"); return 0u; }
-    req.segments.resize(sc);
-    for (uint32_t i = 0; i < sc; ++i) if (!r.str(req.segments[i])) { setLastError("Truncated SDL1 segments"); return 0u; }
-
-    // Only authored v4 cages append the existing oriented-cell payload.
-    const bool withCells = r.pos < r.len;
-    if (withCells && (!readCageCells(r, cage) || r.pos != r.len)) {
-        setLastError("Malformed SDL1 cells");
+    using namespace frame::editor::spline_ops;
+    uint8_t flags, mode;
+    std::vector<uint32_t> vertices, segments, cells;
+    std::vector<HandleTarget> handles;
+    const auto indices = [&](std::vector<uint32_t>& out) {
+        uint32_t n;
+        if (!r.u32v(n) || !r.canReadCount(n, 4u)) return false;
+        out.resize(n);
+        if (n) std::memcpy(out.data(), r.ptr + r.pos, n * sizeof(uint32_t));
+        r.pos += n * sizeof(uint32_t);
+        return true;
+    };
+    uint32_t count;
+    if (!r.tag("SDL2") || !r.u8v(flags) || (flags & ~15u) || !r.u8v(mode) || mode > 3 ||
+        !indices(vertices) || !indices(segments) || !indices(cells) ||
+        !r.u32v(count) || !r.canReadCount(count, 5u)) {
+        setLastError("Malformed SDL2 request");
         return 0u;
     }
-    const auto res = frame::spline_authoring::deleteSplineElements(cage, req);
+    handles.resize(count);
+    for (auto& h : handles) { r.u32v(h.index); r.u8v(h.kind); }
+    frame::SplineCageData cage;
+    if (!readCage(r, cage)) { setLastError("Malformed SDL2 cage"); return 0u; }
+
+    // Visible cells need not match authored source cells. Only the latter
+    // participate in reindexing and publication of the resulting cage.
+    if (!readCageCells(r, cage)) { setLastError("Malformed SDL2 cells"); return 0u; }
+    const auto topology = buildCageTopology(cage);
+    if (((flags & 8u) && !readCageCells(r, cage)) || r.pos != r.len) {
+        setLastError("Malformed SDL2 source cells"); return 0u;
+    }
+    DeleteOpPlan plan;
+    std::string error;
+    const auto status = planSplineDelete(topology.view(), flags & 2u, flags & 4u, static_cast<ElemMode>(mode),
+                                         vertices, segments, cells, handles, plan, &error);
     WireBufWriter w;
     w.tag("SDLO");
-    writeCage(w, cage);
+    w.u8v(static_cast<uint8_t>(status));
+    if (status != Status::Ok) {
+        w.str(error);
+        return storeBytesResult(std::move(w.data));
+    }
+    const auto res = frame::spline_authoring::deleteSplineElements(cage,
+        {plan.deleteVertices, plan.deleteSegments, bool(flags & 1u), plan.zeroHandles});
+    w.u8v((shouldRemoveEmptyOwner(static_cast<uint32_t>(cage.segments.size())) ? 1u : 0u) |
+          (plan.clearComponentSelection ? 2u : 0u));
     w.u32v(static_cast<uint32_t>(res.vertices.size()));
     for (const auto& v : res.vertices) w.str(v);
     w.u32v(static_cast<uint32_t>(res.segments.size()));
     for (const auto& s : res.segments) w.str(s);
-    if (withCells) writeCageCells(w, cage);
+    writeCage(w, cage);
+    writeCageCells(w, cage);
     return storeBytesResult(std::move(w.data));
 }
 
@@ -4849,35 +4911,36 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_weld_vertices(const uint8_t* inPtr,
 FRAME_WASM_EXPORT uint32_t frame_wasm_spline_set_soft(const uint8_t* inPtr, uint32_t inLen) {
     setLastError("");
     if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
-        setLastError("Invalid setSplineSoft input");
+        setLastError("Invalid Soft tangent input");
         return 0u;
     }
     WireBufReader r{inPtr, inLen, 0u};
-    uint8_t flags = 0u;
-    // Same cage layout. A distinct tag stops an older WASM from treating Equal as Hard.
-    const bool equal = r.tag("SSE1");
-    if ((!equal && !r.tag("SSF1")) || !r.u8v(flags) || (equal && flags)) {
-        setLastError("Malformed spline tangent header"); return 0u;
+    uint32_t count;
+    if (!r.tag("SST2") || !r.u32v(count) || !count || !r.canReadCount(count, 4u)) {
+        setLastError("Malformed SST2 vertices"); return 0u;
     }
-    using Mode = frame::spline_authoring::TangentMode;
-    const auto mode = equal ? Mode::Equal : (flags & 1u) ? Mode::Soft : Mode::Hard;
-    const bool hasAnchor = (flags & 2u) != 0u;
-    frame::spline_authoring::SoftAnchor anchor{};
-    if (hasAnchor) {
-        uint8_t side = 0u;
-        if (!r.str(anchor.segmentId) || !r.u8v(side)) { setLastError("Malformed SSF1 anchor"); return 0u; }
-        anchor.isStart = (side == 0u);
-    }
-    uint32_t vc = 0u;
-    if (!r.u32v(vc) || !r.canReadCount(vc, 4u)) { setLastError("Malformed SSF1 vertices"); return 0u; }
-    std::vector<std::string> vids(vc);
-    for (uint32_t i = 0; i < vc; ++i) if (!r.str(vids[i])) { setLastError("Truncated SSF1 vertices"); return 0u; }
+    std::vector<uint32_t> vertices(count);
+    std::memcpy(vertices.data(), r.ptr + r.pos, count * sizeof(uint32_t));
+    r.pos += count * sizeof(uint32_t);
     frame::SplineCageData cage;
-    if (!readCage(r, cage)) { setLastError("Malformed SSF1 cage"); return 0u; }
-    frame::spline_authoring::editTangentsById(cage, vids, mode, hasAnchor ? &anchor : nullptr);
+    if (!readCage(r, cage) || r.pos != r.len ||
+        std::ranges::any_of(vertices, [&](auto v) { return v >= cage.vertices.size(); })) {
+        setLastError("Malformed SST2 cage"); return 0u;
+    }
+    const bool changed = frame::spline_authoring::editTangents(
+        cage, vertices, frame::spline_authoring::TangentMode::Soft, 1.0);
     WireBufWriter w;
     w.tag("SSFO");
-    writeCage(w, cage);
+    w.u32v(changed ? static_cast<uint32_t>(cage.segments.size()) : 0u);
+    if (changed) {
+        // Segment order matches the borrowed host rows. No IDs or vertices on return.
+        w.data.reserve(w.data.size() + cage.segments.size() * 7u * sizeof(double));
+        for (const auto& edge : cage.segments) {
+            w.f64v(edge.soft ? 1.0 : 0.0);
+            w.f64v(edge.ha.x); w.f64v(edge.ha.y); w.f64v(edge.ha.z);
+            w.f64v(edge.hb.x); w.f64v(edge.hb.y); w.f64v(edge.hb.z);
+        }
+    }
     return storeBytesResult(std::move(w.data));
 }
 
@@ -5048,22 +5111,54 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_validate(const uint8_t* inPtr, uint
 
 namespace {
 
-bool readClearanceMeshSet(WireBufReader& r, std::vector<frame::clearance::ClearanceMesh>& out,
-                          frame::ExpansionBudget& budget) {
-    uint32_t count = 0u;
-    if (!r.u32v(count) || !r.canReadCount(count, 4 * sizeof(uint32_t) + 17 * sizeof(double))) return false;
+void writeVec3d(WireBufWriter& w, const frame::Vec3d& v) {
+    w.f64v(v.x); w.f64v(v.y); w.f64v(v.z);
+}
+
+bool readVec3d(WireBufReader& r, frame::Vec3d& v) {
+    return r.f64v(v.x) && r.f64v(v.y) && r.f64v(v.z);
+}
+
+bool readMeasuredPart(WireBufReader& r, frame::editor::MeasuredPart& out,
+                      const frame::clearance::ClearanceQueryPlan& plan, bool projectReadback,
+                      frame::ExpansionBudget& budget) {
+    using namespace frame;
+    if (plan.hasDirection && !projectReadback) {
+        if (!r.f64v(out.min) || !r.f64v(out.max)) return false;
+        if (out.min != std::numeric_limits<double>::infinity() ||
+            out.max != -std::numeric_limits<double>::infinity()) {
+            if (!std::isfinite(out.min) || !std::isfinite(out.max) || out.empty()) return false;
+        }
+    }
+    uint32_t boxes;
+    if (!r.u32v(boxes)) return false;
+    out.conservative = boxes != 0;
+    if (plan.hasDirection) {
+        if (!r.canReadCount(boxes, 22 * sizeof(double))) return false;
+        for (uint32_t i = 0; i < boxes; ++i) {
+            Mat4d world{};
+            Vec3d lo{}, hi{};
+            for (auto& v : world.m) if (!r.f64v(v)) return false;
+            if (!readVec3d(r, lo) || !readVec3d(r, hi)) return false;
+            clearance::projectControlBox(plan.direction, world, lo, hi, out);
+        }
+    }
+    if (!plan.needSurfaces) {
+        uint32_t lo, hi;
+        if (!r.u32v(lo) || !r.u32v(hi)) return false;
+        out.vertices = (uint64_t(hi) << 32) | lo;
+        return true;
+    }
+    uint32_t count;
+    if (!r.u32v(count) || !r.canReadCount(count, 3 * sizeof(uint32_t) + 16 * sizeof(double))) return false;
     struct Source { const uint8_t *pos, *idx; uint32_t vertices, indices; };
     std::vector<Source> sources;
-    if (!budget.take(uint64_t(count) * (sizeof(Source) + sizeof(frame::clearance::ClearanceMesh)))) return false;
-    if (count > 1) sources.reserve(count);
-    out.clear();
-    out.reserve(count);
+    if ((count > 1 && !budget.reserve(sources, count)) || !budget.reserve(out.meshes, count)) return false;
     for (uint32_t i = 0; i < count; ++i) {
-        std::string id, occId;
+        std::string id;
         frame::Mat4d world{};
-        double coordScale;
         Source src{};
-        if (!r.str(id) || !r.str(occId) || !r.f64v(coordScale)) return false;
+        if (!r.str(id, &budget)) return false;
         for (double& v : world.m) if (!r.f64v(v)) return false;
         if (!r.u32v(src.vertices)) return false;
         // UINT32_MAX positions cannot fit in a WASM packet. That marker and
@@ -5080,90 +5175,18 @@ bool readClearanceMeshSet(WireBufReader& r, std::vector<frame::clearance::Cleara
             src.idx = r.ptr + r.pos;
             r.pos += size_t(src.indices) * sizeof(uint32_t);
         }
-        if (!budget.take(uint64_t(src.vertices) * sizeof(frame::Vec3d))) return false;
+        if (!src.vertices || src.indices < 3u || src.indices % 3u ||
+            src.vertices > std::vector<Vec3d>().max_size() ||
+            !budget.take(uint64_t(src.vertices) * sizeof(Vec3d))) return false;
         if (count > 1) sources.push_back(src);
-        out.push_back(frame::clearance::buildClearanceMesh(
-            std::move(id), std::move(occId), src.pos, src.vertices, src.idx, src.indices, world, coordScale, true));
+        out.vertices += src.vertices;
+        out.appendSurface(std::move(id), src.pos, src.vertices, src.idx, src.indices, world, 1.0,
+                          projectReadback ? &plan.direction : nullptr);
     }
     return true;
-}
-
-bool readClearanceParts(WireBufReader& r, std::vector<frame::clearance::ClearanceMesh>& a,
-                        std::vector<frame::clearance::ClearanceMesh>& b) {
-    frame::ExpansionBudget budget{frame::ExpansionBudget::available()};
-    return budget.take(r.len) && readClearanceMeshSet(r, a, budget) && readClearanceMeshSet(r, b, budget);
-}
-
-bool readStringSet(WireBufReader& r, std::unordered_set<std::string>& out) {
-    uint32_t n = 0u;
-    if (!r.u32v(n) || !r.canReadCount(n, sizeof(uint32_t))) return false;
-    out.clear();
-    out.reserve(n);
-    for (uint32_t i = 0; i < n; ++i) {
-        std::string s;
-        if (!r.str(s)) return false;
-        out.insert(std::move(s));
-    }
-    return true;
-}
-
-void writeVec3d(WireBufWriter& w, const frame::Vec3d& v) {
-    w.f64v(v.x); w.f64v(v.y); w.f64v(v.z);
-}
-
-bool readVec3d(WireBufReader& r, frame::Vec3d& v) {
-    return r.f64v(v.x) && r.f64v(v.y) && r.f64v(v.z);
-}
-
-void writeSweptContact(WireBufWriter& w, const frame::clearance::SweptContact& c) {
-    w.u8v((c.hit ? 1u : 0u) | (c.intersecting ? 2u : 0u));
-    w.f64v(c.travel);
-    w.f64v(c.distance);
-    writeVec3d(w, c.pointA);
-    writeVec3d(w, c.pointB);
-    w.str(c.fromId);
-    w.str(c.toId);
-    w.str(c.fromOccurrence);
-    w.str(c.toOccurrence);
 }
 
 } // namespace
-
-// Preserve the compact count fields unless one actually exceeds 32 bits.
-// Each operand needs at least 152 bytes in a 32-bit packet, so even the
-// largest possible product fits exactly in the extended Float64 fields.
-struct ClearanceCounts {
-    uint64_t checked, excluded;
-    uint8_t flag() const { return (checked | excluded) > UINT32_MAX ? 0x80u : 0u; }
-    void write(WireBufWriter& w) const {
-        if (flag()) { w.f64v(static_cast<double>(checked)); w.f64v(static_cast<double>(excluded)); }
-        else { w.u32v(static_cast<uint32_t>(checked)); w.u32v(static_cast<uint32_t>(excluded)); }
-    }
-};
-
-static void writeNearest(WireBufWriter& w, const frame::clearance::ClosestPointsResult& res,
-                         uint64_t checked, uint64_t excluded) {
-    const ClearanceCounts counts{checked, excluded};
-    w.tag("CLCO");
-    w.u8v((res.valid ? 1u : 0u) | (res.intersecting ? 2u : 0u) | counts.flag());
-    w.f64v(res.distance);
-    writeVec3d(w, res.pointA);
-    writeVec3d(w, res.pointB);
-    w.str(res.idA);
-    w.str(res.idB);
-    w.str(res.occurrenceA);
-    w.str(res.occurrenceB);
-    w.u32v(res.triA);
-    w.u32v(res.triB);
-    counts.write(w);
-}
-
-static std::array<double, 9> projectionRow(frame::clearance::ProjectionInterval a,
-                                           frame::clearance::ProjectionInterval b) {
-    const auto p = frame::clearance::measureProjection(a, b);
-    return {a.min, a.max, b.min, b.max, p.gap, p.reverseGap, p.projectionOverlap,
-            p.signedGapMeters, p.overlap ? 1.0 : 0.0};
-}
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_copies_v1(frame::clearance::ProjectionCopy* rows, uint32_t count) {
     static_assert(sizeof(*rows) == 40);
@@ -5171,124 +5194,32 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_copies_v1(frame::clearance::Proj
            frame::clearance::selectProjectionCopies({rows, count});
 }
 
-// Three inputs prepare the GPU reduction frame. Four finish its two intervals.
-FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_projection_v1(double* values, uint32_t count) {
-    if (!values || (count != 3 && count != 4) ||
-        !readableRange(values, 16, sizeof(double), alignof(double))) return 0;
-    if (count == 3) {
-        frame::Vec3d axis{values[0], values[1], values[2]};
-        if (!frame::clearance::normalizeDirection(axis)) return 0;
-        const auto matrix = frame::clearance::projectionFrame(axis);
-        std::copy_n(matrix.m, 16, values);
-        return 16;
-    }
-    const frame::clearance::ProjectionInterval a{values[0], values[1]}, b{values[2], values[3]};
-    if (a.empty() || b.empty()) return 0;
-    const auto row = projectionRow(a, b);
-    std::copy(row.begin(), row.end(), values);
-    return 9;
-}
-
-// An editor query can reuse the transformed coordinates already in the
-// clearance sets. Standalone packets and their result layouts stay unchanged.
-static bool appendProjection(WireBufReader& r, WireBufWriter& w,
-                             const std::vector<frame::clearance::ClearanceMesh>& a,
-                             const std::vector<frame::clearance::ClearanceMesh>& b,
-                             std::string* outErr = nullptr) {
-    if (!r.tag("CLP1")) return true;
-    frame::Vec3d unit;
-    frame::clearance::ProjectionInterval from, to;
-    if (!readVec3d(r, unit) || !std::isfinite(unit.x) || !std::isfinite(unit.y) || !std::isfinite(unit.z) ||
-        !r.f64v(from.min) || !r.f64v(from.max) || !r.f64v(to.min) || !r.f64v(to.max) || r.pos != r.len) {
-        if (outErr) *outErr = "Malformed CLP1 projection";
-        return false;
-    }
-    for (const auto& mesh : a) from.project(mesh.vertices, unit);
-    for (const auto& mesh : b) to.project(mesh.vertices, unit);
-    if (from.empty()) {
-        if (outErr) *outErr = "NO_GEOMETRY:from";
-        return false;
-    }
-    if (to.empty()) {
-        if (outErr) *outErr = "NO_GEOMETRY:to";
-        return false;
-    }
-    for (double value : projectionRow(from, to)) w.f64v(value);
-    return true;
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_closest(const uint8_t* inPtr, uint32_t inLen) {
+FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_measure_v1(uint32_t handle, const uint8_t* data, uint32_t len) {
     setLastError("");
-    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
-        setLastError("Invalid clearanceClosest input");
-        return 0u;
+    auto* slot = clearancePlanSlot(handle);
+    if (!slot || !*slot) { setLastError("Missing clearance plan"); return 0; }
+    auto plan = std::move(*slot); // Single-use, including rejected readbacks.
+    if (!data || !readableRange(data, len)) { setLastError("Invalid clearance input"); return 0; }
+    WireBufReader r{data, len};
+    frame::editor::MeasuredPart a, b;
+    frame::ExpansionBudget budget{plan->needSurfaces ? frame::ExpansionBudget::remainingBytes() : 0};
+    uint8_t projectReadback;
+    if (!r.tag("CLM1") || !r.u8v(projectReadback) || projectReadback > 1 ||
+        (projectReadback && !(plan->needSurfaces && plan->hasDirection)) ||
+        !readMeasuredPart(r, a, *plan, projectReadback != 0, budget) ||
+        !readMeasuredPart(r, b, *plan, projectReadback != 0, budget) || r.pos != r.len) {
+        setLastError("Invalid clearance readback");
+        return 0;
     }
-    WireBufReader r{inPtr, inLen, 0u};
-    if (!r.tag("CLC1")) { setLastError("Malformed CLC1 header"); return 0u; }
-    frame::Vec3d shiftA{};
-    std::vector<frame::clearance::ClearanceMesh> setA, setB;
-    std::unordered_set<std::string> excludedIds, excludedPairs;
-    if (!readVec3d(r, shiftA) ||
-        !readClearanceParts(r, setA, setB) ||
-        !readStringSet(r, excludedIds) ||
-        !readStringSet(r, excludedPairs)) {
-        setLastError("Malformed CLC1 payload");
-        return 0u;
+    const auto fields = 8 + (plan->hasDirection ? 16 : 0) + (plan->needSurfaces ? 24 : 0) +
+                        (plan->wantSweep ? 36 : 0);
+    auto result = frame::editor::measureGap(*plan, a, b, frame::hash::FrameRecordTape(fields), [](auto&, bool) {});
+    using frame::editor::MissingPart;
+    if (result.missing != MissingPart::None) {
+        setLastError(result.missing == MissingPart::From ? "NO_GEOMETRY:from" : "NO_GEOMETRY:to");
+        return 0;
     }
-    uint64_t checked = 0u, excluded = 0u;
-    const auto res = frame::clearance::computeClosestPoints(
-        setA, setB, shiftA, &excludedIds, &excludedPairs, &checked, &excluded);
-
-    WireBufWriter w;
-    writeNearest(w, res, checked, excluded);
-    std::string projErr;
-    if (!appendProjection(r, w, setA, setB, &projErr)) {
-        setLastError(projErr.empty() ? "Malformed CLP1 projection" : projErr);
-        return 0u;
-    }
-    return storeBytesResult(std::move(w.data));
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_swept(const uint8_t* inPtr, uint32_t inLen) {
-    setLastError("");
-    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
-        setLastError("Invalid clearanceSwept input");
-        return 0u;
-    }
-    WireBufReader r{inPtr, inLen, 0u};
-    const bool combined = r.tag("CLS2");
-    if (!combined && !r.tag("CLS1")) { setLastError("Malformed CLS1 header"); return 0u; }
-    frame::clearance::SweptClearanceOptions opts{};
-    std::vector<frame::clearance::ClearanceMesh> movingSet, staticSet;
-    if (!readVec3d(r, opts.direction) ||
-        !r.f64v(opts.travelMin) || !r.f64v(opts.travelMax) ||
-        !r.f64v(opts.clearanceMargin) || !r.f64v(opts.tolerance) ||
-        !readClearanceParts(r, movingSet, staticSet) ||
-        !readStringSet(r, opts.excludedIds) ||
-        !readStringSet(r, opts.excludedPairs)) {
-        setLastError("Malformed CLS1 payload");
-        return 0u;
-    }
-    frame::clearance::Nearest nearest;
-    const auto res = frame::clearance::computeSweptClearance(movingSet, staticSet, opts, combined ? &nearest : nullptr);
-
-    WireBufWriter w;
-    const ClearanceCounts counts{res.pairsChecked, res.excludedPairs};
-    w.tag("CLSO");
-    w.u8v((res.valid ? 1u : 0u) | (res.clear ? 2u : 0u) | counts.flag());
-    counts.write(w);
-    w.f64v(res.travelMin);
-    w.f64v(res.travelMax);
-    w.f64v(res.clearanceMargin);
-    writeSweptContact(w, res.firstContact);
-    writeSweptContact(w, res.minClearance);
-    if (combined) writeNearest(w, nearest.closest, nearest.checked, nearest.excluded);
-    std::string projErr;
-    if (!appendProjection(r, w, movingSet, staticSet, &projErr)) {
-        setLastError(projErr.empty() ? "Malformed CLP1 projection" : projErr);
-        return 0u;
-    }
-    return storeBytesResult(std::move(w.data));
+    return storeBytesResult(std::move(result.fields));
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_belt_route(const uint8_t* inPtr, uint32_t inLen) {
@@ -5461,34 +5392,6 @@ static bool readStockSheetContours(WireBufReader& r, std::vector<frame::stock_au
         if (!readCage(r, ci.cage)) return false;
     }
     return true;
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_stock_audit(const uint8_t* inPtr, uint32_t inLen) {
-    setLastError("");
-    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
-        setLastError("Invalid stockAudit input");
-        return 0u;
-    }
-    WireBufReader r{inPtr, inLen, 0u};
-    if (!r.tag("STK1")) { setLastError("Malformed STK1 header"); return 0u; }
-    frame::stock_audit::StockSheetInput inp{};
-    uint8_t flags = 0u;
-    if (!r.str(inp.id) || !r.str(inp.name) || !r.u8v(flags) ||
-        !r.f64v(inp.coordScale) || !r.f64v(inp.cutterAllowanceMm) || !r.f64v(inp.edgeAllowanceMm)) {
-        setLastError("Malformed STK1 sheet header");
-        return 0u;
-    }
-    inp.checkSheetEdge = (flags & 1u) != 0u;
-    for (int k = 0; k < 16; ++k) if (!r.f64v(inp.worldMatrix.m[k])) { setLastError("Malformed STK1 matrix"); return 0u; }
-    if (!readCage(r, inp.sheetCage)) { setLastError("Malformed STK1 sheet cage"); return 0u; }
-    if (!readStockSheetContours(r, inp.contours)) { setLastError("Malformed STK1 contours"); return 0u; }
-
-    const auto rep = frame::stock_audit::auditStockSheet(inp);
-
-    WireBufWriter w;
-    w.tag("STKO");
-    writeStockSheetBody(w, rep);
-    return storeBytesResult(std::move(w.data));
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_stock_audit_batch_v1(const uint8_t* inPtr, uint32_t inLen) {

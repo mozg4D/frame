@@ -305,6 +305,8 @@ public:
     const gpu::GpuBuffer&    instancesBuf() const { return instancesBuf_; }
     const std::vector<u32>&  meshVertexBases() const { return meshVertexBases_; }
     u64                      meshUploadRevision() const { return meshUploadRevision_; }
+    u64                      meshStorageRevision() const { return meshStorageRevision_; }
+    std::span<const u64>     meshContentRevisions() const { return meshContentRevisions_; }
     bool                     hasActiveTransparent() const { return sceneHasActiveTransparent_; }
     bool                     hasActiveCutout() const { return sceneHasActiveCutout_; }
     D3D12_GPU_VIRTUAL_ADDRESS lastFrameConstantsGpu() const { return lastFrameConstantsGpu_; }
@@ -505,6 +507,10 @@ private:
     PickResultCpu lastPick_{};
     CullStats     lastCullStats_{};
     std::vector<u32> meshVertexBases_;
+    // Content stamps cover topology, triangle material slots and vertices.
+    // Instance motion and material palette remaps leave them untouched.
+    std::vector<u64> meshContentRevisions_;
+    u64 meshStorageRevision_ = 0;
     u64              meshUploadRevision_    = 0;
     D3D12_GPU_VIRTUAL_ADDRESS lastFrameConstantsGpu_ = 0;
 };

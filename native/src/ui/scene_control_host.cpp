@@ -337,7 +337,7 @@ const FrameSceneControl = (() => {
   const {entries,makeDefaultConfig,validateOpts,computeOverlayRect,surfaceSnapshot,register,list,
    autoEntries,defaultMounted,mountDefaultInto,clearMounted,releaseSlot,syncSlotNav,invokeMount,
    effectiveDefaultOverlay,resolvedModeOf,allowsNavigation,report,observeRange}=createControlSurfaces({
-    readDefaultMode:()=>defaultMode, isInline:()=>hostMetrics.playerInline, onControlSettled:()=>post({type:'controlSettled'}),
+    readDefaultMode:()=>defaultMode, isInline:()=>hostMetrics.playerInline, onControlSettled:turn=>post({type:'controlSettled',turn}),
     validateSurface(opts,isPatch) {
       const entries = host.validate(isPatch,...Object.entries(opts).flat());
       if (typeof entries === 'string') throw TypeError(entries);
@@ -1394,7 +1394,7 @@ void pumpOwnerSendMessagesIfSameThread(HWND owner) {
 }
 
 void SceneControlHost::shutdown() {
-    deferScene_ = false;
+    pendingTurn_ = 0;
     if (!threadStarted_.exchange(false, std::memory_order_acq_rel)) return;
     stopRequested_.store(true, std::memory_order_seq_cst);
     if (HWND h = hwnd_.load(std::memory_order_seq_cst)) {
@@ -2415,8 +2415,11 @@ bool SceneControlHost::pump(editor::CommandBus& bus,
     for (auto& req : work) {
         const auto& j = req.payload;
         if (req.kind == "controlSettled") {
-            mutated |= deferScene_;
-            deferScene_ = false;
+            const double turn = j.getNumber("turn");
+            if (pendingTurn_ != 0 && (turn == 0 || pendingTurn_ == turn)) {
+                mutated = true;
+                pendingTurn_ = 0;
+            }
             continue;
         }
         if (req.kind == "fullscreenReq") {
@@ -2477,16 +2480,22 @@ bool SceneControlHost::pump(editor::CommandBus& bus,
             continue;
         }
 
-        const std::string respJson = editor::executeFrameAiRequest(req.payload, req.isolated, bus, scene);
+        editor::ai_detail::BatchProjection batch{};
+        const std::string respJson = editor::executeFrameAiRequest(req.payload, req.isolated, bus, scene, nullptr, &batch);
         record();
         if (req.kind == "aiBatch" || (req.kind == "aiCall" && !editor::isReadOnlyToolName(req.tool))) {
-            deferScene_ |= j.getBool("deferFrame");
+            const double turn = j.getNumber("deferFrame");
+            if (turn < 0 || (turn > 0 && batch.groupPresentation)) pendingTurn_ = turn;
             mutated = true;
         }
-        if (onToolExecuted) onToolExecuted(req.tool.empty() ? req.kind : req.tool);
-
+        // A pose receipt is complete before dependent GPU work. Let the
+        // program enqueue its live followers while CAD is running. No next
+        // command is executed until this thread has published those meshes.
+        const auto& tool = req.tool.empty() ? req.kind : req.tool;
+        if (onToolExecuted && !batch.groupPresentation) onToolExecuted(tool);
         std::string reply = "{\"type\":\"aiResult\",\"id\":" + jsonEscape(req.id) + ",\"result\":" + respJson + "}";
         enqueueToWeb(std::move(reply));
+        if (onToolExecuted && batch.groupPresentation) onToolExecuted(tool);
     }
     return mutated;
 }

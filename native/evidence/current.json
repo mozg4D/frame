@@ -1,7 +1,7 @@
 {
   "stage": "current",
-  "revision": "00692c0c0c4e77e36fdb53264930c508a1074cd9",
-  "coreSourceId": "fdcab261ead840fd3186830da42cbabf5d58d8d69d9567b283b814febe97e6fa",
+  "revision": "c5249f920721960011111e4e311590dc140b1115",
+  "coreSourceId": "040d2da11e90ee3d78d78f45e00cf7df2a07bb10941fde71edefd8802c33cbbb",
   "device": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
   "browser": {
     "vendor": "nvidia",
@@ -10,14 +10,14 @@
     "dpr": 1
   },
   "source": {
-    "files": 397,
-    "scopes": 19468,
+    "files": 399,
+    "scopes": 19510,
     "sites": {
-      "call": 134594,
+      "call": 134342,
       "entry": 742,
-      "write": 57432,
-      "mutator": 32872,
-      "case": 1796,
+      "write": 57262,
+      "mutator": 32823,
+      "case": 1795,
       "conditional": 112
     },
     "scriptBlocks": 24,
@@ -26,8 +26,8 @@
       "polygonWorker/worker"
     ],
     "recoveries": 15,
-    "sourceSHA256": "c4b94b3bf88af1468095f63b84a23401b22c2c3497265c1e6e3b39ca05614811",
-    "sitesSHA256": "8946929bbc7a83bf8195c4cfc32020ef9c94e0e5f643ac76d03dedf438277d97"
+    "sourceSHA256": "b8d8a755ea4a234590fa9d77abf3dd98a00ffee28b0501246485d188726e0799",
+    "sitesSHA256": "5a1dea3d9ba0cfdf672c9d4af4fea8051149b1a927a5184b2e792e31bae8959b"
   },
   "public": {
     "live": {
@@ -52,8 +52,8 @@
     }
   },
   "links": {
-    "nativeMap": "1857ba2fe030e047dbfce543789c2c51a048a7f22a3b78150d3da4cb04cf42ae",
-    "wasmMap": "2a3044ae015b8279ec8bd99b4dacebb0dc11b9174ac3c536885f6cc8eeb5025f",
+    "nativeMap": "0d532ab3aea4118dc33bc837feeaddbe433c89a868f33f6f06152f5973ea1838",
+    "wasmMap": "eefa3154d2199228294e58443c8eeaa1119e6d718b0b1e1165f9e5881dc85db3",
     "hardwareSelection": {
       "symbol": "frame::parametric::chooseHardware",
       "wasmExports": [
@@ -157,26 +157,28 @@
     },
     "meshClearance": {
       "implementations": [
-        "frame::clearance::ProjectionInterval::project",
         "frame::clearance::computeSweptClearance",
         "frame::clearance::groupParts",
         "frame::clearance::nearestPrepared",
         "frame::clearance::normalizeDirection",
+        "frame::clearance::planClearanceQuery",
+        "frame::clearance::projectControlBox",
+        "frame::clearance::selectProjectionCopies",
         "frame::clearance::triangleTriangleDistance"
       ],
       "wasmExports": [
-        "frame_wasm_clearance_closest",
         "frame_wasm_clearance_copies_v1",
+        "frame_wasm_clearance_measure_v1",
         "frame_wasm_clearance_parts_v1",
-        "frame_wasm_clearance_plan_v1",
-        "frame_wasm_clearance_projection_v1",
-        "frame_wasm_clearance_swept"
+        "frame_wasm_clearance_plan_v1"
       ],
       "wasmStandalone": [
-        "frame::clearance::ProjectionInterval::project",
         "frame::clearance::computeSweptClearance",
         "frame::clearance::groupParts",
         "frame::clearance::nearestPrepared",
+        "frame::clearance::planClearanceQuery",
+        "frame::clearance::projectControlBox",
+        "frame::clearance::selectProjectionCopies",
         "frame::clearance::triangleTriangleDistance"
       ],
       "desktopPlanStandalone": true,
@@ -204,7 +206,6 @@
         "frame::stock_audit::(anonymous namespace)::shapeToShapeDistance"
       ],
       "wasmExports": [
-        "frame_wasm_stock_audit",
         "frame_wasm_stock_audit_batch_v1",
         "frame_wasm_stock_layout_v1"
       ],
@@ -387,7 +388,7 @@
       ],
       "desktopStandalone": true,
       "wasmStandalone": true,
-      "desktopCallerStandalone": true
+      "desktopCallerStandalone": false
     },
     "tangentCarry": {
       "implementation": "frame::spline_authoring::TangentCarry::apply",
@@ -690,7 +691,7 @@
         "frame::editor::spline_ops::planSplineDelete",
         "frame::editor::spline_ops::planSplineLineCut",
         "frame::editor::spline_ops::planSplineBorder",
-        "frame::editor::spline_ops::planSplineTangents",
+        "frame::spline_authoring::editTangents",
         "frame::spline_outline_cage::applySplineOutline",
         "frame::spline_authoring::applySplineCopyOrExtrude"
       ],
@@ -702,7 +703,7 @@
         "frame_wasm_spline_outline_free",
         "frame_wasm_patch_remap_v1"
       ],
-      "desktopTangentsStandalone": true,
+      "desktopTangentsStandalone": false,
       "desktopBorderStandalone": true,
       "desktopInnerRingStandalone": false,
       "wasmBevelStandalone": true,
@@ -1232,9 +1233,9 @@
       "wasmExport": "frame_wasm_edit_hierarchy_v1",
       "wasmStandalone": true
     },
-    "mappedPE": "719e997c955f0da34109a30f27dbee1a79da5b6cc2dbc2c2d80a6ea47f716856",
-    "mappedText": "ea101db115a298b00b2fa3f81102f175a52f3a23b391f26fd5d9282fb1b5738d",
-    "shippedText": "ea101db115a298b00b2fa3f81102f175a52f3a23b391f26fd5d9282fb1b5738d",
+    "mappedPE": "6946ab4b056d3f0d77021ded6bbabffce019d1b93b152c638c14c34eb545d6c8",
+    "mappedText": "cf4cd226db4abacbc73dd1bd40423f7146f349e79e520dcb77ac265e21323fd1",
+    "shippedText": "cf4cd226db4abacbc73dd1bd40423f7146f349e79e520dcb77ac265e21323fd1",
     "sameCode": true,
     "sameWasm": true,
     "libraries": {
@@ -1257,11 +1258,11 @@
         "frame_scene"
       ]
     },
-    "frameExports": 377,
+    "frameExports": 374,
     "commonQualifiedNames": 851,
     "editorNames": {
-      "desktop": 485,
-      "wasm": 275
+      "desktop": 490,
+      "wasm": 277
     }
   },
   "ungroup": {
@@ -3608,7 +3609,7 @@
       "Spline control drag": "host input, mesh updates and settlement",
       "Spline surfaces": "host patch scheduling and material publication",
       "animation.seek": "host timeline mutation and evaluation order",
-      "animation.trajectory": "host motion path assembly and key selection",
+      "animation.trajectory": "host key selection and drawing",
       "render.start": "host environment selection and texture publication",
       "render.export": "host environment selection and texture publication",
       "measure.gap": "host surface collection",
@@ -3727,12 +3728,12 @@
         },
         {
           "file": "index.html",
-          "line": 46229,
+          "line": 46208,
           "via": "function pluginSampleTransforms("
         },
         {
           "file": "index.html",
-          "line": 46232,
+          "line": 46169,
           "via": "FrameWasmCore.animTimedGraph("
         },
         {
@@ -3744,71 +3745,71 @@
       "FrameValue marshals live JS values to/from the C++23 FrameValue WASM codec": [
         {
           "file": "index.html",
-          "line": 6612,
+          "line": 6611,
           "via": "function createValues(){"
         },
         {
           "file": "index.html",
-          "line": 6621,
+          "line": 6620,
           "via": "function marshal(input,replacer,command){"
         },
         {
           "file": "index.html",
-          "line": 6743,
+          "line": 6750,
           "via": "new constructors[kind]"
         },
         {
           "file": "native/src/core/frame_value.cpp",
-          "line": 654,
+          "line": 674,
           "via": "bool buildFrameValueFromStream("
         },
         {
           "file": "native/src/core/frame_value.cpp",
-          "line": 858,
+          "line": 878,
           "via": "bool flattenFrameValueToTape("
         }
       ],
       "WebGPU traverses explicit BVH nodes and DXR builds driver acceleration structures": [
         {
           "file": "index.html",
-          "line": 34200,
+          "line": 34195,
           "via": "function buildWasmBLAS("
         },
         {
           "file": "index.html",
-          "line": 4926,
+          "line": 4925,
           "via": "globalThis.frameWasm.buildTLAS("
         },
         {
           "file": "index.html",
-          "line": 1830,
+          "line": 1829,
           "via": "function makeBVHWorker("
         },
         {
           "file": "native/src/render/dxr_accel.cpp",
-          "line": 327,
+          "line": 88,
           "via": "BuildRaytracingAccelerationStructure("
         },
         {
           "file": "native/src/render/dxr_accel.cpp",
-          "line": 251,
+          "line": 53,
           "via": "D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL"
         }
       ],
       "Browser WheelEvent units and Win32 wheel detents enter different event queues": [
         {
           "file": "index.html",
-          "line": 65293,
+          "line": 65260,
           "via": "onNavigation('wheel',event=>{"
         },
         {
           "file": "index.html",
-          "line": 65295,
+          "line": 65262,
           "via": "FrameWasmCore.wheelPixels(event,canvas.clientHeight)"
         },
         {
           "file": "index.html",
-          "line": 41359,
+          "line": 41385,
           "via": "wheelPixels(event,height){"
         },
         {
@@ -3820,77 +3821,77 @@
       "The graphics host owns resource fences, LOD installation and draw scheduling": [
         {
           "file": "index.html",
-          "line": 71726,
+          "line": 71715,
           "via": "async function runFastPatchLodQueue("
         },
         {
           "file": "index.html",
-          "line": 71080,
+          "line": 71069,
           "via": "function bindFastPatchLodToMesh("
         },
         {
           "file": "native/src/app_frame/main.cpp",
-          "line": 11292,
+          "line": 11205,
           "via": "scene.updateSplinePatchAutoLodViews(lodViews, componentEdit)"
         },
         {
           "file": "index.html",
-          "line": 52678,
+          "line": 52645,
           "via": "function encodeWireRaster("
         },
         {
           "file": "index.html",
-          "line": 52506,
+          "line": 52473,
           "via": "fn shortRow("
         },
         {
           "file": "index.html",
-          "line": 52499,
+          "line": 52466,
           "via": "fn rasterEdge("
         },
         {
           "file": "index.html",
-          "line": 52791,
+          "line": 52758,
           "via": "out.draw(3,Math.ceil(row.edges/16))"
         },
         {
           "file": "index.html",
-          "line": 52790,
+          "line": 52757,
           "via": "out.draw(3,Math.ceil(row.edges/2),0,256)"
         },
         {
           "file": "index.html",
-          "line": 44454,
+          "line": 44443,
           "via": "fn wirePair("
         },
         {
           "file": "index.html",
-          "line": 52793,
+          "line": 52760,
           "via": "if(stable)target.bundle=out.finish()"
         },
         {
           "file": "index.html",
-          "line": 52512,
+          "line": 52479,
           "via": "let stride=1u<<shift;"
         },
         {
           "file": "index.html",
-          "line": 44726,
+          "line": 44715,
           "via": "function topologyGroups("
         },
         {
           "file": "index.html",
-          "line": 44514,
+          "line": 44503,
           "via": "edgeKinds: edgeAdjacency"
         },
         {
           "file": "index.html",
-          "line": 44449,
+          "line": 44438,
           "via": "fn emitsEdge("
         },
         {
           "file": "native/src/render/visbuf_renderer.cpp",
-          "line": 1862,
+          "line": 1818,
           "via": "const bool isPureWireOrIso ="
         }
       ],
@@ -3904,24 +3905,24 @@
       "The browser and desktop supply different file grants and paths": [
         {
           "file": "index.html",
-          "line": 21568,
+          "line": 21593,
           "via": "function pickerTarget("
         },
         {
           "file": "native/src/app_frame/main.cpp",
-          "line": 6855,
+          "line": 6810,
           "via": "case ui::EditorHostEvent::LinkExternalInstanceFile:"
         }
       ],
       "JS must reject accessors before reading user values": [
         {
           "file": "index.html",
-          "line": 12083,
+          "line": 12091,
           "via": "function frameCopyJson(input"
         },
         {
           "file": "index.html",
-          "line": 12129,
+          "line": 12137,
           "via": "JSON accessors and hidden properties"
         }
       ],
@@ -3939,6 +3940,11 @@
       ]
     },
     "removed": {
+      "JS hierarchy sampling for motion paths": "U6",
+      "Separate browser animation.trajectory command": "U6",
+      "Native-only trajectory reader": "U6",
+      "JS copy of the spatial cell reuse rule": "U4",
+      "Second copy of SplineCellEdgeRef": "U4",
       "Stateless WASM doc reference status export retired in favor of live WasmDocumentSession docs.inspect": "U14b",
       "Stateless WASM author replace planner export retired in favor of live WasmDocumentSession authorData.replace": "U14b",
       "Superseded stateless WASM spline placement export retired in favor of frame_wasm_plan_creation_placement_v1": "U14b",
@@ -4368,12 +4374,12 @@
       "Separate ID sort in the native author getters and replace projection": "G11-06"
     },
     "sourceBytes": {
-      "applicationJs": 3949462,
-      "frameWasmCore": 519002,
-      "desktopCpp": 2344515,
-      "headers": 1826583,
-      "commonCpp": 7261103,
-      "wasmAdapterCpp": 869229
+      "applicationJs": 3938967,
+      "frameWasmCore": 514961,
+      "desktopCpp": 2330036,
+      "headers": 1841542,
+      "commonCpp": 7262491,
+      "wasmAdapterCpp": 868082
     }
   },
   "shaders": 264,
@@ -4381,18 +4387,18 @@
     "atomic": 510
   },
   "pluginReportSHA256": "256ecdb855603111aaf5f131b69e15a29fe068dda793523dcfa349c1264fdb6a",
-  "routes": 48522,
+  "routes": 48473,
   "byWork": {
-    "U6": 3112,
+    "U6": 3130,
     "U0\u2013U2": 25,
-    "U10": 1734,
-    "U9": 2709,
-    "U4": 12257,
-    "U5": 3556,
-    "U8": 9139,
-    "U7": 4331,
+    "U10": 1695,
+    "U9": 2716,
+    "U4": 12216,
+    "U5": 3558,
+    "U8": 9128,
+    "U7": 4336,
     "U2\u2013U3": 149,
-    "U3": 9974,
+    "U3": 9992,
     "U14b": 154,
     "U2.2": 26,
     "U4k": 4,
@@ -4404,27 +4410,27 @@
     "U4m": 6,
     "U4j": 5,
     "U12b": 1,
-    "U2": 1307
+    "U2": 1299
   },
   "dispositions": {
-    "pending": 47689,
-    "shared": 746,
+    "pending": 47637,
+    "shared": 749,
     "adapter": 87
   },
   "artifacts": {
     "index.html": {
-      "bytes": 9324502,
-      "sha256": "bb00231eb16a45456f422d2c9be5ebd9a4e273038a93f3bf67360cd112079532"
+      "bytes": 9313187,
+      "sha256": "ac5715c4ad767130651deb36ae7547686a04002a68b25c5f1b0efd25af5bff3d"
     },
     "frame-sw.js": {
       "bytes": 5829,
-      "sha256": "38367261985d082ffb2ff00d6d041348591f9d8a94665454955523de6bf9b8dd"
+      "sha256": "ddee8ac07ba173891369d3a80bed6b83d2537cba7276f88fedc836c670272a29"
     },
     "Frame.exe": {
-      "bytes": 33582723,
-      "sha256": "719e997c955f0da34109a30f27dbee1a79da5b6cc2dbc2c2d80a6ea47f716856"
+      "bytes": 33586846,
+      "sha256": "6946ab4b056d3f0d77021ded6bbabffce019d1b93b152c638c14c34eb545d6c8"
     }
   },
-  "reportSHA256": "c27776ebdb153b598ad37fcc6de56b1b28cdaaa962c2e08e58bb788198486b8c",
+  "reportSHA256": "feb3a0a3a1e78d0a77d1bdffe2fca52e486bbab97bbb03d65201afba54ebe233",
   "problems": []
 }

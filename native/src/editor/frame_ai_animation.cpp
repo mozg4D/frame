@@ -54,6 +54,50 @@ bool bindTimedChannels(HostEffectContext::TimedRead& read, anim_edit::TimedGraph
                                       read.graph.tracks, keys);
 }
 
+// Commands share a single graph binding and evaluator. A physical-time
+// read needs one key interval per channel. A trajectory needs all intervals.
+std::optional<CommandResult> evaluateTimedRead(SceneStore& scene, HostEffectContext* host,
+                                              std::span<const EntityId> ids,
+                                              anim_edit::TimedGraphRequest& req,
+                                              anim_edit::TimedGraphResult& out) {
+    const auto& tl = scene.animation().timeline();
+    req.fps = tl.fps;
+    req.startFrame = tl.startFrame;
+    req.endFrame = tl.endFrame;
+    const bool trajectory = req.mode == anim_edit::TimedGraphMode::Trajectory;
+    const auto slot = host ? host->nextRequestSlot() : 0u;
+    auto* replyData = host ? host->replyFor(slot) : nullptr;
+    if (replyData && !replyData->ok) return finishHostReply(*replyData);
+    if (host && !replyData) host->timedGraph = std::make_unique<HostEffectContext::TimedRead>();
+    if (host && !host->timedGraph) return CommandResult{false, "Missing timed graph", {}, "STALE_FRAME"};
+    SceneStore::TimedGraph local;
+    auto& graph = host ? host->timedGraph->graph : local;
+    std::vector<anim::AxisKey> keys;
+    if (!replyData) {
+        if (!scene.bindTimedGraph(ids, graph, !host)) {
+            if (trajectory) return std::nullopt;
+            return CommandResult{false, "Expected distinct existing owners with finite transforms", {}, "INVALID_ARGUMENT"};
+        }
+        if (host) {
+            const f64 frame = req.frameFromSeconds();
+            host->queueRequest(slot, trajectory ? hash::FrameValue::makeNull()
+                                                : hash::FrameValue::makeNumber(std::isfinite(frame) ? frame : 0.0),
+                               timedBindings(scene, *host->timedGraph));
+            return CommandResult::suspendForHostEffects();
+        }
+        req.morphEditActive = scene.hasActiveMorphEditSession();
+    } else if (!bindTimedChannels(*host->timedGraph, req, replyData->blob, keys)) {
+        return CommandResult{false, "Invalid timed channel read", {}, "INVALID_ARGUMENT"};
+    }
+    std::string error;
+    const auto status = graph.evaluate(req, out, &error);
+    if (status != anim_edit::Status::Ok) {
+        if (!trajectory) return CommandResult{false, error, {}, anim_edit::statusErrorCode(status)};
+        out = {}; // An unavailable trajectory has no keys on either host.
+    }
+    return std::nullopt;
+}
+
 struct UvCell {
     std::string key;
     std::vector<u32> vertices;
@@ -453,9 +497,11 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 targetCh[0] = (pLo == "position") ? AnimChannelKind::PosX : (pLo == "rotation" ? AnimChannelKind::RotX : AnimChannelKind::SclX);
                 targetCh[1] = (pLo == "position") ? AnimChannelKind::PosY : (pLo == "rotation" ? AnimChannelKind::RotY : AnimChannelKind::SclY);
                 targetCh[2] = (pLo == "position") ? AnimChannelKind::PosZ : (pLo == "rotation" ? AnimChannelKind::RotZ : AnimChannelKind::SclZ);
+                const auto pose = scene.readAuthorPose(id, frame);
+                if (!pose) return {false, "Invalid animated pose", {}, "INVALID_ARGUMENT"};
                 keq.checkPsrWorld = true;
-                keq.localMm = scene.localFrames()[scene.toDense(id)].millimetres();
-                keq.parentWorldMm = scene.animation().evaluateParentWorldMm(scene, id, frame);
+                keq.localMm = pose->local;
+                keq.parentWorldMm = pose->parent;
             } else if (path == "param:intensity" && scene.lightParams(id)) {
                 if (vals.size() != 1) return {false, "Invalid light intensity", {}, "INVALID_ARGUMENT"};
                 keq.hasRangeBounds = true;
@@ -521,12 +567,12 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 tr->recomputeAutoTangents();
             }
             if (isPsr) {
-                auto worldMatSafe = [](const Mat4d& m) -> bool {
-                    for (f64 v : m.m) if (!std::isfinite(v)) return false;
-                    return SceneFrame::fromMm(m).finite();
+                const auto worldSafe = [&](f64 time) {
+                    const auto pose = scene.readAuthorPose(id, time);
+                    return pose && SceneFrame::fromMm(pose->world).finite();
                 };
-                if (!worldMatSafe(anim.evaluateEntityWorldMm(scene, id, frame)) ||
-                    !worldMatSafe(anim.evaluateEntityWorldMm(scene, id, anim.timeline().currentFrame))) {
+                const auto current = anim.timeline().currentFrame;
+                if (!worldSafe(frame) || (current != frame && !worldSafe(current))) {
                     anim.tracksMut() = std::move(beforeTracks);
                     anim.timeline().endFrame = beforeEndFrame;
                     return {false, "Animated transform overflows finite range", {}, "INVALID_ARGUMENT"};
@@ -641,37 +687,11 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     bus.registerCommand(Operation::AnimationSampleTransforms,
         [&scene, meshes, state, readDouble](const CommandArgs& args) -> CommandResult {
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
-            const auto& tl = scene.animation().timeline();
             anim_edit::TimedGraphRequest req{};
             req.timeSecOrFrame = readDouble(args, "timeSec", 0.0);
-            req.fps = tl.fps;
-            req.endFrame = tl.endFrame;
             auto* host = meshes ? nullptr : state->effects;
-            const auto slot = host ? host->nextRequestSlot() : 0u;
-            auto* replyData = host ? host->replyFor(slot) : nullptr;
-            if (replyData && !replyData->ok) return finishHostReply(*replyData);
-            if (host && !replyData) host->timedGraph = std::make_unique<HostEffectContext::TimedRead>();
-            if (host && !host->timedGraph) return {false, "Missing timed graph", {}, "STALE_FRAME"};
-            SceneStore::TimedGraph local;
-            auto& graph = host ? host->timedGraph->graph : local;
-            std::vector<anim::AxisKey> keys;
-            if (!replyData) {
-                if (!scene.bindTimedGraph(ids, graph, !host))
-                    return {false, "Expected distinct existing owners with finite transforms", {}, "INVALID_ARGUMENT"};
-                if (host) {
-                    const f64 frame = req.frameFromSeconds();
-                    host->queueRequest(slot, hash::FrameValue::makeNumber(std::isfinite(frame) ? frame : 0.0),
-                                       timedBindings(scene, *host->timedGraph));
-                    return CommandResult::suspendForHostEffects();
-                }
-                req.morphEditActive = scene.hasActiveMorphEditSession();
-            } else if (!bindTimedChannels(*host->timedGraph, req, replyData->blob, keys)) {
-                return {false, "Invalid timed channel read", {}, "INVALID_ARGUMENT"};
-            }
             anim_edit::TimedGraphResult out;
-            std::string error;
-            const auto status = graph.evaluate(req, out, &error);
-            if (status != anim_edit::Status::Ok) return {false, error, {}, anim_edit::statusErrorCode(status)};
+            if (auto stop = evaluateTimedRead(scene, host, ids, req, out)) return std::move(*stop);
             struct Samples { std::vector<Guid128> ids; std::vector<Mat4d> worlds; };
             auto samples = std::make_shared<Samples>();
             samples->worlds = std::move(out.worldsMm);
@@ -792,29 +812,41 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
 
     bus.registerCommand(Operation::AnimationTrajectory,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-            const f64 reqFrame = CommandBus::getArg<i64>(args, "frame")
-                                     ? static_cast<f64>(*CommandBus::getArg<i64>(args, "frame"))
-                                     : scene.animation().timeline().currentFrame;
-            anim_edit::TimedGraphResult traj{};
-            std::string err;
-            if (!scene.sampleTimedTrajectory(id, reqFrame, 32u, traj, &err) || traj.trajectoryKeys.empty()) {
-                return CommandResult::fields({{"samples", reply::array()}, {"keys", reply::array()}, {"sample", nullptr}}, id);
-            }
-            auto keyRows = reply::array(traj.trajectoryKeys.size());
-            for (const auto& tk : traj.trajectoryKeys) {
-                reply::item(keyRows, reply::record({{"frame", tk.frame}, {"position", reply::xyz(tk.localPos)},
-                    {"in", reply::xyz(tk.inVec)}, {"out", reply::xyz(tk.outVec)}, {"world", reply::xyz(tk.worldPos)}}));
-            }
-            auto result = CommandResult::fields({{"samples", reply::array()}, {"keys", std::move(keyRows)},
-                {"sample", reply::record({{"frame", reqFrame}, {"position", reply::xyz(traj.sampleLocal)},
-                                          {"world", reply::xyz(traj.sampleWorld)}})}}, id);
-            result.value->bind(result.value->root, "samples", std::move(traj.trajectorySamples),
-                [](const Vec3d& p, auto& row) { row = reply::xyz(p); });
+            const auto* frame = CommandBus::getArg<i64>(args, "frame");
+            auto* host = meshes ? nullptr : state->effects;
+            anim_edit::TimedGraphRequest req{};
+            req.mode = anim_edit::TimedGraphMode::Trajectory;
+            req.hasSampleFrame = frame || !host;
+            req.timeSecOrFrame = frame ? static_cast<f64>(*frame) : scene.animation().timeline().currentFrame;
+            req.sampleCount = host ? 0u : 32u;
+            anim_edit::TimedGraphResult traj;
+            if (auto stop = evaluateTimedRead(scene, host, {&id, 1}, req, traj)) return std::move(*stop);
+
+            // Desktop includes a uniform polyline and a nullable current sample.
+            // The browser reports a sample only for an explicit keyed query.
+            auto result = host
+                ? CommandResult::fields({{"id", scene.guids()[scene.toDense(id)].toHex()}, {"keys", reply::array()}})
+                : CommandResult::fields({{"samples", reply::array()}, {"keys", reply::array()}}, id);
+            if (traj.hasSample)
+                reply::field(result.value->root, "sample",
+                             reply::record({{"frame", traj.evaluatedFrame}, {"position", reply::xyz(traj.sampleLocal)},
+                                            {"world", reply::xyz(traj.sampleWorld)}}));
+            else if (!host) reply::field(result.value->root, "sample", nullptr);
+            result.value->bind(result.value->root, "keys", std::move(traj.trajectoryKeys),
+                [web = host != nullptr](const auto& tk, auto& row) {
+                    row = reply::object(5);
+                    reply::field(row, "frame", tk.frame);
+                    reply::field(row, "position", reply::xyz(tk.localPos));
+                    if (web) reply::field(row, "world", reply::xyz(tk.worldPos));
+                    reply::field(row, "in", reply::xyz(tk.inVec));
+                    reply::field(row, "out", reply::xyz(tk.outVec));
+                    if (!web) reply::field(row, "world", reply::xyz(tk.worldPos));
+                });
+            if (!host)
+                result.value->bind(result.value->root, "samples", std::move(traj.trajectorySamples),
+                    [](const Vec3d& p, auto& row) { row = reply::xyz(p); });
             return result;
         });
 

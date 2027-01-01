@@ -3,6 +3,7 @@
 #include "core/types.hpp"
 #include "geometry/spline_patch.hpp"
 
+#include <array>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -47,13 +48,22 @@ struct ResolvedCell {
     std::vector<std::vector<SplineCellEdgeRef>> loops;
 };
 
+// Domains implemented by the spatial patch evaluators. A planar region
+// may have any number of loops and edges, including holes.
+inline constexpr std::array<u8, 4> spatialDomains{2, 3, 4, 5};
+
+inline bool hasSpatialDomain(const auto& loops) {
+    if (loops.size() != 1) return false;
+    const auto n = loops.front().size();
+    for (const auto sides : spatialDomains) if (n == sides) return true;
+    return false;
+}
+
 struct ResolveDiagnostics {
     bool hasReason = false;
     std::string reason;
     bool geometricIntersectionCheck = false;
     bool externalShellValidator = false;
-    std::string guarantee = "combinatorial-only";
-    u32 maxCandidateSides = 5;
 
     bool hasPlanes = false;
     u32 planes = 0;
@@ -62,7 +72,6 @@ struct ResolveDiagnostics {
     bool hasPlanarHoles = false;
     u32 planarHoles = 0;
     bool hasPlanarRule = false;
-    std::string planarRule = "even-odd";
 
     bool hasCycleVisits = false;
     u32 cycleVisits = 0;
@@ -103,8 +112,6 @@ struct ResolveDiagnostics {
 
     u32 coincidentSpans = 0;
     bool translatedRings = false;
-    bool hasPlanarSideLimitNull = true;
-    std::vector<u32> supportedSides = {2u, 3u, 4u, 5u};
 };
 
 struct ResolveResult {
@@ -120,6 +127,16 @@ struct ResolveResult {
     bool hasRingHardEdges = false;
     std::vector<u32> ringHardEdges; // Indices into SplineCageData::segments
     ResolveDiagnostics diagnostics;
+
+    // A connectivity match is insufficient for nested, translated or
+    // ambiguous cells. Moving their controls can change the selected faces.
+    bool reusableByConnectivity() const {
+        if (fills.empty() || diagnostics.translatedRings || !unusedEdges.empty() ||
+            !discarded.empty() || diagnostics.ambiguousSelection ||
+            !diagnostics.hasComponents || diagnostics.components > 1) return false;
+        for (const auto& cell : fills) if (!hasSpatialDomain(cell.loops)) return false;
+        return true;
+    }
 };
 
 // Skip the optional fast path for small cages before packing the full input.

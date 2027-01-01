@@ -3,6 +3,7 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "geometry/patch_lod.hpp"
+#include "geometry/spline_patch.hpp"
 #include "geometry/planar_triangulation.hpp"
 
 #include <array>
@@ -43,13 +44,8 @@ enum class FastPatchGridKind : u8 {
     Lathe = 2,
 };
 
-struct FastPatchLoopRef {
-    u32 edge = 0u;
-    bool reversed = false;
-};
-
 struct FastPatchCellInput {
-    std::vector<std::vector<FastPatchLoopRef>> loops;
+    std::vector<std::vector<SplineCellEdgeRef>> loops;
     FastPatchGridKind grid = FastPatchGridKind::None;
     bool planar = false;
     std::string edgeKey;
@@ -77,6 +73,10 @@ struct FastPatchCageInput {
     std::vector<FastPatchEdgeInput> edges;
     std::vector<FastPatchSequenceInput> sequences;
     std::vector<FastPatchCellInput> fills;
+
+    // Translate a typed cage once while its authored indices are still available.
+    void readControls(const SplineCageData& cage, f64 scale, bool keepIds);
+    void addCell(std::vector<std::vector<SplineCellEdgeRef>> loops, u8 gridKind, bool planar);
 };
 
 // Positions use millimetres in both GPU pipelines. The topology supplies

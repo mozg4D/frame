@@ -1,7 +1,6 @@
 // U4. Default uses the rebuilt Web core. --headless or --desktop --binary=...
-// exercises the public API. --bench also times the former JS on the same cages.
+// exercises the public API. --bench measures the shipped adapter and core.
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
 import {readFile} from 'node:fs/promises';
 import {connectNativeBridge, option} from './native-test-harness.mjs';
 import {extractBetween} from './source-extract.mjs';
@@ -23,23 +22,22 @@ function chain(count=3) {
 }
 function editor(core) {
   const code = extractBetween(html,'  function editSplineTangents(d, vertices, action) {','  function menuItems(vertices = tangentVertices())');
-  return Function('globalThis',code+'\nreturn editSplineTangents;')({frameWasm:core});
+  const prepare=Function('globalThis',code+'\nreturn editSplineTangents;')({frameWasm:core});
+  return (...args)=>{const apply=prepare(...args);apply?.();return !!apply;};
 }
 function controls(core) {
-  const {splineSetSoft}=core;
-  assert.equal(splineSetSoft(chain(),['v1']).segments.s1.soft,true);
   let calls=0, edges=0, bytes=0, numeric=0;
-  const edit=editor({splineTangents(part,...args) {
+  const edit=editor({splineSoftRows(part,...args) {
     calls++;
     edges=Object.keys(part.segments).length;
-    return core.splineTangents(part,...args);
+    return core.splineSoftRows(part,...args);
   },splineTangentEnds(rows,hard) {
     calls++;
     numeric++;
     bytes=rows.byteLength;
     edges=0;
     for(let j=1;j<rows.length;j+=5) if(rows[j]<2) edges++;
-    core.splineTangentEnds(rows, hard);
+    return core.splineTangentEnds(rows, hard);
   }});
   const d=chain(1024), independent=d.segments.s9;
   d.segments.s1.boundary=true;
@@ -89,6 +87,15 @@ function controls(core) {
   assert.deepEqual(f.freeHandles.v9,{in:[0,0,0],out:[0,0,0]});
   assert.equal(calls,8);
   assert.equal(numeric,7);
+  assert.equal(edit(f,['v9'],'hard'),false);
+  const straight=chain();
+  straight.segments.s1.ha=[0,0,0];
+  assert.equal(edit(straight,['v0'],'hard'),true);
+  assert.equal(straight.segments.s1.soft,false);
+  assert.equal(edit(straight,['v0'],'hard'),false);
+  assert.equal(edit(straight,['v0'],'soft'),true);
+  assert.equal(edit(straight,['v0'],'soft'),false);
+  assert.throws(()=>core.splineSoftRows(straight,['missing']),/Malformed SST2/);
   const bad=new Float64Array([0,2,1,0,0,0,0,2,0,0]);
   assert.throws(()=>core.splineTangentEnds(bad,true),/Invalid tangent ends/);
   assert.equal(bad[2],1);
@@ -198,16 +205,6 @@ if (process.argv.includes('--headless')) {
   controls(core);
   controls(await loadFrameWasm());
   if (process.argv.includes('--bench')) {
-    const base='3ecd7abf7c57a7b9bfc8384f3e93ca443b079123';
-    const old=execFileSync('git',['show',base+':index.html'],{encoding:'utf8',maxBuffer:16*1024*1024});
-    const legacy=extractBetween(old,'  function tangentStar(d, v) {','  function menuItems(vertices = tangentVertices())');
-    bench(Function(legacy+'\nreturn equalTangents;')(),'U3z JS');
-    if (option('packed')) {
-      assert.match(option('packed'),/^[a-f0-9]{7,40}$/);
-      const packed=execFileSync('git',['show',option('packed')+':index.html'],{encoding:'utf8',maxBuffer:16*1024*1024});
-      const sparse=extractBetween(packed,'  function editSplineTangents(d, vertices, action) {','  function menuItems(vertices = tangentVertices())');
-      bench(Function('globalThis',sparse+'\nreturn editSplineTangents;')({frameWasm:core}),'WASM with cage packing');
-    }
     bench(editor(core),'WASM including adapter');
   }
 }

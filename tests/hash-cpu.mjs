@@ -122,6 +122,10 @@ async function hashSaveStreamingChecks(){
   let clock=0,yields=0,locks=0,unlocks=0,readbacks=0;
   const scene={records:new Map(rows.map(r=>[r.id,r])),meshes:[]},context={scene,renderer:{},nodes:[],FrameHash:H,createFrameHashWriteBatch,FramePlugins:{flush:async()=>{}},FrameMorph:{flush:async()=>{}},window:{FrameSpline:{flush:async()=>{}}},animationSerial:Promise.resolve(),appearanceQueue:Promise.resolve(),selectionQueue:Promise.resolve(),editSerial:Promise.resolve(),lazyTask:null,fastPatchFullLodLocks:0,ensureFastPatchFullLOD:async()=>{},frameSyncEngineVisibility(){},frameSyncMaterials(){},checkSession(){},ensureImportedUV(){},nativeCamera:()=>new Float64Array([1,2,3]),nativePut:(map,key,unused,type,value)=>map.set(key,{id:key,type,value}),nativeRecord:(id,type,value)=>({id,type,value}),displayUnitIndex:2,rescaleUnitIndex:2,morphStates:new Map([['mesh',{base:'rest'}]]),nativeReadGPU:async(gpu,resource,count)=>{assert.equal(resource,'rest');assert.equal(count,3);readbacks++;return new Uint8Array(base.slice().buffer);},performance:{now:()=>clock+=.25},setTimeout:fn=>{yields++;queueMicrotask(fn);},nativeIOStart:()=>{locks++;return ()=>{};},nativeIOEnd:()=>unlocks++,canvas:{dataset:{}}};
   context.FrameWasmCore=core;
+  context.frameDefaultMaterials=[{uid:id(5010)}];
+  context.nativeValue=(uid,key)=>scene.records.get(H.address(uid,key))?.value;
+  context.frameMaterialUses=()=>new Map();
+  context.FrameMorph.sceneChannels=()=>new Map();
   const save=Function('context','with(context){'+extractFunction(html,'ensureFullPatchSources')+';'+pack+';return '+source+';}')(context);
   return {context,save,stats:()=>({yields,locks,unlocks,readbacks})};
  }
@@ -154,6 +158,25 @@ async function hashSaveStreamingChecks(){
      badType?/Invalid HASH header field/:/Missing HASH header field/);
    check((badType?'Mistyped version':'Missing owner list')+' aborts before stream output or GPU reads',
      !writes&&aborts===1&&invalid.stats().unlocks===1&&!invalid.stats().readbacks);
+ }
+ const shelf=harness(),entries=shelf.context.scene.records,first=id(5010),other=id(5011);
+ entries.clear();
+ for(const r of [version,{id:H.K.all,type:H.T.ids,value:[]},{id:H.K.materials,type:H.T.ids,value:[first,other]}])entries.set(r.id,r);
+ for(const uid of [first,other]){
+   const put=(key,type,value)=>{const k=H.address(uid,key);entries.set(k,{id:k,type,value});};
+   put('name',H.T.text,'Default');
+   put('parameters',H.T.float64,Float64Array.of(0,0,50,0,50,0,0,0,4,0,0,0,0,50,100,0,1,1.5,0,1));
+ }
+ for(const keep of [false,true]){
+   shelf.context.frameMaterialUses=()=>new Map(keep?[[first,1]]:[]);
+   const saved=H.reader(await shelf.save()),catalog=await saved.index();
+   assert.deepEqual(await saved.read(catalog.get(H.K.materials)),keep?[first,other]:[other]);
+   for(const key of ['name','parameters']){
+     assert.equal(catalog.has(H.address(first,key)),keep);
+     assert(catalog.has(H.address(other,key)));
+   }
+   assert.deepEqual(entries.get(H.K.materials).value,[first,other]);
+   check(keep?'Retain a referenced generated material':'Omit only the unused generated UID and keep an identical authored row',true);
  }
  const fileIndex=Function('FrameHash',extractFunction(html,'createFrameFileIndex')+';return createFrameFileIndex;')(H);
  const indexed=harness(),written=fileIndex(),chunksWithIndex=[],owner=id(51),long='\uFEFF'+'Ω'.repeat(240);

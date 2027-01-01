@@ -265,20 +265,23 @@ inline void syncLiveComponentSelection(const SceneStore& scene, const std::share
     }
 }
 
-inline void pullLiveComponentSelection(const SceneStore& scene, const std::shared_ptr<FrameAiSessionState>& state) {
-    if (!state || !state->viewport.readComponentSelection) return;
+inline bool pullLiveComponentSelection(const SceneStore& scene, const std::shared_ptr<FrameAiSessionState>& state) {
+    if (!state || !state->viewport.readComponentSelection) return false;
     const std::string liveMode = getLiveSelectionMode(state);
     const EntityId sel = scene.selectedEntity();
     if (liveMode == "object" || !sel.isValid() || !scene.isAlive(sel)) {
         state->selectedComponents.clear();
         state->selectionScope = "objects";
-        return;
+        return false;
     }
     std::vector<std::string> live;
     if (state->viewport.readComponentSelection(sel, liveMode, live)) {
         state->selectedComponents = std::move(live);
-        if (!state->selectedComponents.empty()) state->selectionScope = "components";
+        state->selectionScope = state->selectedComponents.empty() ? "objects" : "components";
+        ++state->componentSelectionRevision;
+        return true;
     }
+    return false;
 }
 
 inline void syncLiveSoftSelection(const std::shared_ptr<FrameAiSessionState>& state) {

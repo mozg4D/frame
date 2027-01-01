@@ -2,6 +2,7 @@
 #include "core/expansion_budget.hpp"
 #include "core/pure_math.hpp"
 #include "editor/animation_edit.hpp"
+#include "editor/view_state.hpp"
 #include "editor/physics_edit.hpp"
 #include "scene/animation_eval.hpp"
 #include "scene/curves_dependency.hpp"
@@ -772,7 +773,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_anim_timed_graph_v1(const uint8_t* ptr, ui
     if (!r.tag("ANTG") || !r.u32v(mode) || !r.u32v(nodeCount) || !r.u32v(reqCount) ||
         !r.u32v(trackCount) || !r.u32v(sampleCount) || !r.u32v(flags) || !r.u32v(cameraSlot) ||
         !r.f64v(timeSecOrFrame) || !r.f64v(fps) || !r.f64v(startFrame) || !r.f64v(endFrame) ||
-        mode > 2u) {
+        mode > static_cast<uint32_t>(TimedGraphMode::MotionPath)) {
         frame::wasm_abi::setLastError("Malformed ANTG header");
         return 0u;
     }
@@ -780,6 +781,27 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_anim_timed_graph_v1(const uint8_t* ptr, ui
     if (compactNodes && mode != 2u) {
         frame::wasm_abi::setLastError("Compact ANTG nodes require cameraLock mode");
         return 0u;
+    }
+    const bool projectTicks = (flags & 8u) != 0u;
+    frame::editor::view::OrbitProjection view{};
+    if (projectTicks) {
+        double v[16];
+        for (double& value : v) {
+            if (!r.f64v(value) || !std::isfinite(value)) {
+                frame::wasm_abi::setLastError("Malformed motion viewport");
+                return 0u;
+            }
+        }
+        if (mode != static_cast<uint32_t>(TimedGraphMode::MotionPath) ||
+            v[0] < 0 || v[0] > 3 || std::trunc(v[0]) != v[0] ||
+            !(v[9] > 0 && v[13] > 0 && v[14] > 0 && v[15] > 0)) {
+            frame::wasm_abi::setLastError("Invalid motion viewport");
+            return 0u;
+        }
+        const auto kind = static_cast<uint8_t>(v[0]);
+        view = {frame::editor::view::computeViewBasis(kind, v[1], v[2], kind ? 0.0 : v[3]),
+                {v[6], v[7], v[8]}, v[4], v[5], 1.0 / v[9], v[14], v[15], kind != 0,
+                {v[10], v[11], v[12]}, v[13]};
     }
     const size_t nodeStride = compactNodes ? 16u : 208u;
     if (!r.canCount(nodeCount, nodeStride)) { frame::wasm_abi::setLastError("Truncated ANTG nodes"); return 0u; }
@@ -813,6 +835,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_anim_timed_graph_v1(const uint8_t* ptr, ui
 
     TimedGraphRequest req{};
     req.mode            = static_cast<TimedGraphMode>(mode);
+    req.tickView        = projectTicks ? &view : nullptr;
+    if (flags & 16u) {
+        if (req.mode != TimedGraphMode::MotionPath || projectTicks || sampleCount || !std::isfinite(timeSecOrFrame)) {
+            frame::wasm_abi::setLastError("Invalid motion control frame");
+            return 0u;
+        }
+        req.markerFrames = std::span(&timeSecOrFrame, 1);
+    }
     req.morphEditActive = (flags & 1u) != 0u;
     req.hasSampleFrame  = (flags & 2u) != 0u;
     req.timeSecOrFrame  = timeSecOrFrame;
@@ -840,21 +870,30 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_anim_timed_graph_v1(const uint8_t* ptr, ui
             w.u32v(static_cast<uint32_t>(res.worldsMm.size()));
             w.u32v(0u);
             for (const auto& m : res.worldsMm) w.raw(m.m, 16u * sizeof(double));
-        } else if (req.mode == TimedGraphMode::Trajectory) {
+        } else if (req.mode == TimedGraphMode::AuthorFrame) {
+            if (!res.pose) { frame::wasm_abi::setLastError("Missing authoring pose"); return 0u; }
+            w.raw(res.pose->local.m, 16u * sizeof(double));
+            w.raw(res.pose->parent.m, 16u * sizeof(double));
+        } else if (req.mode == TimedGraphMode::Trajectory || req.mode == TimedGraphMode::MotionPath) {
+            static_assert(sizeof(frame::Vec3d) == 3 * sizeof(double));
+            static_assert(sizeof(TrajectoryKeySample) == 13 * sizeof(double));
             w.u32v(res.hasSample ? 1u : 0u);
             w.u32v(static_cast<uint32_t>(res.trajectorySamples.size()));
             w.u32v(static_cast<uint32_t>(res.trajectoryKeys.size()));
-            w.u32v(0u);
-            w.f64v(res.sampleLocal.x); w.f64v(res.sampleLocal.y); w.f64v(res.sampleLocal.z);
-            w.f64v(res.sampleWorld.x); w.f64v(res.sampleWorld.y); w.f64v(res.sampleWorld.z);
-            for (const auto& p : res.trajectorySamples) { w.f64v(p.x); w.f64v(p.y); w.f64v(p.z); }
-            for (const auto& k : res.trajectoryKeys) {
-                w.f64v(k.frame);
-                w.f64v(k.localPos.x); w.f64v(k.localPos.y); w.f64v(k.localPos.z);
-                w.f64v(k.worldPos.x); w.f64v(k.worldPos.y); w.f64v(k.worldPos.z);
-                w.f64v(k.inVec.x);    w.f64v(k.inVec.y);    w.f64v(k.inVec.z);
-                w.f64v(k.outVec.x);   w.f64v(k.outVec.y);   w.f64v(k.outVec.z);
+            w.u32v(static_cast<uint32_t>(res.ticks.size()));
+            w.raw(&res.sampleLocal, sizeof(frame::Vec3d));
+            w.raw(&res.sampleWorld, sizeof(frame::Vec3d));
+            w.raw(res.trajectorySamples.data(), res.trajectorySamples.size() * sizeof(frame::Vec3d));
+            for (size_t i = 0; i < res.trajectoryKeys.size(); ++i) {
+                w.raw(&res.trajectoryKeys[i], sizeof(TrajectoryKeySample));
+                if (req.mode == TimedGraphMode::MotionPath) {
+                    const auto ends = res.worldHandles(i);
+                    w.raw(&ends.in, sizeof(frame::Vec3d));
+                    w.raw(&ends.out, sizeof(frame::Vec3d));
+                    if (!projectTicks) w.raw(res.keyParents[i].m, 16u * sizeof(double));
+                }
             }
+            w.raw(res.ticks.data(), res.ticks.size() * sizeof(frame::Vec3d));
         } else {
             w.u32v(res.cameraOwned ? 1u : 0u);
             w.u32v(static_cast<uint32_t>(res.cameraDriverSlots.size()));

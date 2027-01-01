@@ -205,6 +205,9 @@ u32 autoWeldSplineVertex(SplineCageData& cage,
                          u32 movedVert,
                          f64 tolerance = -1.0);
 
+// Generated cages can omit authored IDs. Fill them once before named edits.
+void ensureCanonicalCageIds(SplineCageData& cage);
+
 // Deletes selected vertices/segments and cleans sequences & sourceCells.
 // When `dissolveDegree2` is true and deleting vertices only, bridges degree-2 interior vertices smoothly instead of splitting curves.
 u32 deleteSplineSelection(SplineCageData& cage, SplineSelection& sel, bool dissolveDegree2 = true);
@@ -230,9 +233,6 @@ u32 bevelSplineCageEdges(SplineCageData& cage,
                          std::span<const u32> segIndices,
                          f64 size,
                          bool round = true);
-
-// Frame Toggle Border contract: sets `boundary = true` on all `segIndices` if any is unmarked, otherwise clears all.
-bool toggleBorderOnSegments(SplineCageData& cage, std::span<const u32> segIndices);
 
 using spline_authoring::TangentMode;
 bool setVertexHandles(SplineCageData& cage, std::span<const u32> vertices, TangentMode mode);

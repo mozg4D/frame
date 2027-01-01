@@ -9,6 +9,7 @@
 #include "editor/gesture_session.hpp"
 #include "geometry/cage_resolver.hpp"
 #include "geometry/spline_font.hpp"
+#include "editor/spline_ops_edit.hpp"
 #include "editor/author_contract.hpp"
 #include "editor/scene_control_contract.hpp"
 #include "render/sample_count.hpp"
@@ -672,21 +673,7 @@ int main(int argc, char** argv) {
             }
         }
         if (gpuMeshesDirty || !pathTracer.isSupported() || dxrBlasDirty) return;
-        for (u32 mi : slots) {
-            const auto& mesh = assets.meshlets[mi];
-            if (mesh.vertices.empty()) continue;
-            const auto va = renderer.verticesBuf().gpuAddress() +
-                static_cast<u64>(renderer.meshVertexBases()[mi]) * sizeof(GpuVertex);
-            if (!pathTracer.refitMeshBlas(mi, va, static_cast<u32>(mesh.vertices.size()))) {
-                dxrBlasDirty = true;
-                break;
-            }
-        }
-    };
-    scene.hostPatchPublisher = [&](std::span<const u32> rebuilt) {
-        publishChangedMeshes(rebuilt, false);
-        scene.setSurfaceClonerMeshes(assets.canonical);
-        if (scene.hasDirtyTransforms()) scene.evaluateHierarchy(jobs);
+        dxrBlasDirty = !pathTracer.syncMeshes(assets.meshlets, renderer, {}, {}, slots);
     };
     hostViewport.stockSearchRoots = stockExtraSearchRoots();
     hostViewport.addStockMesh = [&](CanonicalMesh&& mesh) {
@@ -713,36 +700,32 @@ int main(int argc, char** argv) {
     spline_edit::SplineSelection   splineSel{};
     EntityId                       splineSelOwner  = EntityId::invalid();
 
+    std::vector<u32> selectedPatchCells;
+    const editor::SplineSelectionState splineControlState{splineSel, splineSelOwner, selectedPatchCells, editMode, compSel, viewportCompSelDirty};
     auto syncSplineSelOwner = [&]() -> EntityId {
         const EntityId sel = scene.selectedEntity();
-        if (!sel.isValid() || !scene.isAlive(sel)) {
-            if (splineSelOwner.isValid()) { splineSel.clear(); splineSelOwner = EntityId::invalid(); }
-            return EntityId::invalid();
-        }
-        const EntityKind ek = scene.kinds()[scene.toDense(sel)];
         EntityId resolved = EntityId::invalid();
-        if ((ek == EntityKind::Spline || ek == EntityKind::SplinePatch) &&
-            scene.splineData(sel) && !scene.splineData(sel)->cage.vertices.empty()) {
-            resolved = sel;
-        } else if (ek == EntityKind::SplinePatch) {
-            // W3.2: Resolve editable child Spline of a SplinePatch (exact match to HTML FrameSpline.sourceNode!)
-            for (EntityId ch : scene.childrenOf(sel)) {
-                if (scene.isAlive(ch) && scene.kinds()[scene.toDense(ch)] == EntityKind::Spline &&
-                    scene.splineData(ch) && !scene.splineData(ch)->cage.vertices.empty()) {
-                    resolved = ch;
-                    break;
+        if (scene.isAlive(sel)) {
+            const EntityKind ek = scene.kinds()[scene.toDense(sel)];
+            if ((ek == EntityKind::Spline || ek == EntityKind::SplinePatch) &&
+                scene.splineData(sel) && !scene.splineData(sel)->cage.vertices.empty()) {
+                resolved = sel;
+            } else if (ek == EntityKind::SplinePatch) {
+                for (EntityId ch : scene.childrenOf(sel)) {
+                    if (scene.isAlive(ch) && scene.kinds()[scene.toDense(ch)] == EntityKind::Spline &&
+                        scene.splineData(ch) && !scene.splineData(ch)->cage.vertices.empty()) {
+                        resolved = ch;
+                        break;
+                    }
                 }
             }
         }
-        if (!resolved.isValid()) {
-            if (splineSelOwner.isValid()) {
-                splineSel.clear();
-                splineSelOwner = EntityId::invalid();
-            }
-            return EntityId::invalid();
-        }
         if (splineSelOwner != resolved) {
             splineSel.clear();
+            if (!selectedPatchCells.empty()) {
+                selectedPatchCells.clear();
+                compSel.clear();
+            }
             splineSelOwner = resolved;
         }
         return resolved;
@@ -760,6 +743,21 @@ int main(int argc, char** argv) {
             }
         }
         return activeSpline;
+    };
+
+    auto refreshPatchFaces = [&](std::span<const u32> rebuilt) {
+        if (selectedPatchCells.empty()) return;
+        const auto surface = resolveSplinePatchSurfaceOwner(splineSelOwner);
+        if (!scene.isAlive(surface)) return;
+        const auto slot = scene.meshIndices()[scene.toDense(surface)];
+        if (std::find(rebuilt.begin(), rebuilt.end(), slot) != rebuilt.end())
+            splineControlState.updateFaces(scene, surface);
+    };
+    scene.hostPatchPublisher = [&](std::span<const u32> rebuilt) {
+        publishChangedMeshes(rebuilt, false);
+        refreshPatchFaces(rebuilt);
+        scene.setSurfaceClonerMeshes(assets.canonical);
+        if (scene.hasDirtyTransforms()) scene.evaluateHierarchy(jobs);
     };
 
     hostViewport.projectFiles = std::make_shared<io::FileInstanceManager>();
@@ -872,8 +870,8 @@ int main(int argc, char** argv) {
             }
             if (dyn) allowUpdate[mi] = true;
         }
-        pathTracer.syncMeshes(assets.meshlets, renderer, std::span<const bool>(allowUpdate.get(), mc), meshLiveMask);
-        dxrBlasDirty = false;
+        dxrBlasDirty = !pathTracer.syncMeshes(assets.meshlets, renderer,
+                                             std::span<const bool>(allowUpdate.get(), mc), meshLiveMask);
     };
 
     // Offscreen renders can run before the next viewport tick. Both paths need
@@ -887,11 +885,14 @@ int main(int argc, char** argv) {
             const auto& mesh = assets.canonical[mi];
             const bool remapped = draw.materialTable != mesh.materialPalette;
             const bool slotsChanged = draw.syncMaterialTable(mesh);
+            const u64 revision = renderer.meshUploadRevision();
             if ((slotsChanged || remapped) && renderer.isMeshResident(mi) &&
                 !renderer.updateMeshMaterialTableInPlace(mi, draw, slotsChanged)) {
                 gpuMeshesDirty = true;
                 break;
             }
+            if (pathTracer.isSupported() && (slotsChanged || renderer.meshUploadRevision() != revision))
+                dxrBlasDirty = true;
         }
     };
 
@@ -1517,8 +1518,6 @@ int main(int argc, char** argv) {
         return false;
     };
 
-    std::vector<u32> selectedPatchCells;
-
     auto isMorphTopologyLocked = [&](EntityId id) -> bool {
         const EntityId owner = scene.resolveMorphOwner(id);
         if (!owner.isValid() || !scene.isAlive(owner)) return false;
@@ -1601,58 +1600,6 @@ int main(int argc, char** argv) {
         if (spline_edit::setVertexHandles(next.cage, verts, spline_edit::TangentMode::Soft)) {
             scene.setSplineData(sid, next, true);
             statusBanner = "Set spline smooth tangents";
-        }
-    };
-
-    auto performSplineDeleteSel = [&]() {
-        const EntityId sid = syncSplineSelOwner();
-        if (!sid.isValid() || splineSel.empty()) return;
-        if (isMorphTopologyLocked(sid)) { statusBanner = "Morph active: switch to Modelling mode for topology edits"; return; }
-        const SplineNodeData* sd = scene.splineData(sid);
-        if (!sd) return;
-        const spline_edit::SplineSelection beforeSpSel = splineSel;
-        const std::vector<u32> beforeCells = selectedPatchCells;
-        const mesh_edit::EditMode beforeMode = editMode;
-        const Guid128 spGuid = scene.guids()[scene.toDense(sid)];
-        const SceneStore::UndoMark undoStart = scene.undoMark();
-        SplineNodeData next = *sd;
-        const u32 rem = spline_edit::deleteSplineSelection(next.cage, splineSel);
-        if (rem > 0) {
-            if (next.cage.segments.empty()) {
-                // AGENTS.md: deleting the last spline segment removes its source owner in the same Undo transaction!
-                splineSel.clear();
-                selectedPatchCells.clear();
-                scene.deleteEntitiesWithUndo(std::span<const EntityId>(&sid, 1), true);
-                statusBanner = "Deleted last spline segment and owner";
-            } else {
-                scene.setSplineData(sid, next, true);
-                statusBanner = "Deleted " + std::to_string(rem) + " spline element(s)";
-            }
-            const spline_edit::SplineSelection afterSpSel = splineSel;
-            const std::vector<u32> afterCells = selectedPatchCells;
-            HistoryEntry selHe{}; selHe.label = "Restore Spline Selection";
-            HistoryCustomOp selOp{}; selOp.approxBytes = 256u;
-            selOp.undoFn = [&scene, &splineSel, &splineSelOwner, &selectedPatchCells, &editMode, spGuid, beforeSpSel, beforeCells, beforeMode]() {
-                if (EntityId e = scene.findByGuid(spGuid); e.isValid() && scene.isAlive(e)) {
-                    splineSelOwner = e;
-                    splineSel = beforeSpSel;
-                    selectedPatchCells = beforeCells;
-                    if (beforeMode != mesh_edit::EditMode::Object) editMode = beforeMode;
-                }
-            };
-            selOp.redoFn = [&scene, &splineSel, &splineSelOwner, &selectedPatchCells, spGuid, afterSpSel, afterCells]() {
-                if (EntityId e = scene.findByGuid(spGuid); e.isValid() && scene.isAlive(e)) {
-                    splineSelOwner = e;
-                    splineSel = afterSpSel;
-                    selectedPatchCells = afterCells;
-                } else {
-                    splineSel.clear();
-                    selectedPatchCells.clear();
-                }
-            };
-            selHe.ops.push_back(std::move(selOp));
-            scene.commitHistory(std::move(selHe));
-            scene.coalesceUndoEntriesSince(undoStart, "Delete Spline Elements");
         }
     };
 
@@ -1815,6 +1762,7 @@ int main(int argc, char** argv) {
     EntityId                     motionKeyEntity     = EntityId::invalid();
     f64                          motionKeyFrame      = 0.0;
     Vec3d                        motionKeyPlaneN{};
+    Mat4d                        motionKeyInverseParent{};
     Vec3d                        motionKeyStartW{};
     Vec3d                        motionKeyAnchorW{};
     f64                          motionKeyDragOppLen = 0.0;
@@ -2529,6 +2477,7 @@ int main(int argc, char** argv) {
                     if (!editor::comp_sel::traverseSplineConnected(cmode, topo, q, items)) return;
                     if (cmode == editor::comp_sel::Mode::Polygon) {
                         editor::comp_sel::mergeOrderedIndices(selectedPatchCells, items, add ? editor::comp_sel::SetOp::Add : editor::comp_sel::SetOp::Replace);
+                        splineControlState.updateFaces(scene, resolveSplinePatchSurfaceOwner(sid));
                         statusBanner = "Selected spline component (" + std::to_string(selectedPatchCells.size()) + " cells)";
                     } else {
                         if (!add) splineSel.clear();
@@ -2832,8 +2781,11 @@ int main(int argc, char** argv) {
         SplineNodeData next = *sd;
         std::vector<u32> segs = splineSel.segments;
         if (segs.empty()) { for (u32 i = 0; i < next.cage.segments.size(); ++i) segs.push_back(i); }
-        if (spline_edit::toggleBorderOnSegments(next.cage, segs)) {
-            scene.setSplineData(sid, next, true);
+        const auto status = editor::spline_ops::editSplineBorder(next.cage, segs, isMorphTopologyLocked(sid));
+        if (status == editor::spline_ops::Status::MorphLocked) {
+            statusBanner = "Morph active: switch to Modelling mode for topology edits";
+        } else if (status == editor::spline_ops::Status::Ok) {
+            scene.setSplineData(sid, std::move(next), true);
             statusBanner = "Toggled SplinePatch border constraint";
         }
     };
@@ -4667,6 +4619,8 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (pendingHandle.isValid()) splineSel.selectHandle(pendingHandle);
+                if (!selectedPatchCells.empty())
+                    splineControlState.updateFaces(scene, resolveSplinePatchSurfaceOwner(spOwner));
             }
             return;
         }
@@ -5399,8 +5353,9 @@ int main(int argc, char** argv) {
                         }
                     } else if (viewportHovered && editMode != mesh_edit::EditMode::Object) {
                         // In component mode over viewport: delete selected components if any; otherwise delete selected object(s)!
-                        if (syncSplineSelOwner().isValid() && !splineSel.empty()) {
-                            performSplineDeleteSel();
+                        if (const auto sid = syncSplineSelOwner(); sid.isValid() && (!splineSel.empty() ||
+                            (editMode == mesh_edit::EditMode::Polygon && !selectedPatchCells.empty()))) {
+                            splineControlState.erase(scene, sid, resolveSplinePatchSurfaceOwner(sid), statusBanner);
                         } else {
                             EntityId ow{}; u32 mi = kInvalidU32;
                             if (ensureComponentTopology(ow, mi) && !compSel.empty(editMode)) {
@@ -7543,6 +7498,7 @@ int main(int argc, char** argv) {
                 if (scene.hasCadGenerators()) {
                     std::vector<u32> rebuilt;
                     if (scene.evaluateCadGenerators(assets.canonical, rebuilt, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+                        refreshPatchFaces(rebuilt);
                         publishChangedMeshes(rebuilt);
                     }
                 }
@@ -7609,6 +7565,7 @@ int main(int argc, char** argv) {
             if (scene.hasCadGenerators()) {
                 std::vector<u32> rebuilt;
                 if (scene.evaluateCadGenerators(assets.canonical, rebuilt, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+                    refreshPatchFaces(rebuilt);
                     for (u32 mi : rebuilt) assets.rebuildMesh(mi);
                     gpuMeshesDirty = true;
                 }
@@ -8092,8 +8049,7 @@ int main(int argc, char** argv) {
                         if (std::abs(den) > 1e-8) {
                             const Vec3d hitW = rayO + rayD * (dot(motionKeyStartW - rayO, motionKeyPlaneN) / den);
                             const u32 sl = scene.toDense(motionKeyEntity);
-                            const Mat4d parentW   = scene.animation().evaluateParentWorldMm(scene, motionKeyEntity, motionKeyFrame);
-                            const Mat4d invParent = Mat4d::inverseAffine(parentW);
+                            const Mat4d& invParent = motionKeyInverseParent;
                             const Guid128 g = scene.guids()[sl];
                             constexpr AnimChannelKind kChs[3] = {AnimChannelKind::PosX, AnimChannelKind::PosY, AnimChannelKind::PosZ};
                             if (motionKeyDragPart == 0u) {
@@ -9073,65 +9029,44 @@ int main(int argc, char** argv) {
                         } else if (!captured && editMode == mesh_edit::EditMode::Object && scene.animation().hasTracks()) {
                             // Hit-test 3D Motion Path spatial Bezier handles first, then keyframe diamonds!
                             const EntityId selM = scene.selectedEntity();
-                            std::vector<Vec3d> pathPts, keyPts;
-                            std::vector<f64> keyFrames;
-                            if (selM.isValid() && scene.isAlive(selM) &&
-                                scene.animation().sampleEntityMotionPath(scene, selM, 48u, pathPts, keyPts, &keyFrames)) {
+                            editor::anim_edit::TimedGraphResult motion;
+                            if (selM.isValid() && scene.sampleEntityMotionPath(selM, 0, motion)) {
+                                const auto& keys = motion.trajectoryKeys;
                                 const f32 hitRad = 10.0f * uiState.effUiScale;
                                 f32 bestD = hitRad;
-                                size_t bestIdx = keyPts.size();
+                                size_t bestIdx = keys.size();
                                 u8 bestPart = 0u;
                                 Vec3d bestStartW{};
                                 Vec3d bestAnchorW{};
                                 f64 bestOppLen = 0.0;
 
-                                const u32 slM = scene.toDense(selM);
-                                const Guid128 gM = scene.guids()[slM];
-                                const auto* tx = scene.animation().findTrack(gM, AnimChannelKind::PosX);
-                                const auto* ty = scene.animation().findTrack(gM, AnimChannelKind::PosY);
-                                const auto* tz = scene.animation().findTrack(gM, AnimChannelKind::PosZ);
-                                auto findKfAt = [](const AnimationTrack* tr, f64 f) -> const Keyframe* {
-                                    if (!tr) return nullptr;
-                                    for (const auto& k : tr->keys) if (std::abs(k.frame - f) <= 0.25) return &k;
-                                    return nullptr;
-                                };
-
-                                for (size_t ki = 0; ki < keyPts.size() && ki < keyFrames.size(); ++ki) {
-                                    const f64 kfFrame = keyFrames[ki];
-                                    const Mat4d parentW = scene.animation().evaluateParentWorldMm(scene, selM, kfFrame);
-                                    const Keyframe* kx = findKfAt(tx, kfFrame);
-                                    const Keyframe* ky = findKfAt(ty, kfFrame);
-                                    const Keyframe* kz = findKfAt(tz, kfFrame);
-                                    const Vec3d inLocal = Vec3d{kx ? kx->inTangent.y : 0.0, ky ? ky->inTangent.y : 0.0, kz ? kz->inTangent.y : 0.0} * 0.001;
-                                    const Vec3d outLocal = Vec3d{kx ? kx->outTangent.y : 0.0, ky ? ky->outTangent.y : 0.0, kz ? kz->outTangent.y : 0.0} * 0.001;
-                                    if (ki > 0 && length(inLocal) > 1e-6) {
-                                        const Vec3d inW = keyPts[ki] + parentW.transformVector(inLocal);
-                                        Vec2f hp{};
-                                        if (activeCam.projectWorldToScreen(inW, pw, ph, hp, nullptr, false)) {
-                                            const f32 d = std::hypot(hp.x - lx, hp.y - ly);
-                                            if (d <= bestD) { bestD = d; bestIdx = ki; bestPart = 1u; bestStartW = inW; bestAnchorW = keyPts[ki]; bestOppLen = length(outLocal); }
-                                        }
-                                    }
-                                    if (ki + 1 < keyPts.size() && length(outLocal) > 1e-6) {
-                                        const Vec3d outW = keyPts[ki] + parentW.transformVector(outLocal);
-                                        Vec2f hp{};
-                                        if (activeCam.projectWorldToScreen(outW, pw, ph, hp, nullptr, false)) {
-                                            const f32 d = std::hypot(hp.x - lx, hp.y - ly);
-                                            if (d <= bestD) { bestD = d; bestIdx = ki; bestPart = 2u; bestStartW = outW; bestAnchorW = keyPts[ki]; bestOppLen = length(inLocal); }
-                                        }
-                                    }
-                                    Vec2f px{};
-                                    if (activeCam.projectWorldToScreen(keyPts[ki], pw, ph, px, nullptr, false)) {
+                                for (size_t ki = 0; ki < keys.size(); ++ki) {
+                                    const auto& k = keys[ki];
+                                    const auto handles = motion.worldHandles(ki);
+                                    const auto testPoint = [&](Vec3d mm, u8 part, f64 opposite = 0.0) {
+                                        const Vec3d point = mm * .001;
+                                        Vec2f px{};
+                                        if (!activeCam.projectWorldToScreen(point, pw, ph, px, nullptr, false)) return;
                                         const f32 d = std::hypot(px.x - lx, px.y - ly);
-                                        if (d <= bestD) { bestD = d; bestIdx = ki; bestPart = 0u; bestStartW = keyPts[ki]; bestAnchorW = keyPts[ki]; bestOppLen = 0.0; }
-                                    }
+                                        if (d > bestD) return;
+                                        bestD = d; bestIdx = ki; bestPart = part;
+                                        bestStartW = point;
+                                        bestAnchorW = k.worldPos * .001;
+                                        bestOppLen = opposite * .001;
+                                    };
+                                    if (ki > 0 && length(k.inVec) > .001)
+                                        testPoint(handles.in, 1u, length(k.outVec));
+                                    if (ki + 1 < keys.size() && length(k.outVec) > .001)
+                                        testPoint(handles.out, 2u, length(k.inVec));
+                                    testPoint(k.worldPos, 0u);
                                 }
-                                if (bestIdx < keyPts.size()) {
+                                if (bestIdx < keys.size() &&
+                                    Mat4d::tryInverseAffine(motion.keyParents[bestIdx], motionKeyInverseParent)) {
                                     motionKeyDragging     = true;
                                     motionKeyDragMoved    = false;
                                     motionKeyDragPart     = bestPart;
                                     motionKeyEntity       = selM;
-                                    motionKeyFrame        = keyFrames[bestIdx];
+                                    motionKeyFrame        = keys[bestIdx].frame;
                                     motionKeyStartW       = bestStartW;
                                     motionKeyAnchorW      = bestAnchorW;
                                     motionKeyDragOppLen   = bestOppLen;
@@ -9348,17 +9283,16 @@ int main(int argc, char** argv) {
                                         f32 bestD = hr;
                                         for (EntityId cand : scene.selectedEntities()) {
                                             if (!cand.isValid() || !scene.isAlive(cand)) continue;
-                                            std::vector<Vec3d> curvePts, keyPts;
-                                            std::vector<f64> keyFrames;
-                                            scene.animation().sampleEntityMotionPath(scene, cand, 48u, curvePts, keyPts, &keyFrames);
-                                            for (size_t ki = 0; ki < keyPts.size() && ki < keyFrames.size(); ++ki) {
+                                            editor::anim_edit::TimedGraphResult motion;
+                                            if (!scene.sampleEntityMotionPath(cand, 0, motion)) continue;
+                                            for (const auto& k : motion.trajectoryKeys) {
                                                 Vec2f px{};
-                                                if (activeCam.projectWorldToScreen(keyPts[ki], pw, ph, px, nullptr, false)) {
+                                                if (activeCam.projectWorldToScreen(k.worldPos * .001, pw, ph, px, nullptr, false)) {
                                                     const f32 d = std::hypot(px.x - lx, px.y - ly);
                                                     if (d <= bestD) {
                                                         bestD           = d;
                                                         hasMotionKeyHit = true;
-                                                        motionHitFrame  = keyFrames[ki];
+                                                        motionHitFrame  = k.frame;
                                                         motionHitEnt    = cand;
                                                     }
                                                 }
@@ -9468,16 +9402,6 @@ int main(int argc, char** argv) {
                                 } else if (!cut.changed) {
                                     statusBanner = "Spline Line Cut: no intersection";
                                 } else {
-                                    const Guid128 guid = scene.guids()[scene.toDense(activeSplineId)];
-                                    const auto restore = [&splineSel, &splineSelOwner, &selectedPatchCells, &editMode, host = &scene,
-                                                          guid, mode = editMode](SceneStore& self, const spline_edit::SplineSelection& sel,
-                                                                                 const std::vector<u32>& cells) {
-                                        if (host != &self) return;
-                                        splineSelOwner = self.findByGuid(guid);
-                                        splineSel = sel;
-                                        selectedPatchCells = cells;
-                                        editMode = mode;
-                                    };
                                     spline_edit::SplineSelection added{};
                                     if (editMode == mesh_edit::EditMode::Vertex) {
                                         for (size_t i = sd->cage.vertices.size(); i < cut.data.vertices.size(); ++i)
@@ -9487,14 +9411,8 @@ int main(int argc, char** argv) {
                                         for (size_t i = start; i < cut.data.segments.size(); ++i)
                                             added.segments.push_back(static_cast<u32>(i));
                                     }
-                                    HistoryCustomOp selection{};
-                                    selection.approxBytes += sizeof(restore) * 2 + sizeof(added) * 2 + sizeof(selectedPatchCells) +
-                                        sizeof(u32) * (splineSel.vertices.size() + splineSel.segments.size() + selectedPatchCells.size() +
-                                                       added.vertices.capacity() + added.segments.capacity());
-                                    selection.sceneUndoFn = [restore, sel = splineSel, cells = selectedPatchCells](SceneStore& self) {
-                                        restore(self, sel, cells);
-                                    };
-                                    selection.sceneRedoFn = [restore, sel = std::move(added)](SceneStore& self) { restore(self, sel, {}); };
+                                    auto selection = splineControlState.transition(scene, activeSplineId,
+                                        resolveSplinePatchSurfaceOwner(activeSplineId), std::move(added));
                                     selection.sceneRedoFn(scene);
                                     editor::commitSplineCut(scene, activeSplineId, cut, std::move(selection));
                                     statusBanner = "Spline Line Cut: " + std::to_string(cut.vertices.size()) + " new vertices";
@@ -9522,13 +9440,8 @@ int main(int argc, char** argv) {
                                     auto itC = std::find(selectedPatchCells.begin(), selectedPatchCells.end(), cid);
                                     if (in.ctrlDown && itC != selectedPatchCells.end()) selectedPatchCells.erase(itC);
                                     else if (itC == selectedPatchCells.end()) selectedPatchCells.push_back(cid);
-                                    // Mirror cell triangles into compSel.faces for cyan highlight overlay & extrusion normals
-                                    compSel.meshIndex = pmIdx;
-                                    compSel.faces.clear();
-                                    std::unordered_set<u32> cSet(selectedPatchCells.begin(), selectedPatchCells.end());
-                                    for (u32 t = 0; t < pcm.triCellIds.size(); ++t) {
-                                        if (cSet.contains(pcm.triCellIds[t])) compSel.faces.push_back(t);
-                                    }
+                                    viewportCompSelDirty = true;
+                                    splineControlState.updateFaces(scene, patchSurf);
                                     statusBanner = "SplinePatch cell #" + std::to_string(cid) + " (" + std::to_string(selectedPatchCells.size()) + " selected)";
                                     handledSplineClick = true;
                                 }
@@ -11295,6 +11208,7 @@ int main(int argc, char** argv) {
         if (scene.hasCadGenerators() && !splinePartialDragActive) {
             std::vector<u32> rebuiltMeshes;
             if (scene.evaluateCadGenerators(assets.canonical, rebuiltMeshes, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+                refreshPatchFaces(rebuiltMeshes);
                 publishChangedMeshes(rebuiltMeshes);
             }
         }

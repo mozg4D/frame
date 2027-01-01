@@ -244,8 +244,17 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_layout_v1(uint8_t* out, uint32_t byte
     return bytes;
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_hash_write_units_v1(uint32_t display, uint32_t rescale) {
-    return hash::writeUnits(display, rescale);
+// Optional generated material: Float64 parameters, then the UTF-8 name.
+FRAME_WASM_EXPORT uint32_t frame_wasm_hash_write_plan_v1(uint32_t display, uint32_t rescale,
+    const uint8_t* data, uint32_t count, uint32_t nameSize, uint32_t flags) {
+    const u32 units = hash::writeUnits(display, rescale);
+    if (!data && !count && !nameSize && !flags) return units;
+    const u64 bytes = u64(count) * sizeof(f64) + nameSize;
+    if (!data || (flags & ~7u) || !readableRange(data, bytes, 1u, alignof(f64))) return UINT32_MAX;
+    const auto* values = reinterpret_cast<const f64*>(data);
+    const std::string_view name(reinterpret_cast<const char*>(values + count), nameSize);
+    const bool omit = MaterialRecord::omitGeneratedDefault(name, {values, count}, flags & 1, flags & 2, flags & 4);
+    return units | (u32(omit) << 1);
 }
 
 // Rows contain type, flags, parent/matrix/pivot presence, prefix length
@@ -4289,7 +4298,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_edit_plan_v1(const uint8_t* ptr, ui
     uint32_t vertexCount = 0u, segCount = 0u, cellCount = 0u;
     if (!r.tag("SEP2") || !r.u8v(op) || !r.u8v(flags) || !r.u8v(elemModeRaw) || !r.u8v(subOp) ||
         !r.f64v(scalarParam) || !r.u32v(vertexCount) || !r.u32v(segCount) || !r.u32v(cellCount) ||
-        op > 6u || elemModeRaw > 3u) {
+        op == 0u || op > 6u || elemModeRaw > 3u) {
         setLastError("Malformed SEP2 header");
         return 0u;
     }
@@ -4386,18 +4395,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_edit_plan_v1(const uint8_t* ptr, ui
     uint32_t outFlags = 0u;
     std::string err;
     std::vector<uint32_t> outV, outS, outC;
-    std::vector<HandleTarget> outZeroH;
 
     switch (op) {
-    case 0u: { // Delete
-        DeleteOpPlan plan{};
-        status = planSplineDelete(topo, morphLocked, ownerSelected, elemMode, reqV, reqS, reqC, reqH, plan, &err);
-        if (plan.clearComponentSelection) outFlags |= 8u;
-        outV = std::move(plan.deleteVertices);
-        outS = std::move(plan.deleteSegments);
-        outZeroH = std::move(plan.zeroHandles);
-        break;
-    }
     case 1u: { // Tangents
         TangentOpPlan plan{};
         status = planSplineTangents(topo, subOp, reqV, reqH, plan, &err);
@@ -4459,11 +4458,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_edit_plan_v1(const uint8_t* ptr, ui
     w.u32List(outV);
     w.u32List(outS);
     w.u32List(outC);
-    w.u32v(static_cast<uint32_t>(outZeroH.size()));
-    for (const auto& h : outZeroH) {
-        w.u32v(h.index);
-        w.u8v(h.kind);
-    }
     return storeBytesResult(std::move(w.data));
 }
 
@@ -4678,91 +4672,67 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_mesh_edit_plan_v1(const uint8_t* ptr, uint
 FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_plan_v1(const uint8_t* ptr, uint32_t bytes) {
     using namespace frame::clearance;
     setLastError("");
-    if (!ptr || bytes < 64u || !readableRange(ptr, bytes)) {
+    if (!ptr || !readableRange(ptr, bytes)) {
         setLastError("Invalid clearancePlan input");
         return 0u;
     }
     U4oBinReader r{ptr, bytes, 0u};
-    uint8_t modeRaw = 0u, flags = 0u, p1 = 0u, p2 = 0u;
+    uint8_t flags = 0u;
     ClearanceQueryOptions in{};
-    if (!r.tag("CLP2") || !r.u8v(modeRaw) || !r.u8v(flags) || !r.u8v(p1) || !r.u8v(p2) || modeRaw > 4u ||
+    if (!r.tag("CLP3") || !r.u8v(flags) || (flags & ~15u) ||
         !r.f64v(in.direction.x) || !r.f64v(in.direction.y) || !r.f64v(in.direction.z) ||
         !r.f64v(in.travelMin) || !r.f64v(in.travelMax) || !r.f64v(in.clearanceMargin) || !r.f64v(in.tolerance)) {
-        setLastError("Malformed CLP2 header");
+        setLastError("Malformed CLP3 header");
         return 0u;
     }
-    in.mode          = static_cast<QueryMode>(modeRaw);
+    if (flags & 8u) {
+        uint32_t n = 0;
+        if (!r.u32v(n) || !r.rem(n)) { setLastError("Malformed CLP3 mode"); return 0u; }
+        const std::string_view mode{reinterpret_cast<const char*>(r.ptr + r.pos), n};
+        if (const auto* error = in.setMode(mode)) { setLastError(error); return 0u; }
+        r.pos += n;
+    }
     in.hasDirection  = (flags & 1u) != 0u;
     in.hasSweep      = (flags & 2u) != 0u;
     in.sameSingleton = (flags & 4u) != 0u;
 
+    // A query without exclusions ends in three zero counts. It allocates no exclusion storage.
+    ExpansionBudget budget{r.len - r.pos > 3 * sizeof(uint32_t) ? ExpansionBudget::remainingBytes() : 0};
     uint32_t nExId = 0u, nExPair = 0u, nExRaw = 0u;
-    if (!r.u32v(nExId) || !r.canCount(nExId, 4u)) { setLastError("Malformed CLP2 excludedIds"); return 0u; }
+    if (!r.u32v(nExId) || !r.canCount(nExId, 4u)) { setLastError("Malformed CLP3 excludedIds"); return 0u; }
+    if (!budget.reserve(in.excludedIds, nExId)) { setLastError("Invalid clearance id count"); return 0u; }
     in.excludedIds.resize(nExId);
-    for (uint32_t i = 0; i < nExId; ++i) if (!r.str(in.excludedIds[i])) { setLastError("Malformed CLP2 id"); return 0u; }
-    if (!r.u32v(nExPair) || !r.canCount(nExPair, 8u)) { setLastError("Malformed CLP2 excludedPairs"); return 0u; }
+    for (uint32_t i = 0; i < nExId; ++i) if (!r.str(in.excludedIds[i])) { setLastError("Malformed CLP3 id"); return 0u; }
+    if (!r.u32v(nExPair) || !r.canCount(nExPair, 8u)) { setLastError("Malformed CLP3 excludedPairs"); return 0u; }
+    if (!budget.reserve(in.excludedPairTuples, nExPair)) { setLastError("Invalid clearance pair count"); return 0u; }
     in.excludedPairTuples.resize(nExPair);
     for (uint32_t i = 0; i < nExPair; ++i) {
         if (!r.str(in.excludedPairTuples[i].first) || !r.str(in.excludedPairTuples[i].second)) {
-            setLastError("Malformed CLP2 pair");
+            setLastError("Malformed CLP3 pair");
             return 0u;
         }
     }
-    if (!r.u32v(nExRaw) || !r.canCount(nExRaw, 4u)) { setLastError("Malformed CLP2 raw pairs"); return 0u; }
+    if (!r.u32v(nExRaw) || !r.canCount(nExRaw, 4u)) { setLastError("Malformed CLP3 raw pairs"); return 0u; }
+    if (!budget.reserve(in.excludedPairRaw, nExRaw)) { setLastError("Invalid clearance raw pair count"); return 0u; }
     in.excludedPairRaw.resize(nExRaw);
-    for (uint32_t i = 0; i < nExRaw; ++i) if (!r.str(in.excludedPairRaw[i])) { setLastError("Malformed CLP2 raw pair"); return 0u; }
+    for (uint32_t i = 0; i < nExRaw; ++i) if (!r.str(in.excludedPairRaw[i])) { setLastError("Malformed CLP3 raw pair"); return 0u; }
 
-    struct BoxInput { Mat4d worldMm; Vec3d mn; Vec3d mx; };
-    auto readBoxes = [&](std::vector<BoxInput>& out) -> bool {
-        uint32_t n = 0u;
-        if (!r.u32v(n) || !r.canCount(n, 176u)) return false;
-        out.resize(n);
-        for (uint32_t i = 0; i < n; ++i) {
-            for (int k = 0; k < 16; ++k) if (!r.f64v(out[i].worldMm.m[k])) return false;
-            if (!r.f64v(out[i].mn.x) || !r.f64v(out[i].mn.y) || !r.f64v(out[i].mn.z) ||
-                !r.f64v(out[i].mx.x) || !r.f64v(out[i].mx.y) || !r.f64v(out[i].mx.z)) return false;
-        }
-        return true;
-    };
-    std::vector<BoxInput> boxesA, boxesB;
-    if (!readBoxes(boxesA) || !readBoxes(boxesB) || r.pos != r.len) {
-        setLastError("Malformed CLP2 boxes");
+    if (r.pos != r.len) { setLastError("Unexpected clearance plan data"); return 0u; }
+    auto plan = std::make_unique<ClearanceQueryPlan>();
+    std::string err;
+    if (planClearanceQuery(in, *plan, &err) != QueryPlanStatus::Ok) {
+        setLastError(std::move(err));
         return 0u;
     }
-
-    ClearanceQueryPlan plan{};
-    std::string err;
-    const auto st = planClearanceQuery(in, plan, &err);
-    ProjectionInterval ivA{}, ivB{};
-    if (st == QueryPlanStatus::Ok && plan.hasDirection) {
-        for (const auto& b : boxesA) projectControlBox(plan.unitDirection, b.worldMm, b.mn, b.mx, ivA);
-        for (const auto& b : boxesB) projectControlBox(plan.unitDirection, b.worldMm, b.mn, b.mx, ivB);
-    }
-
-    uint8_t outFlags = 0u;
-    if (plan.hasDirection) outFlags |= 1u;
-    if (plan.wantSweep)    outFlags |= 2u;
-    if (plan.needSurfaces) outFlags |= 4u;
-    if (!ivA.empty())      outFlags |= 8u;
-    if (!ivB.empty())      outFlags |= 16u;
-
+    // Only the GPU frame and the need for surface readback leave the core.
+    // The byte handle owns all typed options through asynchronous collection.
     U4oBinWriter w;
-    w.tag("CLPO");
-    w.u32v(static_cast<uint32_t>(st));
-    w.u8v(static_cast<uint8_t>(plan.resolvedMode));
-    w.u8v(outFlags);
-    w.str(err);
-    w.f64v(plan.unitDirection.x); w.f64v(plan.unitDirection.y); w.f64v(plan.unitDirection.z);
-    for (int k = 0; k < 16; ++k) w.f64v(plan.projectionMat.m[k]);
-    w.f64v(plan.travelMin); w.f64v(plan.travelMax);
-    w.f64v(plan.clearanceMargin); w.f64v(plan.tolerance);
-    w.f64v(ivA.min); w.f64v(ivA.max);
-    w.f64v(ivB.min); w.f64v(ivB.max);
-    w.u32v(static_cast<uint32_t>(plan.excludedIds.size()));
-    for (const auto& s : plan.excludedIds) w.str(s);
-    w.u32v(static_cast<uint32_t>(plan.excludedPairs.size()));
-    for (const auto& s : plan.excludedPairs) w.str(s);
-    return storeBytesResult(std::move(w.data));
+    w.data.reserve(1 + (plan->hasDirection ? sizeof(plan->projectionMat.m) : 0));
+    w.u8v((plan->hasDirection ? 1u : 0u) | (plan->needSurfaces ? 2u : 0u));
+    if (plan->hasDirection) for (const auto v : plan->projectionMat.m) w.f64v(v);
+    const auto handle = storeBytesResult(std::move(w.data));
+    *clearancePlanSlot(handle) = std::move(plan);
+    return handle;
 }
 
 // =============================================================================

@@ -1,5 +1,7 @@
 #include "editor/selection_tools.hpp"
 #include "editor/component_selection.hpp"
+#include "editor/spline_ops_edit.hpp"
+#include <unordered_set>
 
 #include <algorithm>
 #include <cmath>
@@ -223,6 +225,115 @@ bool cutSplineInView(const SceneStore& scene, EntityId id, std::span<const Canon
         }
     }
     return spline_line_cut::execute(sd->cage, std::move(apply), result, &error);
+}
+
+void SplineSelectionState::updateFaces(const SceneStore& scene, EntityId surface) const {
+    mirror.clear();
+    const auto* meshes = scene.canonicalMeshes();
+    if (cells.empty() || !meshes || !scene.isAlive(surface)) return;
+    const auto slot = scene.meshIndices()[scene.toDense(surface)];
+    if (slot >= meshes->size()) return;
+    const auto& ids = (*meshes)[slot].triCellIds;
+    std::unordered_set<u32> selected(cells.begin(), cells.end());
+    mirror.meshIndex = slot;
+    for (u32 t = 0; t < ids.size(); ++t)
+        if (selected.contains(ids[t])) mirror.faces.push_back(t);
+}
+
+HistoryCustomOp SplineSelectionState::transition(SceneStore& scene, EntityId source, EntityId surface,
+                                                spline_edit::SplineSelection after, bool removeOwner) const {
+    const auto restore = [state = *this, host = &scene, guid = scene.guids()[scene.toDense(source)],
+                          patch = scene.guids()[scene.toDense(surface)], savedMode = mode, hadCells = !cells.empty()]
+                         (SceneStore& self, const spline_edit::SplineSelection& next,
+                          const std::vector<u32>& selected, bool removed) {
+        if (&self != host) return;
+        state.owner = removed ? EntityId::invalid() : self.findByGuid(guid);
+        state.mode = savedMode;
+        state.controls = next;
+        state.dirty = true;
+        state.cells = selected;
+        if (hadCells) state.updateFaces(self, self.findByGuid(patch));
+    };
+    HistoryCustomOp op{};
+    op.approxBytes += sizeof(restore) * 2 + sizeof(controls) * 2 + sizeof(cells) +
+        sizeof(u32) * (controls.vertices.size() + controls.segments.size() + cells.size() +
+                       after.vertices.capacity() + after.segments.capacity());
+    op.sceneUndoFn = [restore, before = controls, selected = cells](SceneStore& self) {
+        restore(self, before, selected, false);
+    };
+    op.sceneRedoFn = [restore, next = std::move(after), removeOwner](SceneStore& self) {
+        restore(self, next, {}, removeOwner);
+    };
+    return op;
+}
+
+bool SplineSelectionState::erase(SceneStore& scene, EntityId source, EntityId surface, std::string& message) const {
+    using namespace spline_ops;
+    const bool polygon = mode == mesh_edit::EditMode::Polygon && !cells.empty();
+    if (!scene.isAlive(source) || !scene.isAlive(surface) || (!polygon && controls.empty())) return false;
+    std::vector<EntityId> removed;
+    std::vector<std::pair<EntityId, SplineNodeData>> updated;
+    size_t count = 0;
+    auto stage = [&](EntityId id, std::span<const SplineCell> visible, std::span<const u32> chosen) {
+        const auto* data = scene.splineData(id);
+        if (!data || (id != surface && scene.kinds()[scene.toDense(id)] != EntityKind::Spline)) {
+            message = "Select an editable spline for these Patch cells";
+            return false;
+        }
+        const auto morph = scene.resolveMorphOwner(id);
+        const auto* tag = morph.isValid() ? scene.morphTag(morph) : nullptr;
+        const bool locked = tag && tag->enabled && tag->mode != MorphMode::Modelling;
+        const auto topo = buildCageTopology(data->cage, visible);
+        const auto editMode = polygon ? ElemMode::Polygon : mode == mesh_edit::EditMode::Edge ? ElemMode::Edge : ElemMode::Vertex;
+        const HandleTarget handle{controls.activeHandle.segIdx, static_cast<u8>(controls.activeHandle.isStart ? 0 : 1)};
+        const bool loneHandle = !polygon && controls.activeHandle.isValid() && controls.vertices.empty() && controls.segments.empty();
+        DeleteOpPlan plan;
+        if (planSplineDelete(topo.view(), locked, true, editMode,
+                             polygon ? std::span<const u32>{} : controls.vertices,
+                             polygon ? std::span<const u32>{} : controls.segments,
+                             chosen, {&handle, loneHandle ? 1u : 0u}, plan, &message) != Status::Ok) return false;
+        auto next = *data;
+        spline_edit::SplineSelection targets{std::move(plan.deleteVertices), std::move(plan.deleteSegments)};
+        if (!plan.zeroHandles.empty()) targets.activeHandle = controls.activeHandle;
+        const auto changed = spline_edit::deleteSplineSelection(next.cage, targets);
+        if (!changed) { message = "No editable spline elements selected"; return false; }
+        count += changed;
+        if (shouldRemoveEmptyOwner(static_cast<u32>(next.cage.segments.size()))) removed.push_back(id);
+        else updated.emplace_back(id, std::move(next));
+        return true;
+    };
+
+    if (polygon ? !scene.resolvePatchCells(surface, cells, stage, message) : !stage(source, {}, {})) return false;
+
+    // Attach the inverse to the actual mutation. In particular the owner must
+    // exist again before its selection is replayed on Undo.
+    std::optional<HistoryCustomOp> selection = transition(scene, source, surface, {},
+        std::find(removed.begin(), removed.end(), source) != removed.end());
+    const auto publish = selection->sceneRedoFn;
+    const size_t steps = updated.size() + !removed.empty();
+    const bool batch = steps > 1 && !scene.inAtomicBatch();
+    if (batch && !scene.beginAtomicBatch(steps)) { message = "Cannot begin spline deletion"; return false; }
+    if (!removed.empty()) {
+        if (!scene.deleteEntitiesWithUndo(removed, true, std::move(selection))) {
+            if (batch) scene.rollbackAtomicBatch();
+            message = "Cannot remove the last spline segment and its owner";
+            return false;
+        }
+        selection.reset();
+    }
+    for (auto& [id, next] : updated) {
+        if (!scene.isAlive(id)) continue;
+        scene.setSplineData(id, std::move(next), true, std::move(selection));
+        selection.reset();
+    }
+    if (batch && !scene.commitAtomicBatch()) {
+        scene.rollbackAtomicBatch();
+        message = "Cannot commit spline deletion";
+        return false;
+    }
+    publish(scene);
+    message = removed.empty() ? "Deleted " + std::to_string(count) + " spline element(s)" : "Deleted last spline segment and owner";
+    return true;
 }
 
 void commitSplineCut(SceneStore& scene, EntityId id, spline_line_cut::Result& cut, HistoryCustomOp selection) {

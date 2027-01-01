@@ -33,8 +33,6 @@ std::string nextIdStr(SplineCageData& cage, const char* prefix) {
     return std::string(prefix) + std::to_string(cage.nextId++);
 }
 
-void ensureCanonicalCageIds(SplineCageData& cage);
-
 Vec3d mapPlane2D(f64 u, f64 v, u8 planeAxis) {
     switch (planeAxis) {
     case 0:  return {0.0, v, u}; // YZ plane
@@ -850,37 +848,20 @@ u32 extrudeSplinePatchCells(SplineCageData& cage,
 u32 deleteSplineSelection(SplineCageData& cage, SplineSelection& sel, bool dissolveDegree2) {
     if (sel.empty()) return 0;
 
-    // Deleting a lone selected Bezier handle zeroes that handle (canonical HTML contract)
-    if (sel.activeHandle.isValid() && sel.vertices.empty() && sel.segments.empty()) {
-        if (sel.activeHandle.segIdx < cage.segments.size()) {
-            auto& s = cage.segments[sel.activeHandle.segIdx];
-            if (sel.activeHandle.isStart) s.ha = {0.0, 0.0, 0.0};
-            else                          s.hb = {0.0, 0.0, 0.0};
-            sel.activeHandle.clear();
-            return 1u;
-        }
-        return 0u;
-    }
-
-    ensureCanonicalCageIds(cage);
-    spline_authoring::DeleteElementsInput req{};
-    req.dissolveDegree2 = dissolveDegree2;
-    for (u32 vi : sel.vertices) {
-        if (vi < cage.vertices.size()) req.vertices.push_back(cage.vertices[vi].id);
-    }
-    for (u32 si : sel.segments) {
-        if (si < cage.segments.size()) req.segments.push_back(cage.segments[si].id);
-    }
-    const auto res = spline_authoring::deleteSplineElements(cage, req);
+    const bool onlyHandle = sel.vertices.empty() && sel.segments.empty();
+    if (onlyHandle && sel.activeHandle.segIdx >= cage.segments.size()) return 0;
+    if (!onlyHandle) ensureCanonicalCageIds(cage);
+    const spline_authoring::HandleTarget handle{
+        sel.activeHandle.segIdx, static_cast<u8>(sel.activeHandle.isStart ? 0 : 1)};
+    const auto res = spline_authoring::deleteSplineElements(cage,
+        {sel.vertices, sel.segments, dissolveDegree2, {&handle, onlyHandle ? 1u : 0u}});
     sel.clear();
-    return static_cast<u32>(res.vertices.size() + res.segments.size());
+    return static_cast<u32>(res.vertices.size() + res.segments.size() + res.zeroed);
 }
 
 // =============================================================================
 // Advanced Frame Core Spline Tools (Outline, Bevel, Line Cut, Toggle Border, Handle Equal/Hard)
 // =============================================================================
-
-namespace {
 
 void ensureCanonicalCageIds(SplineCageData& cage) {
     u32 maxNum = std::max(cage.nextId, static_cast<u32>(cage.vertices.size() + cage.segments.size() + cage.sequences.size() + 1u));
@@ -925,8 +906,6 @@ void ensureCanonicalCageIds(SplineCageData& cage) {
     }
     cage.nextId = std::max(cage.nextId, maxNum);
 }
-
-} // namespace
 
 std::vector<u32> outlineSplineSelection(SplineCageData& cage,
                                         std::span<const u32> segIndices,
@@ -1032,27 +1011,6 @@ u32 bevelSplineCageEdges(SplineCageData& cage,
     if (!frame::spline_bevel::bevelCage(work, args, res, &err)) return 0;
     cage = std::move(res.data);
     return res.report.edges;
-}
-
-bool toggleBorderOnSegments(SplineCageData& cage, std::span<const u32> segIndices) {
-    if (segIndices.empty()) return false;
-    bool anyUnmarked = false;
-    for (u32 si : segIndices) {
-        if (si < cage.segments.size() && (!cage.segments[si].hasBoundary || !cage.segments[si].boundary)) {
-            anyUnmarked = true;
-            break;
-        }
-    }
-    for (u32 si : segIndices) {
-        if (si < cage.segments.size()) {
-            cage.segments[si].hasBoundary = true;
-            cage.segments[si].boundary    = anyUnmarked;
-        }
-    }
-    // Canonical HTML contract: clearing cached sourceCells forces geometric cell re-resolution
-    // so toggling Border immediately removes/restores the smaller connected region!
-    cage.sourceCells.clear();
-    return true;
 }
 
 bool setVertexHandles(SplineCageData& cage, std::span<const u32> vertices, TangentMode mode) {

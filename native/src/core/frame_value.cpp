@@ -628,7 +628,7 @@ void fvWriteU32LE(std::vector<u8>& out, u32 v) {
     std::memcpy(out.data() + at, &v, 4);
 }
 
-void fvAppendEncodedString(std::vector<u8>& out, const std::string& s) {
+void fvAppendEncodedString(std::vector<u8>& out, std::string_view s) {
     if (fvIsStrictUtf8(s)) {
         out.push_back(0u);
         fvWriteU32LE(out, static_cast<u32>(s.size()));
@@ -647,6 +647,26 @@ void fvAppendEncodedString(std::vector<u8>& out, const std::string& s) {
             out[at + i * 2u + 1u] = static_cast<u8>((units[i] >> 8) & 0xFFu);
         }
     }
+}
+
+void fvBeginTape(std::vector<u8>& out, u32 count) {
+    out.insert(out.end(), {'F', 'V', 'T', '1'});
+    fvWriteU32LE(out, count);
+}
+
+void fvTapeNumber(std::vector<u8>& body, f64 value) {
+    body.push_back(4u);
+    fvWriteF64LE(body, value);
+}
+
+void fvTapeRef(std::vector<u8>& body, u32 index) {
+    body.push_back(5u);
+    fvWriteU32LE(body, index);
+}
+
+void fvTapeContainer(std::vector<u8>& body, u8 tag, size_t size) {
+    body.push_back(tag);
+    fvWriteU32LE(body, static_cast<u32>(size));
 }
 
 } // namespace
@@ -886,16 +906,13 @@ bool flattenFrameValueToTape(const FrameValue& root, std::vector<u8>& outTape) {
             body.push_back(v.boolVal ? 3u : 2u);
             break;
         case FrameValue::Kind::Int:
-            body.push_back(4u);
-            fvWriteF64LE(body, static_cast<f64>(v.intVal));
+            fvTapeNumber(body, static_cast<f64>(v.intVal));
             break;
         case FrameValue::Kind::Double:
-            body.push_back(4u);
-            fvWriteF64LE(body, v.dblVal);
+            fvTapeNumber(body, v.dblVal);
             break;
         case FrameValue::Kind::String:
-            body.push_back(5u);
-            fvWriteU32LE(body, intern(v.strVal));
+            fvTapeRef(body, intern(v.strVal));
             break;
         case FrameValue::Kind::TypedBytes:
             body.push_back(6u);
@@ -916,8 +933,7 @@ bool flattenFrameValueToTape(const FrameValue& root, std::vector<u8>& outTape) {
                     }
                 }
                 if (allNum) {
-                    body.push_back(9u);
-                    fvWriteU32LE(body, static_cast<u32>(items.size()));
+                    fvTapeContainer(body, 9u, items.size());
                     const size_t at = body.size();
                     body.resize(at + items.size() * 8u);
                     for (size_t i = 0; i < items.size(); ++i) {
@@ -929,14 +945,12 @@ bool flattenFrameValueToTape(const FrameValue& root, std::vector<u8>& outTape) {
                     break;
                 }
             }
-            body.push_back(7u);
-            fvWriteU32LE(body, static_cast<u32>(items.size()));
+            fvTapeContainer(body, 7u, items.size());
             if (!items.empty()) stack.push_back({&v, 0u, true});
             break;
         }
         case FrameValue::Kind::Object:
-            body.push_back(8u);
-            fvWriteU32LE(body, static_cast<u32>(v.objectVal.size()));
+            fvTapeContainer(body, 8u, v.objectVal.size());
             if (!v.objectVal.empty()) stack.push_back({&v, 0u, false});
             break;
         }
@@ -958,11 +972,85 @@ bool flattenFrameValueToTape(const FrameValue& root, std::vector<u8>& outTape) {
     }
 
     outTape.reserve(8u + stringOrder.size() * 12u + body.size());
-    outTape.push_back('F'); outTape.push_back('V'); outTape.push_back('T'); outTape.push_back('1');
-    fvWriteU32LE(outTape, static_cast<u32>(stringOrder.size()));
+    fvBeginTape(outTape, static_cast<u32>(stringOrder.size()));
     for (const std::string* s : stringOrder) fvAppendEncodedString(outTape, *s);
     outTape.insert(outTape.end(), body.begin(), body.end());
     return true;
+}
+
+FrameRecordTape::FrameRecordTape(size_t estimate) {
+    strings_.reserve(estimate);
+    body_.reserve(5 + estimate * 13);
+    beginObject();
+}
+
+u32 FrameRecordTape::intern(std::string_view text) {
+    // A command's fixed field list needs no heap node per string. Arbitrary
+    // document trees retain the hash index in flattenFrameValueToTape.
+    const auto it = std::find(strings_.begin(), strings_.end(), text);
+    const auto id = static_cast<u32>(it - strings_.begin());
+    if (it == strings_.end()) strings_.push_back(text);
+    return id;
+}
+
+void FrameRecordTape::key(std::string_view name) {
+    fvWriteU32LE(body_, intern(name));
+    ++fields_;
+}
+
+size_t FrameRecordTape::beginObject() {
+    fields_ = 0;
+    fvTapeContainer(body_, 8u, 0);
+    return body_.size() - sizeof(fields_);
+}
+
+void FrameRecordTape::endObject(size_t at) {
+    std::memcpy(body_.data() + at, &fields_, sizeof(fields_));
+}
+
+void FrameRecordTape::field(std::string_view name, std::nullptr_t) {
+    key(name);
+    body_.push_back(0u);
+}
+void FrameRecordTape::field(std::string_view name, bool flag) {
+    key(name);
+    body_.push_back(flag ? 3u : 2u);
+}
+void FrameRecordTape::field(std::string_view name, f64 value) {
+    key(name);
+    if (std::isfinite(value)) fvTapeNumber(body_, value);
+    else body_.push_back(0u);
+}
+void FrameRecordTape::field(std::string_view name, std::string_view text) {
+    key(name);
+    fvTapeRef(body_, intern(text));
+}
+
+void FrameRecordTape::numbers(std::string_view name, std::span<const f64> items) {
+    key(name);
+    if (items.size() >= 3 && std::ranges::all_of(items, [](f64 x) { return std::isfinite(x); })) {
+        fvTapeContainer(body_, 9u, items.size());
+        const auto bytes = reinterpret_cast<const u8*>(items.data());
+        body_.insert(body_.end(), bytes, bytes + items.size_bytes());
+    } else {
+        fvTapeContainer(body_, 7u, items.size());
+        for (auto n : items) {
+            if (std::isfinite(n)) fvTapeNumber(body_, n);
+            else body_.push_back(0u);
+        }
+    }
+}
+
+std::vector<u8> FrameRecordTape::finish() {
+    endObject(1);
+    std::vector<u8> tape;
+    size_t size = 8 + strings_.size() * 5 + body_.size();
+    for (auto s : strings_) size += s.size();
+    tape.reserve(size);
+    fvBeginTape(tape, static_cast<u32>(strings_.size()));
+    for (auto s : strings_) fvAppendEncodedString(tape, s);
+    tape.insert(tape.end(), body_.begin(), body_.end());
+    return tape;
 }
 
 bool extractFrameValueStrings(std::span<const u8> wireBytes, std::vector<std::string>& outStrings,

@@ -12,12 +12,57 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace frame::fast_patch {
+
+void FastPatchCageInput::readControls(const SplineCageData& cage, f64 scale, bool keepIds) {
+    approxAngle = cage.approxAngle;
+    vertices.reserve(cage.vertices.size());
+    for (const auto& v : cage.vertices) {
+        vertices.push_back(v.pos * scale);
+    }
+
+    std::unordered_map<std::string_view, u32> seqMap;
+    seqMap.reserve(cage.sequences.size());
+    sequences.reserve(cage.sequences.size());
+    for (size_t i = 0; i < cage.sequences.size(); ++i) {
+        const auto& q = cage.sequences[i];
+        seqMap.emplace(q.id, static_cast<u32>(i));
+        sequences.push_back({q.closed, q.segments});
+    }
+
+    edges.reserve(cage.segments.size());
+    for (const auto& seg : cage.segments) {
+        FastPatchEdgeInput e;
+        if (keepIds) e.id = seg.id;
+        e.a = seg.a;
+        e.b = seg.b;
+        e.ha = seg.ha * scale;
+        e.hb = seg.hb * scale;
+        if (!seg.sequence.empty()) {
+            auto it = seqMap.find(seg.sequence);
+            if (it != seqMap.end()) e.sequenceIndex = it->second;
+        }
+        if (seg.approxAngle.has_value()) {
+            e.hasApproxAngle = true;
+            e.approxAngle = *seg.approxAngle;
+        }
+        edges.push_back(std::move(e));
+    }
+}
+
+void FastPatchCageInput::addCell(std::vector<std::vector<SplineCellEdgeRef>> loops, u8 gridKind, bool planar) {
+    auto& cell = fills.emplace_back();
+    cell.grid = gridKind == 2 ? FastPatchGridKind::Lathe
+              : gridKind == 1 ? FastPatchGridKind::Other : FastPatchGridKind::None;
+    cell.planar = planar;
+    cell.loops = std::move(loops);
+}
 
 namespace {
 
@@ -629,13 +674,13 @@ bool cellIsPlanar(const FastPatchCageInput& cage, const FastPatchCellInput& fill
 }
 
 struct CollapsedGroup {
-    std::vector<FastPatchLoopRef> refs;
+    std::vector<SplineCellEdgeRef> refs;
     std::array<Vec3d, 4> cp{};
     u32 startVert = 0u;
     u32 endVert = 0u;
 };
 
-std::vector<CollapsedGroup> collapseCollinearSides(const FastPatchCageInput& cage, const std::vector<FastPatchLoopRef>& loop) {
+std::vector<CollapsedGroup> collapseCollinearSides(const FastPatchCageInput& cage, const std::vector<SplineCellEdgeRef>& loop) {
     std::vector<CollapsedGroup> groups;
     groups.reserve(loop.size());
     for (const auto& r : loop) {
@@ -803,7 +848,7 @@ bool useFlatCap(const FastPatchCageInput& cage,
     return false;
 }
 
-u32 quadTwistMin(const FastPatchCageInput& cage, const std::vector<FastPatchLoopRef>& loop, u32 subdiv) {
+u32 quadTwistMin(const FastPatchCageInput& cage, const std::vector<SplineCellEdgeRef>& loop, u32 subdiv) {
     if (subdiv > 0u) return 1u;
     std::array<Vec3d, 4> P{};
     for (size_t k = 0; k < 4; ++k) {
@@ -906,7 +951,7 @@ bool closedOrient(const FastPatchCageInput& cage, std::vector<u8>& outFlips) {
         }
     }
     const Vec3d origin = cage.vertices.empty() ? Vec3d{0.0, 0.0, 0.0} : cage.vertices[0];
-    auto loopAreaVec = [&](const std::vector<FastPatchLoopRef>& loop, const Vec3d& ref) -> Vec3d {
+    auto loopAreaVec = [&](const std::vector<SplineCellEdgeRef>& loop, const Vec3d& ref) -> Vec3d {
         std::vector<Vec3d> pts;
         pts.reserve(loop.size() * 4);
         for (const auto& r : loop) {
@@ -1403,7 +1448,7 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
         return ok;
     };
 
-    auto isQuadTrans = [&](const std::vector<FastPatchLoopRef>& loop) -> bool {
+    auto isQuadTrans = [&](const std::vector<SplineCellEdgeRef>& loop) -> bool {
         if (loop.size() != 4) return false;
         Vec3d e0[4], e2[4];
         edgeControlPoints(cage, loop[0].edge, loop[0].reversed, e0);
@@ -2254,7 +2299,7 @@ static bool compileTopology(const FastPatchCageInput& cage,
 
     std::vector<u32> segOrdinal;
     bool ordBuilt = false;
-    auto sweepGrid = [&](const std::vector<FastPatchLoopRef>& loop) -> bool {
+    auto sweepGrid = [&](const std::vector<SplineCellEdgeRef>& loop) -> bool {
         if (loop.size() != 4) return false;
         if (!ordBuilt) {
             segOrdinal.assign(Ecage, 0u);
@@ -2408,7 +2453,7 @@ static bool compileTopology(const FastPatchCageInput& cage,
                     rawTwistMin = out.cellCodes.empty() || out.cellCodes[fi] == 255u
                         ? quadTwistMin(cage, rawLoop, 0u) : out.cellCodes[fi];
                 } else {
-                    std::vector<FastPatchLoopRef> qRefs;
+                    std::vector<SplineCellEdgeRef> qRefs;
                     qRefs.reserve(4);
                     for (size_t k = 0; k < 4; ++k) qRefs.push_back(gList[k].refs[0]);
                     rawTwistMin = quadTwistMin(cage, qRefs, 0u);

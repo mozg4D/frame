@@ -86,7 +86,7 @@ public:
 
     bool isStarted() const { return threadStarted_.load(std::memory_order_acquire); }
     bool isRuntimeReady() const { return shellReady_.load(std::memory_order_acquire); }
-    bool settlingControl() const { return deferScene_ && isRuntimeReady(); }
+    bool settlingControl() const { return pendingTurn_ != 0 && isRuntimeReady(); }
     bool isWindowVisible() const { return windowVisible_.load(std::memory_order_acquire); }
     bool hasInitError() const { return initFailed_.load(std::memory_order_acquire); }
     std::string lastError() const;
@@ -150,7 +150,7 @@ private:
         u32 isolated = 0;
     };
 
-    bool deferScene_ = false; // Scene thread only, ordered with incomingAi_.
+    double pendingTurn_ = 0; // A positive reply turn, or -1 through release. Scene thread only.
     const HANDLE workReady_;
     std::atomic<bool> threadStarted_{false};
     std::atomic<bool> shellReady_{false};

@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -41,16 +42,8 @@ enum class ElemMode : u8 {
     Polygon = 3,
 };
 
-enum class TangentAction : u8 {
-    Soft  = 0,
-    Hard  = 1,
-    Equal = 2,
-};
-
-struct HandleTarget {
-    u32 index = kInvalidU32;
-    u8  kind  = 0; // 0=seg.ha, 1=seg.hb, 2=free.in, 3=free.out
-};
+using TangentAction = spline_authoring::TangentMode;
+using spline_authoring::HandleTarget;
 
 struct CageTopologyView {
     u32                              vertexCount = 0;
@@ -178,7 +171,7 @@ Status planSplineOutline(const CageTopologyView& topo,
 
 struct BorderOpPlan {
     bool             enabled          = false;
-    bool             clearSourceCells = true;
+    bool             clearSourceCells = false;
     std::vector<u32> segments;
 };
 
@@ -189,6 +182,11 @@ Status planSplineBorder(const CageTopologyView& topo,
                         std::span<const u32> targetSegs,
                         BorderOpPlan& out,
                         std::string* outError = nullptr);
+
+// The plan contains only changed rows. A repeated explicit request leaves
+// cached source cells, authored version and history untouched.
+Status editSplineBorder(SplineCageData& cage, std::span<const u32> segments, bool morphLocked,
+                        std::optional<bool> enabled = {}, std::string* error = nullptr);
 
 using spline_authoring::SplineCopyExtrudeArgs;
 using spline_authoring::SplineExtrudeResult;

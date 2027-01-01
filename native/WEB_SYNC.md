@@ -10,6 +10,10 @@ Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for acceptance criteria.
 - `build-wasm.cmd speed --deploy` embeds the compressed module and digest into `index.html`. The standalone editor, Player and EXE web exporter carry this source. The raw WASM file is a local tool and test input.
 - Desktop links DX12 directly without PIX instrumentation. Check the final PE imports after SDK changes. The four shared shader parity probes are compiled for tests and excluded from the editor bundle.
 
+[Timed reads](src/editor/frame_ai_animation.cpp) sample the same animation channels on both hosts. Check synchronous rollback and display publication with `animation-morph` and the paired command cases. [Spline edits](src/editor/spline_ops_edit.cpp) consume the topology and selection once. Exercise tangent, border, partial delete and repeated Undo with `spline-tangents` and `spline-surfaces`.
+
+[Clearance](src/editor/clearance_measurement.hpp) uses typed intervals, transformed copies and borrowed geometry. WebGPU supplies reductions or the requested surfaces. The core emits the reply directly to the desktop record or the browser FrameValue tape. Run `clearance-interchange` with both GPU hosts, including exclusions, reversed sweeps and return saves. HASH texture slots with authored identities survive interchange. Omit a generated neutral material only when it has no owner.
+
 ## Navigation and surface visibility
 
 [Cursor zoom and the UV view](src/core/pure_math.cpp) consume wheel motion, drag deltas and pinch distances in both editors. The window adapters supply pane dimensions, pointer positions and device units. Compare the anchor before and after a gesture with `camera-lines-cpu`, `viewLive` and `highresTexturesUv`. Check projection representability after computing the requested scale.
@@ -27,6 +31,10 @@ Run `programs/control-gesture` on both hosts with short and long drags. Compare 
 Measure the time from a range input to the submitted scene transform and the corresponding image. Report presentation statistics separately from command replies. Verify every frame around release, including a second gesture on the same axis. Keep private documents and captures out of the repository.
 
 The desktop prepares independent spline profiles and mesh packs in parallel, then publishes in scene order. `Phase4WorklistPaging` compares changed resident slots against a complete upload after repeated buffer growth. Preserve the existing resource until the last referencing GPU fence completes.
+
+A range event can span more than one command. Hold presentation until the continuation with the matching gesture ticket settles. Submit any preceding complete pose before the next preview. A close or cancellation must drain the hold. `controlPresentation` exercises the turn boundary. Compare submitted follower matrices with the primary pose at the same frame, including the final release.
+
+The [DXR mesh stream](src/render/mesh_stream.hpp) keeps resident slots stable and refreshes changed geometry before a scene refit. Check `Stage3DxrPathTracerAndStreamline`, `Wave5Dx12AssetGcAndDeadBlasPruning` and `Wave4Dx12MultiQueueRetirementAndInPlaceMesh` for stale acceleration structures and resource retirement. Repeated unchanged meshes must retain their allocations.
 
 The shared [sampler](src/geometry/spline_sampling.cpp) supplies CAD knot positions to both hosts. Test short handles in both directions. A valid cap diagonal in authoring precision can collapse on the GPU. Verify winding and nonzero area after Float32 conversion as well as in Float64. Check patch visibility, selection and material masks after changing a shared input or reopening a scene.
 

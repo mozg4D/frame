@@ -9,7 +9,7 @@ import {loadFrameWasm, WasmBooleanOp} from '../native/wasm/frame_wasm_loader.mjs
 import {sceneCommandPlan,projectView} from './scene-command-plan.mjs';
 import {H, codecSource} from './hash-codec-fixture.mjs';
 import {printSuiteResult} from './test-policy.mjs';
-import {loadActualBrowserFrameWasmCore, freshBrowserCore, loadSplineCodec, decodeWorkerGltf, decodeWorkerFile, validatedBooleanVolume} from './wasm-browser-core.mjs';
+import {loadActualBrowserFrameWasmBridge, loadActualBrowserFrameWasmCore, measureParts, freshBrowserCore, loadSplineCodec, decodeWorkerGltf, decodeWorkerFile, validatedBooleanVolume} from './wasm-browser-core.mjs';
 import {embeddedCore} from '../tools/embedded-core.mjs';
 import {extractCommandCatalog} from './source-extract.mjs';
 
@@ -346,26 +346,28 @@ export async function wasmContractMatrix() {
       assert.equal(call(...args),0);
   });
 
-  await check('Directional projection validates its scratch row and preserves signed intervals',()=>{
-    const call=api.exports.frame_wasm_clearance_projection_v1,p=api.exports.frame_wasm_alloc(128);
-    try{
-      const row=new Float64Array(api.memory.buffer,p,16);
-      row.set([0,0,-Number.MIN_VALUE]);
-      for(const ptr of [0,p+1,api.memory.buffer.byteLength-120])assert.equal(call(ptr,3),0);
-      assert.equal(call(p,2),0);
-      assert.equal(call(p,3),16);
-      assert.deepEqual([row[0],row[4],row[8]],[0,0,-1]);
-      for(const axis of [[0,0,0],[NaN,1,0],[1,Infinity,1]]){
-        row.set(axis);const before=row.slice();
-        assert.equal(call(p,3),0);assert.deepEqual(row,before);
-      }
-      for(const [bounds,expected] of [
-        [[1,1,0,2],[-1,-1,0,-.001,1]],[[2,4,0,2],[-4,0,0,-.004,0]],[[1,4,2,6],[-2,-5,2,-.002,1]]
-      ]){
-        row.set(bounds);assert.equal(call(p,4),9);
-        assert.deepEqual(Array.from(row.subarray(0,9)),[...bounds,...expected]);
-      }
-    }finally{api.exports.frame_wasm_free(p);}
+  await check('Directional measurement validates its plan, intervals and input ranges',async()=>{
+    const {measureClearance: measure} = await loadActualBrowserFrameWasmBridge();
+    const {frame_wasm_clearance_plan_v1: begin, frame_wasm_clearance_measure_v1: solve} = api.exports;
+    for (const [ptr,n] of [[0,76],[api.memory.buffer.byteLength-72,76],[1,0xffffffff]]) {
+      assert.equal(begin(ptr,n),0);
+      assert.equal(solve(0,ptr,n),0);
+    }
+    const plan = measure.plan({mode:'projection',direction:[0,0,-Number.MIN_VALUE]});
+    assert.equal(plan.status,0);
+    try { assert.deepEqual([plan.projectionMat[0],plan.projectionMat[4],plan.projectionMat[8]],[0,0,-1]); }
+    finally { plan.close(); }
+    for (const direction of [[0,0,0],[NaN,1,0],[1,Infinity,1]])
+      assert.equal(measure.plan({mode:'projection',direction}).status,2);
+    for (const [[a,b,c,d],expected] of [
+      [[1,1,0,2],[-1,-1,0,-.001,true]],[[2,4,0,2],[-4,0,0,-.004,false]],[[1,4,2,6],[-2,-5,2,-.002,true]]
+    ]) {
+      const out = measureParts(measure,{mode:'projection',direction:[0,1,0]},
+        [{range:{min:a,max:b},vertexCount:2**32+13},{range:{min:c,max:d},vertexCount:4}]);
+      assert.deepEqual([out.intervalA,out.intervalB,out.verticesA,out.verticesB],[[a,b],[c,d],2**32+13,4]);
+      assert.deepEqual([out.gap,out.reverseGap,out.projectionOverlap,out.signedGapMeters,out.overlap],expected);
+      assert.equal(out.signedGapMm,out.gap);
+    }
   });
 
   await check('Projection copies retain translated extremes and distinct Float64 rows',()=>{
@@ -724,7 +726,15 @@ export async function wasmContractMatrix() {
     for(let at=0;at<rows.length;at+=4096)
       assert.deepEqual(Array.from(core.hashOwnerFields(rows,at)),expected.slice(at,at+4096));
     for(let display=0;display<=6;display++)for(let rescale=0;rescale<=6;rescale++)
-      assert.equal(core.hashWriteUnits(display,rescale),display!==2||rescale!==2);
+      assert.deepEqual({...core.hashWritePlan(display,rescale)},{hasUnits:display!==2||rescale!==2,omitDefault:false});
+    const placeholder={name:'Default',parameters:new Float64Array([0,0,50,0,50,0,0,0,4,0,0,0,0,50,100,0,1,1.5,0,1])};
+    assert.deepEqual({...core.hashWritePlan(0,2,placeholder)},{hasUnits:true,omitDefault:true});
+    for(const extra of [{mapped:true},{referenced:true},{animated:true},{name:'Default\0'},{name:'日本語'},
+        {parameters:placeholder.parameters.subarray(1)},{parameters:placeholder.parameters.with(19,1+Number.EPSILON)}])
+      assert.deepEqual({...core.hashWritePlan(2,2,{...placeholder,...extra})},{hasUnits:false,omitDefault:false});
+    const plan=api.exports.frame_wasm_hash_write_plan_v1;
+    for(const args of [[1,0,0,0],[0,1,0,0],[8,0xffffffff,0,0],[8,1,0xffffffff,0],[8,0,1,8]])
+      assert.equal(plan(2,2,...args),-1);
     assert.throws(()=>core.hashOwnerFields([{...rows[0],matrix:identity.subarray(1)}]),/Invalid HASH local frame/);
     const call=api.exports.frame_wasm_hash_owner_fields_v2,ptr=api.exports.frame_wasm_alloc(112);
     assert.ok(ptr);
@@ -1311,14 +1321,29 @@ export async function wasmContractMatrix() {
       assert.equal(api.exports[retired],undefined,retired+' retired');
     const {FrameValue}=await import('./hash-codec-fixture.mjs');
     const h=core.editorSession();
-    const accepted=(commands,atomic)=>{
+    const beginBatch=(commands,atomic)=>{
       const step=core.editorSessionBatch(h,0,{commands,atomic},FrameValue);
       if(step.kind===4)core.editorSessionBatch(h,3,{},FrameValue);
-      return step.kind!==0;
+      return step;
     };
+    const accepted=(commands,atomic)=>beginBatch(commands,atomic).kind!==0;
     {
       const mk=(name,args={},as)=>({name,args,...(as!==undefined?{as}:{})});
       const create=mk('scene.create',{type:'group'},'parent');
+      const projection=(commands,atomic=true)=>{
+        const step=beginBatch(commands,atomic);
+        assert.ok(step.ok&&step.kind,step.errorMessage);
+        return [step.namesOnly,step.groupPresentation,step.literalSplineSuffix,step.hasSolo];
+      };
+      const id='a'.repeat(32),spline=mk('spline.replace',{id,data:{}});
+      const move=mk('transform.apply',{ids:[id],position:[1,2,3]});
+      assert.deepEqual(projection([move,spline,spline]),[false,true,2,false]);
+      assert.deepEqual(projection([move,spline,spline],false),[false,false,0,false]);
+      assert.deepEqual(projection([move,spline,mk('spline.replace',{id:{$ref:'0.hash'},data:{}}),spline]),
+        [false,true,1,false]);
+      assert.deepEqual(projection([mk('scene.update',{id,name:'A'})]),[true,false,0,false]);
+      assert.deepEqual(projection([mk('scene.update',{id,name:'A',visible:false})]),[false,false,0,false]);
+      assert.deepEqual(projection([create,spline,spline]),[false,false,2,false]);
       // Valid compiled nested path & array index reference
       assert.equal(accepted([create,mk('scene.update',{id:{$ref:'parent.objects.0.hash'},name:'X'})],true),true);
       assert.equal(accepted([create,mk('scene.update',{id:{$ref:'0.hash'},name:'Y'})],true),true);
@@ -3460,6 +3485,7 @@ export async function wasmContractMatrix() {
       'frame_wasm_patch_remap_v1',
       'frame_wasm_mesh_edit_plan_v1',
       'frame_wasm_clearance_plan_v1',
+      'frame_wasm_clearance_measure_v1',
       'frame_wasm_stock_audit_batch_v1'
     ]) assert.equal(typeof ex[name], 'function', 'Missing U4o WASM export ' + name);
 
@@ -3504,10 +3530,21 @@ export async function wasmContractMatrix() {
       assert.equal(menu().showEqual, true);
       line.freeHandles.a.in[1] = 0;
       assert.equal(menu().showEqual, false);
-      const border = () => core.splineEditPlan(line,{op:'border',segments:['edge']});
+      const first={splineData:line},other={splineData:{...line,segments:{edge:{a:'a',b:'b'}}}};
+      const target={n:first,segments:['edge','edge']},pair=[target,{n:other,segments:['edge']}];
+      const border=(targets=[target],opts={})=>core.splineEditPlan(targets,{op:'border',...opts});
       Object.defineProperty(line.segments.edge,'ha',{get(){throw Error('unexpected tangent access');}});
       Object.defineProperty(line,'freeHandles',{get(){throw Error('unexpected free handle access');}});
       assert.equal(border().borderEnabled,false);
+      assert.equal(border().segments.length,1);
+      const mixed=border(pair);
+      assert.equal(mixed.borderEnabled,true);
+      assert.deepEqual(mixed.segments.map(r=>r.n),[other]);
+      const noChange=border([target],{hasExplicitEnable:true,enabled:true});
+      assert.equal(noChange.segments.length,0);
+      assert.equal(noChange.clearSourceCells,false);
+      assert.equal(border(pair,{morphLocked:true}).status,4);
+      assert.equal(border([{n:first,segments:['edge','missing']}]).status,2);
       line.segments.edge.boundary=false;
       assert.equal(border().borderEnabled,true);
       const tangents=core.splineEditPlan(line,{op:'tangents',action:'equal',keys:['b','h:edge:ha','b']});
@@ -3515,10 +3552,33 @@ export async function wasmContractMatrix() {
       line.segments.edge.a='missing';
       assert.equal(border().status,2);
     }
-    const delPlan = core.splineEditPlan(sq, { op: 'delete', keys: ['cell:0', 'h:s0:ha'], ownerSelected: true, elemMode: 'polygon' });
-    assert.equal(delPlan.status, 0);
-    assert.equal(delPlan.segments.length, 4);
-    assert.equal(delPlan.zeroHandles.length, 1);
+    const cellDelete=core.splineDeleteElements(sq,{keys:['cell:0','h:s0:ha'],ownerSelected:true,elemMode:'polygon'});
+    // An explicitly empty display must never pick a hidden authored cell.
+    assert.throws(()=>core.splineDeleteElements(sq,{keys:['cell:0'],cells:()=>[]}),{code:'INVALID_ARGUMENT'});
+    const visible=core.splineDeleteElements({...sq,version:2},{keys:['cell:0'],cells:()=>sq.sourceCells});
+    assert.equal(visible.removeOwner,true);
+    const collision=structuredClone(sq);
+    delete collision.sourceCells;
+    collision.segments.v0=collision.segments.s0;delete collision.segments.s0;
+    collision.segments.v0.id=collision.sequences[0].segments[0]='v0';
+    const cut=core.splineDeleteElements(collision,{segments:['v0']});
+    assert.equal(cut.vertices.length,0);
+    assert.equal(cut.segments.length,1);
+    assert.equal(Object.keys(cut.data.vertices).length,4);
+    assert.equal(cellDelete.clearSelection,true);
+    assert.equal(cellDelete.removeOwner,true);
+    assert.equal(cellDelete.segments.length,4);
+    assert.equal(Object.keys(cellDelete.data.segments).length,0);
+    assert.throws(()=>core.splineDeleteElements(sq,{vertices:['v0','missing']}),{code:'INVALID_ARGUMENT'});
+    assert.throws(()=>core.splineDeleteElements(sq,{segments:['s0'],morphLocked:true}),{code:'UNSUPPORTED'});
+    const ends=structuredClone(sq);
+    ends.segments.s0.ha=[1,2,3];
+    ends.freeHandles={v0:{in:[-1,2,3],out:[4,5,6]}};
+    const cleared=core.splineDeleteElements(ends,{keys:['h:s0:ha','free:v0:in']});
+    assert.deepEqual(cleared.data.segments.s0.ha,[0,0,0]);
+    assert.deepEqual(cleared.data.freeHandles.v0,{in:[0,0,0],out:[4,5,6]});
+    assert.deepEqual(ends.segments.s0.ha,[1,2,3]);
+    assert.equal(cleared.clearSelection,false);
 
     // 2. Reuse the same prepared handle for inner=true & inner=false on version=4 cage both clear sourceCells and set version=2
     const outlineHandle=core.splineOutlinePrepare(sq,Object.keys(sq.segments));
@@ -3565,16 +3625,18 @@ export async function wasmContractMatrix() {
     assert.equal(remapped.length, 1);
     assert.equal(remapped[0][0], 0b01111);
 
-    // 6. clearancePlan & stockAuditBatch
-    const cp = core.clearancePlan({
+    // 6. Clearance plan normalization and control bounds flow into the measured result.
+    const {measureClearance: measure} = await loadActualBrowserFrameWasmBridge();
+    const cp = measureParts(measure, {
       mode: 'swept', direction: [3, 4, 0], hasSweep: true, travelMin: 0, travelMax: 20, clearanceMargin: -2,
-      excludedPairTuples: [['b', 'a']], excludedPairRaw: ['a|b'],
-      boxesA: [{ world: [1,0,0,0, 0,1,0,0, 0,0,1,0, 1e11,0,0,1], min: [-10,0,0], max: [10,0,0] }]
-    });
-    assert.equal(cp.status, 0);
-    assert.ok(Math.abs(cp.unitDirection[0] - 0.6) < 1e-12 && cp.clearanceMargin === 0);
-    assert.deepEqual(cp.excludedPairs, ['a|b']);
-    assert.equal(cp.hasBoxA, true);
+      excludedPairTuples: [['b', 'a']], excludedPairRaw: ['a|b']
+    }, [{boxes:[{world:[1,0,0,0, 0,1,0,0, 0,0,1,0, 1e11,0,0,1], min:[-10,0,0], max:[10,0,0]}]},
+        {range:{min:0,max:1}}]);
+    assert.ok(Math.abs(cp.direction[0] - 0.6) < 1e-12 && cp.sweep.clearanceMargin === 0);
+    assert.equal(cp.from.conservative, true);
+    assert.equal(cp.to.conservative, false);
+    assert.ok(Math.abs(cp.from.min - (1e11 - 10)*.6) < 1e-4);
+    assert.ok(Math.abs(cp.from.max - (1e11 + 10)*.6) < 1e-4);
     const badBatch = core.stockAuditBatch([], { cutterAllowanceMm: -1 });
     assert.equal(badBatch.ok, false);
     const okBatch = core.stockAuditBatch([{
@@ -3584,7 +3646,7 @@ export async function wasmContractMatrix() {
     assert.equal(okBatch.ok, true);
     assert.equal(okBatch.summary.sheetCount, 1);
 
-    // 7. Malformed/null/truncated guards on all 6 U4o exports (including truncated SEP2 topology and tangent handles)
+    // 7. Malformed/null/truncated guards on all 7 U4o exports (including truncated SEP2 topology and tangent handles)
     assert.equal(ex.frame_wasm_spline_edit_plan_v1(0, 0), 0);
     const pOob = ex.frame_wasm_alloc(38);
     try {
@@ -3607,6 +3669,7 @@ export async function wasmContractMatrix() {
     assert.equal(ex.frame_wasm_patch_remap_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_mesh_edit_plan_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_clearance_plan_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_clearance_measure_v1(0, 0, 0), 0);
     assert.equal(ex.frame_wasm_stock_audit_batch_v1(0, 0), 0);
     return { outlinedSegs: Object.keys(outlined.data.segments).length, extrudeRails: ext.railCount, remapLen: remap.length };
   });
@@ -3723,13 +3786,15 @@ export async function wasmContractMatrix() {
       { parent: 2, targetSlot: 0, flags: 2, localMm: I16, pivotMm: I16 },
       { parent: 0xffffffff, targetSlot: 0xffffffff, flags: 0, localMm: I16, pivotMm: I16 }
     ];
-    const aimKeys = [{ frame: 0, value: 0, mode: 'hard', auto: false }, { frame: 60, value: 200, mode: 'hard', auto: false }];
-    const lockRes = core.animTimedGraph({ mode: 'cameraLock', cameraSlot: 0, nodes: gNodes, tracks: [{ nodeSlot: 2, psrAxis: 0, kind: 0, keys: aimKeys }] });
+    const aim = {nodeSlot:2,psrAxis:0,frames:[0,60],track:{keys:new Map([
+      [0,{v:[0,0,0],interp:'hard'}],[60,{v:[200,0,0],interp:'hard'}]
+    ])}};
+    const lockRes = core.animTimedGraph({ mode: 'cameraLock', cameraSlot: 0, nodes: gNodes, tracks: [aim] });
     assert.equal(lockRes.status, 0);
     assert.equal(lockRes.cameraOwned, true);
     const busyRes = core.animTimedGraph({ mode: 'sampleTransforms', morphEditActive: true, nodes: gNodes, requestedSlots: [0], tracks: [] });
     assert.equal(busyRes.status, 3); // Busy
-    const sampRes = core.animTimedGraph({ mode: 'sampleTransforms', timeSecOrFrame: 0.5, fps: 60, nodes: gNodes, requestedSlots: [0], tracks: [{ nodeSlot: 2, psrAxis: 0, kind: 0, keys: aimKeys }] });
+    const sampRes = core.animTimedGraph({ mode: 'sampleTransforms', timeSecOrFrame: 0.5, fps: 60, nodes: gNodes, requestedSlots: [0], tracks: [aim] });
     assert.equal(sampRes.status, 0);
     assert.ok(Math.abs(sampRes.evaluatedFrame - 30) < 1e-12 && sampRes.worlds[0][0] > 0.5 && sampRes.worlds[0][2] < -0.5);
 
@@ -4432,7 +4497,7 @@ export async function wasmContractMatrix() {
       assert.equal(reply.data.frame,frame);
       assert.deepEqual(reply.data.objects.map(row=>row.id),ids);
       const fullGraph = core.animTimedGraph({mode:'sampleTransforms',timeSecOrFrame:frame/60,endFrame:4095,
-        requestedSlots:[0],nodes:[{}],tracks:[{nodeSlot:0,psrAxis:0,keys:full}]});
+        requestedSlots:[0],nodes:[{}],tracks:[{nodeSlot:0,psrAxis:0,track,frames}]});
       assert.equal(fullGraph.status,0);
       const x = fullGraph.worlds[0][12];
       assert.deepEqual(reply.data.objects.map(row=>row.world.slice(12,15)),[[x+7,2,3],[x,0,0]]);
@@ -4442,6 +4507,97 @@ export async function wasmContractMatrix() {
     assert.equal(query(0,{damage:b=>b.subarray(0,b.length-1)}).code,'INVALID_ARGUMENT');
     assert.equal(query(0,{damage:b=>{b[16]=2;return b;}}).code,'INVALID_ARGUMENT');
     assert.ok(query(0).ok);
+
+    const keys=Array.from({length:17},(_,i)=>({frame:i*5,value:i*10,mode:'hard'}));
+    const owner={keys:new Map(keys.map(k=>[k.frame,{v:[k.value,2,3],interp:k.mode}]))};
+    const times=keys.map(k=>k.frame);
+    const trajectory=(args,{empty=false,morph=false,damage=false}={})=>{
+      const step=core.editorSessionExec(h,0,{name:'animation.trajectory',args:{id:child,...args}},values);
+      assert.equal(step.status,1,step.message);
+      const [read]=step.requests;
+      assert.equal(read.params,null);
+      assert.equal(read.blob.length,34);
+      assert.equal(H.hex(read.blob.subarray(0,16)),child);
+      assert.equal(H.hex(read.blob.subarray(17,33)),parent);
+      const tracks=[{nodeSlot:1,psrAxis:0,track:owner,frames:times}];
+      if(!empty)tracks.push({nodeSlot:0,psrAxis:0,track:owner,frames:times});
+      const blob=core.timedChannelBytes(read.params,120,morph,tracks,[]);
+      assert.equal(blob.length,16+tracks.length*(16+keys.length*64));
+      return core.editorSessionExec(h,1,{execId:step.execId,replies:[{
+        kind:read.kind,slot:read.slot,ok:true,blob:damage?blob.subarray(0,blob.length-1):blob
+      }]},values);
+    };
+    const path=trajectory({frame:27});
+    assert.ok(path.ok,path.message);
+    assert.deepEqual(Object.keys(path.data),['id','keys','sample']);
+    assert.equal(path.data.id,child);
+    assert.deepEqual(path.data.keys.map(k=>k.frame),times);
+    assert.deepEqual(path.data.keys[16].world,[320,2,3]);
+    assert.deepEqual(path.data.sample,{frame:27,position:[54,2,3],world:[108,2,3]});
+    assert.deepEqual(trajectory({}).data,{id:child,keys:path.data.keys});
+    assert.deepEqual(trajectory({frame:27},{empty:true}).data,{id:child,keys:[]});
+    assert.deepEqual(trajectory({frame:27},{morph:true}).data,{id:child,keys:[]});
+    assert.equal(trajectory({frame:27},{damage:true}).code,'INVALID_ARGUMENT');
+    for(const sampleCount of [0,1,513]){
+      const result=core.animTimedGraph({mode:'trajectory',sampleCount,nodes:[{}],requestedSlots:[0],
+        tracks:[{nodeSlot:0,psrAxis:0,track:owner,frames:times}]});
+      assert.equal(result.samples.length,sampleCount?sampleCount+1:0);
+      assert.equal(result.keys.length,keys.length);
+    }
+    const x={nodeSlot:0,psrAxis:0,track:owner,frames:times};
+    const context={nodes:[{parent:1},{}],requestedSlots:[0],tracks:[x,{...x,nodeSlot:1}]};
+    const pose=core.animTimedGraph({...context,mode:'author',timeSecOrFrame:27});
+    assert.equal(pose.status,0);
+    assert.equal(pose.localMm[12],54);
+    assert.equal(pose.parentWorldMm[12],54);
+    const controls=core.animTimedGraph({...context,mode:'motion',sampleCount:0});
+    assert.equal(controls.status,0);
+    assert.deepEqual(controls.samples,[]);
+    assert.deepEqual(controls.ticks,[]);
+    assert.equal(controls.keys[16].parent[12],160);
+    assert.deepEqual(controls.keys[16].world,[320,0,0]);
+    const peak=5e9+1,dates=[0,peak-1,peak,peak+1,1e10];
+    const pulse={keys:new Map(dates.map(f=>[f,{v:[f===peak?0.5:0,0,0],interp:'hard'}]))};
+    const motion=core.animTimedGraph({mode:'motion',sampleCount:16,nodes:[{}],requestedSlots:[0],
+      tracks:[{nodeSlot:0,psrAxis:0,track:pulse,frames:dates}],endFrame:dates.at(-1),
+      viewport:[2,0,0,0,0,0,0,0,0,1,0,0,0,1,100,100]});
+    assert.equal(motion.status,0);
+    assert.deepEqual(motion.keys.map(k=>k.frame),dates);
+    assert.equal(motion.samples.length,65);
+    assert.deepEqual(motion.ticks,[[50,50,0],[75,50,peak]]);
+
+    const linear=(nodeSlot,psrAxis,span,value)=>({nodeSlot,psrAxis,frames:[0,span],
+      track:{keys:new Map([0,span].map(t=>[t,{v:[value(t),value(t),value(t)],interp:'hard'}]))}});
+    const viewport=[2,0,0,0,0,0,0,0,0,1,0,0,0,1,100,100];
+    const parentPulse=core.animTimedGraph({mode:'motion',sampleCount:16,nodes:[{parent:1},{}],requestedSlots:[0],
+      tracks:[linear(0,0,dates.at(-1),()=>0),{nodeSlot:1,psrAxis:0,track:pulse,frames:dates}],
+      endFrame:dates.at(-1),viewport});
+    assert.equal(parentPulse.keys.length,2,'Parent samples never become child keys');
+    assert.deepEqual(parentPulse.ticks,motion.ticks);
+    assert.ok(parentPulse.samples.some(p=>p[0]===.5),'Preserve a one-frame parent pulse on a long child span');
+    const turns=core.animTimedGraph({mode:'motion',sampleCount:16,nodes:[{parent:1},{}],requestedSlots:[0],
+      tracks:[linear(0,0,1024,()=>.6),linear(1,5,1024,f=>f*360/16)],endFrame:1024,viewport});
+    assert.deepEqual(turns.ticks.map(t=>t[2]),Array.from({length:16},(_,i)=>i),
+      'Coincident endpoints and midpoints cannot hide 64 parent revolutions');
+    const skew=Float64Array.of(1,0,0,0, .5,1,0,0, 0,0,1,0, 10,20,30,1);
+    const handleTrack={nodeSlot:0,psrAxis:1,frames:[0,60],track:{keys:new Map([
+      [0,{v:[0,10,0],interp:'soft',tout:[null,20],hout:[null,8]}],
+      [60,{v:[0,20,0],interp:'hard'}]
+    ])}};
+    const controls2=core.animTimedGraph({mode:'motion',sampleCount:0,nodes:[{parent:1},{localMm:skew}],
+      tracks:[handleTrack],requestedSlots:[0]});
+    assert.deepEqual(controls2.keys[0].world,[15,30,30]);
+    assert.deepEqual(controls2.keys[0].outWorld,[19,38,30]);
+    const allControls=core.animTimedGraph({mode:'motion',sampleCount:0,nodes:[{}],requestedSlots:[0],
+      tracks:[{nodeSlot:0,psrAxis:0,track,frames}]});
+    for(const controlFrame of [0,1,879,4094,4095]){
+      const selected=core.animTimedGraph({mode:'motion',sampleCount:0,nodes:[{}],requestedSlots:[0],
+        controlFrame,tracks:[{nodeSlot:0,psrAxis:0,track,frames}]});
+      assert.deepEqual(selected.keys,[allControls.keys[controlFrame]],'Auto handles must preserve both neighboring intervals');
+    }
+    const future=core.animTimedGraph({mode:'author',nodes:[{}],requestedSlots:[0],timeSecOrFrame:500,
+      tracks:[linear(0,0,60,()=>1.1e308)]});
+    assert.equal(future.localMm[12],1.1e308,'An authoring pose can extend the timeline and preserve finite Float64');
   });
 
   await check('Suspended commands keep their own pending host requests, tickets and dirty slots', async () => {

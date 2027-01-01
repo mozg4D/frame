@@ -299,11 +299,11 @@ def public_rows(scan, sources, registry):
     add('stock.audit', 'portable stock audit',
         locate(sources, 'editor/ungroup.cpp', 'u32 projectStock(', 'projectBrowser(nodes, sheets)') +
         locate(sources, 'geometry/stock_audit.cpp', 'StockSheetReport auditStockSheet(', 'shapeToShapeDistance(',
-               'StockAuditBatchReport auditStockBatch(') +
+               'void StockYield::finish()', 'StockAuditBatchReport auditStockBatch(', 'auto rep = auditStockSheet(sheet,') +
         locate(sources, 'editor/frame_ai_views.cpp', 'projectStock(tree, stock, sheets, roots, discover)',
                'stock_audit::auditStockBatch(sheetInputs,') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_stock_layout_v1(', 'editor::projectStock(') +
-        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_stock_audit(', 'stock_audit::auditStockSheet(inp)',
+        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'writeStockSheetBody(w, rep)',
                'frame_wasm_stock_audit_batch_v1(', 'stock_audit::auditStockBatch(') +
         locate(sources, WEB, 'FrameWasmCore.stockLayout(nodes,roots,frameLookupNode)', 'ex.frame_wasm_stock_layout_v1(',
                'FrameWasmCore.stockAuditBatch(sheetInputs,', 'ex.frame_wasm_stock_audit_batch_v1('),
@@ -313,28 +313,26 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'const roots=a.sheets===undefined?', 'const batch = FrameWasmCore.stockAuditBatch(sheetInputs,'),
         'Hosts bind document IDs and supply control nets in world mm.', 'U4')
     add('measure.gap', 'portable mesh clearance',
+        locate(sources, 'geometry/clearance_kernel.hpp', 'const char* setMode(std::string_view name)') +
         locate(sources, 'geometry/clearance_kernel.cpp', 'bool groupParts(', 'bool normalizeDirection(',
                'Mat4d projectionFrame(', 'bool selectProjectionCopies(', 'void ProjectionInterval::project(', 'ProjectedGap measureProjection(',
                'ClearanceMesh buildClearanceMesh(', 'ClosestPointsResult computeClosestPoints(',
                'SweptClearanceResult computeSweptClearance(', 'QueryPlanStatus planClearanceQuery(', 'void projectControlBox(') +
-        locate(sources, 'editor/frame_ai_views.cpp', 'clearance::groupParts(rows)', 'clearance::planClearanceQuery(',
+        locate(sources, 'editor/frame_ai_views.cpp', 'clearance::groupParts(rows)', 'qOpt.setMode(*mode)', 'clearance::planClearanceQuery(',
                'PartRow::ReducedLod', 'clearance::projectControlBox(', 'clearance::selectProjectionCopies(copies)',
-               'out.project(placed.vertices, axisDir)', 'clearance::measureProjection(',
-               'clearance::buildClearanceMesh(', 'clearance::computeClosestPoints(', 'clearance::computeSweptClearance(') +
+               'out.appendSurface(guid(owner)', 'measureGap(qPlan, a, b,') +
+        locate(sources, 'editor/clearance_measurement.hpp', 'void appendSurface(', 'clearance::buildClearanceMesh(',
+               'project(placed.vertices, *projectAlong)', 'auto measureGap(', 'clearance::measureProjection(',
+               'clearance::computeClosestPoints(', 'clearance::computeSweptClearance(', '"distanceMeters", closest.distance * 0.001') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_clearance_parts_v1(', 'clearance::groupParts(',
-               'frame_wasm_clearance_plan_v1(', 'planClearanceQuery(in, plan, &err)') +
-        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_clearance_projection_v1(',
-               'frame::clearance::normalizeDirection(', 'frame::clearance::projectionFrame(',
-               'frame_wasm_clearance_copies_v1(', 'frame::clearance::selectProjectionCopies(',
-               'from.project(mesh.vertices, unit)', 'frame::clearance::measureProjection(',
-               'frame_wasm_clearance_closest(', 'frame_wasm_clearance_swept(', 'frame::clearance::buildClearanceMesh(',
-               'frame::clearance::computeClosestPoints(', 'frame::clearance::computeSweptClearance(') +
+               'frame_wasm_clearance_plan_v1(', 'in.setMode(mode)', 'planClearanceQuery(in, *plan, &err)', '*clearancePlanSlot(handle) = std::move(plan)') +
+        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_clearance_copies_v1(',
+               'frame::clearance::selectProjectionCopies(', 'clearance::projectControlBox(', 'out.appendSurface(',
+               'frame_wasm_clearance_measure_v1(', 'frame::editor::measureGap(*plan, a, b,', 'frame::hash::FrameRecordTape(fields)') +
         locate(sources, WEB, 'measureClearance.parts(poseObjects()', 'ex.frame_wasm_clearance_parts_v1(',
-               'FrameWasmCore.clearancePlan({', 'ex.frame_wasm_clearance_plan_v1,',
-               'measureClearance.project(intervals)', 'ex.frame_wasm_clearance_projection_v1(',
+               'measureClearance.plan({', 'ex.frame_wasm_clearance_plan_v1(',
                'measureClearance.copies(list,', 'ex.frame_wasm_clearance_copies_v1(',
-               '[c, sw, projection] = measureClearance(', 'ex.frame_wasm_clearance_closest(',
-               'ex.frame_wasm_clearance_swept('),
+               'measureClearance(plan, parts, projectReadback)', 'ex.frame_wasm_clearance_measure_v1('),
         'Validate query modes and allowances, group part roots with full-LOD flags, retain extreme occurrences, project signed intervals and control boxes, and evaluate nearest and swept contact.', 'U4', 'shared')
     add('measure.gap', 'host surface collection',
         locate(sources, 'editor/frame_ai_views.cpp', 'scene.visitSubtree(rootId,', 'scene.ensureFullPatchMeshes(',
@@ -956,12 +954,19 @@ def public_rows(scan, sources, registry):
     for op, native_call, web_call, residual in (
             ('animation.seek', 'scene.animation().evaluateIntoScene(scene, clock.currentFrame);',
              'function frameEvaluateAnimation(', 'host timeline mutation and evaluation order'),
-            ('animation.trajectory', 'scene.sampleTimedTrajectory(',
-             'function motionInfo(', 'host motion path assembly and key selection')):
+            ('animation.trajectory', 'evaluateTimedRead(scene, host, {&id, 1}, req, traj)',
+             'function motionInfo(', 'host key selection and drawing')):
         add(op, residual,
             locate(sources, 'editor/frame_ai_animation.cpp', handlers[op], native_call) +
             locate(sources, WEB, f'"{op}":[', web_call),
             'Check live and sampled transforms, selection of key frames and host result schemas.', 'U6')
+    add('animation.trajectory', 'portable timed command binding and projected motion path',
+        locate(sources, 'editor/frame_ai_animation.cpp', 'Operation::AnimationTrajectory', 'evaluateTimedRead(',
+               'graph.evaluate(req, out, &error)') +
+        locate(sources, 'editor/animation_edit.cpp', 'Status evaluateTimedGraph(') +
+        locate(sources, WEB, "'animation.trajectory': readTimedChannels", 'function motionPath(',
+               'function authorPose(', 'function packTimedTracks('),
+        'Bind the same hierarchy and tracks in both commands and use the portable motion graph for picking and drawing.', 'U6', 'shared')
     add('animation.sampleTransforms', 'portable timed command binding and reply',
         locate(sources, 'editor/frame_ai_animation.cpp', handlers['animation.sampleTransforms'],
                'scene.bindTimedGraph(ids, graph, !host)', 'graph.evaluate(req, out, &error)',
@@ -1085,22 +1090,29 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'async function visibleSplinePoints(', 'FrameSpline.lineCut(n, result)') +
         locate(sources, pane, 'auto occlude =', 'void commitSplineCut('),
         'WebGPU reads depth. Windows tests evaluated geometry. Keep selection and history host-specific.', 'U4')
+    add('Spline surfaces', 'portable control binding for generated CAD plans',
+        locate(sources, 'geometry/fast_patch_topology.cpp', 'void FastPatchCageInput::readControls(',
+               'void FastPatchCageInput::addCell(') +
+        locate(sources, 'geometry/rmf_ribbon_plan.cpp', 'input.readControls(', 'input.addCell(') +
+        locate(sources, wire, 'cage.readControls(out.cage,', 'cage.addCell(', 'compilePatchPlan(') +
+        locate(sources, WEB, 'function readCompiledPatch(', 'prepared:build.plan'),
+        'Pass the ordered generated cage to the same patch compiler on desktop and in a WASM worker.', 'U4', 'shared')
     add('spline.tangents', 'portable tangent edits',
         locate(sources, spline, 'bool editTangents(', 'bool TangentStar::add(', 'bool TangentStar::finish(') +
         locate(sources, 'editor/spline_ops_edit.cpp', 'Status planSplineTangents(', 'TangentMenuState classifyTangentMenu(') +
         locate(sources, edit, 'return spline_authoring::editTangents(cage, vertices, mode, 0.001)') +
         locate(sources, 'editor/frame_ai_editing.cpp', 'spline_ops::planSplineTangents(',
-               'spline_edit::setVertexHandles(next.cage, tplan.vertices, mode)') +
+               'spline_edit::setVertexHandles(next.cage, tplan.vertices, tplan.action)') +
         locate(sources, APP, 'spline_edit::setVertexHandles(next.cage, verts, mode)') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_spline_edit_plan_v1(', 'planSplineTangents(',
                'classifyTangentMenu(') +
-        locate(sources, wire, 'frame_wasm_spline_tangent_ends(', 'frame::spline_authoring::editTangentsById(') +
+        locate(sources, wire, 'frame_wasm_spline_tangent_ends(', 'frame::spline_authoring::editTangents(') +
         locate(sources, WEB, 'FrameSpline.command(a.action, tplan.vertices, n)', 'function editSplineTangents(',
-               'ex.frame_wasm_spline_tangent_ends(', 'ex.frame_wasm_spline_set_soft(', 'ex.frame_wasm_spline_edit_plan_v1,'),
+               'ex.frame_wasm_spline_tangent_ends(', 'ex.frame_wasm_spline_set_soft,', 'ex.frame_wasm_spline_edit_plan_v1,'),
         'Validate soft|hard|equal actions, classify tangent menu stars and apply edits in cage units without clobbering selection.', 'U4', 'shared')
     add('spline.tangents', 'host tangent selection and publication',
         locate(sources, WEB, 'function tangentVertices()', 'function menuItems(vertices = tangentVertices())') +
-        locate(sources, 'editor/frame_ai_editing.cpp', 'using Mode = spline_edit::TangentMode;'),
+        locate(sources, 'editor/frame_ai_editing.cpp', 'splineRows(args, "vertices", sd->cage.vertices, \'v\', verts, &vertIdsOut)'),
         'Reconcile selection resolution, live preview and inverse payload installation.', 'U4')
     add('geometry.bevel', 'portable spline bevel planning',
         locate(sources, 'editor/spline_ops_edit.cpp', 'Status planSplineBevel(') +
@@ -1117,16 +1129,17 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'globalThis.frameWasm.splineEditPlan(data,', 'ex.frame_wasm_spline_edit_plan_v1,'),
         'Validate outline distance, Morph lock and segment selection, and connect inner quad rings in one C++23 kernel.', 'U4', 'shared')
     add('spline.border', 'portable spline border planning',
-        locate(sources, 'editor/spline_ops_edit.cpp', 'Status planSplineBorder(') +
-        locate(sources, 'editor/frame_ai_editing.cpp', 'spline_ops::planSplineBorder(') +
+        locate(sources, 'editor/spline_ops_edit.cpp', 'Status planSplineBorder(', 'Status editSplineBorder(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'spline_ops::editSplineBorder(') +
+        locate(sources, APP, 'editor::spline_ops::editSplineBorder(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_spline_edit_plan_v1(', 'planSplineBorder(') +
         locate(sources, WEB, 'ex.frame_wasm_spline_edit_plan_v1,'),
         'Validate Morph lock, segment membership and source-cell invalidation for border constraints.', 'U4', 'shared')
     add('spline.delete', 'portable spline delete planning',
         locate(sources, 'editor/spline_ops_edit.cpp', 'Status planSplineDelete(') +
         locate(sources, 'editor/frame_ai_editing.cpp', 'spline_ops::planSplineDelete(') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_spline_edit_plan_v1(', 'planSplineDelete(') +
-        locate(sources, WEB, 'wasm.splineEditPlan(base,{', 'ex.frame_wasm_spline_edit_plan_v1,'),
+        locate(sources, wire, 'frame_wasm_spline_delete_elements(', 'planSplineDelete(') +
+        locate(sources, WEB, 'K().deleteSplineElements(data,{', 'ex.frame_wasm_spline_delete_elements,'),
         'Validate Morph lock, resolve vertex/segment/cell/handle deletions and detect empty-owner removal with Target freeze.', 'U4', 'shared')
     add('spline.lineCut', 'portable spline line-cut planning',
         locate(sources, 'editor/spline_ops_edit.cpp', 'Status planSplineLineCut(') +
@@ -1214,8 +1227,8 @@ def public_rows(scan, sources, registry):
                '!readBoundaries(br, cage.version,', 'return readBoundaries(br, version,') +
         locate(sources, 'editor/frame_ai_editing.cpp', 'if (!validSplineBoundaries(next.cage))') +
         locate(sources, wire, 'frame::readSplineCells(', 'frame::resolveSplineCells(',
-               'frame_wasm_spline_boundaries(', 'Malformed SDL1 cells', 'Malformed SSQ1 cells') +
-        locate(sources, WEB, 'ex.frame_wasm_spline_delete_elements(', 'ex.frame_wasm_spline_set_sequence(',
+               'frame_wasm_spline_boundaries(', 'Malformed SDL2 cells', 'Malformed SSQ1 cells') +
+        locate(sources, WEB, 'ex.frame_wasm_spline_delete_elements,', 'ex.frame_wasm_spline_set_sequence(',
                'globalThis.frameWasm.splineBoundaries(vertices.length,', 'globalThis.frameWasm.splineBoundaries(vids.length,',
                'ex.frame_wasm_spline_boundaries('),
         'Resolve vertex rims and check oriented outer boundaries and holes on SPL1 import and export, '
@@ -1396,8 +1409,8 @@ def public_rows(scan, sources, registry):
     add('scene.export', 'HASH display and rescale units',
         locate(sources, 'io/hash_codec.hpp', 'constexpr bool writeUnits(') +
         locate(sources, 'io/hash_codec.cpp', 'writeDocumentHeader(writeUnits(units[0], units[1])') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_write_units_v1(', 'hash::writeUnits(') +
-        locate(sources, WEB, 'ex.frame_wasm_hash_write_units_v1(', 'FrameWasmCore.hashWriteUnits(displayUnitIndex, rescaleUnitIndex)'),
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_write_plan_v1(', 'hash::writeUnits(') +
+        locate(sources, WEB, 'ex.frame_wasm_hash_write_plan_v1(', 'FrameWasmCore.hashWritePlan(displayUnitIndex,rescaleUnitIndex,generated)'),
         'Omit units only if both labels are the document default.',
         'U2.3', 'shared')
     add('scene.export', 'HASH metadata encoding',
@@ -1406,6 +1419,14 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'ex.frame_wasm_hash_records_v1(', 'FrameWasmCore.hashRecords(rows,bytes)', 'of packNativeRecords(records)', 'of packNativeRecords(clip.records.values())'),
         'Share typed framing and compression. The browser passes bounded metadata windows. The desktop consumes each payload before preparing the next one.',
         'U2.3', 'shared')
+    add('scene.export', 'HASH generated material admission',
+        locate(sources, 'scene/material.hpp', 'static bool omitGeneratedDefault(') +
+        locate(sources, 'scene/scene_store.cpp', 'first.omitGeneratedDefault(') +
+        locate(sources, 'io/hash_codec.cpp', 'hasUnusedGeneratedDefault(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'MaterialRecord::omitGeneratedDefault(') +
+        locate(sources, WEB, 'FrameWasmCore.hashWritePlan(displayUnitIndex,rescaleUnitIndex,generated)', 'omittedIds.set(FrameHash.K.materials,'),
+        'Keep authored first rows and all referenced, mapped or animated materials. Omit only a neutral generated placeholder.',
+        'U3', 'shared')
     add('edit.history', 'portable keyboard admission',
         locate(sources, WEB, 'function requestHistory(', 'enqueueHistory=enter=>enqueueCommand(', 'FrameWasmCore.openCommand(operation,') +
         locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_command_open_v1(', 'frame_wasm_command_step_v1(') +
@@ -1677,7 +1698,7 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'function orientWorldFrame(', 'globalThis.frameWasm.orientTargetWorldFrame(', 'ex.frame_wasm_target_orient('))
     add('animation.sampleTransforms', 'Evaluated camera horizon', orientation +
         locate(sources, 'scene/animation.cpp', 'SceneStore::bindTimedGraph(', 'editor::anim_edit::evaluateTimedGraph(') +
-        locate(sources, WEB, 'FrameWasmCore.animTimedGraph(', 'sampledLocal(id,frame)'),
+        locate(sources, WEB, 'FrameWasmCore.animTimedGraph(', 'function authorPose('),
         'Apply active Target orientation and camera leveling to timed transforms without seeking the timeline.',
         'U6', 'shared')
     add('scene.inspect', 'Evaluated camera horizon', orientation,

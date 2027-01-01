@@ -195,13 +195,14 @@ void DxrPathTracer::freeViewport(u32 viewportId, gpu::GpuTexture* takeAccumulati
 bool DxrPathTracer::syncMeshes(std::span<const MeshletizedMesh> meshes,
                                const VisBufRenderer& visBuf,
                                std::span<const bool> allowUpdateFlags,
-                               std::span<const u8> activeMeshMask) {
+                               std::span<const u8> activeMeshMask,
+                               std::span<const u32> deformed) {
     if (!ctx_ || !accel_.isSupported()) return false;
-    const bool ok = accel_.buildBlasFromMeshes(meshes, visBuf.verticesBuf(), visBuf.meshVertexBases(), allowUpdateFlags, activeMeshMask);
+    if (!accel_.buildBlasFromMeshes(meshes, visBuf, allowUpdateFlags, activeMeshMask, deformed)) return false;
     lastTlasMeshRev_ = visBuf.meshUploadRevision();
     tlasBuiltOnce_   = false;
     resetAccumulation();
-    return ok;
+    return true;
 }
 
 u32 DxrPathTracer::pruneDeadMeshes(std::span<const u8> activeMeshMask) {
@@ -212,16 +213,6 @@ u32 DxrPathTracer::pruneDeadMeshes(std::span<const u8> activeMeshMask) {
         resetAccumulation();
     }
     return pruned;
-}
-
-bool DxrPathTracer::refitMeshBlas(u32 meshIdx, D3D12_GPU_VIRTUAL_ADDRESS vertexVa, u32 vertexCount) {
-    if (!ctx_ || !accel_.isSupported()) return false;
-    const bool ok = accel_.refitBlasOnComputeQueue(meshIdx, vertexVa, vertexCount);
-    if (ok) {
-        tlasBuiltOnce_ = false; // Force TLAS rebuild/refit next render
-        resetAccumulation();
-    }
-    return ok;
 }
 
 void DxrPathTracer::resetAccumulation() {

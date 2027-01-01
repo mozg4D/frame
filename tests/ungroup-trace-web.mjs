@@ -62,7 +62,7 @@ export function instrumentShell(html, wasm) {
     "if(replace.size)window.testTrace.event(frameUITransaction > 0 ? 'apply' : 'unowned',replace.size,selection.length);");
   after('const commitRes=frameSessionHistory(3,{kind:1,approxBytes:entryBytes,uiBytes:entryBytes,flags:2,label:\'UI\'});',
     "window.testTrace.event(window.frameAtomicPending() ? 'stage' : 'commit');");
-  after('if (atomic) frameBatchContext = { namesOnly };',
+  after('if (atomic) frameBatchContext = batch;',
     "window.testTrace.event('begin');");
   after('frameTrimHistory();\n              frameRefreshProperties();',
     "window.testTrace.event('commit');");

@@ -6,6 +6,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -47,21 +48,34 @@ struct ClearanceQueryOptions {
     std::vector<std::string>                         excludedIds;
     std::vector<std::pair<std::string, std::string>> excludedPairTuples;
     std::vector<std::string>                         excludedPairRaw;
+
+    const char* setMode(std::string_view name) {
+        if (name.empty())              mode = QueryMode::Unset;
+        else if (name == "all")        mode = QueryMode::All;
+        else if (name == "projection") mode = QueryMode::Projection;
+        else if (name == "closest")    mode = QueryMode::Closest;
+        else if (name == "swept")      mode = QueryMode::Swept;
+        else return "mode must be all, projection, closest or swept";
+        return nullptr;
+    }
 };
 
-struct ClearanceQueryPlan {
-    QueryMode                resolvedMode    = QueryMode::Closest;
-    bool                     hasDirection    = false;
-    bool                     wantSweep       = false;
-    bool                     needSurfaces    = true;
-    Vec3d                    unitDirection{1.0, 0.0, 0.0};
-    Mat4d                    projectionMat   = Mat4d::identity();
-    f64                      travelMin       = 0.0;
-    f64                      travelMax       = 0.0;
-    f64                      clearanceMargin = 0.0;
-    f64                      tolerance       = 1e-4;
-    std::vector<std::string> excludedIds;
-    std::vector<std::string> excludedPairs; // Canonical sorted "lo|hi" strings
+struct SweptClearanceOptions {
+    Vec3d                           direction{1.0, 0.0, 0.0}; // Unit travel direction (normalized internally)
+    f64                             travelMin       = 0.0;    // Start of travel interval (mm)
+    f64                             travelMax       = 0.0;    // End of travel interval (mm)
+    f64                             clearanceMargin = 0.0;    // Contact threshold distance (mm, >= 0)
+    f64                             tolerance       = 1e-4;   // Convergence tolerance (mm)
+    std::unordered_set<std::string> excludedIds;              // Object IDs to skip on either side
+    std::unordered_set<std::string> excludedPairs;            // "idA|idB" pairs to skip (order-independent)
+};
+
+struct ClearanceQueryPlan : SweptClearanceOptions {
+    QueryMode resolvedMode  = QueryMode::Closest;
+    bool hasDirection       = false;
+    bool wantSweep          = false;
+    bool needSurfaces       = true;
+    Mat4d projectionMat     = Mat4d::identity();
 };
 
 QueryPlanStatus planClearanceQuery(const ClearanceQueryOptions& in,
@@ -95,9 +109,7 @@ public:
 
 struct ClearanceMesh {
     std::string        id;
-    std::string        occurrenceId;
     std::vector<Vec3d> vertices; // World-space coordinates in millimetres
-    std::vector<u32>   indices;  // 3 * triCount
     std::span<const u8> packedIndices{}; // Borrowed for a single query. May be byte aligned.
     u32 index(size_t i) const;
 };
@@ -105,13 +117,12 @@ struct ClearanceMesh {
 // Builds a world-mm ClearanceMesh from packed float32 xyz positions, u32 triangle indices,
 // and a column-major Float64 world transform (plus optional coordScale, e.g. 1000.0 for m->mm).
 ClearanceMesh buildClearanceMesh(std::string id,
-                                 std::string occurrenceId,
                                  const void* positions,
                                  u32 vertexCount,
                                  const void* indices,
                                  u32 indexCount,
                                  const Mat4d& worldMatrix,
-                                 f64 coordScale = 1.0, bool borrowIndices = false);
+                                 f64 coordScale);
 
 struct ClosestPointsResult {
     bool        valid        = false;
@@ -119,12 +130,8 @@ struct ClosestPointsResult {
     f64         distance     = 0.0; // Millimetres
     Vec3d       pointA{};
     Vec3d       pointB{};
-    std::string idA;
-    std::string idB;
-    std::string occurrenceA;
-    std::string occurrenceB;
-    u32         triA = 0;
-    u32         triB = 0;
+    size_t      occurrenceA = 0; // Original input ordinals, before exclusions or BVH reordering.
+    size_t      occurrenceB = 0;
 };
 
 bool normalizeDirection(Vec3d& direction);
@@ -154,16 +161,6 @@ struct ProjectedGap {
 };
 ProjectedGap measureProjection(ProjectionInterval from, ProjectionInterval to);
 
-struct SweptClearanceOptions {
-    Vec3d                           direction{1.0, 0.0, 0.0}; // Unit travel direction (normalized internally)
-    f64                             travelMin       = 0.0;    // Start of travel interval (mm)
-    f64                             travelMax       = 0.0;    // End of travel interval (mm)
-    f64                             clearanceMargin = 0.0;    // Contact threshold distance (mm, >= 0)
-    f64                             tolerance       = 1e-4;   // Convergence tolerance (mm)
-    std::unordered_set<std::string> excludedIds;              // Object IDs to skip on either side
-    std::unordered_set<std::string> excludedPairs;            // "idA|idB" pairs to skip (order-independent)
-};
-
 struct SweptContact {
     bool        hit          = false;
     bool        intersecting = false;
@@ -171,10 +168,8 @@ struct SweptContact {
     f64         distance     = 0.0; // Surface-to-surface distance at `travel` (mm)
     Vec3d       pointA{};           // World point on moving mesh A at `travel` (mm)
     Vec3d       pointB{};           // World point on static mesh B (mm)
-    std::string fromId;
-    std::string toId;
-    std::string fromOccurrence;
-    std::string toOccurrence;
+    size_t      fromOccurrence = 0;
+    size_t      toOccurrence = 0;
 };
 
 struct SweptClearanceResult {

@@ -912,62 +912,41 @@ void appendSplineAndMotionOverlays(const SceneStore& scene,
         const u32 tickCol   = packRgba8(0xBF, 0x9A, 0xFF, 165); // Canonical #bf9aff
         const u32 tanLineCol = packRgba8(120, 210, 255, 195);
         const u32 tanDotCol  = packRgba8(128, 224, 255, 255);
-        auto findKfAt = [](const AnimationTrack* tr, f64 f) -> const Keyframe* {
-            if (!tr) return nullptr;
-            for (const auto& k : tr->keys) if (std::abs(k.frame - f) <= 0.25) return &k;
-            return nullptr;
-        };
         for (EntityId sel : sels) {
             if (!sel.isValid() || !scene.isAlive(sel)) continue;
             const u32 sl = scene.toDense(sel);
             if ((scene.flags()[sl] & kEntityVisible) == 0u) continue;
-            std::vector<Vec3d> pathPts, keyPts;
-            std::vector<f64> keyFrames;
-            if (!scene.animation().sampleEntityMotionPath(scene, sel, 72u, pathPts, keyPts, &keyFrames)) continue;
+            editor::anim_edit::TimedGraphResult path;
+            if (!scene.sampleEntityMotionPath(sel, 72u, path)) continue;
+            const auto& pathPts = path.trajectorySamples;
             for (size_t i = 0; i + 1 < pathPts.size(); ++i) {
                 Vec2f p0{}, p1{};
-                if (cam.projectWorldToScreen(pathPts[i], paneW, paneH, p0, nullptr, false) &&
-                    cam.projectWorldToScreen(pathPts[i + 1], paneW, paneH, p1, nullptr, false)) {
+                if (cam.projectWorldToScreen(pathPts[i] * .001, paneW, paneH, p0, nullptr, false) &&
+                    cam.projectWorldToScreen(pathPts[i + 1] * .001, paneW, paneH, p1, nullptr, false)) {
                     out.lines.push_back({p0, p1, 1.8f * uiScale, pathCol});
                 }
             }
             for (size_t i = 1; i + 1 < pathPts.size(); i += 3) {
                 Vec2f tp{};
-                if (cam.projectWorldToScreen(pathPts[i], paneW, paneH, tp, nullptr, false)) {
+                if (cam.projectWorldToScreen(pathPts[i] * .001, paneW, paneH, tp, nullptr, false)) {
                     out.quads.push_back({tp, 1.5f * uiScale, 1.5f * uiScale, 0.0f, tickCol, 0u});
                 }
             }
-            const Guid128 g = scene.guids()[sl];
-            const auto* tx = scene.animation().findTrack(g, AnimChannelKind::PosX);
-            const auto* ty = scene.animation().findTrack(g, AnimChannelKind::PosY);
-            const auto* tz = scene.animation().findTrack(g, AnimChannelKind::PosZ);
-            for (size_t ki = 0; ki < keyPts.size(); ++ki) {
+            for (size_t ki = 0; ki < path.trajectoryKeys.size(); ++ki) {
+                const auto& k = path.trajectoryKeys[ki];
                 Vec2f px{};
-                if (!cam.projectWorldToScreen(keyPts[ki], paneW, paneH, px, nullptr, false)) continue;
-                const bool isCurKey = (ki < keyFrames.size() && std::abs(keyFrames[ki] - curFrame) <= 0.25);
-                if (ki < keyFrames.size()) {
-                    const f64 kfFrame = keyFrames[ki];
-                    const Mat4d parentW = scene.animation().evaluateParentWorldMm(scene, sel, kfFrame);
-                    const Keyframe* kx = findKfAt(tx, kfFrame);
-                    const Keyframe* ky = findKfAt(ty, kfFrame);
-                    const Keyframe* kz = findKfAt(tz, kfFrame);
-                    const Vec3d inLocal = Vec3d{kx ? kx->inTangent.y : 0.0, ky ? ky->inTangent.y : 0.0, kz ? kz->inTangent.y : 0.0} * 0.001;
-                    const Vec3d outLocal = Vec3d{kx ? kx->outTangent.y : 0.0, ky ? ky->outTangent.y : 0.0, kz ? kz->outTangent.y : 0.0} * 0.001;
-                    if (ki > 0 && length(inLocal) > 1e-6) {
-                        Vec2f hp{};
-                        if (cam.projectWorldToScreen(keyPts[ki] + parentW.transformVector(inLocal), paneW, paneH, hp, nullptr, false)) {
-                            out.lines.push_back({px, hp, 1.3f * uiScale, tanLineCol});
-                            out.quads.push_back({hp, 3.0f * uiScale, 3.0f * uiScale, 1.0f, tanDotCol, packRgba8(12, 24, 34, 240)});
-                        }
+                if (!cam.projectWorldToScreen(k.worldPos * .001, paneW, paneH, px, nullptr, false)) continue;
+                const bool isCurKey = std::abs(k.frame - curFrame) <= 0.25;
+                const auto handles = path.worldHandles(ki);
+                const auto drawHandle = [&](Vec3d end) {
+                    Vec2f hp{};
+                    if (cam.projectWorldToScreen(end * .001, paneW, paneH, hp, nullptr, false)) {
+                        out.lines.push_back({px, hp, 1.3f * uiScale, tanLineCol});
+                        out.quads.push_back({hp, 3.0f * uiScale, 3.0f * uiScale, 1.0f, tanDotCol, packRgba8(12, 24, 34, 240)});
                     }
-                    if (ki + 1 < keyPts.size() && length(outLocal) > 1e-6) {
-                        Vec2f hp{};
-                        if (cam.projectWorldToScreen(keyPts[ki] + parentW.transformVector(outLocal), paneW, paneH, hp, nullptr, false)) {
-                            out.lines.push_back({px, hp, 1.3f * uiScale, tanLineCol});
-                            out.quads.push_back({hp, 3.0f * uiScale, 3.0f * uiScale, 1.0f, tanDotCol, packRgba8(12, 24, 34, 240)});
-                        }
-                    }
-                }
+                };
+                if (ki > 0 && length(k.inVec) > .001) drawHandle(handles.in);
+                if (ki + 1 < path.trajectoryKeys.size() && length(k.outVec) > .001) drawHandle(handles.out);
                 const f32 ks = (isCurKey ? 4.8f : 3.6f) * uiScale;
                 const u32 kfFill = isCurKey ? packRgba8(0xFF, 0xCF, 0x70, 255) : packRgba8(0xD2, 0x9C, 0xFF, 255);
                 out.quads.push_back({px, ks, 1.2f, 1.2f, kfFill, packRgba8(24, 16, 36, 240)});

@@ -523,7 +523,26 @@ Status planSplineBorder(const CageTopologyView& topo,
         }
     }
     out.enabled = hasExplicitEnable ? enabled : anyUnmarked;
-    out.clearSourceCells = true;
+    std::erase_if(out.segments, [&](u32 i) { return bool(topo.segFlags[i] & 1u) == out.enabled; });
+    out.clearSourceCells = !out.segments.empty();
+    return Status::Ok;
+}
+
+Status editSplineBorder(SplineCageData& cage, std::span<const u32> segments, bool morphLocked,
+                        std::optional<bool> enabled, std::string* error) {
+    const auto topo = buildCageTopology(cage, {}, CageDetails::Border);
+    BorderOpPlan plan;
+    const auto status = planSplineBorder(topo.view(), morphLocked, enabled.has_value(),
+                                         enabled.value_or(false), segments, plan, error);
+    if (status != Status::Ok) return status;
+    if (plan.segments.empty()) return Status::NoOp;
+    for (const auto i : plan.segments) {
+        auto& s = cage.segments[i];
+        s.hasBoundary = true;
+        s.boundary = plan.enabled;
+    }
+    cage.sourceCells.clear();
+    cage.version = 2;
     return Status::Ok;
 }
 

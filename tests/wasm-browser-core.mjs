@@ -4,10 +4,22 @@ import {extractBetween, extractFunction} from './source-extract.mjs';
 import {createActualBrowserFrameWasmBridge} from '../native/wasm/frame_wasm_loader.mjs';
 export {createActualBrowserFrameWasmBridge};
 
-let cachedCorePromise = null;
+let cachedBridge;
 
-export function loadActualBrowserFrameWasmCore() {
-    return cachedCorePromise ??= createActualBrowserFrameWasmBridge().then(({core}) => core);
+export function loadActualBrowserFrameWasmBridge() {
+    return cachedBridge ??= createActualBrowserFrameWasmBridge();
+}
+
+export async function loadActualBrowserFrameWasmCore() {
+    return (await loadActualBrowserFrameWasmBridge()).core;
+}
+
+// The editor retains the plan during asynchronous host readback.
+export function measureParts(measure, options, parts, projectReadback = false) {
+    const plan = measure.plan(options);
+    assert.equal(plan.status, 0, plan.error);
+    try { return measure(plan, parts, projectReadback); }
+    finally { plan.close(); }
 }
 
 export function loadSplineCodec(html, frameWasm) {

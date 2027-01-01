@@ -57,15 +57,22 @@ bool unsplitCubic(const std::array<Vec3d, 4>& left,
                   const std::array<Vec3d, 4>& right,
                   std::array<Vec3d, 4>& out);
 
+struct HandleTarget {
+    u32 index = kInvalidU32;
+    u8  kind  = 0; // 0=seg.ha, 1=seg.hb, 2=free.in, 3=free.out
+};
+
 struct DeleteElementsInput {
-    std::vector<std::string> vertices;
-    std::vector<std::string> segments;
+    std::span<const u32> vertices;
+    std::span<const u32> segments;
     bool dissolveDegree2 = true;
+    std::span<const HandleTarget> zeroHandles{};
 };
 
 struct DeleteElementsResult {
     std::vector<std::string> vertices;
     std::vector<std::string> segments;
+    u32 zeroed = 0;
 };
 
 DeleteElementsResult deleteSplineElements(SplineCageData& cage, const DeleteElementsInput& input);
@@ -78,11 +85,6 @@ std::string weldSplineVertices(SplineCageData& cage,
                                const std::string& sourceId,
                                bool hasMotionFrames = false,
                                f64 unitsPerMm = 1.0);
-
-struct SoftAnchor {
-    std::string segmentId;
-    bool isStart = true; // true = "a", false = "b"
-};
 
 // Relative handles follow their selected vertex as vectors. A handle moved
 // independently follows the displayed tip, leaving its anchor fixed.
@@ -111,7 +113,7 @@ struct TangentCarry {
     Vec3d apply(Vec3d handle) const;
 };
 
-enum class TangentMode { Hard, Soft, Equal };
+enum class TangentMode : u8 { Soft = 0, Hard = 1, Equal = 2 };
 
 // Hard and Equal need only the selected handle ends. Collect connected
 // ends before free ends. All references remain valid until finish().
@@ -119,21 +121,13 @@ class TangentStar {
     bool incoming_ = false, outgoing_ = false;
     std::vector<Vec3d*> handles_;
 public:
-    bool add(Vec3d& handle, bool outgoing, bool connected, TangentMode mode, f64 epsilon);
+    // Hard writes a segment flag even when the handle was already zero.
+    bool add(Vec3d& handle, bool outgoing, bool connected, bool& hard, TangentMode mode, f64 epsilon);
     bool finish(f64 epsilon);
 };
 
-// One edit per selected vertex. The native cage uses metres, SSF1 uses millimetres.
-bool editTangents(SplineCageData& cage, std::span<const u32> vertices, TangentMode mode,
-                  f64 unitsPerMm, const SoftAnchor* anchor = nullptr);
-bool editTangentsById(SplineCageData& cage, const std::vector<std::string>& vertexIds,
-                      TangentMode mode, const SoftAnchor* anchor = nullptr);
-
-// Existing cage callers use the millimetre authoring contract.
-bool setSplineSoft(SplineCageData& cage,
-                   const std::vector<std::string>& vertexIds,
-                   bool soft = true,
-                   const SoftAnchor* anchor = nullptr);
+// The native cage uses metres, the browser uses millimetres.
+bool editTangents(SplineCageData& cage, std::span<const u32> vertices, TangentMode mode, f64 unitsPerMm);
 
 // One row per copied edge, in selection order. Input [endpoint slot A, B]
 // uses compact local slots < 2 * edge count. Output is in path order:

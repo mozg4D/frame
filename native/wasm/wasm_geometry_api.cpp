@@ -5,6 +5,7 @@
 #include "core/sha256.hpp"
 #include <cstring>
 #include <type_traits>
+#include "geometry/clearance_kernel.hpp"
 #include "geometry/procedural_plants.hpp"
 #include "geometry/unite_kernel.hpp"
 #include "io/web_io.hpp"
@@ -34,6 +35,7 @@ struct BytesSlot {
     std::vector<uint8_t> bytes;
     std::unique_ptr<io::GltfDocument> gltf;
     std::unique_ptr<io::PolygonInput> polygon;
+    std::unique_ptr<clearance::ClearanceQueryPlan> clearancePlan;
 };
 
 struct WebPlantSlot {
@@ -55,9 +57,15 @@ void setLastError(std::string msg) {
 }
 
 uint32_t storeBytesResult(std::vector<uint8_t>&& bytes) {
-    const uint32_t h = gNextHandle++;
-    gBytes.emplace(h, BytesSlot{std::move(bytes), {}, {}});
-    return h;
+    // A long-lived readback or file lease may survive a wrap of the shared counter.
+    for (;;) {
+        const uint32_t h = gNextHandle++;
+        if (!h) continue;
+        const auto [it, inserted] = gBytes.try_emplace(h);
+        if (!inserted) continue;
+        it->second.bytes = std::move(bytes);
+        return h;
+    }
 }
 
 std::unique_ptr<io::GltfDocument>* gltfDocumentSlot(uint32_t handle) {
@@ -68,6 +76,11 @@ std::unique_ptr<io::GltfDocument>* gltfDocumentSlot(uint32_t handle) {
 std::unique_ptr<io::PolygonInput>* polygonInputSlot(uint32_t handle) {
     auto it = gBytes.find(handle);
     return it == gBytes.end() ? nullptr : &it->second.polygon;
+}
+
+std::unique_ptr<clearance::ClearanceQueryPlan>* clearancePlanSlot(uint32_t handle) {
+    auto it = gBytes.find(handle);
+    return it == gBytes.end() ? nullptr : &it->second.clearancePlan;
 }
 
 } // namespace frame::wasm_abi

@@ -87,6 +87,9 @@ struct SegmentHull {
 };
 SegmentHull segmentHull(const AxisKey* keys, u32 count, u32 index, TrackKind kind);
 
+// Parameters of interior extrema, shared by curve fitting and motion paths.
+u32 cubicExtrema(const std::array<f64, 4>& values, f64 (&roots)[2]) noexcept;
+
 // Extend a Time Fit range with finite keys and interior cubic extrema.
 // A selected-key subset or a discrete readout has no interpolated segments.
 void extendAxisValueBounds(const AxisKey* keys, u32 count, bool keysOnly, f64& lo, f64& hi);

@@ -16,6 +16,7 @@
 
 namespace frame { struct TimelineState; namespace anim { struct CurvePlot; } }
 
+namespace frame::editor::view { struct OrbitProjection; }
 namespace frame::editor::anim_edit {
 
 // =============================================================================
@@ -310,6 +311,8 @@ enum class TimedGraphMode : u32 {
     SampleTransforms = 0,
     Trajectory       = 1,
     CameraLock       = 2,
+    AuthorFrame      = 3,
+    MotionPath       = 4,
 };
 
 inline constexpr u32 kGraphNodeCamera = 1u << 0;
@@ -351,6 +354,10 @@ struct TimedGraphRequest {
     std::span<const u32>                  requestedSlots; // mode 0: target entities; mode 1: [ownerSlot]
     std::span<const TimedGraphAxisTrack>  tracks;
 
+    // Desktop also draws property/point markers and inherited PSR motion.
+    std::optional<std::span<const f64>>   markerFrames;
+    const view::OrbitProjection*         tickView = nullptr;
+
     f64 frameFromSeconds() const noexcept;
 };
 
@@ -360,6 +367,10 @@ struct TrajectoryKeySample {
     Vec3d worldPos{};
     Vec3d inVec{};
     Vec3d outVec{};
+};
+
+struct AuthorPose {
+    Mat4d local, parent, world;
 };
 
 struct TimedGraphResult {
@@ -372,6 +383,16 @@ struct TimedGraphResult {
     Vec3d                            sampleWorld{};
     std::vector<Vec3d>               trajectorySamples;
     std::vector<TrajectoryKeySample> trajectoryKeys;
+    // Authoring and drag controls require the parent at the sampled frame.
+    std::optional<AuthorPose>        pose;
+    std::vector<Mat4d>               keyParents;
+    std::vector<Vec3d>               ticks; // x, y in viewport pixels and integer frame
+    struct Handles { Vec3d in, out; };
+    Handles worldHandles(size_t i) const {
+        const auto& k = trajectoryKeys[i];
+        const auto& p = keyParents[i];
+        return {k.worldPos + p.transformVector(k.inVec), k.worldPos + p.transformVector(k.outVec)};
+    }
     // Mode 2 (CameraLock)
     bool                             cameraOwned = false;
     std::vector<u32>                 cameraDriverSlots;

@@ -167,7 +167,7 @@ PARTIAL = {
     'Spline control drag': 'host input, mesh updates and settlement',
     'Spline surfaces': 'host patch scheduling and material publication',
     'animation.seek': 'host timeline mutation and evaluation order',
-    'animation.trajectory': 'host motion path assembly and key selection',
+    'animation.trajectory': 'host key selection and drawing',
     'render.start': 'host environment selection and texture publication',
     'render.export': 'host environment selection and texture publication',
     'measure.gap': 'host surface collection',
@@ -279,6 +279,11 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U6', WEB, 'function sampledLocal(', 'JS hierarchy sampling for motion paths'),
+    ('U6', WEB, 'function runAnimTrajectory(', 'Separate browser animation.trajectory command'),
+    ('U6', 'native/src/scene/animation.cpp', 'SceneStore::sampleTimedTrajectory(', 'Native-only trajectory reader'),
+    ('U4', WEB, 'function isTopologicalCellPlan(', 'JS copy of the spatial cell reuse rule'),
+    ('U4', 'native/src/geometry/fast_patch_topology.hpp', 'struct FastPatchLoopRef {', 'Second copy of SplineCellEdgeRef'),
     ('U14b', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_doc_status_v1(', 'Stateless WASM doc reference status export retired in favor of live WasmDocumentSession docs.inspect'),
     ('U14b', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_author_plan_replace_v1(', 'Stateless WASM author replace planner export retired in favor of live WasmDocumentSession authorData.replace'),
     ('U14b', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_place_spline_v1(', 'Superseded stateless WASM spline placement export retired in favor of frame_wasm_plan_creation_placement_v1'),

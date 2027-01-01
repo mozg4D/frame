@@ -1,13 +1,17 @@
 #include "editor/animation_edit.hpp"
 
 #include "core/pure_math.hpp"
+#include "core/expansion_budget.hpp"
 #include "scene/animation.hpp"
+#include "editor/view_state.hpp"
 #include "scene/curves_dependency.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <numeric>
+#include <set>
 #include <unordered_set>
 
 namespace frame::editor::anim_edit {
@@ -1129,13 +1133,18 @@ Status evaluateTimedGraph(const TimedGraphRequest& req,
         return Status::Ok;
     }
 
-    auto evalSubsetAtFrame = [&](f64 frame,
-                                 const std::vector<TargetRow>& baseRows,
-                                 u32 head,
-                                 std::vector<Mat4d>& worldOut) -> Status {
-        worldOut.assign(nodeCount, Mat4d::identity());
-        for (u32 i = head; i != TargetRow::none; i = baseRows[i].incoming) {
-            if (baseRows[i].object == TargetRow::none) continue;
+    const u32 owner = req.requestedSlots.empty() ? TargetRow::none : req.requestedSlots.front();
+    std::vector<Mat4d> worlds(nodeCount);
+    Mat4d ownerLocal;
+    const auto sampleAxis = [](const TimedGraphAxisTrack& tr, f64 f) {
+        constexpr f64 inf = std::numeric_limits<f64>::infinity();
+        return anim::evalTrackAxis(tr.keys.data(), static_cast<u32>(tr.keys.size()), tr.kind, -inf, inf, 0.0, f);
+    };
+    auto evalSubsetAtFrame = [&](f64 frame, u32 head) -> Status {
+        // Each dependency is written before its first read. Keep one workspace
+        // through the sample, vertices, curve spans and integer tick pass.
+        for (u32 i = head; i != TargetRow::none; i = rows[i].incoming) {
+            if (rows[i].object == TargetRow::none) continue;
             const auto& nd = req.nodes[i];
             Mat4d local = nd.localMm;
             u16 psrMask = 0u;
@@ -1143,8 +1152,7 @@ Status evaluateTimedGraph(const TimedGraphRequest& req,
             for (u32 ax = 0; ax < 9u; ++ax) {
                 const auto* tr = byNode[i].ch[ax];
                 if (!tr) continue;
-                const f64 v = anim::evalTrackAxis(tr->keys.data(), static_cast<u32>(tr->keys.size()),
-                                                  tr->kind, -1e308, 1e308, 0.0, frame);
+                const f64 v = sampleAxis(*tr, frame);
                 if (!std::isfinite(v)) {
                     if (outError) *outError = "Nonfinite sampled animation value";
                     return Status::Overflow;
@@ -1164,20 +1172,21 @@ Status evaluateTimedGraph(const TimedGraphRequest& req,
                 const Status st = applyPsrToLocalMm(local, psrMask, pos, rot, scl, local, outError);
                 if (st != Status::Ok) return st;
             }
-            Mat4d world = (baseRows[i].parent != TargetRow::none)
-                ? Mat4d::mulAffine(worldOut[baseRows[i].parent], local)
+            if (i == owner) ownerLocal = local;
+            Mat4d world = (rows[i].parent != TargetRow::none)
+                ? Mat4d::mulAffine(worlds[rows[i].parent], local)
                 : local;
             const bool isCam = (nd.flags & kGraphNodeCamera) != 0u;
-            const bool hasGoal = (baseRows[i].first != TargetRow::none);
+            const bool hasGoal = (rows[i].first != TargetRow::none);
             if (isCam || hasGoal) {
-                const Vec3d goalPos = hasGoal ? worldOut[baseRows[i].first].translationVec() : Vec3d{};
+                const Vec3d goalPos = hasGoal ? worlds[rows[i].first].translationVec() : Vec3d{};
                 world = orientTargetWorldFrame(world, nd.pivotMm, hasGoal, goalPos, isCam);
             }
             if (!world.finite()) {
                 if (outError) *outError = "Nonfinite sampled world transform";
                 return Status::Overflow;
             }
-            worldOut[i] = world;
+            worlds[i] = world;
         }
         return Status::Ok;
     };
@@ -1210,8 +1219,7 @@ Status evaluateTimedGraph(const TimedGraphRequest& req,
             if (outError) *outError = "Transform dependency cycle";
             return Status::InvalidArgument;
         }
-        std::vector<Mat4d> worlds;
-        const Status st = evalSubsetAtFrame(frame, rows, head, worlds);
+        const Status st = evalSubsetAtFrame(frame, head);
         if (st != Status::Ok) return st;
         out.evaluatedFrame = frame;
         out.worldsMm.reserve(req.requestedSlots.size());
@@ -1219,65 +1227,129 @@ Status evaluateTimedGraph(const TimedGraphRequest& req,
         return Status::Ok;
     }
 
-    // Mode 1: Trajectory (position-only keys on requestedSlots[0])
-    if (req.requestedSlots.size() != 1u || req.requestedSlots[0] >= nodeCount) {
-        if (outError) *outError = "Trajectory requires a valid owner slot";
+    if (req.requestedSlots.size() != 1u || owner >= nodeCount) {
+        if (outError) *outError = "A timed frame requires a single owner slot";
         return Status::InvalidArgument;
     }
-    const u32 owner = req.requestedSlots[0];
-    if (req.morphEditActive) return Status::Ok; // Empty trajectory while in Morph Edit mode
-
-    // Collect distinct sorted position key frames on owner ONLY (matching PWA motionInfo).
+    if (req.morphEditActive) return Status::Ok;
+    const bool controls = req.mode == TimedGraphMode::MotionPath;
+    const bool author = req.mode == TimedGraphMode::AuthorFrame;
     std::vector<f64> posFrames;
-    for (u32 ax = 0; ax < 3u; ++ax) {
-        const auto* tr = byNode[owner].ch[ax];
-        if (!tr) continue;
-        for (const auto& k : tr->keys) {
-            if (std::isfinite(k.frame)) posFrames.push_back(k.frame);
+    std::span<const f64> markers;
+    if (!author) {
+        if (req.markerFrames) markers = *req.markerFrames;
+        else {
+            // Merge up to three already-sorted, sparsely authored axes.
+            size_t next[3]{};
+            for (;;) {
+                f64 f = std::numeric_limits<f64>::infinity();
+                for (u32 a = 0; a < 3; ++a) {
+                    const auto* tr = byNode[owner].ch[a];
+                    if (tr && next[a] < tr->keys.size()) f = std::min(f, tr->keys[next[a]].frame);
+                }
+                if (!std::isfinite(f)) break;
+                posFrames.push_back(f);
+                for (u32 a = 0; a < 3; ++a) {
+                    const auto* tr = byNode[owner].ch[a];
+                    if (tr && next[a] < tr->keys.size() && tr->keys[next[a]].frame == f) ++next[a];
+                }
+            }
+            if (posFrames.empty()) return Status::Ok;
+            markers = posFrames;
         }
     }
-    if (posFrames.empty()) return Status::Ok;
-    std::sort(posFrames.begin(), posFrames.end());
-    posFrames.erase(std::unique(posFrames.begin(), posFrames.end()), posFrames.end());
-
     const u32 head = targetOrder(rows, req.requestedSlots);
     if (head == TargetRow::none) {
         if (outError) *outError = "Transform dependency cycle";
         return Status::InvalidArgument;
     }
-
-    auto evalLocalPos = [&](f64 f) -> Vec3d {
-        Vec3d p = req.nodes[owner].localMm.translationVec();
-        for (u32 ax = 0; ax < 3u; ++ax) {
-            const auto* tr = byNode[owner].ch[ax];
-            if (!tr) continue;
-            const f64 v = anim::evalTrackAxis(tr->keys.data(), static_cast<u32>(tr->keys.size()),
-                                              tr->kind, -1e308, 1e308,
-                                              ax == 0u ? p.x : (ax == 1u ? p.y : p.z), f);
-            if (ax == 0u) p.x = v; else if (ax == 1u) p.y = v; else p.z = v;
-        }
-        return p;
+    const auto evaluate = [&](f64 f) { return evalSubsetAtFrame(f, head); };
+    const auto parent = [&] {
+        return rows[owner].parent == TargetRow::none ? Mat4d::identity() : worlds[rows[owner].parent];
     };
+    if (author) {
+        if (!std::isfinite(req.timeSecOrFrame)) return Status::InvalidArgument;
+        const auto status = evaluate(req.timeSecOrFrame);
+        if (status != Status::Ok) return status;
+        out.pose = AuthorPose{ownerLocal, parent(), worlds[owner]};
+        return Status::Ok;
+    }
 
-    std::vector<Mat4d> worlds;
-    const f64 f0 = posFrames.front();
-    const f64 f1 = posFrames.back();
-    const u32 nSamples = std::clamp(req.sampleCount, 8u, 256u);
-    out.trajectorySamples.reserve(nSamples + 1u);
-    for (u32 i = 0; i <= nSamples; ++i) {
-        const f64 f = (f1 > f0) ? std::lerp(f0, f1, static_cast<f64>(i) / static_cast<f64>(nSamples)) : f0;
-        const Status st = evalSubsetAtFrame(f, rows, head, worlds);
+    f64 first, last;
+    if (req.markerFrames) {
+        first = std::numeric_limits<f64>::infinity();
+        last = -first;
+        for (const auto& tr : req.tracks) {
+            if (tr.nodeSlot >= nodeCount || rows[tr.nodeSlot].object == TargetRow::none || tr.keys.empty()) continue;
+            first = std::min(first, tr.keys.front().frame);
+            last = std::max(last, tr.keys.back().frame);
+        }
+        first = std::max(first, req.startFrame);
+        if (!(first <= last) || !std::isfinite(last)) return Status::Ok;
+    } else {
+        first = markers.front();
+        last = markers.back();
+    }
+
+    // Retain the authored position knots, including narrow moves of a
+    // parent or Target between two long stationary sections of the child.
+    std::vector<f64> changes;
+    std::vector<const TimedGraphAxisTrack*> rotations;
+    const bool perSpan = req.tickView && !markers.empty();
+    if (perSpan && req.sampleCount) {
+        changes.assign(markers.begin(), markers.end());
+        for (const auto& tr : req.tracks) {
+            if (tr.nodeSlot >= nodeCount || rows[tr.nodeSlot].object == TargetRow::none || tr.keys.empty()) continue;
+            if (tr.psrAxis >= 3 && tr.psrAxis < 6 && tr.nodeSlot != owner)
+                rotations.push_back(&tr);
+            for (size_t i = 0; i < tr.keys.size(); ++i) {
+                const auto frame = tr.keys[i].frame;
+                if (frame > last && (!i || tr.keys[i - 1].frame >= last)) break;
+                if (frame > first && frame < last) changes.push_back(frame);
+                if (!i || frame <= first) continue;
+                const auto h = anim::segmentHull(tr.keys.data(), static_cast<u32>(tr.keys.size()),
+                                                 static_cast<u32>(i - 1), tr.kind);
+                if (h.mode != anim::KeyMode::Soft) continue;
+                f64 roots[2];
+                const u32 n = anim::cubicExtrema(h.values, roots);
+                for (u32 j = 0; j < n; ++j) {
+                    const f64 t = anim::evalCubicScalar(0, h.t1, h.t2, 1, roots[j]);
+                    const f64 f = std::lerp(h.first, h.last, t);
+                    if (f > first && f < last) changes.push_back(f);
+                }
+            }
+        }
+        std::sort(changes.begin(), changes.end());
+        changes.erase(std::unique(changes.begin(), changes.end()), changes.end());
+    }
+    // Uniform reports keep their exact requested cardinality.
+    const u64 spans = changes.empty() ? 1 : changes.size() - 1;
+    if (req.sampleCount && spans > (out.trajectorySamples.max_size() - 1) / req.sampleCount)
+        return Status::Overflow;
+    const u64 count = req.sampleCount ? spans * req.sampleCount + 1 : 0;
+    const u64 bytes = count * sizeof(Vec3d) + markers.size() *
+        (sizeof(TrajectoryKeySample) + (controls ? sizeof(Mat4d) : 0));
+    auto budget = ExpansionBudget::forRequest(bytes);
+    if (!budget.reserve(out.trajectorySamples, count) ||
+        !budget.reserve(out.trajectoryKeys, markers.size()) ||
+        (controls && !budget.reserve(out.keyParents, markers.size()))) return Status::Overflow;
+    for (u64 i = 0; i < count; ++i) {
+        const auto span = static_cast<size_t>(i / req.sampleCount);
+        const auto f = i + 1 == count ? last :
+            std::lerp(perSpan ? changes[span] : first, perSpan ? changes[span + 1] : last,
+                      static_cast<f64>(i % req.sampleCount) / req.sampleCount);
+        const auto st = evaluate(f);
         if (st != Status::Ok) return st;
         out.trajectorySamples.push_back(worlds[owner].translationVec());
     }
 
-    out.trajectoryKeys.reserve(posFrames.size());
-    for (f64 kf : posFrames) {
-        const Status st = evalSubsetAtFrame(kf, rows, head, worlds);
+    for (f64 kf : markers) {
+        const Status st = evaluate(kf);
         if (st != Status::Ok) return st;
         TrajectoryKeySample ks{};
         ks.frame    = kf;
-        ks.localPos = evalLocalPos(kf);
+        ks.localPos = ownerLocal.translationVec();
+        if (controls) out.keyParents.push_back(parent());
         ks.worldPos = worlds[owner].translationVec();
         for (u32 ax = 0; ax < 3u; ++ax) {
             const auto* tr = byNode[owner].ch[ax];
@@ -1298,12 +1370,100 @@ Status evaluateTimedGraph(const TimedGraphRequest& req,
         out.trajectoryKeys.push_back(ks);
     }
 
+    if (req.tickView && req.sampleCount) {
+        // Split at driver keys, including animated parents and Targets. Large
+        // constant or clipped ranges cost work proportional to visible motion,
+        // without a timeline-length cutoff or loss of an isolated short move.
+        const auto& view = *req.tickView;
+        const f64 start = std::ceil(std::max(req.startFrame, first));
+        const f64 end = std::floor(std::min(req.endFrame, last));
+        const auto turns = [&](f64 left, f64 right) {
+            // Rotation is monotone between the split points above. Coincident
+            // pixels can still conceal whole revolutions of a parent.
+            f64 degrees = 0.0;
+            for (const auto* tr : rotations) {
+                degrees += std::abs(sampleAxis(*tr, right) - sampleAxis(*tr, left));
+                if (degrees >= 90.0) return true;
+            }
+            return false;
+        };
+        struct Tick {
+            Vec3d pixelFrame{};
+            Vec2d cell{};
+            u8 clip = 0;
+        };
+        auto tickAt = [&](f64 f, Tick& tick) {
+            const auto st = evaluate(f);
+            if (st != Status::Ok) return st;
+            Vec2d p{};
+            if (!view.project(worlds[owner].translationVec(), p) || !std::isfinite(p.x) || !std::isfinite(p.y))
+                tick.clip = 16;
+            else {
+                tick.clip = (p.x < 0 ? 1 : p.x > view.width ? 2 : 0) | (p.y < 0 ? 4 : p.y > view.height ? 8 : 0);
+                tick.cell = {std::floor(p.x + .5), std::floor(p.y + .5)};
+            }
+            tick.pixelFrame = {p.x, p.y, f};
+            return Status::Ok;
+        };
+        std::set<std::pair<f64, f64>> painted;
+        const auto emit = [&](const Tick& t) {
+            if (t.clip || !painted.emplace(t.cell.x, t.cell.y).second) return Status::Ok;
+            if (!budget.grow(out.ticks, out.ticks.size() + 1u)) return Status::Overflow;
+            out.ticks.push_back(t.pixelFrame);
+            return Status::Ok;
+        };
+        const auto coincident = [](const Tick& a, const Tick& b) {
+            if (a.clip || b.clip) return a.clip == b.clip;
+            return a.cell.x == b.cell.x && a.cell.y == b.cell.y;
+        };
+        // Emit left to right, keeping the earliest integer at each pixel as
+        // before. Do not treat a midpoint on the chord as proof of flatness.
+        auto visit = [&](auto& self, const Tick& a, const Tick& b) -> Status {
+            const f64 lo = a.pixelFrame.z, hi = b.pixelFrame.z;
+            const f64 m = std::floor(std::midpoint(lo, hi));
+            if (!(m > lo && m < hi)) return emit(b);
+            Tick middle;
+            auto st = tickAt(m, middle);
+            if (st != Status::Ok) return st;
+            if (coincident(a, b) && coincident(a, middle)) {
+                Tick left, right;
+                st = tickAt(std::floor(std::midpoint(lo, m)), left);
+                if (st != Status::Ok) return st;
+                st = tickAt(std::ceil(std::midpoint(m, hi)), right);
+                if (st != Status::Ok) return st;
+                if (coincident(a, left) && coincident(a, right) && !turns(lo, hi)) return Status::Ok;
+            }
+            st = self(self, a, middle);
+            return st == Status::Ok ? self(self, middle, b) : st;
+        };
+        if (!changes.empty() && start <= end) {
+            Tick previous;
+            auto st = tickAt(start, previous);
+            if (st != Status::Ok) return st;
+            st = emit(previous);
+            if (st != Status::Ok) return st;
+            for (size_t i = 1; i < changes.size(); ++i) {
+                const f64 from = std::max(start, changes[i - 1]), to = std::min(end, changes[i]);
+                if (!(to > from)) continue;
+                for (u64 j = 1; j <= req.sampleCount; ++j) {
+                    const f64 f = std::floor(std::lerp(from, to, static_cast<f64>(j) / req.sampleCount));
+                    if (f <= previous.pixelFrame.z) continue;
+                    Tick t;
+                    st = tickAt(f, t);
+                    if (st != Status::Ok) return st;
+                    st = visit(visit, previous, t);
+                    if (st != Status::Ok) return st;
+                    previous = t;
+                }
+            }
+        }
+    }
     if (req.hasSampleFrame && std::isfinite(req.timeSecOrFrame)) {
-        const Status st = evalSubsetAtFrame(req.timeSecOrFrame, rows, head, worlds);
+        const Status st = evaluate(req.timeSecOrFrame);
         if (st != Status::Ok) return st;
         out.hasSample = true;
         out.evaluatedFrame = req.timeSecOrFrame;
-        out.sampleLocal = evalLocalPos(req.timeSecOrFrame);
+        out.sampleLocal = ownerLocal.translationVec();
         out.sampleWorld = worlds[owner].translationVec();
     }
     return Status::Ok;

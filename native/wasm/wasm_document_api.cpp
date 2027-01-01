@@ -2047,6 +2047,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_batch_v1(
         auto out = makeBatchHeader(true);
         appendBatchStepResult(out, res, &doc);
         appendPendingEvictions(out, doc);
+        if (res.kind != editor::ai_detail::BatchStepResult::Kind::Rejected) {
+            const auto& p = res.projection;
+            out.push_back(static_cast<u8>(p.namesOnly | (p.groupPresentation << 1) | (p.hasSolo << 2)));
+            appendU32(out, p.literalSplineSuffix);
+        }
         appendBatchTrailingDiff(out, doc, res);
         return storeBytesResult(std::move(out));
     }

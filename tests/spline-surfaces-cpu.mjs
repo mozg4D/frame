@@ -39,19 +39,34 @@ function historyRuntime(html,data,initialKeys=null){
   frameHostLeases,frameApplySessionEvictions,syncHostReservations:noop,frameBatchContext:null,frameHistoryPins:new Set(),frameHistoryBudget:{bytes:1024*1024*1024,uiBytes:256*1024*1024,uiSlot:192},
   frameRetainedUiBytes:()=>{let n=0;for(const l of frameHostLeases.values())if(l.kind===1)n+=l.uiBytes||0;return n;},
   frameSessionHistory,frameTrimHistory:noop,fileOperationError:e=>{throw e;}};
+ vm.createContext(c);
  if(initialKeys){
-  const methods=section(html,'    historyComponents(','    selectedControls,');
-  c.window.FrameSpline=Function('keys','frameNodeByHash',`
-    let edit={hash:'source-hash',selection:new Set(keys)};
-    const edits=new Map([[edit.hash,edit]]);
+  // Use the editor's real delete transaction and the shared object plan. Only
+  // renderer and Morph notifications are inert in this CPU fixture.
+  const kernel=loadKernel(html);
+  Object.assign(c,{K:()=>kernel,initialKeys,asArray:items=>[...items],frameWasm:globalThis.frameWasm,
+   canvas:{dataset:{elementMode:'edge'}},anchorId:null,frameCurves:{context:[]},frameAnimationRevision:0,
+   node:id=>c.nodes.find(n=>n.id===id),frameNodeByHash:h=>c.nodes.find(n=>n.nativeHash===h),
+   frameLookupNode:id=>{const i=c.nodes.findIndex(n=>n.id===id);return i<0?undefined:i;},
+   request:noop,cells:d=>d.sourceCells||[]});
+  Object.assign(c.FrameMorph,{sceneChannels:()=>c.frameChannels,afterEdit:noop,tagOf:n=>n?.tags.find(t=>t.kind==='morph')});
+  vm.runInContext(section(html,'function remove() {','function frameMaterialThumbnailStamp(')+
+   extractFunction(html,'frameWithdrawChannels')+`
+   window.FrameSpline=(()=>{
+    let edit={hash:'source-hash',selection:new Set(initialKeys)};
+    const edits=new Map([[edit.hash,edit]]),states=new Map(),cellCache=new WeakMap();
     function refresh(){if(edit)edits.set(edit.hash,edit);}
-    return { ${methods}
-      request(){},selected:()=>[...(edit?.selection||[])],
+    function selection(hash){return edits.get(hash)?.selection;}
+    ${section(html,'  function splineMorphLocked(','  function tangentVertices(')}
+    ${extractFunction(html,'editSplineTangents')}
+    return { ${section(html,'    historyComponents(','    selectedControls,')}
+      request,command,setBorder,deleteComponents,selected:()=>asArray(edit?.selection||[]),
       clear(removed){edit.selection.clear();if(removed){edits.clear();edit=null;}}
-    };`)(initialKeys,hash=>c.nodes.find(n=>n.nativeHash===hash));
+    };
+   })();`,c);
  }
- vm.createContext(c);vm.runInContext(extractFunction(html,'setMaterialRows')+'\n'+section(html,'function snapshot(){','function descendants(')+uiHistorySource(html)+';globalThis.testHistory={commit,undo:()=>replayUiFixture(true),redo:()=>replayUiFixture(false),data:()=>nodes[0].splineData,stacks:()=>{const s=frameSessionHistory(2);return [s.undoDepth,s.redoDepth];}};',c);
- return Object.assign(c.testHistory,{spline:c.window.FrameSpline});
+ vm.runInContext(extractFunction(html,'setMaterialRows')+'\n'+section(html,'function snapshot(){','function descendants(')+uiHistorySource(html)+';globalThis.testHistory={commit,undo:()=>replayUiFixture(true),redo:()=>replayUiFixture(false),data:()=>nodes[0].splineData,stacks:()=>{const s=frameSessionHistory(2);return [s.undoDepth,s.redoDepth];}};',c);
+ return Object.assign(c.testHistory,{spline:c.window.FrameSpline,fixture:c});
 }
 function splitFixture(K,curved=true){
  const data=K.createSplineData(),sequence=K.addSplineSequence(data),a=K.addSplineVertex(data,[0,0,0]),b=K.addSplineVertex(data,[10,0,0]);
@@ -89,6 +104,88 @@ async function splinePlanarContractChecks({html=null,scope='all',legacyZero=fals
     const after=normalize(history.data());await history.undo();check(label+' native Undo restores exact authored cage',()=>{assert.deepEqual(normalize(history.data()),before);assert.deepEqual([...history.stacks()],[0,1]);});await history.redo();check(label+' native Redo restores exact split cage',()=>assert.deepEqual(normalize(history.data()),after));
     check(label+' native HASH spline bytes roundtrip exactly',()=>{const bytes=codec.encode({type:'spline',params:{},data:history.data()}),decoded=codec.decode(bytes.slice());assert.deepEqual(normalize(decoded.data),after);assert.deepEqual(codec.encode(decoded),bytes);});
     const recordId=hash.address('a'.repeat(32),'spline'),bytes=codec.encode({type:'spline',params:{},data:history.data()}),packed=await hash.pack({id:recordId,type:hash.T.bytes,value:bytes}),index=await hash.index(packed.blob),read=await hash.read(packed.blob,index.get(recordId));check(label+' native HASH record pack/index/read retains authored spline bytes',()=>{assert.deepEqual(read,bytes);assert.deepEqual(normalize(codec.decode(read).data),after);});
+   }
+   for(const aggregate of [false,true]){
+    const {data,edge}=splitFixture(K);
+    if(aggregate)K.splitSplineSegment(data,edge,.5);
+    const keys=Object.keys(data.segments);
+    if(aggregate)keys.push(data.segments[keys[0]].a,'h:'+keys[1]+':hb');
+    const before=normalize(data),h=historyRuntime(html,data,keys),c=h.fixture;
+    const source=c.nodes[0];source.parent='group';
+    for(const id of ['group','peer','child'])c.nodes.push({id,nativeHash:id+'-hash',type:'group',params:{},tags:[],
+      parent:id==='group'?null:id==='peer'?'group':'source'});
+    c.selected=new Set(['source','peer']);c.focusId='source';
+    const state=()=>normalize({tree:c.nodes.map(n=>[n.id,n.parent]),selected:[...c.selected],focus:c.focusId,keys:h.spline.selected()});
+    const saved=state(),name=aggregate?'Mixed segment, handle and vertex deletion':'Last spline segment deletion';
+    assert.equal(h.spline.command('delete',null,source),true);
+    const after=state();
+    check(name+' removes the subtree in one transaction',()=>{
+     assert.deepEqual(after,{tree:[['group',null],['peer','group']],selected:['peer'],focus:'peer',keys:[]});
+     assert.deepEqual([...h.stacks()],[1,0]);
+    });
+    await h.undo();
+    check(name+' Undo restores exact controls, memberships and selection',()=>{
+     assert.deepEqual(state(),saved);assert.deepEqual(normalize(h.data()),before);assert.deepEqual([...h.stacks()],[0,1]);
+    });
+    await h.redo();
+    check(name+' Redo retains the sibling and its selection',()=>{
+     assert.deepEqual(state(),after);assert.deepEqual([...h.stacks()],[1,0]);
+    });
+   }
+   {
+    const data=K.createSplineData(),seq=K.addSplineSequence(data),ids=[];
+    let a=K.addSplineVertex(data,[0,0,0]);
+    for(let i=1;i<=4097;++i){
+     const b=K.addSplineVertex(data,[i,0,0]);
+     ids.push(K.addSplineSegment(data,seq,a,b));a=b;
+    }
+    const h=historyRuntime(html,data,ids),source=h.fixture.nodes[0];
+    h.fixture.selected.add(source.id);
+    h.spline.deleteComponents(source,null,{segments:ids});
+    await h.undo();
+    check('Deleting the owner preserves all component keys beyond 4096 in Undo',()=>assert.deepEqual(h.spline.selected(),ids));
+    await h.redo();
+    check('Owner Redo clears the complete selection',()=>assert.deepEqual(h.spline.selected(),[]));
+   }
+   {
+    const {data,edge}=splitFixture(K),h=historyRuntime(html,data,[edge]),c=h.fixture;
+    const source=c.nodes[0],other={...source,id:'other',nativeHash:'other-hash',splineData:structuredClone(data)};
+    c.nodes.push(other);c.selected.add(source.id);
+    data.segments[edge].boundary=true;
+    const targets=[{n:source,segments:[edge]},{n:other,segments:[edge]}];
+    const before=normalize(c.nodes);
+    assert.equal(h.spline.setBorder(targets),true);
+    const after=normalize(c.nodes);
+    check('Toggle Border merges two owners with identical edge IDs in one step',()=>{
+     assert.equal(source.splineData,data);
+     assert.equal(other.splineData.segments[edge].boundary,true);
+     assert.equal(h.spline.setBorder(targets,true),false);
+     assert.deepEqual([...h.stacks()],[1,0]);
+    });
+    await h.undo();
+    check('Undo restores absent border and keeps selection',()=>{
+     assert.deepEqual(normalize(c.nodes),before);assert.deepEqual(h.spline.selected(),[edge]);
+    });
+    assert.throws(()=>h.spline.deleteComponents(c.nodes[0],null,{segments:[edge,'absent']}),{code:'INVALID_ARGUMENT'});
+    await h.redo();
+    check('Rejected mixed Delete preserves Border Redo',()=>assert.deepEqual(normalize(c.nodes),after));
+   }
+   {
+    const {data,edge}=splitFixture(K),id=data.segments[edge].a,h=historyRuntime(html,data,[id]),source=h.fixture.nodes[0];
+    const before=normalize(data);
+    h.spline.command('hard',[id],source);
+    h.spline.command('hard',[id],source);
+    check('Repeating Hard does not publish a second entry',()=>assert.deepEqual([...h.stacks()],[1,0]));
+    await h.undo();
+    check('Hard Undo restores the selected controls and absent soft flag',()=>{
+     assert.deepEqual(normalize(h.data()),before);assert.deepEqual(h.spline.selected(),[id]);
+    });
+    await h.redo();
+    check('Hard Redo preserves the opposite handle',()=>{
+     assert.deepEqual(normalize(h.data().segments[edge].ha),[0,0,0]);
+     assert.deepEqual(normalize(h.data().segments[edge].hb),before.segments[edge].hb);
+     assert.equal(h.data().segments[edge].soft,false);
+    });
    }
    for(const removed of [false,true]){
     const {data,edge}=splitFixture(K), split=K.splitSplineSegment(data,edge,.5);

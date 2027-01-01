@@ -45,6 +45,59 @@ bool canonicalMeshMetricsFinite(const CanonicalMesh& cm) {
 
 // Both edits retain the same owner and component representation across
 // replay. The restored object may have a different transient EntityId.
+bool splineMorphLocked(SceneStore& scene, EntityId id) {
+    const EntityId owner = scene.resolveMorphOwner(id);
+    const auto* tag = owner.isValid() ? scene.morphTag(owner) : nullptr;
+    return tag && tag->enabled && tag->mode != MorphMode::Modelling;
+}
+
+spline_ops::ElemMode splineElementMode(std::string_view mode) {
+    if (mode == "vertex") return spline_ops::ElemMode::Vertex;
+    if (mode == "edge") return spline_ops::ElemMode::Edge;
+    if (mode == "polygon") return spline_ops::ElemMode::Polygon;
+    return spline_ops::ElemMode::Object;
+}
+
+// Resolve only requested names, borrowing the argument strings. Numeric slots
+// and duplicates keep the caller's order in the public tangent reply.
+bool splineRows(const CommandArgs& args, const char* field, const auto& items, char prefix,
+                std::vector<u32>& rows, std::vector<std::string>* ids = nullptr) {
+    if (!args.contains(field)) return true;
+    const ValueArgument argument(args, field);
+    const auto& list = argument.value();
+    if (list.kind != FrameValue::Kind::Array) return false;
+    std::unordered_map<std::string_view, u32> names;
+    rows.reserve(list.arrayVal.size());
+    for (const auto& entry : list.arrayVal) {
+        i64 index = -1;
+        if (exactIndex(entry, index)) {
+            if (index < 0 || static_cast<size_t>(index) >= items.size()) return false;
+            rows.push_back(static_cast<u32>(index));
+        } else if (entry.kind == FrameValue::Kind::String && !entry.strVal.empty()) {
+            names.emplace(entry.strVal, kInvalidU32);
+            rows.push_back(kInvalidU32);
+        } else return false;
+    }
+    size_t left = names.size();
+    for (u32 i = 0; left && i < items.size(); ++i) {
+        const auto& key = items[i].id;
+        auto it = key.empty() ? names.find(prefix + std::to_string(i)) : names.find(key);
+        if (it == names.end() || it->second != kInvalidU32) continue;
+        it->second = i;
+        --left;
+    }
+    if (left) return false;
+    if (ids) ids->reserve(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i] == kInvalidU32) rows[i] = names.at(list.arrayVal[i].strVal);
+        if (ids) {
+            const auto& key = items[rows[i]].id;
+            ids->push_back(key.empty() ? prefix + std::to_string(rows[i]) : key);
+        }
+    }
+    return true;
+}
+
 HistoryCustomOp splineSelectionHistory(SceneStore& scene, const std::shared_ptr<FrameAiSessionState>& state,
                                        CompSelSnap before, CompSelSnap after) {
     const auto restore = makeRestoreCompSel(scene, state);
@@ -327,7 +380,9 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 }
                 // A shortcut must not serialize a large object selection.
                 const auto mode = getLiveSelectionMode(state);
-                if (changed) syncLiveComponentSelection(scene, state);
+                // A viewport-authored inverse already restored its selection.
+                // Consume it before any stale command state can overwrite it.
+                if (changed && !pullLiveComponentSelection(scene, state)) syncLiveComponentSelection(scene, state);
                 if (mode == "object") return {true, {}};
                 return CommandResult::data(liveSelectionValue(scene, mode, state->selectionScope, state->selectedComponents, changed));
             }
@@ -1683,50 +1738,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
     // =========================================================================
     // 4. Geometry, Mesh, Spline & Instances (16 canonical tools — exact Web schemas)
     // =========================================================================
-    auto ensureSplineCageIds = [](SplineCageData& cage) {
-        u32 maxNum = std::max(cage.nextId, static_cast<u32>(cage.vertices.size() + cage.segments.size() + cage.sequences.size() + 1u));
-        std::unordered_set<std::string> seenV, seenS, seenQ;
-        for (auto& v : cage.vertices) {
-            if (v.id.empty() || !seenV.insert(v.id).second) {
-                std::string nid = spline_authoring::nextBase36Id(maxNum, 'v');
-                while (!seenV.insert(nid).second) nid = spline_authoring::nextBase36Id(maxNum, 'v');
-                v.id = std::move(nid);
-            }
-        }
-        for (auto& s : cage.segments) {
-            if (s.id.empty() || !seenS.insert(s.id).second) {
-                std::string nid = spline_authoring::nextBase36Id(maxNum, 's');
-                while (!seenS.insert(nid).second) nid = spline_authoring::nextBase36Id(maxNum, 's');
-                s.id = std::move(nid);
-            }
-        }
-        for (auto& q : cage.sequences) {
-            if (q.id.empty() || !seenQ.insert(q.id).second) {
-                std::string nid = spline_authoring::nextBase36Id(maxNum, 'q');
-                while (!seenQ.insert(nid).second) nid = spline_authoring::nextBase36Id(maxNum, 'q');
-                q.id = std::move(nid);
-            }
-            for (u32 si : q.segments) {
-                if (si < cage.segments.size() && cage.segments[si].sequence.empty()) cage.segments[si].sequence = q.id;
-            }
-        }
-        for (u32 i = 0; i < cage.segments.size(); ++i) {
-            if (cage.segments[i].sequence.empty()) {
-                SplineSequence q{};
-                q.id = spline_authoring::nextBase36Id(maxNum, 'q');
-                while (!seenQ.insert(q.id).second) q.id = spline_authoring::nextBase36Id(maxNum, 'q');
-                q.closed = false;
-                q.first = cage.segments[i].a;
-                q.segments = {i};
-                cage.segments[i].sequence = q.id;
-                cage.sequences.push_back(std::move(q));
-            }
-        }
-        cage.nextId = std::max(cage.nextId, maxNum);
-    };
-
     bus.registerCommand(Operation::GeometryBevel,
-        [&scene, meshes, state, readDouble, captureCompSel, ensureSplineCageIds](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, readDouble, captureCompSel](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
                 return suspendHostCommand(*state, scene, args);
             }
@@ -1746,16 +1759,10 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 return {false, "Bevel requires an editable spline cage", {}, "UNSUPPORTED"};
             }
 
-            const EntityId morphOwner = scene.resolveMorphOwner(id);
-            bool morphLocked = false;
-            if (morphOwner.isValid()) {
-                if (const auto* mt = scene.morphTag(morphOwner); mt && mt->enabled && mt->mode != MorphMode::Modelling) {
-                    morphLocked = true;
-                }
-            }
+            const bool morphLocked = splineMorphLocked(scene, id);
 
             SplineNodeData next = *sd;
-            ensureSplineCageIds(next.cage);
+            spline_edit::ensureCanonicalCageIds(next.cage);
 
             std::unordered_map<std::string_view, u32> vById, sById;
             vById.reserve(next.cage.vertices.size() * 2u + 1u);
@@ -2884,64 +2891,17 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const auto [id, sd] = resolveEditableSpline(reqId);
             if (!sd) return {false, "Entity has no spline cage"};
             const bool en = *CommandBus::getArg<bool>(args, "enabled");
-            const EntityId morphOwner = scene.resolveMorphOwner(id);
-            bool morphLocked = false;
-            if (morphOwner.isValid()) {
-                if (const auto* mt = scene.morphTag(morphOwner); mt && mt->enabled && mt->mode != MorphMode::Modelling) morphLocked = true;
-            }
-            SplineNodeData next = *sd;
+            const bool morphLocked = splineMorphLocked(scene, id);
             std::vector<u32> segs;
-            const ValueArgument sStr{args, "segments"};
-            if (!sStr || sStr.emptyText()) return {false, "segments array is required"};
-            const auto& arr = sStr.value();
-            if (arr.kind != FrameValue::Kind::Array || arr.arrayVal.empty()) {
-                return {false, "segments must be a non-empty JSON array"};
-            }
-            for (const auto& el : arr.arrayVal) {
-                i64 iv = -1;
-                if (exactIndex(el, iv)) {
-                    if (iv < 0 || static_cast<size_t>(iv) >= next.cage.segments.size()) {
-                        return {false, "Spline segment index out of range"};
-                    }
-                    segs.push_back(static_cast<u32>(iv));
-                } else if (el.kind == FrameValue::Kind::String) {
-                    bool matched = false;
-                    for (u32 i = 0; i < next.cage.segments.size(); ++i) {
-                        const std::string sk = next.cage.segments[i].id.empty() ? ("e" + std::to_string(i)) : next.cage.segments[i].id;
-                        if (sk == el.strVal || next.cage.segments[i].id == el.strVal) {
-                            segs.push_back(i);
-                            matched = true;
-                            break;
-                        }
-                    }
-                    if (!matched) return {false, "Unknown spline segment: " + el.strVal};
-                } else {
-                    return {false, "Invalid spline segment reference"};
-                }
-            }
-            const auto topo = spline_ops::buildCageTopology(next.cage, {}, spline_ops::CageDetails::Border);
-            spline_ops::BorderOpPlan bplan{};
-            std::string berr;
-            const auto bst = spline_ops::planSplineBorder(topo.view(), morphLocked, true, en, segs, bplan, &berr);
-            if (bst != spline_ops::Status::Ok) {
-                return {false, berr, {}, spline_ops::statusErrorCode(bst)};
-            }
-            bool borderChanged = false;
-            for (u32 si : bplan.segments) {
-                if (!next.cage.segments[si].hasBoundary || next.cage.segments[si].boundary != bplan.enabled) {
-                    next.cage.segments[si].hasBoundary = true;
-                    next.cage.segments[si].boundary    = bplan.enabled;
-                    borderChanged = true;
-                }
-            }
-            if (borderChanged) {
-                if (bplan.clearSourceCells) {
-                    next.cage.sourceCells.clear();
-                    next.cage.version = 2;
-                }
-                scene.setSplineData(id, next, true);
-            }
-            return {true, bplan.enabled ? "Border enabled" : "Border cleared", reqId};
+            if (!splineRows(args, "segments", sd->cage.segments, 'e', segs) || segs.empty())
+                return {false, "Choose valid spline segments", {}, "INVALID_ARGUMENT"};
+            SplineNodeData next = *sd;
+            std::string error;
+            const auto status = spline_ops::editSplineBorder(next.cage, segs, morphLocked, en, &error);
+            if (status == spline_ops::Status::Ok) scene.setSplineData(id, std::move(next), true);
+            else if (status != spline_ops::Status::NoOp)
+                return {false, error, {}, spline_ops::statusErrorCode(status)};
+            return {true, en ? "Border enabled" : "Border cleared", reqId};
         });
 
     bus.registerCommand(Operation::SplineDelete,
@@ -2952,44 +2912,16 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const EntityId reqId = *CommandBus::getArg<EntityId>(args, "id");
             const auto [id, sd] = resolveEditableSpline(reqId);
             if (!sd) return {false, "Entity has no spline cage"};
-            const EntityId morphOwner = scene.resolveMorphOwner(id);
-            bool morphLocked = false;
-            if (morphOwner.isValid()) {
-                if (const auto* mt = scene.morphTag(morphOwner); mt && mt->enabled && mt->mode != MorphMode::Modelling) morphLocked = true;
-            }
-            auto resolve = [&](const char* field, const auto& items, char prefix, std::vector<u32>& indices) {
-                if (!args.contains(field)) return true;
-                const ValueArgument values(args, field);
-                const auto& list = values.value();
-                if (list.kind != FrameValue::Kind::Array) return false;
-                std::unordered_set<std::string_view> names;
-                for (const auto& entry : list.arrayVal) {
-                    i64 index = -1;
-                    if (exactIndex(entry, index)) {
-                        if (index < 0 || static_cast<size_t>(index) >= items.size()) return false;
-                        indices.push_back(static_cast<u32>(index));
-                    } else if (entry.kind == FrameValue::Kind::String && !entry.strVal.empty()) {
-                        names.insert(entry.strVal);
-                    } else return false;
-                }
-                for (u32 i = 0; i < items.size() && !names.empty(); ++i) {
-                    const auto& key = items[i].id;
-                    if (key.empty() ? names.erase(prefix + std::to_string(i)) : names.erase(key)) indices.push_back(i);
-                }
-                return names.empty();
-            };
+            const bool morphLocked = splineMorphLocked(scene, id);
             std::vector<u32> reqVerts, reqSegs;
-            if (!resolve("vertices", sd->cage.vertices, 'v', reqVerts) ||
-                !resolve("segments", sd->cage.segments, 'e', reqSegs)) {
+            if (!splineRows(args, "vertices", sd->cage.vertices, 'v', reqVerts) ||
+                !splineRows(args, "segments", sd->cage.segments, 'e', reqSegs)) {
                 return {false, "Choose existing spline vertices or segments", {}, "INVALID_ARGUMENT"};
             }
             const auto topo = spline_ops::buildCageTopology(sd->cage);
             const bool selected = scene.selectedEntity() == id || scene.selectedEntity() == reqId;
             const std::string liveMode = getLiveSelectionMode(state);
-            spline_ops::ElemMode em = spline_ops::ElemMode::Object;
-            if (liveMode == "vertex") em = spline_ops::ElemMode::Vertex;
-            else if (liveMode == "edge") em = spline_ops::ElemMode::Edge;
-            else if (liveMode == "polygon") em = spline_ops::ElemMode::Polygon;
+            const auto em = splineElementMode(liveMode);
 
             spline_ops::DeleteOpPlan dplan{};
             std::string derr;
@@ -3059,10 +2991,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const auto* useSel = CommandBus::getArg<bool>(args, "useSelection");
             const auto mode = getLiveSelectionMode(state);
             const bool selected = scene.selectedEntity() == id || scene.selectedEntity() == reqId;
-            spline_ops::ElemMode em = spline_ops::ElemMode::Object;
-            if (mode == "vertex") em = spline_ops::ElemMode::Vertex;
-            else if (mode == "edge") em = spline_ops::ElemMode::Edge;
-            else if (mode == "polygon") em = spline_ops::ElemMode::Polygon;
+            const auto em = splineElementMode(mode);
 
             bool hasExplicitSegs = false;
             std::vector<u32> reqSegs, selSegs, selCells;
@@ -3093,11 +3022,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 }
             }
 
-            const EntityId morphOwner = scene.resolveMorphOwner(id);
-            bool morphLocked = false;
-            if (morphOwner.isValid()) {
-                if (const auto* mt = scene.morphTag(morphOwner); mt && mt->enabled && mt->mode != MorphMode::Modelling) morphLocked = true;
-            }
+            const bool morphLocked = splineMorphLocked(scene, id);
             const u32 slot = scene.toDense(id);
             const auto parent = scene.parentOf(id);
             const bool isPatch = sd->isSurfacePatch || scene.kinds()[slot] == EntityKind::SplinePatch ||
@@ -3150,23 +3075,19 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
         });
 
     bus.registerCommand(Operation::SplineOutline,
-        [&scene, meshes, state, readDouble, resolveEditableSpline, captureCompSel, ensureSplineCageIds](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, readDouble, resolveEditableSpline, captureCompSel](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
                 return suspendHostCommand(*state, scene, args);
             }
             const EntityId reqId = *CommandBus::getArg<EntityId>(args, "id");
             const auto [id, sd] = resolveEditableSpline(reqId);
             if (!sd) return {false, "Choose an editable spline", {}, "UNSUPPORTED"};
-            const EntityId morphOwner = scene.resolveMorphOwner(id);
-            bool morphLocked = false;
-            if (morphOwner.isValid()) {
-                if (const auto* mt = scene.morphTag(morphOwner); mt && mt->enabled && mt->mode != MorphMode::Modelling) morphLocked = true;
-            }
+            const bool morphLocked = splineMorphLocked(scene, id);
             const f64 distMm = readDouble(args, "distance", std::numeric_limits<f64>::quiet_NaN());
             const bool inner = CommandBus::getArg<bool>(args, "inner") ? *CommandBus::getArg<bool>(args, "inner") : false;
 
             SplineNodeData next = *sd;
-            ensureSplineCageIds(next.cage);
+            spline_edit::ensureCanonicalCageIds(next.cage);
             std::unordered_map<std::string_view, u32> vById, sById;
             vById.reserve(next.cage.vertices.size() * 2u + 1u);
             for (u32 i = 0; i < next.cage.vertices.size(); ++i) vById.emplace(next.cage.vertices[i].id, i);
@@ -3568,53 +3489,22 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             if (!spline_ops::parseTangentAction(m, act)) {
                 return {false, "Unknown spline.tangents action: " + m, {}, "INVALID_ARGUMENT"};
             }
-            SplineNodeData next = *sd;
             std::vector<u32> verts;
             std::vector<std::string> vertIdsOut;
-            const ValueArgument vStr{args, "vertices"};
-            if (!vStr || vStr.emptyText()) return {false, "vertices array is required", {}, "INVALID_ARGUMENT"};
-            const auto& arr = vStr.value();
-            if (arr.kind != FrameValue::Kind::Array || arr.arrayVal.empty()) {
-                return {false, "vertices must be a non-empty JSON array", {}, "INVALID_ARGUMENT"};
-            }
-            std::unordered_map<std::string, u32> byId;
-            for (const auto& el : arr.arrayVal) {
-                i64 iv = -1;
-                if (exactIndex(el, iv)) {
-                    if (iv < 0 || static_cast<size_t>(iv) >= next.cage.vertices.size()) {
-                        return {false, "Unknown spline vertex", {}, "INVALID_ARGUMENT"};
-                    }
-                    verts.push_back(static_cast<u32>(iv));
-                    const auto& vid = next.cage.vertices[static_cast<size_t>(iv)].id;
-                    vertIdsOut.push_back(vid.empty() ? ("v" + std::to_string(iv)) : vid);
-                } else if (el.kind == FrameValue::Kind::String) {
-                    if (byId.empty()) {
-                        byId.reserve(next.cage.vertices.size());
-                        for (u32 i = 0; i < next.cage.vertices.size(); ++i) {
-                            const auto& key = next.cage.vertices[i].id;
-                            byId.try_emplace(key, i);
-                            if (key.empty()) byId.try_emplace("v" + std::to_string(i), i);
-                        }
-                    }
-                    const auto it = byId.find(el.strVal);
-                    if (it == byId.end()) return {false, "Unknown spline vertex: " + el.strVal, {}, "INVALID_ARGUMENT"};
-                    verts.push_back(it->second);
-                    vertIdsOut.push_back(el.strVal);
-                } else {
-                    return {false, "Invalid spline vertex reference", {}, "INVALID_ARGUMENT"};
-                }
-            }
-            const auto topo = spline_ops::buildCageTopology(next.cage);
+            if (!splineRows(args, "vertices", sd->cage.vertices, 'v', verts, &vertIdsOut))
+                return {false, "Choose valid spline vertices", {}, "INVALID_ARGUMENT"};
+            // Named vertex commands have no segment or handle references.
+            spline_ops::CageTopologyView topo{};
+            topo.vertexCount = static_cast<u32>(sd->cage.vertices.size());
             spline_ops::TangentOpPlan tplan{};
             std::string terr;
-            const auto tst = spline_ops::planSplineTangents(topo.view(), static_cast<u8>(act), verts, {}, tplan, &terr);
+            const auto tst = spline_ops::planSplineTangents(topo, static_cast<u8>(act), verts, {}, tplan, &terr);
             if (tst != spline_ops::Status::Ok) {
                 return {false, terr, {}, spline_ops::statusErrorCode(tst)};
             }
-            using Mode = spline_edit::TangentMode;
-            const auto mode = tplan.action == spline_ops::TangentAction::Equal ? Mode::Equal :
-                              tplan.action == spline_ops::TangentAction::Hard  ? Mode::Hard : Mode::Soft;
-            if (spline_edit::setVertexHandles(next.cage, tplan.vertices, mode)) scene.setSplineData(id, next, true);
+            SplineNodeData next = *sd;
+            if (spline_edit::setVertexHandles(next.cage, tplan.vertices, tplan.action))
+                scene.setSplineData(id, std::move(next), true);
             return CommandResult::fields({{"id", scene.guids()[scene.toDense(id)].toHex()},
                 {"vertices", reply::list(vertIdsOut)}}, reqId);
         });

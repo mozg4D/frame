@@ -1346,19 +1346,11 @@ u32 SceneStore::ensureDefaultMaterial() {
     return 0u;
 }
 
-static bool isNeutralDefault(const MaterialRecord& material) {
-    const MaterialRecord defaults{};
-    return material.name == "Default" && material.toParamsArray() == defaults.toParamsArray() &&
-           material.mapAssets == defaults.mapAssets && material.mapGuids == defaults.mapGuids;
-}
-
 bool SceneStore::hasUnusedGeneratedDefault(std::span<const CanonicalMesh> meshes) const {
     if (!isDefaultMaterial(0)) return false;
     const auto& first = materials_.front();
-
-    if (isMaterialReferencedLive(0, meshes)) return false;
-    for (const auto& track : animation_.tracks()) if (track.targetGuid == first.uid) return false;
-    return isNeutralDefault(first);
+    return first.omitGeneratedDefault(isMaterialReferencedLive(0, meshes),
+        std::ranges::any_of(animation_.tracks(), [&](const auto& track) { return track.targetGuid == first.uid; }));
 }
 
 u32 SceneStore::addMaterial(MaterialRecord mat) {
@@ -1367,7 +1359,7 @@ u32 SceneStore::addMaterial(MaterialRecord mat) {
         mat.uid = allocateFreshGuid();
         // Direct native construction of a placeholder has no UID. An imported
         // or authored UID is always editable, even for an identical first row.
-        if (materials_.empty() && isNeutralDefault(mat)) generatedDefaultMaterial_ = mat.uid;
+        if (materials_.empty() && mat.omitGeneratedDefault()) generatedDefaultMaterial_ = mat.uid;
     }
     if (auto it = materialGuidMap_.find(mat.uid); it != materialGuidMap_.end()) {
         // An authored replacement owns this UID even if its values match.

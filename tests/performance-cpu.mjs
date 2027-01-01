@@ -1064,7 +1064,17 @@ const {splineSampleCacheExactChecks} = (() => {
    const warm=createSplineWorker(html,frameWasm);
    for(const row of fixture.owners){
     const args={type:row.type,inputs:row.inputs,params:{...row.shape.params,...row.type==='sweep'?{profilePivot:row.inputPivots[0]}:{}}};
-    const {data}=warm('generate',args);
+    const {data,resolved}=warm('generate',args);
+    const expected=frameWasm.compileFastPatchTopology(data,resolved,{
+     mode:'cad',subdiv:0,lodScale:1,controls:true,cacheParameters:true,captureSubdivKey:true
+    });
+    // Whole plan equality includes the authored ID order, alias tasks, cap
+    // diagonals, GPU controls, angular knots, masks and incidence tables.
+    assert.throws(()=>warm('generate',{...args,patch:[0,-1]}),/device limits/);
+    const direct=warm('generate',{...args,patch:[0,0]});
+    assert.deepEqual(direct.data,data);
+    assert.deepEqual(direct.resolved,resolved);
+    assert.deepEqual(direct.compiled,expected);
     const a=compareWorkerCells(warm,frameWasm,data);
     const cold=createSplineWorker(html,frameWasm),b=compareWorkerCells(cold,frameWasm,cold('generate',args).data);
     assert.deepEqual(a.positions,b.positions,row.name+' positions');
@@ -1098,6 +1108,10 @@ function createSplineWorker(html,core){
     assert.equal(reply?.id,id);
     if(reply.error)throw Error(reply.stack||reply.error);
     if(op==='resolve')assert.equal(reply.wasmStats.cageResolves,1);
+    if(op==='generate'){
+      assert.ok(reply.result.sgo instanceof Uint8Array);
+      return core.decodeGenerator(reply.result);
+    }
     return reply.result;
   };
 }
@@ -1211,7 +1225,7 @@ const {coldConstructionPipelineChecks} = (() => {
 async function coldConstructionPipelineChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],check=async(name,fn)=>{await fn();checks.push({name,pass:true});};
  try{
-  const source=extractBetween(html,'async function evaluate(n){','for(const n of nodes)if(supported.has(n.type)&&n.engineIndex'),buildSource=extractBetween(html,'function coldConstructible(n)','function beginColdBuilds()');
+  const source=extractBetween(html,'async function evaluate(n){','for(const n of nodes)if(supported.has(n.type)&&n.engineIndex'),buildSource=extractBetween(html,'function constructible(n)','function constructionPool(');
   function fixture({type='cube',enabled=true,baked=false,rejectBuild=false,earlyRelease=true,dependencyOnSecond=false}={}){
    const nodes=['first','second'].map((id,index)=>({id,nativeHash:id,type,enabled,params:{index},tags:[],...baked?{engineIndex:index}:{}})),gpuEntered=deferred(),gpuRelease=deferred(),secondWorker=deferred(),events=[],state=new Map();let activePlans=0,maxPlans=0;
    const data=()=>({version:2,vertices:{a:[0,0,0]},segments:{},sequences:[],freeHandles:{}});
@@ -1219,11 +1233,11 @@ async function coldConstructionPipelineChecks(){
    const dataOwner=new WeakMap();
    const call=async(_lane,operation,args)=>{if(operation==='resolve'){const owner=dataOwner.get(args.data);await buildNow(args.data,(owner?.id||'node')+':'+(owner?.type||type));return {fills:[{id:'0',loops:[]}],diagnostics:{}};}events.push(operation+':'+args.params.index);if(args.params.index===1&&(type!=='cube'||!enabled||baked))secondWorker.resolve();const d=data();dataOwner.set(d,nodes[args.params.index]);return {data:d};};
    const buildNow=async(_data,key)=>{events.push('worker:'+key);activePlans++;maxPlans=Math.max(maxPlans,activePlans);if(key.startsWith('second'))secondWorker.resolve();await new Promise(resolve=>setTimeout(resolve,0));activePlans--;events.push('workerDone:'+key);if(rejectBuild&&key.startsWith('first'))throw Error('worker failed');return {report:{cells:1},unchanged:false};};
-   const env={nodes,sweepJobs:0,node:id=>nodes.find(n=>n.id===id),profiles:new Map(),sourceLinks:()=>[],publicationChanged:false,engine,call,buildNow,states:state,solids:new Set(type==='cube'?['cube']:[]),generators:new Set(type==='extrude'?['extrude']:[]),polygonGenerator:()=>false,supported:new Set([type]),special:new Set(),bakedHashes:new Set(baked?nodes.map(n=>n.nativeHash):[]),isEditing:()=>false,isEditable:()=>false,patchConfig:()=>({mode:'cad',subdiv:8,autoLod:false}),frameSplineTopologyKey:()=>'t',isTopologicalCellPlan:()=>true,offsetDisplayBases:new WeakMap(),ringParameters:new WeakMap(),frameValueKey:JSON.stringify,shape:n=>({type:n.type,params:n.params}),liveVersions:new Map(),liveChanges:new Map(),generatorSources:()=>[],directSurfaces:new WeakMap(),resolvedCages:new WeakMap(),generatedSources:new WeakMap(),loadFont:async()=>{},FrameHash:{newId:()=>{throw Error('Unexpected owner creation');}},K:()=>({createSplineData:data,classifySurfaceKinds:(_,fills)=>({gpuCells:fills.length,knownSurfaceKinds:{flat:fills.length,translation:0,ruled:0}})}),current:()=>null,renderAttributes:()=>{},generate:()=>{throw Error('Unexpected generator input');},mergeData:()=>{throw Error('Unexpected merge');},dependenciesFor:n=>dependencyOnSecond&&n.id==='first'?[nodes[1]]:[],seen:new Set(),evaluating:new Set(),pending:new Map(),dirty:false,parallel:true,lanes:new Map(),coldBuilds:{ready:Promise.resolve(),globalFence:Promise.resolve(),next:0,groups:[{id:0,threads:1,tail:Promise.resolve()}]},constructionSerial:Promise.resolve(),buildSerial:Promise.resolve()};
+   const env={nodes,sweepJobs:0,node:id=>nodes.find(n=>n.id===id),profiles:new Map(),sourceLinks:()=>[],publicationChanged:false,engine,call,buildNow,states:state,solids:new Set(type==='cube'?['cube']:[]),generators:new Set(type==='extrude'?['extrude']:[]),polygonGenerator:()=>false,supported:new Set([type]),special:new Set(),bakedHashes:new Set(baked?nodes.map(n=>n.nativeHash):[]),isEditing:()=>false,isEditable:()=>false,patchConfig:()=>({mode:'cad',subdiv:8,autoLod:false}),frameSplineTopologyKey:()=>'t',offsetDisplayBases:new WeakMap(),ringParameters:new WeakMap(),frameValueKey:JSON.stringify,shape:n=>({type:n.type,params:n.params}),liveVersions:new Map(),liveChanges:new Map(),generatorSources:()=>[],directSurfaces:new WeakMap(),resolvedCages:new WeakMap(),generatedSources:new WeakMap(),loadFont:async()=>{},FrameHash:{newId:()=>{throw Error('Unexpected owner creation');}},K:()=>({createSplineData:data,classifySurfaceKinds:(_,fills)=>({gpuCells:fills.length,knownSurfaceKinds:{flat:fills.length,translation:0,ruled:0}})}),current:()=>null,renderAttributes:()=>{},generate:()=>{throw Error('Unexpected generator input');},mergeData:()=>{throw Error('Unexpected merge');},dependenciesFor:n=>dependencyOnSecond&&n.id==='first'?[nodes[1]]:[],seen:new Set(),evaluating:new Set(),pending:new Map(),dirty:false,parallel:true,lanes:new Map(),pool:{next:0,groups:[{id:0,tail:Promise.resolve()}]},constructionSerial:Promise.resolve(),buildSerial:Promise.resolve()};
    env.requireEvaluationScene=Function(extractFunction(html,'requireEvaluationScene')+';return requireEvaluationScene;')();env.evaluationSpace=engine.scene;
    const versions=extractBetween(html,'function createCageVersions()','function restore(n,s)');
    const names=Object.keys(env),values=Object.values(env),evaluate=Function(...names,versions+'\n'+buildSource+'\n'+(earlyRelease?source:replaceCode(source,'await finishConstruction?.();','',{all:true}))+';return evaluate;')(...values);
-   return {nodes,engine,events,evaluate,gpuEntered,gpuRelease,secondWorker,state,get groupTail(){return env.coldBuilds.groups[0].tail;},get maxPlans(){return maxPlans;}};
+   return {nodes,engine,events,evaluate,gpuEntered,gpuRelease,secondWorker,state,get groupTail(){return env.pool.groups[0].tail;},get maxPlans(){return maxPlans;}};
   }
   const timeout=async p=>{let timer;try{return await Promise.race([p,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Cold construction overlap timed out')),1000);})]);}finally{clearTimeout(timer);}};
   await check('Next cold worker build overlaps prior GPU publication while the native build plan remains serial',async()=>{const f=fixture(),first=f.evaluate(f.nodes[0]),second=f.evaluate(f.nodes[1]);await timeout(f.gpuEntered.promise);await timeout(f.secondWorker.promise);assert.ok(!f.events.includes('gpuDone:first'));f.gpuRelease.resolve();await Promise.all([first,second]);assert.equal(f.maxPlans,1);assert.ok(f.events.indexOf('worker:second:cube')>f.events.indexOf('workerDone:first:cube'));assert.ok(f.events.indexOf('worker:second:cube')<f.events.indexOf('gpuDone:first'));});
@@ -1243,33 +1257,38 @@ export {coldConstructionPipelineChecks};
 // Cold construction groups
 export async function coldConstructionGroupChecks(){
   const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-  const body=extractBetween(html,'let coldBuilds=null;','function generatedResult(');
+  const body=extractBetween(html,'let holdingWorkers=false;','function generatedResult(');
+  const guard=extractFunction(html,'requireEvaluationScene');
   function createBatch(count,threads){
-    const lanes=new Map();
-    const api=Function('nodes','navigator','lanes',body+
-      ';return {beginColdBuilds,withColdConstruction,endColdBuilds,get state(){return coldBuilds;}};')(
-      new Array(count),{hardwareConcurrency:threads},lanes);
-    api.beginColdBuilds();
-    return {api,lanes};
+    const lanes=new Map(),engine={scene:{}};
+    const api=Function('navigator','lanes','engine',body+guard+
+      ';let running=null;return {constructionPool,withConstruction,holdWorkers,releaseConstructionWorkers,requireEvaluationScene};')(
+      {hardwareConcurrency:threads},lanes,engine);
+    const pool=api.constructionPool(count),space=engine.scene;
+    const run=work=>api.withConstruction(pool,job=>{
+      api.requireEvaluationScene(engine,space);
+      return work(job);
+    });
+    return {api,lanes,engine,pool,run};
   }
   const checks=[];
   for(const [n,t,expected] of [[0,0,1],[1,16,1],[8,5,4],[12,1,1],[7,32,7]]){
-    const {api}=createBatch(n,t);
-    assert.equal(api.state.groups.length,expected);
-    api.endColdBuilds();
+    const {api,pool}=createBatch(n,t);
+    assert.equal(pool.groups.length,expected);
+    api.releaseConstructionWorkers();
   }
   checks.push({name:'Lane ownership follows live owners and hardware concurrency',pass:true});
-  const {api,lanes}=createBatch(4,3),first=Promise.withResolvers(),published=Promise.withResolvers();
+  const {api,lanes,engine,run}=createBatch(4,3),first=Promise.withResolvers(),published=Promise.withResolvers();
   const gpu=Promise.withResolvers(),entered=[];
-  const a=api.withColdConstruction(async ({group,finish})=>{
+  const a=run(async ({group,finish})=>{
     entered.push(group.id);
     await first.promise;
     finish();
     finish();
     await gpu.promise;
   });
-  const b=api.withColdConstruction(async ({group})=>{entered.push(group.id);});
-  const c=api.withColdConstruction(async ({group})=>{entered.push(group.id);published.resolve();});
+  const b=run(async ({group})=>{entered.push(group.id);});
+  const c=run(async ({group})=>{entered.push(group.id);published.resolve();});
   await b;
   assert.deepEqual(entered,[0,1]);
   first.resolve();
@@ -1278,25 +1297,29 @@ export async function coldConstructionGroupChecks(){
   gpu.resolve();
   await Promise.all([a,c]);
   checks.push({name:'Release admits the next owner before prior GPU publication',pass:true});
-  await assert.rejects(api.withColdConstruction(()=>{throw Error('failed construction');}),/failed construction/);
-  await Promise.all([0,1].map(()=>api.withColdConstruction(()=>{})));
+  await assert.rejects(run(()=>{throw Error('failed construction');}),/failed construction/);
+  await Promise.all([0,1].map(()=>run(()=>{})));
   checks.push({name:'Failed construction releases its lane',pass:true});
   const wait=Promise.withResolvers(),pending=Promise.withResolvers();
   let terminated=false;
-  lanes.set('cold:0:0',{worker:{terminate(){terminated=true;}},pending:new Map([[0,pending]])});
+  lanes.set('build:0',{worker:{terminate(){terminated=true;}},pending:new Map([[0,pending]])});
   lanes.set(0,{worker:{terminate(){assert.fail('The foreground worker must survive');}}});
-  const active=api.withColdConstruction(async()=>wait.promise);
-  const next=api.withColdConstruction(()=>{});
-  const stale=api.withColdConstruction(()=>assert.fail('Stale work reached a new scene'));
+  api.holdWorkers(true);
+  api.releaseConstructionWorkers();
+  assert(!terminated&&lanes.has('build:0'));
+  checks.push({name:'A held control gesture keeps its worker across adjacent poses',pass:true});
+  const active=run(async()=>wait.promise);
+  const next=run(()=>{});
+  const stale=run(()=>assert.fail('Stale work reached a new scene'));
   await next;
-  api.endColdBuilds();
-  api.beginColdBuilds();
+  engine.scene={};
+  api.holdWorkers(false);
   wait.resolve();
   await Promise.all([active,assert.rejects(stale,{name:'AbortError'}),assert.rejects(pending.promise,{name:'AbortError'})]);
   assert(terminated);
   assert.deepEqual([...lanes.keys()],[0]);
-  api.endColdBuilds();
-  await assert.rejects(api.withColdConstruction(()=>{}),{name:'AbortError'});
+  api.releaseConstructionWorkers();
+  await assert.rejects(run(()=>{}),{name:'AbortError'});
   checks.push({name:'Scene replacement aborts pending cold work and preserves the foreground worker',pass:true});
   return {pass:true,native:false,checks};
 }

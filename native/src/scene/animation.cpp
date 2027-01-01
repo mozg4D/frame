@@ -1470,60 +1470,6 @@ u64 AnimationSystem::entityTrackFingerprint(Guid128 target, f64 frame) const {
     return h;
 }
 
-namespace {
-
-// Build the transform path once for all curve samples. The scene owns both
-// frames and tracks for the duration of this synchronous read.
-struct MotionPath {
-    struct Node {
-        const SceneFrame* local;
-        const AnimationTrack* channels[9]{};
-    };
-    std::vector<Node> nodes;
-    f64 first = std::numeric_limits<f64>::infinity();
-    f64 last = -std::numeric_limits<f64>::infinity();
-
-    MotionPath(const SceneStore& scene, EntityId id, std::span<const AnimationTrack> tracks) {
-        if (!id.isValid() || !scene.isAlive(id)) return;
-        const Guid128 owner = scene.guids()[scene.toDense(id)];
-        std::unordered_map<Guid128, size_t, Guid128Hash> ancestors;
-        for (auto cur = id; cur.isValid() && scene.isAlive(cur); cur = scene.transformParentOf(cur)) {
-            if (nodes.size() == scene.count()) { nodes.clear(); return; }
-            const u32 slot = scene.toDense(cur);
-            if (cur != id) ancestors.emplace(scene.guids()[slot], nodes.size());
-            nodes.push_back({&scene.localFrames()[slot]});
-        }
-        for (const auto& tr : tracks) {
-            const u8 axis = static_cast<u8>(tr.channel);
-            if (axis > 8 || tr.keys.empty()) continue;
-            size_t index = 0;
-            if (tr.targetGuid != owner) {
-                if (ancestors.empty()) continue;
-                const auto it = ancestors.find(tr.targetGuid);
-                if (it == ancestors.end()) continue;
-                index = it->second;
-            }
-            nodes[index].channels[axis] = &tr;
-            first = std::min(first, tr.keys.front().frame);
-            last = std::max(last, tr.keys.back().frame);
-        }
-    }
-
-    Mat4d worldMm(f64 frame) const {
-        Mat4d acc = Mat4d::identity();
-        for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
-            PsrEval pe;
-            for (const auto* tr : it->channels)
-                if (tr) setPsrValue(pe, *it->local, tr->channel, tr->evaluate(frame));
-            const auto local = it->local->millimetres();
-            acc = Mat4d::mulAffine(acc, pe.mask ? applyPsrValues(local, pe) : local);
-        }
-        return acc;
-    }
-};
-
-} // namespace
-
 bool SceneStore::bindTimedGraph(std::span<const EntityId> owners, TimedGraph& out, bool nativeTracks) const {
     TargetGraph graph;
     graph.requested = owners;
@@ -1575,82 +1521,37 @@ std::vector<SceneFrame> SceneStore::queryWorldTransforms(std::span<const EntityI
     return samples;
 }
 
-bool SceneStore::sampleTimedTrajectory(EntityId owner,
-                                       std::optional<f64> queryFrame,
-                                       u32 sampleCount,
-                                       editor::anim_edit::TimedGraphResult& out,
-                                       std::string* outError) const {
-    out = {};
-    if (!owner.isValid() || !isAlive(owner)) {
-        if (outError) *outError = "Entity not alive";
-        return false;
-    }
+std::optional<editor::anim_edit::AuthorPose> SceneStore::readAuthorPose(EntityId owner, f64 frame) const {
+    using namespace editor::anim_edit;
     TimedGraph graph;
-    if (!bindTimedGraph({&owner, 1}, graph, true)) {
-        if (outError) *outError = "Transform dependency cycle";
-        return false;
-    }
-    editor::anim_edit::TimedGraphRequest req{};
-    req.mode = editor::anim_edit::TimedGraphMode::Trajectory;
-    req.morphEditActive = hasActiveMorphEditSession();
-    req.hasSampleFrame = queryFrame.has_value();
-    req.timeSecOrFrame = queryFrame.value_or(animation_.timeline().currentFrame);
-    req.fps = animation_.timeline().fps;
-    req.startFrame = animation_.timeline().startFrame;
-    req.endFrame = animation_.timeline().endFrame;
-    req.sampleCount = sampleCount;
-    return graph.evaluate(req, out, outError) == editor::anim_edit::Status::Ok;
+    if (!bindTimedGraph({&owner, 1}, graph, true)) return std::nullopt;
+    TimedGraphRequest req{};
+    req.mode = TimedGraphMode::AuthorFrame;
+    req.timeSecOrFrame = frame;
+    TimedGraphResult out;
+    if (graph.evaluate(req, out) != Status::Ok) return std::nullopt;
+    return out.pose;
 }
 
-Mat4d AnimationSystem::evaluateEntityWorldMm(const SceneStore& scene, EntityId id, f64 frame) const {
-    return MotionPath(scene, id, tracks_).worldMm(frame);
+bool SceneStore::sampleEntityMotionPath(EntityId owner, u32 samples, editor::anim_edit::TimedGraphResult& out) const {
+    using namespace editor::anim_edit;
+    out = {};
+    if (!animation_.hasTracks() || !isAlive(owner)) return false;
+    TimedGraph graph;
+    if (!bindTimedGraph({&owner, 1}, graph, true)) return false;
+    const auto frames = animation_.collectKeyFrames(guids_[toDense(owner)]);
+    TimedGraphRequest req{};
+    req.mode = TimedGraphMode::MotionPath;
+    req.sampleCount = samples;
+    req.markerFrames = frames;
+    req.startFrame = animation_.timeline().startFrame;
+    return graph.evaluate(req, out) == Status::Ok &&
+           (!out.trajectorySamples.empty() || !out.trajectoryKeys.empty());
 }
 
 std::function<void(SceneStore&)> AnimationSystem::captureUnkeyedAuthoringRestorer(
     SceneStore& scene, Guid128 target, AnimChannelKind channel, std::string_view propertyPath) const {
     return captureUnkeyedAuthoring(scene, target, channel, propertyPath);
-}
-
-Mat4d AnimationSystem::evaluateParentWorldMm(const SceneStore& scene, EntityId id, f64 frame) const {
-    if (!id.isValid() || !scene.isAlive(id)) return Mat4d::identity();
-    return evaluateEntityWorldMm(scene, scene.transformParentOf(id), frame);
-}
-
-bool AnimationSystem::sampleEntityMotionPath(const SceneStore& scene,
-                                             EntityId id,
-                                             u32 samples,
-                                             std::vector<Vec3d>& outWorldPts,
-                                             std::vector<Vec3d>& outKeyWorldPts,
-                                             std::vector<f64>* outKeyFrames, f64 mmToOutput) const {
-    outWorldPts.clear();
-    outKeyWorldPts.clear();
-    if (outKeyFrames) outKeyFrames->clear();
-    if (!id.isValid() || !scene.isAlive(id) || tracks_.empty()) return false;
-
-    const u32 slot = scene.toDense(id);
-    const Guid128 guid = scene.guids()[slot];
-
-    const MotionPath path(scene, id, tracks_);
-    if (path.first > path.last) return false;
-    const auto evalWorldAt = [&](f64 frame) {
-        return path.worldMm(frame).translationVec() * mmToOutput;
-    };
-
-    const u32 n = std::clamp(samples, 8u, 256u);
-    outWorldPts.reserve(n + 1);
-    const f64 f0 = std::max(timeline_.startFrame, path.first);
-    const f64 f1 = path.last;
-    if (!std::isfinite(f0) || !std::isfinite(f1) || f1 < f0) return false;
-    for (u32 i = 0; i <= n; ++i) {
-        const f64 f = (f1 > f0) ? std::lerp(f0, f1, static_cast<f64>(i) / static_cast<f64>(n)) : f0;
-        outWorldPts.push_back(evalWorldAt(f));
-    }
-
-    const auto kfList = collectKeyFrames(guid);
-    outKeyWorldPts.reserve(kfList.size());
-    for (f64 kf : kfList) outKeyWorldPts.push_back(evalWorldAt(kf));
-    if (outKeyFrames) *outKeyFrames = kfList;
-    return !outWorldPts.empty();
 }
 
 std::vector<f64> AnimationSystem::collectKeyFrames(Guid128 filterTarget) const {

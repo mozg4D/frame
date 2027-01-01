@@ -282,13 +282,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_view_camera_math_v1(uint32_t op,
             buf[7] = k ? farPlane - nearPlane : farPlane;
             return 1u;
         }
-        const auto p = b.toView(vec(10));
-        const f64 depth = 3.2 - p.z - orbit.z;
-        const auto point = viewPixel(p.x + orbit.x + panX, p.y + orbit.y + panY,
-            k ? halfHeight : depth * halfHeight, buf[15], buf[16]);
+        Vec2d point{};
+        const OrbitProjection view{b, orbit, panX, panY, halfHeight, buf[15], buf[16], k != 0};
+        buf[2] = view.project(vec(10), point) ? 1.0 : 0.0;
         buf[0] = buf[13] + point.x;
         buf[1] = buf[14] + point.y;
-        buf[2] = k || depth > 0 ? 1.0 : 0.0;
         return 1u;
     }
     if (op == 1u) {

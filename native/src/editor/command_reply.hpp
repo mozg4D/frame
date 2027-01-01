@@ -107,6 +107,27 @@ inline Value matrix(const auto& m, int rows) {
     return values;
 }
 
+// The same typed record projection can target a command tree or a FrameRecordTape.
+class Record {
+    Value row_;
+public:
+    explicit Record(size_t estimate) : row_(object(estimate)) {}
+    template<class T>
+    void field(std::string_view name, T&& value) {
+        reply::field(row_, name, std::forward<T>(value));
+    }
+    void numbers(std::string_view name, std::span<const f64> items) {
+        field(name, list(items));
+    }
+    template<class Fill>
+    void record(std::string_view name, size_t estimate, Fill fill) {
+        Record child(estimate);
+        fill(child);
+        field(name, child.finish());
+    }
+    Value finish() { return std::move(row_); }
+};
+
 // Project large typed arrays one record at a time. The encoder reuses
 // one row, a batch reference can read one index without decoding the reply.
 using Rows = hash::FrameValueRows;

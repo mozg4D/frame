@@ -43,7 +43,7 @@
 #include "editor/transform_gizmo.hpp"
 #include "geometry/belt_routing.hpp"
 #include "geometry/boolean_kernel_internal.hpp"
-#include "geometry/clearance_kernel.hpp"
+#include "editor/clearance_measurement.hpp"
 #include "geometry/stock_audit.hpp"
 #include "geometry/unite_kernel.hpp"
 #include "geometry/cage_resolver.hpp"
@@ -3096,13 +3096,41 @@ static void testStage3DxrPathTracerAndStreamline(JobSystem& jobs,
             inSc.setLocalTransform(wallId, Mat4d::identity());
             for (size_t j = 0; j < outerBox.indices.size(); j += 3) std::swap(outerBox.indices[j+1], outerBox.indices[j+2]);
             inMls[0] = buildMeshlets(outerBox);
-            visBuf.uploadMeshes(inMls);
-            CHECK(pt.syncMeshes(inMls, visBuf), "Replace the DXR wall with its reversed winding");
+            const render::VisBufRenderer::MeshChange wallChange{0u, &inMls[0]};
+            CHECK(visBuf.replaceMeshes({&wallChange, 1}) && pt.syncMeshes(inMls, visBuf) &&
+                  pt.accelStats().lastBlasBuildCount == 1u && pt.accelStats().lastTriangleUpload == 12u &&
+                  pt.accelStats().blasCount == 2u && pt.accelStats().compactedBlasCount == 1u,
+                  "Winding replacement rebuilds only the wall, preserving the compacted emitter");
             const auto reversed = redMask();
             std::printf("  Inside glass: emitter=%zu, mirror=%zu, reversed=%zu\n",
                         size_t(lit), size_t(std::ranges::count(reflected, 1)), size_t(std::ranges::count(reversed, 1)));
             CHECK(throughGlass == reflected && throughGlass == reversed,
                   "Glass exit refraction is independent of winding and mirror transforms");
+
+            // Force both the raster and DXR streams to grow. A second, smaller
+            // mesh in the same slot must also remove the old triangle tail.
+            const auto emitterChange = [&](MeshletizedMesh next, u32 count) {
+                inMls[1] = std::move(next);
+                const render::VisBufRenderer::MeshChange edit{1u, &inMls[1]};
+                CHECK(visBuf.replaceMeshes({&edit, 1}) && pt.syncMeshes(inMls, visBuf) &&
+                      pt.accelStats().lastBlasBuildCount == 1u && pt.accelStats().lastBlasRefitCount == 0u &&
+                      pt.accelStats().lastTriangleUpload == count && pt.accelStats().blasCount == 2u,
+                      "Topology publication unpacks only the changed emitter");
+                return redMask();
+            };
+            auto denseEmitter = primitives::makePlane(0.68f, 0.68f, 96u, 72u);
+            for (auto& p : denseEmitter.positions) p = {p.x, p.z, 0.0f};
+            denseEmitter.recomputeBounds();
+            const auto partial = emitterChange(buildMeshlets(denseEmitter), static_cast<u32>(denseEmitter.indices.size() / 3u));
+            const auto reduced = std::ranges::count(partial, 1);
+            CHECK(reduced > 0 && reduced < lit / 2, "A changed emitter reaches the very next ray query");
+            visBuf.uploadMeshes(inMls);
+            CHECK(pt.syncMeshes(inMls, visBuf) && pt.accelStats().lastBlasBuildCount == 2 &&
+                  partial == redMask(), "Sparse DXR growth matches a fresh full scene pixel for pixel");
+            const auto restored = emitterChange(buildMeshlets(extGrid), static_cast<u32>(extGrid.indices.size() / 3u));
+            CHECK(restored == throughGlass, "Shrinking the emitter restores the original pixels");
+            CHECK(pt.syncMeshes(inMls, visBuf) && !pt.accelStats().lastBlasBuildCount &&
+                  !pt.accelStats().lastTriangleUpload, "Unchanged slots never rebuild or unpack LOD0");
         }
 
         // 3. In-place Async ComputeQueue BLAS Refit (ready for Stage 4 Morph/Neira/SplinePatch!)
@@ -3114,8 +3142,10 @@ static void testStage3DxrPathTracerAndStreamline(JobSystem& jobs,
             const bool allowUpd[1] = {true};
             CHECK(pt.syncMeshes(dynMls, visBuf, allowUpd), "Built updatable BLAS (ALLOW_UPDATE)");
             CHECK(pt.accelStats().updatableBlasCount == 1, "Updatable BLAS count == 1");
-            CHECK(pt.refitMeshBlas(0, visBuf.verticesBuf().gpuAddress(), static_cast<u32>(dynMls[0].vertices.size())),
-                  "In-place ComputeQueue BLAS refit succeeded");
+            const u32 modified[] = {0};
+            CHECK(visBuf.updateMeshVerticesInPlace(0, dynMls[0], false, true) &&
+                  pt.syncMeshes(dynMls, visBuf, {}, {}, modified) && pt.accelStats().lastBlasRefitCount == 1u &&
+                  !pt.accelStats().lastTriangleUpload, "In-place ComputeQueue BLAS refit reuses all indices");
             std::printf("  ComputeQueue BLAS refit: %.3f ms\n", pt.accelStats().lastBlasRefitMs);
         }
 
@@ -3806,7 +3836,7 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
         CHECK(s8.undo() && std::abs(s8.localFrames()[s8.toDense(ea)].millimetres().m[12] - 50.0) < 1e-6,
               "C-73 Redo re-stamps manual animation override across subsequent unrelated Undo");
 
-        // C-74: Cloner child ignores Cloner transform in evaluateEntityWorldMm & sampleEntityMotionPath
+        // C-74: Cloner child ignores Cloner transform in authored poses and motion paths
         EntityCreateDesc cl8d{}; cl8d.name = "Cl8"; cl8d.kind = EntityKind::Cloner;
         cl8d.local = SceneFrame::fromMm(Mat4d::trs({1000.0, 0.0, 0.0}, {0.0, kPiD * 0.5, 0.0}, {1, 1, 1}));
         const EntityId cl8 = s8.createEntity(cl8d);
@@ -3816,12 +3846,15 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
         const Guid128 gch8 = s8.guids()[s8.toDense(ch8)];
         s8.animation().setKey(gch8, AnimChannelKind::PosX, 0.0, 10.0, InterpMode::Linear);
         s8.animation().setKey(gch8, AnimChannelKind::PosX, 60.0, 50.0, InterpMode::Linear);
-        const Vec3d w30 = s8.animation().evaluateEntityWorldMm(s8, ch8, 30.0).translationVec();
-        std::vector<Vec3d> mpPts8, mpKeys8;
-        const bool mpOk8 = s8.animation().sampleEntityMotionPath(s8, ch8, 8u, mpPts8, mpKeys8);
-        CHECK(std::abs(w30.x - 30.0) < 1e-6 && std::abs(w30.y - 20.0) < 1e-6 && std::abs(w30.z - 30.0) < 1e-6 &&
-              mpOk8 && !mpKeys8.empty() && std::abs(mpKeys8[0].x * 1000.0 - 10.0) < 1e-6,
-              "C-74 evaluateEntityWorldMm & sampleEntityMotionPath honor Cloner parent policy");
+        const auto pose8 = s8.readAuthorPose(ch8, 30.0);
+        editor::anim_edit::TimedGraphResult path8;
+        CHECK(pose8 && std::abs(pose8->world.m[12] - 30.0) < 1e-6 && std::abs(pose8->world.m[13] - 20.0) < 1e-6 &&
+              std::abs(pose8->world.m[14] - 30.0) < 1e-6 && s8.sampleEntityMotionPath(ch8, 8u, path8) &&
+              path8.trajectorySamples.size() == 9 && path8.trajectoryKeys.size() == 2 &&
+              std::abs(path8.trajectoryKeys[0].worldPos.x - 10.0) < 1e-6,
+              "C-74 authored poses and motion paths honor Cloner parent policy");
+        CHECK(s8.sampleEntityMotionPath(ch8, 513, path8) && path8.trajectorySamples.size() == 514,
+              "C-74 motion paths preserve requested resolution beyond 256 samples");
 
         // C-76 & C-80: uv.unwrap scale overflow rejected preserving Redo; mesh.replace clamps OOB material tags
         m8.push_back(primitives::makeCube(0.2f));
@@ -6993,8 +7026,9 @@ static void testCadUvToolsAndAnimationHashRoundTrip(JobSystem& jobs) {
     CHECK(std::abs(midDepth - 1.5) < 1e-4, "Animated Extrude.depth evaluates smoothly to 1.5 @ frame 30");
 
     // Verify 3D Motion Path sampling
-    std::vector<Vec3d> pathPts, keyPts;
-    CHECK(sc.animation().sampleEntityMotionPath(sc, extId, 32, pathPts, keyPts) && pathPts.size() == 33 && keyPts.size() == 2,
+    editor::anim_edit::TimedGraphResult motion;
+    CHECK(sc.sampleEntityMotionPath(extId, 32, motion) && motion.trajectorySamples.size() == 33 &&
+          motion.trajectoryKeys.size() == 2,
           "Motion path samples 3D curve & 2 keyframe markers");
 
     // Frame contract: Undo of SetKey @60 preserves current playhead (30.0)!
@@ -7078,6 +7112,19 @@ static void testCadUvToolsAndAnimationHashRoundTrip(JobSystem& jobs) {
                   world->arrayVal[12].asNumber() == 500 && matrix->arrayVal[12].asNumber() == 500 &&
                   pos->arrayVal[0].asNumber() == .5,
                   "Slice5D one timed sample retains modern and desktop legacy matrix and position units");
+        }
+        const auto path = b5d.dispatch("animation.trajectory", {{"id", box5d}, {"frame", i64(30)}});
+        CHECK(path.ok && path.value, "Slice5D trajectory uses the timed transform graph");
+        if (path.value) {
+            const auto data = path.value->take();
+            const auto* samples = data.findKey("samples");
+            const auto* keys = data.findKey("keys");
+            const auto* sample = data.findKey("sample");
+            const auto* world = sample ? sample->findKey("world") : nullptr;
+            CHECK(data.objectVal.size() == 3 && samples && samples->arrayVal.size() == 33 &&
+                  keys && keys->arrayVal.size() == 2 && sample && sample->getNumber("frame") == 30 &&
+                  world && world->arrayVal.size() == 3 && world->arrayVal[0].asNumber() == 500,
+                  "Slice5D desktop trajectory retains samples, key markers and the queried millimetre point");
         }
         CHECK(s5d.transformRevision() == revBefore &&
               std::abs(s5d.localFrames()[s5d.toDense(box5d)].millimetres().translationVec().x - 250.0) < 1e-6,
@@ -7975,8 +8022,8 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
     {
         SplineCageData sq = spline_edit::makeSquareSpline(2.0, 2.0, 0.0, 2);
         const u32 segs[4] = {0, 1, 2, 3};
-        CHECK(spline_edit::toggleBorderOnSegments(sq, segs) && sq.segments[0].boundary, "toggleBorderOnSegments marks boundary");
-        CHECK(spline_edit::toggleBorderOnSegments(sq, segs) && !sq.segments[0].boundary, "toggleBorderOnSegments clears all when all marked");
+        CHECK(editor::spline_ops::editSplineBorder(sq, segs, false) == editor::spline_ops::Status::Ok && sq.segments[0].boundary, "editSplineBorder marks boundary");
+        CHECK(editor::spline_ops::editSplineBorder(sq, segs, false) == editor::spline_ops::Status::Ok && !sq.segments[0].boundary, "editSplineBorder clears all when all marked");
 
         const u32 bVerts[1] = {0u};
         CHECK(spline_edit::bevelSplineVertices(sq, bVerts, 0.2) == 1u && sq.vertices.size() == 5, "bevelSplineVertices fillets sharp corner");
@@ -17674,8 +17721,8 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
             SplinePatchOptions spp{}; spp.subdiv = 4u; spp.autoLod = false;
             CHECK(cellsBefore.size() == 5u && evaluateSplinePatch(sq, spp, patchBefore) && !patchBefore.indices.empty(),
                   "W6.3 OP-09.07 SplinePatch resolves full 5-cell outlined frame");
-            CHECK(spline_edit::toggleBorderOnSegments(sq, outS) && sq.sourceCells.empty(),
-                  "W6.3 OP-09.07 toggleBorderOnSegments clears stale sourceCells");
+            CHECK(editor::spline_ops::editSplineBorder(sq, outS, false) == editor::spline_ops::Status::Ok && sq.sourceCells.empty(),
+                  "W6.3 OP-09.07 editSplineBorder clears stale sourceCells");
             const auto cellsAfter = resolveSplineCells(sq);
             CHECK(cellsAfter.size() == 4u && evaluateSplinePatch(sq, spp, patchAfter) && !patchAfter.indices.empty() &&
                   patchAfter.indices.size() < patchBefore.indices.size(),
@@ -19510,16 +19557,20 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
               "OP-15.01 findNextKeyFrame/findPrevKeyFrame step accurately to interior keys");
 
         // Animated parent world transform evaluated at target frame for Motion Path!
-        const Mat4d parAt30 = sc.animation().evaluateParentWorldMm(sc, chId, 30.0);
-        CHECK(std::abs(parAt30.translationVec().x - 1000.0) < 1e-4,
-              "OP-15.01 evaluateParentWorldMm evaluates animated parent at frame 30");
+        const auto pose = sc.readAuthorPose(chId, 30.0);
+        CHECK(pose && std::abs(pose->parent.translationVec().x - 1000.0) < 1e-4,
+              "OP-15.01 timed pose evaluates animated parent at frame 30");
 
-        std::vector<Vec3d> pathPts, keyPts;
-        std::vector<f64> keyFrames;
-        CHECK(sc.animation().sampleEntityMotionPath(sc, chId, 48u, pathPts, keyPts, &keyFrames),
+        editor::anim_edit::TimedGraphResult path;
+        CHECK(sc.sampleEntityMotionPath(chId, 48u, path) && path.trajectorySamples.size() == 49,
               "OP-15.01 sampleEntityMotionPath succeeds for animated child");
-        CHECK(keyPts.size() == 3u && std::abs(keyPts[1].x - 1.0) < 1e-3 && std::abs(keyPts[1].y - 1.5) < 1e-3,
-              "OP-15.01 Motion Path keyframe world coordinates include animated parent transform");
+        CHECK(path.trajectoryKeys.size() == 3 && std::abs(path.trajectoryKeys[1].worldPos.x - 1000.0) < 1e-3 &&
+              std::abs(path.trajectoryKeys[1].worldPos.y - 1500.0) < 1e-3,
+              "OP-15.01 motion key includes animated parent transform");
+        CHECK(sc.sampleEntityMotionPath(chId, 0, path) && path.trajectorySamples.empty() &&
+              path.trajectoryKeys.size() == 3 && path.keyParents.size() == 3 &&
+              std::abs(path.keyParents[1].translationVec().x - 1000.0) < 1e-4,
+              "OP-15.01 picking captures the same per-key parent without sampling a hidden polyline");
 
         // Ortho projectWorldToScreen with clipOrthoDepth=false keeps points behind ortho camera visible!
         ViewportCamera orthoCam(ViewKind::Top);
@@ -21133,14 +21184,10 @@ static void testWave4Dx12MultiQueueRetirementAndInPlaceMesh(JobSystem& jobs, con
               "W4.3 In-place vertex/meshlet update did NOT rebuild the 6 scene mega-buffers");
 
         if (pt.isSupported()) {
-            const auto& bases = visBuf.meshVertexBases();
-            const D3D12_GPU_VIRTUAL_ADDRESS baseVa = visBuf.verticesBuf().gpuAddress();
-            CHECK(pt.refitMeshBlas(0u, baseVa + static_cast<u64>(bases[0]) * sizeof(GpuVertex),
-                                   static_cast<u32>(mls[0].vertices.size())),
-                  "W4.1/W4.3 Cross-queue ComputeQueue BLAS refit succeeded on pre-flagged updatable mesh 0");
-            CHECK(pt.refitMeshBlas(1u, baseVa + static_cast<u64>(bases[1]) * sizeof(GpuVertex),
-                                   static_cast<u32>(mls[1].vertices.size())),
-                  "W4.1/W4.3 Cross-queue ComputeQueue BLAS lazy promotion + refit succeeded on static mesh 1");
+            const u32 modified[] = {0u, 1u};
+            CHECK(pt.syncMeshes(mls, visBuf, {}, {}, modified) && pt.accelStats().lastBlasRefitCount == 1u &&
+                  pt.accelStats().lastBlasBuildCount == 1u && !pt.accelStats().lastTriangleUpload,
+                  "W4.3 One submission refits mesh 0 and promotes mesh 1 without re-uploading triangles");
             CHECK(pt.accelStats().updatableBlasCount == 2u && pt.accelStats().compactedBlasCount == 0u,
                   "W4.3 Static compacted BLAS lazily promoted to updatable BLAS without full-scene BLAS rebuild");
         }
@@ -22950,6 +22997,9 @@ static void testU4lHistoryAndBatch() {
         const auto result = bs.begin(std::move(cmds), true, true, bus, created);
         CHECK(result.kind == editor::ai_detail::BatchStepResult::Kind::Done && result.allOk && !bs.active(),
               "U13b BatchSession commits and returns canonical FrameValue receipt");
+        CHECK(!result.projection.namesOnly && !result.projection.groupPresentation &&
+              !result.projection.hasSolo && !result.projection.literalSplineSuffix,
+              "Creation with a dependent rename must retain stepwise effects");
         const auto* rows = result.receipt.findKey("results");
         CHECK(rows && rows->arrayVal.size() == 2 && created.count() == 1u && created.names()[0] == "Renamed",
               "U13b BatchSession resolves $ref through the registered create and update handlers");
@@ -24167,6 +24217,23 @@ static void testU4oModelingAndAudit() {
         CHECK(spline_ops::planSplineBorder(borderTopology.view(), false, false, false, std::array<u32, 2>{0u, 1u}, bdplan, &err) == spline_ops::Status::Ok &&
               bdplan.enabled && bdplan.clearSourceCells,
               "U4o planSplineBorder enables border when any segment unmarked");
+        auto changed = sq;
+        changed.version = 4;
+        changed.sourceCells.emplace_back();
+        changed.segments[0].hasBoundary = false;
+        changed.segments[0].boundary = false;
+        changed.segments[1].hasBoundary = changed.segments[1].boundary = true;
+        const std::array<u32, 3> mix{0, 1, 0};
+        CHECK(spline_ops::editSplineBorder(changed, std::array{0u}, false, false) == spline_ops::Status::NoOp &&
+              !changed.segments[0].hasBoundary && changed.version == 4 && changed.sourceCells.size() == 1,
+              "An absent false border does not publish a new cage");
+        CHECK(spline_ops::editSplineBorder(changed, mix, true) == spline_ops::Status::MorphLocked &&
+              !changed.segments[0].boundary && changed.version == 4, "Border preflight rejects locked Morph");
+        CHECK(spline_ops::editSplineBorder(changed, mix, false) == spline_ops::Status::Ok &&
+              changed.segments[0].boundary && changed.segments[1].boundary &&
+              changed.version == 2 && changed.sourceCells.empty(), "Mixed border selection invalidates once");
+        CHECK(spline_ops::editSplineBorder(changed, mix, false, true) == spline_ops::Status::NoOp,
+              "Repeated enable is a no-op");
     }
 
     // 2. applySplineCopyOrExtrude (canonical PWA extrude with sequenced rails + version=2 + no sourceCells)
@@ -24186,6 +24253,140 @@ static void testU4oModelingAndAudit() {
               res.changed && res.railCount == 4u && sq.sourceCells.empty() && sq.version == 2 &&
               res.capEdges.size() == 4u && spline_authoring::validateSpline(sq).ok,
               "U4o applySplineCopyOrExtrude extrudes cell with valid sequenced rails and clears sourceCells");
+    }
+
+    // Keyboard selection is restored by GUID after a deleted owner is recreated.
+    {
+        std::vector<CanonicalMesh> meshes;
+        SceneStore sc;
+        sc.setCanonicalMeshesRef(&meshes);
+        const auto root = sc.createGroup(EntityId::invalid(), "Root");
+        const auto id = sc.createEntity({.name = "Profile", .kind = EntityKind::Spline, .parent = root});
+        const auto child = sc.createGroup(id, "Child");
+        const auto peer = sc.createGroup(root, "Peer");
+        const auto source = sc.guids()[sc.toDense(id)], leaf = sc.guids()[sc.toDense(child)];
+        sc.setSplineData(id, {spline_edit::makeSquareSpline(2, 2, 0, 2)}, false);
+        sc.setSelectionWithPrimary(std::array{id, peer}, id);
+        sc.clearHistory();
+        spline_edit::SplineSelection controls{{0}, {0, 1, 2, 3}};
+        EntityId owner = id;
+        std::vector<u32> cells;
+        auto mode = mesh_edit::EditMode::Edge;
+        mesh_edit::ComponentSelection mesh;
+        bool dirty = false;
+        SplineSelectionState state{controls, owner, cells, mode, mesh, dirty};
+        std::string message;
+        CommandBus bus;
+        HostViewportAccessor viewport{};
+        viewport.getEditMode = [] { return std::string("edge"); };
+        viewport.syncComponentSelection = [&](EntityId, std::string_view, std::span<const std::string>) {
+            controls.clear();
+        };
+        viewport.readComponentSelection = [&](EntityId, std::string_view, std::vector<std::string>& ids) {
+            if (!dirty) return false;
+            dirty = false;
+            for (const auto edge : controls.segments) ids.push_back("e" + std::to_string(edge));
+            return true;
+        };
+        registerCoreSceneCommands(bus, sc, nullptr, &meshes, nullptr, std::move(viewport));
+        CHECK(state.erase(sc, id, id, message) && !sc.findByGuid(source).isValid() && !sc.findByGuid(leaf).isValid() &&
+              sc.selectedEntity() == peer && sc.parentOf(peer) == root && controls.empty() && sc.undoDepth() == 1,
+              "Delete last spline elements removes one subtree in one transaction");
+        dirty = false; // The deleted state was queried before the shortcut.
+        CHECK(bus.dispatch("edit.history", {{"action", std::string("undo")}}).ok && !dirty &&
+              owner == sc.findByGuid(source) && owner.isValid() && owner == sc.selectedEntity() &&
+              sc.parentOf(owner) == root && sc.parentOf(sc.findByGuid(leaf)) == owner &&
+              controls.vertices == std::vector<u32>{0} && controls.segments == std::vector<u32>({0, 1, 2, 3}),
+              "Undo restores the selected controls on the re-created source");
+        CHECK(bus.dispatch("edit.history", {{"action", std::string("redo")}}).ok && !dirty &&
+              controls.empty() && !sc.findByGuid(source).isValid() &&
+              sc.selectedEntity() == peer && sc.parentOf(peer) == root, "Redo removes only the original subtree");
+        CHECK(bus.dispatch("edit.history", {{"action", std::string("undo")}}).ok &&
+              state.erase(sc, owner, owner, message) && !sc.findByGuid(source).isValid() && sc.redoDepth() == 0,
+              "An immediate second Delete targets the restored controls and clears Redo");
+    }
+    {
+        SceneStore sc;
+        const auto patch = sc.createEntity({.name = "Patch", .kind = EntityKind::SplinePatch});
+        const auto create = [&](std::string name) {
+            return sc.createEntity({.name = std::move(name), .kind = EntityKind::Spline, .parent = patch});
+        };
+        const auto first = create("First"), second = create("Second");
+        const auto secondGuid = sc.guids()[sc.toDense(second)];
+        auto square = spline_edit::makeSquareSpline(2, 2, 0, 2);
+        square.sourceCells = resolveSplineCells(square);
+        std::array<SplineCageData, 2> pair{square, square};
+        for (auto& v : pair.back().vertices) v.pos.x += 4;
+        sc.setSplineData(first, {spline_generators::mergePatchSources(pair)}, false);
+        square.sourceCells.clear(); // This source must resolve in the displayed frame.
+        sc.setSplineData(second, {square}, false);
+        sc.setSelectionWithPrimary(std::array{patch}, patch);
+        sc.clearHistory();
+        spline_edit::SplineSelection controls;
+        EntityId owner = first;
+        std::vector<u32> cells{0, 99};
+        auto mode = mesh_edit::EditMode::Polygon;
+        mesh_edit::ComponentSelection mesh;
+        bool dirty = false;
+        SplineSelectionState state{controls, owner, cells, mode, mesh, dirty};
+        std::string message;
+        CHECK(!state.erase(sc, first, patch, message) && sc.undoDepth() == 0 &&
+              sc.splineData(first)->cage.segments.size() == 8 && sc.isAlive(second), "Reject stale mixed Patch cells before publication");
+        cells = {2, 0};
+        CHECK(state.erase(sc, first, patch, message) && sc.splineData(first)->cage.segments.size() == 4 &&
+              !sc.findByGuid(secondGuid).isValid() && sc.isAlive(patch) && cells.empty() && sc.undoDepth() == 1,
+              "Delete addresses each Patch source and retains the unselected loop");
+        CHECK(sc.undo() && sc.splineData(first)->cage.segments.size() == 8 &&
+              sc.parentOf(sc.findByGuid(secondGuid)) == patch && cells == std::vector<u32>({2, 0}),
+              "Undo restores mixed cells, the second source and global selection order");
+        CHECK(sc.redo() && cells.empty() && sc.splineData(first)->cage.segments.size() == 4 &&
+              !sc.findByGuid(secondGuid).isValid(), "Redo reapplies all selected cells together");
+    }
+
+    {
+        std::vector<CanonicalMesh> meshes(1);
+        SceneStore sc;
+        sc.setCanonicalMeshesRef(&meshes);
+        const auto patch = sc.createEntity({.name = "Patch", .kind = EntityKind::SplinePatch, .meshIndex = 0});
+        spline_edit::SplineSelection controls;
+        EntityId owner = patch;
+        std::vector<u32> cells;
+        auto mode = mesh_edit::EditMode::Polygon;
+        mesh_edit::ComponentSelection mesh;
+        bool dirty = false;
+        SplineSelectionState state{controls, owner, cells, mode, mesh, dirty};
+        std::string message;
+        CHECK(!state.erase(sc, patch, patch, message), "An empty Patch selection never deletes the object");
+        cells = {0};
+        CHECK(!state.erase(sc, patch, patch, message) && sc.isAlive(patch), "An empty Patch has no polygon addresses");
+
+        const auto group = sc.createGroup(EntityId::invalid(), "Group");
+        const auto add = [&](EntityId parent) {
+            const auto id = sc.createEntity({.name = "Square", .kind = EntityKind::Spline, .parent = parent});
+            sc.setSplineData(id, {spline_edit::makeSquareSpline(2, 2, 0, 2)}, false);
+            return id;
+        };
+        const auto a = add(group), b = add(group);
+        const auto inst = sc.createEntity({.name = "Instance", .kind = EntityKind::Instance, .parent = patch,
+                                           .instanceParams = {sc.guids()[sc.toDense(group)], {}}});
+        owner = add(patch);
+        const auto source = sc.guids()[sc.toDense(owner)];
+        sc.setSelectionWithPrimary(std::array{patch}, patch);
+        sc.clearHistory();
+        cells = {2, 1};
+        CHECK(!state.erase(sc, owner, patch, message) && sc.undoDepth() == 0 && sc.isAlive(owner) &&
+              sc.isAlive(a) && sc.isAlive(b) && sc.isAlive(inst), "Mixed Instance cells reject the entire edit");
+        meshes[0].triCellIds = {0, 2, 2, 1};
+        cells = {2};
+        state.updateFaces(sc, patch);
+        CHECK(mesh.faces == std::vector<u32>({1, 2}), "Mirror selected cells onto matching rendered triangles");
+        CHECK(state.erase(sc, owner, patch, message) && !sc.findByGuid(source).isValid() && mesh.faces.empty() &&
+              sc.isAlive(inst) && sc.isAlive(a) && sc.isAlive(b), "Address a direct source after a two-cage Instance");
+        meshes[0].triCellIds = {2, 1, 0, 2};
+        CHECK(sc.undo() && owner == sc.findByGuid(source) && sc.parentOf(owner) == patch &&
+              cells == std::vector<u32>{2} && mesh.faces == std::vector<u32>({0, 3}),
+              "Undo maps the saved cell to current triangle rows");
+        CHECK(sc.redo() && mesh.faces.empty() && cells.empty() && sc.isAlive(inst), "Redo clears both polygon selections");
     }
 
     // 3. planMaterialRemapRanges (exact match + edgeOrigins provenance fallback)
@@ -24302,9 +24503,9 @@ static void testU4oModelingAndAudit() {
         qo.excludedPairTuples = {{"b", "a"}};
         qo.excludedPairRaw = {"a|b", "d|c"};
         CHECK(clearance::planClearanceQuery(qo, qp, &qerr) == clearance::QueryPlanStatus::Ok &&
-              std::abs(qp.unitDirection.x - 0.6) < 1e-12 && std::abs(qp.unitDirection.y - 0.8) < 1e-12 &&
+              std::abs(qp.direction.x - 0.6) < 1e-12 && std::abs(qp.direction.y - 0.8) < 1e-12 &&
               qp.clearanceMargin == 0.0 && qp.excludedPairs.size() == 2u &&
-              qp.excludedPairs[0] == "a|b" && qp.excludedPairs[1] == "c|d",
+              qp.excludedPairs.contains("a|b") && qp.excludedPairs.contains("c|d"),
               "U4o planClearanceQuery normalizes direction, clamps margin, and deduplicates sorted pairs");
 
         clearance::ProjectionInterval iv{};
@@ -24339,13 +24540,16 @@ static void testU4oModelingAndAudit() {
         const auto bad = stock_audit::auditStockBatch(std::span(&sh1, 1), -1.0, 0.0, false);
         CHECK(!bad.ok && !bad.error.empty(), "U4o auditStockBatch rejects negative cutterAllowance");
 
-        const auto ok = stock_audit::auditStockBatch(std::span(&sh1, 1), 3.0, 0.0, false);
-        CHECK(ok.ok && ok.summary.sheetCount == 1u &&
-              std::abs(ok.summary.sheetAreaMm2 - 10000.0) < 1.0 &&
-              std::abs(ok.summary.installedAreaMm2 - 2000.0) < 1.0 &&
-              std::abs(ok.summary.spareAreaMm2 - 1000.0) < 1.0 &&
-              ok.summary.installedCount == 1u && ok.summary.spareCount == 1u &&
-              ok.spares.size() == 1u && ok.clearanceViolations.size() == 1u,
+        const stock_audit::StockSheetInput batch[]{sh1, {}, sh1};
+        const auto ok = stock_audit::auditStockBatch(batch, 3.0, 6.0, false);
+        CHECK(ok.ok && ok.summary.sheetCount == 2u &&
+              std::abs(ok.summary.sheetAreaMm2 - 20000.0) < 1.0 &&
+              std::abs(ok.summary.installedAreaMm2 - 4000.0) < 1.0 &&
+              std::abs(ok.summary.spareAreaMm2 - 2000.0) < 1.0 &&
+              ok.summary.installedCount == 2u && ok.summary.spareCount == 2u &&
+              ok.summary.totalYieldPct == ok.sheets.at(0).totalYieldPct &&
+              ok.spares.size() == 2u && ok.clearanceViolations.size() == 2u &&
+              ok.spares[1].sheetIndex == 1u && ok.clearanceViolations[1].sheetIndex == 1u,
               "U4o auditStockBatch computes multi-sheet summary, spares, and flattened violations");
     }
 
@@ -24422,6 +24626,36 @@ static void testU4oModelingAndAudit() {
             "{\"op\":\"call\",\"tool\":\"stock.audit\",\"args\":{\"cutterAllowance\":-2}}", bus, sc);
         CHECK(badStock.find("\"ok\":false") != std::string::npos,
               "U4o Desktop stock.audit rejects negative cutterAllowance");
+
+        // Rejected edits preserve Redo. A repeated border assignment does not
+        // publish an extra Undo or replace missing attributes with defaults.
+        const EntityId source = bus.dispatch("scene.create", {{"type", std::string("square")}}).affectedEntity;
+        CHECK(bus.dispatch("scene.convert", {{"id", source}}).ok, "Convert the Delete fixture");
+        const auto sourceGuid = sc.guids()[sc.toDense(source)];
+        const auto& sourceCage = sc.splineData(source)->cage;
+        const std::string first = sourceCage.segments.front().id;
+        const std::string firstVertex = sourceCage.vertices.front().id;
+        hash::FrameValue allEdges = hash::FrameValue::makeArray();
+        for (const auto& e : sourceCage.segments) allEdges.arrayVal.push_back(hash::FrameValue::makeString(e.id));
+        auto vertices = hash::FrameValue::makeArray(), missing = hash::FrameValue::makeArray();
+        vertices.arrayVal.push_back(hash::FrameValue::makeString(firstVertex));
+        missing.arrayVal.push_back(hash::FrameValue::makeString("absent"));
+        const auto border = [&]() {
+            return bus.dispatch("spline.border", {{"id", source}, {"segments", std::ref(allEdges)}, {"enabled", true}});
+        };
+        sc.clearHistory();
+        CHECK(border().ok && border().ok && sc.undoDepth() == 1 && sc.undo() &&
+              !sc.splineData(source)->cage.segments.front().boundary, "Border operations share one effective change");
+        CHECK(!bus.dispatch("spline.delete", {{"id", source}, {"segments", std::ref(missing)}}).ok &&
+              sc.redoDepth() == 1 && sc.redo() && sc.splineData(source)->cage.segments.front().boundary,
+              "Rejected spline Delete preserves Border Redo");
+        sc.clearHistory();
+        CHECK(bus.dispatch("spline.delete", {{"id", source}, {"segments", std::ref(allEdges)},
+              {"vertices", std::ref(vertices)}}).ok &&
+              !sc.findByGuid(sourceGuid).isValid() && sc.undoDepth() == 1, "Mixed Delete removes the owner once");
+        CHECK(sc.undo() && sc.findByGuid(sourceGuid).isValid() &&
+              sc.splineData(sc.findByGuid(sourceGuid))->cage.segments.front().id == first &&
+              sc.redo() && !sc.findByGuid(sourceGuid).isValid(), "Mixed Delete restores authored IDs and replays removal");
 
         // Regression: version=2 cage with empty sourceCells resolves cells during cell extrude (SK30)
         SplineCageData v2Cage = sdInit->cage;
@@ -26280,6 +26514,29 @@ static void testSharedPwaCore(JobSystem& jobs) {
         CHECK(flattenFrameValueToTape(roundTripped, tape) && tape.size() > 8u &&
               std::memcmp(tape.data(), "FVT1", 4u) == 0,
               "U14a flattenFrameValueToTape emits valid FVT1 tape");
+        FrameRecordTape direct(0);
+        direct.field("b", -0.0);
+        direct.numbers("a", std::array{1.,2.,3.});
+        const std::string unpaired = fromUtf16(loneUnits);
+        direct.field("u", unpaired);
+        CHECK(direct.finish() == tape, "Direct FVT1 preserves signed zero, packed numbers and lone surrogates");
+        const auto project = [](auto record) {
+            record.field("empty", "");
+            record.field("wide", u64(1) << 42);
+            record.field("absent", nullptr);
+            record.field("disabled", false);
+            record.record("inner", 3, [](auto& row) {
+                row.field("empty", "empty");
+                row.numbers("range", std::array{-0., 12.});
+                row.numbers("invalid", std::array{.5, 0., std::numeric_limits<f64>::infinity()});
+            });
+            record.field("after", true);
+            return record.finish();
+        };
+        std::vector<u8> expectedTape;
+        CHECK(flattenFrameValueToTape(project(editor::reply::Record(1)), expectedTape) &&
+              project(FrameRecordTape(1)) == expectedTape,
+              "Direct FVT1 and command records agree on nested keys, repeated strings, null and non-finite fields");
         std::vector<std::string> extracted;
         CHECK(extractFrameValueStrings(wire, extracted, &err) && extracted.size() == 4u,
               "U14a extractFrameValueStrings extracts all 4 unique keys/values");
@@ -29033,16 +29290,13 @@ static void testSharedPwaCore(JobSystem& jobs) {
             CHECK(topo.components.size() == 1u && topo.contours.size() == 1u && topo.contours[0].planar,
                   "spline_authoring::resolveSplineTopology finds 1 planar contour on square");
 
-            // SetSoft on square corners makes handles non-zero & tangent-continuous
-            std::vector<std::string> allV;
-            for (const auto& v : sq.vertices) allV.push_back(v.id);
-            CHECK(spline_authoring::setSplineSoft(sq, allV, true, nullptr) &&
+            CHECK(spline_authoring::editTangents(sq, std::array{0u, 1u, 2u, 3u},
+                  spline_authoring::TangentMode::Soft, 1.0) &&
                   length(sq.segments[0].ha) > 1.0 && sq.segments[0].soft,
-                  "spline_authoring::setSplineSoft computes smooth star tangents");
+                  "spline_authoring::editTangents computes smooth star tangents");
 
             // Degree-2 vertex delete dissolves corner cleanly into 3-edge loop
-            const std::string vDel = sq.vertices[0].id;
-            const auto delRes = spline_authoring::deleteSplineElements(sq, {{vDel}, {}, true});
+            const auto delRes = spline_authoring::deleteSplineElements(sq, {std::array{0u}, {}, true});
             CHECK(delRes.vertices.size() == 1u && sq.vertices.size() == 3u && sq.segments.size() == 3u &&
                   spline_authoring::validateSpline(sq).ok,
                   "spline_authoring::deleteSplineElements dissolves degree-2 vertex cleanly");
@@ -34586,40 +34840,68 @@ static void testU3tRetopoViewportAndTools(JobSystem& jobs) {
     }
 }
 
+template<size_t N>
+static std::span<const u8> clearanceIndexBytes(const u32 (&indices)[N]) {
+    return {reinterpret_cast<const u8*>(indices), sizeof(indices)};
+}
+
 static void testEngineeringTools(JobSystem& jobs) {
     // 1. clearance_kernel: exact 3D triangle-triangle (surface-to-surface < vertex-to-vertex) + swept travel with excludePairs
     {
         // Two skew crossed strips separated by 4.5 mm along Y; endpoints are > 50 mm apart!
         clearance::ClearanceMesh stripA{};
         stripA.id = "stripA";
-        stripA.occurrenceId = "stripA#0";
+        static constexpr u32 stripIndices[]{0, 1, 2, 0, 2, 3};
         stripA.vertices = {{-100.0, 0.0, -5.0}, {100.0, 0.0, -5.0}, {100.0, 0.0, 5.0}, {-100.0, 0.0, 5.0}};
-        stripA.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+        stripA.packedIndices = clearanceIndexBytes(stripIndices);
 
         clearance::ClearanceMesh stripB{};
         stripB.id = "stripB";
-        stripB.occurrenceId = "stripB#0";
         stripB.vertices = {{-5.0, 4.5, -100.0}, {5.0, 4.5, -100.0}, {5.0, 4.5, 100.0}, {-5.0, 4.5, 100.0}};
-        stripB.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+        stripB.packedIndices = clearanceIndexBytes(stripIndices);
 
         const auto c = clearance::computeClosestPoints({stripA}, {stripB});
         CHECK(c.valid && !c.intersecting && std::abs(c.distance - 4.5) < 1e-5,
               "clearance_kernel exact skew surface-to-surface distance is 4.5 mm (far smaller than vertex-to-vertex)");
+        editor::MeasuredPart movingPart, fixedPart;
+        movingPart.meshes.push_back(stripA);
+        fixedPart.meshes.push_back(stripB);
+        movingPart.vertices = fixedPart.vertices = 4;
+        movingPart.include(0.);
+        fixedPart.include(4.5);
+        const auto noIds = [](auto&, bool) {};
+        for (auto mode : {clearance::QueryMode::Closest, clearance::QueryMode::Projection, clearance::QueryMode::Swept}) {
+            clearance::ClearanceQueryOptions request{};
+            request.mode = mode;
+            request.hasDirection = mode != clearance::QueryMode::Closest;
+            request.direction = {0.,1.,0.};
+            request.hasSweep = mode == clearance::QueryMode::Swept;
+            request.travelMax = 10.;
+            clearance::ClearanceQueryPlan plan{};
+            CHECK(clearance::planClearanceQuery(request, plan) == clearance::QueryPlanStatus::Ok,
+                  "Clearance fixture plans each measurement mode");
+            const auto tree = editor::measureGap(plan, movingPart, fixedPart, editor::reply::Record(1), noIds);
+            const auto direct = editor::measureGap(plan, movingPart, fixedPart, hash::FrameRecordTape(1), noIds);
+            std::vector<u8> tape;
+            CHECK(tree.missing == editor::MissingPart::None && direct.missing == editor::MissingPart::None &&
+                  hash::flattenFrameValueToTape(tree.fields, tape) && tape == direct.fields,
+                  "Desktop and PWA measure.gap emit byte-identical typed fields");
+        }
 
         // Swept travel: boxA (0..10 in X) sweeps along +X against blocker at X=35..45 and excluded blocker at X=15..25
         auto makeBoxMesh = [](std::string id, f64 x0, f64 x1, f64 y0, f64 y1, f64 z0, f64 z1) {
             clearance::ClearanceMesh m{};
             m.id = id;
-            m.occurrenceId = id + "#0";
             m.vertices = {
                 {x0,y0,z0}, {x1,y0,z0}, {x1,y1,z0}, {x0,y1,z0},
                 {x0,y0,z1}, {x1,y0,z1}, {x1,y1,z1}, {x0,y1,z1}
             };
-            m.indices = {
+            static constexpr u32 boxIndices[]{
                 0,2,1, 0,3,2, 4,5,6, 4,6,7,
                 0,1,5, 0,5,4, 2,3,7, 2,7,6,
                 0,4,7, 0,7,3, 1,2,6, 1,6,5
             };
+            m.packedIndices = clearanceIndexBytes(boxIndices);
             return m;
         };
         const auto mover = makeBoxMesh("mover", 0.0f, 10.0f, 0.0f, 10.0f, 0.0f, 10.0f);
@@ -34632,11 +34914,19 @@ static void testEngineeringTools(JobSystem& jobs) {
         swOpts.clearanceMargin = 2.0;
         swOpts.tolerance = 1e-4;
         swOpts.excludedPairs = {"mover|ignored"};
-        const auto sw = clearance::computeSweptClearance({mover}, {ignored, realStop}, swOpts);
+        const std::vector<clearance::ClearanceMesh> blockers{ignored, realStop};
+        const auto sw = clearance::computeSweptClearance({mover}, blockers, swOpts);
         CHECK(sw.valid && !sw.clear && sw.pairsChecked == 1u && sw.excludedPairs == 1u &&
-              sw.firstContact.hit && sw.firstContact.toId == "stop" &&
+              sw.firstContact.hit && sw.firstContact.toOccurrence == 1 &&
+              blockers[sw.firstContact.toOccurrence].id == "stop" &&
               std::abs(sw.firstContact.travel - 23.0) < 1e-2,
               "clearance_kernel swept travel ignores excludedPair and reports exact first contact at travel=23 mm (margin=2 mm)");
+        swOpts.excludedIds = {"ignored"};
+        const auto filtered = clearance::computeSweptClearance({{}, mover}, blockers, swOpts);
+        CHECK(filtered.valid && filtered.firstContact.hit && filtered.minClearance.hit &&
+              filtered.firstContact.fromOccurrence == 1 && filtered.firstContact.toOccurrence == 1 &&
+              filtered.minClearance.fromOccurrence == 1 && filtered.minClearance.toOccurrence == 1,
+              "Filtering invalid and excluded meshes preserves both input ordinals on all contacts");
     }
 
     // 2. belt_routing: CoreXY 4-corner pitch length invariance + raised vs straight return + spline & surface cage
@@ -34710,7 +35000,6 @@ static void testEngineeringTools(JobSystem& jobs) {
         s.name = "Sheet 1";
         s.sheetCage = makeRectCage(0.0, 0.0, 1000.0, 1000.0);
         s.coordScale = 1.0;
-        s.cutterAllowanceMm = 3.175;
 
         stock_audit::StockContourInput cInstalled{};
         cInstalled.id = "c1"; cInstalled.name = "Installed";
@@ -34726,7 +35015,9 @@ static void testEngineeringTools(JobSystem& jobs) {
         cSpare.consumerCount = 0u;
 
         s.contours = {cInstalled, cSpare};
-        const auto rep = stock_audit::auditStockSheet(s);
+        const auto stock = stock_audit::auditStockBatch(std::span(&s, 1), 3.175, 0.0, false);
+        CHECK(stock.ok && stock.sheets.size() == 1u, "stock_audit returns the requested sheet");
+        const auto& rep = stock.sheets.at(0);
         CHECK(rep.ok && std::abs(rep.sheetAreaMm2 - 1000000.0) < 1.0 &&
               std::abs(rep.installedYieldPct - 25.0) < 0.05 &&
               std::abs(rep.spareYieldPct - 10.0) < 0.05 &&
@@ -35052,16 +35343,17 @@ static void testHierarchyPrecision(JobSystem& jobs) {
         CHECK(huge.valid && !huge.intersecting && std::abs(huge.distance - 1e155) < 1e143,
               "B-20: 1e160 triangles compute exact 1e155 separation without overflow");
 
-        clearance::ClearanceMesh mA{"A", "A", {{0, 0, 0}, {-0.1, 0, -0.1}, {-0.1, 0, 0.1}}, {0, 1, 2}};
+        static constexpr u32 faceIndices[]{0, 1, 2}, rampIndices[]{0, 1, 2, 3, 4, 5};
+        clearance::ClearanceMesh mA{"A", {{0, 0, 0}, {-0.1, 0, -0.1}, {-0.1, 0, 0.1}}, clearanceIndexBytes(faceIndices)};
         const f64 rad01 = 0.1 * kPiD / 180.0;
         const f64 slope01 = std::tan(rad01);
         const f64 exactHit01 = 1.0 / slope01;
         const f64 xEnd01 = exactHit01 + 2.0;
         const f64 yEnd01 = 1.0 - xEnd01 * slope01;
-        clearance::ClearanceMesh mB{"B", "B", {
+        clearance::ClearanceMesh mB{"B", {
             {0.0, 1.0, -10.0}, {xEnd01, yEnd01, -10.0}, {xEnd01, yEnd01, 10.0},
             {0.0, 1.0, -10.0}, {xEnd01, yEnd01,  10.0}, {0.0, 1.0,  10.0}
-        }, {0, 1, 2, 3, 4, 5}};
+        }, clearanceIndexBytes(rampIndices)};
         clearance::SweptClearanceOptions optNan{};
         optNan.direction = {std::numeric_limits<f64>::quiet_NaN(), 0.0, 0.0};
         optNan.travelMin = 0.0;
@@ -35983,14 +36275,15 @@ static void testHistoryAndModelling(JobSystem& jobs) {
         const auto triNan = clearance::triangleTriangleDistance(
             {kNanF64, 0, 0}, {1, 0, 0}, {0, 0, 0}, {100, 0, 0}, {101, 0, 0}, {100, 0, 0});
         CHECK(!triNan.valid, "C-199 triangleTriangleDistance rejects NaN vertex");
+        static constexpr u32 singleFaceIndices[]{0, 1, 2};
         clearance::ClearanceMesh cmNan{}; cmNan.id = "A";
-        cmNan.vertices = {{kNanF64, 0, 0}, {0, 0, 0}, {0, 0, 0}}; cmNan.indices = {0, 1, 2};
+        cmNan.vertices = {{kNanF64, 0, 0}, {0, 0, 0}, {0, 0, 0}}; cmNan.packedIndices = clearanceIndexBytes(singleFaceIndices);
         clearance::ClearanceMesh cmB{}; cmB.id = "B";
-        cmB.vertices = {{100, 0, 0}, {101, 0, 0}, {100, 1, 0}}; cmB.indices = {0, 1, 2};
+        cmB.vertices = {{100, 0, 0}, {101, 0, 0}, {100, 1, 0}}; cmB.packedIndices = clearanceIndexBytes(singleFaceIndices);
         CHECK(!clearance::computeClosestPoints({cmNan}, {cmB}).valid,
               "C-199 computeClosestPoints rejects all-NaN mesh");
         clearance::ClearanceMesh cmClean{}; cmClean.id = "C";
-        cmClean.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}; cmClean.indices = {0, 1, 2};
+        cmClean.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}; cmClean.packedIndices = clearanceIndexBytes(singleFaceIndices);
         CHECK(!clearance::computeClosestPoints({cmClean}, {cmB}, {kNanF64, 0, 0}).valid,
               "C-199 computeClosestPoints rejects NaN shiftA");
 
@@ -36076,12 +36369,14 @@ static void testHistoryAndModelling(JobSystem& jobs) {
         };
 
         // C-156 / C-210: stock_audit detects enveloped sheet hole
-        stock_audit::StockSheetInput si{}; si.id = "sh"; si.name = "Sh"; si.edgeAllowanceMm = 2.0; si.checkSheetEdge = true;
+        stock_audit::StockSheetInput si{}; si.id = "sh"; si.name = "Sh";
         si.sheetCage = makePolyXZ({{{0, 0}, {100, 0}, {100, 100}, {0, 100}}, {{45, 45}, {55, 45}, {55, 55}, {45, 55}}});
         stock_audit::StockContourInput pc{}; pc.id = "p"; pc.name = "P"; pc.consumerCount = 1u;
         pc.cage = makePolyXZ({{{30, 30}, {70, 30}, {70, 70}, {30, 70}}});
         si.contours.push_back(std::move(pc));
-        const auto sr = stock_audit::auditStockSheet(si);
+        const auto checked = stock_audit::auditStockBatch(std::span(&si, 1), 0.0, 2.0, true);
+        CHECK(checked.ok && checked.sheets.size() == 1u, "C-156/C-210 stock_audit retains sheet with a hole");
+        const auto& sr = checked.sheets.at(0);
         CHECK(sr.ok && !sr.contours.empty() && sr.contours[0].outOfBounds && !sr.clearanceViolations.empty(),
               "C-156/C-210 stock_audit flags contour covering interior sheet hole");
 

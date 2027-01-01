@@ -257,7 +257,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_hash_owners_v1
     _frame_wasm_hash_owner_fields_v2
     _frame_wasm_hash_layout_v1
-    _frame_wasm_hash_write_units_v1
+    _frame_wasm_hash_write_plan_v1
     _frame_wasm_empty_perspective_v1
     _frame_wasm_valid_camera_v1
     _frame_wasm_hash_records_v1
@@ -439,11 +439,8 @@ set(CORE_IO_EXPORTS
     _frame_wasm_author_validate_text
     _frame_wasm_clearance_parts_v1
     _frame_wasm_clearance_copies_v1
-    _frame_wasm_clearance_projection_v1
-    _frame_wasm_clearance_closest
-    _frame_wasm_clearance_swept
+    _frame_wasm_clearance_measure_v1
     _frame_wasm_belt_route
-    _frame_wasm_stock_audit
     _frame_wasm_hash_validate_plan_v1
     _frame_wasm_hash_index_diff_v1
     _frame_wasm_export_subset_plan_v1

@@ -149,6 +149,39 @@ bool encodeFrameValueKey(std::span<const FrameValue* const> fields, std::vector<
 bool buildFrameValueFromStream(std::span<const u8> stream, ValueEncodeFlags flags,
                                FrameValue& out, std::string* outError = nullptr);
 bool flattenFrameValueToTape(const FrameValue& value, std::vector<u8>& outTape);
+
+// Fixed-schema command records can write the same FVT1 stream without a temporary tree.
+// Names and text are borrowed until finish(). The field estimate only reserves storage.
+class FrameRecordTape {
+    std::vector<std::string_view> strings_;
+    std::vector<u8> body_;
+    u32 fields_ = 0;
+    u32 intern(std::string_view text);
+    void key(std::string_view name);
+    size_t beginObject();
+    void endObject(size_t at);
+public:
+    explicit FrameRecordTape(size_t estimate);
+    void field(std::string_view name, std::nullptr_t);
+    void field(std::string_view name, bool flag);
+    void field(std::string_view name, f64 value);
+    void field(std::string_view name, u64 value) { field(name, static_cast<f64>(value)); }
+    void field(std::string_view name, std::string_view text);
+    void field(std::string_view name, const char* text) { field(name, std::string_view(text)); }
+    void field(std::string_view, std::string&&) = delete;
+    void numbers(std::string_view name, std::span<const f64> items);
+    template<class Fill>
+    void record(std::string_view name, size_t, Fill fill) {
+        key(name);
+        const auto parent = fields_;
+        const auto at = beginObject();
+        fill(*this);
+        endObject(at);
+        fields_ = parent;
+    }
+    std::vector<u8> finish();
+};
+
 bool extractFrameValueStrings(std::span<const u8> wireBytes, std::vector<std::string>& outStrings,
                               std::string* outError = nullptr);
 void encodeFrameValueStringList(std::span<const std::string> strings, std::vector<u8>& outBytes);

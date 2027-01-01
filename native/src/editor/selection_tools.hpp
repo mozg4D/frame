@@ -4,6 +4,8 @@
 #include "core/types.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/spline_line_cut.hpp"
+#include "geometry/spline_edit.hpp"
+#include "geometry/mesh_edit.hpp"
 #include "scene/scene_store.hpp"
 #include "scene/viewport_camera.hpp"
 
@@ -11,6 +13,22 @@
 #include <vector>
 
 namespace frame::editor {
+
+// A desktop selection belongs to the host. Store only authoring indices
+// and resolve the new owner handle after the scene restores its GUID.
+struct SplineSelectionState {
+    spline_edit::SplineSelection& controls;
+    EntityId& owner;
+    std::vector<u32>& cells;
+    mesh_edit::EditMode& mode;
+    mesh_edit::ComponentSelection& mirror;
+    bool& dirty;
+
+    void updateFaces(const SceneStore& scene, EntityId surface) const;
+    HistoryCustomOp transition(SceneStore& scene, EntityId source, EntityId surface,
+                               spline_edit::SplineSelection after, bool removeOwner = false) const;
+    bool erase(SceneStore& scene, EntityId source, EntityId surface, std::string& message) const;
+};
 
 // Screen coordinates use the same active pane and Float64 camera as view.project.
 bool cutSplineInView(const SceneStore& scene, EntityId id, std::span<const CanonicalMesh> meshes,

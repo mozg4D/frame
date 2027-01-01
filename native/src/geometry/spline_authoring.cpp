@@ -564,34 +564,44 @@ bool unsplitCubic(const std::array<Vec3d, 4>& left,
 }
 
 DeleteElementsResult deleteSplineElements(SplineCageData& cage, const DeleteElementsInput& input) {
-    cage.nextId = syncSplineNextId(cage);
     DeleteElementsResult res;
-    std::unordered_map<std::string, u32> vById, sById;
-    vById.reserve(cage.vertices.size());
-    for (u32 i = 0; i < cage.vertices.size(); ++i) vById.emplace(cage.vertices[i].id, i);
-    sById.reserve(cage.segments.size());
-    for (u32 i = 0; i < cage.segments.size(); ++i) sById.emplace(cage.segments[i].id, i);
-
-    std::unordered_set<std::string> selectedIdSet;
-    std::unordered_set<u32> selected;
-    for (const auto& vid : input.vertices) {
-        if (selectedIdSet.insert(vid).second) res.vertices.push_back(vid);
-        auto it = vById.find(vid);
-        if (it != vById.end()) selected.insert(it->second);
+    // Requests are expressed in the original cage's ordinals. Zero handles
+    // after joining spans, before compaction can renumber surviving ends.
+    const auto zeroHandles = [&](std::span<const u8> deleted) {
+        if (input.zeroHandles.empty()) return;
+        std::unordered_map<u32, u8> free;
+        for (const auto& h : input.zeroHandles) {
+            if (h.kind < 2) {
+                if (h.index >= cage.segments.size() || (!deleted.empty() && deleted[h.index])) continue;
+                auto& s = cage.segments[h.index];
+                (h.kind == 0 ? s.ha : s.hb) = {};
+                ++res.zeroed;
+            } else if (h.kind <= 3) {
+                free[h.index] |= h.kind == 2 ? 1u : 2u;
+            }
+        }
+        if (free.empty()) return;
+        for (auto& handles : cage.freeHandles) {
+            const auto it = free.find(handles.vertex);
+            if (it == free.end()) continue;
+            if (it->second & 1u) { handles.in = {}; ++res.zeroed; }
+            if (it->second & 2u) { handles.out = {}; ++res.zeroed; }
+        }
+    };
+    if (input.vertices.empty() && input.segments.empty() && !input.zeroHandles.empty()) {
+        zeroHandles({});
+        return res;
     }
 
-    std::unordered_set<std::string> cutIdSet;
-    std::unordered_set<u32> cuts;
-    std::unordered_set<std::string> removeIdSet;
+    cage.nextId = syncSplineNextId(cage);
+    std::unordered_set<u32> selected, cuts;
+    for (const u32 i : input.vertices)
+        if (i < cage.vertices.size() && selected.insert(i).second) res.vertices.push_back(cage.vertices[i].id);
     std::vector<u8> segDeleted(cage.segments.size(), 0u);
-    for (const auto& sid : input.segments) {
-        cutIdSet.insert(sid);
-        if (removeIdSet.insert(sid).second) res.segments.push_back(sid);
-        auto it = sById.find(sid);
-        if (it != sById.end()) {
-            cuts.insert(it->second);
-            segDeleted[it->second] = 1u;
-        }
+    for (const u32 i : input.segments) {
+        if (i >= cage.segments.size() || !cuts.insert(i).second) continue;
+        res.segments.push_back(cage.segments[i].id);
+        segDeleted[i] = 1u;
     }
 
     std::unordered_map<u32, std::vector<u32>> stars;
@@ -603,7 +613,7 @@ DeleteElementsResult deleteSplineElements(SplineCageData& cage, const DeleteElem
         const bool selA = selected.contains(edge.a);
         const bool selB = selected.contains(edge.b);
         if (!selA && !selB) continue;
-        if (removeIdSet.insert(edge.id).second) res.segments.push_back(edge.id);
+        if (!segDeleted[i]) res.segments.push_back(edge.id);
         segDeleted[i] = 1u;
         if (selA) stars[edge.a].push_back(i);
         if (selB) stars[edge.b].push_back(i);
@@ -698,6 +708,7 @@ DeleteElementsResult deleteSplineElements(SplineCageData& cage, const DeleteElem
     }
 
     mergeEditedSpans(cage, created, segDeleted, cellRemapOverride);
+    zeroHandles(segDeleted);
     compactAndRepair(cage, segDeleted, replacements, cellRemapOverride);
     return res;
 }
@@ -790,33 +801,18 @@ Vec3d TangentCarry::apply(Vec3d v) const {
     return (v * cosine + vcross(axis, v) * sine + axis * (vdot(axis, v) * (1.0 - cosine))) * scale;
 }
 
-bool setSplineSoft(SplineCageData& cage,
-                   const std::vector<std::string>& vertexIds,
-                   bool soft,
-                   const SoftAnchor* anchor) {
-    return editTangentsById(cage, vertexIds, soft ? TangentMode::Soft : TangentMode::Hard, anchor);
-}
-
-bool editTangentsById(SplineCageData& cage, const std::vector<std::string>& vertexIds,
-                      TangentMode mode, const SoftAnchor* anchor) {
-    std::unordered_map<std::string_view, u32> vById;
-    vById.reserve(cage.vertices.size());
-    for (u32 i = 0; i < cage.vertices.size(); ++i) vById.emplace(cage.vertices[i].id, i);
-    std::vector<u32> indices;
-    indices.reserve(vertexIds.size());
-    for (const auto& id : vertexIds)
-        if (auto it = vById.find(id); it != vById.end()) indices.push_back(it->second);
-    return editTangents(cage, indices, mode, 1.0, anchor);
-}
-
 static bool assignTangent(Vec3d& h, Vec3d value) {
     if (h.x == value.x && h.y == value.y && h.z == value.z) return false;
     h = value;
     return true;
 }
 
-bool TangentStar::add(Vec3d& h, bool outgoing, bool connected, TangentMode mode, f64 epsilon) {
-    if (mode == TangentMode::Hard) return assignTangent(h, {});
+bool TangentStar::add(Vec3d& h, bool outgoing, bool connected, bool& hard, TangentMode mode, f64 epsilon) {
+    if (mode == TangentMode::Hard) {
+        const bool mark = connected && !hard;
+        hard = connected;
+        return assignTangent(h, {}) || mark;
+    }
     // A connected side masks its free handle even when the segment is hard.
     bool& occupied = outgoing ? outgoing_ : incoming_;
     if (connected) occupied = true;
@@ -846,7 +842,7 @@ bool TangentStar::finish(f64 epsilon) {
 }
 
 bool editTangents(SplineCageData& cage, std::span<const u32> vertices, TangentMode mode,
-                  f64 unitsPerMm, const SoftAnchor* anchor) {
+                  f64 unitsPerMm) {
     bool anyChanged = false;
     if (mode != TangentMode::Soft) {
         const f64 epsilon = 1e-12 * unitsPerMm;
@@ -857,12 +853,12 @@ bool editTangents(SplineCageData& cage, std::span<const u32> vertices, TangentMo
         auto visit = [&](u32 v, Vec3d& h, bool outgoing, SplineSegment* segment) {
             auto it = stars.find(v);
             if (it == stars.end()) return;
-            if (mode == TangentMode::Hard && segment && (!segment->hasSoft || segment->soft)) {
+            bool hard = segment && segment->hasSoft && !segment->soft;
+            anyChanged |= it->second.add(h, outgoing, segment != nullptr, hard, mode, epsilon);
+            if (hard) {
                 segment->hasSoft = true;
                 segment->soft = false;
-                anyChanged = true;
             }
-            anyChanged |= it->second.add(h, outgoing, segment != nullptr, mode, epsilon);
         };
         for (auto& s : cage.segments) {
             visit(s.a, s.ha, true, &s);
@@ -975,16 +971,6 @@ bool editTangents(SplineCageData& cage, std::span<const u32> vertices, TangentMo
         }
 
         const size_t a = inc.size();
-        i32 anchorIdx = -1;
-        if (anchor && !anchor->segmentId.empty()) {
-            for (size_t i = 0; i < a; ++i) {
-                if (cage.segments[inc[i].segIdx].id == anchor->segmentId && inc[i].isStart == anchor->isStart) {
-                    anchorIdx = static_cast<i32>(i);
-                    break;
-                }
-            }
-        }
-
         auto writeHandle = [&](const IncRef& r, const Vec3d& v) {
             auto& s = cage.segments[r.segIdx];
             anyChanged |= assignTangent(r.isStart ? s.ha : s.hb, v);
@@ -995,12 +981,7 @@ bool editTangents(SplineCageData& cage, std::span<const u32> vertices, TangentMo
             continue;
         }
         if (a == 2u) {
-            Vec3d dir;
-            if (anchorIdx >= 0 && vdot(inc[anchorIdx].direction, inc[anchorIdx].direction) > 0.5) {
-                dir = vmul(inc[anchorIdx].direction, anchorIdx == 0 ? 1.0 : -1.0);
-            } else {
-                dir = vsub(inc[0].direction, inc[1].direction);
-            }
+            Vec3d dir = vsub(inc[0].direction, inc[1].direction);
             if (vdot(dir, dir) < 1e-20) dir = vsub(inc[0].chord, inc[1].chord);
             if (vdot(dir, dir) < 1e-20) {
                 const Vec3d& t = inc[0].direction;
@@ -1133,17 +1114,7 @@ bool editTangents(SplineCageData& cage, std::span<const u32> vertices, TangentMo
             sumC += inc[i].px * ca + inc[i].py * sa;
             sumS += inc[i].py * ca - inc[i].px * sa;
         }
-        f64 baseAng = std::hypot(sumC, sumS) > 1e-14 ? std::atan2(sumS, sumC) : inc[0].angle;
-        if (anchor && !anchor->segmentId.empty()) {
-            for (size_t i = 0; i < a; ++i) {
-                if (cage.segments[inc[i].segIdx].id == anchor->segmentId && inc[i].isStart == anchor->isStart) {
-                    if (vdot(inc[i].projected, inc[i].projected) > 1e-20) {
-                        baseAng = inc[i].angle - static_cast<f64>(i) * step;
-                    }
-                    break;
-                }
-            }
-        }
+        const f64 baseAng = std::hypot(sumC, sumS) > 1e-14 ? std::atan2(sumS, sumC) : inc[0].angle;
         for (size_t i = 0; i < a; ++i) {
             const f64 ang = baseAng + static_cast<f64>(i) * step;
             const Vec3d hDir = vadd(vmul(uAxis, std::cos(ang)), vmul(vAxis, std::sin(ang)));
@@ -2189,7 +2160,7 @@ u32 applySplineCopyOrExtrude(SplineCageData& cage,
         std::vector<u32> borderVertOrder;
         std::unordered_set<u32> borderVerts;
         std::unordered_set<u32> interiorSegIdx;
-        std::vector<std::string> interiorDeleteIds;
+        std::vector<u32> interiorEdges;
         for (u32 ei : perimOrder) {
             const auto& pe = perimeter.at(ei);
             if (pe.count == 1u) {
@@ -2207,7 +2178,7 @@ u32 applySplineCopyOrExtrude(SplineCageData& cage,
                 if (borderVerts.insert(vb).second) borderVertOrder.push_back(vb);
             } else {
                 interiorSegIdx.insert(ei);
-                interiorDeleteIds.push_back(work.segments[ei].id);
+                interiorEdges.push_back(ei);
             }
         }
 
@@ -2229,13 +2200,9 @@ u32 applySplineCopyOrExtrude(SplineCageData& cage,
             usedVerts.insert(work.segments[si].a);
             usedVerts.insert(work.segments[si].b);
         }
-        DeleteElementsInput del{};
-        del.dissolveDegree2 = false;
-        del.segments = std::move(interiorDeleteIds);
-        for (u32 v : vertices) {
-            if (!usedVerts.contains(v)) del.vertices.push_back(work.vertices[v].id);
-        }
-        deleteSplineElements(work, del);
+        std::vector<u32> interiorVertices;
+        for (u32 v : vertices) if (!usedVerts.contains(v)) interiorVertices.push_back(v);
+        deleteSplineElements(work, {interiorVertices, interiorEdges, false});
 
         if (!chosenCellOrder.empty()) {
             out.capEdges = createdEdgeIds;

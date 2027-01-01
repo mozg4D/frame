@@ -4,6 +4,7 @@
 #include "geometry/canonical_mesh.hpp"
 #include "gpu/dx12_context.hpp"
 
+#include <array>
 #include <atomic>
 #include <filesystem>
 #include <mutex>
@@ -11,6 +12,8 @@
 #include <vector>
 
 namespace frame::render {
+
+class VisBufRenderer;
 
 // 16-byte per-mesh raytracing lookup table entry (maps BLAS PrimitiveIndex -> canonical vertices & K.faces material slot)
 struct DxrMeshDesc {
@@ -23,6 +26,9 @@ static_assert(sizeof(DxrMeshDesc) == 16);
 
 struct DxrAccelStats {
     u32 blasCount           = 0;
+    u32 lastBlasBuildCount  = 0;
+    u32 lastBlasRefitCount  = 0;
+    u64 lastTriangleUpload  = 0;
     u32 compactedBlasCount  = 0;
     u32 updatableBlasCount  = 0;
     u64 blasUncompactedBytes = 0;
@@ -47,13 +53,13 @@ public:
     bool isSupported() const { return supported_; }
     bool hasTlas() const { return tlasValid_ && tlasSrvIndex_ != kInvalidU32; }
 
-    // Builds BLASes for all uploaded meshes sharing `megaVerticesBuf` (LOD0 exact canonical geometry + K.faces slots).
+    // Rebuilds only changed resident slots sharing `megaVerticesBuf` (LOD0 exact canonical geometry + K.faces slots).
     // When `activeMeshMask` is non-empty, slots with `activeMeshMask[mIdx] == 0` are skipped without allocating BLAS VRAM.
     bool buildBlasFromMeshes(std::span<const MeshletizedMesh> meshes,
-                             const gpu::GpuBuffer& megaVerticesBuf,
-                             std::span<const u32> meshVertexBases,
-                             std::span<const bool> allowUpdateFlags = {},
-                             std::span<const u8> activeMeshMask = {});
+                             const VisBufRenderer& visBuf,
+                             std::span<const bool> allowUpdateFlags,
+                             std::span<const u8> activeMeshMask,
+                             std::span<const u32> deformed);
 
     // Releases BLAS VRAM immediately (via fence-deferred retirement) for any mesh slot with `activeMeshMask[mIdx] == 0`
     // and zeroes its GPU virtual address entry in `blasAddrsBuf_` without rebuilding surviving BLASes.
@@ -61,12 +67,6 @@ public:
     bool hasValidBlas(u32 meshIdx) const {
         return meshIdx < blasEntries_.size() && blasEntries_[meshIdx].buffer.valid();
     }
-
-    // In-place BLAS refit on Async ComputeQueue for dynamic/deformable meshes built with allowUpdate=true.
-    bool refitBlasOnComputeQueue(u32 meshIdx,
-                                 D3D12_GPU_VIRTUAL_ADDRESS vertexVa,
-                                 u32 vertexCount,
-                                 u32 vertexStride = sizeof(GpuVertex));
 
     // Records GPU TLAS instance packing + TLAS build/refit onto `cmd` (direct queue).
     void updateTlas(ID3D12GraphicsCommandList7* cmd,
@@ -88,12 +88,17 @@ private:
     };
 
     void waitComputeIdle();
-    u32  acquireRefitCmdSlot();
+    ComputeCmdSlot& beginBlasWork();
+    void submitBlasWork(ComputeCmdSlot&, bool readSizes);
+    void ensureBlasScratch(u64 bytes);
     void destroyBlasResources();
     void destroyTlasResources();
 
     struct BlasEntry {
         gpu::GpuBuffer buffer;
+        u64            revision = 0;
+        u64            buildBytes = 0;
+        u32            capacityWords = 0;
         u32            indexBase   = 0;
         u32            triCount    = 0;
         u32            vertexCount = 0;
@@ -109,10 +114,9 @@ private:
 
     gpu::ComPtr<ID3D12PipelineState> psoBuildTlasInstances_;
 
-    // Dedicated ComputeQueue command list for full BLAS build/compaction + pooled slots for non-blocking in-place refits
-    gpu::ComPtr<ID3D12CommandAllocator>     computeAlloc_;
-    gpu::ComPtr<ID3D12GraphicsCommandList7> computeCmd_;
-    std::vector<ComputeCmdSlot>             refitCmdPool_;
+    // Each submission owns its allocator through its compute fence.
+    std::array<ComputeCmdSlot, gpu::kFramesInFlight> computeSlots_{};
+    size_t nextComputeSlot_ = 0;
 
     // Geometry lookup tables for RayQuery hit shading
     gpu::GpuBuffer         dxrIndicesBuf_;   // StructuredBuffer<uint> (3 * totalTris)
@@ -120,7 +124,9 @@ private:
     gpu::GpuBuffer         rtMeshDescsBuf_;  // StructuredBuffer<DxrMeshDesc>
     gpu::GpuBuffer         blasAddrsBuf_;    // StructuredBuffer<uint2> (lo/hi 64-bit BLAS VAs)
     std::vector<BlasEntry> blasEntries_;
-    gpu::GpuBuffer         blasUpdateScratchBuf_;
+    u64                    meshStorageRevision_ = 0;
+    u64                    topologyRevision_ = 0;
+    gpu::GpuBuffer         blasScratch_;
 
     // TLAS resources
     gpu::GpuBuffer tlasInstancesBuf_; // Raw UAV/SRV: D3D12_RAYTRACING_INSTANCE_DESC[cap]

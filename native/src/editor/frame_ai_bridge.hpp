@@ -98,6 +98,15 @@ namespace ai_detail {
 
 class HostEffectContext;
 
+// The host consumes these decisions once, before applying the first effect.
+// A literal suffix has no dependency on any preceding result.
+struct BatchProjection {
+    bool namesOnly = false;
+    bool groupPresentation = false;
+    bool hasSolo = false;
+    u32 literalSplineSuffix = 0;
+};
+
 struct BatchStepResult {
     enum class Kind : u8 {
         Rejected        = 0u,
@@ -115,6 +124,7 @@ struct BatchStepResult {
     bool               reservationFailed = false;
     TransferStepResult rollbackStep{};
     hash::FrameValue   receipt{};
+    BatchProjection    projection{};
 };
 
 class BatchSession {
@@ -143,12 +153,14 @@ private:
 };
 
 std::string executeCommand(const std::string& tool, hash::FrameValue* input,
-                           CommandBus& bus, SceneStore& scene, LocalCallStatus* local);
+                           CommandBus& bus, SceneStore& scene, LocalCallStatus* local,
+                           BatchProjection* projection = nullptr);
 CommandResult executeBatchInput(hash::FrameValue& commands, bool stopOnError, bool atomic,
                                 CommandBus& bus, SceneStore& scene);
 }
 std::string executeFrameAiRequest(hash::FrameValue& request, u32 isolated, CommandBus& bus,
-                                  SceneStore& scene, LocalCallStatus* local = nullptr);
+                                  SceneStore& scene, LocalCallStatus* local = nullptr,
+                                  ai_detail::BatchProjection* projection = nullptr);
 std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, SceneStore& scene,
                                LocalCallStatus* local = nullptr, bool* quitPipe = nullptr);
 

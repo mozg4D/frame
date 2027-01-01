@@ -1284,6 +1284,11 @@ public:
         std::string error;
     };
     enum class ProfilePurpose { Display, Inspect, MakeEditable };
+    // Visit staged per-source cell selections in the evaluator's order.
+    // Do not mutate the scene until all selected addresses have validated.
+    bool resolvePatchCells(EntityId surface, std::span<const u32> cells,
+        const std::function<bool(EntityId, std::span<const SplineCell>, std::span<const u32>)>& visit,
+        std::string& error) const;
     bool buildGeneratorCage(EntityId owner, ProfileSurface& out, ProfilePurpose purpose) const;
     bool visitProfileCages(EntityId owner, EntityId child,
         const std::function<void(const SplineCageData&, const Mat4d&)>& visit,
@@ -1345,11 +1350,9 @@ public:
                                            std::string* error = nullptr) const;
     };
     bool bindTimedGraph(std::span<const EntityId> owners, TimedGraph& graph, bool nativeTracks) const;
-    bool sampleTimedTrajectory(EntityId owner,
-                               std::optional<f64> queryFrame,
-                               u32 sampleCount,
-                               editor::anim_edit::TimedGraphResult& out,
-                               std::string* outError = nullptr) const;
+    std::optional<editor::anim_edit::AuthorPose> readAuthorPose(EntityId owner, f64 frame) const;
+    bool sampleEntityMotionPath(EntityId owner, u32 samples, editor::anim_edit::TimedGraphResult& out) const;
+
     bool                  isTargetLinkValid(EntityId targetEntity, EntityId refEntity) const;
     bool                  validTargetGraph(EntityId owner, EntityId parent,
                                            std::optional<Guid128> reference = std::nullopt) const;
@@ -1854,7 +1857,8 @@ private:
     enum class CadChange : u8 { Geometry, Local, Pivot };
     void changeCadInput(EntityId id, CadChange change);
     void collectPatchSources(EntityId owner, std::vector<SplineCageData>& cages, std::vector<std::string>* paths,
-                             std::vector<EntityId>* consumed = nullptr) const;
+                             std::vector<EntityId>* consumed = nullptr,
+                             std::vector<EntityId>* editable = nullptr) const;
     bool resolvePatchSources(EntityId owner, SplineCageData* surface, std::vector<std::string>* keys) const;
     void bindPatchMasks(EntityId id, const CanonicalMesh& mesh, const PatchCellIndex& index);
     void ensureChildIndex() const;

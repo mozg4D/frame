@@ -1,4 +1,5 @@
 #include "render/visbuf_renderer.hpp"
+#include "render/mesh_stream.hpp"
 #include "render/shader_source.hpp"
 #include "render/gpu_spline_patch.hpp"
 #include "scene/lighting.hpp"
@@ -9,7 +10,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <map>
 
 namespace frame::render {
 
@@ -792,28 +792,6 @@ static u8 packMeshDescriptor(GpuMeshDesc& d, const MeshletizedMesh& m) {
     return sFlags;
 }
 
-// Use the placement granularity already paid for by each geometry stream.
-static u64 meshStorageBytes(u64 elements, u32 stride) {
-    constexpr u64 page = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    const u64 bytes = elements * stride;
-    const u64 rounded = (bytes + page / 2 + page - 1) / page * page;
-    return std::min<u64>(rounded / stride, UINT32_MAX) * stride;
-}
-
-static void allocateMeshStream(gpu::Dx12Context& ctx, gpu::GpuBuffer& buffer, u64 bytes,
-                               u32 stride, bool vertices, const wchar_t* name) {
-    auto next = ctx.createBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT,
-        vertices ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE, name);
-    const auto count = static_cast<u32>(bytes / stride);
-    if (vertices) ctx.createBufferUav(next, count, stride);
-    ctx.createBufferSrv(next, count, stride, false);
-    if (buffer.valid()) {
-        ctx.preserveBuffer(buffer, next);
-        ctx.destroyBuffer(buffer);
-    }
-    buffer = std::move(next);
-}
-
 void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes, std::span<const u8> activeMeshMask) {
     previewMesh_ = kInvalidU32;
     previewMeshlets_.clear();
@@ -834,6 +812,8 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes, std::
     std::vector<u32>         allMatTable;
 
     meshCapacity_.assign(meshes.size(), {});
+    meshStorageRevision_ = pickGeometryRevision_;
+    meshContentRevisions_.assign(meshes.size(), meshStorageRevision_);
     allDescs.reserve(meshes.size());
     meshVertexBases_.clear();
     meshVertexBases_.reserve(meshes.size());
@@ -944,42 +924,15 @@ bool VisBufRenderer::replaceMeshes(std::span<const MeshChange> changes) {
             if (rows[i].need.*count > rows[i].room.*count) changed.push_back(i);
         if (changed.empty()) return true;
 
-        std::vector<std::pair<u32, u32>> occupied;
-        occupied.reserve(meshCapacity_.size());
-        size_t omit = 0;
-        for (size_t slot = 0; slot < meshCapacity_.size(); ++slot) {
-            if (omit < changed.size() && slot == changes[changed[omit]].slot) {
-                ++omit;
-                continue;
-            }
-            const u32 n = meshCapacity_[slot].*count;
-            if (n) occupied.emplace_back(uploadedMeshDescs_[slot].*base, n);
-        }
-        std::sort(occupied.begin(), occupied.end());
         u32 tail = 0;
-        std::multimap<u32,u32> holes;
-        for (auto [start, n] : occupied) {
-            if (start > tail) holes.emplace(start - tail, tail);
-            tail = start + n;
-        }
-        std::sort(changed.begin(), changed.end(), [&](size_t a, size_t b) {
-            return rows[a].need.*count > rows[b].need.*count;
-        });
-        for (auto i : changed) {
-            auto& row = rows[i];
-            const u32 n = row.need.*count;
-            auto hole = holes.lower_bound(n);
-            if (hole == holes.end()) {
-                if (n > UINT32_MAX - tail) return false;
-                row.desc.*base = tail;
-                tail += n;
-            } else {
-                row.desc.*base = hole->second;
-                if (hole->first > n) holes.emplace(hole->first - n, hole->second + n);
-                holes.erase(hole);
-            }
-            row.room.*count = n;
-        }
+        if (!growMeshRanges(meshCapacity_.size(), changed,
+                [&](size_t i) { return changes[i].slot; },
+                [&](size_t i) { return rows[i].need.*count; },
+                [&](size_t s) { return MeshRange{uploadedMeshDescs_[s].*base, meshCapacity_[s].*count}; },
+                [&](size_t i, MeshRange room) {
+                    rows[i].desc.*base = room.base;
+                    rows[i].room.*count = room.capacity;
+                }, tail)) return false;
         if (u64(tail) * stride > buffer.sizeBytes)
             grows.push_back({&buffer, meshStorageBytes(tail, stride), stride, name});
         return true;
@@ -1024,6 +977,7 @@ bool VisBufRenderer::replaceMeshes(std::span<const MeshChange> changes) {
     sceneFlagsDirty_ = worklistPagesDirty_ = true;
     ++meshUploadRevision_;
     ++pickGeometryRevision_;
+    for (const auto& row : changes) meshContentRevisions_[row.slot] = pickGeometryRevision_;
     return true;
 }
 
@@ -1136,6 +1090,7 @@ bool VisBufRenderer::updateMeshVerticesInPlace(u32 meshIdx, const MeshletizedMes
             ctx_->queueBufferUpload(meshesBuf_, static_cast<u64>(meshIdx) * sizeof(GpuMeshDesc), &uploadedMeshDescs_[meshIdx], sizeof(GpuMeshDesc));
         }
     }
+    meshContentRevisions_[meshIdx] = pickGeometryRevision_;
     return true;
 }
 
@@ -1161,6 +1116,7 @@ bool VisBufRenderer::updateMeshMaterialTableInPlace(u32 mi, const MeshletizedMes
         upload(meshMatTableBuf_, d.matTableBase + table.size(), mesh.materialHigh);
     }
     ++pickGeometryRevision_;
+    if (slotsChanged) meshContentRevisions_[mi] = pickGeometryRevision_;
     sceneFlagsDirty_ = true;
     return true;
 }

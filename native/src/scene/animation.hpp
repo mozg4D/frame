@@ -189,24 +189,11 @@ public:
     bool lastAdvanceSteppedFrame() const { return lastAdvanceSteppedFrame_; }
     u8   lastAdvancePhysicsAction() const { return lastAdvancePhysicsAction_; }
 
-    // Evaluates animated parent / entity world transform chain at `frame` read-only (preserving shear & reflection)
-    Mat4d evaluateParentWorldMm(const SceneStore& scene, EntityId id, f64 frame) const;
-    Mat4d evaluateEntityWorldMm(const SceneStore& scene, EntityId id, f64 frame) const;
-
     // Captures a GUID-keyed restorer for an unkeyed channel/property so Undo of the first keyframe restores authored values
     std::function<void(SceneStore&)> captureUnkeyedAuthoringRestorer(SceneStore& scene,
                                                                      Guid128 target,
                                                                      AnimChannelKind channel,
                                                                      std::string_view propertyPath = {}) const;
-
-    // Samples 3D world motion path + keyframe marker world positions for viewport Motion Path helper
-    bool sampleEntityMotionPath(const SceneStore& scene,
-                                EntityId id,
-                                u32 samples,
-                                std::vector<Vec3d>& outWorldPts,
-                                std::vector<Vec3d>& outKeyWorldPts,
-                                std::vector<f64>* outKeyFrames = nullptr,
-                                f64 mmToOutput = 0.001) const;
 
     // Navigation helpers for Timeline UI
     std::vector<f64> collectKeyFrames(Guid128 filterTarget = {}) const;

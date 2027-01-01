@@ -344,6 +344,7 @@ inline bool isFiniteVec3(const Vec3d& v) {
 
 // Flat AABB-BVH over triangles of one mesh or the root boxes of an entire set.
 struct TriBvh {
+    size_t ordinal = 0;
     static constexpr u32 kLeafMax = 4u;
 
     struct Node {
@@ -363,7 +364,7 @@ struct TriBvh {
     // their triangle hierarchy. Nearest and sweep then share the same tree.
     bool build(const ClearanceMesh& m, bool boundsOnly = false) {
         mesh = &m;
-        const u32 triCount = static_cast<u32>(m.packedIndices.empty() ? m.indices.size() / 3 : m.packedIndices.size() / 12);
+        const u32 triCount = static_cast<u32>(m.packedIndices.size() / (3 * sizeof(u32)));
         nodes.clear();
         triOrder.clear();
         triBoxes.clear();
@@ -584,8 +585,6 @@ f64 walkBvhPair(const TriBvh& bvhA, const TriBvh& bvhB, Vec3d shift0,
                         auto res = triangleTriangleDistance(a0, a1, a2, b0, b1, b2);
                         if (!res.valid || (nearest->valid && res.distance >= bestDist)) continue;
                         *nearest = std::move(res);
-                        nearest->triA = tA;
-                        nearest->triB = tB;
                         if (nearest->intersecting) nearest->distance = 0.0;
                         bestDist = nearest->distance;
                     } else {
@@ -624,10 +623,8 @@ ClosestPointsResult bvhPairDistance(const TriBvh& a, const TriBvh& b, Vec3d shif
     ClosestPointsResult best;
     walkBvhPair(a, b, shift, limit, &best);
     if (best.valid) {
-        best.idA = a.mesh->id;
-        best.idB = b.mesh->id;
-        best.occurrenceA = a.mesh->occurrenceId;
-        best.occurrenceB = b.mesh->occurrenceId;
+        best.occurrenceA = a.ordinal;
+        best.occurrenceB = b.ordinal;
     }
     return best;
 }
@@ -846,30 +843,26 @@ QueryPlanStatus planClearanceQuery(const ClearanceQueryOptions& in,
     out.hasDirection    = in.hasDirection;
     out.wantSweep       = wantSweep;
     out.needSurfaces    = (mode != QueryMode::Projection) || wantSweep;
-    out.unitDirection   = unit;
+    out.direction       = unit;
     out.projectionMat   = in.hasDirection ? projectionFrame(unit) : Mat4d::identity();
     out.travelMin       = in.hasSweep ? in.travelMin : 0.0;
     out.travelMax       = in.hasSweep ? in.travelMax : 0.0;
     out.clearanceMargin = std::isfinite(in.clearanceMargin) ? std::max(0.0, in.clearanceMargin) : 0.0;
     out.tolerance       = (std::isfinite(in.tolerance) && in.tolerance > 0.0) ? in.tolerance : 1e-4;
 
-    std::unordered_set<std::string> seenId;
-    for (const auto& s : in.excludedIds) {
-        if (!s.empty() && seenId.insert(s).second) out.excludedIds.push_back(s);
-    }
-    std::unordered_set<std::string> seenPair;
+    for (const auto& s : in.excludedIds)
+        if (!s.empty()) out.excludedIds.insert(s);
     auto addPair = [&](const std::string& a, const std::string& b) {
         if (a.empty() || b.empty()) return;
-        std::string key = (a <= b) ? (a + "|" + b) : (b + "|" + a);
-        if (seenPair.insert(key).second) out.excludedPairs.push_back(std::move(key));
+        out.excludedPairs.insert((a <= b) ? (a + "|" + b) : (b + "|" + a));
     };
     for (const auto& [a, b] : in.excludedPairTuples) addPair(a, b);
     for (const auto& raw : in.excludedPairRaw) {
         const size_t bar = raw.find('|');
         if (bar != std::string::npos && bar > 0u && bar + 1u < raw.size()) {
             addPair(raw.substr(0u, bar), raw.substr(bar + 1u));
-        } else if (!raw.empty() && seenPair.insert(raw).second) {
-            out.excludedPairs.push_back(raw);
+        } else if (!raw.empty()) {
+            out.excludedPairs.insert(raw);
         }
     }
     return QueryPlanStatus::Ok;
@@ -971,26 +964,22 @@ ProjectedGap measureProjection(ProjectionInterval from, ProjectionInterval to) {
 }
 
 u32 ClearanceMesh::index(size_t i) const {
-    if (packedIndices.empty()) return indices[i];
     u32 value;
     std::memcpy(&value, packedIndices.data() + i * sizeof(value), sizeof(value));
     return value;
 }
 
 ClearanceMesh buildClearanceMesh(std::string id,
-                                 std::string occurrenceId,
                                  const void* positions,
                                  u32 vertexCount,
                                  const void* indices,
                                  u32 indexCount,
                                  const Mat4d& worldMatrix,
-                                 f64 coordScale, bool borrowIndices) {
+                                 f64 coordScale) {
     ClearanceMesh out;
     out.id = std::move(id);
-    out.occurrenceId = std::move(occurrenceId);
     if (!positions || !indices || vertexCount == 0u || indexCount < 3u) return out;
-    // The wire protocol uses byte-aligned blocks. Copy straight into the
-    // transformed vertices and final index storage, even for odd-length IDs.
+    // Positions and borrowed indices can be byte aligned after odd-length IDs.
     out.vertices.resize(vertexCount);
     for (size_t i = 0; i < vertexCount; ++i) {
         f32 p[3];
@@ -998,11 +987,7 @@ ClearanceMesh buildClearanceMesh(std::string id,
         out.vertices[i] = worldMatrix.transformPoint({p[0], p[1], p[2]}) * coordScale;
     }
     indexCount -= indexCount % 3u;
-    if (borrowIndices) out.packedIndices = {static_cast<const u8*>(indices), indexCount * sizeof(u32)};
-    else {
-        out.indices.resize(indexCount);
-        std::memcpy(out.indices.data(), indices, indexCount * sizeof(u32));
-    }
+    out.packedIndices = {static_cast<const u8*>(indices), indexCount * sizeof(u32)};
     return out;
 }
 
@@ -1116,8 +1101,10 @@ struct PairQuery {
         const auto prepare = [&](const auto& meshes, auto& out) {
             u64 valid = 0;
             out.reserve(meshes.size());
-            for (const auto& m : meshes) {
+            for (size_t i = 0; i < meshes.size(); ++i) {
+                const auto& m = meshes[i];
                 auto& tree = out.emplace_back();
+                tree.ordinal = i;
                 if (tree.build(m, meshes.size() > 1)) {
                     ++valid;
                     if (!ids || !ids->contains(m.id)) continue;
@@ -1291,8 +1278,6 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
             out.minClearance.distance       = res.distance;
             out.minClearance.pointA         = res.pointA;
             out.minClearance.pointB         = res.pointB;
-            out.minClearance.fromId         = res.idA;
-            out.minClearance.toId           = res.idB;
             out.minClearance.fromOccurrence = res.occurrenceA;
             out.minClearance.toOccurrence   = res.occurrenceB;
         }
@@ -1308,8 +1293,6 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
             out.firstContact.distance       = res.distance;
             out.firstContact.pointA         = res.pointA;
             out.firstContact.pointB         = res.pointB;
-            out.firstContact.fromId         = res.idA;
-            out.firstContact.toId           = res.idB;
             out.firstContact.fromOccurrence = res.occurrenceA;
             out.firstContact.toOccurrence   = res.occurrenceB;
         }

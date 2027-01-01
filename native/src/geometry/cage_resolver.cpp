@@ -1589,8 +1589,6 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
     auto& diag = out.diagnostics;
     diag.geometricIntersectionCheck = false;
     diag.externalShellValidator = false;
-    diag.guarantee = "combinatorial-only";
-    diag.maxCandidateSides = 5u;
 
     if (G.edges.empty()) {
         out.status = ResolveStatus::Unresolved;
@@ -1957,7 +1955,6 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
         diag.hasPlanarHoles = true;
         diag.planarHoles = planarHoles;
         diag.hasPlanarRule = true;
-        diag.planarRule = "even-odd";
     }
 
     // Planar shell shortcut
@@ -2035,11 +2032,11 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
                 if (nxt < m || (nxt != m && inPath[nxt])) continue;
                 if (pathHes.size() >= 2u && adjacent[curV] && nxt != m) continue;
                 const u32 turns = frame.turns + (!pathHes.empty() && !G.continues(pathHes.back(), he));
-                if (turns > diag.maxCandidateSides) continue;
+                if (turns > spatialDomains.back()) continue;
                 if (nxt == m) {
                     if (pathHes.empty() || pathHes[0] >= (he ^ 1u)) continue;
                     const u32 sides = turns + !G.continues(he, pathHes.front());
-                    if (sides > diag.maxCandidateSides) continue;
+                    if (sides > spatialDomains.back()) continue;
                     std::vector<u32> cyc = pathHes;
                     cyc.push_back(he);
                     std::vector<Vec3d> cycPts;
@@ -2814,7 +2811,6 @@ bool resolveTranslatedRingCells(const SplineCageData& cage, ResolveResult& outRe
     d.hasPinchedVertices = true;
     d.pinchedVertices = 0;
     d.hasPlanarRule = true;
-    d.planarRule = "even-odd";
     return true;
 }
 
@@ -2901,7 +2897,6 @@ bool resolveCage(const SplineCageData& cage,
         outResult.diagnostics.coincidentSpans = static_cast<u32>(duplicates.size());
     }
     outResult.diagnostics.hasPlanarRule = true;
-    outResult.diagnostics.planarRule = "even-odd";
     return true;
 }
 

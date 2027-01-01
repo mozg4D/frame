@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/math.hpp"
+#include "core/pure_math.hpp"
 #include "core/types.hpp"
 
 #include <algorithm>
@@ -167,6 +168,25 @@ struct CameraBasis {
         return worldMm(eye(panX, panY, orbit), center, scale);
     }
 };
+// Pixel coordinates relative to the viewport. The same eye-plane test
+// applies to individual overlay points and batched motion-path ticks.
+struct OrbitProjection {
+    CameraBasis basis;
+    Vec3d orbit;
+    f64 panX, panY, halfHeight, width, height;
+    bool ortho;
+    Vec3d centerMm{};
+    f64 scale = 1.0;
+
+    bool project(Vec3d p, Vec2d& pixel) const noexcept {
+        p = basis.toView((p - centerMm) * scale);
+        const f64 depth = 3.2 - p.z - orbit.z;
+        pixel = viewPixel(p.x + orbit.x + panX, p.y + orbit.y + panY,
+                          ortho ? halfHeight : depth * halfHeight, width, height);
+        return ortho || depth > 0;
+    }
+};
+
 enum class CameraAngles : u8 { View, Scene };
 CameraBasis computeViewBasis(u8 webKind, f64 yawRad, f64 pitchRad, f64 rollRad,
                              CameraAngles angles = CameraAngles::View) noexcept;

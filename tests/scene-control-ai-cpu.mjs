@@ -619,7 +619,7 @@ await suite('independent-copy-probes',html,async check=>{
 
 {
 const html=await readIndex(),ai=extractFunction(html,'initializeFrameAI'),callSource=extractFunction(ai,'call');
-const code=slice(ai,"const fail=(code,message)=>","const batchHasRef =");
+const code=slice(ai,"const fail=(code,message)=>","const runBatch =");
 const actual=await loadActualBrowserFrameWasmCore();
 const [operation,,signature]=Function(extractStatement(ai,'const commandCatalog=')+";return commandCatalog['animation.pause'];")();
 // These queue probes deliberately define synthetic CAS arguments. Exercise
@@ -660,7 +660,7 @@ await suite('independent-history-probes',html,async check=>{
 const html=await readIndex();
 const lifecycleCore=await loadActualBrowserFrameWasmCore();
 function lifecycleEnvironment({initial=true,elementMode='object'}={}){
- const service=codecSource+'const FrameValue=createFrameHashCodec().values;'+keySource+slice(html,'const FrameAuthorData=(()=>{','const FrameDocumentation='),ai=extractFunction(html,'initializeFrameAI'),listener=slice(html,"FrameViewWindows.onWindow('frame-engine-scene',e=>{","FrameViewWindows.onWindow('frame-engine-selection'"),dispose=extractFunction(html,'disposeScene'),event=extractFunction(html,'canonicalMeshIndices')+'\n'+slice(html,'function nativeSceneEvent(','function nativeSceneStats(name){'),load=extractFunction(html,'loadHash'),fresh=extractFunction(html,'newFile'),startup=slice(html,'async function start(){','let lastImportReport=null;'),fileTask=line(html,'frameNativeFileTask=(run,'),settleDocument=extractFunction(ai,'settleDocument'),call=extractFunction(ai,'call'),schemas=slice(ai,'const fail=(code,message)=>','const batchHasRef =');
+ const service=codecSource+'const FrameValue=createFrameHashCodec().values;'+keySource+slice(html,'const FrameAuthorData=(()=>{','const FrameDocumentation='),ai=extractFunction(html,'initializeFrameAI'),listener=slice(html,"FrameViewWindows.onWindow('frame-engine-scene',e=>{","FrameViewWindows.onWindow('frame-engine-selection'"),dispose=extractFunction(html,'disposeScene'),event=extractFunction(html,'canonicalMeshIndices')+'\n'+slice(html,'function nativeSceneEvent(','function nativeSceneStats(name){'),load=extractFunction(html,'loadHash'),fresh=extractFunction(html,'newFile'),startup=slice(html,'async function start(){','let lastImportReport=null;'),fileTask=line(html,'frameNativeFileTask=(run,'),settleDocument=extractFunction(ai,'settleDocument'),call=extractFunction(ai,'call'),schemas=slice(ai,'const fail=(code,message)=>','const runBatch =');
  const code=`
  let mode='ok',strictSettle=false,settlements=0,ordinaryRuns=0,disposed=0,rendered=0,completedEvents=0,listenerErrors=[],allocation=0;
  let replicaAuthoringIndexCache=null,objectPickCycle=null,objectSelectionOccurrence=null;
@@ -1410,7 +1410,70 @@ export async function sceneRefreshWorkChecks(){
  return {pass:true,checks,counts,indexSHA256:createHash('sha256').update(html).digest('hex'),browserVerified:false,gpuVerified:false};
 }
 
+async function controlPresentationChecks(){
+  const checks=[],tasks=[],replies=[],active=[];
+  class PostedChannel{
+    port1={};
+    port2={postMessage:data=>tasks.push(()=>this.port1.onmessage({data}))};
+  }
+  const create=Function('MessageChannel',extractFunction(html,'createControlSurfaces')+';return createControlSurfaces;')(PostedChannel);
+  const runtime=create({onRangeActive:(v,id)=>active.push(v?id:0),onControlSettled:id=>replies.push(id)});
+  const range=Object.assign(new EventTarget(),{type:'range'}),key={};
+  const detach=runtime.observeRange(range,key),fire=type=>range.dispatchEvent(new Event(type));
+  const run=()=>{while(tasks.length)tasks.shift()();};
+  fire('pointerdown');
+  const send=()=>key.issue(async (gesture,turn)=>({gesture,turn}));
+  const single=await send();
+  assert.ok(single.turn>0&&single.gesture===active[0]);
+  assert.deepEqual(replies,[]);
+  run();
+  assert.deepEqual(replies,[single.turn]);
+  assert.equal(typeof key.issue,'function');
+  checks.push({name:'One range call publishes at the next task while the pointer is still down',pass:true});
+  const batch=await send(),follower=await send();
+  assert.equal(batch.gesture,follower.gesture);
+  assert.ok(follower.turn>batch.turn&&batch.turn>single.turn);
+  assert.equal(replies.length,1);
+  run();
+  assert.deepEqual(replies,[single.turn,batch.turn,follower.turn]);
+  checks.push({name:'The following transform is submitted before its batch can publish',pass:true});
+  const wait=Promise.withResolvers();
+  fire('pointerup');
+  const pending=key.issue((gesture,turn)=>{
+    assert.equal(gesture,batch.gesture);
+    assert.equal(turn,-1);
+    return wait.promise;
+  });
+  fire('change');
+  run();
+  assert.equal(replies.length,3);
+  wait.resolve();
+  await pending;
+  assert.equal((await send()).turn,-1);
+  run();
+  assert.deepEqual(replies.slice(3),[0]);
+  assert.equal(key.issue,null);
+  assert.deepEqual(active,[single.gesture,0]);
+  checks.push({name:'Release drains the final reply chain, including the change event, exactly once',pass:true});
+  fire('input');
+  const retry=await send();
+  assert.ok(retry.gesture>batch.gesture);
+  assert.throws(()=>key.issue(()=>{throw Error('stopped');}),/stopped/);
+  fire('pointercancel');
+  run();
+  assert.equal(key.issue,null);
+  fire('pointerdown');
+  await send();
+  detach();
+  run();
+  assert.equal(replies.at(-1),0);
+  assert.equal(key.issue,null);
+  checks.push({name:'Cancel and removal cannot leave a range holding a scene frame',pass:true});
+  return {pass:true,checks};
+}
+
 export const sceneControlAiCpuStages = [
+  {id: "controlPresentation", run: controlPresentationChecks},
   {id: "aiCollaborationCPU", run: collaborationChecks},
   {id: "creationSanityCPU", run: creationSanityCPUChecks},
   {id: "sceneCreateNameCPU", run: sceneCreateNameCPUChecks},

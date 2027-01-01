@@ -9,7 +9,7 @@ import {extractFunction, extractScript} from './source-extract.mjs';
 import * as jsUv from './reference/uv.mjs';
 import {buildReferenceSplinePrimitive} from './reference/spline_primitives.mjs';
 import * as ptHelpers from './reference/path_tracer.mjs';
-import {loadActualBrowserFrameWasmCore, decodeWorkerGltf, decodeWorkerFile} from './wasm-browser-core.mjs';
+import {loadActualBrowserFrameWasmBridge, loadActualBrowserFrameWasmCore, measureParts, decodeWorkerGltf, decodeWorkerFile} from './wasm-browser-core.mjs';
 import {createHash} from 'node:crypto';
 import {inflateSync} from 'node:zlib';
 import fs from 'node:fs';
@@ -3321,8 +3321,10 @@ async function main() {
             assert.equal(topo3a2.contours.length, 1, 'splineResolveTopology finds 1 square contour');
             assert.equal(topo3a2.planarContours.length, 1, 'splineResolveTopology finds 1 planar contour');
 
-            const softSq = core.splineSetSoft(sq3a2, Object.keys(sq3a2.vertices), true, null);
-            assert.ok(Math.hypot(...Object.values(softSq.segments)[0].ha) > 1, 'splineSetSoft sets smooth handles');
+            const softSq = structuredClone(sq3a2);
+            const editSoft = Function('globalThis',extractFunction(HTML,'editSplineTangents')+';return editSplineTangents;')({frameWasm:core});
+            editSoft(softSq,Object.keys(softSq.vertices),'soft')();
+            assert.ok(Math.hypot(...Object.values(softSq.segments)[0].ha) > 1, 'Soft sets smooth handles');
 
             const delOut = core.splineDeleteElements(softSq, { vertices: [Object.keys(softSq.vertices)[0]], segments: [] });
             assert.equal(Object.keys(delOut.data.vertices).length, 3, 'splineDeleteElements dissolves degree-2 vertex (4 -> 3)');
@@ -4059,17 +4061,21 @@ async function main() {
 
         // --- Subsystem 33: Clearance 3D/Swept, Belt Pitch-Line Routing & Stock Cut-Layout Audit ---
         const memClearA = [{
-            id: 'stripA', occurrenceId: 'stripA#0',
+            id: 'stripA',
             positions: Float32Array.of(-100,0,-5, 100,0,-5, 100,0,5, -100,0,5),
             indices: Uint32Array.of(0,1,2, 0,2,3),
-            worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], coordScale: 1
+            worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]
         }];
         const memClearB = [{
-            id: 'stripB', occurrenceId: 'stripB#0',
+            id: 'stripB',
             positions: Float32Array.of(-5,4.5,-100, 5,4.5,-100, 5,4.5,100, -5,4.5,100),
             indices: Uint32Array.of(0,1,2, 0,2,3),
-            worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], coordScale: 1
+            worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]
         }];
+        const {measureClearance} = await loadActualBrowserFrameWasmBridge();
+        const memGap = () => measureParts(measureClearance, {
+            direction: [0, 1, 0], hasSweep: true, travelMin: 0, travelMax: 10, clearanceMargin: 1.0
+        }, [{meshes: memClearA}, {meshes: memClearB}], true);
         const memBeltInput = {
             closed: false,
             startAttachment: [60, 0, 90],
@@ -4092,11 +4098,12 @@ async function main() {
             },
             sequences: [{ first: 'v0', segments: ['e0', 'e1', 'e2', 'e3'], closed: true }]
         });
+        const memStockOptions = { cutterAllowanceMm: 3.175 };
         const memStockInput = {
             id: 'sh1', name: 'Sheet1',
             sheetCage: mkStockRect(0, 0, 1000, 1000),
             worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1],
-            coordScale: 1, cutterAllowanceMm: 3.175,
+            coordScale: 1,
             contours: [
                 { id: 'c1', name: 'Installed', cage: mkStockRect(10, 10, 510, 510), worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], coordScale: 1, consumerIds: ['ext1'] },
                 { id: 'c2', name: 'Spare',     cage: mkStockRect(512, 10, 712, 510), worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], coordScale: 1, consumerIds: [] }
@@ -4104,15 +4111,32 @@ async function main() {
         };
         {
             const t33 = performance.now();
-            const c = core.clearanceClosest(memClearA, memClearB);
-            assert.ok(c.valid && !c.intersecting && Math.abs(c.distance - 4.5) < 1e-5, `clearanceClosest=${c.distance}`);
-            const sw = core.clearanceSwept(memClearA, memClearB, { direction: [0, 1, 0], travelMin: 0, travelMax: 10, clearanceMargin: 1.0 });
-            assert.ok(sw.valid && !sw.clear && sw.firstContact?.hit && Math.abs(sw.firstContact.travel - 3.5) < 1e-2, `clearanceSwept=${JSON.stringify(sw)}`);
+            const {closest: c, sweep: sw, signedGapMm} = memGap();
+            assert.ok(c && !c.intersecting && Math.abs(c.distance - 4.5) < 1e-5);
+            assert.equal(signedGapMm, c.distance);
+            assert.ok(sw.valid && !sw.clear && sw.firstContact?.hit && Math.abs(sw.firstContact.travel - 3.5) < 1e-2);
             const br1 = core.beltRoute(memBeltInput, 1);
             const br2 = core.beltRoute({ ...memBeltInput, startAttachment: [300, 0, 290], endAttachment: [340, 0, 290], rollers: memBeltInput.rollers.map((r, i) => (i === 0 || i === 4) ? { ...r, center: [r.center[0], 0, 300] } : r) }, 2);
             assert.ok(br1.ok && br2.ok && Math.abs(br1.pitchLengthMm - br2.pitchLengthMm) < 1e-6 && br1.cage && br2.cage, 'beltRoute 4-corner invariance + cages');
-            const st = core.stockAudit(memStockInput);
+            const batch = core.stockAuditBatch([memStockInput], memStockOptions);
+            assert.ok(batch.ok && batch.summary.sheetCount === 1 && batch.summary.violationCount === 1);
+            const [st] = batch.sheets;
             assert.ok(st.ok && Math.abs(st.installedYieldPct - 25) < 0.05 && Math.abs(st.spareYieldPct - 10) < 0.05 && st.clearanceViolations.length === 1, `stockAudit=${JSON.stringify(st)}`);
+            assert.equal(st.contours[0].consumed, true);
+            assert.deepEqual(st.contours[0].consumerIds, ['ext1']);
+            assert.equal(st.contours[1].spare, true);
+            assert.equal(batch.spares[0].id, 'c2');
+            assert.deepEqual(batch.clearanceViolations, [{ sheetId: st.id, sheetName: st.name, ...st.clearanceViolations[0] }]);
+            assert.ok(Math.abs(batch.clearanceViolations[0].gapMm - 2) < 1e-5);
+            const checked = core.stockAuditBatch(
+                [memStockInput, {}, { ...memStockInput, id: 'sh2' }],
+                { ...memStockOptions, edgeAllowanceMm: 11, checkSheetEdge: true });
+            assert.deepEqual(checked.sheets.map(s => s.id), ['sh1', 'sh2']);
+            assert.equal(checked.summary.totalYieldPct, st.totalYieldPct);
+            assert.deepEqual(checked.spares.map(s => s.sheetId), ['sh1', 'sh2']);
+            assert.deepEqual(checked.clearanceViolations.map(v => v.kind),
+                ['contour-edge', 'contour-edge', 'contour-contour', 'contour-edge', 'contour-edge', 'contour-contour']);
+            assert.equal(core.stockAuditBatch([memStockInput], { edgeAllowanceMm: -1 }).ok, false);
             const dt33 = performance.now() - t33;
             results.push({ name: 'Clearance / Belt / Stock Kernels', wasmMs: dt33 });
         }
@@ -4191,7 +4215,7 @@ async function main() {
                 core.sourceAccuracyFastPatch(memCubeCage, memCubeRes, memCubeEdgeMap, memCubeSubdivs, 'cad', null, null, null);
                 core.splineDeleteElements(memPlanarSq, { vertices: [Object.keys(memPlanarSq.vertices)[0]], segments: [] });
                 core.splineWeldVertices(memPlanarSq, Object.keys(memPlanarSq.vertices)[0], Object.keys(memPlanarSq.vertices)[1]);
-                core.splineSetSoft(memPlanarSq, Object.keys(memPlanarSq.vertices), true, null);
+                core.splineSoftRows(memPlanarSq, Object.keys(memPlanarSq.vertices));
                 core.splineSetSegmentsAsSequence(memPlanarSq, Object.keys(memPlanarSq.segments));
                 core.splineResolveTopology(memPlanarSq);
                 core.splineValidate(memPlanarSq);
@@ -4223,10 +4247,9 @@ async function main() {
                 ], 'number', -Infinity, Infinity, 0, [0, 5, 10, 25, 50]);
                 core.orientTargetWorldFrame(memAffMat, null, [100, 50, -25], true);
                 core.authorValidateText('owner', 'scene');
-                core.clearanceClosest(memClearA, memClearB);
-                core.clearanceSwept(memClearA, memClearB, { direction: [0, 1, 0], travelMin: 0, travelMax: 10, clearanceMargin: 1.0 });
+                memGap();
                 core.beltRoute(memBeltInput, 1);
-                core.stockAudit(memStockInput);
+                core.stockAuditBatch([memStockInput], memStockOptions);
             }
         };
         for (let i = 0; i < 5; i++) await runAllOnce();

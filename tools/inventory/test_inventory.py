@@ -561,7 +561,7 @@ class InventoryTests(unittest.TestCase):
     def test_stock_links(self):
         pc = {'frame::editor::projectStock', 'frame::stock_audit::auditStockSheet'}
         web = {'frame::editor::projectBrowser', 'frame::stock_audit::(anonymous namespace)::shapeToShapeDistance'}
-        abi = {'frame_wasm_stock_layout_v1', 'frame_wasm_stock_audit', 'frame_wasm_stock_audit_batch_v1'}
+        abi = {'frame_wasm_stock_layout_v1', 'frame_wasm_stock_audit_batch_v1'}
         args = [pc, web, {'ungroup.cpp', 'stock_audit.cpp', 'frame_ai_views.cpp'}, abi, abi, abi]
         self.assertEqual(set(require_stock_links(*args)['wasmExports']), abi)
         for i, required in enumerate(args):
@@ -573,9 +573,10 @@ class InventoryTests(unittest.TestCase):
         shared = {'frame::clearance::' + name for name in
                   ('nearestPrepared', 'triangleTriangleDistance', 'computeSweptClearance')}
         pc = shared | {'frame::clearance::groupParts', 'frame::clearance::normalizeDirection'}
-        abi = {'frame_wasm_clearance_parts_v1', 'frame_wasm_clearance_projection_v1', 'frame_wasm_clearance_copies_v1',
-               'frame_wasm_clearance_closest', 'frame_wasm_clearance_swept', 'frame_wasm_clearance_plan_v1'}
-        web = shared | {'frame::clearance::ProjectionInterval::project'}
+        abi = {'frame_wasm_clearance_parts_v1', 'frame_wasm_clearance_copies_v1',
+               'frame_wasm_clearance_measure_v1', 'frame_wasm_clearance_plan_v1'}
+        web = shared | {'frame::clearance::groupParts', 'frame::clearance::selectProjectionCopies',
+                      'frame::clearance::projectControlBox', 'frame::clearance::planClearanceQuery'}
         args = [pc, web, {'clearance_kernel.cpp', 'frame_ai_views.cpp'}, abi, abi, abi]
         self.assertEqual(set(require_clearance_links(*args)['wasmExports']), abi)
         for i, required in enumerate(args):
@@ -1143,10 +1144,11 @@ class InventoryTests(unittest.TestCase):
                  'frame::editor::spline_ops::planSplineDelete',
                  'frame::editor::spline_ops::planSplineLineCut',
                  'frame::editor::spline_ops::planSplineBorder',
-                 'frame::editor::spline_ops::planSplineTangents',
+                 'frame::spline_authoring::editTangents',
                  'frame::spline_outline_cage::applySplineOutline',
                  'frame::spline_authoring::applySplineCopyOrExtrude'}
         sp_web = {'frame::editor::spline_ops::planMaterialRemapRanges',
+                 'frame::editor::spline_ops::planSplineTangents', 'frame::spline_authoring::editTangents',
                   'frame::spline_outline_cage::prepareSplineOutline', 'frame::spline_outline_cage::applySplineOutline'}
         sp_objs = {'spline_ops_edit.cpp', 'spline_outline_cage.cpp', 'spline_authoring.cpp', 'frame_ai_editing.cpp'}
         sp_abis = ['frame_wasm_spline_edit_plan_v1',

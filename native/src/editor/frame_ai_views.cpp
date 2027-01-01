@@ -9,7 +9,7 @@
 #include "editor/selection.hpp"
 #include "editor/view_state.hpp"
 #include "geometry/belt_routing.hpp"
-#include "geometry/clearance_kernel.hpp"
+#include "editor/clearance_measurement.hpp"
 #include "geometry/patch_mask.hpp"
 #include "geometry/stock_audit.hpp"
 #include "geometry/mesh_incidence.hpp"
@@ -918,12 +918,8 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
 
             clearance::ClearanceQueryOptions qOpt{};
             qOpt.sameSingleton = (fromIds.size() == 1u && toIds.size() == 1u && fromIds[0] == toIds[0]);
-            if (const auto* mp = CommandBus::getArg<std::string>(args, "mode"); mp && !mp->empty()) {
-                if (*mp == "all")             qOpt.mode = clearance::QueryMode::All;
-                else if (*mp == "projection") qOpt.mode = clearance::QueryMode::Projection;
-                else if (*mp == "closest")    qOpt.mode = clearance::QueryMode::Closest;
-                else if (*mp == "swept")      qOpt.mode = clearance::QueryMode::Swept;
-                else return invalid("mode must be all, projection, closest or swept");
+            if (const auto* mode = CommandBus::getArg<std::string>(args, "mode")) {
+                if (const auto* error = qOpt.setMode(*mode)) return invalid(error);
             }
 
             if (auto it = args.find("direction"); it != args.end() && !std::holds_alternative<std::monostate>(it->second)) {
@@ -999,28 +995,13 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             }
 
             const bool hasDir = qPlan.hasDirection;
-            const Vec3d axisDir = qPlan.unitDirection;
-            const bool wantSweep = qPlan.wantSweep;
+            const Vec3d axisDir = qPlan.direction;
             const bool surfaces = qPlan.needSurfaces;
-            const bool isProjectionMode = (qPlan.resolvedMode == clearance::QueryMode::Projection);
-            clearance::SweptClearanceOptions sweepOpts{};
-            sweepOpts.direction       = axisDir;
-            sweepOpts.travelMin       = qPlan.travelMin;
-            sweepOpts.travelMax       = qPlan.travelMax;
-            sweepOpts.clearanceMargin = qPlan.clearanceMargin;
-            sweepOpts.tolerance       = qPlan.tolerance;
-            std::unordered_set<std::string> excludedIds(qPlan.excludedIds.begin(), qPlan.excludedIds.end());
-            std::unordered_set<std::string> excludedPairs(qPlan.excludedPairs.begin(), qPlan.excludedPairs.end());
 
             refreshTransforms(scene, *state);
             std::vector<EvaluatedOccurrence> allOccs;
             scene.collectEvaluatedOccurrences(allOccs, false);
             auto guid = [&](EntityId id) { return scene.guids()[scene.toDense(id)].toHex(); };
-            struct Parts : clearance::ProjectionInterval {
-                std::vector<clearance::ClearanceMesh> meshes;
-                size_t vertices = 0;
-                bool conservative = false;
-            };
             using clearance::PartRow;
             std::vector<PartRow> rows(scene.count());
             for (u32 slot = 0; slot < rows.size(); ++slot) {
@@ -1049,7 +1030,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             }
             std::unordered_map<u32, u32> logicalCounts;
             auto gatherSet = [&](const std::vector<EntityId>& roots, u32 side, bool preflight = false) {
-                Parts out;
+                MeasuredPart out;
                 std::vector<std::vector<const EvaluatedOccurrence*>> groups(roots.size());
                 for (const auto& occ : allOccs) {
                     const u32 slot = scene.toDense(occ.ownerId);
@@ -1070,12 +1051,9 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     out.vertices += it->second;
                     if (!measure) return;
                     if (surfaces && cm.indices.size() >= 3u) {
-                        const auto hex = guid(owner);
-                        auto& placed = out.meshes.emplace_back(clearance::buildClearanceMesh(hex,
-                            hex + "#" + std::to_string(out.meshes.size()), cm.positions.data(),
-                            static_cast<u32>(cm.positions.size()), cm.indices.data(),
-                            static_cast<u32>(cm.indices.size()), w, 1000.0, true));
-                        if (hasDir) out.project(placed.vertices, axisDir);
+                        out.appendSurface(guid(owner), cm.positions.data(), static_cast<u32>(cm.positions.size()),
+                                          cm.indices.data(), static_cast<u32>(cm.indices.size()), w, 1000.0,
+                                          hasDir ? &axisDir : nullptr);
                     } else if (hasDir) {
                         for (Vec3f p : cm.positions)
                             out.include(dot(w.transformPoint({p.x, p.y, p.z}) * 1000.0, axisDir));
@@ -1088,7 +1066,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     if (!preflight && hasDir && !surfaces && list.size() > 1 && list.size() <= kInvalidU32) {
                         copies.resize(list.size());
                         std::unordered_map<u32, u32> last;
-                        const auto projection = clearance::projectionFrame(axisDir);
+                        const auto& projection = qPlan.projectionMat;
                         for (u32 j = 0; j < list.size(); ++j) {
                             const auto m = Mat4d::mulAffine(projection, list[j]->world);
                             auto& prev = last.try_emplace(list[j]->meshIndex, kInvalidU32).first->second;
@@ -1146,78 +1124,19 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 }
             }
             const auto a = gatherSet(fromIds, 0u), b = gatherSet(toIds, 1u);
-            if (hasDir && (a.empty() || b.empty()))
-                return {false, "Part has no measurable geometry: " + guid((a.empty() ? fromIds : toIds).front()), {}, "NO_GEOMETRY"};
-
-            clearance::Nearest nearest;
-            auto& closest = nearest.closest;
-            clearance::SweptClearanceResult swept;
-            if (wantSweep) {
-                sweepOpts.direction = axisDir;
-                sweepOpts.excludedIds = std::move(excludedIds);
-                sweepOpts.excludedPairs = std::move(excludedPairs);
-                swept = clearance::computeSweptClearance(a.meshes, b.meshes, sweepOpts,
-                                                        isProjectionMode ? nullptr : &nearest);
-            } else if (!isProjectionMode) {
-                closest = clearance::computeClosestPoints(a.meshes, b.meshes, {}, &excludedIds, &excludedPairs,
-                                                          &nearest.checked, &nearest.excluded);
-            }
-
-            auto part = [&](const Parts& set, const auto& roots) {
+            const auto identity = [&](reply::Record& row, bool first) {
+                const auto& roots = first ? fromIds : toIds;
                 auto ids = reply::array(roots.size());
                 for (auto id : roots) reply::item(ids, guid(id));
-                auto row = reply::record({{"id", guid(roots.front())}, {"ids", std::move(ids)}});
-                if (hasDir) {
-                    reply::field(row, "min", set.min);
-                    reply::field(row, "max", set.max);
-                }
-                reply::field(row, "conservative", set.conservative);
-                return row;
+                row.field("id", guid(roots.front()));
+                row.field("ids", std::move(ids));
             };
-            auto out = reply::object(23);
-            reply::field(out, "units", "mm");
-            if (hasDir) reply::field(out, "direction", reply::xyz(axisDir));
-            reply::field(out, "from", part(a, fromIds));
-            reply::field(out, "to", part(b, toIds));
-            if (hasDir) {
-                const auto projected = clearance::measureProjection(a, b);
-                reply::field(out, "gap", projected.gap);
-                reply::field(out, "reverseGap", projected.reverseGap);
-                reply::field(out, "projectionOverlap", projected.projectionOverlap);
-                reply::field(out, "signedGapMm", projected.gap);
-                reply::field(out, "signedGapMeters", projected.signedGapMeters);
-                reply::field(out, "overlap", projected.overlap);
-                reply::field(out, "intervalA", reply::numbers(a.min, a.max));
-                reply::field(out, "intervalB", reply::numbers(b.min, b.max));
+            auto result = measureGap(qPlan, a, b, reply::Record(23), identity);
+            if (result.missing != MissingPart::None) {
+                const auto& ids = result.missing == MissingPart::From ? fromIds : toIds;
+                return {false, "Part has no measurable geometry: " + guid(ids.front()), {}, "NO_GEOMETRY"};
             }
-            if (closest.valid) {
-                reply::field(out, "distance", closest.distance);
-                reply::field(out, "distanceMm", closest.distance);
-                reply::field(out, "distanceMeters", closest.distance * 0.001);
-                reply::field(out, "closest", reply::record({{"distance", closest.distance},
-                    {"intersecting", closest.intersecting}, {"pointA", reply::xyz(closest.pointA)},
-                    {"pointB", reply::xyz(closest.pointB)}, {"fromId", closest.idA}, {"toId", closest.idB},
-                    {"occurrenceA", closest.occurrenceA}, {"occurrenceB", closest.occurrenceB},
-                    {"pairsChecked", nearest.checked}, {"excludedPairs", nearest.excluded}}));
-                reply::field(out, "a", reply::xyz(closest.pointA * 0.001));
-                reply::field(out, "b", reply::xyz(closest.pointB * 0.001));
-            }
-            if (wantSweep) {
-                auto contact = [](const clearance::SweptContact& c) {
-                    if (!c.hit) return FrameValue{};
-                    return reply::record({{"hit", true}, {"intersecting", c.intersecting}, {"travel", c.travel},
-                        {"distance", c.distance}, {"pointA", reply::xyz(c.pointA)}, {"pointB", reply::xyz(c.pointB)},
-                        {"fromId", c.fromId}, {"toId", c.toId}, {"fromOccurrence", c.fromOccurrence},
-                        {"toOccurrence", c.toOccurrence}});
-                };
-                reply::field(out, "sweep", reply::record({{"valid", swept.valid}, {"clear", swept.clear},
-                    {"travelMin", swept.travelMin}, {"travelMax", swept.travelMax}, {"clearanceMargin", swept.clearanceMargin},
-                    {"pairsChecked", swept.pairsChecked}, {"excludedPairs", swept.excludedPairs},
-                    {"firstContact", contact(swept.firstContact)}, {"minClearance", contact(swept.minClearance)}}));
-            }
-            reply::field(out, "verticesA", a.vertices);
-            reply::field(out, "verticesB", b.vertices);
-            return CommandResult::data(std::move(out));
+            return CommandResult::data(std::move(result.fields));
         });
 
     bus.registerCommand(Operation::BeltRoute,

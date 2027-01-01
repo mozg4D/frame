@@ -24,7 +24,7 @@ ReplayOrder replayOrder(size_t size, bool undo, size_t recover) {
 const char* BatchSymbols::validate(Token type, std::string_view text, uint32_t index, bool atomic, BatchBinding* binding) {
     if (type == Token::Command) {
         if (text.empty()) return "Missing batch command name";
-        const auto* spec = publicCommand(text);
+        const auto* spec = current = publicCommand(text);
         if (spec && (spec->operation == Operation::Batch || spec->has(command::Coordination)))
             return "Nested or coordination command inside api.batch";
         if (atomic && (!spec || !spec->has(command::Atomic))) return "Command is not allowed inside an atomic batch";
