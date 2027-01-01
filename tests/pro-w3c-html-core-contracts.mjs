@@ -1700,7 +1700,7 @@ function gestureRenderChecks() {
     const c = load(take('    function createViewGizmo(', '    for(let i=0;i<4;i++)createViewGizmo(i);'), {
       gizmoViews: new Map(), svgNS: 'svg', document: {createElementNS: () => svg}, handles: {append() {}},
       frameViewNames: ['Perspective', 'Top', 'Right', 'Front'], frameViewKind: () => 0,
-      bindViewGizmo() {}, polygonClickGesture: null, selectionScope: 'components', elementMode: 'vertex',
+      bindViewGizmo() {}, polygonClickGesture: null, pivotEditing: false, selectionScope: 'components', elementMode: 'vertex',
       selectionBox: {min: [0, 0, 0], max: [10, 0, 0], center: [5, 0, 0]},
       hitSpline: () => ({vertex: 'v1'}), worldScreen: () => [0, 0],
       activateFrameView(i) {activated.push(i); return true;}, canvas: {dispatchEvent(e) {forwarded.push(e);}},
@@ -1728,6 +1728,12 @@ function gestureRenderChecks() {
     const f = overlayFixture();
     const stolen = ['scale0', 'scale1', 'scale2'].filter(part => f.press(part).stopped);
     assert.deepEqual(stolen, [], `capture handler forwarded axis Scale to canvas: ${stolen.join(', ')}`);
+    for (const part of ['scale0', 'scale1', 'scale2']) {
+      f.c.pivotEditing = false;
+      assert.equal(f.press(part, 0, true).stopped, undefined, 'Alt on an axis stays with Skew');
+      f.c.pivotEditing = true;
+      assert.equal(f.press(part, 0, true).stopped, true, 'Pivot Edit sends Alt to the marquee');
+    }
   });
 
   function controlFixture() {
