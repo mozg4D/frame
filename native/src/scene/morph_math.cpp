@@ -154,96 +154,19 @@ std::vector<u8> computeReachableMask(const ReferenceData& data, const PointMap& 
     return seen;
 }
 
-// =============================================================================
-// Cubic Bezier Track Sampling (`frameSampleCurveComponent` / `frameSegmentControl`)
-// =============================================================================
-
-inline f64 cubicNumber(f64 a, f64 b, f64 c, f64 d, f64 t) {
-    const f64 s = 1.0 - t;
-    return s * s * s * a + 3.0 * s * s * t * b + 3.0 * s * t * t * c + t * t * t * d;
-}
-
-inline f64 bezierTime(f64 a, f64 b, f64 c, f64 d, f64 f) {
-    return anim::solveBezierTime(a, b, c, d, f);
-}
-
-inline bool keyHasAxis(const PoseCurveKey& k, u8 axis) {
-    for (u8 a : k.axes) if (a == axis) return true;
-    return false;
-}
-
-inline bool keyAxisSoft(const PoseCurveKey& k, int axis) {
-    return k.modesSoft[static_cast<size_t>(axis)];
-}
-
-f64 autoSlopeAxis(const std::vector<const PoseCurveKey*>& keys, size_t i, int axis) {
-    if (i == 0u || i + 1u >= keys.size()) return 0.0;
-    const f64 a = static_cast<f64>(keys[i - 1u]->frame);
-    const f64 f = static_cast<f64>(keys[i]->frame);
-    const f64 b = static_cast<f64>(keys[i + 1u]->frame);
-    const f64 v = vecComp(keys[i]->v, axis);
-    const f64 left  = (v - vecComp(keys[i - 1u]->v, axis)) / (f - a);
-    const f64 right = (vecComp(keys[i + 1u]->v, axis) - v) / (b - f);
-    if (!std::isfinite(left) || !std::isfinite(right) || left * right <= 0.0) return 0.0;
-    const f64 w1 = 2.0 * (b - f) + (f - a);
-    const f64 w2 = (b - f) + 2.0 * (f - a);
-    return (w1 + w2) / (w1 / left + w2 / right);
-}
-
-f64 keySlopeAxis(const std::vector<const PoseCurveKey*>& keys, size_t i, int axis) {
-    const size_t a = (i > 0u) ? (i - 1u) : 0u;
-    const size_t b = (i + 1u < keys.size()) ? (i + 1u) : (keys.size() - 1u);
-    if (a == b) return 0.0;
-    const f64 fa = static_cast<f64>(keys[a]->frame);
-    const f64 fb = static_cast<f64>(keys[b]->frame);
-    return (vecComp(keys[b]->v, axis) - vecComp(keys[a]->v, axis)) / (fb - fa);
-}
-
-f64 sampleCurveAxis(const PoseCurveTrack& track, f64 frame, int axis) {
-    std::vector<const PoseCurveKey*> keys;
-    keys.reserve(track.keys.size());
-    for (const auto& k : track.keys) {
-        if (keyHasAxis(k, static_cast<u8>(axis))) keys.push_back(&k);
-    }
-    if (keys.empty()) return vecComp(track.base, axis);
-    if (frame <= static_cast<f64>(keys.front()->frame)) return vecComp(keys.front()->v, axis);
-    if (frame >= static_cast<f64>(keys.back()->frame))  return vecComp(keys.back()->v, axis);
-
-    size_t lo = 0u, hi = keys.size() - 1u;
-    while (hi - lo > 1u) {
-        const size_t mid = (lo + hi) >> 1u;
-        if (static_cast<f64>(keys[mid]->frame) <= frame) lo = mid;
-        else hi = mid;
-    }
-
-    const PoseCurveKey& ka = *keys[lo];
-    const PoseCurveKey& kb = *keys[lo + 1u];
-    const f64 fa = static_cast<f64>(ka.frame);
-    const f64 fb = static_cast<f64>(kb.frame);
-    const f64 va = vecComp(ka.v, axis);
-    const f64 vb = vecComp(kb.v, axis);
-    const f64 span = fb - fa;
+// Pose tracks store three channels together, with independent key membership.
+void packPoseAxis(anim::AxisKey& out, const PoseCurveKey& key, u8 axis) {
     const u8 bit = static_cast<u8>(1u << axis);
-    const bool aa = ka.autoFlags[static_cast<size_t>(axis)];
-    const bool ab = kb.autoFlags[static_cast<size_t>(axis)];
-    const bool sa = keyAxisSoft(ka, axis);
-    const bool sb = keyAxisSoft(kb, axis);
-
-    f64 da = !sa ? 0.0 : (aa ? (span / 3.0) : std::max(0.0, (ka.toutMask & bit) ? ka.tout[static_cast<size_t>(axis)] : (span / 3.0)));
-    f64 db = !sb ? 0.0 : (ab ? (span / 3.0) : std::max(0.0, (kb.tinMask & bit)  ? kb.tin[static_cast<size_t>(axis)]  : (span / 3.0)));
-    f64 ha = !sa ? 0.0 : (aa ? (autoSlopeAxis(keys, lo, axis) * da)
-                             : ((ka.houtMask & bit) ? ka.hout[static_cast<size_t>(axis)] : (keySlopeAxis(keys, lo, axis) * da)));
-    f64 hb = !sb ? 0.0 : (ab ? (-autoSlopeAxis(keys, lo + 1u, axis) * db)
-                             : ((kb.hinMask & bit)  ? kb.hin[static_cast<size_t>(axis)]  : (-keySlopeAxis(keys, lo + 1u, axis) * db)));
-    if (da + db > span) {
-        const f64 scale = span / (da + db);
-        da *= scale;
-        db *= scale;
-        ha *= scale;
-        hb *= scale;
-    }
-    const f64 u = bezierTime(fa, fa + da, fb - db, fb, frame);
-    return cubicNumber(va, va + ha, vb + hb, vb, u);
+    out.frame = key.frame;
+    out.value = vecComp(key.v, axis);
+    out.mode = static_cast<u8>(key.modesSoft[axis] ? anim::KeyMode::Soft : anim::KeyMode::Hard);
+    out.autoTangent = key.autoFlags[axis];
+    out.hasTin = (key.tinMask & bit) != 0;
+    out.hasTout = (key.toutMask & bit) != 0;
+    out.hasHin = (key.hinMask & bit) != 0;
+    out.hasHout = (key.houtMask & bit) != 0;
+    out.tin = key.tin[axis]; out.tout = key.tout[axis];
+    out.hin = key.hin[axis]; out.hout = key.hout[axis];
 }
 
 // =============================================================================
@@ -1306,35 +1229,46 @@ std::string mathKeyFromRaw(std::string_view key) {
     return std::string(key);
 }
 
-std::string fieldKeyFromRaw(std::string_view key) {
-    if (key.starts_with("v:")) return "point:" + std::string(key.substr(2));
-    if (key.starts_with("ha:") || key.starts_with("hb:")) {
-        return "handle:" + std::string(key.substr(3)) + ":" + std::string(key.substr(0, 2));
-    }
-    if (key.starts_with("fi:")) return "handle:free:" + std::string(key.substr(3)) + ":in";
-    if (key.starts_with("fo:")) return "handle:free:" + std::string(key.substr(3)) + ":out";
-    return "point:" + std::string(key);
-}
-
-PointMap extractPoints(const ReferenceData& data) {
-    PointMap out{};
+namespace {
+PointMap extractControls(const ReferenceData& data, const PointMap* deltas) {
+    PointMap out;
     out.reserve(data.vertices.size() + data.segments.size() * 2u + data.freeHandles.size() * 2u);
-    for (const auto& [id, p] : data.vertices) {
-        out.set(id, p);
-    }
+    auto add = [&](const std::string& id, Vec3d value, const Vec3d* parent = nullptr) {
+        if (deltas) {
+            if (const auto* d = deltas->find(id)) value = value + *d;
+        }
+        out.set(id, parent ? *parent + value : value);
+    };
+    for (const auto& [id, p] : data.vertices) add(id, p);
     for (const auto& e : data.segments) {
-        const Vec3d* pa = out.find(e.a);
-        const Vec3d* pb = out.find(e.b);
-        if (pa) out.set("h:" + e.id + ":ha", *pa + e.ha);
-        if (pb) out.set("h:" + e.id + ":hb", *pb + e.hb);
+        if (const auto* pa = out.find(e.a)) add("h:" + e.id + ":ha", e.ha, pa);
+        if (const auto* pb = out.find(e.b)) add("h:" + e.id + ":hb", e.hb, pb);
     }
     for (const auto& fh : data.freeHandles) {
-        const Vec3d* pv = out.find(fh.vertexId);
+        const auto* pv = out.find(fh.vertexId);
         if (!pv) continue;
-        if (fh.hasIn)  out.set("f:" + fh.vertexId + ":in",  *pv + fh.in);
-        if (fh.hasOut) out.set("f:" + fh.vertexId + ":out", *pv + fh.out);
+        if (fh.hasIn)  add("f:" + fh.vertexId + ":in",  fh.in,  pv);
+        if (fh.hasOut) add("f:" + fh.vertexId + ":out", fh.out, pv);
     }
     return out;
+}
+} // namespace
+
+PointMap extractPoints(const ReferenceData& data) {
+    return extractControls(data, nullptr);
+}
+
+bool captureDeltaKeys(const ReferenceData& reference, const PointMap& deltas,
+                      std::vector<MorphKey>& keys, std::string* outError) {
+    MorphKey captured;
+    captured.q = 1.0;
+    if (!deltas.empty() && !capturePoseKey(reference, extractControls(reference, &deltas),
+                                           captured.q, captured, outError)) return false;
+    keys.clear();
+    keys.reserve(2);
+    keys.emplace_back();
+    keys.push_back(std::move(captured));
+    return true;
 }
 
 void putPoints(ReferenceData& data, const PointMap& p) {
@@ -2241,11 +2175,62 @@ PoseTracksResult buildPoseTracks(const ReferenceData& reference, const MorphChan
 }
 
 Vec3d samplePoseTrack(const PoseCurveTrack& track, f64 frame) {
-    return {
-        sampleCurveAxis(track, frame, 0),
-        sampleCurveAxis(track, frame, 1),
-        sampleCurveAxis(track, frame, 2),
+    const auto keys = std::span(track.keys);
+    const auto [first, last] = anim::sampleInterval(keys, frame);
+    if (first == keys.size()) return track.base;
+    const auto split = first != last ? last : frame <= keys.front().frame ? size_t{0} : keys.size();
+
+    // Look up only the sparse neighbors needed by this segment.
+    anim::SegmentTime time;
+    const auto sample = [&](u8 axis) {
+        const auto present = [axis](const PoseCurveKey& key) {
+            for (u8 a : key.axes) if (a == axis) return true;
+            return false;
+        };
+        const auto next = [&](size_t i) {
+            while (i < keys.size() && !present(keys[i])) ++i;
+            return i;
+        };
+        const auto previous = [&](size_t i) {
+            while (i) {
+                --i;
+                if (present(keys[i])) return i;
+            }
+            return keys.size();
+        };
+        const auto left = previous(split), right = next(split);
+        if (left == keys.size()) return vecComp(right == keys.size() ? track.base : keys[right].v, axis);
+        const auto& a = keys[left];
+        if (frame == a.frame && left && keys[left - 1].frame == frame) {
+            // The first key owns a repeated initial frame.
+            const auto& head = keys[next(0)];
+            if (head.frame == frame) return vecComp(head.v, axis);
+        }
+        if (right == keys.size() || frame == a.frame) return vecComp(a.v, axis);
+        const auto& b = keys[right];
+        const u8 bit = static_cast<u8>(1u << axis);
+        const bool prev = a.modesSoft[axis] && (a.autoFlags[axis] || !(a.houtMask & bit));
+        const bool following = b.modesSoft[axis] && (b.autoFlags[axis] || !(b.hinMask & bit));
+        anim::AxisKey window[4];
+        u32 begin = 1, end = 3;
+        packPoseAxis(window[1], a, axis);
+        packPoseAxis(window[2], b, axis);
+        // Outer keys contribute only the slope samples.
+        const auto neighbor = [&](u32 slot, size_t i) {
+            window[slot].frame = keys[i].frame;
+            window[slot].value = vecComp(keys[i].v, axis);
+        };
+        if (prev) {
+            const auto i = previous(left);
+            if (i != keys.size()) neighbor(--begin, i);
+        }
+        if (following) {
+            const auto i = next(right + 1);
+            if (i != keys.size()) neighbor(end++, i);
+        }
+        return anim::evalAxisSegment(window + begin, end - begin, 1 - begin, frame, &time);
     };
+    return {sample(0), sample(1), sample(2)};
 }
 
 bool displayPoint(Vec3d point, f64 unitsPerMm) {

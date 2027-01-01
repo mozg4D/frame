@@ -3,6 +3,9 @@
 #include "core/types.hpp"
 
 #include <array>
+#include <cmath>
+#include <cstddef>
+#include <span>
 #include <cstdint>
 
 namespace frame::anim {
@@ -103,10 +106,39 @@ f64 solveBezierTime(f64 x0, f64 x1, f64 x2, f64 x3, f64 targetF);
 // Exact de Casteljau cubic scalar evaluation using std::lerp.
 f64 evalCubicScalar(f64 y0, f64 y1, f64 y2, f64 y3, f64 u);
 
+// One evaluation pass may contain thousands of channels using the same
+// time curve. Share only the inverse parameter, with all three normalized
+// inputs matched exactly. Neither keys nor computed values are retained.
+struct SegmentTime {
+    f64 first = 0, second = 0, target = -1, parameter = 0;
+};
+
 // Evaluates a single cubic/linear/step segment directly in unit time [0, 1] (overflow-safe across full f64 range).
 f64 evalCubicSegment(f64 f0, f64 v0, KeyMode mode0, f64 outDt0, f64 outDv0,
                      f64 f1, f64 v1, KeyMode mode1, f64 inDt1, f64 inDv1,
-                     f64 targetF);
+                     f64 targetF, SegmentTime* time = nullptr);
+
+// One interval convention for native scalar keys, point deforms and borrowed
+// curve windows. At a repeated interior frame the last key owns the next span.
+// A single index denotes a held endpoint; size() denotes no readable sample.
+struct KeyInterval { std::size_t first, last; };
+template<class Key>
+KeyInterval sampleInterval(std::span<const Key> keys, f64 frame) noexcept {
+    if (keys.empty() || std::isnan(frame)) return {keys.size(), keys.size()};
+    if (keys.size() == 1 || frame <= keys.front().frame) return {0, 0};
+    std::size_t lo = 0, hi = keys.size() - 1;
+    if (frame >= keys.back().frame) return {hi, hi};
+    while (hi - lo > 1) {
+        const auto mid = lo + (hi - lo) / 2;
+        if (keys[mid].frame <= frame) lo = mid;
+        else hi = mid;
+    }
+    return {lo, hi};
+}
+
+// Evaluate a known interior interval. Only the time and value of each
+// neighboring key are consulted, and only when resolving missing handles.
+f64 evalAxisSegment(const AxisKey* keys, u32 count, u32 left, f64 frame, SegmentTime* time);
 
 // Evaluates a sorted 1D axis track at `frame`, applying discrete/integer/min/max semantics.
 f64 evalTrackAxis(const AxisKey* keys,
@@ -115,17 +147,6 @@ f64 evalTrackAxis(const AxisKey* keys,
                   f64 minVal,
                   f64 maxVal,
                   f64 baseVal,
-                  f64 frame);
-
-// Batch evaluation for Curves editor plotting & Motion Path sampling (1 WASM call per curve).
-void evalTrackAxisBatch(const AxisKey* keys,
-                        u32 count,
-                        TrackKind kind,
-                        f64 minVal,
-                        f64 maxVal,
-                        f64 baseVal,
-                        const f64* frames,
-                        u32 frameCount,
-                        f64* outValues);
+                  f64 frame, SegmentTime* time = nullptr);
 
 } // namespace frame::anim

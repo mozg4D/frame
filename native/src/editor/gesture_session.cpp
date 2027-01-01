@@ -1,4 +1,5 @@
 #include "editor/gesture_session.hpp"
+#include "core/ui_controls.hpp"
 
 #include <algorithm>
 
@@ -48,6 +49,8 @@ bool PivotKeyState::onFocusLost(bool& pivotEdit) noexcept {
 
 f32 computeDragThresholdPx(const DragThresholdInput& in) noexcept {
     const f32 scale = std::max(in.uiScale, 0.5f);
+    if (in.use == ThresholdUse::Click)
+        return ui::clickTravelPx(in.device == PointerDevice::Touch) * scale;
     const bool plainMouseSpline =
         in.scope == comp_sel::Scope::Components &&
         in.isSpline &&
@@ -55,7 +58,8 @@ f32 computeDragThresholdPx(const DragThresholdInput& in) noexcept {
         !in.ctrl &&
         !in.shift &&
         in.device == PointerDevice::Mouse;
-    return (plainMouseSpline ? 2.0f : 6.0f) * scale;
+    if (plainMouseSpline) return 2.0f * scale;
+    return (in.use == ThresholdUse::Control ? 4.0f : 6.0f) * scale;
 }
 
 GizmoPress routeGizmoPress(bool axisScale, bool alt, bool pivotEdit, bool marqueeTool) noexcept {

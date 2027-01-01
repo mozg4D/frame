@@ -25,7 +25,8 @@
 #include "geometry/ui_tooltip.hpp"
 #include "geometry/ui_lcd.hpp"
 #include "geometry/spline_sampling.hpp"
-#include "geometry/stock_audit.hpp"
+#include "editor/stock_layout.hpp"
+#include "editor/command_bus.hpp"
 #include "editor/spline_ops_edit.hpp"
 #include "geometry/surface_builder.hpp"
 #include "geometry/surface_recognition.hpp"
@@ -47,6 +48,7 @@
 #include <memory>
 #include <string>
 #include <list>
+#include <deque>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -1965,6 +1967,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_samples_v1(const WasmSplineSampleRo
         !readableRange(output, capacity, sizeof(double), alignof(double))) return 0;
     const uint64_t input = reinterpret_cast<uintptr_t>(controls), out = reinterpret_cast<uintptr_t>(output);
     if (out < input + sizeof(*controls) * rows && input < out + sizeof(double) * capacity) return 0;
+    frame::spline_sampling::AdaptiveBatch batch;
     std::vector<double> scratch;
     if (!kind) {
         uint32_t written = 0;
@@ -1973,7 +1976,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_samples_v1(const WasmSplineSampleRo
             if (!row.valid() || row.count < 2 || row.count - 1 > capacity - written) return 0;
             const auto count = static_cast<uint32_t>(row.count);
             const auto& pts = row.points;
-            const auto knots = cadEdgeKnots(pts[0], pts[1], pts[2], pts[3], row.angle, count, scratch);
+            const auto knots = cadEdgeKnots(pts[0], pts[1], pts[2], pts[3], row.angle, count, scratch, batch);
             std::copy_n(knots.data() + 1, count - 1, output + written);
             written += count - 1;
         }
@@ -2013,7 +2016,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_samples_v1(const WasmSplineSampleRo
             if (!frame::spline_sampling::sampleCubicSegment(pts[0], pts[1], pts[2], pts[3], row.angle, authored)) return 0;
             n = authored.size();
         } else if (kind == 1 && (!count || static_cast<uint64_t>(total) + n <= room)) {
-            knots = cadEdgeKnots(pts[0], pts[1], pts[2], pts[3], row.angle, count, scratch);
+            knots = cadEdgeKnots(pts[0], pts[1], pts[2], pts[3], row.angle, count, scratch, batch);
             n = knots.size();
         }
         if (n > UINT32_MAX - total) return 0;
@@ -2275,61 +2278,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_subdiv_key(const uint8_t* input
 }
 
 // =============================================================================
-// 8. Mesh UV Unwrap (6 Web methods) & UV Stats
+// 8. UV statistics
 // =============================================================================
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_uv_unwrap_mesh(
-    const frame::Vec3f* pos, uint32_t vertCount, const uint32_t* indices, uint32_t triCount,
-    const uint32_t* subset, uint32_t subsetCount, uint32_t method, uint32_t axis, double padding, double scale) {
-    setLastError("");
-    const uint64_t n = uint64_t(subset ? subsetCount : triCount) * 3;
-    if (!vertCount || !triCount || n > SIZE_MAX / sizeof(frame::Vec2f) ||
-        !readableRange(pos, vertCount, sizeof(*pos), alignof(frame::Vec3f)) ||
-        !readableRange(indices, uint64_t(triCount) * 3, sizeof(*indices), alignof(uint32_t)) ||
-        !readableRange(subset, subsetCount, sizeof(*subset), alignof(uint32_t))) {
-        setLastError("Invalid UV unwrap inputs");
-        return 0;
-    }
-    frame::uv_tools::UvFaces faces{static_cast<frame::uv_tools::UnwrapMethod>(method), axis, padding, scale,
-        {pos, vertCount}, {indices, size_t(triCount) * 3}, {subset, subsetCount}, {}, {}};
-    std::vector<uint8_t> out(static_cast<size_t>(n) * sizeof(frame::Vec2f));
-    if (!frame::uv_tools::projectUvFaces(faces, {reinterpret_cast<frame::Vec2f*>(out.data()), static_cast<size_t>(n)}, {})) {
-        setLastError("Invalid UV projection or face index");
-        return 0;
-    }
-    return storeBytesResult(std::move(out));
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_uv_unwrap_cells(
-    const frame::Vec3d* corners, uint32_t pointCount, const uint32_t* counts, uint32_t cellCount,
-    uint32_t method, uint32_t axis, double padding, double scale) {
-    setLastError("");
-    if (!readableRange(corners, pointCount, sizeof(*corners), alignof(frame::Vec3d)) ||
-        !readableRange(counts, cellCount, sizeof(*counts), alignof(uint32_t))) {
-        setLastError("Invalid UV cell buffers");
-        return 0;
-    }
-    frame::uv_tools::UvFaces faces{static_cast<frame::uv_tools::UnwrapMethod>(method), axis, padding, scale,
-        {}, {}, {}, {corners, pointCount}, {counts, cellCount}};
-    std::vector<uint8_t> out(size_t(pointCount) * sizeof(frame::Vec2d));
-    if (!frame::uv_tools::projectUvFaces(faces, {}, {reinterpret_cast<frame::Vec2d*>(out.data()), pointCount})) {
-        setLastError("Invalid UV projection or patch cell layout");
-        return 0;
-    }
-    return storeBytesResult(std::move(out));
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_uv_transform(frame::Vec2d* points, uint32_t n,
-    double sx, double sy, double tx, double ty, double angle, double px, double py, uint32_t flags, double padding) {
-    setLastError("");
-    if ((flags & ~3u) || !readableRange(points, n, sizeof(*points), alignof(frame::Vec2d)) ||
-        !frame::uv_tools::transformUvPoints({points, n}, {sx, sy}, {tx, ty}, angle,
-            flags & 1 ? std::optional<frame::Vec2d>{{px, py}} : std::nullopt, flags & 2, padding)) {
-        setLastError("Invalid UV transform or non-finite output");
-        return 0;
-    }
-    return 1;
-}
 
 static uint32_t uvStatsResult(std::span<const frame::Vec2f> triangles,
     std::span<const std::span<const frame::Vec2d>> loops, uint64_t available) {
@@ -2639,36 +2589,65 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_pick_v1(double* row, uint32_t count
     return found;
 }
 
-// One in-place scratch row, in millimetres. The input is A, ha, hb, B.
-// Copy back the split point, four local handle vectors and the clamped t.
-FRAME_WASM_EXPORT uint32_t frame_wasm_spline_split(double* row, double t, uint32_t hasMotionFrames) {
-    if (hasMotionFrames > 1u || !readableRange(row, 16u, sizeof(double), alignof(double))) return 0u;
-    auto get = [&](size_t i) { return frame::Vec3d{row[i], row[i + 1], row[i + 2]}; };
-    frame::spline_authoring::SplitSpan split;
-    if (!frame::spline_authoring::splitSpan(get(0), get(3), get(6), get(9), t, 1.0,
-                                             hasMotionFrames != 0u, split)) return 0u;
-    auto put = [&](size_t i, frame::Vec3d v) { row[i] = v.x; row[i + 1] = v.y; row[i + 2] = v.z; };
-    put(0, split.point); put(3, split.leftA); put(6, split.leftB);
-    put(9, split.rightA); put(12, split.rightB);
-    row[15] = split.t;
-    return 1u;
-}
-
-// The existing 16 doubles are followed by four plan words and sparse
-// [position, reference] pairs. Retrying a busy key keeps the planned slots.
-FRAME_WASM_EXPORT uint32_t frame_wasm_spline_split_edit(double* row, double t, uint32_t motion,
-        uint32_t words, uint32_t adjacent, uint32_t occupied) {
-    if (words < 4u || (words & 1u) || words > UINT32_MAX / 4u - 32u ||
-        !readableRange(row, 16u + words / 2u, sizeof(double), alignof(double))) return 0u;
-    auto* data = reinterpret_cast<uint32_t*>(row + 16);
-    frame::spline_authoring::SplitPlan plan{data[0], data[1], data[2], data[3]};
-    if (!plan.prepare(adjacent, occupied) || !frame_wasm_spline_split(row, t, motion) ||
-        (!occupied && !frame::spline_authoring::planSplitLinks({data + 4, words - 4u}))) return 0u;
-    data[0] = plan.next;
-    data[1] = plan.position;
-    data[2] = plan.vertex;
-    data[3] = plan.right;
-    return 1u;
+// A, ha, hb, B in millimetres. The next ten words hold the counter,
+// sequence site and four output key slots. Vertex ordinals are local to
+// this edit (0/1 endpoints, 2 another vertex, 3 the new midpoint).
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_insert_v1(double* row, double parameter,
+        uint32_t flags, uint32_t words, uint32_t occupied) {
+    using namespace frame::spline_authoring;
+    using frame::kInvalidU32;
+    using frame::u32;
+    if (flags > 2 || words < 10 || words > UINT32_MAX / 4u - 32u ||
+        !readableRange(row, 32u + words, sizeof(u32), alignof(double))) return 0;
+    auto* data = reinterpret_cast<u32*>(row + 16);
+    ControlInsert edit{};
+    edit.next = data[0];
+    if (occupied) {
+        // A stale counter can collide with a browser dictionary entry.
+        // Keep the computed controls and retry only the affected key suffix.
+        std::copy_n(data + 6, edit.keys.size(), edit.keys.begin());
+        if (!edit.retryKey(occupied - 1)) return 0;
+    } else if (flags == 2) {
+        if ((words - 10) % 2) return 0;
+        if (data[5] > 1) return 0;
+        edit.link = {0, data[5]};
+        for (u32 i = 10; i < words; i += 2) edit.link.observe(data[i], data[i + 1]);
+        if (!edit.reserveKeys()) return 0;
+    } else {
+        if ((words - 10) % 3) return 0;
+        const auto get = [&](u32 i) { return frame::Vec3d{row[i], row[i + 1], row[i + 2]}; };
+        u32 left = 1, right = 0;
+        frame::Vec3d ha = get(3), hb = get(6), ra{}, rb{};
+        const SplitSite site{data[1], data[2], data[3], data[4], data[5]};
+        if (!edit.split({left, ha, hb}, {right, ra, rb}, get(0), get(9), 3, site, parameter, 1., flags != 0)) return 0;
+        for (u32 i = 10; i < words; i += 3) {
+            const auto a = data[i + 1], b = data[i + 2];
+            if (data[i] == kInvalidU32) return 0;
+            if (a == kInvalidU32) {
+                if (b > 1) return 0;
+                data[i] = ControlInsert::insertion(data[i], b != 0);
+                data[i + 1] = b;
+            } else {
+                // A vertex rim also contains incident pairs not on this edge.
+                if (a > 1 || b > 2) return 0;
+                data[i + 1] = b == 1 - a ? 2 : 3;
+                ++data[i];
+            }
+        }
+        const auto put = [&](u32 i, frame::Vec3d v) { row[i] = v.x; row[i + 1] = v.y; row[i + 2] = v.z; };
+        put(0, edit.point); put(3, ha); put(6, hb); put(9, ra); put(12, rb);
+        row[15] = edit.t;
+        data[1] = edit.position;
+        data[2] = left;
+        data[3] = right;
+    }
+    if (!occupied) {
+        data[4] = edit.link.a;
+        data[5] = edit.link.b;
+    }
+    data[0] = edit.next;
+    std::copy(edit.keys.begin(), edit.keys.end(), data + 6);
+    return 1;
 }
 
 // One contiguous scratch block: compact [a,b] indices, vertex-rim ordinals
@@ -3369,10 +3348,10 @@ void writeOutlineStats(WireBufWriter& w, const frame::spline_outline::OutlineSta
     w.u32v(s.fixedCubicRejectedContours);
 }
 
-void writeCage(WireBufWriter& w, const frame::SplineCageData& c) {
+void writeCage(WireBufWriter& w, const frame::SplineCageData& c, bool sampling = true) {
     w.u32v(static_cast<uint32_t>(c.version));
     w.u32v(c.nextId);
-    w.f64v(c.approxAngle);
+    w.f64v(sampling ? c.approxAngle : 0.0);
     w.u32v(static_cast<uint32_t>(c.vertices.size()));
     for (const auto& v : c.vertices) {
         w.str(v.id);
@@ -3388,9 +3367,9 @@ void writeCage(WireBufWriter& w, const frame::SplineCageData& c) {
         if (s.soft) fl |= 2u;
         if (s.hasBoundary) fl |= 4u;
         if (s.boundary) fl |= 8u;
-        if (s.approxAngle.has_value()) fl |= 16u;
+        if (sampling && s.approxAngle) fl |= 16u;
         w.u8v(fl);
-        if (s.approxAngle.has_value()) w.f64v(*s.approxAngle);
+        if (fl & 16u) w.f64v(*s.approxAngle);
         w.f64v(s.ha.x); w.f64v(s.ha.y); w.f64v(s.ha.z);
         w.f64v(s.hb.x); w.f64v(s.hb.y); w.f64v(s.hb.z);
         w.str(s.sequence);
@@ -3409,6 +3388,14 @@ void writeCage(WireBufWriter& w, const frame::SplineCageData& c) {
         w.f64v(fh.in.x); w.f64v(fh.in.y); w.f64v(fh.in.z);
         w.f64v(fh.out.x); w.f64v(fh.out.y); w.f64v(fh.out.z);
     }
+}
+
+// Retain only the two input nets, in the exact order and units read from SGI1.
+// Uniform angles can move between the cage and individual segments.
+void writeSweepKey(WireBufWriter& w, const frame::spline_generators::SweepGenOptions& opts,
+                   std::span<const frame::SplineCageData> inputs) {
+    w.u8v(opts.parallelMovement);
+    for (const auto& input : inputs) writeCage(w, input, false);
 }
 
 bool readCage(WireBufReader& r, frame::SplineCageData& c, std::string_view* rawSliceOut = nullptr) {
@@ -3484,12 +3471,13 @@ bool readCage(WireBufReader& r, frame::SplineCageData& c, std::string_view* rawS
 void writeResolvedPlan(WireBufWriter& w, const frame::spline_generators::GeneratedCellPlan& p) {
     uint8_t fl = 0u;
     if (p.sourceClosed) fl |= 1u;
-    if (p.hasSweepRows) fl |= 2u;
+    if (p.sweepRows) fl |= 2u;
     if (p.hasForcedSelection) fl |= 64u;
     if (p.forcedSelection) fl |= 128u;
     uint8_t fl2 = 0u;
     if (p.hasGeometricIntersectionCheck) fl2 |= 1u;
     if (p.geometricIntersectionCheck) fl2 |= 2u;
+    if (p.sweepUEdges) fl2 |= 4u;
     w.u8v(fl);
     w.u8v(fl2);
     w.str(p.status);
@@ -3608,7 +3596,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_generate(uint8_t* inPtr, uint32_t i
     uint8_t head = 0u, kind = 0u, flags = 0u, reserved = 0u;
     frame::spline_generators::GeneratorParams params{};
     if (!r.tag("SGI1") || !r.u8v(head) || !r.u8v(kind) || !r.u8v(flags) || !r.u8v(reserved) ||
-        head != 0u || reserved != 0u || kind > 3u ||
+        head > 1u || reserved != 0u || kind > 3u ||
         !r.f64v(params.extrude.offset) || !r.f64v(params.extrude.startFillet) ||
         !r.f64v(params.extrude.endFillet) || !r.f64v(params.lathe.angleDeg)) {
         setLastError("Malformed SGI1 header");
@@ -3636,6 +3624,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_generate(uint8_t* inPtr, uint32_t i
         setLastError("Invalid SGI1 input count");
         return 0u;
     }
+    if (head && (params.kind != frame::spline_generators::GeneratorKind::Sweep || buildPatch)) {
+        setLastError("Invalid SGI1 Sweep update");
+        return 0u;
+    }
     std::vector<frame::SplineCageData> inputs(inputCount);
     const bool cacheProfiles = params.kind == frame::spline_generators::GeneratorKind::Extrude &&
                                params.direct && params.extrude.supportsPlan();
@@ -3645,6 +3637,21 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_generate(uint8_t* inPtr, uint32_t i
             setLastError("Malformed SGI1 input cage");
             return 0u;
         }
+    }
+    if (head) {
+        if (inputCount != 2u) return packSgn0();
+        const auto angles = frame::spline_generators::sweepSampling(inputs[0], inputs[1]);
+        if (!angles.uniform) return packSgn0();
+        WireBufWriter w;
+        w.data.reserve(r.pos);
+        writeSweepKey(w, params.sweep, inputs);
+        if (r.len - r.pos != w.data.size() || std::memcmp(r.ptr + r.pos, w.data.data(), w.data.size()))
+            return packSgn0();
+        w.data.clear();
+        w.f64v(angles.angle);
+        w.f64v(angles.u);
+        w.f64v(angles.v);
+        return storeBytesResult(std::move(w.data));
     }
     std::vector<const ExtrusionPlan*> cached(inputKeys.size());
     const bool single = inputKeys.size() == 1;
@@ -3688,7 +3695,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_generate(uint8_t* inPtr, uint32_t i
         w.u32v(static_cast<uint32_t>(out.sources.size()));
         for (const auto& sc : out.sources) writeCage(w, sc);
     }
+    if (inputCount != 2u) out.resolved.sweepUEdges = 0;
     if (out.resolved.present) writeResolvedPlan(w, out.resolved);
+    if (out.resolved.sweepUEdges) {
+        w.u32v(out.resolved.sweepUEdges);
+        w.u32v(static_cast<uint32_t>(out.cage.segments.size()));
+        writeSweepKey(w, params.sweep, inputs);
+    }
     if (out.hasDirect) writeDirectSurface(w, out.directSurface);
     if (display) {
         // Match the authored segment stream exactly: bottom, top, then straight rails.
@@ -5323,141 +5336,86 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_belt_route(const uint8_t* inPtr, uint32_t 
     return storeBytesResult(std::move(w.data));
 }
 
-static void writeStockSheetBody(WireBufWriter& w, const frame::stock_audit::StockSheetReport& rep) {
-    w.u8v(rep.ok ? 1u : 0u);
-    w.str(rep.error);
-    w.str(rep.id);
-    w.str(rep.name);
-    w.f64v(rep.sheetAreaMm2);
-    w.f64v(rep.sheetWidthMm);
-    w.f64v(rep.sheetHeightMm);
-    w.f64v(rep.installedAreaMm2);
-    w.f64v(rep.spareAreaMm2);
-    w.f64v(rep.totalUsedAreaMm2);
-    w.f64v(rep.wasteAreaMm2);
-    w.f64v(rep.installedYieldPct);
-    w.f64v(rep.spareYieldPct);
-    w.f64v(rep.totalYieldPct);
-    w.u32v(rep.installedCount);
-    w.u32v(rep.spareCount);
-    w.f64v(rep.cutterAllowanceMm);
-    w.f64v(rep.edgeAllowanceMm);
-    w.f64v(rep.minContourGapMm);
-
-    w.u32v(static_cast<uint32_t>(rep.contours.size()));
-    for (const auto& c : rep.contours) {
-        w.str(c.id);
-        w.str(c.name);
-        w.f64v(c.areaMm2);
-        w.f64v(c.perimeterMm);
-        w.f64v(c.widthMm);
-        w.f64v(c.heightMm);
-        w.f64v(c.minGapToPeerMm);
-        w.f64v(c.minGapToEdgeMm);
-        w.u8v((c.consumed ? 1u : 0u) | (c.spare ? 2u : 0u) | (c.outOfBounds ? 4u : 0u));
-        w.u32v(c.consumerCount);
-        w.u32v(static_cast<uint32_t>(c.consumerIds.size()));
-        for (const auto& cid : c.consumerIds) w.str(cid);
-    }
-
-    w.u32v(static_cast<uint32_t>(rep.clearanceViolations.size()));
-    for (const auto& v : rep.clearanceViolations) {
-        w.str(v.kind);
-        w.str(v.idA);
-        w.str(v.nameA);
-        w.str(v.idB);
-        w.str(v.nameB);
-        w.f64v(v.gapMm);
-        w.f64v(v.requiredMm);
-        w.u8v(v.overlapping ? 1u : 0u);
-        writeVec3d(w, v.pointA);
-        writeVec3d(w, v.pointB);
-    }
-}
-
-static bool readStockSheetContours(WireBufReader& r, std::vector<frame::stock_audit::StockContourInput>& out) {
-    uint32_t cCount = 0u;
-    if (!r.u32v(cCount) || !r.canReadCount(cCount, 160u)) return false;
-    out.resize(cCount);
-    for (uint32_t i = 0; i < cCount; ++i) {
-        auto& ci = out[i];
-        uint32_t cidCount = 0u;
-        if (!r.str(ci.id) || !r.str(ci.name) || !r.f64v(ci.coordScale) || !r.u32v(ci.consumerCount) ||
-            !r.u32v(cidCount) || !r.canReadCount(cidCount, 4u)) {
-            return false;
-        }
-        ci.consumerIds.resize(cidCount);
-        for (uint32_t j = 0; j < cidCount; ++j) if (!r.str(ci.consumerIds[j])) return false;
-        for (int k = 0; k < 16; ++k) if (!r.f64v(ci.worldMatrix.m[k])) return false;
-        if (!readCage(r, ci.cage)) return false;
-    }
-    return true;
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_stock_audit_batch_v1(const uint8_t* inPtr, uint32_t inLen) {
+// Parent, entity kind plus disable bit, direct source. Return the exact
+// fields to read, retaining all placement and consumer links on the handle.
+FRAME_WASM_EXPORT uint32_t frame_wasm_stock_plan_v1(const uint32_t* nodes, uint32_t count, uint32_t roots) {
+    using namespace frame;
+    using namespace frame::editor;
     setLastError("");
-    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
-        setLastError("Invalid stockAuditBatch input");
-        return 0u;
+    const u32 size = roots == kInvalidU32 ? 0 : roots;
+    const u64 words = u64(count) * 3 + size;
+    if (!nodes || words > UINT32_MAX / 4 || (reinterpret_cast<uintptr_t>(nodes) % alignof(u32)) ||
+        !readableRange(nodes, static_cast<u32>(words), 4)) {
+        setLastError("Invalid stock layout");
+        return 0;
     }
-    WireBufReader r{inPtr, inLen, 0u};
-    uint8_t flags = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
-    double cutterAllow = 0.0, edgeAllow = 0.0;
-    uint32_t sheetCount = 0u;
-    if (!r.tag("STKB") || !r.u8v(flags) || !r.u8v(p1) || !r.u8v(p2) || !r.u8v(p3) ||
-        !r.f64v(cutterAllow) || !r.f64v(edgeAllow) || !r.u32v(sheetCount) ||
-        !r.canReadCount(sheetCount, 148u)) {
-        setLastError("Malformed STKB header");
-        return 0u;
+    std::vector<BrowserNode> tree;
+    std::vector<StockRow> stock;
+    ExpansionBudget budget{ExpansionBudget::remainingBytes()};
+    if (!budget.reserve(tree, count) || !budget.reserve(stock, count) ||
+        !budget.take(u64(count) * sizeof(BrowserRow))) {
+        setLastError("Insufficient memory for stock layout");
+        return 0;
     }
-    const bool checkEdge = (flags & 1u) != 0u;
-    std::vector<frame::stock_audit::StockSheetInput> sheets(sheetCount);
-    for (uint32_t i = 0; i < sheetCount; ++i) {
-        auto& s = sheets[i];
-        if (!r.str(s.id) || !r.str(s.name) || !r.f64v(s.coordScale)) {
-            setLastError("Malformed STKB sheet header");
-            return 0u;
-        }
-        for (int k = 0; k < 16; ++k) if (!r.f64v(s.worldMatrix.m[k])) { setLastError("Malformed STKB matrix"); return 0u; }
-        if (!readCage(r, s.sheetCage)) { setLastError("Malformed STKB sheet cage"); return 0u; }
-        if (!readStockSheetContours(r, s.contours)) { setLastError("Malformed STKB contours"); return 0u; }
+    for (u32 i = 0; i < count; ++i) {
+        const auto* p = nodes + 3 * i;
+        if (p[1] & ~511u) { setLastError("Invalid stock flags"); return 0; }
+        tree.push_back({p[0], static_cast<i32>(i), 0});
+        stock.push_back(stockRow(static_cast<EntityKind>(p[1] & 255u), !(p[1] & 256u), p[2]));
     }
-    if (r.pos != r.len) {
-        setLastError("Unexpected trailing bytes in STKB packet");
-        return 0u;
+    auto layout = std::make_unique<StockLayout>();
+    if (!layout->project(tree, stock, {nodes + 3 * count, size}, roots == kInvalidU32)) {
+        setLastError("Invalid stock hierarchy");
+        return 0;
     }
+    static_assert(sizeof(StockRead) == 8);
+    const auto wanted = layout->reads();
+    std::vector<u8> bytes(wanted.size_bytes());
+    if (!bytes.empty()) std::memcpy(bytes.data(), wanted.data(), bytes.size());
+    const u32 handle = storeBytesResult(std::move(bytes));
+    *stockLayoutSlot(handle) = std::move(layout);
+    return handle;
+}
 
-    const auto batch = frame::stock_audit::auditStockBatch(sheets, cutterAllow, edgeAllow, checkEdge);
-    WireBufWriter w;
-    w.tag("STBO");
-    w.u32v(batch.ok ? 0u : 2u);
-    w.str(batch.error);
-    w.f64v(batch.cutterAllowanceMm);
-    w.f64v(batch.edgeAllowanceMm);
-    w.u32v(batch.summary.sheetCount);
-    w.u32v(batch.summary.installedCount);
-    w.u32v(batch.summary.spareCount);
-    w.u32v(batch.summary.violationCount);
-    w.f64v(batch.summary.sheetAreaMm2);
-    w.f64v(batch.summary.installedAreaMm2);
-    w.f64v(batch.summary.spareAreaMm2);
-    w.f64v(batch.summary.totalUsedAreaMm2);
-    w.f64v(batch.summary.wasteAreaMm2);
-    w.f64v(batch.summary.installedYieldPct);
-    w.f64v(batch.summary.spareYieldPct);
-    w.f64v(batch.summary.totalYieldPct);
-    for (const auto& rep : batch.sheets) writeStockSheetBody(w, rep);
-    w.u32v(static_cast<uint32_t>(batch.spares.size()));
-    for (const auto& sp : batch.spares) {
-        w.u32v(sp.sheetIndex);
-        w.u32v(sp.contourIndex);
+FRAME_WASM_EXPORT uint32_t frame_wasm_stock_audit_v1(uint32_t handle, const uint8_t* data, uint32_t len,
+                                                     double cutter, double edge, uint32_t checkEdge) {
+    using namespace frame;
+    using namespace frame::editor;
+    setLastError("");
+    auto* slot = stockLayoutSlot(handle);
+    if (!slot || !*slot) { setLastError("Missing stock plan"); return 0; }
+    auto layout = std::move(*slot);
+    auto invalid = [] { setLastError("Invalid stock data"); return 0u; };
+    if (!data || !readableRange(data, len) || checkEdge > 1) return invalid();
+    WireBufReader r{data, len};
+    const auto matrix = [&](Mat4d& out) {
+        double packed[12];
+        for (double& v : packed) if (!r.f64v(v) || !std::isfinite(v)) return false;
+        out = Mat4d::unpackAffine(packed);
+        return true;
+    };
+    std::deque<SplineCageData> cages;
+    std::vector<StockData> items;
+    ExpansionBudget budget{ExpansionBudget::remainingBytes()};
+    if (!budget.reserve(items, layout->reads().size())) return invalid();
+    for (const auto& read : layout->reads()) {
+        auto& item = items.emplace_back();
+        const auto f = read.fields;
+        if ((f & StockRead::Identity) && !r.str(item.id, &budget)) return invalid();
+        if ((f & StockRead::Placement) && (!r.str(item.name, &budget) || !matrix(item.world))) return invalid();
+        if ((f & StockRead::Pivot) && !matrix(item.pivot)) return invalid();
+        if ((f & StockRead::Occurrences) && !r.u32v(item.occurrences)) return invalid();
+        if (f & StockRead::Cage) {
+            if (!readCage(r, cages.emplace_back())) return invalid();
+            item.cage = &cages.back();
+        }
     }
-    w.u32v(static_cast<uint32_t>(batch.clearanceViolations.size()));
-    for (const auto& v : batch.clearanceViolations) {
-        w.u32v(v.sheetIndex);
-        w.u32v(v.violationIndex);
-    }
-    return storeBytesResult(std::move(w.data));
+    if (r.pos != len) return invalid();
+    const auto result = layout->audit(items, 1.0, cutter, edge, checkEdge != 0);
+    if (!result.ok) { setLastError(result.message); return 0; }
+    std::vector<u8> tape;
+    if (!hash::flattenFrameValueToTape(result.value->root, tape, result.value->lists)) return invalid();
+    return storeBytesResult(std::move(tape));
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_spline_extrude_v1(const uint8_t* inPtr, uint32_t inLen) {

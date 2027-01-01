@@ -15,22 +15,13 @@ namespace frame::editor::uv {
 enum class Status : u32 {
     Ok              = 0,
     InvalidArgument = 1,
-    Unsupported     = 2,
-    NotReady        = 3,
-};
-
-struct UnwrapPlan {
-    uv_tools::UnwrapMethod method  = uv_tools::UnwrapMethod::Atlas;
-    u32                    axis    = 1; // 0=x, 1=y, 2=z
-    f64                    padding = 0.01;
-    f64                    scale   = 1.0;
 };
 
 Status parseUnwrapRequest(std::string_view method,
                           std::string_view axis,
                           f64 padding,
                           f64 scale,
-                          UnwrapPlan& out,
+                          uv_tools::UvFaces& out,
                           std::string& outError);
 
 struct TransformPlan {
@@ -44,22 +35,31 @@ struct TransformPlan {
     f64  padding   = 0.01;
     bool hasPivot  = false;
     bool normalize = false;
+
+    bool apply(std::span<Vec2d> points) const;
+    // Indexed native inputs write compact selected corners. A flat readback
+    // edits its own corners in place. Explicit selections are unique and ordered.
+    bool applyFaces(std::span<const Vec2f> source, std::span<const u32> indices,
+                    std::optional<std::span<const u32>> faces, std::span<Vec2f> destination,
+                    bool& changed, std::string& error) const;
 };
 
-Status validateTransformRequest(std::span<const f64> translate,
-                                std::span<const f64> scale,
+using VectorInput = std::optional<std::span<const f64>>;
+
+Status validateTransformRequest(VectorInput translate,
+                                VectorInput scale,
                                 bool flipU,
                                 bool flipV,
                                 f64 rotateDeg,
-                                std::span<const f64> pivot,
+                                VectorInput pivot,
                                 bool normalize,
                                 f64 padding,
                                 TransformPlan& out,
                                 std::string& outError);
 
-Status validateUvSubset(std::span<const i64> indices,
+Status validateUvSubset(std::span<const f64> indices,
                         u32 maxCount,
-                        bool deduplicate,
+                        std::vector<u8>* membership,
                         std::vector<u32>& out,
                         std::string& outError);
 
@@ -81,15 +81,9 @@ Status validateTemplateOptions(f64 width,
                                u32& outInkRgba,
                                std::string& outError);
 
-// Validates patch UV coordinate updates (Float32-finite pairs, matching side counts) and detects no-op diffs.
-Status validatePatchUvSet(u32 cellCount,
-                          std::span<const u32> cellSides,
-                          std::span<const u32> targetIndices,
-                          std::span<const u32> loopOffsets,
-                          std::span<const Vec2d> newCoords,
-                          std::span<const u32> oldOffsets,
-                          std::span<const Vec2d> oldCoords,
-                          bool& outChanged,
-                          std::string& outError);
+// Explicit uv.set loops must match the cell. Generated edits can target a
+// sparse tag, including holes. Compare Float64 pairs before changing history.
+Status patchLoopChange(std::span<const Vec2d> before, std::span<const Vec2d> next,
+                       std::optional<size_t> sides, bool& changed, std::string& error);
 
 } // namespace frame::editor::uv

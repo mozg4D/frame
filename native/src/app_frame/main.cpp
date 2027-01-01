@@ -1518,18 +1518,24 @@ int main(int argc, char** argv) {
         return false;
     };
 
-    auto isMorphTopologyLocked = [&](EntityId id) -> bool {
-        const EntityId owner = scene.resolveMorphOwner(id);
-        if (!owner.isValid() || !scene.isAlive(owner)) return false;
-        const auto* mt = scene.morphTag(owner);
-        return mt && mt->enabled && mt->mode != MorphMode::Modelling;
+    auto clickSplineControl = [&](EntityId source, EntityId surface, const spline_edit::SplinePickHit& hit,
+                                  const Mat4d& world, const ViewportCamera& camera, u32 width, u32 height,
+                                  f32 frontDepth, bool ctrl, bool shift) {
+        if (hit.kind == spline_edit::SplinePickKind::None) return false;
+        if (frontDepth > 0.0f) {
+            Vec2f px{};
+            f32 depth{};
+            if (camera.projectWorldToScreen(world.transformPoint(hit.localPos), width, height, px, &depth) &&
+                depth > frontDepth + std::max(1e-3f, frontDepth * 2e-3f)) return false;
+        }
+        return splineControlState.click(scene, source, surface, hit, ctrl, shift, statusBanner);
     };
 
     auto performComponentDelete = [&]() {
         EntityId owner{};
         u32 mIdx = kInvalidU32;
         if (!ensureComponentTopology(owner, mIdx)) return;
-        if (isMorphTopologyLocked(owner)) {
+        if (editor::morphTopologyLocked(scene, owner)) {
             statusBanner = "Morph active: switch to Modelling mode for topology edits";
             return;
         }
@@ -1839,7 +1845,7 @@ int main(int argc, char** argv) {
                                          const MeshLineCutPoint& ptB) -> u32 {
         if (!owner.isValid() || !scene.isAlive(owner)) return 0u;
         if (std::hypot(ptB.screenPx.x - ptA.screenPx.x, ptB.screenPx.y - ptA.screenPx.y) < 1.0f) return 0u;
-        if (isMorphTopologyLocked(owner)) {
+        if (editor::morphTopologyLocked(scene, owner)) {
             statusBanner = "Morph active: switch to Modelling mode for topology edits";
             return 0u;
         }
@@ -2083,7 +2089,7 @@ int main(int argc, char** argv) {
             }
         }
         if (canonTri == kInvalidU32 || static_cast<size_t>(canonTri) * 3u + 2u >= cm.indices.size()) return false;
-        if (isMorphTopologyLocked(owner)) {
+        if (editor::morphTopologyLocked(scene, owner)) {
             statusBanner = "Morph active: switch to Modelling mode for topology edits";
             return true;
         }
@@ -2171,7 +2177,7 @@ int main(int argc, char** argv) {
     auto performMeshCloseHole = [&]() {
         EntityId owner{}; u32 mIdx = kInvalidU32;
         if (!ensureComponentTopology(owner, mIdx)) return;
-        if (isMorphTopologyLocked(owner)) { statusBanner = "Morph active: switch to Modelling mode for topology edits"; return; }
+        if (editor::morphTopologyLocked(scene, owner)) { statusBanner = "Morph active: switch to Modelling mode for topology edits"; return; }
         std::vector<mesh_edit::EdgeKey> seedEdges;
         for (const auto& ek : compSel.edges) {
             if (isBoundaryEdgeInTopo(compTopo, ek)) seedEdges.push_back(ek);
@@ -2266,7 +2272,7 @@ int main(int argc, char** argv) {
     auto performMeshBridge = [&]() {
         EntityId owner{}; u32 mIdx = kInvalidU32;
         if (!ensureComponentTopology(owner, mIdx)) return;
-        if (isMorphTopologyLocked(owner)) { statusBanner = "Morph active: switch to Modelling mode for topology edits"; return; }
+        if (editor::morphTopologyLocked(scene, owner)) { statusBanner = "Morph active: switch to Modelling mode for topology edits"; return; }
         if (compSel.edges.size() >= 2) {
             const mesh_edit::ComponentSelection beforeSel = compSel;
             CanonicalMesh before = assets.canonical[mIdx];
@@ -2781,7 +2787,7 @@ int main(int argc, char** argv) {
         SplineNodeData next = *sd;
         std::vector<u32> segs = splineSel.segments;
         if (segs.empty()) { for (u32 i = 0; i < next.cage.segments.size(); ++i) segs.push_back(i); }
-        const auto status = editor::spline_ops::editSplineBorder(next.cage, segs, isMorphTopologyLocked(sid));
+        const auto status = editor::spline_ops::editSplineBorder(next.cage, segs, editor::morphTopologyLocked(scene, sid));
         if (status == editor::spline_ops::Status::MorphLocked) {
             statusBanner = "Morph active: switch to Modelling mode for topology edits";
         } else if (status == editor::spline_ops::Status::Ok) {
@@ -9467,94 +9473,14 @@ int main(int argc, char** argv) {
                                                                : EntityId::invalid();
                                 const bool frontIsForeign = frontObj.isValid() && scene.isAlive(frontObj) &&
                                                             frontObj != activeSplineId && (!patchSurf.isValid() || frontObj != patchSurf);
-                                // Reject occluded spline controls behind a closer solid foreign object.
-                                if (hit.kind != spline_edit::SplinePickKind::None && frontIsForeign &&
-                                    isSurfaceSnapShadingMode(panes[activePaneIdx].shadingMode) && pickSurfDepth > 0.0f) {
-                                    Vec3d localHit{};
-                                    bool haveLocal = false;
-                                    if (hit.kind == spline_edit::SplinePickKind::Vertex && hit.index < sd->cage.vertices.size()) {
-                                        localHit = sd->cage.vertices[hit.index].pos;
-                                        haveLocal = true;
-                                    } else if (hit.kind == spline_edit::SplinePickKind::Handle && hit.index < sd->cage.segments.size()) {
-                                        const auto& seg = sd->cage.segments[hit.index];
-                                        const u32 vi = hit.handleIsStart ? seg.a : seg.b;
-                                        if (vi < sd->cage.vertices.size()) {
-                                            localHit = sd->cage.vertices[vi].pos + (hit.handleIsStart ? seg.ha : seg.hb);
-                                            haveLocal = true;
-                                        }
-                                    } else if (hit.kind == spline_edit::SplinePickKind::Segment && hit.index < sd->cage.segments.size()) {
-                                        const auto& seg = sd->cage.segments[hit.index];
-                                        if (seg.a < sd->cage.vertices.size() && seg.b < sd->cage.vertices.size()) {
-                                            const Vec3d p0 = sd->cage.vertices[seg.a].pos;
-                                            const Vec3d p3 = sd->cage.vertices[seg.b].pos;
-                                            const Vec3d p1 = p0 + seg.ha;
-                                            const Vec3d p2 = p3 + seg.hb;
-                                            const f64 t = std::clamp(hit.segmentT, 0.0, 1.0);
-                                            const f64 u = 1.0 - t;
-                                            localHit = p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t);
-                                            haveLocal = true;
-                                        }
-                                    }
-                                    if (haveLocal) {
-                                        Vec2f tmpPx{};
-                                        f32 hitDepth = 0.0f;
-                                        if (activeCam.projectWorldToScreen(sw.transformPoint(localHit), pw, ph, tmpPx, &hitDepth) &&
-                                            hitDepth > pickSurfDepth + std::max(1e-3f, pickSurfDepth * 2e-3f)) {
-                                            hit.kind = spline_edit::SplinePickKind::None;
-                                        }
-                                    }
-                                }
-                                if (hit.kind == spline_edit::SplinePickKind::Handle) {
-                                    splineSel.selectHandle({hit.index, hit.handleIsStart});
-                                    handledSplineClick = true;
-                                } else if (hit.kind == spline_edit::SplinePickKind::Vertex) {
-                                    // Canonical HTML: In Vertex mode, Ctrl+click another existing vertex while 1 vertex is selected connects them!
-                                    if (editMode == mesh_edit::EditMode::Vertex && in.ctrlDown && !in.shiftDown &&
-                                        splineSel.vertices.size() == 1 && splineSel.segments.empty() &&
-                                        splineSel.vertices[0] != hit.index && !isMorphTopologyLocked(activeSplineId)) {
-                                        const u32 aV = splineSel.vertices[0];
-                                        const u32 bV = hit.index;
-                                        bool existsSeg = false;
-                                        for (const auto& s : sd->cage.segments) {
-                                            if ((s.a == aV && s.b == bV) || (s.a == bV && s.b == aV)) { existsSeg = true; break; }
-                                        }
-                                        if (!existsSeg) {
-                                            SplineNodeData next = *sd;
-                                            SplineSegment ns{};
-                                            ns.a = aV; ns.b = bV;
-                                            next.cage.segments.push_back(ns);
-                                            next.cage.sourceCells.clear();
-                                            scene.setSplineData(activeSplineId, next, true);
-                                            splineSel.selectVertex(bV, false, false);
-                                            statusBanner = "Connected spline vertices";
-                                        } else {
-                                            splineSel.selectVertex(hit.index, false, true);
-                                        }
-                                    } else {
-                                        splineSel.selectVertex(hit.index, in.shiftDown, in.ctrlDown);
-                                    }
-                                    handledSplineClick = true;
-                                } else if (hit.kind == spline_edit::SplinePickKind::Segment) {
-                                    // Canonical HTML: Ctrl+click curve splits ONLY in Vertex mode (Edge mode Ctrl+click toggles segment selection!)
-                                    if (in.ctrlDown && editMode == mesh_edit::EditMode::Vertex) {
-                                        if (isMorphTopologyLocked(activeSplineId)) {
-                                            statusBanner = "Morph active: switch to Modelling mode for topology edits";
-                                        } else {
-                                            SplineNodeData next = *sd;
-                                            const u32 nv = spline_edit::subdivideSegmentAt(next.cage, hit.index, hit.segmentT);
-                                            if (nv != kInvalidU32) {
-                                                scene.setSplineData(activeSplineId, next, true);
-                                                splineSel.selectVertex(nv, false, false);
-                                                statusBanner = "Inserted spline point #" + std::to_string(nv);
-                                            }
-                                        }
-                                    } else {
-                                        splineSel.selectSegment(hit.index, in.shiftDown, in.ctrlDown);
-                                    }
+                                const f32 depth = frontIsForeign && isSurfaceSnapShadingMode(panes[activePaneIdx].shadingMode)
+                                    ? pickSurfDepth : 0.0f;
+                                if (clickSplineControl(activeSplineId, patchSurf, hit, sw, activeCam, pw, ph, depth,
+                                                       in.ctrlDown, in.shiftDown)) {
                                     handledSplineClick = true;
                                 } else if (in.ctrlDown && !in.shiftDown && editMode == mesh_edit::EditMode::Vertex) {
                                     // Canonical HTML: Vertex-mode Ctrl+click empty space appends a new vertex connected to lone selected vertex!
-                                    if (isMorphTopologyLocked(activeSplineId)) {
+                                    if (editor::morphTopologyLocked(scene, activeSplineId)) {
                                         statusBanner = "Morph active: switch to Modelling mode for topology edits";
                                         handledSplineClick = true;
                                     } else {
@@ -9609,7 +9535,7 @@ int main(int argc, char** argv) {
                                     scene, assets, compOwner, compTopo, mesh_edit::EditMode::Edge, activeCam, pw, ph, uiState.effUiScale,
                                     lx, ly, hasSurfHit, pk, checkOcc);
                                 if (eHit.valid && isBoundaryEdgeInTopo(compTopo, eHit.edge)) {
-                                    if (isMorphTopologyLocked(compOwner)) {
+                                    if (editor::morphTopologyLocked(scene, compOwner)) {
                                         statusBanner = "Morph active: switch to Modelling mode for topology edits";
                                     } else {
                                         const mesh_edit::ComponentSelection beforeSel = compSel;
@@ -10585,57 +10511,16 @@ int main(int argc, char** argv) {
                                                            : EntityId::invalid();
                             const bool dFrontForeign = dFrontObj.isValid() && scene.isAlive(dFrontObj) &&
                                                        dFrontObj != dActiveSplineId && (!dPatchSurf.isValid() || dFrontObj != dPatchSurf);
+                            f32 dSurfDepth = 0.0f;
                             if (hit.kind != spline_edit::SplinePickKind::None && dFrontForeign && dSnapOcc) {
                                 const auto& dt = dw.panes[dw.activePaneIdx].targets;
                                 const Vec3d dpCam = dt.visBufCamPoseValid ? dt.visBufCamPosWorld : dCam.positionWorld();
                                 const Vec3d dSurfW = dpCam + Vec3d{dSpPk.hitPosCamRel.x, dSpPk.hitPosCamRel.y, dSpPk.hitPosCamRel.z};
                                 Vec2f tmpPx{};
-                                f32 dSurfDepth = -1.0f;
-                                if (dCam.projectWorldToScreen(dSurfW, paneW, paneH, tmpPx, &dSurfDepth) && dSurfDepth > 0.0f) {
-                                    Vec3d localHit{};
-                                    bool haveLocal = false;
-                                    if (hit.kind == spline_edit::SplinePickKind::Vertex && hit.index < sd->cage.vertices.size()) {
-                                        localHit = sd->cage.vertices[hit.index].pos; haveLocal = true;
-                                    } else if (hit.kind == spline_edit::SplinePickKind::Handle && hit.index < sd->cage.segments.size()) {
-                                        const auto& seg = sd->cage.segments[hit.index];
-                                        const u32 vi = hit.handleIsStart ? seg.a : seg.b;
-                                        if (vi < sd->cage.vertices.size()) {
-                                            localHit = sd->cage.vertices[vi].pos + (hit.handleIsStart ? seg.ha : seg.hb); haveLocal = true;
-                                        }
-                                    } else if (hit.kind == spline_edit::SplinePickKind::Segment && hit.index < sd->cage.segments.size()) {
-                                        const auto& seg = sd->cage.segments[hit.index];
-                                        if (seg.a < sd->cage.vertices.size() && seg.b < sd->cage.vertices.size()) {
-                                            const Vec3d p0 = sd->cage.vertices[seg.a].pos, p3 = sd->cage.vertices[seg.b].pos;
-                                            const Vec3d p1 = p0 + seg.ha, p2 = p3 + seg.hb;
-                                            const f64 t = std::clamp(hit.segmentT, 0.0, 1.0), u = 1.0 - t;
-                                            localHit = p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t);
-                                            haveLocal = true;
-                                        }
-                                    }
-                                    f32 hitDepth = 0.0f;
-                                    if (haveLocal && dCam.projectWorldToScreen(sw.transformPoint(localHit), paneW, paneH, tmpPx, &hitDepth) &&
-                                        hitDepth > dSurfDepth + std::max(1e-3f, dSurfDepth * 2e-3f)) {
-                                        hit.kind = spline_edit::SplinePickKind::None;
-                                    }
-                                }
+                                if (!dCam.projectWorldToScreen(dSurfW, paneW, paneH, tmpPx, &dSurfDepth)) dSurfDepth = 0.0f;
                             }
-                            if (hit.kind == spline_edit::SplinePickKind::Handle) {
-                                splineSel.selectHandle({hit.index, hit.handleIsStart});
-                                handledDetachedComp = true;
-                            } else if (hit.kind == spline_edit::SplinePickKind::Vertex) {
-                                splineSel.selectVertex(hit.index, din.shiftDown, din.ctrlDown);
-                                handledDetachedComp = true;
-                            } else if (hit.kind == spline_edit::SplinePickKind::Segment) {
-                                if (din.ctrlDown && editMode == mesh_edit::EditMode::Vertex && !isMorphTopologyLocked(dActiveSplineId)) {
-                                    SplineNodeData next = *sd;
-                                    const u32 nv = spline_edit::subdivideSegmentAt(next.cage, hit.index, hit.segmentT);
-                                    if (nv != kInvalidU32) {
-                                        scene.setSplineData(dActiveSplineId, next, true);
-                                        splineSel.selectVertex(nv, false, false);
-                                    }
-                                } else {
-                                    splineSel.selectSegment(hit.index, din.shiftDown, din.ctrlDown);
-                                }
+                            if (clickSplineControl(dActiveSplineId, dPatchSurf, hit, sw, dCam, paneW, paneH, dSurfDepth,
+                                                   din.ctrlDown, din.shiftDown)) {
                                 handledDetachedComp = true;
                             } else if (!din.shiftDown && !din.ctrlDown) {
                                 splineSel.clear();
@@ -10657,7 +10542,7 @@ int main(int argc, char** argv) {
                             const MeshComponentHover eHit = pickMeshComponentScreen(
                                 scene, assets, dCompOwner, compTopo, mesh_edit::EditMode::Edge, dCam, paneW, paneH, dUiScale,
                                 dlx, dly, dHasSurfHit, dPk, dSnapOcc);
-                            if (eHit.valid && isBoundaryEdgeInTopo(compTopo, eHit.edge) && !isMorphTopologyLocked(dCompOwner)) {
+                            if (eHit.valid && isBoundaryEdgeInTopo(compTopo, eHit.edge) && !editor::morphTopologyLocked(scene, dCompOwner)) {
                                 const mesh_edit::ComponentSelection beforeSel = compSel;
                                 CanonicalMesh before = assets.canonical[dCompMeshIdx];
                                 CanonicalMesh work   = before;

@@ -172,7 +172,7 @@ bool toggleVertexSmooth(SplineCageData& cage, u32 vertIdx);
 
 // Exact de Casteljau subdivision of `segIdx` at parameter `t` in (0, 1); preserves curve shape, sequences & sourceCells.
 // Returns index of newly inserted vertex (or kInvalidU32 on failure).
-u32 subdivideSegmentAt(SplineCageData& cage, u32 segIdx, f64 t);
+u32 subdivideSegmentAt(SplineCageData& cage, u32 segIdx, f64 t, u32 connect = kInvalidU32);
 
 // Appends a new vertex connected from `connectFromVert` (or starts a new chain if kInvalidU32).
 // If `closeLoop` is true, connects back to the chain's start vertex instead of creating a new point when >= 2 vertices exist.

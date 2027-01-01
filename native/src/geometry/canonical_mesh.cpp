@@ -188,6 +188,48 @@ f32 polygonCreaseCos(f64 degrees) noexcept {
 
 namespace {
 
+// A shading split duplicates exactly one source row. Its authored ID,
+// auxiliary channels and optional Morph parent follow the same index.
+struct ShadingSplits {
+    struct SplitKey {
+        u64 fan, uv;
+        bool operator==(const SplitKey&) const = default;
+    };
+    struct SplitHash {
+        size_t operator()(SplitKey k) const noexcept {
+            u64 h = (k.fan * 0x9e3779b97f4a7c15ull) ^ std::rotl(k.uv, 17);
+            h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ull;
+            return static_cast<size_t>(h ^ (h >> 31));
+        }
+    };
+    CanonicalMesh& mesh;
+    std::vector<u32>* sources;
+    const size_t count = mesh.positions.size();
+    const bool track = mesh.sourceRows.count && mesh.sourceRows.count + mesh.sourceRows.extra.size() == count;
+    const bool edgeFlags = mesh.vertexEdgeFlags.size() == count;
+    const bool weights = mesh.vertexSoftWeights.size() == count;
+    const bool hasUvs = mesh.uvs.size() == count;
+    std::optional<std::unordered_map<SplitKey, u32, SplitHash>> rows;
+
+    u32 row(u32 v, u32 component, Vec3f normal, Vec2f uv) {
+        if (!rows) rows.emplace();
+        const SplitKey key{(static_cast<u64>(v) << 32u) | component, std::bit_cast<u64>(uv)};
+        const auto [it, added] = rows->try_emplace(key, static_cast<u32>(mesh.positions.size()));
+        if (added) append(v, normal, uv);
+        return it->second;
+    }
+
+    void append(u32 v, Vec3f normal, Vec2f uv) {
+        if (sources) sources->push_back(v);
+        if (track) mesh.sourceRows.extra.push_back(mesh.sourceRows.source(v));
+        mesh.positions.push_back(mesh.positions[v]);
+        mesh.normals.push_back(normal);
+        if (hasUvs) mesh.uvs.push_back(uv);
+        if (edgeFlags) mesh.vertexEdgeFlags.push_back(mesh.vertexEdgeFlags[v]);
+        if (weights) mesh.vertexSoftWeights.push_back(mesh.vertexSoftWeights[v]);
+    }
+};
+
 void computeShadingNormalsImpl(CanonicalMesh& mesh,
                                std::span<const std::byte> cornerUvs,
                                bool useHardEdgePairs,
@@ -225,7 +267,6 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
     };
     const bool   keepOrigUvs  = !useCornerUvs && (uvs.size() == origVCount);
     const bool   keepEdgeFlg  = (vertexEdgeFlags.size() == origVCount);
-    const bool   keepWeights  = preserveRows && mesh.vertexSoftWeights.size() == origVCount;
     // Match writeCreaseSettings and classifyEdgeCrease. Authoring stays in double.
     // Round only the compared cosines to the shader's precision and keep ties smooth.
     const f32 threshold = polygonCreaseCos(mesh.creaseAngleDeg);
@@ -321,20 +362,7 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
             uvs.resize(origVCount);
             mesh.hasAuthoredUv = true;
         }
-        struct SplitKey {
-            u64 fan, uv;
-            bool operator==(const SplitKey&) const = default;
-        };
-        struct SplitHash {
-            size_t operator()(SplitKey k) const noexcept {
-                u64 h = (k.fan * 0x9e3779b97f4a7c15ull) ^ std::rotl(k.uv, 17);
-                h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ull;
-                return static_cast<size_t>(h ^ (h >> 31));
-            }
-        };
-        std::unordered_map<SplitKey, u32, SplitHash> splits;
-        auto& rows = mesh.sourceRows;
-        const bool tracked = rows.count && rows.count + rows.extra.size() == origVCount;
+        ShadingSplits splits(mesh, splitSources);
         for (size_t c = 0; c < cornerCount; ++c) {
             const size_t face = c / 3u;
             if (!faceValid[face] && !useCornerUvs) continue;
@@ -347,19 +375,8 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
                 normals[v] = smoothNormal(comp, face);
                 if (useCornerUvs) uvs[v] = uv;
             } else if (coords[v] != comp || (useCornerUvs && std::bit_cast<u64>(uvs[v]) != std::bit_cast<u64>(uv))) {
-                const SplitKey key{(static_cast<u64>(v) << 32u) | comp, std::bit_cast<u64>(uv)};
-                const auto [it, added] = splits.try_emplace(key, static_cast<u32>(positions.size()));
-                if (added) {
-                    if (splitSources) splitSources->push_back(v);
-                    if (tracked) rows.extra.push_back(rows.source(v));
-                    positions.push_back(positions[v]);
-                    normals.push_back(smoothNormal(comp, face));
-                    if (useCornerUvs) uvs.push_back(uv);
-                    else if (keepOrigUvs) uvs.push_back(uvs[v]);
-                    if (keepEdgeFlg) vertexEdgeFlags.push_back(vertexEdgeFlags[v]);
-                    if (keepWeights) mesh.vertexSoftWeights.push_back(mesh.vertexSoftWeights[v]);
-                }
-                indices[c] = it->second;
+                const Vec2f corner = useCornerUvs ? uv : keepOrigUvs ? uvs[v] : Vec2f{};
+                indices[c] = splits.row(v, comp, smoothNormal(comp, face), corner);
             }
         }
         return;
@@ -484,6 +501,98 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
 }
 
 } // namespace
+
+bool CanonicalMesh::assignCornerUvs(std::span<const Vec2f> values, std::vector<u32>* splitSources,
+                                     std::optional<std::span<const u32>> faces, std::span<const u8> membership) {
+    if (splitSources) splitSources->clear();
+    const size_t n = positions.size(), triangles = indices.size() / 3;
+    const size_t count = faces ? faces->size() : triangles;
+    if (n > kInvalidU32 || indices.size() % 3 || count > triangles || values.size() != count * 3) return false;
+    std::vector<u8> written(n);
+    if (count < triangles) {
+        if (membership.size() != triangles || uvs.size() != n) return false;
+        // Corners outside the edit retain the original row and coordinates.
+        for (size_t i = 0; i < triangles; ++i) if (!membership[i]) {
+            for (size_t c = 3 * i; c < 3 * i + 3; ++c) {
+                if (indices[c] >= n) return false;
+                written[indices[c]] = 1;
+            }
+        }
+    }
+    uvs.resize(n);
+    normals.resize(n, {0,1,0});
+    if (!vertexEdgeFlags.empty()) vertexEdgeFlags.resize(n);
+    if (!vertexSoftWeights.empty()) vertexSoftWeights.resize(n);
+    std::vector<size_t> offsets;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t face = faces ? (*faces)[i] : i;
+        if (face >= triangles) return false;
+        for (size_t k = 0; k < 3; ++k) {
+            auto& v = indices[face * 3 + k];
+            if (v >= n) return false;
+            const Vec2f uv = values[i * 3 + k];
+            if (!written[v]) {
+                written[v] = 1;
+                uvs[v] = uv;
+            } else if (std::bit_cast<u64>(uvs[v]) != std::bit_cast<u64>(uv)) {
+                if (offsets.empty()) offsets.resize(n + 1);
+                ++offsets[v];
+            }
+        }
+    }
+    if (!offsets.empty()) {
+        // Group only divergent corners by original row. Reuse the incidence
+        // array for one exact representative of each new UV.
+        size_t end = 0;
+        for (auto& offset : offsets) {
+            end += offset;
+            offset = end;
+        }
+        std::vector<size_t> refs(end);
+        for (size_t i = 0; i < count; ++i) {
+            const size_t face = faces ? (*faces)[i] : i;
+            for (size_t k = 0; k < 3; ++k) {
+                const u32 v = indices[face * 3 + k];
+                const size_t c = i * 3 + k;
+                if (std::bit_cast<u64>(uvs[v]) != std::bit_cast<u64>(values[c])) refs[--offsets[v]] = c;
+            }
+        }
+        const auto bits = [&](size_t c) { return std::bit_cast<u64>(values[c]); };
+        size_t unique = 0;
+        for (size_t v = 0; v < n; ++v) {
+            const size_t lo = offsets[v], hi = offsets[v + 1];
+            offsets[v] = unique;
+            if (hi == lo) continue;
+            // A pair already has all equal values adjacent.
+            if (hi > lo + 2)
+                std::sort(refs.begin() + lo, refs.begin() + hi, [&](size_t a, size_t b) { return bits(a) < bits(b); });
+            for (size_t i = lo; i < hi; ++i) {
+                const size_t c = refs[i];
+                if (i == lo || bits(c) != bits(refs[unique - 1])) {
+                    if (n + unique >= kInvalidU32) return false;
+                    refs[unique++] = c;
+                }
+                const size_t at = faces ? size_t((*faces)[c / 3]) * 3 + c % 3 : c;
+                indices[at] = static_cast<u32>(n + unique - 1);
+            }
+        }
+        offsets[n] = unique;
+        ShadingSplits splits(*this, splitSources);
+        const size_t total = n + unique;
+        positions.reserve(total);
+        normals.reserve(total);
+        uvs.reserve(total);
+        if (splits.edgeFlags) vertexEdgeFlags.reserve(total);
+        if (splits.weights) vertexSoftWeights.reserve(total);
+        if (splits.track) sourceRows.extra.reserve(total - sourceRows.count);
+        if (splitSources) splitSources->reserve(unique);
+        for (size_t v = 0; v < n; ++v)
+            for (size_t i = offsets[v]; i < offsets[v + 1]; ++i)
+                splits.append(static_cast<u32>(v), normals[v], values[refs[i]]);
+    }
+    hasAuthoredUv = true;
+    return true;
+}
 
 void CanonicalMesh::computeCreaseNormalsPreservingRows(std::span<const f32> cornerUvPairs,
                                                        std::vector<u32>* splitSources) {

@@ -11,6 +11,8 @@
 #include <cstring>
 #include <memory>
 #include <list>
+#include <deque>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -875,13 +877,28 @@ bool buildFrameValueFromStream(std::span<const u8> stream, ValueEncodeFlags flag
     return true;
 }
 
-bool flattenFrameValueToTape(const FrameValue& root, std::vector<u8>& outTape) {
+bool flattenFrameValueToTape(const FrameValue& root, std::vector<u8>& outTape,
+                             std::span<const FrameValueRows> rows) {
     outTape.clear();
     std::vector<const std::string*> stringOrder;
     std::unordered_map<std::string_view, u32> stringIndex;
     std::vector<u8> body;
 
+    // A bound row expires on its next read. Keep just its interned strings
+    // alive until the dictionary is written. Ordinary values borrow their text.
+    std::optional<std::deque<std::string>> stable;
+    FrameValue row;
+    bool projecting = false;
     auto intern = [&](const std::string& s) -> u32 {
+        if (projecting) {
+            if (const auto it = stringIndex.find(s); it != stringIndex.end()) return it->second;
+            if (!stable) stable.emplace();
+            const auto& key = stable->emplace_back(s);
+            const auto index = static_cast<u32>(stringOrder.size());
+            stringOrder.push_back(&key);
+            stringIndex.emplace(key, index);
+            return index;
+        }
         const auto [it, inserted] = stringIndex.try_emplace(s, static_cast<u32>(stringOrder.size()));
         if (inserted) stringOrder.push_back(&s);
         return it->second;
@@ -891,10 +908,21 @@ bool flattenFrameValueToTape(const FrameValue& root, std::vector<u8>& outTape) {
         const FrameValue* value;
         size_t next;
         bool isArray;
+        const FrameValueRows* rows = nullptr;
     };
     std::vector<Frame> stack;
 
+    for (const auto& view : rows)
+        if (!view.target || view.count > UINT32_MAX || !view.read ||
+            view.target->kind != (view.key ? FrameValue::Kind::Object : FrameValue::Kind::Array)) return false;
     auto emit = [&](const FrameValue& v) {
+        if (!rows.empty() && !projecting) {
+            for (const auto& view : rows) if (view.target == &v) {
+                fvTapeContainer(body, view.key ? 8u : 7u, view.count);
+                if (view.count) stack.push_back({&v, 0, !view.key, &view});
+                return;
+            }
+        }
         switch (v.kind) {
         case FrameValue::Kind::Null:
             body.push_back(0u);
@@ -959,6 +987,19 @@ bool flattenFrameValueToTape(const FrameValue& root, std::vector<u8>& outTape) {
     emit(root);
     while (!stack.empty()) {
         auto& top = stack.back();
+        if (const auto* view = top.rows) {
+            if (top.next == view->count) {
+                projecting = false;
+                stack.pop_back();
+            } else {
+                projecting = true;
+                const size_t i = top.next++;
+                if (view->key) fvWriteU32LE(body, intern(view->key(i)));
+                view->read(i, row);
+                emit(row);
+            }
+            continue;
+        }
         const size_t total = top.isArray ? top.value->arrayVal.size() : top.value->objectVal.size();
         if (top.next == total) { stack.pop_back(); continue; }
         const size_t i = top.next++;

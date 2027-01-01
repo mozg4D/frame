@@ -45,7 +45,8 @@ function controlOf(core, raw, segment) {
 }
 function samplesOf(core, raw, kind, min, max, base, times) {
     const t = testTrack(raw), frames = [...t.keys.keys()];
-    return Float64Array.from(times, f => core.animSampleTrackAxis(t, frames, 0, f, kind, min, max, base));
+    Object.assign(t, {kind, min, max, base});
+    return Float64Array.from(times, f => core.animSampleTrack(t, f, 1, () => frames, () => [base]));
 }
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -1157,7 +1158,10 @@ async function main() {
                 jFlat[i * 6 + 2] = jRes[i][1][0]; jFlat[i * 6 + 3] = jRes[i][1][1];
                 jFlat[i * 6 + 4] = jRes[i][2][0]; jFlat[i * 6 + 5] = jRes[i][2][1];
             }
-            const wFlat = core.uvUnwrapMesh(grid.positions, grid.indices, method, axis, 0.015, 1.25, subFaces);
+            const projected = core.uvUnwrapMesh(grid.positions, grid.indices, method, axis, 0.015, 1.25, subFaces);
+            const wFlat = new Float32Array(subFaces.length * 6);
+            subFaces.forEach((face,i)=>wFlat.set(projected.uv.subarray(face*6,face*6+6),i*6));
+            assert.deepEqual(projected.stats, core.uvStats(projected.uv,T));
             if (method !== 'atlas') {
                 assertCloseArray(wFlat, jFlat, 1e-5, `UV unwrap (${method})`);
             } else {
@@ -1174,7 +1178,7 @@ async function main() {
                 const asymIdx = Uint32Array.from([0,1,2, 3,4,5]);
                 const aj = refs.jsUvProjectPoints3D([[[0,0,0],[10,0,0],[0,7,0]], [[0,0,0],[0,0,15],[4,11,0]]], 'atlas', 'y', 0.015, 1);
                 const ajFlat = Float32Array.from(aj.flat(2));
-                const awFlat = core.uvUnwrapMesh(asymPos, asymIdx, 'atlas', 'y', 0.015, 1, null);
+                const {uv:awFlat} = core.uvUnwrapMesh(asymPos, asymIdx, 'atlas', 'y', 0.015, 1, null);
                 assertCloseArray(awFlat, ajFlat, 1e-6, 'UV unwrap (atlas asymmetric)');
             }
 
@@ -1210,6 +1214,9 @@ async function main() {
             assert.deepEqual(Array.from(core.studioFill(1),l=>l.energy),[.62430,.91043]);
             assert.equal(core.studioFill(300).length,0);
             core.materialProfiles([0,1,2,3],read,layers,data=>actual=data.slice());
+            core.materialProfiles([0],(_id,k)=>k==='parameters'?params[0].subarray(0,8):undefined,layers,data=>{
+                assert.deepEqual(data.slice(28,56),actual.slice(28,56),'short HASH rows use canonical numeric defaults');
+            });
             assert.deepEqual(actual.slice(0,28),new Float32Array(28),'slot zero remains the no-binding sentinel');
             let traced;
             core.materialProfiles([0,1,2,3],read,layers,(values,flags)=>{
@@ -1234,9 +1241,8 @@ async function main() {
             core.materialProfiles([1],(id,key)=>key==='maps'?['c','c']:read(id,key),layers,
                 (_,flags)=>assert.equal(flags,57,'PT identifies the shared alpha channel'),null);
         }
-        const materialParams=Array.from({length:20},(_,i)=>'p'+i);
-        const finishes=[{p0:0},{p0:-0},{p19:1e-9},{p0:0,map:'A'},{p0:0},{p0:0,map:'A'},{p0:0,map:'B'}];
-        assert.deepEqual([...core.materialCleanupPlan(finishes,0xffffffff,null,materialParams,{},m=>m.map,[4,5,1,3,2,6,0]).remap],
+        const finishes=[{h:0},{h:-0},{sssRadius:1e-9},{h:0,map:'A'},{h:0},{h:0,map:'A'},{h:0,map:'B'}];
+        assert.deepEqual([...core.materialCleanupPlan(finishes,0xffffffff,null,m=>m.map,[4,5,1,3,2,6,0]).remap],
             [[3,5],[0,4]],'stable material order, map identities, signed zero and the last Float64 field');
         const materialLayout={ranges:[[5,32],[37,6],[0,5]]},bits=new Uint32Array(2);
         core.patchMask(materialLayout,bits,[1,2]);
@@ -1287,11 +1293,42 @@ async function main() {
             assert.equal(stats.flippedCount,reference.flippedCount);
             assert(Math.abs(stats.uvArea-reference.uvArea)<1e-10);
         }
+        {
+            const vertices=Float32Array.of(0,0,0, 1,0,0, 0,1,0),indices=Uint32Array.of(0,1,2,0,1,2,0,1,2);
+            const old=new Float32Array(20).fill(-3),target=old.subarray(1,19);
+            const run=faces=>core.uvUnwrapMesh(vertices,indices,'grid','z',.125,1,faces,target);
+            const projected=run([2,0,2]);
+            assert.deepEqual(projected.uv,Float32Array.of(.5625,.0625,.9375,.0625,.75,.4375,
+                -3,-3,-3,-3,-3,-3, .0625,.5625,.4375,.5625,.25,.9375));
+            assert.deepEqual(projected.stats,core.uvStats(target,3));
+            const saved=old.slice();
+            assert.deepEqual(run([]).uv,saved.subarray(1,19));
+            for(const id of [3,-1,2**32,1.5,NaN])assert.throws(()=>run([1,id]),/UV element/);
+            assert.deepEqual(old,saved,'Invalid UV unwrap cannot publish partial edits');
+        }
         const edited=Float64Array.of(.125,.25,.75,.5);
         core.uvTransform(edited,{scale:[2,1],translate:[.25,0],pivot:[0,0]});
         assert.deepEqual(edited,Float64Array.of(.5,.25,1.75,.5));
-        assert.throws(()=>core.uvTransform(edited,{scale:[1e40,1]}),/UV transform/);
+        assert.throws(()=>core.uvTransform(edited,{scale:[1e40,1]}),/UV scale/);
         assert.deepEqual(edited,Float64Array.of(.5,.25,1.75,.5),'Invalid transforms do not mutate the input');
+        {
+            const raw=Float32Array.of(33,-0,0,1,0,0,1, 1,1,2,1,1,2,34), corners=raw.subarray(1,13);
+            const tr=core.uvTransform(corners,{scale:2,flipV:true,pivot:[1,1]},[1,1]);
+            assert.equal(tr.changed,true);
+            assert.deepEqual(raw,Float32Array.of(33,-0,0,1,0,0,1, 1,1,3,1,1,-1,34));
+            assert.deepEqual(tr.stats,core.uvStats(corners,2));
+            const prior=raw.slice();
+            assert.equal(core.uvTransform(corners,{translate:[2,3]},[]).changed,false);
+            assert.equal(core.uvTransform(corners,{}).changed,false);
+            for(const face of [-1,2,1.5,2**32,Infinity,NaN])
+                assert.throws(()=>core.uvTransform(corners,{translate:[2,3]},[1,face]),/UV element/);
+            for(const invalid of [{scale:[]},{translate:[]},{pivot:[1]},{scale:[1,2,3]},{padding:1}])
+                assert.throws(()=>core.uvTransform(corners,invalid),/UV/);
+            assert.deepEqual(raw,prior,'Invalid or empty selections keep every component, including negative zero');
+            const huge=Float32Array.of(0,0,1,0,1e30,1);
+            assert.throws(()=>core.uvTransform(huge,{pivot:[0,0],scale:[1e30,1]}),/finite/);
+            assert.deepEqual(huge,Float32Array.of(0,0,1,0,1e30,1),'Overflow after valid corners is atomic');
+        }
 
         // The last authored cell must keep its ID even when earlier cells have no UVs.
         const uv=Float32Array.of(.125,.125,.875,.125,.875,.875,.125,.875), counts=new Uint32Array(2001);
@@ -1311,8 +1348,7 @@ async function main() {
             return refs.jsUvComputeStats(proj);
         });
         const bUvWasm = bench(() => {
-            const flat = core.uvUnwrapMesh(grid.positions, grid.indices, 'atlas', 'y', 0.01, 1, null);
-            return core.uvStats(flat, T);
+            return core.uvUnwrapMesh(grid.positions, grid.indices, 'atlas', 'y', 0.01, 1, null).stats;
         });
         assert.equal(bUvWasm.res.islandCount, bUvJs.res.islandCount);
         results.push({ name: 'UV Atlas+Stats (12.8k tris)', jsMs: bUvJs.ms, wasmMs: bUvWasm.ms });
@@ -3255,7 +3291,7 @@ async function main() {
             const kSrc = HTML.match(/<script id="frame-spline-kernel" type="text\/plain">([\s\S]*?)<\/script>/)[1];
             const wSrc = HTML.match(/<script id="frame-spline-worker" type="text\/plain">([\s\S]*?)<\/script>/)[1];
             const workerBindings=browserCore.splineWorkerRuntimeSource();
-            assert.ok(!/FrameSplineKernel|generatedCellPlans|frame_wasm_spline_split|frame_wasm_stock_audit/.test(workerBindings+wSrc),
+            assert.ok(!/FrameSplineKernel|generatedCellPlans|frame_wasm_spline_insert_v1|frame_wasm_stock_audit/.test(workerBindings+wSrc),
                 'workers use shared WASM bindings without editor handlers');
             assert.ok(!/buildSurface|frame_wasm_spline_build_surface/.test(wSrc + workerBindings), 'no second surface worker for recognition');
             assert.ok(!/prepareFresh|assembleDelta|buildBatch|assembleSurface/.test(wSrc), 'worker does not own geometry assembly');
@@ -3531,6 +3567,21 @@ async function main() {
             const ref = {vertices:refPts,segments:{de:{a:'d',b:'e',ha:[0,0,0],hb:[0,0,0]}}};
             const target = {...refPts, d:[20,20,0], e:[10,20,0], 'h:de:ha':[20,20,0], 'h:de:hb':[10,20,0]};
             const captured = loader.morphCapture(ref, target, 1);
+            const relativeKeys = loader.morphCaptureDeltas(ref,[['v:d',[-20,20,0]],['v:e',[-30,10,0]]]);
+            assert.deepEqual(relativeKeys,[{q:0,regions:[]},captured],'relative handles travel with their endpoints');
+            const controls = {
+                vertices:refPts, segments:{'edge:0':{a:'d',b:'e',ha:[1,2,3],hb:[-1,-2,-3]}},
+                freeHandles:{d:{in:[7,8,9],out:[1,1,1]}},
+            };
+            const relative = [['v:d',[2,1,4]],['ha:edge:0',[0,4,0]],['hb:edge:0',[1,0,0]],
+                              ['fi:d',[1,0,-1]],['fo:d',[0,0,3]]];
+            const posed = {...refPts,d:[42,1,4],'h:edge:0:ha':[43,7,7],'h:edge:0:hb':[40,8,-3],
+                            'f:d:in':[50,9,12],'f:d:out':[43,2,8]};
+            const exact = loader.morphCapture(controls,posed,1);
+            assert.deepEqual(loader.morphCaptureDeltas(controls,relative),[{q:0,regions:[]},exact]);
+            assert.deepEqual(loader.morphCaptureDeltas(controls,relative.slice().reverse()),[{q:0,regions:[]},exact]);
+            assert.deepEqual(loader.morphCaptureDeltas(controls,[]),[{q:0,regions:[]},{q:1,regions:[]}]);
+            assert.deepEqual(controls.vertices.d,[40,0,0]);assert.deepEqual(controls.segments['edge:0'].ha,[1,2,3]);
             const fitted = loader.morphEvaluate({reference:ref, morphs:[{min:0,max:1,keys:[{q:0,regions:[]},captured]}]},[1]);
             for (const id of ['d','e']) {
                 const error = Math.hypot(...fitted[id].map((v, i) => v - target[id][i]));
@@ -3575,6 +3626,23 @@ async function main() {
             const trajOut = loader.morphEvaluate({ reference: trajRef, morphs: [trajChannel] }, [50]);
             assert.ok(Math.abs(trajOut.v0[1] - 80) < 1e-8 && Math.abs(trajOut.v0[0]) < 1e-8 && Math.abs(trajOut.v0[2] - 10) < 1e-8,
                 `nativeCurves cubic midpoint expected [0,80,10], got ${JSON.stringify(trajOut.v0)}`);
+
+            // Morph evaluation and live Curves must agree with independent sparse
+            // axes, explicit and automatic tangents and a missing axis.
+            const sparseChannel = {...trajChannel, curveMeta:{
+                'point:v0': [0,11,26,39,58,70,86,100].map((f,i)=>[f,{
+                    axes:i===0||i===7?[0,1]:[i%2], modes:['soft','soft','hard'],
+                    auto:[false,true,false], interp:'soft',
+                    tin:[4.5,null,null], tout:[5.25,null,null], hin:[-4,null,null], hout:[2,null,null]
+                }])
+            }};
+            const sparseTrack = loader.morphPoseTracks(trajRef, sparseChannel).tracks.get('point:v0');
+            const sparseTimes = (track,a)=>[...track.keys].filter(([,key])=>key.axes.includes(a)).map(([f])=>f);
+            for(const f of [0,5e-10,10.25,11,25.75,41.25,58,93.5,100]){
+                const want = loader.animSampleTrack(sparseTrack,f,3,sparseTimes,t=>t.base);
+                const got = loader.morphEvaluate({reference:trajRef,morphs:[sparseChannel]},[f]).v0;
+                assert.ok(got.every((x,a)=>Math.abs(x-want[a])<1e-9),'sparse Morph and Curves agree at '+f);
+            }
 
             // adaptPolygon: split edge 0:1 and confirm surviving + new vertex IDs and preserved keys/deltas
             const polyBefore = {
@@ -4098,16 +4166,18 @@ async function main() {
             },
             sequences: [{ first: 'v0', segments: ['e0', 'e1', 'e2', 'e3'], closed: true }]
         });
-        const memStockOptions = { cutterAllowanceMm: 3.175 };
-        const memStockInput = {
-            id: 'sh1', name: 'Sheet1',
-            sheetCage: mkStockRect(0, 0, 1000, 1000),
-            worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1],
-            coordScale: 1,
-            contours: [
-                { id: 'c1', name: 'Installed', cage: mkStockRect(10, 10, 510, 510), worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], coordScale: 1, consumerIds: ['ext1'] },
-                { id: 'c2', name: 'Spare',     cage: mkStockRect(512, 10, 712, 510), worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], coordScale: 1, consumerIds: [] }
-            ]
+        const stockRows = suffix => [
+            { nativeHash:'sh'+suffix, type:'spline', name:'Sheet'+suffix, cage:mkStockRect(0,0,1000,1000) },
+            { nativeHash:'c'+suffix, type:'spline', parent:'sh'+suffix, name:'Installed', cage:mkStockRect(10,10,510,510) },
+            { nativeHash:'c'+(suffix+1), type:'spline', parent:'sh'+suffix, name:'Spare', cage:mkStockRect(512,10,712,510) },
+            { nativeHash:'ext'+suffix, type:'instance', source:'c'+suffix }
+        ];
+        const stockIdentity = [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
+        const memStockInput = stockRows(1);
+        const memStock = (rows=memStockInput,opts={})=>{
+            const owners=new Map(rows.map((r,i)=>[r.nativeHash,i]));
+            return core.stockAudit(rows,null,{slot:id=>owners.get(id),source:n=>owners.get(n.source),
+                world:()=>stockIdentity,pivot:()=>stockIdentity,cage:n=>n.cage},{cutterAllowance:3.175,...opts});
         };
         {
             const t33 = performance.now();
@@ -4118,7 +4188,7 @@ async function main() {
             const br1 = core.beltRoute(memBeltInput, 1);
             const br2 = core.beltRoute({ ...memBeltInput, startAttachment: [300, 0, 290], endAttachment: [340, 0, 290], rollers: memBeltInput.rollers.map((r, i) => (i === 0 || i === 4) ? { ...r, center: [r.center[0], 0, 300] } : r) }, 2);
             assert.ok(br1.ok && br2.ok && Math.abs(br1.pitchLengthMm - br2.pitchLengthMm) < 1e-6 && br1.cage && br2.cage, 'beltRoute 4-corner invariance + cages');
-            const batch = core.stockAuditBatch([memStockInput], memStockOptions);
+            const batch = memStock();
             assert.ok(batch.ok && batch.summary.sheetCount === 1 && batch.summary.violationCount === 1);
             const [st] = batch.sheets;
             assert.ok(st.ok && Math.abs(st.installedYieldPct - 25) < 0.05 && Math.abs(st.spareYieldPct - 10) < 0.05 && st.clearanceViolations.length === 1, `stockAudit=${JSON.stringify(st)}`);
@@ -4128,15 +4198,14 @@ async function main() {
             assert.equal(batch.spares[0].id, 'c2');
             assert.deepEqual(batch.clearanceViolations, [{ sheetId: st.id, sheetName: st.name, ...st.clearanceViolations[0] }]);
             assert.ok(Math.abs(batch.clearanceViolations[0].gapMm - 2) < 1e-5);
-            const checked = core.stockAuditBatch(
-                [memStockInput, {}, { ...memStockInput, id: 'sh2' }],
-                { ...memStockOptions, edgeAllowanceMm: 11, checkSheetEdge: true });
-            assert.deepEqual(checked.sheets.map(s => s.id), ['sh1', 'sh2']);
+            const checked = memStock([...memStockInput, {nativeHash:'ignored',type:'group'}, ...stockRows(3)],
+                {edgeAllowance:11,checkSheetEdge:true});
+            assert.deepEqual(checked.sheets.map(s => s.id), ['sh1', 'sh3']);
             assert.equal(checked.summary.totalYieldPct, st.totalYieldPct);
-            assert.deepEqual(checked.spares.map(s => s.sheetId), ['sh1', 'sh2']);
+            assert.deepEqual(checked.spares.map(s => s.sheetId), ['sh1', 'sh3']);
             assert.deepEqual(checked.clearanceViolations.map(v => v.kind),
                 ['contour-edge', 'contour-edge', 'contour-contour', 'contour-edge', 'contour-edge', 'contour-contour']);
-            assert.equal(core.stockAuditBatch([memStockInput], { edgeAllowanceMm: -1 }).ok, false);
+            assert.throws(()=>memStock(memStockInput,{edgeAllowance:-1}),/nonnegative/);
             const dt33 = performance.now() - t33;
             results.push({ name: 'Clearance / Belt / Stock Kernels', wasmMs: dt33 });
         }
@@ -4150,8 +4219,7 @@ async function main() {
             core.polygonKernel({ op: 'delete', mode: 'polygon', vertices: box.positions, indices: box.indices, removeFaces: [0] });
             surface.sample(0, 64, 7);
             core.compileFastPatchTopology(memFpData, memFpResolved, {mode:'organic', subdiv:3});
-            const u = core.uvUnwrapMesh(box.positions, box.indices, 'atlas', 'y', 0.01, 1, null);
-            core.uvStats(u, 12);
+            core.uvUnwrapMesh(box.positions, box.indices, 'atlas', 'y', 0.01, 1, null);
             await decodeWorkerFile(core,'ply', plyBuf);
             await decodeWorkerFile(core,'vtk', vtkBuf);
             await decodeWorkerFile(core,'obj', objBuf);
@@ -4249,7 +4317,7 @@ async function main() {
                 core.authorValidateText('owner', 'scene');
                 memGap();
                 core.beltRoute(memBeltInput, 1);
-                core.stockAuditBatch([memStockInput], memStockOptions);
+                memStock();
             }
         };
         for (let i = 0; i < 5; i++) await runAllOnce();

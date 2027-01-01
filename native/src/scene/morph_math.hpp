@@ -384,7 +384,6 @@ struct SkeletonBakeResult {
 // =============================================================================
 
 std::string mathKeyFromRaw(std::string_view key);
-std::string fieldKeyFromRaw(std::string_view key);
 
 PointMap extractPoints(const ReferenceData& data);
 void putPoints(ReferenceData& data, const PointMap& p);
@@ -422,6 +421,11 @@ bool capturePoseKey(const ReferenceData& reference,
                     MorphKey& outKey,
                     std::string* outError = nullptr);
 
+// Arc and Spline deltas are relative to the rest controls. Tangents move
+// with their vertex before the shared region fit generates both pose keys.
+bool captureDeltaKeys(const ReferenceData& reference, const PointMap& deltas,
+                      std::vector<MorphKey>& keys, std::string* outError = nullptr);
+
 void adaptModel(MorphModel& model, const ReferenceData& next);
 
 AdaptPolygonResult adaptPolygonModel(const MorphModel& beforeModel,
@@ -432,7 +436,7 @@ AdaptPolygonResult adaptPolygonModel(const MorphModel& beforeModel,
 // Builds 0..100 cubic Bezier pose tracks for a MorphChannel (exact `frameMorphPoseTracks`).
 PoseTracksResult buildPoseTracks(const ReferenceData& reference, const MorphChannel& channel);
 
-// Samples a 3D PoseCurveTrack at frame `f` (exact `frameSampleRaw` / `frameSampleCurveComponent`).
+// Sample the same per-axis curve windows as Curves and timeline playback.
 Vec3d samplePoseTrack(const PoseCurveTrack& track, f64 frame);
 // Pure math omits non-finite channel contributions. Display paths reject them before publication.
 PointMap evaluateModel(const MorphModel& model, std::span<const f64> values = {});

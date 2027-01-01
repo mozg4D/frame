@@ -137,19 +137,19 @@ static bool patchCells(SceneStore& scene, EntityId id, SceneStore::ProfileSurfac
     return cage_resolver::resolveCage(cage, {}, resolved, nullptr) && add(resolved.fills);
 }
 
-static bool uvSubset(const CommandArgs& args, const char* key, size_t count, std::vector<u32>& out) {
+static bool uvSubset(const CommandArgs& args, const char* key, size_t count, std::vector<u32>& out,
+                     std::vector<u8>* membership = nullptr) {
     if (ValueArgument arg{args, key}; arg) {
         const auto& list = arg.value();
-        if (!list.isArray()) return false;
-        std::vector<i64> raw;
+        if (!list.isArray() || count > UINT32_MAX) return false;
+        std::vector<f64> raw;
         raw.reserve(list.arrayVal.size());
         for (const auto& item : list.arrayVal) {
-            const f64 i = item.asNumber(-1);
-            if (!item.isNumber() || !std::isfinite(i) || std::floor(i) != i) return false;
-            raw.push_back(static_cast<i64>(i));
+            if (!item.isNumber()) return false;
+            raw.push_back(item.asNumber(-1));
         }
-        std::string err;
-        return uv::validateUvSubset(raw, static_cast<u32>(count), false, out, err) == uv::Status::Ok;
+        std::string error;
+        return uv::validateUvSubset(raw, static_cast<u32>(count), membership, out, error) == uv::Status::Ok;
     }
     out.resize(count);
     std::iota(out.begin(), out.end(), 0u);
@@ -186,7 +186,7 @@ static bool measurePatch(uv_tools::LoopStats& stats, const PatchUvTable* table, 
     return uv_tools::measureUv(stats, {}, loops, heap.remaining);
 }
 
-static void patchStats(reply::Value& out, const uv_tools::LoopStats& s) {
+static void publishUvStats(reply::Value& out, const uv_tools::LoopStats& s) {
     reply::field(out, "bounds", reply::record({{"min", reply::numbers(s.min.x, s.min.y)}, {"max", reply::numbers(s.max.x, s.max.y)}}));
     reply::field(out, "uvArea", s.area);
     reply::field(out, "flippedCount", s.flipped);
@@ -195,7 +195,7 @@ static void patchStats(reply::Value& out, const uv_tools::LoopStats& s) {
 }
 
 static CommandResult patchCommand(SceneStore& scene, EntityId id, const CommandArgs& args, Operation op,
-    uv_tools::UvFaces projection = {}, const std::function<bool(std::span<Vec2d>)>& transform = {}) {
+    uv_tools::UvFaces projection = {}, const uv::TransformPlan& transform = {}) {
     const auto hash = scene.guids()[scene.toDense(id)].toHex();
     const auto* current = scene.splinePatchParams(id);
     const auto* table = current && current->hasPatchUV ? &current->patchUV : nullptr;
@@ -226,7 +226,7 @@ static CommandResult patchCommand(SceneStore& scene, EntityId id, const CommandA
         if (table && table->uid.isValid()) reply::assign(*root.findKeyMut("tagUid"), table->uid.toHex());
         uv_tools::LoopStats stats;
         if (!measurePatch(stats, table, cells)) return {false, "Invalid UV coordinates or insufficient memory for statistics", {}, "INVALID_ARGUMENT"};
-        patchStats(root, stats);
+        publishUvStats(root, stats);
         if (const auto* include = CommandBus::getArg<bool>(args, "includeCells"); include && *include) {
             const size_t n = maxItems ? std::min(cells.size(), static_cast<size_t>(*maxItems)) : cells.size();
             auto& rows = reply::field(root, "cells", reply::array(n));
@@ -264,15 +264,12 @@ static CommandResult patchCommand(SceneStore& scene, EntityId id, const CommandA
             }
             if (i == cells.size()) return {false, "Unknown spline patch cell", {}, "INVALID_ARGUMENT"};
             const auto* points = entry.findKey("uv");
-            if (!points || !points->isArray() || points->arrayVal.size() != cells[i].vertices.size())
+            if (!points || !points->isArray() || points->arrayVal.size() > UINT32_MAX)
                 return {false, "UV corner count does not match the cell", {}, "INVALID_ARGUMENT"};
             for (const auto& p : points->arrayVal) {
                 if (!p.isArray() || p.arrayVal.size() != 2 || !p.arrayVal[0].isNumber() || !p.arrayVal[1].isNumber())
                     return {false, "UV coordinates must be [u,v] pairs", {}, "INVALID_ARGUMENT"};
-                const Vec2d uv{p.arrayVal[0].asNumber(NAN), p.arrayVal[1].asNumber(NAN)};
-                if (!std::isfinite(static_cast<f32>(uv.x)) || !std::isfinite(static_cast<f32>(uv.y)))
-                    return {false, "UV coordinates overflow finite Float32 range", {}, "INVALID_ARGUMENT"};
-                coords.push_back(uv);
+                coords.push_back({p.arrayVal[0].asNumber(NAN), p.arrayVal[1].asNumber(NAN)});
             }
             selected.push_back(static_cast<u32>(i));
             counts.push_back(static_cast<u32>(points->arrayVal.size()));
@@ -296,45 +293,53 @@ static CommandResult patchCommand(SceneStore& scene, EntityId id, const CommandA
                 counts.push_back(static_cast<u32>(loop.size()));
                 coords.insert(coords.end(), loop.begin(), loop.end());
             }
-            if (!transform(coords)) return {false, "UV transform produced non-finite coordinates", {}, "INVALID_ARGUMENT"};
+            if (!transform.apply(coords)) return {false, "UV transform produced non-finite coordinates", {}, "INVALID_ARGUMENT"};
         }
     }
-    auto next = current ? *current : SplinePatchParams{};
-    auto& uv = next.patchUV;
-    uv.byIndex.resize(cells.size());
-    bool changed = false;
+    std::optional<SplinePatchParams> next;
+    const auto* active = table;
     size_t at = 0;
+    std::string error;
     for (size_t k = 0; k < selected.size(); ++k) {
         const size_t i = selected[k], n = counts[k];
-        if (!n) continue;
-        const auto old = uv.loop(i, cells[i].key);
+        const auto old = active ? active->loop(i, cells[i].key) : std::span<const Vec2d>{};
         const auto loop = std::span(coords).subspan(at, n);
         at += n;
-        if (old.size() == n && std::equal(loop.begin(), loop.end(), old.begin(),
-            [](Vec2d p, Vec2d q) { return p.x == q.x && p.y == q.y; })) continue;
-        changed = true;
-        uv.byIndex[i].assign(loop.begin(), loop.end());
-        uv.byKey[cells[i].key] = uv.byIndex[i];
+        const auto sides = op == Operation::UvSet ? std::optional{cells[i].vertices.size()} : std::nullopt;
+        bool changed;
+        if (uv::patchLoopChange(old, loop, sides, changed, error) != uv::Status::Ok)
+            return {false, error, {}, "INVALID_ARGUMENT"};
+        if (!changed) continue;
+        if (!next) {
+            if (current) next.emplace(*current);
+            else next.emplace();
+            next->patchUV.byIndex.resize(cells.size());
+            active = &next->patchUV;
+        }
+        auto& row = next->patchUV.byIndex[i];
+        row.assign(loop.begin(), loop.end());
+        next->patchUV.byKey[cells[i].key] = row;
     }
     uv_tools::LoopStats stats;
-    if (op != Operation::UvSet && !measurePatch(stats, &uv, cells))
+    if (op != Operation::UvSet && !measurePatch(stats, active, cells))
         return {false, "Invalid UV coordinates or insufficient memory for statistics", {}, "INVALID_ARGUMENT"};
-    if (changed) {
+    if (next) {
+        auto& uv = next->patchUV;
         if (!uv.uid.isValid()) uv.uid = scene.allocateFreshGuid();
         ++uv.revision;
-        next.hasPatchUV = true;
-        scene.setSplinePatchParams(id, next, true);
+        next->hasPatchUV = true;
+        scene.setSplinePatchParams(id, *next, true);
     }
     if (op == Operation::UvSet)
         return CommandResult::fields({{"id", hash}, {"hasUV", true}, {"domain", "patch"}, {"cellCount", cells.size()},
-            {"updated", selected.size()}, {"revision", uv.revision}}, id);
+            {"updated", selected.size()}, {"revision", active ? active->revision : 0u}}, id);
     auto result = CommandResult::fields({{"id", hash}, {"domain", "patch"}}, id);
     if (op == Operation::UvUnwrap) {
         const auto* method = CommandBus::getArg<std::string>(args, "method");
         reply::field(result.value->root, "method", method ? *method : "atlas");
         reply::field(result.value->root, "cellCount", selected.size());
     } else reply::field(result.value->root, "transformed", selected.size());
-    patchStats(result.value->root, stats);
+    publishUvStats(result.value->root, stats);
     return result;
 }
 } // namespace
@@ -343,7 +348,6 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     const std::shared_ptr<FrameAiSessionState>& state) {
     auto readDouble = makeReadDouble();
     auto resolveEntity = makeResolveEntity(scene);
-    auto commitMeshUndo = makeCommitMeshUndo(scene, meshes, state);
 
     // =========================================================================
     // 7. Animation & Curves (12 canonical tools — exact Web schemas)
@@ -948,17 +952,9 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             const size_t tc = cm.indices.size() / 3u;
             const bool hasUv = cm.hasAuthoredUv && cm.uvs.size() == cm.positions.size();
             uv_tools::LoopStats stats{};
-            if (hasUv && tc > 0u) {
-                std::vector<Vec2f> cornerUvs(tc * 3u);
-                for (size_t c = 0; c < tc * 3u; ++c) {
-                    const u32 vi = cm.indices[c];
-                    cornerUvs[c] = (vi < cm.uvs.size()) ? cm.uvs[vi] : Vec2f{0.0f, 0.0f};
-                }
-                if (!uv_tools::measureUv(stats, cornerUvs, {}, ExpansionBudget::available())) {
-                    return {false, "Invalid UV coordinates or insufficient memory for statistics", {}, "INVALID_ARGUMENT"};
-                }
-            }
-            const auto d = uv_tools::computeUvDiagnostics(cm);
+            f32 coverage = 0;
+            if (hasUv && tc && !uv_tools::measureUv(stats, cm.uvs, {}, ExpansionBudget::available(), cm.indices, &coverage))
+                return {false, "Invalid UV coordinates or insufficient memory for statistics", {}, "INVALID_ARGUMENT"};
             const bool incTris = CommandBus::getArg<bool>(args, "includeTriangles") ? *CommandBus::getArg<bool>(args, "includeTriangles") : false;
             const auto* maxItems = CommandBus::getArg<i64>(args, "maxItems");
             if (maxItems && *maxItems < 1) return {false, "maxItems must be positive", {}, "INVALID_ARGUMENT"};
@@ -967,9 +963,9 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 {"objectType", objectType(scene, id, plugin ? &*plugin : nullptr)},
                 {"domain", "mesh"}, {"hasUV", hasUv}, {"hasAuthoredUv", hasUv},
                 {"tagUid", nullptr}, {"triangleCount", tc}, {"texture", uvTextureInfo(scene, id)},
-                {"coverage", d.uvCoverage}, {"islands", stats.islands}, {"flippedTris", stats.flipped},
+                {"coverage", coverage}, {"islands", stats.islands}, {"flippedTris", stats.flipped},
                 {"hasCustomUvProjection", cm.hasCustomUvProjection}}, id);
-            patchStats(result.value->root, stats);
+            publishUvStats(result.value->root, stats);
             if (incTris && hasUv) {
                 reply::field(result.value->root, "triangles", reply::array());
                 result.value->view("triangles", maxItems ? std::min(tc, static_cast<size_t>(*maxItems)) : tc,
@@ -985,151 +981,44 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             return result;
         });
 
-    auto remapPolygonMorphForUvMesh = [](const CanonicalMesh& before, const CanonicalMesh& next, MorphTag& mt) -> bool {
-        if (mt.isSplineDomain || mt.restPositions.empty()) return true;
-        const size_t beforeCount = before.positions.size();
-        const size_t newCount = next.positions.size();
-        if (mt.restPositions.size() != beforeCount) return false;
-        if (newCount == beforeCount && next.indices == before.indices) return true;
-        if (next.indices.size() != before.indices.size()) return false;
-
-        std::vector<u32> newToOld(newCount, kInvalidU32);
-        for (size_t c = 0u; c < next.indices.size(); ++c) {
-            const u32 nv = next.indices[c];
-            const u32 ov = before.indices[c];
-            if (nv >= newCount || ov >= beforeCount) return false;
-            if (newToOld[nv] == kInvalidU32) newToOld[nv] = ov;
-        }
-        for (size_t nv = 0u; nv < newCount; ++nv) {
-            if (newToOld[nv] == kInvalidU32) {
-                if (nv < beforeCount) newToOld[nv] = static_cast<u32>(nv);
-                else return false;
+    const auto publishUvMesh = [&scene, meshes, commit = makeCommitMeshUndo(scene, meshes, state)](
+        EntityId id, u32 original, std::optional<std::span<const Vec2f>> corners,
+        const char* label, CommandResult result, std::optional<std::span<const u32>> faces = {},
+        std::span<const u8> membership = {}) -> CommandResult {
+        auto* tag = corners ? scene.morphTag(id) : nullptr;
+        if (tag && (tag->isSplineDomain || tag->restPositions.empty())) tag = nullptr;
+        const auto& source = (*meshes)[original];
+        CanonicalMesh next = source;
+        std::optional<MorphTag> remapped;
+        if (corners) {
+            std::vector<u32> splitSources;
+            if (!next.assignCornerUvs(*corners, tag ? &splitSources : nullptr, faces, membership))
+                return {false, "Invalid UV index", {}, "INVALID_ARGUMENT"};
+            if (!splitSources.empty()) {
+                remapped = *tag;
+                if (!remapped->appendPolygonRows(next, splitSources))
+                    return {false, "Cannot preserve polygon Morph vertex domain", {}, "UNSUPPORTED"};
+                ++remapped->evalRevision;
             }
+        } else {
+            next.hasAuthoredUv = false;
+            next.uvs.clear();
         }
-        std::vector<std::vector<u32>> oldToNew(beforeCount);
-        for (size_t nv = 0u; nv < newCount; ++nv) {
-            oldToNew[newToOld[nv]].push_back(static_cast<u32>(nv));
+        // The slot assignment can grow the mesh vector. No borrowed mesh or
+        // corner span is read after it. Morph validation has already succeeded.
+        CanonicalMesh displaced;
+        const u32 slot = assignDesktopMeshSlot(scene, *meshes, id, std::move(next), &displaced);
+        if (remapped) {
+            std::swap(*tag, *remapped);
+            scene.markCadDirty();
         }
-
-        std::vector<Vec3f> newRest(newCount);
-        for (size_t nv = 0u; nv < newCount; ++nv) {
-            newRest[nv] = mt.restPositions[newToOld[nv]];
-        }
-        mt.restPositions = std::move(newRest);
-        mt.restIndices = next.indices;
-
-        for (auto& pose : mt.poses) {
-            std::vector<std::pair<u32, Vec3f>> remapped;
-            remapped.reserve(pose.deltas.size() * 2u);
-            std::unordered_set<u32> emitted;
-            for (const auto& [ov, dv] : pose.deltas) {
-                if (ov >= beforeCount) continue;
-                for (u32 nv : oldToNew[ov]) {
-                    if (emitted.insert(nv).second) remapped.emplace_back(nv, dv);
-                }
-            }
-            pose.deltas = std::move(remapped);
-        }
-
-        if (!mt.polygonVertexIds.empty()) {
-            if (mt.polygonVertexIds.size() != beforeCount) {
-                mt.polygonVertexIds.clear();
-            } else if (newCount == beforeCount) {
-                std::vector<std::string> newIds(newCount);
-                for (size_t nv = 0u; nv < newCount; ++nv) newIds[nv] = mt.polygonVertexIds[newToOld[nv]];
-                mt.polygonVertexIds = std::move(newIds);
-            } else {
-                bool anyRegionKeys = false;
-                for (const auto& pose : mt.poses) {
-                    if (!pose.keys.empty() || pose.hasKeysField || pose.nativeCurves) {
-                        anyRegionKeys = true;
-                        break;
-                    }
-                }
-                if (anyRegionKeys) {
-                    const morph_math::MorphModel beforeModel = mt.buildMathModel(-1, 1.0);
-                    std::vector<std::string> beforeIds;
-                    beforeIds.reserve(beforeModel.reference.vertices.size());
-                    for (const auto& [vid, _] : beforeModel.reference.vertices) beforeIds.push_back(vid);
-                    std::vector<f32> flatPos(next.positions.size() * 3u);
-                    for (size_t i = 0u; i < next.positions.size(); ++i) {
-                        flatPos[i * 3u + 0u] = next.positions[i].x;
-                        flatPos[i * 3u + 1u] = next.positions[i].y;
-                        flatPos[i * 3u + 2u] = next.positions[i].z;
-                    }
-                    const auto adapted = morph_math::adaptPolygonModel(beforeModel, beforeIds, flatPos, next.indices);
-                    for (size_t pi = 0u; pi < mt.poses.size() && pi < adapted.morphs.size(); ++pi) {
-                        if (!mt.poses[pi].keys.empty() || mt.poses[pi].hasKeysField || mt.poses[pi].nativeCurves) {
-                            mt.poses[pi].keys = adapted.morphs[pi].keys;
-                        }
-                    }
-                    mt.polygonVertexIds = adapted.vertexIds;
-                } else {
-                    const auto oldIds = std::move(mt.polygonVertexIds);
-                    std::vector<std::string> newIds(newCount);
-                    std::unordered_set<std::string> usedIds(oldIds.begin(), oldIds.end());
-                    std::unordered_map<std::string, std::vector<std::string>> expandedByOldId;
-                    for (size_t ov = 0u; ov < beforeCount; ++ov) {
-                        const auto& list = oldToNew[ov];
-                        if (list.empty()) continue;
-                        std::vector<std::string> exp;
-                        exp.reserve(list.size());
-                        for (size_t k = 0u; k < list.size(); ++k) {
-                            std::string idStr = oldIds[ov];
-                            if (k > 0u) {
-                                u32 suffix = static_cast<u32>(k);
-                                do {
-                                    idStr = oldIds[ov] + "#" + std::to_string(suffix++);
-                                } while (!usedIds.insert(idStr).second);
-                            }
-                            newIds[list[k]] = idStr;
-                            exp.push_back(std::move(idStr));
-                        }
-                        if (exp.size() > 1u) expandedByOldId.emplace(oldIds[ov], std::move(exp));
-                    }
-                    for (auto& pose : mt.poses) {
-                        for (auto& tg : pose.transformGroups) {
-                            std::vector<std::string> nextTg;
-                            nextTg.reserve(tg.ids.size());
-                            for (const auto& idStr : tg.ids) {
-                                if (auto it = expandedByOldId.find(idStr); it != expandedByOldId.end()) {
-                                    nextTg.insert(nextTg.end(), it->second.begin(), it->second.end());
-                                } else {
-                                    nextTg.push_back(idStr);
-                                }
-                            }
-                            tg.ids = std::move(nextTg);
-                        }
-                    }
-                    mt.polygonVertexIds = std::move(newIds);
-                }
-                mt.polygonLogicalAliases.clear();
-                ++mt.evalRevision;
-                return true;
-            }
-        }
-
-        if (!mt.polygonLogicalAliases.empty()) {
-            for (auto& group : mt.polygonLogicalAliases) {
-                std::vector<u32> nextGroup;
-                std::unordered_set<u32> seen;
-                for (u32 oa : group) {
-                    if (oa >= beforeCount) continue;
-                    for (u32 nv : oldToNew[oa]) {
-                        if (seen.insert(nv).second) nextGroup.push_back(nv);
-                    }
-                }
-                group = std::move(nextGroup);
-            }
-        } else if (newCount != beforeCount) {
-            mt.polygonLogicalAliases = std::move(oldToNew);
-        }
-        ++mt.evalRevision;
-        return true;
+        commit(id, slot, std::move(displaced), label, std::nullopt, std::nullopt, std::nullopt,
+               true, original, std::move(remapped));
+        return result;
     };
 
     bus.registerCommand(Operation::UvUnwrap,
-        [&scene, meshes, state, commitMeshUndo, readDouble, remapPolygonMorphForUvMesh](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, publishUvMesh, readDouble](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
                 return suspendHostCommand(*state, scene, args);
             }
@@ -1140,16 +1029,11 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             const std::string name = method ? toLowerCopy(*method) : "atlas";
             const auto* axis = CommandBus::getArg<std::string>(args, "axis");
             const std::string direction = axis ? toLowerCopy(*axis) : "y";
-            uv::UnwrapPlan plan{};
+            uv_tools::UvFaces faces{};
             std::string uErr;
-            if (uv::parseUnwrapRequest(name, direction, readDouble(args, "padding", .01), readDouble(args, "scale", 1.0), plan, uErr) != uv::Status::Ok) {
+            if (uv::parseUnwrapRequest(name, direction, readDouble(args, "padding", .01), readDouble(args, "scale", 1.0), faces, uErr) != uv::Status::Ok) {
                 return {false, uErr, {}, "INVALID_ARGUMENT"};
             }
-            uv_tools::UvFaces faces;
-            faces.method = plan.method;
-            faces.axis = plan.axis;
-            faces.padding = plan.padding;
-            faces.scale = plan.scale;
             if (scene.kinds()[slot] == EntityKind::SplinePatch)
                 return patchCommand(scene, id, args, Operation::UvUnwrap, faces);
             const u32 origMi = scene.meshIndices()[slot];
@@ -1172,52 +1056,28 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             const size_t total = source.indices.size() / 3;
             std::vector<u32> subset;
             if (partial && !uvSubset(args, "faces", total, subset)) return {false, "Invalid face index", {}, "INVALID_ARGUMENT"};
-            if (partial && subset.empty()) return CommandResult::fields({{"id", scene.guids()[slot].toHex()},
-                {"domain", "mesh"}, {"method", name}, {"triangleCount", 0}}, id);
-            faces.subset = subset;
-            std::vector<Vec2f> projected(partial ? subset.size() * 3 : source.indices.size());
-            if (!uv_tools::projectUvFaces(faces, projected, {})) return {false, "Invalid UV projection", {}, "INVALID_ARGUMENT"};
+            std::vector<Vec2f> projected(source.indices.size());
             if (partial) {
-                std::vector<Vec2f> all(source.indices.size());
-                if (source.hasAuthoredUv) for (size_t i = 0; i < all.size(); ++i) {
+                faces.subset = subset;
+                if (source.hasAuthoredUv) for (size_t i = 0; i < projected.size(); ++i) {
                     if (source.indices[i] >= source.uvs.size()) return {false, "Invalid source UVs", {}, "INVALID_ARGUMENT"};
-                    all[i] = source.uvs[source.indices[i]];
+                    projected[i] = source.uvs[source.indices[i]];
                 }
-                for (size_t i = 0; i < subset.size(); ++i)
-                    std::copy_n(projected.data() + 3 * i, 3, all.data() + 3 * subset[i]);
-                projected = std::move(all);
             }
-            CanonicalMesh before = source, working = source;
-            working.hasAuthoredUv = true;
-            working.computeCreaseNormals(projected);
-            working.recomputeBounds();
-            std::optional<MorphTag> beforeMorph;
-            if (MorphTag* mt = scene.morphTag(id); mt && !mt->isSplineDomain && !mt->restPositions.empty()) {
-                MorphTag remapped = *mt;
-                if (!remapPolygonMorphForUvMesh(before, working, remapped)) {
-                    return {false, "UV unwrap cannot preserve polygon Morph vertex domain", {}, "UNSUPPORTED"};
-                }
-                beforeMorph = *mt;
-                *mt = std::move(remapped);
-                scene.markCadDirty();
-            }
-            u32 targetMi = origMi;
-            if (isMeshSlotShared(scene, id, origMi)) {
-                targetMi = static_cast<u32>(meshes->size());
-                meshes->push_back(std::move(working));
-            } else {
-                (*meshes)[origMi] = std::move(working);
-            }
-            scene.setMeshIndex(id, targetMi, (*meshes)[targetMi].sphere);
-            commitMeshUndo(id, targetMi, std::move(before), "UV Unwrap", std::nullopt, std::nullopt, std::nullopt, true, origMi, std::move(beforeMorph));
-            const auto d = uv_tools::computeUvDiagnostics((*meshes)[targetMi]);
-            return CommandResult::fields({{"id", scene.guids()[slot].toHex()}, {"domain", "mesh"}, {"method", name},
-                {"triangleCount", partial ? subset.size() : total}, {"islandCount", d.islandCount}, {"islands", d.islandCount},
-                {"coverage", d.uvCoverage}}, id);
+            if (!uv_tools::projectUvFaces(faces, projected, {})) return {false, "Invalid UV projection", {}, "INVALID_ARGUMENT"};
+            uv_tools::LoopStats stats{};
+            f32 coverage = 0;
+            if (!uv_tools::measureUv(stats, projected, {}, ExpansionBudget::available(), {}, &coverage))
+                return {false, "Invalid UV coordinates or insufficient memory for statistics", {}, "INVALID_ARGUMENT"};
+            auto result = CommandResult::fields({{"id", scene.guids()[slot].toHex()}, {"domain", "mesh"}, {"method", name},
+                {"triangleCount", partial ? subset.size() : total}, {"islands", stats.islands}, {"coverage", coverage}}, id);
+            publishUvStats(result.value->root, stats);
+            if (partial && subset.empty() && source.hasAuthoredUv) return result;
+            return publishUvMesh(id, origMi, projected, "UV Unwrap", std::move(result));
         });
 
     bus.registerCommand(Operation::UvSet,
-        [&scene, meshes, state, commitMeshUndo, remapPolygonMorphForUvMesh](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, publishUvMesh](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
                 return suspendHostCommand(*state, scene, args);
             }
@@ -1238,27 +1098,12 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 return {false, "remove cannot be combined with cells or triangles", {}, "INVALID_ARGUMENT"};
             }
             if (hasCells) return {false, "uv.set cells requires a spline_patch", {}, "INVALID_ARGUMENT"};
-            CanonicalMesh before = (*meshes)[origMi];
-            auto publishUvMesh = [&](CanonicalMesh&& next, const std::string& label, std::optional<MorphTag> beforeMorph = std::nullopt) {
-                u32 targetMi = origMi;
-                if (isMeshSlotShared(scene, id, origMi)) {
-                    targetMi = static_cast<u32>(meshes->size());
-                    meshes->push_back(std::move(next));
-                } else {
-                    (*meshes)[origMi] = std::move(next);
-                }
-                scene.setMeshIndex(id, targetMi, (*meshes)[targetMi].sphere);
-                commitMeshUndo(id, targetMi, std::move(before), label, std::nullopt, std::nullopt, std::nullopt, true, origMi, std::move(beforeMorph));
-            };
+            const auto& before = (*meshes)[origMi];
             if (hasRemove) {
                 if (!before.hasAuthoredUv && before.uvs.empty()) {
                     return CommandResult::fields({{"hasUV", false}}, id);
                 }
-                CanonicalMesh next = before;
-                next.hasAuthoredUv = false;
-                next.uvs.clear();
-                publishUvMesh(std::move(next), "Remove UVs");
-                return CommandResult::fields({{"hasUV", false}}, id);
+                return publishUvMesh(id, origMi, std::nullopt, "Remove UVs", CommandResult::fields({{"hasUV", false}}, id));
             }
             if (hasTriangles) {
                 const auto nums = triStr.numbers();
@@ -1266,183 +1111,72 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 if (nums.size() != tc * 6u) {
                     return {false, "triangles requires exactly 6 * triangleCount finite UV floats"};
                 }
-                CanonicalMesh next = before;
-                const size_t cornerCount = tc * 3u;
-                next.positions.resize(cornerCount);
-                next.normals.resize(cornerCount);
-                next.uvs.resize(cornerCount);
-                next.indices.resize(cornerCount);
-                const bool hasEdgeFlags   = !before.vertexEdgeFlags.empty();
-                const bool hasSoftWeights = !before.vertexSoftWeights.empty();
-                if (hasEdgeFlags)   next.vertexEdgeFlags.resize(cornerCount);
-                if (hasSoftWeights) next.vertexSoftWeights.resize(cornerCount);
-                for (size_t f = 0; f < tc; ++f) {
-                    for (size_t k = 0; k < 3u; ++k) {
-                        const size_t ci = f * 3u + k;
-                        const u32 oldVi = before.indices[ci];
-                        next.positions[ci] = before.positions[oldVi];
-                        next.normals[ci] = (oldVi < before.normals.size()) ? before.normals[oldVi] : Vec3f{0.0f, 1.0f, 0.0f};
-                        if (hasEdgeFlags)   next.vertexEdgeFlags[ci]   = (oldVi < before.vertexEdgeFlags.size()) ? before.vertexEdgeFlags[oldVi] : 0u;
-                        if (hasSoftWeights) next.vertexSoftWeights[ci] = (oldVi < before.vertexSoftWeights.size()) ? before.vertexSoftWeights[oldVi] : 0.0f;
-                        const f32 u = static_cast<f32>(nums[ci * 2u + 0u]);
-                        const f32 v = static_cast<f32>(nums[ci * 2u + 1u]);
-                        if (!std::isfinite(u) || !std::isfinite(v)) return {false, "UV coordinates must be finite"};
-                        next.uvs[ci] = {u, v};
-                        next.indices[ci] = static_cast<u32>(ci);
-                    }
+                std::vector<Vec2f> corners(tc * 3u);
+                for (size_t c = 0; c < corners.size(); ++c) {
+                    const Vec2f uv{static_cast<f32>(nums[c * 2]), static_cast<f32>(nums[c * 2 + 1])};
+                    if (!std::isfinite(uv.x) || !std::isfinite(uv.y))
+                        return {false, "UV coordinates must be finite", {}, "INVALID_ARGUMENT"};
+                    corners[c] = uv;
                 }
-                next.hasAuthoredUv = true;
-                next.recomputeBounds();
-                std::optional<MorphTag> beforeMorph;
-                if (MorphTag* mt = scene.morphTag(id); mt && !mt->isSplineDomain && !mt->restPositions.empty()) {
-                    MorphTag remapped = *mt;
-                    if (!remapPolygonMorphForUvMesh(before, next, remapped)) {
-                        return {false, "uv.set cannot preserve polygon Morph vertex domain", {}, "UNSUPPORTED"};
-                    }
-                    beforeMorph = *mt;
-                    *mt = std::move(remapped);
-                    scene.markCadDirty();
-                }
-                publishUvMesh(std::move(next), "Set UVs", std::move(beforeMorph));
-                return CommandResult::fields({{"hasUV", true}, {"domain", "mesh"}, {"triangleCount", tc}}, id);
+                return publishUvMesh(id, origMi, corners, "Set UVs",
+                    CommandResult::fields({{"hasUV", true}, {"domain", "mesh"}, {"triangleCount", tc}}, id));
             }
             return {false, "uv.set requires triangles, cells, or remove:true", {}, "INVALID_ARGUMENT"};
         });
 
     bus.registerCommand(Operation::UvTransform,
-        [&scene, meshes, state, commitMeshUndo, readDouble, remapPolygonMorphForUvMesh](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, publishUvMesh, readDouble](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
                 return suspendHostCommand(*state, scene, args);
             }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-            std::vector<f64> tNums, sNums, pNums;
-            if (const ValueArgument tStr{args, "translate"}; tStr && !tStr.emptyText()) {
-                tNums = tStr.numbers();
-                if (tNums.size() != 2u) return {false, "UV translate requires [u, v] finite numbers", {}, "INVALID_ARGUMENT"};
-            }
-            if (const ValueArgument sStr{args, "scale"}; sStr && !sStr.emptyText()) {
-                sNums = sStr.numbers();
-                if (sNums.size() != 1u && sNums.size() != 2u) return {false, "UV scale requires [u, v] or scalar finite number", {}, "INVALID_ARGUMENT"};
-            }
-            if (const ValueArgument pStr{args, "pivot"}; pStr && !pStr.emptyText()) {
-                pNums = pStr.numbers();
-                if (pNums.size() != 2u) return {false, "UV pivot requires [u, v] finite numbers", {}, "INVALID_ARGUMENT"};
-            }
-            const bool flipU = (CommandBus::getArg<bool>(args, "flipU") && *CommandBus::getArg<bool>(args, "flipU"));
-            const bool flipV = (CommandBus::getArg<bool>(args, "flipV") && *CommandBus::getArg<bool>(args, "flipV"));
-            const bool doNormalize = (CommandBus::getArg<bool>(args, "normalize") && *CommandBus::getArg<bool>(args, "normalize"));
-            const f64 rotD = readDouble(args, "rotate", 0.0);
-            const f64 pad = args.contains("padding") ? readDouble(args, "padding", 0.01) : 0.01;
-            uv::TransformPlan tplan{};
-            std::string tErr;
-            if (uv::validateTransformRequest(tNums, sNums, flipU, flipV, rotD, pNums, doNormalize, pad, tplan, tErr) != uv::Status::Ok) {
-                return {false, tErr, {}, "INVALID_ARGUMENT"};
-            }
-            const auto transform = [&](std::span<Vec2d> points) {
-                return uv_tools::transformUvPoints(points, {tplan.sx, tplan.sy}, {tplan.tx, tplan.ty}, tplan.rotateDeg,
-                    tplan.hasPivot ? std::optional<Vec2d>{{tplan.pu, tplan.pv}} : std::nullopt, tplan.normalize, tplan.padding);
+            const auto vectorArg = [&](const char* key, std::vector<f64>& storage) -> uv::VectorInput {
+                const ValueArgument value{args, key};
+                if (!value || value.emptyText()) return std::nullopt;
+                storage = value.numbers();
+                return std::span<const f64>(storage);
             };
+            const auto flag = [&](const char* key) {
+                const auto* value = CommandBus::getArg<bool>(args, key);
+                return value && *value;
+            };
+            std::vector<f64> t, s, p;
+            uv::TransformPlan plan{};
+            std::string error;
+            if (uv::validateTransformRequest(vectorArg("translate", t), vectorArg("scale", s),
+                    flag("flipU"), flag("flipV"), readDouble(args, "rotate", 0), vectorArg("pivot", p),
+                    flag("normalize"), readDouble(args, "padding", .01), plan, error) != uv::Status::Ok)
+                return {false, error, {}, "INVALID_ARGUMENT"};
             if (scene.kinds()[scene.toDense(id)] == EntityKind::SplinePatch)
-                return patchCommand(scene, id, args, Operation::UvTransform, {}, transform);
+                return patchCommand(scene, id, args, Operation::UvTransform, {}, plan);
             if (args.contains("cells")) return {false, "cells is only supported on spline_patch", {}, "INVALID_ARGUMENT"};
             if (!meshes) {
                 return {false, "Mesh not available"};
             }
             const u32 origMi = scene.meshIndices()[scene.toDense(id)];
             if (origMi >= meshes->size()) return {false, "Entity has no polygon mesh"};
-            CanonicalMesh before = (*meshes)[origMi];
-            if (before.uvs.empty() || before.uvs.size() != before.positions.size())
+            const auto& source = (*meshes)[origMi];
+            if (source.uvs.empty() || source.uvs.size() != source.positions.size())
                 return {false, "Mesh has no UV coordinates", {}, "INVALID_ARGUMENT"};
-            const size_t tc = before.indices.size() / 3;
+            const size_t tc = source.indices.size() / 3;
             std::vector<u32> selectedFaces;
-            if (!uvSubset(args, "faces", tc, selectedFaces)) return {false, "Invalid face index", {}, "INVALID_ARGUMENT"};
+            std::vector<u8> isSelFace;
+            std::optional<std::span<const u32>> subset;
             if (args.contains("faces")) {
-                std::vector<bool> seen(tc);
-                std::erase_if(selectedFaces, [&](u32 fi) { if (seen[fi]) return true; seen[fi] = true; return false; });
+                if (!uvSubset(args, "faces", tc, selectedFaces, &isSelFace))
+                    return {false, "Invalid face index", {}, "INVALID_ARGUMENT"};
+                subset = selectedFaces;
             }
-            std::vector<Vec2d> outCorners;
-            outCorners.reserve(selectedFaces.size() * 3);
-            for (const auto fi : selectedFaces) for (size_t k = 0; k < 3; ++k) {
-                const auto v = before.indices[size_t(fi) * 3 + k];
-                if (v >= before.uvs.size()) return {false, "Invalid UV index", {}, "INVALID_ARGUMENT"};
-                outCorners.push_back({before.uvs[v].x, before.uvs[v].y});
-            }
-            if (!transform(outCorners)) return {false, "UV transform produced non-finite coordinates", {}, "INVALID_ARGUMENT"};
+            const auto count = subset ? subset->size() : tc;
+            std::vector<Vec2f> outCorners(count * 3);
+            bool changed = false;
+            if (tc && !plan.applyFaces(source.uvs, source.indices, subset, outCorners, changed, error))
+                return {false, error, {}, "INVALID_ARGUMENT"};
+            if (!changed && source.hasAuthoredUv) return {true, "Transformed UVs", id};
 
-            CanonicalMesh working = before;
-            const bool isFullMesh = (selectedFaces.size() == tc);
-            std::vector<u8> isSelFace(tc, isFullMesh ? 1u : 0u);
-            std::vector<u8> usedByUnsel(before.positions.size(), 0u);
-            if (!isFullMesh) {
-                for (u32 fi : selectedFaces) isSelFace[fi] = 1u;
-                for (size_t fi = 0; fi < tc; ++fi) {
-                    if (isSelFace[fi]) continue;
-                    for (size_t k = 0; k < 3u; ++k) {
-                        const u32 vi = before.indices[fi * 3u + k];
-                        if (vi < usedByUnsel.size()) usedByUnsel[vi] = 1u;
-                    }
-                }
-            }
-            const bool hasNrm = (working.normals.size() == working.positions.size());
-            const bool hasEf  = (working.vertexEdgeFlags.size() == working.positions.size());
-            const bool hasSw  = (working.vertexSoftWeights.size() == working.positions.size());
-            std::unordered_map<u32, u32> splitMap;
-            bool uvChanged = false;
-            for (size_t sIdx = 0; sIdx < selectedFaces.size(); ++sIdx) {
-                const u32 fi = selectedFaces[sIdx];
-                for (size_t k = 0; k < 3u; ++k) {
-                    const size_t ci = static_cast<size_t>(fi) * 3u + k;
-                    const u32 oldVi = before.indices[ci];
-                    const Vec2f nextUv{static_cast<f32>(outCorners[sIdx * 3u + k].x),
-                                       static_cast<f32>(outCorners[sIdx * 3u + k].y)};
-                    if (nextUv.x != before.uvs[oldVi].x || nextUv.y != before.uvs[oldVi].y) {
-                        uvChanged = true;
-                    }
-                    u32 dstVi = oldVi;
-                    if (!isFullMesh && oldVi < usedByUnsel.size() && usedByUnsel[oldVi]) {
-                        auto it = splitMap.find(oldVi);
-                        if (it == splitMap.end()) {
-                            dstVi = static_cast<u32>(working.positions.size());
-                            working.positions.push_back(before.positions[oldVi]);
-                            if (hasNrm) working.normals.push_back(before.normals[oldVi]);
-                            working.uvs.push_back(before.uvs[oldVi]);
-                            if (hasEf) working.vertexEdgeFlags.push_back(before.vertexEdgeFlags[oldVi]);
-                            if (hasSw) working.vertexSoftWeights.push_back(before.vertexSoftWeights[oldVi]);
-                            splitMap.emplace(oldVi, dstVi);
-                        } else {
-                            dstVi = it->second;
-                        }
-                        working.indices[ci] = dstVi;
-                    }
-                    working.uvs[dstVi] = nextUv;
-                }
-            }
-            if (uvChanged || !before.hasAuthoredUv) {
-                working.hasAuthoredUv = true;
-                std::optional<MorphTag> beforeMorph;
-                if (!splitMap.empty()) {
-                    if (MorphTag* mt = scene.morphTag(id); mt && !mt->isSplineDomain && !mt->restPositions.empty()) {
-                        MorphTag remapped = *mt;
-                        if (!remapPolygonMorphForUvMesh(before, working, remapped)) {
-                            return {false, "uv.transform cannot preserve polygon Morph vertex domain", {}, "UNSUPPORTED"};
-                        }
-                        beforeMorph = *mt;
-                        *mt = std::move(remapped);
-                        scene.markCadDirty();
-                    }
-                }
-                u32 targetMi = origMi;
-                if (isMeshSlotShared(scene, id, origMi)) {
-                    targetMi = static_cast<u32>(meshes->size());
-                    meshes->push_back(std::move(working));
-                } else {
-                    (*meshes)[origMi] = std::move(working);
-                }
-                scene.setMeshIndex(id, targetMi, (*meshes)[targetMi].sphere);
-                commitMeshUndo(id, targetMi, std::move(before), "Transform UVs", std::nullopt, std::nullopt, std::nullopt, true, origMi, std::move(beforeMorph));
-            }
-            return {true, "Transformed UVs", id};
+            return publishUvMesh(id, origMi, outCorners, "Transform UVs", {true, "Transformed UVs", id},
+                                 subset, isSelFace);
         });
 
     bus.registerCommand(Operation::UvRenderTemplate,

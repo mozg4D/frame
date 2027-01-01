@@ -41,7 +41,7 @@ function historyRuntime(html,data,initialKeys=null){
   frameSessionHistory,frameTrimHistory:noop,fileOperationError:e=>{throw e;}};
  vm.createContext(c);
  if(initialKeys){
-  // Use the editor's real delete transaction and the shared object plan. Only
+  // Use the editor's real control transactions and shared object plan. Only
   // renderer and Morph notifications are inert in this CPU fixture.
   const kernel=loadKernel(html);
   Object.assign(c,{K:()=>kernel,initialKeys,asArray:items=>[...items],frameWasm:globalThis.frameWasm,
@@ -56,17 +56,47 @@ function historyRuntime(html,data,initialKeys=null){
     let edit={hash:'source-hash',selection:new Set(initialKeys)};
     const edits=new Map([[edit.hash,edit]]),states=new Map(),cellCache=new WeakMap();
     function refresh(){if(edit)edits.set(edit.hash,edit);}
-    function selection(hash){return edits.get(hash)?.selection;}
+    ${section(html,'  function selection(hash=edit?.hash)','  function editPlan(')}
     ${section(html,'  function splineMorphLocked(','  function tangentVertices(')}
     ${extractFunction(html,'editSplineTangents')}
+    let box=null,drawing=null,drawDrag=null,pendingMove=null,moveFrame=0,hoverPoint=null,pointerInside=false;
+    function drawDraft(){}
+    ${section(html,'  const handleScale=', '  const isEditable=n=>')}
+    ${section(html,'  function stopDraw() {','  function setSelection(hash, keys) {')}
+    const isEditable=n=>n?.type==='spline',editable=()=>nodes[0],isActive=n=>selected.has(n.id);
+    ${section(html,'  function applySplineInsert(', '  function prepareDragTopology(')}
+    ${section(html.slice(html.indexOf('function prepareTransformTopology(t,kind)')),'  function move(e) {','  function loopAt(')}
+    function bindControlInput(){
+     ${section(html.slice(html.indexOf('window.FrameSpline=(()=>{')),"  const canvas = $('frame-engine-canvas');","  if (!globalThis.frameHTMLPlayer)\n    canvas.addEventListener('contextmenu',")}
+     ${section(html.slice(html.indexOf('function cancelSplineInsert()')),"  FrameViewWindows.onWindow('blur',","  let lastPoseNotice=null;")}
+    }
     return { ${section(html,'    historyComponents(','    selectedControls,')}
-      request,command,setBorder,deleteComponents,selected:()=>asArray(edit?.selection||[]),
+      request,command,setBorder,deleteComponents,beginSplineInsert,bindControlInput,selected:()=>asArray(edit?.selection||[]),
       clear(removed){edit.selection.clear();if(removed){edits.clear();edit=null;}}
     };
    })();`,c);
  }
  vm.runInContext(extractFunction(html,'setMaterialRows')+'\n'+section(html,'function snapshot(){','function descendants(')+uiHistorySource(html)+';globalThis.testHistory={commit,undo:()=>replayUiFixture(true),redo:()=>replayUiFixture(false),data:()=>nodes[0].splineData,stacks:()=>{const s=frameSessionHistory(2);return [s.undoDepth,s.redoDepth];}};',c);
  return Object.assign(c.testHistory,{spline:c.window.FrameSpline,fixture:c});
+}
+function controlInput(h,hit){
+ const c=h.fixture,callbacks=new Map(),on=(name,fn)=>callbacks.set(name,fn),doc={defaultView:{}};
+ let capture=null;
+ c.canvas.dataset.elementMode='vertex';c.selected.add(c.nodes[0].id);
+ Object.assign(c.canvas,{ownerDocument:doc,style:{},addEventListener:on,focus(){},
+  setPointerCapture:id=>capture=id,hasPointerCapture:id=>capture===id,releasePointerCapture:()=>capture=null});
+ Object.assign(c,{FrameViewWindows:{onDocument:on,onWindow:on,frame:()=>1,cancelFrame(){}},frameShortcutKey:e=>e.key.toLowerCase(),
+  selectionArea:'viewport',frameViewportAt:x=>x<0?null:x<50?1:2,
+  $:id=>id==='btnSpline'?{classList:{add(){},remove(){}}}:c.canvas});
+ c.window.frameEngine={insertionSplineHit:()=>hit,hitSpline:()=>null,splinePlanePoint:(x,y,hash,start)=>start?[1,2,3]:[2,3,4],
+  setSplineDisplay:async()=>{},draw(){},requestLibrary(){},hoverSplineAt(){}};
+ h.spline.bindControlInput();
+ return {doc,captured:()=>capture!==null,send(type,more={}){
+   let handled=false;
+   callbacks.get(type)({type,pointerId:3,button:0,pointerType:'mouse',ctrlKey:true,clientX:20,clientY:15,
+    target:{closest:()=>null},currentTarget:c.canvas,preventDefault:()=>handled=true,stopImmediatePropagation(){},...more});
+   return handled;
+ }};
 }
 function splitFixture(K,curved=true){
  const data=K.createSplineData(),sequence=K.addSplineSequence(data),a=K.addSplineVertex(data,[0,0,0]),b=K.addSplineVertex(data,[10,0,0]);
@@ -224,6 +254,135 @@ async function splinePlanarContractChecks({html=null,scope='all',legacyZero=fals
     await h.redo();
     check('Redo clears free and segment handles together',()=>assert.deepEqual(h.spline.selected(),[]));
    }
+   for(const mode of ['first','endpoint','branch','existing','duplicate']){
+    const {data,edge}=splitFixture(K),{a,b}=data.segments[edge];
+    const other=K.addSplineVertex(data,[2,10,0]),before=structuredClone(data);
+    const keys=mode==='first'?[]:mode==='duplicate'?[b]:mode==='endpoint'?[a]:[other];
+    const h=historyRuntime(html,data,keys),c=h.fixture,source=c.nodes[0];
+    if(mode==='first')h.spline.clear(true);
+    const split=mode!=='existing'&&mode!=='duplicate',link=mode==='branch'||mode==='existing';
+    const hit={hash:source.nativeHash,...(split?{segment:edge,t:.25}:{vertex:a})};
+    const {doc,captured,send}=controlInput(h,hit);
+    const insert=()=>send('pointerdown')&&send('pointerup');
+    if(mode==='first'){
+     for(const [name,interrupt] of [
+      ['Escape',()=>send('keydown',{key:'Escape'})],
+      ['blur',()=>send('blur',{currentTarget:doc.defaultView})],
+      ['hidden',()=>{doc.hidden=true;send('visibilitychange',{currentTarget:doc});doc.hidden=false;}],
+      ['lost capture',()=>send('lostpointercapture')],
+      ['pointercancel',()=>send('pointercancel')],
+      ['drag out and back',()=>send('pointermove',{clientX:25})],
+      ['another viewport',()=>{const old=c.frameViewportAt;c.frameViewportAt=()=>2;send('pointerup');c.frameViewportAt=old;}],
+      ['changed target',()=>{const old=data.segments[edge];data.segments[edge]={...old};send('pointerup');data.segments[edge]=old;}],
+      ['other mouse button',()=>send('pointermove',{buttons:3})],
+      ['released modifier',()=>send('pointerup',{ctrlKey:false})],
+      ['changed source',()=>{source.splineData=structuredClone(data);send('pointerup');source.splineData=data;}],
+     ])check('Ctrl press and '+name+' cannot create an edit',()=>{
+      assert.equal(send('pointerdown'),true);assert.equal(captured(),true);
+      assert.deepEqual(data,before);assert.deepEqual(h.spline.selected(),[]);
+      interrupt();send('pointerup');
+      assert.equal(captured(),false);assert.deepEqual(data,before);assert.deepEqual(h.spline.selected(),[]);
+      assert.deepEqual([...h.stacks()],[0,0]);
+     });
+     assert.equal(send('pointerdown'),true);send('pointerup',{pointerId:7});
+     assert.equal(captured(),true);send('pointercancel');
+    }
+    const ctrl='Ctrl '+mode;
+    check(ctrl+' inserts or focuses exactly once',()=>{
+     if(!split&&mode==='existing')assert.equal(h.spline.beginSplineInsert({},source,{...hit,vertex:other}),false);
+     assert.deepEqual([...h.stacks()],[0,0]);
+     assert.equal(insert(),true);
+     assert.deepEqual([...h.stacks()],mode==='duplicate'?[0,0]:[1,0]);
+     assert.equal(data.sequences.length,1+Number(link));
+     const last=data.sequences.at(-1),id=split?data.segments[edge].b:a;
+     assert.deepEqual(h.spline.selected(),[id]);
+     if(split)vectorNear(data.vertices[id],K.cubicPoint(K.segmentPoints(before,edge),.25));
+     if(link){
+      const e=data.segments[last.segments[0]];
+      assert.deepEqual([last.first,e.a,e.b,e.sequence],split?[id,id,other,last.id]:[other,other,a,last.id]);
+     }
+     if(mode==='duplicate')assert.deepEqual(data,before);
+    });
+    if(mode==='duplicate')continue;
+    const after=normalize(data),selected=h.spline.selected();
+    await h.undo();
+    check(ctrl+' Undo restores controls and preserves Redo on a no-op',()=>{
+     assert.deepEqual(h.spline.selected(),keys);assert.deepEqual(normalize(h.data()),before);
+     h.commit(()=>{},true,{captureEmptySpline:true});
+     c.nodes[0].tags=[{kind:'morph',params:{mode:'Edit'}}];insert();c.nodes[0].tags=[];
+     assert.deepEqual([...h.stacks()],[0,1]);
+     assert.deepEqual(h.spline.selected(),keys);assert.deepEqual(normalize(h.data()),before);
+    });
+    await h.redo();
+    check(ctrl+' Redo restores exactly one authored edit and selection',()=>{
+     assert.deepEqual(h.spline.selected(),selected);assert.deepEqual(normalize(h.data()),after);
+     assert.deepEqual([...h.stacks()],[1,0]);
+    });
+   }
+   for(const [pointerType,travel] of [['mouse',4],['pen',4],['touch',6]])check('Meta '+pointerType+' uses one travel lookup and the release parameter',()=>{
+    const {data,edge}=splitFixture(K),curve=K.segmentPoints(data,edge),h=historyRuntime(html,data,[]);
+    const hit={hash:'source-hash',segment:edge,t:.25},event={ctrlKey:false,metaKey:true,pointerType};
+    const {send}=controlInput(h,hit),c=h.fixture,core=c.frameWasm;
+    let calls=0;
+    c.frameWasm=Object.create(core,{gestureDragThreshold:{value:(...args)=>{calls++;return core.gestureDragThreshold(...args);}}});
+    send('pointerdown',event);send('blur',{currentTarget:{}});
+    c.window.frameEngine.insertionSplineHit=()=>({...hit,t:.75});
+    for(let i=1;i<=travel;i++)send('pointermove',{...event,clientX:20+i});
+    assert.deepEqual([...h.stacks()],[0,0]);
+    send('pointerup',{...event,clientX:20+travel});
+    assert.equal(calls,1);assert.deepEqual([...h.stacks()],[1,0]);
+    vectorNear(data.vertices[h.spline.selected()[0]],K.cubicPoint(curve,.75));
+   });
+   {
+    const {data,edge}=splitFixture(K),before=structuredClone(data),a=data.segments[edge].a;
+    const h=historyRuntime(html,data,[a]),{send,captured,doc}=controlInput(h,null);
+    for(const [type,event] of [
+     ['pointercancel',{}],['lostpointercapture',{}],['blur',{currentTarget:doc.defaultView}],
+     ['visibilitychange',{currentTarget:doc}],['keydown',{key:'Escape'}]
+    ])check('Ctrl free extension rolls back on '+type,()=>{
+     assert.equal(send('pointerdown'),true);
+     assert.equal(Object.keys(h.data().segments).length,2);
+     send('pointermove',{clientX:40,buttons:1});
+     if(type==='visibilitychange')doc.hidden=true;
+     send(type,event);doc.hidden=false;
+     assert.equal(captured(),false);send('pointerup');
+     assert.deepEqual(normalize(h.data()),before);assert.deepEqual(h.spline.selected(),[a]);
+     assert.deepEqual([...h.stacks()],[0,0]);
+    });
+    check('Ctrl free extension still previews the new span and commits its handle on release',()=>{
+     assert.equal(send('pointerdown'),true);
+     assert.equal(Object.keys(h.data().segments).length,2);assert.deepEqual([...h.stacks()],[0,0]);
+     send('pointermove',{clientX:40,buttons:1});
+     assert.equal(send('pointerup'),true);assert.deepEqual([...h.stacks()],[1,0]);
+     assert.equal(Object.values(h.data().segments).at(-1).soft,true);
+    });
+    const point=h.spline.selected()[0],free=normalize(h.data()),b=before.segments[edge].b;
+    Object.assign(h.fixture.window.frameEngine,{snapping:true,insertionSplineHit:()=>({hash:'source-hash',vertex:b})});
+    check('Ctrl continuation previews a free point then waits for release at the snap target',()=>{
+     send('pointerdown');assert.deepEqual(normalize(h.data()),free);
+     send('pointerup');
+     const end=Object.values(h.data().segments).at(-1);
+     assert.deepEqual([end.a,end.b],[point,b]);assert.deepEqual([...h.stacks()],[2,0]);
+    });
+    await h.undo();
+    check('Undo restores the free point before the snap',()=>{
+     assert.deepEqual(normalize(h.data()),free);assert.deepEqual(h.spline.selected(),[point]);
+    });
+    await h.undo();
+    check('Undo restores the control before Ctrl free extension',()=>{
+     assert.deepEqual(normalize(h.data()),before);assert.deepEqual(h.spline.selected(),[a]);
+    });
+    check('Cancelling another Ctrl extension preserves both Redo entries',()=>{
+     Object.assign(h.fixture.window.frameEngine,{snapping:false,insertionSplineHit:()=>null});
+     send('pointerdown');send('pointercancel');
+     assert.deepEqual(normalize(h.data()),before);assert.deepEqual(h.spline.selected(),[a]);
+     assert.deepEqual([...h.stacks()],[0,2]);
+    });
+    await h.redo();
+    check('Immediate Redo restores the dragged point and its handles',()=>{
+     assert.deepEqual(normalize(h.data()),free);assert.deepEqual(h.spline.selected(),[point]);
+    });
+   }
    check('Split uses one WASM call, preserves tiny curves and handles motion frames',()=>{
     const {data:d,edge}=splitFixture(K,false);
     d.motionFrames=true; d.next=72;
@@ -287,9 +446,9 @@ async function splinePlanarContractChecks({html=null,scope='all',legacyZero=fals
     }
     assert.ok(Math.abs(vertexHit(50,0,false,false,true).t-.5)<1e-12);
    });
-   check('Production midpoint command and Ctrl insertion share the selected edge parameter',()=>{
-    assert.ok(hasCode(html,'K().splitSplineSegment(d,id,.5)'));
-    assert.ok(hasCode(html,'K().splitSplineSegment(n.splineData,h.segment,h.t)'));
+   check('Ctrl insertion binds the hit parameter and optional selected point to the shared control edit',()=>{
+    assert.ok(hasCode(html,'K().splitSplineSegment(data,h.segment,h.t,from)'));
+    assert.ok(hasCode(html,'K().connectSplineVertices(data,from,h.vertex)'));
     assert.ok(hasCode(html,'FrameWasmCore.pickSplineEdge(d.data,segment,samples,p,cache,x,y,best,bestDepth)'));
    });
    const at=performance.now();for(let i=0;i<10000;i++){const {data,edge}=splitFixture(K);K.splitSplineSegment(data,edge,i%2?0:.37);}const ms=performance.now()-at;timings.push({name:'10000 completed fixture creation and split operations',ms,budget:1500});check('Split completed-operation budget',()=>assert.ok(ms<1500));

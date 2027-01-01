@@ -7,7 +7,6 @@
 #include "scene/scene_store.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -24,60 +23,6 @@ anim::KeyMode toAnimMode(InterpMode m) {
     if (m == InterpMode::Step)   return anim::KeyMode::Step;
     if (m == InterpMode::Linear) return anim::KeyMode::Hard;
     return anim::KeyMode::Soft;
-}
-
-struct PsrEval {
-    Vec3d pos{}, rotDeg{}, scl{1.0, 1.0, 1.0};
-    u16 mask = 0;
-};
-
-struct PointAliasAttributes {
-    u32 vertex, edgeFlags, softWeight, u, v;
-    bool operator==(const PointAliasAttributes&) const = default;
-};
-struct PointAliasAttributesHash {
-    size_t operator()(const PointAliasAttributes& a) const noexcept {
-        u64 h = a.vertex;
-        for (u32 value : {a.edgeFlags, a.softWeight, a.u, a.v})
-            h ^= value + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-        return static_cast<size_t>(h);
-    }
-};
-
-void setPsrValue(PsrEval& pe, const SceneFrame& local, AnimChannelKind channel, f64 value) {
-    const u8 bit = static_cast<u8>(channel);
-    if (bit > 8u) return;
-    if (bit >= 3 && bit <= 5 && !(pe.mask & 0x38u))
-        pe.rotDeg = Mat4d::extractEulerXYZ(local.millimetres()) * (180.0 / kPiD);
-    pe.mask |= static_cast<u16>(1u << bit);
-    switch (channel) {
-    case AnimChannelKind::PosX: pe.pos.x = value; break;
-    case AnimChannelKind::PosY: pe.pos.y = value; break;
-    case AnimChannelKind::PosZ: pe.pos.z = value; break;
-    case AnimChannelKind::RotX: pe.rotDeg.x = value; break;
-    case AnimChannelKind::RotY: pe.rotDeg.y = value; break;
-    case AnimChannelKind::RotZ: pe.rotDeg.z = value; break;
-    case AnimChannelKind::SclX: pe.scl.x = std::max(value, 1e-9); break;
-    case AnimChannelKind::SclY: pe.scl.y = std::max(value, 1e-9); break;
-    case AnimChannelKind::SclZ: pe.scl.z = std::max(value, 1e-9); break;
-    default: break;
-    }
-}
-
-Mat4d applyPsrValues(const Mat4d& original, const PsrEval& pe) {
-    Mat4d out{};
-    const auto st = editor::anim_edit::applyPsrToLocalMm(original, pe.mask, pe.pos, pe.rotDeg, pe.scl, out);
-    if (st != editor::anim_edit::Status::Ok) {
-        Mat4d bad{};
-        for (f64& v : bad.m) v = std::numeric_limits<f64>::quiet_NaN();
-        return bad;
-    }
-    return out;
-}
-
-SceneFrame psrFrame(const SceneFrame& local, const PsrEval& pe) {
-    const auto keyed = SceneFrame::fromMm(applyPsrValues(local.millimetres(), pe));
-    return local.withComponents(keyed, pe.mask, (pe.mask & 0x1f8u) != 0);
 }
 
 using RestoreAuthoring = std::function<void(SceneStore&)>;
@@ -319,20 +264,15 @@ void AnimationTrack::recomputeAutoTangents() {
     }
 }
 
-f64 AnimationTrack::evaluate(f64 frame) const {
-    if (keys.empty() || std::isnan(frame)) return 0.0;
-    if (keys.size() == 1 || frame <= keys.front().frame) return keys.front().value;
-    if (frame >= keys.back().frame) return keys.back().value;
-
-    auto it = std::upper_bound(keys.begin(), keys.end(), frame,
-                               [](f64 f, const Keyframe& k) { return f < k.frame; });
-    if (it == keys.begin()) return keys.front().value;
-    const Keyframe& k1 = *it;
-    const Keyframe& k0 = *(it - 1);
-
+f64 AnimationTrack::evaluate(f64 frame, anim::SegmentTime* time) const {
+    const auto [first, last] = anim::sampleInterval(std::span(keys), frame);
+    if (first == keys.size()) return 0.0;
+    const auto& k0 = keys[first];
+    if (first == last) return k0.value;
+    const auto& k1 = keys[last];
     return anim::evalCubicSegment(
         k0.frame, k0.value, toAnimMode(k0.interp), k0.outTangent.x, k0.outTangent.y,
-        k1.frame, k1.value, toAnimMode(k1.interp), k1.inTangent.x,  k1.inTangent.y, frame);
+        k1.frame, k1.value, toAnimMode(k1.interp), k1.inTangent.x,  k1.inTangent.y, frame, time);
 }
 
 // The native track stores the evaluated automatic handles alongside each key.
@@ -400,21 +340,11 @@ bool AnimationTrack::hasKeyNear(f64 frame, f64 tol) const {
 }
 
 bool PointDeformTrack::evaluate(f64 frame, std::vector<Vec3f>& outPos) const {
-    if (keys.empty() || std::isnan(frame)) return false;
-    if (keys.size() == 1 || frame <= keys.front().frame) {
-        outPos = keys.front().positions;
-        return !outPos.empty();
-    }
-    if (frame >= keys.back().frame) {
-        outPos = keys.back().positions;
-        return !outPos.empty();
-    }
-    auto it = std::upper_bound(keys.begin(), keys.end(), frame,
-                               [](f64 f, const PointDeformKey& k) { return f < k.frame; });
-    if (it == keys.begin()) { outPos = keys.front().positions; return !outPos.empty(); }
-    const auto& k1 = *it;
-    const auto& k0 = *(it - 1);
-    if (k0.interp == InterpMode::Step || k0.positions.size() != k1.positions.size()) {
+    const auto [first, last] = anim::sampleInterval(std::span(keys), frame);
+    if (first == keys.size()) return false;
+    const auto& k0 = keys[first];
+    const auto& k1 = keys[last];
+    if (first == last || k0.interp == InterpMode::Step || k0.positions.size() != k1.positions.size()) {
         outPos = k0.positions;
         return !outPos.empty();
     }
@@ -992,16 +922,18 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
         ~ScopedAnimEval() { s.setEvaluatingAnimation(false); }
     } evalGuard(scene);
     if (!skipGuids) scene.clearManualAnimOverrides();
-    std::unordered_map<u32, PsrEval> psrByEntityRaw;
+    using editor::anim_edit::PsrSample;
+    std::unordered_map<u32, PsrSample> psrByEntityRaw;
     // Imported clips have one tag track per pose. Index aliases once per
     // owner in this evaluation, preserving the first matching name or ID.
     std::unordered_map<const MorphTag*, MorphTag::PoseIndex> poseIndices;
+    anim::SegmentTime time;
     bool anyMutated = false;
 
     for (const auto& tr : tracks_) {
         if (tr.keys.empty()) continue;
         if (skipGuids && skipGuids->contains(tr.targetGuid)) continue;
-        const f64 val = tr.evaluate(frame);
+        const f64 val = tr.evaluate(frame, &time);
 
         if ((tr.channel >= AnimChannelKind::MatHue && tr.channel <= AnimChannelKind::MatOpac) ||
             (tr.channel == AnimChannelKind::CustomProperty && tr.propertyPath.starts_with("mat."))) {
@@ -1197,24 +1129,82 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
         }
 
         const u8 bit = static_cast<u8>(tr.channel);
-        if (bit <= 8u) {
-            if (!std::isfinite(val)) continue;
-            auto& pe = psrByEntityRaw[eid.raw];
-            setPsrValue(pe, scene.localFrames()[scene.toDense(eid)], tr.channel, val);
-        }
+        if (bit <= 8u && std::isfinite(val))
+            psrByEntityRaw[eid.raw].set(bit, val, PsrSample::ScalePolicy::PositivePlayback);
     }
 
     for (const auto& [raw, pe] : psrByEntityRaw) {
         const EntityId eid{raw};
         if (!scene.isAlive(eid)) continue;
         const auto& local = scene.localFrames()[scene.toDense(eid)];
-        const SceneFrame nextLocal = psrFrame(local, pe);
+        Mat4d keyed;
+        if (editor::anim_edit::applyPsrToLocalMm(local.millimetres(), pe, keyed) != editor::anim_edit::Status::Ok)
+            continue;
+        const SceneFrame nextLocal = local.withComponents(SceneFrame::fromMm(keyed), pe.mask, (pe.mask & 0x1f8u) != 0);
         if (!nextLocal.finite()) continue;
         scene.setLocalTransform(eid, nextLocal);
         anyMutated = true;
     }
 
     return anyMutated;
+}
+
+AnimationSystem::PointDeformBinding* AnimationSystem::bindPointDeformAliases(
+    Guid128 target, u32 meshIndex, size_t keyCount, const CanonicalMesh& mesh) {
+    auto it = pointBindings_.find(target);
+    const bool first = it == pointBindings_.end();
+    if (!first) {
+        auto& b = it->second;
+        b.visited = true;
+        // Mesh replacement can reuse the slot and the index order. Copies
+        // and Undo retain the mesh lineage, independent replacements do not.
+        if (b.keyCount != keyCount || mesh.provenanceId != b.geometryProvenanceId ||
+            (meshIndex != b.meshIndex && !mesh.provenanceId)) return nullptr;
+        if (b.aliasToKey.size() == mesh.positions.size() && b.publishedIndices == mesh.indices) {
+            b.meshIndex = meshIndex;
+            return &b;
+        }
+        if (b.restAliasToKey.size() == mesh.positions.size() && b.restIndices == mesh.indices) {
+            b.meshIndex = meshIndex;
+            b.aliasToKey = b.restAliasToKey;
+            b.publishedIndices = b.restIndices;
+            return &b;
+        }
+    }
+
+    if (!keyCount || mesh.positions.size() > kInvalidU32 || mesh.indices.size() % 3 != 0 ||
+        std::any_of(mesh.indices.begin(), mesh.indices.end(), [&](u32 v) { return v >= mesh.positions.size(); }))
+        return nullptr;
+    // A changed corner table is acceptable only with exact row provenance.
+    // Equal coordinates cannot identify independent or isolated points.
+    if (!first || keyCount != mesh.positions.size()) {
+        const auto& rows = mesh.sourceRows;
+        if (rows.count != keyCount || !mesh.hasSourceRows()) return nullptr;
+        if (!first) {
+            const auto& b = it->second;
+            if (b.restIndices.size() != mesh.indices.size()) return nullptr;
+            for (size_t c = 0; c < mesh.indices.size(); ++c)
+                if (rows.source(mesh.indices[c]) != b.restAliasToKey[b.restIndices[c]]) return nullptr;
+        }
+    }
+
+    auto& b = first ? pointBindings_[target] : it->second;
+    b.meshIndex = meshIndex;
+    b.keyCount = keyCount;
+    b.geometryProvenanceId = mesh.provenanceId;
+    b.aliasToKey.resize(keyCount);
+    std::iota(b.aliasToKey.begin(), b.aliasToKey.end(), 0u);
+    if (keyCount != mesh.positions.size()) {
+        const auto& extra = mesh.sourceRows.extra;
+        b.aliasToKey.insert(b.aliasToKey.end(), extra.begin(), extra.end());
+    }
+    b.publishedIndices = mesh.indices;
+    if (first) {
+        b.restAliasToKey = b.aliasToKey;
+        b.restIndices = b.publishedIndices;
+    }
+    b.visited = true;
+    return &b;
 }
 
 bool AnimationSystem::evaluatePointDeforms(SceneStore& scene,
@@ -1229,8 +1219,6 @@ bool AnimationSystem::evaluatePointDeforms(SceneStore& scene,
     for (const auto& pt : pointTracks_) {
         const EntityId eid = scene.findByGuid(pt.targetGuid);
         if (!eid.isValid() || !scene.isAlive(eid)) continue;
-        auto bindingIt = pointBindings_.find(pt.targetGuid);
-        if (!pt.isSpline && bindingIt != pointBindings_.end()) bindingIt->second.visited = true;
         if (!pt.evaluate(frame, evalPos)) continue;
         if (pt.isSpline) {
             if (SplineNodeData* sd = scene.splineDataMut(eid); sd && sd->cage.vertices.size() == evalPos.size()) {
@@ -1244,160 +1232,29 @@ bool AnimationSystem::evaluatePointDeforms(SceneStore& scene,
             const u32 slot = scene.toDense(eid);
             u32 mIdx = scene.meshIndices()[slot];
             if (mIdx >= meshes.size()) continue;
-            {
-                const CanonicalMesh& probe = meshes[mIdx];
-                if (probe.indices.size() % 3 != 0 ||
-                    std::any_of(probe.indices.begin(), probe.indices.end(), [&](u32 i) { return i >= probe.positions.size(); })) continue;
-                if (bindingIt == pointBindings_.end()) {
-                    // The public key API addresses the vertex order at first
-                    // application. Never guess lost provenance by proximity welding.
-                    if (probe.positions.size() != evalPos.size()) continue;
-                    PointDeformBinding binding;
-                    binding.meshIndex = mIdx;
-                    binding.keyCount = evalPos.size();
-                    binding.aliasToKey.resize(evalPos.size());
-                    std::iota(binding.aliasToKey.begin(), binding.aliasToKey.end(), 0u);
-                    binding.publishedIndices = probe.indices;
-                    binding.geometryProvenanceId = probe.provenanceId;
-                    binding.restAliasToKey = binding.aliasToKey;
-                    binding.restIndices = binding.publishedIndices;
-                    binding.visited = true;
-                    bindingIt = pointBindings_.emplace(pt.targetGuid, std::move(binding)).first;
-                }
-            }
-            auto& binding = bindingIt->second;
-            // A topology edit must supply its own point remapping; equal vertex
-            // counts alone cannot certify identity. Allow lineage-verified rebinding
-            // when Undo restores an earlier COW ancestor slot sharing the same provenanceId.
-            if (binding.keyCount != evalPos.size()) continue;
-            if (binding.meshIndex != mIdx) {
-                const CanonicalMesh& probe = meshes[mIdx];
-                const bool sameLineage = (binding.geometryProvenanceId != 0u &&
-                                          probe.provenanceId == binding.geometryProvenanceId);
-                if (!sameLineage) continue;
-                if (binding.aliasToKey.size() == probe.positions.size() &&
-                    binding.publishedIndices == probe.indices) {
-                    binding.meshIndex = mIdx;
-                } else if (binding.restAliasToKey.size() == probe.positions.size() &&
-                           binding.restIndices == probe.indices) {
-                    binding.meshIndex = mIdx;
-                    binding.aliasToKey = binding.restAliasToKey;
-                    binding.publishedIndices = binding.restIndices;
-                } else {
-                    continue;
-                }
-            } else if (binding.aliasToKey.size() != meshes[mIdx].positions.size() ||
-                       binding.publishedIndices != meshes[mIdx].indices) {
-                continue;
-            }
-
-            // COW-allocate a private slot if shared by another entity or leased by Undo/Redo history.
-            u32 slotUsers = 0u;
-            for (u32 si = 0u; si < scene.count(); ++si) {
-                if (scene.meshIndices()[si] == mIdx) ++slotUsers;
-            }
-            if (slotUsers > 1u || scene.isMeshSlotReferencedInHistory(mIdx, scene.guids()[slot])) {
-                const u32 newIdx = static_cast<u32>(meshes.size());
+            auto* binding = bindPointDeformAliases(pt.targetGuid, mIdx, evalPos.size(), meshes[mIdx]);
+            if (!binding) continue;
+            if (scene.isMeshSlotShared(eid, mIdx)) {
                 meshes.push_back(meshes[mIdx]);
-                mIdx = newIdx;
-                binding.meshIndex = newIdx;
+                mIdx = static_cast<u32>(meshes.size() - 1);
+                binding->meshIndex = mIdx;
             }
-            CanonicalMesh& cm = meshes[mIdx];
+            auto& cm = meshes[mIdx];
+            if (!cm.sourceRows.count && cm.positions.size() == evalPos.size()) cm.captureSourceRows();
+            for (size_t v = 0; v < cm.positions.size(); ++v)
+                cm.positions[v] = evalPos[binding->aliasToKey[v]];
 
-            const bool hasUv = cm.uvs.size() == cm.positions.size();
-            const bool hasFlags = cm.vertexEdgeFlags.size() == cm.positions.size();
-            const bool hasWeights = cm.vertexSoftWeights.size() == cm.positions.size();
-            std::vector<u32> logicalCorners(cm.indices.size());
-            std::vector<Vec2f> cornerUvs(hasUv ? cm.indices.size() : 0);
-            for (size_t i = 0; i < cm.indices.size(); ++i) {
-                logicalCorners[i] = binding.aliasToKey[cm.indices[i]];
-                if (hasUv) cornerUvs[i] = cm.uvs[cm.indices[i]];
+            // Keep isolated points, exact face UVs, soft weights and edge
+            // hints in the same rows as Morph and ordinary polygon edits.
+            std::vector<u32> parents;
+            cm.computeCreaseNormalsPreservingRows({}, &parents);
+            if (!parents.empty()) {
+                auto& keys = binding->aliasToKey;
+                keys.reserve(cm.positions.size());
+                for (u32 v : parents) keys.push_back(keys[v]);
+                binding->publishedIndices = cm.indices;
             }
-            CanonicalMesh posed;
-            posed.creaseAngleDeg = cm.creaseAngleDeg;
-            posed.positions = evalPos;
-            posed.indices = logicalCorners;
-            posed.computeCreaseNormals(cornerUvs);
-            std::vector<u32> aliasToKey(posed.positions.size(), kInvalidU32);
-            if (hasFlags) posed.vertexEdgeFlags.resize(posed.positions.size());
-            if (hasWeights) posed.vertexSoftWeights.resize(posed.positions.size());
-            if (hasUv) posed.uvs.resize(posed.positions.size());
-
-            // Preserve exact corner metadata even if a smooth pose rejoins
-            // aliases with different UVs, edge hints or soft-selection weights.
-            const size_t baseCount = posed.positions.size();
-            std::vector<bool> assigned(baseCount, false);
-            std::unordered_map<PointAliasAttributes, u32, PointAliasAttributesHash> attributes;
-            const bool hasAttributes = hasUv || hasFlags || hasWeights;
-            if (hasAttributes) attributes.reserve(baseCount);
-            for (size_t i = 0; i < posed.indices.size(); ++i) {
-                const u32 oldAlias = cm.indices[i], base = posed.indices[i];
-                u32 alias = base;
-                const PointAliasAttributes key{base,
-                    hasFlags ? cm.vertexEdgeFlags[oldAlias] : 0u,
-                    hasWeights ? std::bit_cast<u32>(cm.vertexSoftWeights[oldAlias]) : 0u,
-                    hasUv ? std::bit_cast<u32>(cornerUvs[i].x) : 0u,
-                    hasUv ? std::bit_cast<u32>(cornerUvs[i].y) : 0u};
-                if (hasAttributes) {
-                    const auto found = attributes.find(key);
-                    if (found != attributes.end()) alias = found->second;
-                    else {
-                        if (assigned[base]) {
-                            alias = static_cast<u32>(posed.positions.size());
-                            posed.positions.push_back(posed.positions[base]);
-                            posed.normals.push_back(posed.normals[base]);
-                            if (hasUv) posed.uvs.emplace_back();
-                            if (hasFlags) posed.vertexEdgeFlags.push_back(0u);
-                            if (hasWeights) posed.vertexSoftWeights.push_back(0.0f);
-                            aliasToKey.push_back(kInvalidU32);
-                        }
-                        assigned[base] = true;
-                        attributes.emplace(key, alias);
-                    }
-                }
-                aliasToKey[alias] = logicalCorners[i];
-                posed.indices[i] = alias;
-                if (hasUv) posed.uvs[alias] = cornerUvs[i];
-                if (hasFlags) posed.vertexEdgeFlags[alias] = cm.vertexEdgeFlags[oldAlias];
-                if (hasWeights) posed.vertexSoftWeights[alias] = cm.vertexSoftWeights[oldAlias];
-            }
-
-            // Crease rebuilding visits faces only; retain authored isolated
-            // points as well, including the point-only (no faces) case.
-            std::vector<bool> represented(evalPos.size(), false);
-            for (u32 key : aliasToKey) if (key != kInvalidU32) represented[key] = true;
-            for (size_t oldAlias = 0; oldAlias < binding.aliasToKey.size(); ++oldAlias) {
-                const u32 key = binding.aliasToKey[oldAlias];
-                if (represented[key]) continue;
-                u32 alias;
-                if (posed.indices.empty()) {
-                    alias = key;
-                    aliasToKey[alias] = key;
-                } else {
-                    alias = static_cast<u32>(posed.positions.size());
-                    posed.positions.push_back(evalPos[key]);
-                    posed.normals.push_back({0.0f, 1.0f, 0.0f});
-                    aliasToKey.push_back(key);
-                    if (hasUv) posed.uvs.emplace_back();
-                    if (hasFlags) posed.vertexEdgeFlags.push_back(0u);
-                    if (hasWeights) posed.vertexSoftWeights.push_back(0.0f);
-                }
-                if (hasUv) posed.uvs[alias] = cm.uvs[oldAlias];
-                if (hasFlags) posed.vertexEdgeFlags[alias] = cm.vertexEdgeFlags[oldAlias];
-                if (hasWeights) posed.vertexSoftWeights[alias] = cm.vertexSoftWeights[oldAlias];
-                represented[key] = true;
-            }
-            posed.recomputeBounds();
-            binding.aliasToKey = std::move(aliasToKey);
-            binding.publishedIndices = posed.indices;
-            cm.positions = std::move(posed.positions);
-            cm.normals = std::move(posed.normals);
-            cm.indices = std::move(posed.indices);
-            if (hasUv) cm.uvs = std::move(posed.uvs);
-            if (hasFlags) cm.vertexEdgeFlags = std::move(posed.vertexEdgeFlags);
-            if (hasWeights) cm.vertexSoftWeights = std::move(posed.vertexSoftWeights);
-            cm.bounds = posed.bounds;
-            cm.sphere = posed.sphere;
+            cm.recomputeBounds();
             scene.setMeshIndex(eid, mIdx, cm.sphere);
             if (outRebuiltMeshes) outRebuiltMeshes->push_back(mIdx);
             anyChanged = true;

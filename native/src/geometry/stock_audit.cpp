@@ -528,7 +528,7 @@ static StockSheetReport auditStockSheet(const StockSheetInput& input, f64 cutter
     rep.edgeAllowanceMm   = edgeAllowanceMm;
 
     std::vector<std::vector<Vec3d>> sheetLoops3D;
-    if (!sampleCageWorld3D(input.sheetCage, input.worldMatrix, input.coordScale, sheetLoops3D)) {
+    if (!input.sheetCage || !sampleCageWorld3D(*input.sheetCage, input.worldMatrix, input.coordScale, sheetLoops3D)) {
         rep.error = "Stock sheet spline contains no closed boundary loops";
         return rep;
     }
@@ -553,13 +553,13 @@ static StockSheetReport auditStockSheet(const StockSheetInput& input, f64 cutter
         auto& cout = rep.contours[i];
         cout.id = cin.id;
         cout.name = cin.name;
-        cout.consumerCount = cin.consumerCount;
+        cout.consumerCount = static_cast<u32>(cin.consumerIds.size());
         cout.consumerIds = cin.consumerIds;
-        cout.consumed = (cin.consumerCount > 0u);
+        cout.consumed = !cin.consumerIds.empty();
         cout.minGapToPeerMm = -1.0;
 
         std::vector<std::vector<Vec3d>> cLoops3D;
-        if (!sampleCageWorld3D(cin.cage, cin.worldMatrix, cin.coordScale, cLoops3D)) continue;
+        if (!cin.cage || !sampleCageWorld3D(*cin.cage, cin.worldMatrix, cin.coordScale, cLoops3D)) continue;
 
         shapes[i] = buildShape2D(cLoops3D, plane);
         cout.areaMm2     = shapes[i].areaMm2;

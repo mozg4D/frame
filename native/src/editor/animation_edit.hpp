@@ -5,6 +5,7 @@
 #include "editor/parent_edit.hpp"
 #include "scene/animation_eval.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -107,13 +108,25 @@ struct CurvesViewRequest {
 // Exact safe nonnegative integer frame check ([0, 2^53 - 1]).
 bool isExactFrame(f64 frame) noexcept;
 
+// The channel ordinal is the same in AnimationTrack, the timed graph and
+// the browser's borrowed axis windows. Accumulate before a single polar solve.
+struct PsrSample {
+    enum class ScalePolicy { Validate, PositivePlayback };
+    std::array<f64, 9> value{};
+    u16 mask = 0;
+
+    bool set(u32 axis, f64 v, ScalePolicy policy = ScalePolicy::Validate) noexcept {
+        if (axis >= value.size()) return false;
+        value[axis] = axis >= 6 && policy == ScalePolicy::PositivePlayback ? std::max(v, 1e-9) : v;
+        mask |= static_cast<u16>(1u << axis);
+        return true;
+    }
+};
+
 // Shear-preserving PSR affine composition in millimetres (M = R_polar * U_stretch).
 // Uses balanced Mat4d::tryInverseAffine, enforces scale >= 1e-9 and finite outputs.
 Status applyPsrToLocalMm(const Mat4d& localMm,
-                         u16 psrMask,
-                         Vec3d posMm,
-                         Vec3d rotDeg,
-                         Vec3d scl,
+                         const PsrSample& sample,
                          Mat4d& outMm,
                          std::string* outError = nullptr) noexcept;
 

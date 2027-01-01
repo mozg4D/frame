@@ -637,7 +637,54 @@ export async function animationVertexCaptureChecks(page) {
   return {pass:true,checks,timings};
 }
 
+// Same point keys, split corners and seek order as native testPlaUvRows.
+export async function animationPlaUvAliasesChecks(page) {
+  const checks=[];
+  for(const storage of ['auto','texture']){
+    const results=await page.evaluate(async storage=>{
+      const call=(name,args={})=>frameAI.call(name,args);
+      await call('scene.new');
+      const vertices=[0,0,0, 10,0,0, 10,10,0, 0,10,0, -10,10,0, -10,0,0, 0,0,0];
+      const indices=[0,1,2,0,2,3,0,3,4,0,4,5];
+      const {hash:id}=await call('mesh.create',{vertices,indices,storage});
+      for(const [v,end] of [[0,[0,0,4]],[6,[0,2,0]]])
+        for(const [frame,value] of [[0,[0,0,0]],[10,end]])
+          await call('animation.key',{id,path:'pla:'+v,frame,value,interpolation:'hard'});
+      const result=[];
+      const triangles=indices.flatMap((v,c)=>[v ? v*.125 : c ? .5 : 0,0]);
+      const seek=async(frame,shifted)=>{
+        await call('animation.seek',{frame});
+        const m=await call('mesh.inspect',{id,vertices:[0,1,2,3,4,5,6],faces:[0,1,2,3]});
+        const uv=(await call('uv.inspect',{id,includeTriangles:true})).triangles.flatMap(t=>t.uv.flat());
+        const expected=vertices.slice();
+        if(frame===10){expected[2]=4;expected[19]=2;}
+        const points=m.vertices.flatMap(v=>v.position);
+        result.push(m.vertexCount===7 && m.faces.flatMap(f=>f.vertices).join()===indices.join() &&
+          points.length===expected.length && points.every((v,i)=>Math.abs(v-expected[i])<.0001) &&
+          uv.length===triangles.length && uv.every((v,i)=>v===(shifted&&i>=12&&i<18&&i%2 ? .25 : triangles[i])));
+      };
+      await call('animation.seek',{frame:0});
+      await call('uv.set',{id,triangles});
+      await seek(10,false);
+      await call('uv.transform',{id,faces:[2],translate:[0,.25]});
+      await seek(0,true);
+      await call('edit.history',{action:'undo'});await seek(10,false);
+      await call('edit.history',{action:'redo'});await seek(0,true);
+      const {base64}=await call('scene.export',{includeData:true});
+      await call('scene.new');
+      await call('scene.open',{name:'pla-uv-seams.hash',base64});
+      await seek(10,true);
+      return result;
+    },storage);
+    assert.deepEqual(results,[true,true,true,true,true],storage+' PLA after UV seam, alias, Undo, Redo and HASH');
+    checks.push({name:storage+' PLA retains original IDs and exact per-face UVs',pass:true});
+  }
+  await page.evaluate(()=>frameAI.call('scene.new'));
+  return {pass:true,checks};
+}
+
 export const animationMorphBrowserStages = [
+  {id:'animationPlaUvAliases',run:animationPlaUvAliasesChecks,isolated:true},
   {id:'animationVertexCapture',run:animationVertexCaptureChecks,isolated:true},
   {id:"timelineTransport", run:timelineTransportChecks},
   {id: "physicsCancellation", run: physicsCancellationChecks},

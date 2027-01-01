@@ -119,6 +119,8 @@ struct MorphTag {
     // Evaluates weighted poses onto target mesh/cage in-place (ready for GPU upload + 0.099ms DXR BLAS Refit!)
     bool evaluatePolygonPositions(std::vector<Vec3f>& positions) const;
     bool evaluatePolygon(CanonicalMesh& mesh, std::vector<u32>* splitSources = nullptr) const;
+    // Extend the physical rows of a polygon without changing its authored IDs or keys.
+    bool appendPolygonRows(const CanonicalMesh& mesh, std::span<const u32> splitSources);
     // Update the owned mesh and keep its rest shape and poses aligned.
     bool applyPolygon(CanonicalMesh& mesh, std::vector<u32>* appended = nullptr);
     bool evaluateSpline(SplineCageData& cage) const;

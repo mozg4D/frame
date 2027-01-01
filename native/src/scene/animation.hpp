@@ -96,7 +96,7 @@ struct AnimationTrack {
     void recomputeAutoTangents();
     bool curveHandles(size_t index, const anim::CurveChange& change, anim::CurveHandles& out) const;
     bool setCurveHandles(size_t index, const anim::CurveHandles& handles);
-    f64  evaluate(f64 frame) const;
+    f64  evaluate(f64 frame, anim::SegmentTime* time = nullptr) const;
     void extendValueBounds(f64& lo, f64& hi) const;
     anim::SegmentHull dependencyHull(size_t index) const;
     bool hasKeyNear(f64 frame, f64 tol = 0.25) const;
@@ -203,8 +203,8 @@ public:
     f64              findNextKeyFrame(f64 fromFrame, std::span<const Guid128> filterTargets) const;
     f64              findPrevKeyFrame(f64 fromFrame, std::span<const Guid128> filterTargets) const;
 
-    // Runtime provenance only: crease/UV aliases can split, merge and reorder
-    // without changing authored point IDs. No duplicate positions are retained.
+    // Runtime provenance only. A crease or UV split keeps its authored key.
+    // No duplicate positions are retained.
     struct PointDeformBinding {
         u32 meshIndex = kInvalidU32;
         size_t keyCount = 0;
@@ -221,23 +221,8 @@ public:
         return (it != pointBindings_.end()) ? &it->second : nullptr;
     }
 
-    void bindPointDeformAliases(Guid128 target,
-                                u32 meshIndex,
-                                size_t keyCount,
-                                std::vector<u32> aliasToKey,
-                                std::vector<u32> publishedIndices,
-                                u64 provenanceId = 0) {
-        PointDeformBinding binding{};
-        binding.meshIndex            = meshIndex;
-        binding.keyCount             = keyCount;
-        binding.aliasToKey           = std::move(aliasToKey);
-        binding.publishedIndices     = std::move(publishedIndices);
-        binding.geometryProvenanceId = provenanceId;
-        binding.restAliasToKey       = binding.aliasToKey;
-        binding.restIndices          = binding.publishedIndices;
-        binding.visited              = true;
-        pointBindings_[target]       = std::move(binding);
-    }
+    PointDeformBinding* bindPointDeformAliases(Guid128 target, u32 meshIndex,
+                                                 size_t keyCount, const CanonicalMesh& mesh);
 
     using PointBindingMap = std::unordered_map<Guid128, PointDeformBinding, Guid128Hash>;
     const PointBindingMap& pointBindings() const { return pointBindings_; }

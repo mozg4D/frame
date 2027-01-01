@@ -185,9 +185,7 @@ Vec3d cubicUnitTangent(const Vec3d cp[4], f64 t) {
     return {0.0, 0.0, 0.0};
 }
 
-ChordFit balanceChordTurns(const Vec3d cp[4], const std::vector<f64>& seed, f64 limit) {
-    const size_t n = seed.size() - 1;
-    // All callers have at least two chords. Keep each solver row together.
+struct FitScratch {
     struct Row {
         Vec3d tangent;
         f64 lo, diag, hi, scale, D, L, B, rhs, ones;
@@ -196,9 +194,27 @@ ChordFit balanceChordTurns(const Vec3d cp[4], const std::vector<f64>& seed, f64 
         Vec3d dir;
         f64 phi, len;
     };
-    const size_t m = n + 1;
-    std::vector<Row> rows(m);
-    std::vector<Chord> current(m), proposed(m);
+    std::vector<Row> rows;
+    std::vector<Chord> current, proposed;
+    std::vector<TurnTableEntry> table;
+    std::vector<f64> ts, trial;
+};
+
+ChordFit balanceChordTurns(const Vec3d cp[4], std::vector<f64> ts, f64 limit, FitScratch& scratch) {
+    const size_t m = ts.size(), n = m - 1;
+    auto& rows = scratch.rows;
+    auto& current = scratch.current;
+    auto& proposed = scratch.proposed;
+    auto& trialTs = scratch.trial;
+    rows.resize(m);
+    current.resize(m);
+    proposed.resize(m);
+    trialTs.resize(m);
+    // The solver reads one zero row past each end, even if
+    // today's final row was an interior one on the previous curve.
+    rows.front() = rows.back() = {};
+    current.back().phi = proposed.back().phi = 0.;
+    using Chord = FitScratch::Chord;
     const Vec3d start = cubicUnitTangent(cp, 0.0);
     const Vec3d end = cubicUnitTangent(cp, 1.0);
     const f64 startLen = hypot3(start);
@@ -260,7 +276,6 @@ ChordFit balanceChordTurns(const Vec3d cp[4], const std::vector<f64>& seed, f64 
         return fit;
     };
 
-    std::vector<f64> ts = seed, trialTs(m);
     ChordFit fit = measure(ts, current);
     f64 damping = fit.error > 0.05 * limit ? 0.02 : 1e-5;
 
@@ -658,7 +673,7 @@ void stationaryParameters(const Vec3d cp[4], std::vector<f64>& outRoots) {
     }
 }
 
-static void fitCubicBreaks(const Vec3d rel[4], f64 angle, std::vector<AdaptiveBreak>& outBreaks) {
+static void fitCubicBreaks(const Vec3d rel[4], f64 angle, std::vector<AdaptiveBreak>& outBreaks, FitScratch& scratch) {
     std::vector<f64> stationary;
     stationaryParameters(rel, stationary);
     std::vector<AdaptiveBreak> nearBreaks;
@@ -670,7 +685,9 @@ static void fitCubicBreaks(const Vec3d rel[4], f64 angle, std::vector<AdaptiveBr
 
     const TurnRate rate(rel);
 
-    std::vector<TurnTableEntry> table{{0., 0., rate(0.)}};
+    auto& table = scratch.table;
+    table.clear();
+    table.push_back({0., 0., rate(0.)});
     const auto append = [&](f64 end) {
         const auto start = table.back();
         if (end > start.t) turnIntegralRate(rate, start.t, end, start.slope, rate(end), 1e-9, &table);
@@ -686,7 +703,8 @@ static void fitCubicBreaks(const Vec3d rel[4], f64 angle, std::vector<AdaptiveBr
 
     const f64 limit = angle * kPiD / 180.0;
     const i64 countInit = std::max<i64>(1, static_cast<i64>(std::ceil(total / limit - 1e-10)));
-    std::vector<f64> ts;
+    auto& ts = scratch.ts;
+    ts.clear();
     ts.reserve(static_cast<size_t>(countInit) + stationary.size() + 2);
     ts.push_back(0.0);
     for (i64 k = 1; k < countInit; ++k) {
@@ -704,7 +722,7 @@ static void fitCubicBreaks(const Vec3d rel[4], f64 angle, std::vector<AdaptiveBr
     std::sort(ts.begin(), ts.end());
 
     if (stationary.empty() && countInit > 1) {
-        ChordFit fit = balanceChordTurns(rel, ts, limit);
+        ChordFit fit = balanceChordTurns(rel, std::move(ts), limit, scratch);
         i64 count = countInit;
         auto improve = [&](ChordFit&& trial) {
             const bool over = fit.excess > 1e-6;
@@ -724,7 +742,7 @@ static void fitCubicBreaks(const Vec3d rel[4], f64 angle, std::vector<AdaptiveBr
                 seed.push_back(splineTurnParameter(rate, table, total, static_cast<f64>(j) * total / static_cast<f64>(count)));
             }
             seed.push_back(1.0);
-            improve(balanceChordTurns(rel, seed, limit));
+            improve(balanceChordTurns(rel, seed, limit, scratch));
             if (fit.error > 0.001 && pass < 3) {
                 for (f64 bias : {-0.45, 0.45}) {
                     seed.clear();
@@ -733,7 +751,7 @@ static void fitCubicBreaks(const Vec3d rel[4], f64 angle, std::vector<AdaptiveBr
                         seed.push_back(splineTurnParameter(rate, table, total, (static_cast<f64>(j) + bias) * total / static_cast<f64>(count)));
                     }
                     seed.push_back(1.0);
-                    improve(balanceChordTurns(rel, seed, limit));
+                    improve(balanceChordTurns(rel, seed, limit, scratch));
                 }
             }
         }
@@ -748,10 +766,17 @@ static void fitCubicBreaks(const Vec3d rel[4], f64 angle, std::vector<AdaptiveBr
     }
 }
 
-bool adaptiveCubicBreaks(const Vec3d cp[4], f64 angleDeg, std::vector<AdaptiveBreak>& outBreaks) {
-    outBreaks.clear();
+struct AdaptiveBatch::Workspace {
+    FitScratch fit;
+    std::vector<AdaptiveBreak> breaks;
+};
+
+AdaptiveBatch::AdaptiveBatch() = default;
+AdaptiveBatch::~AdaptiveBatch() = default;
+
+std::span<const AdaptiveBreak> AdaptiveBatch::sample(const Vec3d cp[4], f64 angleDeg) {
     for (i32 k = 0; k < 4; ++k) {
-        if (!isFiniteVec(cp[k])) return false;
+        if (!isFiniteVec(cp[k])) return {};
     }
     const f64 angle = normalizeAngleDeg(angleDeg);
     const Vec3d h1{cp[1].x * 0.5 - cp[0].x * 0.5, cp[1].y * 0.5 - cp[0].y * 0.5, cp[1].z * 0.5 - cp[0].z * 0.5};
@@ -763,8 +788,8 @@ bool adaptiveCubicBreaks(const Vec3d cp[4], f64 angleDeg, std::vector<AdaptiveBr
         std::abs(h3.x), std::abs(h3.y), std::abs(h3.z),
     });
     if (!std::isfinite(maxC) || maxC == 0.0) {
-        outBreaks = {{0.0, kBreakFlagHasPrecisionLimited}, {1.0, kBreakFlagHasPrecisionLimited}};
-        return true;
+        static constexpr AdaptiveBreak endpoints[] = {{0., kBreakFlagHasPrecisionLimited}, {1., kBreakFlagHasPrecisionLimited}};
+        return endpoints;
     }
     const Vec3d rel[4] = {
         {0.0, 0.0, 0.0},
@@ -787,11 +812,10 @@ bool adaptiveCubicBreaks(const Vec3d cp[4], f64 angleDeg, std::vector<AdaptiveBr
         angle, rel[1].x, rel[1].y, rel[1].z, rel[2].x, rel[2].y, rel[2].z, rel[3].x, rel[3].y, rel[3].z});
     static thread_local std::unordered_map<Key, std::vector<AdaptiveBreak>, Hash> cache;
     static thread_local size_t bytes = 0;
-    if (auto it = cache.find(key); it != cache.end()) {
-        outBreaks = it->second;
-        return true;
-    }
-    fitCubicBreaks(rel, angle, outBreaks);
+    if (auto it = cache.find(key); it != cache.end()) return it->second;
+    if (!workspace) workspace = std::make_unique<Workspace>();
+    auto& outBreaks = workspace->breaks;
+    fitCubicBreaks(rel, angle, outBreaks, workspace->fit);
     constexpr size_t budget = 512 * 1024;
     const size_t charge = sizeof(decltype(cache)::value_type) + 4 * sizeof(void*) + outBreaks.size() * sizeof(AdaptiveBreak);
     if (charge <= budget) {
@@ -802,18 +826,17 @@ bool adaptiveCubicBreaks(const Vec3d cp[4], f64 angleDeg, std::vector<AdaptiveBr
         cache.emplace(key, outBreaks);
         bytes += charge;
     }
-    return true;
+    return outBreaks;
 }
 
 std::span<const AdaptiveBreak> segmentKnots(const Vec3d cp[4], Vec3d ha, Vec3d hb, f64 angleDeg,
-                                            std::vector<AdaptiveBreak>& scratch) {
+                                            AdaptiveBatch& batch) {
     static constexpr AdaptiveBreak endpoints[] = {
         {0., kBreakFlagHasPrecisionLimited}, {1., kBreakFlagHasPrecisionLimited}
     };
     if (!isFiniteVec(cp[0]) || !isFiniteVec(cp[3]) || !isFiniteVec(ha) || !isFiniteVec(hb)) return {};
     if (isStraightCubic(cp[0], cp[3], ha, hb)) return endpoints;
-    if (!adaptiveCubicBreaks(cp, angleDeg, scratch)) return {};
-    return scratch;
+    return batch.sample(cp, angleDeg);
 }
 
 bool sampleCubicSegment(const Vec3d& p0,
@@ -824,8 +847,8 @@ bool sampleCubicSegment(const Vec3d& p0,
                         std::vector<SampledCubicPoint>& out) {
     out.clear();
     const Vec3d cp[4] = {p0, p0 + ha, p3 + hb, p3};
-    std::vector<AdaptiveBreak> scratch;
-    const auto breaks = segmentKnots(cp, ha, hb, angleDeg, scratch);
+    AdaptiveBatch batch;
+    const auto breaks = segmentKnots(cp, ha, hb, angleDeg, batch);
     if (breaks.empty()) return false;
     out.resize(breaks.size());
     for (size_t i = 0; i < breaks.size(); ++i) {

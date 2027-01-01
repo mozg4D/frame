@@ -45,6 +45,7 @@
 #include "geometry/boolean_kernel_internal.hpp"
 #include "editor/clearance_measurement.hpp"
 #include "geometry/stock_audit.hpp"
+#include "editor/stock_layout.hpp"
 #include "geometry/unite_kernel.hpp"
 #include "geometry/cage_resolver.hpp"
 #include "geometry/spline_generators.hpp"
@@ -4340,6 +4341,54 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                           "C-98 multi-component capturePoseKey evaluates q=100 accurately across all interp modes");
                 }
 
+                // Relative handles follow their owner before fitting the authored pose.
+                {
+                    MorphTag tag{};
+                    tag.isSplineDomain = true;
+                    tag.restCage.vertices = {{"a",{0,0,0}},{"b",{20,0,0}},{"c",{20,10,0}},
+                                             {"d",{40,0,0}},{"e",{40,10,0}}};
+                    SplineSegment seg{};
+                    seg.id = "edge:0"; seg.a = 3; seg.b = 4; seg.ha = {1,2,3}; seg.hb = {-1,-2,-3};
+                    tag.restCage.segments.push_back(seg);
+                    tag.restCage.freeHandles.push_back({3, {7,8,9}, {1,1,1}});
+                    auto& pose = tag.poses.emplace_back();
+                    pose.deltas = {{3, {2,1,4}}};
+                    pose.handleDeltas = {{"ha:edge:0",{0,4,0}}, {"hb:edge:0",{1,0,0}},
+                                         {"fi:d",{1,0,-1}}, {"fo:d",{0,0,3}}};
+                    for (auto interp : {MorphInterp::Arc, MorphInterp::Spline}) {
+                        pose.interp = interp;
+                        const auto data = tag.buildMathModel(0);
+                        const auto& keys = data.morphs[0].keys;
+                        const auto ev = morph_math::evaluateModel(data);
+                        auto nearPoint = [&](const std::string& id, Vec3d v) {
+                            const auto* p = ev.find(id);
+                            return p && length(*p - v) < 1e-8;
+                        };
+                        CHECK(keys.size() == 2 && keys[0].q == 0 && keys[1].q == 1 &&
+                              nearPoint("d",{42,1,4}) && nearPoint("h:edge:0:ha",{43,7,7}) &&
+                              nearPoint("h:edge:0:hb",{40,8,-3}) && nearPoint("f:d:in",{50,9,12}) &&
+                              nearPoint("f:d:out",{43,2,8}), "Morph relative capture preserves all five controls");
+                    }
+                    pose.hasKeysField = true;
+                    CHECK(tag.buildMathModel(0).morphs[0].keys.empty(), "Morph explicit empty keys disable recapture");
+                    pose.hasKeysField = false;
+                    pose.interp = MorphInterp::Linear;
+                    const auto direct = tag.buildMathModel(0);
+                    CHECK(direct.morphs[0].directDeltas && direct.morphs[0].deltas.size() == 5 &&
+                          direct.morphs[0].keys.empty(), "Linear Morph keeps direct sparse controls");
+
+                    MorphTag polygon{};
+                    polygon.restPositions = {{0,0,0},{20,0,0},{20,10,0},{40,0,0},{40,10,0},{40,0,0}};
+                    polygon.polygonLogicalAliases = {{0},{1},{2},{3,5},{4}};
+                    auto& split = polygon.poses.emplace_back();
+                    split.interp = MorphInterp::Arc;
+                    split.deltas = {{3,{2,1,4}},{5,{2,1,4}}};
+                    const auto controls = morph_math::evaluateModel(polygon.buildMathModel(0));
+                    const auto* point = controls.find("3");
+                    CHECK(point && length(*point - Vec3d{42,1,4}) < 1e-8 && controls.size() == 5,
+                          "Polygon Morph applies the shared logical vertex delta once across split shading aliases");
+                }
+
                 // C-100: HASH import sanitizes NaN MorphTag weights/ranges and NaN AnimationTrack keyframes
                 {
                     SceneStore srcNaN; std::vector<CanonicalMesh> msNaN; srcNaN.setCanonicalMeshesRef(&msNaN);
@@ -6959,9 +7008,9 @@ static void testCadBooleanAndRetopology(JobSystem& jobs) {
 }
 
 static void testCadUvToolsAndAnimationHashRoundTrip(JobSystem& jobs) {
-    std::printf("[Test] Stage 3.6: Smart UV Unwrap/Projections, Keyframed Timeline & HASH Round-Trip ...\n");
+    std::printf("[Test] Stage 3.6: UV Atlas/Projections, Keyframed Timeline & HASH Round-Trip ...\n");
 
-    // 1. Smart UV Unwrap + Projections + Diagnostics
+    // 1. UV Atlas + Projections + Diagnostics
     {
         constexpr std::array<Vec2f, 6> tris{{{25000,0},{25001,0},{25000,1},{35000,0},{35000,1},{35001,0}}};
         uv_tools::LoopStats s;
@@ -6977,17 +7026,31 @@ static void testCadUvToolsAndAnimationHashRoundTrip(JobSystem& jobs) {
               "Invalid, truncated and over-budget UV statistics preserve the previous result");
     }
     CanonicalMesh box = primitives::makeBeveledBox(1.2f, 0.9f, 0.7f, 0.08f);
-    CHECK(uv_tools::unwrapUvSmart(box), "Smart UV Unwrap succeeds on BeveledBox");
-    const auto diag = uv_tools::computeUvDiagnostics(box);
-    CHECK(diag.hasAuthoredUv && diag.islandCount >= 6, "Smart UV Unwrap segments islands along creases");
-    CHECK(diag.flippedTris == 0 && diag.uvCoverage > 0.2f, "Smart UV Unwrap has zero flipped tris and solid coverage");
-    CHECK(diag.uvMin.x >= -1e-4f && diag.uvMin.y >= -1e-4f && diag.uvMax.x <= 1.0001f && diag.uvMax.y <= 1.0001f,
-          "Smart UV Unwrap packs strictly inside [0,1]^2");
+    CHECK(test::projectUv(box), "Atlas UV unwrap succeeds on BeveledBox");
+    uv_tools::LoopStats diag{};
+    CHECK(box.hasAuthoredUv && uv_tools::measureUv(diag, box.uvs, {}, SIZE_MAX, box.indices) &&
+          diag.islands == box.indices.size() / 3, "Atlas keeps its triangle charts separate");
+    CHECK(diag.flipped == 0 && diag.area > 0.2, "Atlas unwrap has no flipped triangles and solid coverage");
+    CHECK(diag.min.x >= 0 && diag.min.y >= 0 && diag.max.x <= 1 && diag.max.y <= 1 && !diag.outside,
+          "Atlas UVs stay inside [0,1]");
 
+    // The first face spans half a turn at the pole. Only the second crosses U=1.
+    for (const auto method : {uv_tools::UnwrapMethod::Cylindrical, uv_tools::UnwrapMethod::Spherical}) {
+        const Vec3f points[] = {{-1,-1.5f,-2},{1,-1.5f,-2},{1,-1.5f,2},{-1,-1.5f,2},{1,1.5f,2}};
+        const u32 indices[] = {0,1,2,3,2,4};
+        uv_tools::UvFaces faces{};
+        faces.positions = points;
+        faces.indices = indices;
+        faces.method = method;
+        Vec2f uv[6]{};
+        CHECK(uv_tools::projectUvFaces(faces, uv, {}) && uv[0].x > uv[1].x && uv[1].x > uv[2].x &&
+              std::abs(uv[0].x - uv[2].x - .5f) < 2e-7f && uv[3].x < 1 && uv[4].x > 1 &&
+              uv[4].x == uv[5].x && uv[4].x - uv[3].x < .15f, "UV pole span and directed seam crossing");
+    }
     CanonicalMesh cyl = primitives::makeCylinder(0.5f, 1.5f, 20);
-    CHECK(uv_tools::projectUvCylindrical(cyl, 1) && cyl.hasAuthoredUv, "Cylindrical UV projection succeeds");
-    CHECK(uv_tools::projectUvBox(cyl, 1.0f) && uv_tools::projectUvSpherical(cyl, 1) && uv_tools::projectUvPlanar(cyl, 3),
-          "Box/Spherical/Planar UV projections succeed");
+    CHECK(test::projectUv(cyl, uv_tools::UnwrapMethod::Cylindrical) && cyl.hasAuthoredUv, "Cylindrical UV projection succeeds");
+    CHECK(uv_tools::projectUvBox(cyl) && test::projectUv(cyl, uv_tools::UnwrapMethod::Spherical) &&
+          test::projectUv(cyl, uv_tools::UnwrapMethod::Planar), "Box/Spherical/Planar UV projections succeed");
 
     // 2. Keyframed Timeline & Animation + Motion Path + Undo preserving playhead + HASH Round-Trip!
     SceneStore sc;
@@ -7054,8 +7117,8 @@ static void testCadUvToolsAndAnimationHashRoundTrip(JobSystem& jobs) {
     const Vec3d pos60 = sc2.localTransforms()[sc2.toDense(extId2)].translationVec();
     CHECK(std::abs(pos60.x - 4.0) < 1e-3 && std::abs(pos60.y - 2.0) < 1e-3, "Restored HASH animation evaluates exact Pos @60");
 
-    std::printf("  UV & Anim HASH round-trip verified: SmartUV=%u islands (%.0f%% cov), Tracks=%zu, HASH=%zu B\n",
-                diag.islandCount, diag.uvCoverage * 100.0f, sc2.animation().tracks().size(), hashBytes.size());
+    std::printf("  UV & Anim HASH round-trip verified: Atlas=%zu islands (%.0f%% cov), Tracks=%zu, HASH=%zu B\n",
+                diag.islands, diag.area * 100.0, sc2.animation().tracks().size(), hashBytes.size());
 
     // Slice 5D Regressions: animation.key Undo/endFrame, sampleTransforms read-only,
     // trajectory shear/reflection, seek PLA, removeAllTracks PLA Undo, deleteEntityKeysAtFrame CustomProperty,
@@ -7168,7 +7231,7 @@ static void testCadUvToolsAndAnimationHashRoundTrip(JobSystem& jobs) {
 
 #if !defined(FRAME_TEST_CPU_ONLY)
 static void testCadStage36Dx12HardwareRender(JobSystem& jobs, const std::filesystem::path& shaderDir) {
-    std::printf("[Test] Stage 3.6 DX12 Hardware: Beveled Extrude + Boolean Subtract + SmartUV Lathe in VisBuf & DXR ...\n");
+    std::printf("[Test] Stage 3.6 DX12 Hardware: Beveled Extrude + Boolean Subtract + Lathe with Atlas UVs in VisBuf & DXR ...\n");
     gpu::Dx12Context ctx;
     gpu::Dx12InitOptions opts{};
     opts.enableDebugLayer = true;
@@ -7184,20 +7247,20 @@ static void testCadStage36Dx12HardwareRender(JobSystem& jobs, const std::filesys
     SceneStore sc;
     std::vector<CanonicalMesh> canonMeshes;
 
-    // 1. Beveled hollow Extrude + Smart UV
+    // 1. Beveled hollow Extrude with Atlas UVs
     CanonicalMesh extMesh{};
     cad::ExtrudeParams ep{};
     ep.depth = 0.8; ep.bevelSize = 0.05;
     CHECK(test::generatorMesh({.extrude=ep}, {spline_edit::makeSplineWithHole(0.85, 0.35, 2)}, extMesh),
           "Build the hollow Extrude render fixture");
-    uv_tools::unwrapUvSmart(extMesh);
+    CHECK(test::projectUv(extMesh), "Atlas UVs on an extrusion");
 
     // 2. Boolean Subtracted cube - shifted cube
     CanonicalMesh bA = primitives::makeCube(1.2f, 1.2f, 1.2f);
     CanonicalMesh bB = primitives::makeCube(0.9f, 0.9f, 0.9f);
     CanonicalMesh boolMesh{};
     cad::computeMeshBoolean({&bA, Mat4d::identity(), 0, &bB, Mat4d::translation({0.55, 0.55, 0.55}), 0, cad::BooleanOp::Subtract}, boolMesh);
-    uv_tools::unwrapUvSmart(boolMesh);
+    CHECK(test::projectUv(boolMesh), "Atlas UVs on a Boolean");
 
     // 3. Revolved Lathe vase
     CanonicalMesh latheMesh{};
@@ -8755,20 +8818,30 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
               "duplicateSelectedFaces copies complete selected faces and selects new faces");
     }
 
-    // 4. Interactive UV Island Pick/Transform/Pack & Manual "To Spline Patch"
+    // 4. Indexed face UVs and manual "To Spline Patch"
     {
         CanonicalMesh cube = primitives::makeCube(1.0f, 1.0f, 1.0f);
-        CHECK(uv_tools::unwrapUvSmart(cube), "Smart UV unwrap on cube");
-        const auto islands = uv_tools::computeUvIslands(cube);
-        CHECK(islands.size() >= 6, "computeUvIslands finds 6 cube UV islands");
-        const u32 picked = uv_tools::pickUvIsland(cube, islands, islands[0].centroid);
-        CHECK(picked == 0u, "pickUvIsland hits island #0 at its centroid");
-        uv_tools::UvTransformParams tp{}; tp.offset = {0.15f, -0.05f}; tp.rotationDeg = 90.0f;
-        CHECK(uv_tools::transformUvSelection(cube, islands[0].vertices, tp), "transformUvSelection transforms single island");
-        CHECK(uv_tools::packUvIslands(cube), "packUvIslands re-packs islands cleanly into [0,1]^2");
-        const auto diag = uv_tools::computeUvDiagnostics(cube);
-        CHECK(diag.uvMin.x >= -1e-4f && diag.uvMax.x <= 1.0001f && diag.uvMin.y >= -1e-4f && diag.uvMax.y <= 1.0001f,
-              "Re-packed UV islands stay strictly inside [0,1]^2");
+        uv_tools::LoopStats stats;
+        CHECK(test::projectUv(cube, uv_tools::UnwrapMethod::Box) &&
+              uv_tools::measureUv(stats, cube.uvs, {}, SIZE_MAX, cube.indices) &&
+              stats.islands == 6 && !stats.outside, "Cube box layout has six UV islands inside [0,1]");
+        editor::uv::TransformPlan selected;
+        selected.tx = .15;
+        selected.ty = -.05;
+        selected.rotateDeg = 90;
+        selected.hasPivot = true;
+        selected.pu = selected.pv = 0;
+        const u32 pick[] = {2};
+        Vec2f moved[3]{};
+        bool changed = false;
+        std::string uvError;
+        CHECK(selected.applyFaces(cube.uvs, cube.indices, std::span<const u32>(pick), moved, changed, uvError) && changed,
+              "Transform one indexed face on a cube");
+        for (size_t i = 0; i < 3; ++i) {
+            const auto p = cube.uvs[cube.indices[6 + i]];
+            CHECK(std::abs(moved[i].x - (.15 - p.y)) < 1e-6 && std::abs(moved[i].y - (p.x - .05)) < 1e-6,
+                  "Face rotation uses the specified pivot, followed by translation");
+        }
 
         // Manual "To Spline Patch": cube mesh -> 6-quad SplineCageData -> evaluateSplinePatch preserves exact volume!
         CanonicalMesh cleanCube = primitives::makeCube(2.0f, 2.0f, 2.0f);
@@ -9476,10 +9549,16 @@ static void testStage310FullCoreParity(JobSystem& jobs) {
         CHECK(removed >= 2u, "Material cleanup removes unused & deduplicates identical materials");
         CHECK(sc.undo(), "Material cleanup Undo restores materials");
 
-        CHECK(uv_tools::unwrapUvSmart(cm), "Smart UV for template test");
-        std::vector<u8> rgba;
-        CHECK(uv_tools::renderUvTemplateRgba(cm, 128, 128, rgba) && rgba.size() == 128u * 128u * 4u,
-              "UV Template RGBA renders 128x128 wireframe buffer");
+        CHECK(test::projectUv(cm), "Atlas UV for template test");
+        uv_tools::UvTemplate layout;
+        layout.points = cm.uvs;
+        layout.indices = cm.indices;
+        layout.width = layout.height = 128;
+        std::vector<u8> png;
+        u32 elements = 0;
+        CHECK(uv_tools::renderUvTemplate(layout, png, elements) && elements == cm.indices.size() / 3 &&
+              png.size() > 24 && png[0] == 0x89 && png[1] == 'P' && png[19] == 128 && png[23] == 128,
+              "UV template encodes a 128x128 PNG containing every triangle");
     }
 
     // 3. Step 4: Droid Sans Cyrillic+Latin Text, All DIN hardware families, Involute Gear & GT2/H5M Pulley,
@@ -10107,9 +10186,8 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
               "QEM maxDeviation stops collapses that exceed geometric error bound");
 
         CanonicalMesh boxMesh = primitives::makeCube(1.0f, 1.0f, 1.0f);
-        const Mat4d uvMat = Mat4d::trs({0.25, 0.0, 0.0}, {0.0, 0.5, 0.0}, {2.0, 2.0, 2.0});
-        CHECK(uv_tools::applyCubicBoxProjection(boxMesh, uvMat) && boxMesh.hasCustomUvProjection && boxMesh.hasAuthoredUv,
-              "applyCubicBoxProjection writes authored UVs and persists uvProjectionMatrix");
+        CHECK(uv_tools::projectUvBox(boxMesh) && boxMesh.hasAuthoredUv,
+              "Generated box UVs are authored before capturing Morph rest");
 
         MorphTag mt{};
         mt.capturePolygonRest(boxMesh);
@@ -10182,7 +10260,9 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
 
         // Mesh with Cubic UV Box + 2 CurvatureTags with masked faces
         CanonicalMesh cm = primitives::makeCube(1.0f, 1.0f, 1.0f);
-        uv_tools::applyCubicBoxProjection(cm, Mat4d::scale({2.0, 2.0, 2.0}));
+        CHECK(uv_tools::projectUvBox(cm), "Generated box UVs for the projection matrix fixture");
+        cm.hasCustomUvProjection = true;
+        cm.uvProjectionMatrix = Mat4d::scale({2.0, 2.0, 2.0});
         meshes.push_back(cm);
         EntityCreateDesc md{}; md.name = "UvCube"; md.kind = EntityKind::Mesh; md.meshIndex = 0; md.localSphere = cm.sphere;
         const EntityId cubeId = sc.createEntity(md);
@@ -10256,7 +10336,8 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
         CHECK(cts2 && cts2->size() == 2u && (*cts2)[0].maskedFaces.size() == 3u && (*cts2)[1].maskedFaces.size() == 2u,
               "Multiple CurvatureTags + binary K::faces bitmasks round-trip via HASH");
         const u32 mi2 = sc2.meshIndices()[sc2.toDense(cube2)];
-        CHECK(mi2 < meshes2.size() && meshes2[mi2].hasCustomUvProjection,
+        CHECK(mi2 < meshes2.size() && meshes2[mi2].hasCustomUvProjection &&
+              std::abs(meshes2[mi2].uvProjectionMatrix.m[0] - 2.) < 1e-12 && std::abs(meshes2[mi2].uvProjectionMatrix.m[10] - 2.) < 1e-12,
               "Mesh K::projection Cubic UV Box matrix round-trips via HASH");
         const EntityId cam2 = sc2.findByGuid(sc.guids()[sc.toDense(camId)]);
         CHECK(cam2.isValid() && sc2.cameraParams(cam2) && std::abs(sc2.cameraParams(cam2)->fovDeg - 52.0) < 1e-4 &&
@@ -18462,7 +18543,7 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
               "OP-12.02 Single Undo restored Plant preset & original name");
 
         CanonicalMesh uvCube = primitives::makeCube(1.0f, 1.0f, 1.0f);
-        uv_tools::applyUvProjection(uvCube, uv_tools::UvProjectionKind::Box);
+        uv_tools::projectUvBox(uvCube);
         CHECK(uvCube.hasAuthoredUv && !uvCube.uvs.empty(), "OP-12.02 Authored UVs created on cube");
         uvCube.creaseAngleDeg = 120.0f;
         mesh_edit::recomputeCreaseNormalsPreservingUvs(uvCube);
@@ -18723,6 +18804,51 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
               std::abs(evalMat.ior - 1.7) < 0.05 && std::abs(evalMat.sss - 40.0) < 1.0 &&
               std::abs(evalMat.sssRadius - 0.6) < 0.05,
               "OP-13.01 Animation evaluates all material tracks (s/l/emm/bump/ior/sss/sssRadius)");
+    }
+
+    {
+        constexpr Guid128 uid = Guid128::fromHexLiteral("7b0369ad3e8b44de972653c3e6e016a2");
+        const auto defaults = MaterialRecord{}.toParamsArray();
+        auto material = [&](std::span<const f64> values, hash::HashDocument& decoded) {
+            std::array<u8, 16> id{};
+            uid.toWireBytes(id.data());
+            const std::array<u8, 4> version{1};
+            std::vector<u8> bytes;
+            using Type = hash::RecordType;
+            return hash::appendHashRecord(bytes, hash::K::version, Type::Uint32, version, false) &&
+                   hash::appendHashRecord(bytes, hash::K::all, Type::Ids, {}, false) &&
+                   hash::appendHashRecord(bytes, hash::K::materials, Type::Ids, id, false) &&
+                   hash::appendHashRecord(bytes, hash::address(uid, hash::K::parameters), Type::Float64,
+                       {reinterpret_cast<const u8*>(values.data()), values.size_bytes()}, false) &&
+                   hash::decodeHashBytes(bytes, decoded) && decoded.materials.size() == 1 &&
+                   decoded.materials[0].uid == uid;
+        };
+        auto optics = [&](std::array<f64, 4> tail, std::array<f64, 3> expected) {
+            std::vector<f64> values(defaults.begin(), defaults.begin() + 17);
+            values[12] = 3; values[15] = -0.; values[16] = -1;
+            values.insert(values.end(), tail.begin(), tail.end());
+            hash::HashDocument decoded;
+            MaterialRecord direct;
+            if (!material(values, decoded) || !direct.applyParamsArray(values)) return false;
+            const auto& p = decoded.materials.front().params;
+            return p.size() == 20 && std::signbit(p[15]) && p[12] == 3 && p[16] == -1 &&
+                   std::equal(expected.begin(), expected.end(), p.begin() + 17) &&
+                   std::ranges::equal(p, direct.toParamsArray());
+        };
+        CHECK(optics({2., 1.5, 2., 4.}, {2., 1.5, 2.}) && optics({1., 4., 100., 3.}, {1., 4., 100.}),
+              "HASH ambiguous 21-value materials retain valid current optics");
+        CHECK(optics({20., 1.7, 20., 4.}, {1.7, 40., 4.}) && optics({65., 1.2, 2., 1.}, {1.2, 100., 1.}),
+              "HASH unambiguous former translucency replaces only invalid current optics");
+        hash::HashDocument decoded;
+        CHECK(material(std::span(defaults).first(8), decoded) && decoded.materials[0].params.size() == 8 &&
+              !material(std::span(defaults).first(7), decoded),
+              "HASH retains a short valid material and rejects a truncated base");
+        auto bad = defaults;
+        bad[8] = 2.5;
+        CHECK(!material(bad, decoded), "HASH rejects fractional material channels");
+        bad = defaults;
+        bad[16] = 0;
+        CHECK(!material(bad, decoded), "HASH rejects an unknown normal direction");
     }
 
     {
@@ -19186,7 +19312,7 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
 
                 const EntityId cUv = busUi.dispatch("scene.create", {{"type", std::string("cube")}}).affectedEntity;
                 const u32 miUv = scUi.meshIndices()[scUi.toDense(cUv)];
-                uv_tools::applyUvProjection(msUi[miUv], uv_tools::UvProjectionKind::Box);
+                uv_tools::projectUvBox(msUi[miUv]);
                 scUi.selectSingle(cUv);
                 scUi.evaluateHierarchy(jobs);
 
@@ -23430,7 +23556,266 @@ static void testU4mComponentSelection() {
     }
 }
 
+static void testUvMeshPublication() {
+    std::vector<CanonicalMesh> meshes(1);
+    meshes[0].positions = {{0,0,0},{1,0,0},{1,1,0},{0,1,0}};
+    meshes[0].indices = {0,1,2,0,2,3};
+    meshes[0].vertexEdgeFlags = {3,1,2,4};
+    meshes[0].vertexSoftWeights = {.75f,0,.5f,1};
+    meshes[0].hasCustomUvProjection = true;
+    meshes[0].uvProjectionMatrix.m[12] = 17.25;
+    meshes[0].captureSourceRows();
+    meshes[0].computeSmoothNormals();
+    meshes[0].recomputeBounds();
+    SceneStore sc;
+    sc.setCanonicalMeshesRef(&meshes);
+    sc.ensureDefaultMaterial();
+    editor::CommandBus bus;
+    editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+    EntityCreateDesc d{};
+    d.meshIndex = 0;
+    d.localSphere = meshes[0].sphere;
+    d.name = "UV owner";
+    const EntityId owner = sc.createEntity(d);
+    d.name = "Sibling";
+    const EntityId sibling = sc.createEntity(d);
+    d.kind = EntityKind::Instance;
+    d.name = "External";
+    d.instanceParams.externalFile = "synthetic-uv.hash";
+    const EntityId external = sc.createEntity(d);
+    const auto slot = [&](EntityId id) { return sc.meshIndices()[sc.toDense(id)]; };
+    const auto sourceIntact = [&] {
+        const auto* p = sc.instanceParams(external);
+        return slot(sibling) == 0 && slot(external) == 0 && p && p->externalFile == "synthetic-uv.hash" &&
+            !meshes[0].hasAuthoredUv && meshes[0].uvs.empty() && meshes[0].positions.size() == 4 &&
+            meshes[0].indices == std::vector<u32>{0,1,2,0,2,3} && meshes[0].hasCustomUvProjection &&
+            meshes[0].uvProjectionMatrix.m[12] == 17.25;
+    };
+    auto corners = hash::FrameValue::makeArray(), offset = hash::FrameValue::makeArray();
+    for (double x : {0.,0.,1.,0.,1.,1.,.25,0.,.75,1.,0.,1.})
+        corners.arrayVal.push_back(hash::FrameValue::makeNumber(x));
+    for (double x : {.125,.25}) offset.arrayVal.push_back(hash::FrameValue::makeNumber(x));
+    const auto set = [&] { return bus.dispatch("uv.set", {{"id", owner}, {"triangles", std::ref(corners)}}).ok; };
+    const auto remove = [&] { return bus.dispatch("uv.set", {{"id", owner}, {"remove", true}}).ok; };
+    const auto shift = [&] { return bus.dispatch("uv.transform", {{"id", owner}, {"translate", std::ref(offset)}}).ok; };
+    auto& morph = sc.ensureMorphTag(owner);
+    morph.capturePolygonRest(meshes[0]);
+    morph.restPositions.pop_back();
+    sc.clearHistory();
+    CHECK(remove() && !shift() && !set() && sc.undoDepth() == 0 && meshes.size() == 1 &&
+          slot(owner) == 0 && morph.restPositions.size() == 3 && sourceIntact(),
+          "Empty UV removal and failed transform or Morph remap leave the shared mesh untouched");
+    morph.capturePolygonRest(meshes[0]);
+    morph.poses.emplace_back().deltas.emplace_back(0, Vec3f{0,0,1});
+    const bool published = set();
+    const u32 copy = slot(owner);
+    const auto validCopy = [&](f32 u) {
+        const auto& m = meshes[copy];
+        const auto* tag = sc.morphTag(owner);
+        return slot(owner) == copy && m.hasAuthoredUv && m.uvs.size() == m.positions.size() &&
+            m.hasSourceRows() && m.sourceRows.count == 4 &&
+            m.indices.size() == 6 && m.indices[0] < m.uvs.size() && m.indices[3] < m.uvs.size() &&
+            m.uvs[m.indices[0]].x == u && m.uvs[m.indices[3]].x == u + .25f &&
+            m.vertexEdgeFlags.size() == m.positions.size() && m.vertexEdgeFlags[m.indices[3]] == 3 &&
+            m.vertexSoftWeights.size() == m.positions.size() && m.vertexSoftWeights[m.indices[3]] == .75f &&
+            tag && tag->restPositions.size() == m.positions.size() && tag->restIndices == m.indices &&
+            tag->poses.size() == 1 && tag->poses[0].deltas.size() == 2 && sourceIntact();
+    };
+    CHECK(published && copy != 0 && copy < meshes.size() && validCopy(0) && sc.undoDepth() == 1,
+          "UV copy-on-write splits seam attributes and Morph deltas without editing sibling or File slots");
+    if (!published || copy >= meshes.size()) return;
+    CHECK(sc.undo() && slot(owner) == 0 && sc.morphTag(owner)->restPositions.size() == 4 &&
+          sc.morphTag(owner)->poses[0].deltas.size() == 1 && sc.reclaimUnreferencedMeshes(meshes) == 0,
+          "UV Undo restores shared source and leases the detached slot for Redo");
+    corners.arrayVal.pop_back();
+    CHECK(!set() && remove() && sc.redoDepth() == 1 && copy < meshes.size() && sc.redo() && validCopy(0),
+          "UV validation failure and no-op keep the Redo branch and its mesh alive");
+    if (copy >= meshes.size()) return;
+    CHECK(shift() && validCopy(.125f) && sc.undo() && validCopy(0) && sc.redo() && validCopy(.125f),
+          "In-place UV transform restores the displaced mesh on Undo and the new mesh on Redo");
+    const u32 depth = sc.undoDepth();
+    const bool began = sc.beginAtomicBatch(2);
+    const bool cleared = began && remove() && meshes[copy].uvs.empty();
+    const bool failed = cleared && !shift();
+    const bool cancelled = began && sc.rollbackAtomicBatch();
+    CHECK(cleared && failed && cancelled && validCopy(.125f) && sc.undoDepth() == depth && !sc.redoDepth(),
+          "Cancelling a batch after removing UVs restores the same slot, data, Morph and history");
+    CHECK(remove() && !meshes[copy].hasAuthoredUv && sc.undo() && validCopy(.125f) &&
+          sc.redo() && meshes[copy].uvs.empty() && sc.undo() && validCopy(.125f),
+          "UV removal and repeated Undo/Redo preserve source metadata and seam attributes");
+    CHECK(bus.dispatch("uv.unwrap", {{"id", owner}, {"method", std::string("atlas")}}).ok &&
+          sc.undo() && validCopy(.125f) && sc.redo() && meshes[copy].hasAuthoredUv && sourceIntact(),
+          "UV projection reuses the private slot and is reversible");
+}
+
+static void testUvSplitRows() {
+    // Row 6 deliberately coincides with row 0. Row 7 is unreferenced.
+    CanonicalMesh mesh;
+    mesh.positions = {{0,0,0},{1,0,0},{1,1,0},{0,1,0},{-1,1,0},{-1,0,0},{0,0,0},{5,2,3}};
+    mesh.indices = {0,1,2, 0,2,3, 0,3,4, 0,4,5, 6,5,2};
+    mesh.captureSourceRows();
+    mesh.computeSmoothNormals();
+    mesh.recomputeBounds();
+    const auto original = mesh.indices;
+    MorphTag tag;
+    tag.capturePolygonRest(mesh);
+    tag.polygonVertexIds = {"A","B","C","D","E","F","G","H"};
+    for (u32 i = 0; i < 2; ++i) {
+        auto& pose = tag.poses.emplace_back();
+        pose.id = pose.name = i ? "Slide" : "Lift";
+        pose.deltas.emplace_back(0, i ? Vec3f{1,0,0} : Vec3f{0,1,0});
+    }
+    std::vector<Vec2f> values;
+    for (size_t c = 0; c < original.size(); ++c)
+        values.push_back({original[c] ? original[c] * .125f : c ? .25f : 0.f, .5f});
+    std::vector<u32> parents;
+    CHECK(mesh.assignCornerUvs(values, &parents) && parents == std::vector<u32>{0} &&
+          tag.appendPolygonRows(mesh, parents), "UV assignment adds only the central seam alias");
+    auto split = [&](std::vector<u32> faces, Vec2f offset) {
+        const auto prior = mesh.indices[3 * faces[0]];
+        std::vector<u8> selected(mesh.indices.size() / 3);
+        std::vector<Vec2f> edit;
+        for (auto face : faces) {
+            selected[face] = 1;
+            for (size_t c = 3 * face; c < 3 * face + 3; ++c) {
+                values[c].x += offset.x;
+                values[c].y += offset.y;
+                edit.push_back(values[c]);
+            }
+        }
+        return mesh.assignCornerUvs(edit, &parents, faces, selected) &&
+               std::find(parents.begin(), parents.end(), prior) != parents.end() &&
+               tag.appendPolygonRows(mesh, parents);
+    };
+    CHECK(split({1,2}, {.125f,0}) && split({2}, {0,.25f}) && mesh.hasSourceRows() &&
+          mesh.sourceRows.count == 8 && mesh.indices == tag.restIndices &&
+          mesh.positions.size() == tag.restPositions.size(), "A second UV seam can split an earlier alias");
+    bool intact = tag.polygonLogicalAliases.size() == 8 && tag.polygonLogicalAliases[0].size() == 4 &&
+                  tag.polygonLogicalAliases[6] == std::vector<u32>{6} && tag.polygonVertexIds[6] == "G";
+    for (size_t c = 0; c < mesh.indices.size() && intact; ++c) {
+        const auto v = mesh.indices[c];
+        intact = mesh.sourceRows.source(v) == original[c] && mesh.uvs[v].x == values[c].x && mesh.uvs[v].y == values[c].y;
+    }
+    for (const auto& pose : tag.poses) {
+        intact = intact && pose.deltas.size() == 4;
+        for (const auto& [v,d] : pose.deltas)
+            intact = intact && mesh.sourceRows.source(v) == 0 && d.x == (pose.name == "Slide" ? 1.f : 0.f) && d.y == (pose.name == "Lift" ? 1.f : 0.f);
+    }
+    CHECK(intact, "Repeated UV splits preserve authored IDs, coincident vertices, exact corners and both Morph poses");
+    const size_t rows = mesh.positions.size();
+    CHECK(mesh.assignCornerUvs(values, &parents) && parents.empty() && mesh.positions.size() == rows,
+          "Reapplying face-varying UVs does not allocate more shading rows");
+    const u32 invalid = static_cast<u32>(mesh.indices.size() / 3);
+    CHECK(!mesh.assignCornerUvs({}, &parents, std::span(&invalid, 1)) &&
+          !tag.appendPolygonRows(mesh, std::span(&invalid, 1)) && tag.restPositions.size() == rows,
+          "Invalid UV edits and Morph row counts cannot publish data");
+
+    SceneStore sc;
+    std::vector<CanonicalMesh> meshes;
+    meshes.push_back(std::move(mesh));
+    sc.setCanonicalMeshesRef(&meshes);
+    EntityCreateDesc d{};
+    d.meshIndex = 0;
+    d.localSphere = meshes[0].sphere;
+    const auto owner = sc.createEntity(d);
+    sc.ensureMorphTag(owner) = std::move(tag);
+    std::vector<u8> bytes;
+    hash::HashDocument saved{};
+    bool savedRows = hash::exportSceneToHash(sc, meshes, bytes, 1000., false) &&
+                     hash::decodeHashBytes(bytes, saved) && saved.objects.size() == 1;
+    if (savedRows) {
+        const auto& obj = saved.objects[0];
+        savedRows = obj.positions.size() == 24 && obj.positions.back() == 3000.f &&
+                    obj.indices == original && obj.uv.size() == 2 * values.size();
+        for (size_t c = 0; c < values.size() && savedRows; ++c)
+            savedRows = obj.uv[c * 2] == values[c].x && obj.uv[c * 2 + 1] == values[c].y;
+    }
+    CHECK(savedRows, "HASH stores original polygon rows and all UV corners after repeated splits");
+}
+
+static void testPlaUvRows() {
+    SceneStore sc;
+    std::vector<CanonicalMesh> meshes(1);
+    sc.setCanonicalMeshesRef(&meshes);
+    sc.ensureDefaultMaterial();
+    const std::vector<Vec3f> rest{{0,0,0},{.01f,0,0},{.01f,.01f,0},{0,.01f,0},
+                                  {-.01f,.01f,0},{-.01f,0,0},{0,0,0}};
+    auto raised = rest;
+    raised[0].z = .004f;
+    raised[6].y = .002f;
+    const std::vector<u32> rows{0,1,2,0,2,3,0,3,4,0,4,5};
+    meshes[0].positions = rest;
+    meshes[0].indices = rows;
+    meshes[0].captureSourceRows();
+    meshes[0].vertexEdgeFlags = {3,1,2,3,4,5,6};
+    meshes[0].vertexSoftWeights = {.75f,0,0,0,0,0,.5f};
+    meshes[0].recomputeBounds();
+    EntityCreateDesc d{};
+    d.kind = EntityKind::Mesh;
+    d.meshIndex = 0;
+    d.localSphere = meshes[0].sphere;
+    const auto owner = sc.createEntity(d);
+    const auto guid = sc.guids()[sc.toDense(owner)];
+    sc.clearHistory();
+    auto& anim = sc.animation();
+    anim.setPointDeformKey(guid, false, 0., rest, InterpMode::Linear);
+    anim.setPointDeformKey(guid, false, 10., raised, InterpMode::Linear);
+    const auto slot = [&] { return sc.meshIndices()[sc.toDense(owner)]; };
+    const auto match = [&](const CanonicalMesh& m, bool up, bool shifted, bool attrs = true) {
+        if (!m.hasSourceRows() || m.indices.size() != rows.size() || m.sourceRows.count != rest.size() ||
+            !m.hasAuthoredUv || m.uvs.size() != m.positions.size()) return false;
+        for (size_t v = 0; v < m.positions.size(); ++v) {
+            const auto key = m.sourceRows.source(static_cast<u32>(v));
+            const auto p = (up ? raised : rest)[key];
+            if (length(m.positions[v] - p) > 1e-7f) return false;
+            if (attrs && key == 0 && (m.vertexEdgeFlags.size() != m.positions.size() ||
+                m.vertexSoftWeights.size() != m.positions.size() ||
+                m.vertexEdgeFlags[v] != 3u || m.vertexSoftWeights[v] != .75f)) return false;
+        }
+        for (size_t c = 0; c < rows.size(); ++c) {
+            const auto v = m.indices[c];
+            const auto uv = m.uvs[v];
+            if (m.sourceRows.source(v) != rows[c] || uv.x != (rows[c] ? rows[c] * .125f : c ? .5f : 0.f) ||
+                uv.y != (shifted && c / 3 == 2 ? .25f : 0.f)) return false;
+        }
+        return true;
+    };
+    editor::CommandBus bus;
+    editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+    const auto seek = [&](int frame, bool shifted) {
+        return anim.evaluatePointDeforms(sc, meshes, frame) && match(meshes[slot()], frame == 10, shifted);
+    };
+    CHECK(anim.evaluatePointDeforms(sc, meshes, 0.) &&
+          bus.dispatch("uv.set", {{"id", owner}, {"triangles", std::string(
+            "[0,0,0.125,0,0.25,0,0.5,0,0.25,0,0.375,0,0.5,0,0.375,0,0.5,0,0.5,0,0.5,0,0.625,0]")}}).ok &&
+          seek(10, false), "PLA follows a UV seam without welding the independent isolated point");
+    CHECK(bus.dispatch("uv.transform", {{"id", owner}, {"faces", std::string("[2]")},
+          {"translate", std::string("[0,0.25]")}}).ok && seek(0, true) && sc.undo() && seek(10, false) &&
+          sc.redo() && seek(0, true), "PLA follows a split of a split, its Undo and its Redo");
+    std::vector<u8> bytes;
+    hash::HashDocument doc;
+    hash::HashImportResult imported;
+    SceneStore reopened;
+    std::vector<CanonicalMesh> roundtrip;
+    JobSystem jobs(1);
+    CHECK(hash::exportSceneToHash(sc, meshes, bytes) && hash::decodeHashBytes(bytes, doc) &&
+          doc.objects.size() == 1 && doc.objects[0].indices == rows && doc.objects[0].positions.size() == rest.size() * 3 &&
+          hash::importHashToScene(doc, reopened, roundtrip, jobs, imported) &&
+          reopened.animation().evaluatePointDeforms(reopened, roundtrip, 10.) && !roundtrip.empty() &&
+          match(roundtrip[0], true, true, false), "HASH restores PLA, authored IDs and both face-varying UV edits");
+    auto& changed = meshes[slot()];
+    std::swap(changed.indices[0], changed.indices[1]);
+    CHECK(!anim.evaluatePointDeforms(sc, meshes, 10.), "PLA rejects a changed logical corner table");
+    std::swap(changed.indices[0], changed.indices[1]);
+    changed.provenanceId = nextCanonicalMeshProvenanceId();
+    CHECK(!anim.evaluatePointDeforms(sc, meshes, 10.) && match(changed, false, true),
+          "PLA cannot animate an unrelated mesh that reused the slot and indices");
+}
+
 static void testU5aMaterialsAndUv() {
+    testUvMeshPublication();
+    testUvSplitRows();
+    testPlaUvRows();
     std::printf("[Test] U5a Unified Materials, Appearance, Patch Surfaces, UV & Normal-Map Settings ...\n");
     namespace mat = frame::editor::material;
     namespace uve = frame::editor::uv;
@@ -23525,6 +23910,15 @@ static void testU5aMaterialsAndUv() {
         badParams.objectVal.emplace_back("rough", hash::FrameValue::makeNumber(500.0));
         CHECK(mat::validateCreate(&badParams, std::string_view("Bad"), false, 1u, mBad, err) != mat::Status::Ok,
               "U5a validateCreate rejects out-of-range roughness");
+        params.objectVal.emplace_back("ior", hash::FrameValue::makeBool(true));
+        params.objectVal.emplace_back("rough", hash::FrameValue::makeNumber(92.));
+        params.objectVal.emplace_back("ignored", hash::FrameValue::makeNumber(1.));
+        CHECK(mat::validateCreate(&params, std::nullopt, false, 4u, mBad, err) == mat::Status::InvalidArgument &&
+              err == "Invalid material parameter: ior" && mBad.rough == 35. && mBad.metal == 80. && mBad.ior == 1.5,
+              "U5a material create reports the first invalid field and ignores later changes");
+        CHECK(mat::validateCreate(nullptr, std::nullopt, false, 4u, mBad, err) == mat::Status::Ok &&
+              err.empty() && mBad.toParamsArray() == MaterialRecord{}.toParamsArray(),
+              "U5a failed material input never carries over into a subsequent request");
         std::string trimmed;
         CHECK(mat::validateRename("  Titanium  ", false, trimmed, err) == mat::Status::Ok && trimmed == "Titanium",
               "U5a validateRename trims valid names");
@@ -23673,17 +24067,71 @@ static void testU5aMaterialsAndUv() {
 
     // 7. UV edit planning & CSS color parser & normal-map quantile range
     {
-        uve::UnwrapPlan up{};
+        uv_tools::UvFaces up{};
         std::string err;
         CHECK(uve::parseUnwrapRequest("planar", "z", 0.02, 2.0, up, err) == uve::Status::Ok &&
               up.method == uv_tools::UnwrapMethod::Planar && up.axis == 2u &&
               uve::parseUnwrapRequest("invalid_m", "y", 0.01, 1.0, up, err) != uve::Status::Ok,
               "U5a parseUnwrapRequest validates methods, axes, padding and scale");
+        {
+            const Vec3f verts[] = {{0,0,0},{1,0,0},{0,1,0}};
+            const u32 ids[] = {0,1,2,0,1,2,0,1,2}, order[] = {2,0,2};
+            std::array<Vec2f,9> uv{};
+            uv.fill({-3,-5});
+            CHECK(uve::parseUnwrapRequest("grid", "z", .125, 1, up, err) == uve::Status::Ok,
+                  "UV grid plan parses");
+            up.positions = verts;
+            up.indices = ids;
+            up.subset = order;
+            CHECK(uv_tools::projectUvFaces(up, uv, {}) && uv[0].x == .5625f && uv[0].y == .0625f &&
+                  uv[3].x == -3 && uv[3].y == -5 && uv[6].x == .0625f && uv[6].y == .5625f,
+                  "Partial UV projection keeps unselected corners and the last write to a repeated face");
+            const auto saved = uv;
+            up.subset = std::span<const u32>{};
+            CHECK(uv_tools::projectUvFaces(up, uv, {}) && std::memcmp(uv.data(), saved.data(), sizeof(uv)) == 0,
+                  "Explicit empty UV subset is not a full projection");
+        }
         const f64 tr[2] = {0.1, -0.2}, sc[1] = {2.0}, pv[2] = {0.5, 0.5};
         uve::TransformPlan tp{};
         CHECK(uve::validateTransformRequest(tr, sc, true, false, 45.0, pv, false, 0.01, tp, err) == uve::Status::Ok &&
               std::abs(tp.sx + 2.0) < 1e-12 && std::abs(tp.sy - 2.0) < 1e-12 && tp.hasPivot,
               "U5a validateTransformRequest applies flipU sign and scalar scale");
+        {
+            const Vec2f indexed[] = {{0,0}, {1,0}, {1,1}, {0,1}};
+            const u32 corners[] = {0,1,2, 0,2,3};
+            std::array<Vec2f,6> flat{};
+            for (size_t i = 0; i < flat.size(); ++i) flat[i] = indexed[corners[i]];
+            std::array<Vec2f,3> compact{};
+            std::vector<u32> selection;
+            std::vector<u8> membership;
+            bool changed = false;
+            CHECK(uve::validateUvSubset(std::array{1.,1.}, 2, &membership, selection, err) == uve::Status::Ok &&
+                  selection.size() == 1 && selection[0] == 1 && membership[0] == 0 && membership[1] == 1,
+                  "UV face selection preserves order and transforms duplicates once");
+            CHECK(tp.applyFaces(indexed, corners, selection, compact, changed, err) && changed &&
+                  tp.applyFaces(flat, {}, selection, flat, changed, err) && changed,
+                  "UV transform accepts indexed and face-varying inputs");
+            CHECK(std::memcmp(flat.data()+3, compact.data(), sizeof(compact)) == 0 &&
+                  std::memcmp(flat.data(), indexed, sizeof(compact)) == 0,
+                  "UV transform matches both domains bit-for-bit and preserves the unselected face");
+            CHECK(uve::validateUvSubset(std::array{4294967296.}, 2, &membership, selection, err) != uve::Status::Ok &&
+                  uve::validateUvSubset(std::array{.5}, 2, &membership, selection, err) != uve::Status::Ok,
+                  "UV selection rejects fractional and wrapping IDs before narrowing");
+        }
+        const std::array<Vec2d,3> current{{{0,0},{1,0},{0,1}}};
+        auto update = current;
+        bool changedLoop = true;
+        CHECK(uve::patchLoopChange(current, update, 3, changedLoop, err) == uve::Status::Ok && !changedLoop &&
+              uve::patchLoopChange({}, {}, std::nullopt, changedLoop, err) == uve::Status::Ok && !changedLoop &&
+              uve::patchLoopChange({}, update, 3, changedLoop, err) == uve::Status::Ok && changedLoop,
+              "U5a a sparse Patch UV update ignores holes and no-ops");
+        update[2].y = 1 + 1e-12;
+        CHECK(uve::patchLoopChange(current, update, 3, changedLoop, err) == uve::Status::Ok && changedLoop &&
+              uve::patchLoopChange(current, update, 4, changedLoop, err) == uve::Status::InvalidArgument,
+              "U5a Patch UVs retain Float64 differences and reject the wrong side count");
+        update[2].y = 1e40;
+        CHECK(uve::patchLoopChange(current, update, 3, changedLoop, err) == uve::Status::InvalidArgument &&
+              !changedLoop, "U5a bad UVs cannot publish a partial update");
         u32 rgba = 0u;
         CHECK(uve::parseCssColorRgba8("#0f8", 0u, rgba) && rgba == 0xFF88FF00u &&
               uve::parseCssColorRgba8("rgba(10, 20, 30, 0.5)", 0u, rgba) && (rgba & 0xFFu) == 10u && ((rgba >> 8u) & 0xFFu) == 20u && ((rgba >> 16u) & 0xFFu) == 30u && ((rgba >> 24u) & 0xFFu) == 128u &&
@@ -24255,6 +24703,72 @@ static void testU4oModelingAndAudit() {
               "U4o applySplineCopyOrExtrude extrudes cell with valid sequenced rails and clears sourceCells");
     }
 
+    // Both desktop viewports publish the same release through this adapter.
+    {
+        std::vector<CanonicalMesh> meshes;
+        SceneStore sc;
+        sc.setCanonicalMeshesRef(&meshes);
+        EntityId owner = sc.createEntity({.name = "Square", .kind = EntityKind::Spline});
+        auto base = spline_edit::makeSquareSpline(2, 2, 0, 2);
+        base.sourceCells = resolveSplineCells(base);
+        base.segments[0].hasBoundary = base.segments[0].boundary = true;
+        base.segments[0].approxAngle = 7;
+        sc.setSplineData(owner, {base}, false);
+        sc.setSelectionWithPrimary(std::array{owner}, owner);
+        sc.clearHistory();
+        spline_edit::SplineSelection controls;
+        std::vector<u32> cells;
+        auto mode = mesh_edit::EditMode::Vertex;
+        mesh_edit::ComponentSelection mirror;
+        bool dirty = false;
+        SplineSelectionState state{controls, owner, cells, mode, mirror, dirty};
+        std::string message;
+        using Kind = spline_edit::SplinePickKind;
+        const auto click = [&](Kind kind, u32 index) {
+            return state.click(sc, owner, owner, {kind, index, true, .25}, true, false, message);
+        };
+        const auto cage = [&]() -> const SplineCageData& { return sc.splineData(owner)->cage; };
+        CHECK(!click(Kind::None, 0) && !click(Kind::Segment, 99) && sc.undoDepth() == 0, "An invalid or cancelled pick cannot edit a spline");
+        CHECK(click(Kind::Segment, 0) && controls.vertices == std::vector<u32>{4} && cage().segments.size() == 5 &&
+              cage().segments[4].boundary && cage().segments[4].approxAngle == 7 &&
+              cage().sequences.front().segments == std::vector<u32>({0, 4, 1, 2, 3}) &&
+              cage().sourceCells.front().loops.front().size() == 5, "Ctrl-Split preserves the edge, sequence and source cell");
+        CHECK(sc.undo() && controls.empty() && cage().segments.size() == 4, "Undo of the first Split restores empty selection");
+        CHECK(sc.redo() && controls.vertices == std::vector<u32>{4} && cage().segments.size() == 5, "Redo selects the new control");
+        CHECK(sc.undo(), "Restore the input square");
+        controls.vertices = {0};
+        CHECK(click(Kind::Segment, 0) && cage().segments.size() == 5 && cage().sequences.size() == 1,
+              "The original endpoint is already linked to the split vertex");
+        CHECK(sc.undo() && controls.vertices == std::vector<u32>{0}, "Undo restores the endpoint selection");
+        controls.vertices = {2};
+        CHECK(click(Kind::Segment, 0) && cage().segments.size() == 6 && cage().sequences.size() == 2 &&
+              cage().segments[5].a == 4 && cage().segments[5].b == 2 && cage().sequences[1].first == 4 &&
+              cage().segments[5].sequence == cage().sequences[1].id && !cage().segments[5].id.empty() &&
+              cage().sequences[1].segments == std::vector<u32>{5} && sc.undoDepth() == 1,
+              "Ctrl-Split connects the prior nonincident vertex with an authored sequence");
+        CHECK(sc.undo() && controls.vertices == std::vector<u32>{2} && cage().sequences.size() == 1 &&
+              sc.redo() && controls.vertices == std::vector<u32>{4} && cage().sequences.size() == 2,
+              "The split and link replay together");
+        CHECK(sc.undo() && click(Kind::Vertex, 0) && controls.vertices == std::vector<u32>{0} &&
+              cage().segments.size() == 5 && cage().sequences.back().first == 2 && cage().sourceCells.size() == 1,
+              "Connecting existing vertices preserves authored cells");
+        CHECK(click(Kind::Vertex, 2) && controls.vertices == std::vector<u32>{2} && cage().segments.size() == 5 &&
+              sc.undoDepth() == 1 && sc.redoDepth() == 0,
+              "A reverse duplicate only focuses the vertex");
+        CHECK(sc.undo() && controls.vertices == std::vector<u32>{2} && cage().segments.size() == 4, "Undo removes the connector");
+        auto& morph = sc.ensureMorphTag(owner);
+        morph.enabled = true;
+        morph.mode = MorphMode::Solve;
+        CHECK(click(Kind::Segment, 0) && click(Kind::Vertex, 0) && sc.undoDepth() == 0 && sc.redoDepth() == 1 &&
+              controls.vertices == std::vector<u32>{2} && cage().segments.size() == 4, "A locked edit preserves selection and Redo");
+        morph.enabled = false;
+        base.nextId = kInvalidU32 - 3;
+        sc.setSplineData(owner, {base}, false);
+        CHECK(click(Kind::Segment, 0) && controls.vertices == std::vector<u32>{2} &&
+              cage().vertices.size() == 4 && cage().segments.size() == 4 && cage().nextId == base.nextId && sc.undoDepth() == 0,
+              "A missing connector ID rejects the entire split");
+    }
+
     // Keyboard selection is restored by GUID after a deleted owner is recreated.
     {
         std::vector<CanonicalMesh> meshes;
@@ -24528,14 +25042,46 @@ static void testU4oModelingAndAudit() {
             return c;
         };
         stock_audit::StockSheetInput sh1{};
-        sh1.id = "sh1"; sh1.name = "Sheet1"; sh1.sheetCage = makeRectCage(100.0, 100.0);
+        sh1.id = "sh1"; sh1.name = "Sheet1"; const auto sh1Profile = makeRectCage(100.0, 100.0); sh1.sheetCage = &sh1Profile;
         stock_audit::StockContourInput c1{};
-        c1.id = "c1"; c1.name = "Installed"; c1.cage = makeRectCage(40.0, 50.0);
-        c1.worldMatrix = Mat4d::translation({5.0, 0.0, 5.0}); c1.consumerCount = 1u; c1.consumerIds = {"ext1"};
+        c1.id = "c1"; c1.name = "Installed"; const auto c1Profile = makeRectCage(40.0, 50.0); c1.cage = &c1Profile;
+        c1.worldMatrix = Mat4d::translation({5.0, 0.0, 5.0}); c1.consumerIds = {"ext1"};
         stock_audit::StockContourInput c2{};
-        c2.id = "c2"; c2.name = "Spare"; c2.cage = makeRectCage(20.0, 50.0);
-        c2.worldMatrix = Mat4d::translation({46.0, 0.0, 5.0}); c2.consumerCount = 0u;
+        c2.id = "c2"; c2.name = "Spare"; const auto c2Profile = makeRectCage(20.0, 50.0); c2.cage = &c2Profile;
+        c2.worldMatrix = Mat4d::translation({46.0, 0.0, 5.0});
         sh1.contours = {c1, c2};
+
+        // The same profile can occur through several non-identity anchors.
+        // Its authored world position has no influence on a laid-out copy.
+        {
+            using namespace frame::editor;
+            const u32 none = kInvalidU32;
+            BrowserNode tree[]{{none, 0, 0}, {none, 1, 0}, {none, 2, 0}, {0, 3, 0}, {0, 4, 0}, {none, 5, 0}};
+            StockRow stock[]{{StockRow::Profile}, {StockRow::Profile}, {StockRow::Instance, 1},
+                {StockRow::Instance, 2}, {StockRow::Instance, 1}, {StockRow::Instance, 3}};
+            StockLayout layout;
+            CHECK(layout.project(tree, stock, {}, true), "Instance-only sheet resolves a shared profile");
+            std::vector<StockData> rows(layout.reads().size());
+            size_t profiles = 0;
+            for (size_t i = 0; i < rows.size(); ++i) {
+                const auto [j, mask] = layout.reads()[i];
+                auto& row = rows[i];
+                row.id = row.name = std::to_string(j);
+                row.world = Mat4d::identity();
+                row.pivot = Mat4d::identity();
+                if (mask & StockRead::Cage) { ++profiles; row.cage = j ? &c2Profile : &sh1Profile; }
+                if (j == 1) row.pivot = Mat4d::translation({6,0,0});
+                if (j == 2) row.pivot = Mat4d::translation({3,0,0});
+                if (j == 3) row.world = Mat4d::translation({14,0,10});
+                if (j == 4) row.world = Mat4d::translation({33,0,10});
+            }
+            auto answer = layout.audit(rows, 1.0, 3.0, 0.0, false);
+            const auto value = answer.ok ? answer.value->take() : hash::FrameValue{};
+            const auto* issues = value.findKey("clearanceViolations");
+            const auto* gap = issues && issues->arrayVal.size() == 1 ? issues->arrayVal[0].findKey("gapMm") : nullptr;
+            CHECK(profiles == 2 && gap && std::abs(gap->dblVal - 2) < 1e-6 && stock[3].firstUse == 5 &&
+                stock[4].firstUse == none, "A nested Instance subtracts both pivots and borrows its profile once");
+        }
 
         const auto bad = stock_audit::auditStockBatch(std::span(&sh1, 1), -1.0, 0.0, false);
         CHECK(!bad.ok && !bad.error.empty(), "U4o auditStockBatch rejects negative cutterAllowance");
@@ -24846,15 +25392,60 @@ static void testU6aAnimationMorphPhysics(JobSystem& jobs) {
         Mat4d outM{};
         std::string err;
         // Position-only edit preserves exact shear & scale
-        CHECK(anim_edit::applyPsrToLocalMm(sheared, 7u, {100.0, -50.0, 25.0}, {}, {1, 1, 1}, outM, &err) ==
+        anim_edit::PsrSample position;
+        position.set(0, 100.0); position.set(1, -50.0); position.set(2, 25.0);
+        CHECK(anim_edit::applyPsrToLocalMm(sheared, position, outM, &err) ==
                   anim_edit::Status::Ok &&
               std::abs(outM.m[0] - 2.0) < 1e-12 && std::abs(outM.m[4] - 0.5) < 1e-12 &&
               std::abs(outM.m[12] - 100.0) < 1e-12 && std::abs(outM.m[13] + 50.0) < 1e-12,
               "U6a applyPsrToLocalMm position-only preserves exact shear");
         // Scale floor rejects zero/negative scale
-        CHECK(anim_edit::applyPsrToLocalMm(sheared, 448u, {}, {}, {0.0, 1.0, 1.0}, outM, &err) ==
+        anim_edit::PsrSample zeroScale;
+        zeroScale.set(6, 0.0); zeroScale.set(7, 1.0); zeroScale.set(8, 1.0);
+        CHECK(anim_edit::applyPsrToLocalMm(sheared, zeroScale, outM, &err) ==
                   anim_edit::Status::InvalidArgument,
               "U6a applyPsrToLocalMm rejects zero scale");
+        {
+            SceneStore scene;
+            EntityCreateDesc desc{};
+            desc.kind = EntityKind::Group;
+            const auto id = scene.createEntity(desc);
+            scene.setLocalTransform(id, SceneFrame::fromMm(sheared));
+            const auto dense = scene.toDense(id);
+            const auto guid = scene.guids()[dense];
+            auto& playback = scene.animation();
+            using Ch = AnimChannelKind;
+            for (double f : {0., 8.}) {
+                playback.setKey(guid, Ch::SclZ, f, 3 + f / 4, InterpMode::Linear);
+                playback.setKey(guid, Ch::PosX, f, 8 * f, InterpMode::Linear);
+                playback.setKey(guid, Ch::RotZ, f, f * 8, InterpMode::Linear);
+            }
+            const auto original = scene.localFrames()[dense].millimetres();
+            anim_edit::PsrSample expected;
+            expected.set(8, 3.625); expected.set(0, 20); expected.set(5, 20);
+            Mat4d want;
+            CHECK(anim_edit::applyPsrToLocalMm(original, expected, want) == anim_edit::Status::Ok &&
+                  playback.evaluateIntoScene(scene, 2.5),
+                  "U6a sparse PSR fields on one sheared owner use one playback solve");
+            const auto actual = scene.localFrames()[dense].millimetres();
+            bool same = true;
+            for (int i = 0; i < 16; ++i) same &= std::abs(actual.m[i] - want.m[i]) < 1e-10;
+            CHECK(same && !expected.set(9, 1), "U6a playback preserves unkeyed fields and rejects unknown axes");
+        }
+        {
+            PointDeformTrack points;
+            AnimationTrack scalar;
+            for (int i = 0; i < 4; ++i) {
+                const double f = i == 2 ? 1.0 : static_cast<double>(i);
+                points.keys.push_back({f, InterpMode::Linear, {{static_cast<float>(i),0,0}}});
+                Keyframe key; key.frame = f; key.value = i; key.interp = InterpMode::Linear;
+                scalar.keys.push_back(key);
+            }
+            std::vector<Vec3f> p;
+            CHECK(points.evaluate(1, p) && p.front().x == 2 && scalar.evaluate(1) == 2 &&
+                  points.evaluate(2, p) && p.front().x == 2.5f && scalar.evaluate(2) == 2.5,
+                  "U6a scalar and point playback share the right interval at repeated interior keys");
+        }
 
         // De Casteljau key insertion preserves sampled cubic within 1e-12
         std::vector<anim::AxisKey> ak(2);
@@ -26416,6 +27007,13 @@ static void testSharedPwaCore(JobSystem& jobs) {
         dtSpline.ctrl = false;
         dtSpline.device = PointerDevice::Touch;
         CHECK(computeDragThresholdPx(dtSpline) == 6.0f, "Touch uses the normal threshold");
+        dtSpline.use = ThresholdUse::Control;
+        CHECK(computeDragThresholdPx(dtSpline) == 4.0f, "Touching a control uses its own drag distance");
+        dtSpline.use = ThresholdUse::Click;
+        CHECK(computeDragThresholdPx(dtSpline) == 6.0f, "Press travel is device-specific");
+        dtSpline.device = PointerDevice::Pen;
+        dtSpline.uiScale = 1.5f;
+        CHECK(computeDragThresholdPx(dtSpline) == 6.0f, "Pen click scales once from four input pixels");
 
         // D15: PivotKeyState onFocusLost restores pivotEdit cleanly
         bool pivEd = false;
@@ -27085,6 +27683,17 @@ static void testSharedPwaCore(JobSystem& jobs) {
               "Desktop compiles both Sweep cells with the shared C++23 FastPatch planner");
         gen.sweep.parallelMovement = true;
         CHECK(spline_generators::buildGeneratorCageMeters(gen, inputs, cage) && has(.002, .01) && has(.012, .01), "C++23 parallel Sweep preserves frame");
+        inputs[0].approxAngle = 23.51;
+        inputs[0].segments[0].approxAngle = inputs[0].approxAngle;
+        inputs[1].approxAngle = 8.25;
+        CHECK(spline_generators::buildGeneratorCageMeters(gen, inputs, cage) && cage.approxAngle == 8 &&
+              cage.segments.size() == 7 && cage.segments[0].approxAngle == 24 && cage.segments[2].approxAngle == 24 &&
+              cage.segments[3].approxAngle == 8 && cage.segments[6].approxAngle == 8 && has(.012, .01),
+              "Uniform Sweep partitions use the rounded profile and path angles in scene metres");
+        inputs[1].segments[1].approxAngle = 67;
+        CHECK(spline_generators::buildGeneratorCageMeters(gen, inputs, cage) && cage.segments.size() == 7 &&
+              cage.segments[4].approxAngle == 8 && cage.segments[5].approxAngle == 67 && cage.segments[6].approxAngle == 67,
+              "Sweep preserves individual span overrides");
         gen.type = SplineShapeType::Lathe;
         gen.lathe.angleDeg = 90;
         gen.latheAxis = Mat4d::translation({-.005, 0, 0});
@@ -27231,12 +27840,29 @@ static void testSharedPwaCore(JobSystem& jobs) {
             }
         }
         const Vec3d steep[4] = {{}, {1e-7,0,0}, {5,10,0}, {10,0,0}};
-        std::vector<spline_sampling::AdaptiveBreak> split;
-        CHECK(spline_sampling::adaptiveCubicBreaks(steep, 90., split) && split.size() == 5 &&
+        spline_sampling::AdaptiveBatch batch;
+        const auto split = batch.sample(steep, 90.);
+        CHECK(split.size() == 5 &&
               split.front().t == 0. && split.back().t == 1. &&
               std::adjacent_find(split.begin(), split.end(), [](const auto& a, const auto& b) {
                   return !(a.t < b.t);
               }) == split.end(), "An isolated endpoint turn creates distinct knot parameters");
+
+        // Shrinking a reused fit must reset both solver boundaries. Mirror the
+        // controls to exercise independent cache keys for the reference rows.
+        std::vector<f64> shared, single;
+        for (const f64 angle : {2., 31., 6., 14., 1., 17.}) {
+            spline_sampling::AdaptiveBatch one;
+            const Vec3d d{5., 2., 1.}, a{.25, 2., .3}, b{-2., 1., 2.};
+            const auto ref = fast_patch::cadEdgeKnots({}, d * -1., a * -1., b * -1., angle, 0, single, one);
+            const auto row = fast_patch::cadEdgeKnots({}, d, a, b, angle, 0, shared, batch);
+            CHECK(std::ranges::equal(row, ref), "Batch preserves every Float64 knot on changing CAD row sizes");
+            const u32 count = static_cast<u32>(ref.size() - 1);
+            const auto doubled = fast_patch::cadEdgeKnots({}, d, a, b, angle, count * 2, shared, batch);
+            bool exact = doubled.size() == count * 2 + 1u;
+            for (u32 i = 0; exact && i <= count; ++i) exact = ref[i] == doubled[2 * i];
+            CHECK(exact, "Refining CAD rows preserves all natural knot parameters");
+        }
 
         std::vector<spline_sampling::SampledCubicPoint> sampled;
         const bool sampledOk = spline_sampling::sampleCubicSegment(
@@ -30867,7 +31493,15 @@ static void testMotionOwnership() {
     a.setKey(g, Ch::PosZ, 5., .25, InterpMode::Linear);
     a.setKey(c, Ch::PosY, 6., .5, InterpMode::Linear);
     a.pointTracksMut().push_back({m, false, {{3., InterpMode::Linear, {{1,2,3}, {4,5,6}}}}});
-    a.bindPointDeformAliases(m, 0u, 2u, {1,0,1}, {0,1,2}, 37u);
+    CanonicalMesh aliasMesh;
+    aliasMesh.provenanceId = 37u;
+    aliasMesh.positions = a.pointTracks()[0].keys[0].positions;
+    aliasMesh.indices = {1,0,1};
+    aliasMesh.captureSourceRows();
+    const Vec2f seam[] = {{0,0},{0,0},{1,1}};
+    CHECK(aliasMesh.assignCornerUvs(seam) && a.bindPointDeformAliases(m, 0u, 2u, aliasMesh) &&
+          a.findPointBinding(m)->aliasToKey == std::vector<u32>({0,1,1}),
+          "Duplicate fixture binds a real UV seam to the keyed rows");
     const auto original = [&] {
         return a.tracks().size() == 5 && a.tracks()[0].targetGuid == c && a.tracks()[1].targetGuid == g &&
                a.tracks()[2].targetGuid == m && a.tracks()[3].targetGuid == g && a.tracks()[4].targetGuid == c &&
@@ -34998,21 +35632,19 @@ static void testEngineeringTools(JobSystem& jobs) {
         stock_audit::StockSheetInput s{};
         s.id = "sheet1";
         s.name = "Sheet 1";
-        s.sheetCage = makeRectCage(0.0, 0.0, 1000.0, 1000.0);
+        const auto sProfile = makeRectCage(0.0, 0.0, 1000.0, 1000.0); s.sheetCage = &sProfile;
         s.coordScale = 1.0;
 
         stock_audit::StockContourInput cInstalled{};
         cInstalled.id = "c1"; cInstalled.name = "Installed";
-        cInstalled.cage = makeRectCage(10.0, 10.0, 510.0, 510.0); // 250,000 mm^2 = 25%
+        const auto cInstalledProfile = makeRectCage(10.0, 10.0, 510.0, 510.0); cInstalled.cage = &cInstalledProfile; // 250,000 mm^2 = 25%
         cInstalled.coordScale = 1.0;
-        cInstalled.consumerCount = 1u;
         cInstalled.consumerIds = {"extrude1"};
 
         stock_audit::StockContourInput cSpare{};
         cSpare.id = "c2"; cSpare.name = "SpareTooClose";
-        cSpare.cage = makeRectCage(512.0, 10.0, 712.0, 510.0); // 100,000 mm^2 = 10%, gap = 2.0 mm < 3.175 mm!
+        const auto cSpareProfile = makeRectCage(512.0, 10.0, 712.0, 510.0); cSpare.cage = &cSpareProfile; // 100,000 mm^2 = 10%, gap = 2.0 mm < 3.175 mm!
         cSpare.coordScale = 1.0;
-        cSpare.consumerCount = 0u;
 
         s.contours = {cInstalled, cSpare};
         const auto stock = stock_audit::auditStockBatch(std::span(&s, 1), 3.175, 0.0, false);
@@ -35418,7 +36050,7 @@ static void testHierarchyPrecision(JobSystem& jobs) {
         CHECK(noFlips, "B-21: antiparallel rollers (+Y,-Y) surface cage has zero Möbius width flips");
     }
 
-    // B-22: morph_math::samplePoseTrack delegates Bezier time inversion to anim::solveBezierTime
+    // B-22: Morph uses the same sparse interval and cubic controls as Curves.
     {
         morph_math::PoseCurveTrack tr{};
         morph_math::PoseCurveKey k0{};
@@ -35434,6 +36066,45 @@ static void testHierarchyPrecision(JobSystem& jobs) {
         const f64 exactVal = 8.771053214638599e-6;
         CHECK(std::abs(mv.x - exactVal) < 1e-14,
               "B-22: morph_math::samplePoseTrack matches analytic cubic Bezier at steep handle f=5e-10");
+        tr.base = {-1, -2, -3};
+        tr.keys.clear();
+        std::vector<anim::AxisKey> channel;
+        for (int i = 0; i < 9; ++i) {
+            morph_math::PoseCurveKey k{};
+            k.frame = i * 9;
+            k.v = {double(i * i), double(i), 2000};
+            k.axes = {static_cast<u8>(i % 2)};
+            k.autoFlags = {true, false, false};
+            k.tinMask = k.toutMask = k.hinMask = k.houtMask = 0;
+            tr.keys.push_back(k);
+            if (i % 2 == 0) {
+                anim::AxisKey key{};
+                key.frame = k.frame; key.value = k.v.x;
+                key.mode = static_cast<u8>(anim::KeyMode::Soft);
+                key.autoTangent = 1;
+                channel.push_back(key);
+            }
+        }
+        bool match = true;
+        for (double f : {-2., 0., 9., 17.75, 18., 30.5, 36., 57.5, 63., 100.}) {
+            const auto p = morph_math::samplePoseTrack(tr, f);
+            const auto x = anim::evalTrackAxis(channel.data(), static_cast<u32>(channel.size()),
+                                                anim::TrackKind::Number, -1e6, 1e6, -1, f);
+            match &= p.x == x && std::abs(p.y - std::clamp(f / 9., 1., 7.)) < 1e-12 && p.z == -3;
+        }
+        CHECK(match, "B-22: sparse Morph honors auto and omitted handles, missing axes, endpoints and exact keys");
+        anim::SegmentTime time;
+        const auto eval = [](double a, double b, double v, double f, anim::SegmentTime* reused) {
+            return anim::evalCubicSegment(0., 0., anim::KeyMode::Soft, a, 4.,
+                                          8., v, anim::KeyMode::Soft, -b, -7., f, reused);
+        };
+        bool exact = true;
+        for (int i = 0; i < 96; ++i) {
+            const double a = 0.5 * ((i / 3) % 11), b = 0.3 * ((i / 4) % 13), f = 0.125 * (1 + i / 7);
+            exact &= eval(a, b, i, f, &time) == eval(a, b, i, f, nullptr);
+        }
+        CHECK(exact, "B-22: repeated timing reuses no values and invalidates on either control or time");
+
     }
 }
 
@@ -36370,9 +37041,9 @@ static void testHistoryAndModelling(JobSystem& jobs) {
 
         // C-156 / C-210: stock_audit detects enveloped sheet hole
         stock_audit::StockSheetInput si{}; si.id = "sh"; si.name = "Sh";
-        si.sheetCage = makePolyXZ({{{0, 0}, {100, 0}, {100, 100}, {0, 100}}, {{45, 45}, {55, 45}, {55, 55}, {45, 55}}});
-        stock_audit::StockContourInput pc{}; pc.id = "p"; pc.name = "P"; pc.consumerCount = 1u;
-        pc.cage = makePolyXZ({{{30, 30}, {70, 30}, {70, 70}, {30, 70}}});
+        const auto siProfile = makePolyXZ({{{0, 0}, {100, 0}, {100, 100}, {0, 100}}, {{45, 45}, {55, 45}, {55, 55}, {45, 55}}}); si.sheetCage = &siProfile;
+        stock_audit::StockContourInput pc{}; pc.id = "p"; pc.name = "P"; pc.consumerIds = {"owner"};
+        const auto pcProfile = makePolyXZ({{{30, 30}, {70, 30}, {70, 70}, {30, 70}}}); pc.cage = &pcProfile;
         si.contours.push_back(std::move(pc));
         const auto checked = stock_audit::auditStockBatch(std::span(&si, 1), 0.0, 2.0, true);
         CHECK(checked.ok && checked.sheets.size() == 1u, "C-156/C-210 stock_audit retains sheet with a hole");
@@ -36392,12 +37063,11 @@ static void testHistoryAndModelling(JobSystem& jobs) {
             return {Vec3d{-s, 0, 0}, Vec3d{-s, k, 0}, Vec3d{s, k, 0}, Vec3d{s, 0, 0}};
         };
         const auto s1 = semi(1.0), sBig = semi(4.5e153), sSmall = semi(1e-13);
-        std::vector<spline_sampling::AdaptiveBreak> b1, bBig, bSmall;
-        CHECK(spline_sampling::adaptiveCubicBreaks(s1.data(), 10.0, b1) &&
-                  spline_sampling::adaptiveCubicBreaks(sBig.data(), 10.0, bBig) &&
-                  spline_sampling::adaptiveCubicBreaks(sSmall.data(), 10.0, bSmall) &&
-                  bBig.size() == b1.size() && bSmall.size() == b1.size(),
-              "C-219 spline_sampling adaptiveCubicBreaks is scale-invariant across 1e-13..4.5e153");
+        spline_sampling::AdaptiveBatch sampling;
+        const auto knots = sampling.sample(s1.data(), 10.).size();
+        CHECK(knots && sampling.sample(sBig.data(), 10.).size() == knots &&
+                  sampling.sample(sSmall.data(), 10.).size() == knots,
+              "C-219 adaptive sampling is scale-invariant across 1e-13..4.5e153");
 
         // C-220: spline_generators rejects NaN/+Inf Extrude offset
         SplineCageData sqMm = makePolyXZ({{{0, 0}, {10, 0}, {10, 10}, {0, 10}}});
@@ -36621,17 +37291,16 @@ static void testMorphAndSurfaceEditing() {
 
         // C-166/C-167: UV NaN guards, 400-tile margin=0.05 pack, welded cubic box
         CanonicalMesh uvNanM = primitives::makeCube(1.0f, 1.0f, 1.0f);
-        uv_tools::UvUnwrapParams uvBadA{}; uvBadA.angleLimitDeg = kNanF3d;
-        uv_tools::UvUnwrapParams uvBadM{}; uvBadM.islandMargin = kNanF3d;
-        CHECK(!uv_tools::unwrapUvSmart(uvNanM, uvBadA) && !uv_tools::unwrapUvSmart(uvNanM, uvBadM) &&
-              !uv_tools::projectUvBox(uvNanM, kNanF3d),
-              "C-166 unwrapUvSmart and projectUvBox reject NaN parameters");
-        CHECK(uv_tools::unwrapUvSmart(uvNanM) && !uv_tools::packUvIslands(uvNanM, kNanF3d),
-              "C-166 packUvIslands rejects NaN margin");
-        uv_tools::UvTransformParams uvBadTp{}; uvBadTp.offset = {kNanF3d, 0.0f};
-        const u32 uvSelArr[] = {0u, 1u, 2u};
-        CHECK(!uv_tools::transformUvSelection(uvNanM, uvSelArr, uvBadTp),
-              "C-166 transformUvSelection rejects NaN offset");
+        CHECK(!test::projectUv(uvNanM, uv_tools::UnwrapMethod::Atlas, kNanF3d) &&
+              !test::projectUv(uvNanM, uv_tools::UnwrapMethod::Box, .01, kNanF3d) && !uvNanM.hasAuthoredUv,
+              "C-166 Atlas and Box reject NaN padding and scale before committing");
+        uvNanM.positions.front().z = kNanF3d;
+        CHECK(!uv_tools::projectUvBox(uvNanM) && !test::projectUv(uvNanM), "C-166 reject non-finite source coordinates");
+        editor::uv::TransformPlan uvBadTp;
+        std::string uvError;
+        const f64 uvOffset[] = {kNanD3d, 0};
+        CHECK(editor::uv::validateTransformRequest(std::span<const f64>(uvOffset), {}, false, false, 0, {},
+                  false, .01, uvBadTp, uvError) != editor::uv::Status::Ok, "C-166 UV transform rejects NaN offset");
         CanonicalMesh tile400{};
         for (u32 ti = 0; ti < 400u; ++ti) {
             const f32 ox = static_cast<f32>(ti % 20u) * 2.0f;
@@ -36645,10 +37314,11 @@ static void testMorphAndSurfaceEditing() {
         }
         tile400.computeCreaseNormals();
         tile400.recomputeBounds();
-        uv_tools::UvUnwrapParams tileP{}; tileP.angleLimitDeg = 45.0f; tileP.islandMargin = 0.05f;
-        CHECK(uv_tools::unwrapUvSmart(tile400, tileP) &&
-                  uv_tools::computeUvIslands(tile400).size() == 400u,
-              "C-167 shelf packer handles 400 islands at margin=0.05");
+        uv_tools::LoopStats tileStats;
+        CHECK(test::projectUv(tile400, uv_tools::UnwrapMethod::Atlas, .05) &&
+              uv_tools::measureUv(tileStats, tile400.uvs, {}, SIZE_MAX, tile400.indices) &&
+              !tileStats.outside && tileStats.islands == 800,
+              "C-167 Atlas packs both triangles of 400 disjoint tiles at padding .05");
         CanonicalMesh weldCube{};
         weldCube.positions = {
             {0,0,0},{1,0,0},{1,1,0},{0,1,0},{0,0,1},{1,0,1},{1,1,1},{0,1,1}
@@ -36659,10 +37329,12 @@ static void testMorphAndSurfaceEditing() {
         };
         weldCube.computeCreaseNormals();
         weldCube.recomputeBounds();
-        const bool cbOk = uv_tools::applyCubicBoxProjection(weldCube, Mat4d::identity());
-        const auto cbDiag = uv_tools::computeUvDiagnostics(weldCube);
-        CHECK(cbOk && cbDiag.degenerateTris == 0u && cbDiag.uvCoverage > 5.5f,
-              "C-167 applyCubicBoxProjection splits welded cube corners cleanly");
+        uv_tools::LoopStats cbDiag;
+        f32 coverage = 0;
+        CHECK(uv_tools::projectUvBox(weldCube) &&
+              uv_tools::measureUv(cbDiag, weldCube.uvs, {}, SIZE_MAX, weldCube.indices, &coverage) &&
+              coverage == 6 && cbDiag.area == 6,
+              "C-167 physical box projection gives the welded unit cube six square metres of UV area");
 
         // C-170: bevelCage rejects negative and NaN size
         SplineCageData bevSq = spline_edit::makeSquareSpline(0.1, 0.1);
@@ -38145,27 +38817,28 @@ static void testPlantAndTrackInputs(JobSystem& jobs) {
     // C-278/C-284/C-285/C-286: OOB index rejection in retopology, uv_tools & canonical_mesh
     CanonicalMesh oobM = primitives::makeCube(10.0f, 10.0f, 10.0f);
     oobM.indices[0] = 0x3FFFFFFFu;
+    uv_tools::LoopStats oobStats;
     CanonicalMesh retopoOut{};
     cad::RetopoParams rp{}; rp.targetTriangles = 4u;
     const u32 selF[1] = {0u};
     CHECK(!cad::subdivideMesh(oobM, 1u, false, retopoOut) &&
           !cad::retopologizeSelectedFaces(oobM, selF, rp, retopoOut) &&
-          !uv_tools::projectUvBox(oobM, 1.0f) &&
-          !uv_tools::projectUvPlanar(oobM, 1u) &&
-          !uv_tools::unwrapUvSmart(oobM, {}) &&
-          uv_tools::computeUvDiagnostics(oobM).triCount == 0u &&
+          !uv_tools::projectUvBox(oobM) &&
+          !test::projectUv(oobM, uv_tools::UnwrapMethod::Planar) &&
+          !test::projectUv(oobM) &&
+          !uv_tools::measureUv(oobStats, oobM.uvs, {}, SIZE_MAX, oobM.indices) &&
           buildMeshlets(oobM).meshlets.empty(),
           "C-278/C-284..286 retopo/uv_tools/canonical_mesh reject OOB indices");
     oobM.computeSmoothNormals();
 
-    // C-285: projectUvPlanar handles >1e30f coordinates without hardcoded 1e30f clamp
+    // C-285: Planar unwrap handles >1e30f coordinates without hardcoded 1e30f clamp
     CanonicalMesh farM = primitives::makeCube(1e29f, 1e29f, 1e29f);
     for (Vec3f& p : farM.positions) p.x += 2e30f;
-    const bool farPlanarOk = uv_tools::projectUvPlanar(farM, 1u);
+    const bool farPlanarOk = test::projectUv(farM, uv_tools::UnwrapMethod::Planar, .02);
     f32 minU = std::numeric_limits<f32>::infinity(), maxU = -std::numeric_limits<f32>::infinity();
     for (const Vec2f& uv : farM.uvs) { minU = std::min(minU, uv.x); maxU = std::max(maxU, uv.x); }
     CHECK(farPlanarOk && minU >= 0.0f && minU <= 0.05f && maxU >= 0.95f && maxU <= 1.0f,
-          "C-285 projectUvPlanar uses +/-inf bounds for >1e30f coordinates");
+          "C-285 Planar unwrap uses +/-inf bounds for >1e30f coordinates");
 
     // C-272: connectMeshes rejects NaN transform and applyLogicalVertexDelta rejects NaN matrix
     CanonicalMesh cm1 = primitives::makeCube(1.0f, 1.0f, 1.0f);
@@ -38369,7 +39042,7 @@ static void testStockHierarchy() {
     const auto links = projectStock(tree, stock, rows, {}, true);
     u32 used = 0;
     for (u32 i = stock[n-1].firstUse; i != none && used < n; i = stock[i].nextUse) ++used;
-    CHECK(!links && used == n-1 && stock[0].source == n-1, "Stock resolves deep shared Instance paths in input order");
+    CHECK(!links && used == n-1 && stock[0].profile == n-1 && stock[0].source == 1, "Stock resolves deep shared Instance paths in input order");
     stock[n-1] = {S::Instance, 0};
     CHECK(projectStock(tree, stock, rows, {}, true) == none, "Stock rejects Instance cycles");
     tree[0].parent = 0;

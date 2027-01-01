@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+namespace frame::spline_sampling { class AdaptiveBatch; }
+
 namespace frame::fast_patch {
 
 constexpr u32 kFastRmfSteps = 16u;
@@ -316,7 +318,8 @@ struct IncidentJobs {
 
 // The returned span borrows scratch or the shared two endpoints.
 [[nodiscard]] std::span<const f64> cadEdgeKnots(Vec3d a, Vec3d b, Vec3d ha, Vec3d hb, f64 angle,
-                                                u32 count, std::vector<f64>& scratch);
+                                                u32 count, std::vector<f64>& scratch,
+                                                spline_sampling::AdaptiveBatch& batch);
 struct CadEdgeSampler {
     Vec3d cp[4];
     CadEdgeSampler(Vec3d a, Vec3d b, Vec3d ha, Vec3d hb);

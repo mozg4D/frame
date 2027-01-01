@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "core/ui_controls.hpp"
 #include "gpu/dx12_context.hpp"
 
 #include <windows.h>
@@ -74,7 +75,8 @@ struct WindowInputState {
 
     void trackPressDistance(f32 x, f32 y) {
         const f32 dx = x - pressStartX, dy = y - pressStartY;
-        dragged |= dx * dx + dy * dy > (touchActive ? 36.0f : 16.0f);
+        const f32 travel = ui::clickTravelPx(touchActive);
+        dragged |= dx * dx + dy * dy > travel * travel;
     }
 
     void releaseLeft(f32 x, f32 y, bool inside, bool chorded) {

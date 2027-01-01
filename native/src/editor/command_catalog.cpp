@@ -1235,7 +1235,7 @@ constexpr CommandSpec definitions[] = {
     {Operation::BeltRoute, "belt.route", Atomic | PublishesScene, ResultType::Handler,
      R"help(Solve exact belt pitch-line routing (external/internal common tangents, 3D span twists, pulley wrap angles, invariant pitch length) using the shared C++23/WASM kernel, and optionally create a pitch-line spline or 3D belt surface in 1 Undo.)help", &beltRouteInput},
     {Operation::StockAudit, "stock.audit", ReadOnly | Atomic, ResultType::Handler,
-     R"help(Audit stock sheet cut layouts using the shared C++23/WASM kernel: separate consumed (installed) part area from unconsumed spares and flag contour gaps below cutterAllowance.)help", &stockAuditInput},
+     R"help(Measure installed area, useful spares and contour gaps below cutterAllowance. Explicit links take priority. Repeated solids consume matching copies of their profile on the same sheet in object order.)help", &stockAuditInput},
     {Operation::ViewWindows, "view.windows", ReadOnly | Atomic | NoEntities, ResultType::Handler,
      R"help(Inspect main and additional independent camera instances sharing one live scene and GPU device.)help", &noArguments},
     {Operation::ViewWindow, "view.window", CloseView | NoEntities, ResultType::Handler,

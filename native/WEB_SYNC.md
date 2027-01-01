@@ -14,6 +14,10 @@ Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for acceptance criteria.
 
 [Clearance](src/editor/clearance_measurement.hpp) uses typed intervals, transformed copies and borrowed geometry. WebGPU supplies reductions or the requested surfaces. The core emits the reply directly to the desktop record or the browser FrameValue tape. Run `clearance-interchange` with both GPU hosts, including exclusions, reversed sweeps and return saves. HASH texture slots with authored identities survive interchange. Omit a generated neutral material only when it has no owner.
 
+[ControlInsert](src/geometry/spline_authoring.cpp) subdivides the source cubic, assigns IDs and places reverse occurrences. Check the inserted vertex and the next edit after Undo in both applications. [Material layouts](cmake/material_layout.py) derive their field order from the same definitions as the native record. Exercise UV seams on shared points with both Morph and keyed point positions. Restore the original aliases on Undo and retain the authored rows across HASH.
+
+[StockLayout](src/editor/stock_layout.cpp) resolves the physical blanks on each sheet through nested Instance pivots. Both hosts supply the requested cages, transforms and generator occurrence counts. Explicit references take priority over repeated solids. Only equal placements of the same profile on the same sheet can satisfy additional uses. A spare has no matching consumer in the scene. The label alone cannot identify a part. Run the paired `stock/` cases after changing Instance, Symmetry or Cloner evaluation.
+
 ## Navigation and surface visibility
 
 [Cursor zoom and the UV view](src/core/pure_math.cpp) consume wheel motion, drag deltas and pinch distances in both editors. The window adapters supply pane dimensions, pointer positions and device units. Compare the anchor before and after a gesture with `camera-lines-cpu`, `viewLive` and `highresTexturesUv`. Check projection representability after computing the requested scale.

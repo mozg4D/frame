@@ -54,6 +54,9 @@ struct NumericOptions {
 
 NumericOptions numericOptions(std::string_view key) noexcept;
 
+// Apply one borrowed material.create field. Stop at the first error.
+Status setCreateParameter(std::string_view key, f64 value, MaterialRecord& out, std::string& outError);
+
 // Canonical material.create parameter & name validator (zero host drift).
 // Accepts all MaterialRecord::setNumber keys & aliases. Empty/omitted name defaults
 // to "Material" (API) or "mat<existingCount>" (shelfDefault=true).

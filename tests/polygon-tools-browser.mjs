@@ -647,7 +647,13 @@ async function cageInteractionChecks(page) {
         check('Ctrl splits at the preview and connects the new vertex',Object.values(d.vertices).some(([x,y])=>Math.abs(x)<.02&&Math.abs(y+50)<.001)&&Object.keys(d.segments).length===6,d);
         await call('edit.history',{action:'undo'});
         await page.keyboard.down('Control');
-        await page.mouse.click(...await project([5,5,0]));
+        const freePoint=await project([5,5,0]);
+        await page.mouse.move(...freePoint);await page.mouse.down();
+        await page.keyboard.press('Escape');await page.mouse.up();
+        const cancelled=(await call('spline.inspect',{id})).data;
+        check('Escape cancels an unfinished Ctrl extension',Object.keys(cancelled.vertices).length===4&&
+          Object.keys(cancelled.segments).length===4,cancelled);
+        await page.mouse.click(...freePoint);
         await call('scene.inspect');
         await hover(vertex,[4,3],'Ctrl keeps snapping after a free point');
         await page.mouse.down();await page.mouse.up();await page.keyboard.up('Control');

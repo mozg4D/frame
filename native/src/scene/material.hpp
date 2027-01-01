@@ -10,11 +10,12 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace frame {
 
-// Canonical Frame map slot order (matches index.html frameMapFields[0..7] byte-for-byte)
+// Serialized map order. The web binding derives its asset names from these slots.
 enum MaterialMapSlot : u32 {
     kMapColor      = 0,
     kMapOpacity    = 1,
@@ -55,17 +56,9 @@ struct TextureAssetRecord {
     u32             height = 0;
 };
 
-// Canonical 20-parameter Frame Material (matches index.html frameMaterialKeys[0..19] & frameMaterialDefaults)
-// Keys:
-//   0:h (0..360)   1:s (0..100)  2:l (0..100)  3:emm (>=0)
-//   4:rough (0..100) 5:metal (0..100) 6:opac (0..100 transparency!) 7:bump (>=0)
-//   8:opacityChannel (0..4, def 4) 9:roughChannel (0..4, def 0)
-//  10:metalChannel (0..4, def 0)  11:aoChannel (0..4, def 0)
-//  12:alphaMode (0..3, def 0)     13:alphaCutoff (0..100, def 50)
-//  14:aoStrength (0..100, def 100) 15:heightBump (signed, def 0)
-//  16:normalY (+1/-1, def 1)      17:ior (def 1.5)
-//  18:sss (0..100, def 0)         19:sssRadius (def 1.0)
+// The HASH order and web boot data come from this record and withParameters.
 struct MaterialRecord {
+    static constexpr std::string_view generatedName = "Default";
     Guid128     uid{};
     std::string name = "Material";
 
@@ -214,7 +207,7 @@ struct MaterialRecord {
         f64 min = 0.0;
         f64 max = 100.0;
     };
-    static Scalar scalar(std::string_view key) {
+    static constexpr Scalar scalar(std::string_view key) {
         if (key == "h" || key == "hue") return {&MaterialRecord::h, 0, 360};
         if (key == "s" || key == "saturation") return {&MaterialRecord::s};
         if (key == "l" || key == "lightness") return {&MaterialRecord::l};
@@ -250,25 +243,26 @@ struct MaterialRecord {
         return true;
     }
 
-    std::array<f64, 20> toParamsArray() const {
-        return {
-            h, s, l, emm,
-            rough, metal, opac, bump,
-            static_cast<f64>(opacityChannel),
-            static_cast<f64>(roughChannel),
-            static_cast<f64>(metalChannel),
-            static_cast<f64>(aoChannel),
-            static_cast<f64>(alphaMode),
-            alphaCutoff, aoStrength, heightBump,
-            normalY, ior, sss, sssRadius
-        };
+    // HASH visits parameters in declaration order. The session protocol
+    // visits the same fields grouped by their original numeric type.
+    static constexpr decltype(auto) withParameters(auto& m, auto&& visit) {
+        return visit(m.h, m.s, m.l, m.emm, m.rough, m.metal, m.opac, m.bump,
+                     m.opacityChannel, m.roughChannel, m.metalChannel, m.aoChannel, m.alphaMode,
+                     m.alphaCutoff, m.aoStrength, m.heightBump, m.normalY, m.ior, m.sss, m.sssRadius);
+    }
+
+    static constexpr size_t parameterCount = 20;
+    constexpr std::array<f64, parameterCount> toParamsArray() const {
+        return withParameters(*this, [](auto... field) {
+            return std::array<f64, sizeof...(field)>{static_cast<f64>(field)...};
+        });
     }
 
     // Only callers that own the generated placeholder can omit it. An
     // authored UID is meaningful even for a byte-identical first row.
     static bool omitGeneratedDefault(std::string_view label, std::span<const f64> params,
                                      bool mapped, bool referenced, bool animated) {
-        return !mapped && !referenced && !animated && label == "Default" &&
+        return !mapped && !referenced && !animated && label == generatedName &&
                std::ranges::equal(params, MaterialRecord{}.toParamsArray());
     }
 
@@ -278,39 +272,72 @@ struct MaterialRecord {
                                     mapAssets != defaults.mapAssets || mapGuids != defaults.mapGuids, referenced, animated);
     }
 
-    bool applyParamsArray(std::span<const f64> p) {
-        auto get = [&](size_t i, f64 def) -> f64 {
-            return (i < p.size() && std::isfinite(p[i])) ? p[i] : def;
+    // HASH v1 carries no discriminator for the former translucency column.
+    // A valid current row always wins, including one with trailing metadata.
+    // A reader only needs the first 21 doubles and the original row length.
+    static size_t normalizeHashParameters(std::span<f64> p, size_t count) {
+        if (count < 8 || p.size() < std::min(count, parameterCount + 1)) return 0;
+        constexpr auto hue = scalar("h"), percent = scalar("s"), strength = scalar("emm");
+        constexpr auto height = scalar("heightBump"), refraction = scalar("ior"), radius = scalar("sssRadius");
+        const auto valid = [&](size_t i, Scalar field) {
+            return i >= count || (p[i] >= field.min && p[i] <= field.max);
         };
-        const f64 path = get(p.size() == 21u ? 20 : 19, 1.0);
-        if (get(3, 0.0) > maxStrength || get(7, 0.0) > maxStrength ||
-            std::abs(get(15, 0.0)) > maxStrength || path > maxRadius) return false;
-        h              = std::clamp(get(0, 0.0), 0.0, 360.0);
-        s              = std::clamp(get(1, 0.0), 0.0, 100.0);
-        l              = std::clamp(get(2, 50.0), 0.0, 100.0);
-        emm            = std::max(0.0, get(3, 0.0));
-        rough          = std::clamp(get(4, 50.0), 0.0, 100.0);
-        metal          = std::clamp(get(5, 0.0), 0.0, 100.0);
-        opac           = std::clamp(get(6, 0.0), 0.0, 100.0);
-        bump           = std::max(0.0, get(7, 0.0));
-        opacityChannel = static_cast<u32>(std::round(std::clamp(get(8, 4.0), 0.0, 4.0)));
-        roughChannel   = static_cast<u32>(std::round(std::clamp(get(9, 0.0), 0.0, 4.0)));
-        metalChannel   = static_cast<u32>(std::round(std::clamp(get(10, 0.0), 0.0, 4.0)));
-        aoChannel      = static_cast<u32>(std::round(std::clamp(get(11, 0.0), 0.0, 4.0)));
-        alphaMode      = static_cast<u32>(std::round(std::clamp(get(12, 0.0), 0.0, 3.0)));
-        alphaCutoff    = std::clamp(get(13, 50.0), 0.0, 100.0);
-        aoStrength     = std::clamp(get(14, 100.0), 0.0, 100.0);
-        heightBump     = get(15, 0.0);
-        normalY        = get(16, 1.0) < 0.0 ? -1.0 : 1.0;
-        if (p.size() == 21u) {
-            // Legacy 21-slot material record: [0..16, translucency(0..100), ior(1..4), sss(0..100), sssRadius]
-            const f64 trans = std::clamp(get(17, 0.0), 0.0, 100.0);
-            ior             = std::clamp(get(18, 1.5), 1.0, 4.0);
-            sss             = std::clamp(std::max(get(19, 0.0), std::min(100.0, trans * 2.0)), 0.0, 100.0);
-        } else {
-            ior            = std::clamp(get(17, 1.5), 1.0, 4.0);
-            sss            = std::clamp(get(18, 0.0), 0.0, 100.0);
+        if (!valid(0, hue) || !valid(1, percent) || !valid(2, percent) || !valid(3, strength) ||
+            !valid(4, percent) || !valid(5, percent) || !valid(6, percent) || !valid(7, strength) ||
+            !valid(13, percent) || !valid(14, percent) || !valid(15, height) ||
+            (count > 16 && std::abs(p[16]) != 1.0)) return 0;
+        // A stored Blend mode (3) is valid even though the editor menu stops at Mask.
+        for (size_t i = 8; i < std::min(count, size_t{13}); ++i)
+            if (p[i] < 0 || p[i] > (i == 12 ? 3 : 4) || std::trunc(p[i]) != p[i]) return 0;
+        if (valid(17, refraction) && valid(18, percent) && valid(19, radius))
+            return std::min(count, parameterCount);
+        if (count != parameterCount + 1 || !valid(17, percent) || !valid(18, refraction) ||
+            !valid(19, percent) || !valid(20, radius)) return 0;
+        const f64 trans = std::min(100.0, p[17] * 2.0);
+        p[17] = p[18];
+        p[18] = trans == 0 && p[19] == 0 ? trans + p[19] : std::max(trans, p[19]);
+        p[19] = p[20];
+        return parameterCount;
+    }
+
+    bool applyParamsArray(std::span<const f64> p) {
+        // Direct in-memory documents can bypass the HASH decoder.
+        if (p.size() == parameterCount + 1) {
+            std::array<f64, parameterCount + 1> normalized;
+            std::ranges::copy(p, normalized.begin());
+            if (!normalizeHashParameters(normalized, normalized.size())) return false;
+            size_t i = 0;
+            withParameters(*this, [&](auto&... field) {
+                ((field = static_cast<std::remove_cvref_t<decltype(field)>>(normalized[i++])), ...);
+            });
+            return true;
         }
+        static const auto defaults = MaterialRecord{}.toParamsArray();
+        auto get = [&](size_t i) -> f64 {
+            return i < p.size() && std::isfinite(p[i]) ? p[i] : defaults[i];
+        };
+        const f64 path = get(19);
+        if (get(3) > maxStrength || get(7) > maxStrength ||
+            std::abs(get(15)) > maxStrength || path > maxRadius) return false;
+        h              = std::clamp(get(0), 0.0, 360.0);
+        s              = std::clamp(get(1), 0.0, 100.0);
+        l              = std::clamp(get(2), 0.0, 100.0);
+        emm            = std::max(0.0, get(3));
+        rough          = std::clamp(get(4), 0.0, 100.0);
+        metal          = std::clamp(get(5), 0.0, 100.0);
+        opac           = std::clamp(get(6), 0.0, 100.0);
+        bump           = std::max(0.0, get(7));
+        opacityChannel = static_cast<u32>(std::round(std::clamp(get(8), 0.0, 4.0)));
+        roughChannel   = static_cast<u32>(std::round(std::clamp(get(9), 0.0, 4.0)));
+        metalChannel   = static_cast<u32>(std::round(std::clamp(get(10), 0.0, 4.0)));
+        aoChannel      = static_cast<u32>(std::round(std::clamp(get(11), 0.0, 4.0)));
+        alphaMode      = static_cast<u32>(std::round(std::clamp(get(12), 0.0, 3.0)));
+        alphaCutoff    = std::clamp(get(13), 0.0, 100.0);
+        aoStrength     = std::clamp(get(14), 0.0, 100.0);
+        heightBump     = get(15);
+        normalY        = get(16) < 0.0 ? -1.0 : 1.0;
+        ior            = std::clamp(get(17), 1.0, 4.0);
+        sss            = std::clamp(get(18), 0.0, 100.0);
         sssRadius = std::max(minRadius, path);
         return true;
     }

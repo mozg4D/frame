@@ -204,6 +204,10 @@ struct CanonicalMesh {
     void recomputeBounds();
     void captureSourceRows();
     bool hasSourceRows() const;
+    // Apply packed per-corner values to a staged mesh. Keep every authored
+    // vertex and its normal. Split shading rows only where corner UVs disagree.
+    bool assignCornerUvs(std::span<const Vec2f> values, std::vector<u32>* splitSources = nullptr,
+                         std::optional<std::span<const u32>> faces = {}, std::span<const u8> membership = {});
     void computeSmoothNormals();
     // Computes shading normals respecting `creaseAngleDeg` (edges strictly above angle are hard)
     // and optionally splits face-varying corner UVs (`3 * triCount`) into per-vertex `uvs`.

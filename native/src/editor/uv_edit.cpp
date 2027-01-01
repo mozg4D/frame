@@ -1,4 +1,5 @@
 #include "editor/uv_edit.hpp"
+#include "core/expansion_budget.hpp"
 
 #include <algorithm>
 #include <array>
@@ -40,7 +41,7 @@ Status parseUnwrapRequest(std::string_view method,
                           std::string_view axis,
                           f64 padding,
                           f64 scale,
-                          UnwrapPlan& out,
+                          uv_tools::UvFaces& out,
                           std::string& outError) {
     out = {};
     outError.clear();
@@ -79,19 +80,20 @@ Status parseUnwrapRequest(std::string_view method,
     return Status::Ok;
 }
 
-Status validateTransformRequest(std::span<const f64> translate,
-                                std::span<const f64> scale,
+Status validateTransformRequest(VectorInput translateInput,
+                                VectorInput scaleInput,
                                 bool flipU,
                                 bool flipV,
                                 f64 rotateDeg,
-                                std::span<const f64> pivot,
+                                VectorInput pivotInput,
                                 bool normalize,
                                 f64 padding,
                                 TransformPlan& out,
                                 std::string& outError) {
     out = {};
     outError.clear();
-    if (!translate.empty()) {
+    if (translateInput) {
+        const auto translate = *translateInput;
         if (translate.size() != 2u || !finiteF32(translate[0]) || !finiteF32(translate[1])) {
             outError = "UV translate requires [u, v] finite numbers in Float32 range";
             return Status::InvalidArgument;
@@ -99,7 +101,8 @@ Status validateTransformRequest(std::span<const f64> translate,
         out.tx = translate[0];
         out.ty = translate[1];
     }
-    if (!scale.empty()) {
+    if (scaleInput) {
+        const auto scale = *scaleInput;
         if (scale.size() == 2u) {
             if (!finiteF32(scale[0]) || !finiteF32(scale[1])) {
                 outError = "UV scale must be finite in Float32 range";
@@ -128,7 +131,8 @@ Status validateTransformRequest(std::span<const f64> translate,
     }
     out.rotateDeg = rotateDeg;
 
-    if (!pivot.empty()) {
+    if (pivotInput) {
+        const auto pivot = *pivotInput;
         if (pivot.size() != 2u || !std::isfinite(pivot[0]) || !std::isfinite(pivot[1])) {
             outError = "UV pivot requires [u, v] finite numbers";
             return Status::InvalidArgument;
@@ -147,29 +151,146 @@ Status validateTransformRequest(std::span<const f64> translate,
     return Status::Ok;
 }
 
-Status validateUvSubset(std::span<const i64> indices,
-                        u32 maxCount,
-                        bool deduplicate,
-                        std::vector<u32>& out,
-                        std::string& outError) {
+Status validateUvSubset(std::span<const f64> indices, u32 maxCount,
+                        std::vector<u8>* membership, std::vector<u32>& out, std::string& outError) {
     out.clear();
     outError.clear();
-    out.reserve(indices.size());
-    std::vector<u8> seen;
-    if (deduplicate && maxCount > 0u) seen.assign(maxCount, 0u);
-    for (i64 v : indices) {
-        if (v < 0 || static_cast<u64>(v) >= maxCount) {
+    if (membership) membership->clear();
+    if (indices.empty()) return Status::Ok;
+    auto budget = ExpansionBudget::forRequest(u64(indices.size()) * sizeof(u32) + (membership ? maxCount : 0));
+    if (!budget.reserve(out, indices.size()) || (membership && !budget.reserve(*membership, maxCount))) {
+        outError = "Insufficient memory for UV selection";
+        return Status::InvalidArgument;
+    }
+    if (membership) membership->resize(maxCount);
+    for (const auto v : indices) {
+        if (!(v >= 0 && v < maxCount && std::floor(v) == v)) {
             outError = "Invalid UV element index";
             return Status::InvalidArgument;
         }
-        const u32 uv = static_cast<u32>(v);
-        if (deduplicate) {
-            if (seen[uv]) continue;
-            seen[uv] = 1u;
+        const auto element = static_cast<u32>(v);
+        if (membership) {
+            if ((*membership)[element]) continue;
+            (*membership)[element] = 1;
         }
-        out.push_back(uv);
+        out.push_back(element);
     }
     return Status::Ok;
+}
+
+namespace {
+// Read from the staged source throughout. Normalization recomputes the affine
+// result in Float64 instead of materializing a double buffer for every face.
+template<class Visit, class Write>
+bool transformPoints(const TransformPlan& plan, Visit visit, Write write) {
+    const auto bounds = [&](auto project) {
+        Vec2d lo{INFINITY, INFINITY}, hi{-INFINITY, -INFINITY};
+        visit([&](Vec2d input, size_t) {
+            const Vec2d p = project(input);
+            lo = {std::min(lo.x, p.x), std::min(lo.y, p.y)};
+            hi = {std::max(hi.x, p.x), std::max(hi.y, p.y)};
+            return true;
+        });
+        return std::pair{lo, hi};
+    };
+    Vec2d pivot{plan.pu, plan.pv};
+    if (!plan.hasPivot) {
+        const auto [lo, hi] = bounds([](Vec2d p) { return p; });
+        pivot = (lo + hi) * .5;
+    }
+    const f64 angle = plan.rotateDeg * kPiD / 180, c = std::cos(angle), s = std::sin(angle);
+    const auto affine = [=](Vec2d p) {
+        const f64 x = (p.x - pivot.x) * plan.sx, y = (p.y - pivot.y) * plan.sy;
+        return Vec2d{pivot.x + x * c - y * s + plan.tx, pivot.y + x * s + y * c + plan.ty};
+    };
+    Vec2d origin{};
+    f64 extent = 1, span = 1;
+    if (plan.normalize) {
+        const auto [lo, hi] = bounds(affine);
+        origin = lo;
+        extent = std::max({1e-6, hi.x - lo.x, hi.y - lo.y});
+        span = 1 - 2 * plan.padding;
+    }
+    return visit([=](Vec2d input, size_t index) {
+        auto p = affine(input);
+        if (plan.normalize) p = {plan.padding + (p.x - origin.x) / extent * span,
+                                 plan.padding + (p.y - origin.y) / extent * span};
+        if (!std::isfinite(static_cast<f32>(p.x)) || !std::isfinite(static_cast<f32>(p.y))) return false;
+        write(index, input, p);
+        return true;
+    });
+}
+} // namespace
+
+bool TransformPlan::apply(std::span<Vec2d> points) const {
+    const auto visit = [&](auto fn) {
+        for (size_t i = 0; i < points.size(); ++i) if (!fn(points[i], i)) return false;
+        return true;
+    };
+    return points.empty() || transformPoints(*this, visit, [&](size_t i, Vec2d, Vec2d p) { points[i] = p; });
+}
+
+bool TransformPlan::applyFaces(std::span<const Vec2f> source, std::span<const u32> indices,
+                               std::optional<std::span<const u32>> faces, std::span<Vec2f> destination,
+                               bool& changed, std::string& error) const {
+    error.clear();
+    changed = false;
+    const bool indexed = !indices.empty();
+    const size_t corners = indexed ? indices.size() : source.size();
+    const size_t triangles = corners / 3;
+    const size_t selected = faces ? faces->size() : triangles;
+    if (corners % 3 || selected > triangles || destination.size() != (indexed ? selected * 3 : corners)) {
+        error = "Invalid UV corner layout";
+        return false;
+    }
+    if (!selected) return true;
+    const auto base = [&](size_t face) { return (faces ? size_t((*faces)[face]) : face) * 3; };
+    if (faces) for (u32 face : *faces) if (face >= triangles) {
+        error = "Invalid face index";
+        return false;
+    }
+    if (indexed) {
+        for (size_t face = 0; face < selected; ++face) {
+            const size_t offset = base(face);
+            for (size_t k = 0; k < 3; ++k) {
+                const auto vertex = indices[offset + k];
+                if (vertex >= source.size()) {
+                    error = "Invalid UV index";
+                    return false;
+                }
+                destination[3 * face + k] = source[vertex];
+            }
+        }
+        source = destination;
+        faces.reset();
+    }
+    const auto visit = [source, faces](auto fn) {
+        if (!faces) {
+            for (size_t i = 0; i < source.size(); ++i)
+                if (!fn(Vec2d{source[i].x, source[i].y}, i)) return false;
+        } else for (u32 face : *faces) {
+            const size_t offset = size_t(face) * 3;
+            for (size_t i = offset; i < offset + 3; ++i)
+                if (!fn(Vec2d{source[i].x, source[i].y}, i)) return false;
+        }
+        return true;
+    };
+    bool dirty = false;
+    const auto write = [indexed, destination, &dirty](size_t index, Vec2d previous, Vec2d p) {
+        Vec2f next{static_cast<f32>(p.x), static_cast<f32>(p.y)};
+        if (!dirty && (previous.x != next.x || previous.y != next.y)) dirty = true;
+        if (!indexed) {
+            if (previous.x == next.x) next.x = static_cast<f32>(previous.x);
+            if (previous.y == next.y) next.y = static_cast<f32>(previous.y);
+        }
+        destination[index] = next;
+    };
+    if (transformPoints(*this, visit, write)) {
+        changed = dirty;
+        return true;
+    }
+    error = "UV transform produced non-finite coordinates";
+    return false;
 }
 
 bool parseCssColorRgba8(std::string_view raw, u32 defaultRgba, u32& outRgba) noexcept {
@@ -283,69 +404,24 @@ Status validateTemplateOptions(f64 width,
     return Status::Ok;
 }
 
-Status validatePatchUvSet(u32 cellCount,
-                          std::span<const u32> cellSides,
-                          std::span<const u32> targetIndices,
-                          std::span<const u32> loopOffsets,
-                          std::span<const Vec2d> newCoords,
-                          std::span<const u32> oldOffsets,
-                          std::span<const Vec2d> oldCoords,
-                          bool& outChanged,
-                          std::string& outError) {
-    outChanged = false;
-    outError.clear();
-    if (cellCount == 0u || cellSides.size() < cellCount) {
-        outError = "Spline patch has no resolved cells";
-        return Status::NotReady;
-    }
-    if (targetIndices.empty()) {
-        outError = "cells must not be empty";
+Status patchLoopChange(std::span<const Vec2d> before, std::span<const Vec2d> next,
+                       std::optional<size_t> sides, bool& changed, std::string& error) {
+    changed = false;
+    if (sides && next.size() != *sides) {
+        error = "UV corner count does not match the cell";
         return Status::InvalidArgument;
     }
-    if (loopOffsets.size() != targetIndices.size() + 1u ||
-        loopOffsets.back() != newCoords.size()) {
-        outError = "Invalid UV loop offsets";
-        return Status::InvalidArgument;
-    }
-    const bool hasOld = (oldOffsets.size() == cellCount + 1u && oldOffsets.back() == oldCoords.size());
-    for (size_t k = 0; k < targetIndices.size(); ++k) {
-        const u32 ci = targetIndices[k];
-        if (ci >= cellCount) {
-            outError = "Unknown spline patch cell";
+    if (next.empty()) return Status::Ok;
+    bool different = before.size() != next.size();
+    for (size_t i = 0; i < next.size(); ++i) {
+        const auto p = next[i];
+        if (sides && (!finiteF32(p.x) || !finiteF32(p.y))) {
+            error = "UV coordinates overflow finite Float32 range";
             return Status::InvalidArgument;
         }
-        const u32 beg = loopOffsets[k];
-        const u32 end = loopOffsets[k + 1u];
-        if (end < beg || (end - beg) != cellSides[ci]) {
-            outError = "UV corner count does not match the cell";
-            return Status::InvalidArgument;
-        }
-        for (u32 j = beg; j < end; ++j) {
-            if (!finiteF32(newCoords[j].x) || !finiteF32(newCoords[j].y)) {
-                outError = "UV coordinates overflow finite Float32 range";
-                return Status::InvalidArgument;
-            }
-        }
-        if (!outChanged) {
-            if (!hasOld) {
-                outChanged = true;
-            } else {
-                const u32 ob = oldOffsets[ci];
-                const u32 oe = oldOffsets[ci + 1u];
-                if (oe < ob || (oe - ob) != (end - beg)) {
-                    outChanged = true;
-                } else {
-                    for (u32 j = 0; j < (end - beg); ++j) {
-                        if (oldCoords[ob + j].x != newCoords[beg + j].x ||
-                            oldCoords[ob + j].y != newCoords[beg + j].y) {
-                            outChanged = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        if (!different && (p.x != before[i].x || p.y != before[i].y)) different = true;
     }
+    changed = different;
     return Status::Ok;
 }
 

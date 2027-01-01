@@ -597,7 +597,7 @@ SurfaceCellBuildOutput tessellate(const char* name, Edges edges, i32 angle, Shel
     input.edges = std::move(edges);
     input.angleMax = angle;
     std::vector<std::vector<EdgeSamplePoint>> storage(input.edges.size());
-    std::vector<spline_sampling::AdaptiveBreak> scratch;
+    spline_sampling::AdaptiveBatch scratch;
     for (size_t i = 0; i < input.edges.size(); ++i) {
         const auto& cp = input.edges[i].cp;
         for (const auto& k : spline_sampling::segmentKnots(cp.data(),cp[1]-cp[0],cp[2]-cp[3],angle,scratch))

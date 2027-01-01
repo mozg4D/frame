@@ -93,7 +93,7 @@ async function cpu() {
   const {loadActualBrowserFrameWasmCore}=await load('wasm-browser-core');
   const core=await loadActualBrowserFrameWasmCore(),html=readFileSync(join(root,'index.html'),'utf8');
   const names=['framePackTrack','frameUnpackTrack','frameHasAxis','frameSortedFrames','frameCurveDimensions',
-    'frameBaseNumbers','frameKeyNumbers','frameSampleRaw','frameSampleCurveComponent','frameSetAuto',
+    'frameBaseNumbers','frameKeyNumbers','frameSampleRaw','frameSetAuto',
     'frameSetKeyComponent','frameKeyMode','frameHandleTime','frameSetHandleTime','frameSetMode',
     'frameSegmentControl','frameTrackToAxisKeys','frameApplyAxisKeys','frameAxisHandle','frameWriteAxisHandle','frameFreezeAxis',
     'frameNewVectorKey','framePutAxisRecord','frameAxisRecord','frameDeleteAxisKey','frameInsertCurveKey'];

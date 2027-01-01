@@ -156,6 +156,80 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await roundtrip();check('round-trip retains all uses',await report()===21);
   });
 
+  add('stock/placements','primitives',async()=>{
+    const rect=(name,size,parent)=>create('square',name,{...(parent?{parent}:{}),params:{'side 1':size,'side 2':size}});
+    const copy=(name,object,parent)=>create('instance',name,{...(parent?{parent}:{}),params:{object}});
+    const sheet=(await rect('Plate',300)).hash;
+    const {hash:base,pivot}=await rect('Blank',20,sheet);
+    const first=(await copy('Left',base,sheet)).hash;
+    const second=(await copy('Right',first,sheet)).hash;
+    const use=(await copy('Assembled',second)).hash;
+    const matrix=x=>[1,0,0,0,0,1,0,0,0,0,1,0,x,30,0,1];
+    // Instance placement cancels the source pivot, including the rotation
+    // that a primitive receives when it is created in Perspective.
+    const copyMatrix=x=>[...pivot.slice(0,3),0,...pivot.slice(3,6),0,...pivot.slice(6,9),0,
+      x+pivot[9],30+pivot[10],pivot[11],1];
+    await call('transform.setLiveBatch',{coordinates:'world',items:[
+      {id:sheet,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]},
+      {id:base,matrix:matrix(20)},{id:first,matrix:copyMatrix(43)},{id:second,matrix:copyMatrix(90)}
+    ]});
+    const read=(sheets=[sheet])=>call('stock.audit',{sheets,cutterAllowance:4});
+    const verify=async(active,discover=false)=>{
+      const r=discover?await call('stock.audit',{cutterAllowance:4}):await read();
+      const parts=r.sheets[0]?.contours||[],at=id=>parts.find(p=>p.id===id);
+      check('each laid-out copy has its own identity',parts.length===3&&at(base)&&at(first)&&at(second),parts);
+      check('only the assembled blank is consumed',at(base).spare&&at(first).spare&&
+        at(second).consumerCount===Number(active)&&(!active||at(second).consumerIds[0]===use)&&
+        r.summary.spareCount===(active?2:3)&&r.summary.installedCount===Number(active),r.summary);
+      check('clearance follows each placement',closeNumber(at(first).minGapToPeerMm,3,1e-5)&&
+        closeNumber(at(second).minGapToPeerMm,27,1e-5)&&closeNumber(r.summary.totalUsedAreaMm2,1200,1e-4)&&
+        r.clearanceViolations.length===1&&[r.clearanceViolations[0].idA,r.clearanceViolations[0].idB].includes(first),r);
+    };
+    await verify(true,true);
+    await call('scene.update',{id:use,enabled:false});await verify(false);
+    await history('undo');await verify(true);
+    await history('redo');await verify(false);
+    await history('undo');await roundtrip();await verify(true);
+    const empty=await create('group','Elsewhere');
+    check('selecting an empty group does not discover other sheets',(await read([empty.hash])).summary.sheetCount===0);
+    await call('scene.update',{id:base,parent:empty.hash});
+    const isolated=await call('stock.audit');
+    check('a sheet containing only Instances is discoverable',isolated.sheets.some(s=>s.id===sheet&&s.contours.length===2),isolated.sheets);
+  });
+
+  add('stock/replicated-demand','primitives',async()=>{
+    const sheet=(await create('square','Plate',{params:{'side 1':400,'side 2':300}})).hash;
+    const {hash:base,pivot}=await create('square','Disc',{parent:sheet,params:{'side 1':20,'side 2':20}});
+    const copy=async(name,object,parent)=>(await create('instance',name,{parent,params:{object}})).hash;
+    const blanks=[];
+    for(let i=0;i<5;i++)blanks.push(await copy('Disc',base,sheet));
+    const scaled=await copy('Disc',base,sheet);
+    const stray=(await create('square','Disc',{parent:sheet,params:{'side 1':20,'side 2':20}})).hash;
+    const matrix=(x,y)=>[1,0,0,0,0,1,0,0,0,0,1,0,x,y,0,1];
+    const place=(x,f=1)=>[...pivot.slice(0,3),0,...pivot.slice(3,6),0,...pivot.slice(6,9),0,
+      x+pivot[9],30+pivot[10],pivot[11],1].map((v,i)=>i<12?v*f:v);
+    await call('transform.setLiveBatch',{coordinates:'world',items:[
+      {id:sheet,matrix:matrix(0,0)},{id:base,matrix:matrix(20,30)},{id:stray,matrix:matrix(20,120)},
+      ...blanks.map((id,i)=>({id,matrix:place(55+35*i)})),{id:scaled,matrix:place(255,2)}
+    ]});
+    const cloner=(await create('cloner','Stack',{params:{type:'matrix','count x':2,'count y':1,'count z':1,'spacing x':50}})).hash;
+    const mirror=(await create('symmetry','Pair',{parent:cloner,params:{X:true,Y:false,Z:false}})).hash;
+    const solid=(await create('extrude','Disc',{parent:mirror,params:{offset:3}})).hash;
+    await copy('Input',base,solid);
+    const verify=async count=>{
+      const r=await call('stock.audit',{sheets:[sheet]}),parts=r.sheets[0]?.contours||[];
+      check('only matching blanks are used, including copies',r.summary.installedCount===count&&
+        r.summary.spareCount===8-count&&parts.some(p=>p.id===scaled&&p.spare)&&parts.some(p=>p.id===stray&&p.spare)&&
+        parts.filter(p=>p.consumed).every(p=>p.consumerCount===1&&p.consumerIds[0]===solid),parts);
+    };
+    await verify(4);
+    await call('scene.update',{id:cloner,params:{'count x':4}});
+    await verify(6);
+    await history('undo');await verify(4);
+    await history('redo');await verify(6);
+    await roundtrip();await verify(6);
+  });
+
   add('cad/expanded-distances','primitives',async()=>{
     const radius=1000000001, span=radius*5;
     const section={width:1000001,backingOffset:1000002,tipOffset:1000003};
@@ -839,6 +913,31 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       await history('undo');check('UV removal Undo restores authored coordinates',hasUv(await call('uv.inspect',{id}))===true);
     });
   }
+  add('uv/disconnected-surfaces','uv',async()=>{
+    const id=await mesh({vertices:[0,0,0, 1,0,0, 0,0,1, 0,5,0, 1,5,0, 0,5,1],indices:[0,1,2,3,4,5]},'Stacked triangles');
+    const planar=await call('uv.unwrap',{id,method:'planar',axis:'y',padding:0}),view=await call('uv.inspect',{id});
+    check('Coincident projected corners join islands despite disconnected 3D surfaces',
+      planar.triangleCount===2&&planar.islandCount===1&&planar.uvArea===1&&planar.flippedCount===2&&
+      view.islandCount===planar.islandCount&&view.uvArea===planar.uvArea,{planar,view});
+    const atlas=await call('uv.unwrap',{id,method:'atlas'}),packed=await call('uv.inspect',{id});
+    check('Separated charts restore two UV islands',atlas.islandCount===2&&packed.islandCount===2&&
+      atlas.uvArea===packed.uvArea&&packed.uvArea>0,{atlas,packed});
+    await history('undo');
+    check('Undo restores the projected overlap',(await call('uv.inspect',{id})).islandCount===1);
+    await history('redo');
+    check('Redo separates the charts again',(await call('uv.inspect',{id})).islandCount===2);
+  });
+  add('uv/pole-and-wrap','uv',async()=>{
+    const id=await mesh({vertices:[-1,-1.5,-2, 1,-1.5,-2, 1,-1.5,2, -1,-1.5,2, 1,1.5,2],
+      indices:[0,1,2, 3,2,4]},'Polar and crossing faces');
+    for(const method of ['cylindrical','spherical']){
+      await call('uv.unwrap',{id,method,axis:'y'});
+      const info=await call('uv.inspect',{id,includeTriangles:true});
+      const [a,b,c,d,e,f]=info.triangles.flatMap(t=>t.uv.map(p=>p[0]));
+      check(method+' preserves a directed half-turn at the pole',a>b&&b>c&&closeNumber(a-c,.5,2e-7),info);
+      check(method+' unwraps a true 1-to-0 crossing',d<1&&e>1&&e===f&&e-d<.15,info);
+    }
+  });
   add('uv/template','uv',async()=>{
     const id=await mesh(),width=33013,height=9;
     await call('uv.set',{id,triangles:Array(4).fill([-0.5,0.5,1.5,0.5,0.5,1.5]).flat()});
@@ -859,8 +958,19 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     const set=await call('uv.set',{id,cells:[{edgeKey,uv}]}),one=await read();
     check('an edge key writes just its own UV loop',set.updated===1&&one.hasUV&&one.cells[3].uv[0][0]===x&&
       one.cells.every((c,i)=>i===3||c.uv===null)&&/^[0-9a-f]{32}$/.test(one.tagUid),one);
+    const same=await call('uv.set',{id,cells:[{index:3,uv},{edgeKey,uv}]});
+    check('equal Patch updates retain the revision and tag',same.revision===set.revision&&
+      (await read()).tagUid===one.tagUid,{set,same});
     await rejected('uv.set',{id,cells:[{index:1,uv},{index:2,uv:uv.slice(1)}]});
+    await rejected('uv.set',{id,cells:[{index:1,uv},{index:3,uv:[[1e40,0],...uv.slice(1)]}]});
     check('invalid final cell rejects the entire update',(await read()).cells[1].uv===null);
+    await history('undo');
+    check('an unchanged or rejected set adds no history',!(await read()).hasUV);
+    await history('redo');
+    const altered=[[x+.125,.125],...uv.slice(1)];
+    const ordered=await call('uv.set',{id,cells:[{edgeKey,uv:altered},{index:3,uv}]});
+    check('repeated Patch edits use request order in one revision',ordered.revision===set.revision+1&&
+      (await read()).cells[3].uv[0][0]===x,ordered);
     await roundtrip();
     const restored=await read();
     check('HASH retains tag identity, sparse cells and Float64 UVs',restored.tagUid===one.tagUid&&
@@ -890,6 +1000,44 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await rejected('transform.setLiveBatch',set(invalid));
     check('Rejecting a singular update leaves the live frame intact',(await object(id)).matrix[8]===1e-9);
   });
+  for(const storage of ['auto','texture'])add('uv/split-rows/'+storage,'uv',async()=>{
+    const vertices=[0,0,0, 10,0,0, 10,10,0, 0,10,0, -10,10,0, -10,0,0];
+    const indices=[0,1,2, 0,2,3, 0,3,4, 0,4,5];
+    const id=await mesh({vertices,indices},'UV seams',{storage,creaseAngle:180});
+    const morph=args=>call('morph.edit',{id,...args});
+    if(storage==='auto'){
+      await morph({action:'create'});
+      for(const [name,d] of [['Lift',[0,.5,0]],['Slide',[.25,0,0]]]){
+        await morph({action:'add',name,interpolation:'Linear'});
+        await morph({action:'set',pose:name,deltas:[['0',d]],values:{[name]:0}});
+      }
+    }
+    const coords=indices.flatMap((v,c)=>[v ? v*.125 : c ? .25 : 0,.5]);
+    const shift=(faces,x,y)=>coords.map((v,k)=>v+(faces.includes(Math.floor(k/6))?(k%2?y:x):0));
+    const checkRows=async(label,expected)=>{
+      const m=await call('mesh.inspect',{id,vertices:[0,1,2,3,4,5],faces:[0,1,2,3]});
+      const uv=(await call('uv.inspect',{id,includeTriangles:true})).triangles.flatMap(t=>t.uv.flat());
+      check(label+' retains authored rows and exact face-varying UVs',m.vertexCount===6&&
+        m.faces.flatMap(f=>f.vertices).join()===indices.join()&&m.vertices.every((v,i)=>v.id===i)&&
+        uv.length===expected.length&&uv.every((v,i)=>v===expected[i]),{m,uv});
+    };
+    await call('uv.set',{id,triangles:coords});
+    await checkRows('first seam',coords);
+    const first=shift([1,2],.125,0);
+    await call('uv.transform',{id,faces:[1,2],translate:[.125,0]});
+    const second=first.map((v,i)=>v+(i>=12&&i<18&&i%2 ? .25 : 0));
+    await call('uv.transform',{id,faces:[2],translate:[0,.25]});
+    await checkRows('split of an existing alias',second);
+    await history('undo');await checkRows('Undo',first);
+    await history('redo');await checkRows('Redo',second);
+    await roundtrip();await checkRows('HASH round trip',second);
+    if(storage==='auto')for(const [values,point] of [[{Lift:100,Slide:0},[0,.5,0]],[{Lift:0,Slide:100},[.25,0,0]]]){
+      await morph({action:'set',values});
+      const m=await call('mesh.inspect',{id,vertices:[0]});
+      check('both stored Morph poses address the original vertex',closeVector(m.vertices[0].position,point,.0001),m);
+      await checkRows('Morph evaluation',second);
+    }
+  });
   add('uv/exact-explicit-corners','uv',async()=>{
     const id=await mesh(),corners=Array.from({length:4},(_,i)=>[i+0.125,0.25,i+0.75,0.25,i+0.125,0.875]).flat();
     await call('uv.set',{id,triangles:corners});const info=await call('uv.inspect',{id,includeTriangles:true});
@@ -899,6 +1047,24 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     check('UV inspection only truncates when requested',full.triangles.length===4&&part.triangles.length===2);
     const actual=info.triangles.flatMap(t=>t.uv.flat());
     check('uv.set preserves every supplied Float32 corner',actual.length===corners.length&&actual.every((n,i)=>n===Math.fround(corners[i])),actual);
+    const inspect=async()=> (await call('uv.inspect',{id,includeTriangles:true})).triangles.flatMap(t=>t.uv.flat());
+    const same=(a,b)=>a.length===b.length&&a.every((v,i)=>v===b[i]);
+    await call('uv.transform',{id,faces:[2,0,2],pivot:[0,0],scale:[2,1],flipV:true,translate:[.5,-.25]});
+    const transformed=await inspect();
+    check('UV face edits apply once, preserving the original unselected corners',
+      transformed.every((value,i)=>value===([0,2].includes(Math.floor(i/6))?(i%2?-actual[i]-.25:2*actual[i]+.5):actual[i])),transformed);
+    await history('undo');
+    check('UV Undo restores every explicit corner',same(await inspect(),actual));
+    await history('redo');
+    check('UV Redo restores the edited subset',same(await inspect(),transformed));
+    await call('uv.unwrap',{id,faces:[2,0,2],method:'grid',padding:.125});
+    const projected=await inspect();
+    check('Partial unwrap scatters in request order and preserves the other faces',
+      same(projected.slice(0,6),[.5625,.0625,.9375,.0625,.75,.4375])&&
+      same(projected.slice(12,18),[.0625,.5625,.4375,.5625,.25,.9375])&&
+      same(projected.slice(6,12),transformed.slice(6,12))&&same(projected.slice(18),transformed.slice(18)),projected);
+    await history('undo');
+    check('Undo of partial unwrap restores the transform',same(await inspect(),transformed));
   });
 
   for(const format of ['hash','stl','glb','ply','vtk','3mf','html']){

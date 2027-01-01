@@ -1578,26 +1578,42 @@ export async function wasmContractMatrix() {
   });
 
   await check('Stock layout projects deep sheets and resolves Instance suffixes without recursion',async()=>{
-    const count=100003,none=0xffffffff,layout=api.exports.frame_wasm_stock_layout_v1;
-    const p=api.exports.frame_wasm_alloc(count*56+4);assert.ok(p);
+    const count=100003,none=0xffffffff,ex=api.exports,layout=ex.frame_wasm_stock_plan_v1;
+    const p=ex.frame_wasm_alloc(12*count+4);assert.ok(p);
+    const input=()=>new Uint32Array(api.memory.buffer,p,3*count+1);
+    const projected=(n,roots,expected)=>{
+      const handle=layout(p,n,roots);
+      assert.ok(handle);
+      try{
+        const size=ex.frame_wasm_bytes_len(handle);
+        const data=new Uint32Array(api.memory.buffer,ex.frame_wasm_bytes_ptr(handle),size/4);
+        assert.deepEqual(Array.from(data),expected);
+      }finally{ex.frame_wasm_bytes_free(handle);}
+    };
     try{
-      const v=new Uint32Array(api.memory.buffer,p,14*count+1),base=5*count;
-      for(const ptr of [0,p+1,api.memory.buffer.byteLength-56])assert.equal(layout(ptr,1,1)>>>0,none);
-      assert.equal(layout(p,none,1)>>>0,none);
-      for(let i=0;i<count;i++){
-        v[5*i]=i?i-1:none;v[5*i+1]=i;v[base+6*i]=1;v[base+6*i+1]=none;
-      }
-      v[base+6*(count-1)]=v[base+6*(count-2)]=2;v[14*count]=0;
-      assert.equal(layout(p,count,1),1);assert.equal(v[11*count],count-2);
-      assert.equal(layout(p,count,none),1);assert.equal(layout(p,count,0),0);
-      v[14*count]=count;assert.equal(layout(p,count,1)>>>0,none);
-      for(let i=0;i<count-1;i++){v[5*i]=none;v[base+6*i]=8;v[base+6*i+1]=i+1;}
-      v[5*(count-1)]=none;assert.equal(layout(p,count,none),0);
-      assert.equal(v[base+1],count-1);assert.equal(v[base+6*(count-1)+2],0);
-      v[base+6*(count-1)]=8;v[base+6*(count-1)+1]=0;
-      assert.equal(layout(p,count,none)>>>0,none);
-      v[base]=10;assert.equal(layout(p,count,none)>>>0,none);
-    }finally{api.exports.frame_wasm_free(p);}
+      for(const ptr of [0,p+1,api.memory.buffer.byteLength-12])assert.equal(layout(ptr,1,1),0);
+      assert.equal(layout(p,none,1),0);
+      let v=input();
+      for(let i=0;i<count;i++){v[3*i]=i?i-1:none;v[3*i+1]=0;v[3*i+2]=none;}
+      v[3*(count-1)+1]=v[3*(count-2)+1]=7;v[3*count]=0;
+      const pair=[count-2,7,count-1,7];
+      projected(count,1,pair);projected(count,none,pair);projected(count,0,[]);
+      v=input();v[3*count]=count;assert.equal(layout(p,count,1),0);
+      v=input();
+      for(let i=0;i<count-1;i++){v[3*i]=none;v[3*i+1]=2;v[3*i+2]=i+1;}
+      v[3*(count-1)]=none;
+      projected(count,none,[]);
+      v=input();v[3*(count-1)+1]=2;v[3*(count-1)+2]=0;
+      assert.equal(layout(p,count,none),0);
+      input()[1]=512;assert.equal(layout(p,count,none),0);
+      input().set([none,7,none,0,2,0]);
+      const h=layout(p,2,none);
+      assert.ok(h);
+      try{
+        assert.equal(ex.frame_wasm_stock_audit_v1(h,p,3,0,0,0),0);
+        assert.equal(ex.frame_wasm_stock_audit_v1(h,p,3,0,0,0),0);
+      }finally{ex.frame_wasm_bytes_free(h);}
+    }finally{ex.frame_wasm_free(p);}
   });
 
   await check('Replica proposals use bounded caller scratch and follow every adopted source',async()=>{
@@ -3167,32 +3183,106 @@ export async function wasmContractMatrix() {
     assert.deepEqual(core.parseTextureChannel('g'), { ok: true, channel: 1 });
     assert.equal(core.parseTextureChannel('z').ok, false);
 
-    const mapFields = ['colorAsset','opacityAsset','emissionAsset','metalRoughAsset','roughAsset','metalAsset','normalAsset','aoAsset'];
-    const matKeys = ['h','s','l','emm','rough','metal','opac','bump','opacityChannel','roughChannel','metalChannel','aoChannel','alphaMode','alphaCutoff','aoStrength','heightBump','normalY','ior','sss','sssRadius'];
-    const matDefs = {h:0,s:0,l:50,emm:0,rough:50,metal:0,opac:0,bump:0,opacityChannel:4,roughChannel:0,metalChannel:0,aoChannel:0,alphaMode:0,alphaCutoff:50,aoStrength:100,heightBump:0,normalY:1,ior:1.5,sss:0,sssRadius:1};
-    const m0 = { ...matDefs };
-    core.materialTexture(m0, mapFields, matKeys, matDefs, 'normalAsset', 'texNorm', null, 0);
+    const m0 = {};
+    core.materialTexture(m0, 'normalAsset', 'texNorm', null, 0);
     assert.equal(m0.normalAsset, 'texNorm');
     assert.equal(m0.bump, 100);
-    core.materialTexture(m0, mapFields, matKeys, matDefs, 'normalAsset', null, null, 0);
+    core.materialTexture(m0, 'normalAsset', null, null, 0);
     assert.equal(m0.normalAsset, undefined);
 
+    // The registered validator normalizes typed material rows in borrowed batches.
+    {
+      const defaults=core.validateMaterialCreate('Hash',null).values;
+      const row=(...tail)=>({value:Float64Array.from([...defaults.slice(0,17),...tail])});
+      const unchanged=row(1.5,27,3),original=unchanged.value;
+      const rows=Array.from({length:3073},(_,i)=>i%2?row(2,1.5,2,4):row(20,1.7,20,4));
+      core.normalizeHashMaterials([unchanged,...rows]);
+      assert.equal(unchanged.value,original);
+      for(let i=0;i<rows.length;i++)assert.deepEqual([...rows[i].value.slice(17)],i%2?[2,1.5,2]:[1.7,40,4]);
+      for(const [index,invalid] of [[0,361],[1,NaN],[3,-1],[7,Infinity],[8,1.5],[12,4],[16,0],[17,0],[19,0]]){
+        const bad=row(1.5,0,1);bad.value[index]=invalid;
+        assert.throws(()=>core.normalizeHashMaterials([unchanged,bad]),/Invalid HASH material parameters/);
+      }
+      const extremes=row(4,100,2**-149);
+      extremes.value[3]=100*3.4028234663852886e38;extremes.value[15]=-extremes.value[3];
+      core.normalizeHashMaterials([extremes]);
+      assert.equal(ex.frame_wasm_material_validate_v1(5,0,176),0);
+      assert.equal(ex.frame_wasm_material_validate_v1(5,0,0),0);
+    }
+    // Long but structurally complete packets reach ordinary field validation.
+    {
+      const unknown=Object.fromEntries(Array.from({length:257},(_,i)=>['unused'+i,1]));
+      const rejected=core.validateMaterialCreate('Fields',unknown);
+      assert.notEqual(rejected.status,0);
+      assert.match(rejected.error,/Invalid material parameter: unused0/);
+      const invalid=core.validateMaterialCreate('Partial',{roughness:35,metallic:80,ior:true,rough:92,ignored:1});
+      assert.equal(invalid.status,1);
+      assert.equal(invalid.error,'Invalid material parameter: ior');
+      assert.equal(invalid.values[4],35);
+      assert.equal(invalid.values[5],80);
+      assert.equal(invalid.values[17],1.5);
+      const clean=core.validateMaterialCreate('Clean',null);
+      assert.equal(clean.status,0);assert.equal(clean.error,'');
+      assert.equal(clean.values[4],50);assert.equal(clean.values[5],0);
+    }
+    {
+      // The raw packet can carry repeated fields. Preserve order without a count cap.
+      const n=257,size=16+n*14,p=ex.frame_wasm_alloc(size)>>>0;
+      assert.ok(p);
+      try{
+        const data=new DataView(api.memory.buffer,p,size);
+        data.setUint32(0,4,true);data.setUint32(4,0,true);
+        data.setUint32(8,0,true);data.setUint32(12,n,true);
+        for(let i=0,off=16;i<n;i++,off+=14){
+          data.setUint32(off,1,true);data.setUint8(off+4,104);data.setUint8(off+5,0);
+          data.setFloat64(off+6,i,true);
+        }
+        const h=ex.frame_wasm_material_validate_v1(1,p,size);
+        assert.ok(h);
+        try{
+          const out=new DataView(api.memory.buffer,ex.frame_wasm_bytes_ptr(h),ex.frame_wasm_bytes_len(h));
+          assert.equal(out.getUint32(0,true),0);
+          assert.equal(out.getFloat64(16,true),n-1);
+        }finally{ex.frame_wasm_bytes_free(h);}
+        assert.equal(ex.frame_wasm_bytes_len(h),0);
+        new Uint8Array(api.memory.buffer,p+21,1)[0]=1;
+        assert.equal(ex.frame_wasm_material_validate_v1(1,p,size-1),0,'framing still checked after bad value');
+      }finally{ex.frame_wasm_free(p);}
+    }
+    // The session transfers the HASH fields grouped as Float64 then u32.
+    {
+      const bridge=await freshBrowserCore(),handle=bridge.editorSession();
+      const full={uid:'a'.repeat(32),name:'Mø',h:220.125,s:3,l:10,emm:300,rough:46,metal:22,opac:17.5,bump:35,
+        alphaCutoff:55,aoStrength:12.5,heightBump:-15,normalY:-1,ior:2.42,sss:37,sssRadius:.001,
+        opacityChannel:3,roughChannel:1,metalChannel:2,aoChannel:0,alphaMode:2,isRuntimeExternal:true};
+      const sparse={uid:'b'.repeat(32),name:'Default'};
+      const sent=bridge.editorSessionHost(handle,10,{sectionMask:16,materials:[full,sparse]},H.values);
+      assert.equal(sent.ok,true);
+      const out=bridge.editorSessionHost(handle,9,{domainMask:32,flags:1,slots:[]},H.values);
+      assert.equal(out.ok,true);assert.equal(out.materials.length,2);
+      const [first,last]=out.materials;
+      for(const [key,value] of Object.entries(full))assert.equal(first[key],value,key);
+      assert.equal(first.mapAssets.length,8);assert.equal(first.mapGuids.length,8);
+      assert.equal(last.uid,sparse.uid);assert.equal(last.isDefault,false);
+      assert.equal(last.l,50);assert.equal(last.rough,50);assert.equal(last.opacityChannel,4);
+      assert.equal(last.ior,1.5);assert.equal(last.sssRadius,1);
+    }
     // 2. Shelf aliases, auto-split, cleanup plan & effective material chains
-    const mats = [{ ...matDefs, l: 20 }, { ...matDefs, l: 20 }, { ...matDefs, l: 90 }];
+    const mats = [{ l: 20 }, { l: 20 }, { l: 90 }];
     for (const name of ['ARM.png','tile.ORM-2.jpg','rock_Arm_ao','a ORM b','石_oRm.jpeg']) assert(core.packedMaterialName(name));
     for (const name of ['', 'warm.png','normal.dds','armature.png','xORM.png']) assert(!core.packedMaterialName(name));
-    const {remap:aliases} = core.materialCleanupPlan(mats, 0xffffffff, null, matKeys, matDefs, () => '', [0, 1, 2]);
-    const late = core.materialCleanupPlan([...mats,mats[1]],3,new Set([1,2]),matKeys,matDefs,()=>0);
+    const {remap:aliases} = core.materialCleanupPlan(mats, 0xffffffff, null, () => '', [0, 1, 2]);
+    const late = core.materialCleanupPlan([...mats,mats[1]],3,new Set([1,2]),()=>0);
     assert.deepEqual([...late.remap],[[0,3],[1,3]]);
     assert.deepEqual([...late.toDelete],[0,1]);
-    const live = core.materialCleanupPlan(mats,0xffffffff,new Set([1,2]),matKeys,matDefs,()=>0);
+    const live = core.materialCleanupPlan(mats,0xffffffff,new Set([1,2]),()=>0);
     assert.deepEqual([...live.remap],[[0,1]]);
     assert.deepEqual([...live.toDelete],[0]);
     assert.equal(aliases.get(1), 0);
     assert.equal(core.materialShouldAutoSplit({ isDefault: true, hasTargetOwner: true, hasTargetTag: true, userCount: 1, targetCount: 1 }), true);
     assert.equal(core.materialShouldAutoSplit({ isDefault: false, hasTargetOwner: true, hasTargetTag: true, userCount: 2, targetCount: 1 }), true);
     assert.equal(core.materialShouldAutoSplit({ isDefault: false, ongoingEdit: true, hasTargetOwner: true, hasTargetTag: true, userCount: 2, targetCount: 1 }), false);
-    const cleanup = core.materialCleanupPlan(mats, 0, new Set([0, 1]), matKeys, matDefs, () => '');
+    const cleanup = core.materialCleanupPlan(mats, 0, new Set([0, 1]), () => '');
     assert.equal(cleanup.remap.get(1), 0);
     assert.equal(cleanup.toDelete.has(1), true);
     assert.equal(cleanup.toDelete.has(2), true);
@@ -3249,21 +3339,29 @@ export async function wasmContractMatrix() {
     assert.equal(app.materials[1].triangles, 2);
 
     // 5. UV plans & CSS template colors & normalMapSettings
-    const uw = core.uvPlanUnwrap('planar', 'z', 0.02, 2.0);
-    assert.equal(uw.status, 0);
-    assert.equal(uw.axis, 2);
-    const tr = core.uvPlanTransform({ translate: [0.1, -0.2], scale: 2, flipU: true, rotate: 30, pivot: [0.5, 0.5] });
-    assert.equal(tr.status, 0);
-    assert.equal(tr.sx, -2);
-    assert.equal(tr.sy, 2);
+    const uvPositions=Float32Array.of(0,0,0,1,0,0,0,1,0),uvIndices=Uint32Array.of(0,1,2);
+    const uw=core.uvUnwrapMesh(uvPositions,uvIndices,'planar','z',.02,2);
+    assert.deepEqual(uw.uv,Float32Array.of(.02,.98,1.94,.98,.02,-.94));
+    assert.deepEqual(core.uvUnwrapMesh(uvPositions,uvIndices,' Planar ','Z',.02,2),uw);
+    assert.throws(()=>core.uvUnwrapMesh(uvPositions,uvIndices,'invalid','z',.02,2),/projection/);
+    const uvProbe = Float64Array.of(0,0,1,1);
+    core.uvTransform(uvProbe, {translate:[.1,-.2],scale:2,flipU:true,rotate:30,pivot:[.5,.5]});
+    const halfRoot = Math.sqrt(3)/2;
+    [.6+halfRoot+.5, .3+.5-halfRoot, .6-halfRoot-.5, .3-.5+halfRoot].forEach((value,i)=>
+        assert.ok(Math.abs(uvProbe[i]-value)<1e-14,'Scalar UV scale, flip, pivot, rotation and translation'));
     const tpl = core.uvPlanTemplate(512, 512, true, 1.5, 'rgb(10 20 30 / 50%)', '#0f8');
     assert.equal(tpl.status, 0);
     assert.equal(tpl.lineColor >>> 0, 0xff88ff00);
     assert.equal(tpl.background & 0xff, 10);
     assert.notEqual(core.uvPlanTemplate(512, 512, false, 0, 'not-a-color', '#fff').status, 0);
-    const pset = core.uvValidatePatchSet([4], [0], [[[0, 0], [1, 0], [1, 1], [0, 1]]], [[[0, 0], [1, 0], [1, 1], [0, 1]]]);
-    assert.equal(pset.status, 0);
-    assert.equal(pset.changed, false);
+    const patchFill = [{sides:4}, {sides:4}], patchLoop = [[0,0],[1,0],[1,1],[0,1]];
+    const patchMask = (next, previous, explicit = true) =>
+      core.uvPatchChanges(patchFill, [0,1], next, previous, explicit);
+    assert.equal(patchMask([patchLoop, patchLoop], [patchLoop, patchLoop]), null);
+    assert.deepEqual(Array.from(patchMask([patchLoop, patchLoop], [patchLoop, null])), [0,1]);
+    assert.equal(patchMask([patchLoop, null], [patchLoop, null], false), null);
+    assert.throws(() => patchMask([patchLoop, []], [null, null]), /corner count/);
+    assert.throws(() => patchMask([patchLoop, [[1e40,0], ...patchLoop.slice(1)]], [null, null]), /Float32/);
     const nmPreset = core.normalMapSettings('textures/tex-01.png', null, 0, 0);
     assert.equal(nmPreset.presetIndex, 1);
     const ramp = new Uint8Array(128 * 128 * 4);
@@ -3285,8 +3383,11 @@ export async function wasmContractMatrix() {
       assert.equal(ex.frame_wasm_appearance_report_v1(materialPacket, 24), 0);
       packet.set([0, 0, 0, 0xffffffff, 1, 0]);
       assert.equal(ex.frame_wasm_appearance_report_v1(materialPacket, 24), 0);
-      packet.set([0, 0, 0x10000000, 0, 0, 0]);
-      assert.equal(ex.frame_wasm_uv_plan_v1(3, materialPacket, 24), 0);
+      packet.set([4, 4, 0x10000000, 0, 0, 0]);
+      assert.equal(ex.frame_wasm_uv_patch(materialPacket, 24, 1, 1), 0);
+      assert.equal(ex.frame_wasm_uv_patch(materialPacket + 4, 24, 1, 1), 0);
+      assert.equal(ex.frame_wasm_uv_patch(materialPacket, 24, 0xffffffff, 1), 0);
+      assert.equal(ex.frame_wasm_uv_template_options(materialPacket, 24), 0);
       packet.set([0xffffffff, 0]);
       assert.equal(ex.frame_wasm_material_shelf_plan_v1(2, materialPacket, 8), 0);
       packet.set([0,0,0,0]);
@@ -3297,12 +3398,13 @@ export async function wasmContractMatrix() {
       assert.equal(ex.frame_wasm_normal_map_settings_v1(0, 0, materialPacket, 0xffffffff, 0xffffffff, materialPacket), -1);
     } finally { ex.frame_wasm_free(materialPacket); }
 
-    // 6. Malformed/null guards on all 6 U5a exports
+    // 6. Malformed/null guards on U5a exports
     assert.equal(ex.frame_wasm_material_validate_v1(99, 0, 0), 0);
     assert.equal(ex.frame_wasm_material_tags_plan_v1(99, 0, 0), 0);
     assert.equal(ex.frame_wasm_material_shelf_plan_v1(99, 0, 0), 0);
     assert.equal(ex.frame_wasm_appearance_report_v1(0, 0), 0);
-    assert.equal(ex.frame_wasm_uv_plan_v1(99, 0, 0), 0);
+    assert.equal(ex.frame_wasm_uv_patch(0, 0, 0, 0), 0);
+    assert.equal(ex.frame_wasm_uv_template_options(0, 0), 0);
     assert.equal(ex.frame_wasm_normal_map_settings_v1(0, 0, 0, 0, 0, 0), -1);
     return { warnings: diag.warningCount, uvSha256: app.uv.sha256.slice(0, 12), preset: nmPreset.presetIndex };
   });
@@ -3486,7 +3588,7 @@ export async function wasmContractMatrix() {
       'frame_wasm_mesh_edit_plan_v1',
       'frame_wasm_clearance_plan_v1',
       'frame_wasm_clearance_measure_v1',
-      'frame_wasm_stock_audit_batch_v1'
+      'frame_wasm_stock_plan_v1', 'frame_wasm_stock_audit_v1'
     ]) assert.equal(typeof ex[name], 'function', 'Missing U4o WASM export ' + name);
 
     // 1. splineEditPlan: bevel, outline, tangents, tangentMenu, delete, lineCut, border
@@ -3637,12 +3739,11 @@ export async function wasmContractMatrix() {
     assert.equal(cp.to.conservative, false);
     assert.ok(Math.abs(cp.from.min - (1e11 - 10)*.6) < 1e-4);
     assert.ok(Math.abs(cp.from.max - (1e11 + 10)*.6) < 1e-4);
-    const badBatch = core.stockAuditBatch([], { cutterAllowanceMm: -1 });
-    assert.equal(badBatch.ok, false);
-    const okBatch = core.stockAuditBatch([{
-      id: 'sh1', name: 'Sheet1', sheetCage: sq, coordScale: 1,
-      worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], contours: []
-    }], { cutterAllowanceMm: 2, edgeAllowanceMm: 1, checkSheetEdge: false });
+    const identity = [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
+    const sheet = {id:0,nativeHash:'sh1',name:'Sheet1',type:'spline'};
+    const bindings={slot:i=>i,world:()=>identity,pivot:()=>identity,cage:()=>sq};
+    assert.throws(()=>core.stockAudit([],null,bindings,{cutterAllowance:-1}),/nonnegative/);
+    const okBatch=core.stockAudit([sheet],[sheet],bindings,{cutterAllowance:2,edgeAllowance:1});
     assert.equal(okBatch.ok, true);
     assert.equal(okBatch.summary.sheetCount, 1);
 
@@ -3670,7 +3771,7 @@ export async function wasmContractMatrix() {
     assert.equal(ex.frame_wasm_mesh_edit_plan_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_clearance_plan_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_clearance_measure_v1(0, 0, 0), 0);
-    assert.equal(ex.frame_wasm_stock_audit_batch_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_stock_audit_v1(0,0,0,0,0,0), 0);
     return { outlinedSegs: Object.keys(outlined.data.segments).length, extrudeRails: ext.railCount, remapLen: remap.length };
   });
 
@@ -3679,7 +3780,7 @@ export async function wasmContractMatrix() {
     const u6Exports = [
       'frame_wasm_anim_plan_key_v1',
       'frame_wasm_anim_timeline_v1',
-      'frame_wasm_anim_apply_psr_v1',
+      'frame_wasm_anim_frame_v1',
       'frame_wasm_anim_timed_graph_v1',
       'frame_wasm_curves_fit',
       'frame_wasm_curves_grid',
@@ -3736,11 +3837,53 @@ export async function wasmContractMatrix() {
     assert.equal(clkPlay[3], 120);
     assert.equal(playStep.physicsAction, 2); // StepOne
 
-    // 2. animApplyPsr: shear-preserving position edit + zero-scale rejection
-    const sheared = Float64Array.of(2,0,0,0, 0.5,3,0,0, 0,0,4,0, 10,20,30,1);
-    const moved = core.animApplyPsr(sheared, 7, [100, -50, 25, 0, 0, 0, 1, 1, 1]);
-    assert.ok(moved && Math.abs(moved[0] - 2) < 1e-12 && Math.abs(moved[4] - 0.5) < 1e-12 && Math.abs(moved[12] - 100) < 1e-12);
-    assert.equal(core.animApplyPsr(sheared, 448, [0, 0, 0, 0, 0, 0, 0, 1, 1]), null);
+    // 2. The shipped seek path uses one typed key-window batch for every
+    // channel, including exact direct restores and independent curve readouts.
+    {
+      const matrix = [2,0,0,0, .5,3,0,0, 0,0,4,0, 10,20,30,1];
+      const affine = m => Float64Array.from([0,1,2,4,5,6,8,9,10,12,13,14], i => m[i]);
+      const local = affine(matrix);
+      assert.deepEqual(core.animSetTransform(local,0,[100,-50,25]), Float64Array.of(2,0,0,.5,3,0,0,0,4,100,-50,25));
+      assert.throws(() => core.animSetTransform(local,2,[0,1,1]), /Invalid animated transform/);
+      assert.throws(() => core.animSetTransform(local,0,[0,NaN,1]), /Invalid animated transform/);
+      assert.equal(core.animSetTransform(null,0,[1e-13,0,0]),null);
+      assert.equal(core.animSetTransform(null,0,[2e-12,0,0])[9],2e-12);
+      const frames=[0,4,8,12,16], fields=['position','rotation','scale'];
+      const make=(fn,kind='number')=>({kind,keys:new Map(frames.map(f=>[f,{v:fn(f),interp:'soft',auto:[true,true,true]}]))});
+      const p=make(f=>[f,f*f-2,-f]), r=make(f=>[15,2*f-1,80-f]), s=make(f=>[2+f/10,3-f/10,5]);
+      const count=256, sampleFrame=6.25;
+      const held=make(f=>f,'discrete'), integer=Object.assign(make(f=>f+.6,'integer'),{max:5});
+      const samples=new Map(Array.from({length:count},(_,i)=>['o'+i,new Map([
+        ['param:integer',integer],['scale',s],['param:hold',held],['position',p],['rotation',r],['pose:defer',held]
+      ])]));
+      const got=[],writes=[];
+      const bridge={
+        fields, target:nativeHash=>({nativeHash}), readLocal:()=>local,
+        dimensions:t=>Array.isArray(t.keys.get(0).v)?3:1,sorted:()=>frames,baseNumbers:()=>[0],
+        publish:(h,m)=>got.push([h,m]),
+        write:(h,path,value)=>{
+          if(!writes.length)core.animSetTransform(null,0,[111,222,333]); // overwrite all scratch regions
+          writes.push([h,path,value]);
+        }
+      };
+      const pre=core.diagnostics().stats.pureAnimOps;
+      core.animPlayback(sampleFrame,samples,bridge);
+      assert.ok(core.diagnostics().stats.pureAnimOps-pre<count,'packed multiple owners in each seek batch');
+      assert.equal(got.length,count);assert.equal(writes.length,count*2);
+      const tracks=[p,r,s].flatMap((track,g)=>[0,1,2].map(a=>({track,frames,nodeSlot:0,psrAxis:3*g+a})));
+      const graph=core.animTimedGraph({mode:'author',timeSecOrFrame:sampleFrame,nodes:[{localMm:matrix}],requestedSlots:[0],tracks});
+      assert.equal(graph.status,0);
+      const expected=affine(graph.localMm);
+      for(let i=0;i<count;i++){
+        assert.deepEqual(got[i],['o'+i,expected]);
+        assert.deepEqual(writes[2*i],['o'+i,'param:integer',5]);
+        assert.deepEqual(writes[2*i+1],['o'+i,'param:hold',4]);
+      }
+      assert.deepEqual(local,affine(matrix));
+      const one=new Map([['b',new Map([['scale',make(()=>[1,0,2])]])]]);
+      assert.throws(()=>core.animPlayback(1,one,bridge),/Invalid animated transform/);
+      assert.equal(got.length,count,'rejected matrix was never published');
+    }
 
     const origin = 2**52, editorTimes = [origin,origin+4,origin+8];
     const editorTrack = {keys:new Map(editorTimes.map((f,i)=>[f,{
@@ -3894,7 +4037,22 @@ export async function wasmContractMatrix() {
     // 8. Malformed / null / OOB / bad-opcode fuzz guards on all 11 U6a exports
     assert.equal(ex.frame_wasm_anim_plan_key_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_anim_timeline_v1(99, 0, 0, 0, 0), 2);
-    assert.equal(ex.frame_wasm_anim_apply_psr_v1(0, 7, 0, 0), 0);
+    assert.equal(ex.frame_wasm_anim_frame_v1(0, 0, 0, 1, 0, 0, 0), 0);
+    {
+      const p=ex.frame_wasm_alloc(256)>>>0;
+      try {
+        const a=new Uint8Array(api.memory.buffer,p,256);a.fill(0);
+        const sample=(n=2,local=p+64)=>ex.frame_wasm_anim_frame_v1(0,0,p,n,local,1,0);
+        a[29]=a[61]=1;a[62]=1;
+        assert.equal(sample(),0,'repeated pose component');
+        a[61]=2;
+        assert.equal(sample(1),0,'unterminated owner');
+        assert.equal(sample(2,p),0,'overlapping spans');
+        a[24]=1;assert.equal(sample(),0,'truncated key window');a[24]=0;
+        a[28]=3;assert.equal(sample(),0,'unknown kind');a[28]=0;
+        assert.equal(sample(),1);
+      }finally{ex.frame_wasm_free(p);}
+    }
     assert.equal(ex.frame_wasm_anim_timed_graph_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_curves_view_v1(0, 0, 0, 0, 0), 2);
     assert.equal(ex.frame_wasm_curves_fit(0,0,1,0),0);
@@ -4956,6 +5114,13 @@ export async function wasmContractMatrix() {
     assert.equal(core.gestureDragThreshold(1, true, false, false, false, 0, 1), 2);
     assert.equal(core.gestureDragThreshold(1, true, false, true, false, 0, 1), 6);
     assert.equal(core.gestureDragThreshold(0, false, false, false, false, 0, 1), 6);
+    const travel=(use,type,ctrl=false,scale=1)=>core.gestureDragThreshold(1,true,false,ctrl,false,type,scale,use);
+    assert.equal(travel('control','mouse'),2);
+    assert.equal(travel('control','mouse',true),4);
+    assert.equal(travel('control','touch'),4);
+    assert.equal(travel('click','touch'),6);
+    assert.equal(travel('click','mouse'),4);
+    assert.equal(travel('click','pen',true,1.5),6);
 
     for (const part of ['scale0', 'scale1', 'scale2']) {
       assert.equal(core.gizmoPress(part, true, false), 'skew');

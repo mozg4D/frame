@@ -9,7 +9,7 @@ import {isMainModule} from './test-policy.mjs';
 export async function navigationLodCPU() {
   const source = await readFile(new URL('../index.html', import.meta.url), 'utf8');
   const begin = source.indexOf('function createFrameMeter(');
-  const code = ['draw', 'requestPatchLodFrame'].map(n => extractFunction(source, n, begin)).join('\n');
+  const code = ['holdSceneFrame', 'draw', 'requestPatchLodFrame'].map(n => extractFunction(source, n, begin)).join('\n');
   const checks = [];
   function fixture() {
     let now = 100;
@@ -20,6 +20,7 @@ export async function navigationLodCPU() {
       performance: {now: () => now}, scene: space, renderer: gpu, patchLodDelay: 120,
       surfaceProbeUI: {}, single: true, viewRevision: 0, splineLoadBatch: false, splineRecordBatch:null,
       cameraFrameRequested: false, sceneFrameDirty: false, pendingFrame: null,
+      frameBatchContext: null, frameControlTurn: null, navigationScene: null, navigationRevision: 0,
       drag: {navigated: true}, touchNavigation: null, wheelBusy: false,
       setTimeout(fn, ms) { timers.push({fn, at: now + ms}); return timers.length; },
       FrameViewWindows: {size: 0, frame: fn => frames.push(fn)},
@@ -62,6 +63,27 @@ export async function navigationLodCPU() {
       assert.equal(space.lodMotionUntil, 220, 'A held pointer must not rearm motion');
       assert.equal(env.sceneFrameDirty, false);
     });
+  check('A control turn holds geometry until it settles and still permits navigation',
+    ({env, request, advance, frames}) => {
+      env.frameControlTurn = {};
+      env.draw();
+      assert.equal(frames.length, 0);
+      assert.equal(env.sceneFrameDirty, true);
+      request();
+      advance(220);
+      assert.equal(frames.length, 1);
+      assert.equal(env.cameraFrameRequested, true);
+    });
+  check('A grouped batch records one deferred draw for all mutations', ({env, frames}) => {
+    env.frameBatchContext = {groupPresentation: true};
+    env.draw();
+    env.draw();
+    assert.equal(env.frameBatchContext.drawRequested, true);
+    assert.equal(frames.length, 0);
+    env.frameBatchContext = null;
+    env.draw();
+    assert.equal(frames.length, 1);
+  });
   const queue = extractFunction(source, 'runFastPatchLodQueue', begin);
   async function build(mode, interrupt, phase = 'upload') {
     const {env, gpu, space, frames, timers} = fixture();

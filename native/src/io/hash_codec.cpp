@@ -656,18 +656,13 @@ static bool readHashDocument(std::span<const u8> bytes, HashDocument& outDoc, st
                 return false;
             }
             const Guid128 matParamsId = address(uid, K::parameters);
-            if (index.contains(matParamsId)) {
-                if (!readF64Vec(matParamsId, m.params)) {
-                    if (outError) *outError = "Invalid HASH material parameters record";
-                    return false;
-                }
-                for (f64 v : m.params) {
-                    if (!std::isfinite(v)) {
-                        if (outError) *outError = "Non-finite value in HASH material parameters";
-                        return false;
-                    }
-                }
+            const size_t count = index.contains(matParamsId) && readF64Vec(matParamsId, m.params)
+                               ? MaterialRecord::normalizeHashParameters(m.params, m.params.size()) : 0;
+            if (!count) {
+                if (outError) *outError = "Invalid HASH material parameters record";
+                return false;
             }
+            m.params.resize(count);
             const Guid128 matMapsId = address(uid, K::maps);
             if (index.contains(matMapsId) && !readIds(matMapsId, m.maps)) {
                 if (outError) *outError = "Invalid HASH material maps record";
@@ -3511,13 +3506,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
             if (pt.isSpline || pt.keys.empty()) continue;
             const auto it = importedPointMeshes.find(pt.targetGuid);
             if (it == importedPointMeshes.end()) continue;
-            const auto& cm = outMeshes[it->second];
-            const auto& rows = cm.sourceRows;
-            if (rows.count != pt.keys.front().positions.size() || rows.count + rows.extra.size() != cm.positions.size()) continue;
-            std::vector<u32> aliases(cm.positions.size());
-            for (u32 v = 0; v < aliases.size(); ++v) aliases[v] = rows.source(v);
-            scene.animation().bindPointDeformAliases(pt.targetGuid, it->second, rows.count,
-                                                     std::move(aliases), cm.indices, cm.provenanceId);
+            scene.animation().bindPointDeformAliases(pt.targetGuid, it->second,
+                pt.keys.front().positions.size(), outMeshes[it->second]);
         }
     }
     if (scene.animation().hasTracks()) {

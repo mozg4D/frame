@@ -4,6 +4,7 @@ import gzip
 import json
 from command_catalog import read_catalog
 from frame_value import value_wire
+from material_layout import material_binding
 import hashlib
 from pathlib import Path
 import re
@@ -43,6 +44,13 @@ if len(numbers) != len(rows):
 def js(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).replace("</", r"<\/")
 
+
+material = material_binding((editor.parent / "scene/material.hpp").read_text(encoding="utf-8"),
+                            (editor / "material_edit.cpp").read_text(encoding="utf-8"), html)
+begin, end = "// generated material bindings\n", "\n// end material bindings"
+updated, count = re.subn(begin + ".*?" + end, lambda _: begin + material + end, updated, flags=re.S)
+if count != 1:
+    raise SystemExit("Expected one material binding")
 
 units = (root / "native/src/core/units.hpp").read_text(encoding="utf-8")
 labels, scales = zip(*re.findall(r'\{"(\w+)", ([\de.+-]+)\}', units))

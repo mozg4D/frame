@@ -1,5 +1,6 @@
 #include "frame_wasm_abi.hpp"
 #include "core/expansion_budget.hpp"
+#include "core/pure_math.hpp"
 
 #include "editor/ungroup.hpp"
 #include "core/ui_controls.hpp"
@@ -608,11 +609,7 @@ FRAME_WASM_EXPORT const Vec3d* frame_wasm_vector_v1(
 
 FRAME_WASM_EXPORT u32 frame_wasm_values_equal_v1(const double* words, u32 count, double tolerance) {
     if (!words || !readableRange(words, u64(count) * 2, sizeof(double), alignof(double))) return 0;
-    for (u32 i = 0; i < count; ++i) {
-        const double a = words[i], b = words[i + count];
-        if (!(std::abs(a - b) <= tolerance * std::max({1., std::abs(a), std::abs(b)}))) return 0;
-    }
-    return 1;
+    return frame::valuesEqual({words, count}, {words + count, count}, tolerance);
 }
 
 FRAME_WASM_EXPORT double frame_wasm_roundoff_tolerance_v1(const double* values, uint32_t count) {
@@ -1348,19 +1345,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_browser_rows_v1(editor::BrowserNode* nodes
     if (!nodes || count > UINT32_MAX / stride || reinterpret_cast<uintptr_t>(nodes) % alignof(editor::BrowserNode) ||
         !readableRange(nodes, count, stride)) return UINT32_MAX;
     return editor::projectBrowser({nodes, count}, {reinterpret_cast<editor::BrowserRow*>(nodes + count), count});
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_stock_layout_v1(editor::BrowserNode* nodes, u32 count, u32 roots) {
-    static_assert(sizeof(editor::BrowserNode) == 20 && sizeof(editor::StockRow) == 24 && sizeof(editor::BrowserRow) == 12);
-    const u32 size = roots == kInvalidU32 ? 0 : roots;
-    const u64 bytes = u64(count) * 56 + u64(size) * 4;
-    if (!bytes) return 0;
-    if (!nodes || bytes > UINT32_MAX || reinterpret_cast<uintptr_t>(nodes) % alignof(u32) ||
-        !readableRange(nodes, static_cast<u32>(bytes))) return kInvalidU32;
-    auto* stock = reinterpret_cast<editor::StockRow*>(nodes + count);
-    auto* out = reinterpret_cast<editor::BrowserRow*>(stock + count);
-    return editor::projectStock({nodes, count}, {stock, count}, {out, count},
-        {reinterpret_cast<u32*>(out + count), size}, roots == kInvalidU32);
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_parts_v1(clearance::PartRow* rows, u32 count) {
@@ -3113,10 +3097,23 @@ inline void appendStrPacket(std::vector<uint8_t>& out, std::string_view s) {
 
 } // namespace
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_material_validate_v1(uint32_t op, const uint8_t* data, uint32_t bytes) {
+FRAME_WASM_EXPORT uint32_t frame_wasm_material_validate_v1(uint32_t op, uint8_t* data, uint32_t bytes) {
     using namespace frame;
     using namespace frame::editor::material;
     setLastError("");
+    if (op == 5u) {
+        // Borrow aligned Float64 rows. The leading u32 carries the exact source
+        // count on input and the normalized length on output. No result handle.
+        struct Row { u32 count, reserved; f64 values[MaterialRecord::parameterCount + 1]; };
+        static_assert(sizeof(Row) == (MaterialRecord::parameterCount + 2) * sizeof(f64));
+        if (!bytes || bytes % sizeof(Row) || !readableRange(data, bytes, 1, alignof(Row))) return 0u;
+        for (auto& row : std::span(reinterpret_cast<Row*>(data), bytes / sizeof(Row))) {
+            const size_t size = MaterialRecord::normalizeHashParameters(row.values, row.count);
+            if (!size) return 0u;
+            row.count = static_cast<u32>(size);
+        }
+        return 1u;
+    }
     if (!readableRange(data, bytes)) { setLastError("Invalid material validate buffer"); return 0u; }
 
     std::vector<uint8_t> out;
@@ -3137,39 +3134,40 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_material_validate_v1(uint32_t op, const ui
     }
     if (op == 1u) {
         // validateCreate: flags(u32), existingCount(u32), nameLen(u32), paramCount(u32), nameBytes, params...
+        constexpr size_t valueBytes = sizeof(u8) + sizeof(f64);
         size_t off = 0u;
         uint32_t flags = 0u, existingCount = 0u, nameLen = 0u, paramCount = 0u;
         if (!readU32Packet(data, bytes, off, flags) ||
             !readU32Packet(data, bytes, off, existingCount) ||
             !readU32Packet(data, bytes, off, nameLen) ||
             !readU32Packet(data, bytes, off, paramCount) ||
-            nameLen > bytes - off || paramCount > 256u) {
+            nameLen > bytes - off || paramCount > (bytes - off - nameLen) / (sizeof(u32) + valueBytes)) {
             setLastError("Malformed material.create packet");
             return 0u;
         }
         std::optional<std::string_view> rawName;
         if (flags & 1u) rawName = std::string_view(reinterpret_cast<const char*>(data + off), nameLen);
         off += nameLen;
-        hash::FrameValue paramsVal = hash::FrameValue::makeObject();
-        const bool hasParams = (flags & 4u) != 0u;
+        MaterialRecord rec{};
+        std::string err;
+        Status st = validateCreate(nullptr, rawName, (flags & 2u) != 0u, existingCount, rec, err);
         for (uint32_t i = 0u; i < paramCount; ++i) {
-            std::string_view k;
-            if (!readStrViewPacket(data, bytes, off, k) || bytes - off < 9u) {
+            std::string_view key;
+            if (!readStrViewPacket(data, bytes, off, key) || bytes - off < valueBytes) {
                 setLastError("Malformed material.create param");
                 return 0u;
             }
-            const uint8_t kind = data[off++];
-            double v = 0.0;
-            std::memcpy(&v, data + off, 8u);
-            off += 8u;
-            if (kind == 0u) paramsVal.objectVal.emplace_back(std::string(k), hash::FrameValue::makeNumber(v));
-            else paramsVal.objectVal.emplace_back(std::string(k), hash::FrameValue::makeString("invalid"));
+            const auto kind = data[off++];
+            // Check packet framing to the end, but never mutate beyond the first error.
+            if ((flags & 4u) && st == Status::Ok) {
+                f64 value = std::numeric_limits<f64>::quiet_NaN();
+                if (!kind) std::memcpy(&value, data + off, sizeof(value));
+                st = setCreateParameter(key, value, rec, err);
+            }
+            off += sizeof(f64);
         }
-        MaterialRecord rec{};
-        std::string err;
-        const Status st = validateCreate(hasParams ? &paramsVal : nullptr, rawName, (flags & 2u) != 0u, existingCount, rec, err);
         const auto arr = rec.toParamsArray();
-        out.reserve(16u + 160u + err.size() + rec.name.size());
+        out.reserve(4 * sizeof(u32) + arr.size() * sizeof(f64) + err.size() + rec.name.size());
         appendU32Le(out, static_cast<uint32_t>(st));
         appendU32Le(out, static_cast<uint32_t>(err.size()));
         appendU32Le(out, static_cast<uint32_t>(rec.name.size()));
@@ -3718,147 +3716,192 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_appearance_report_v1(const uint8_t* data, 
     return storeBytesResult(std::move(out));
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_uv_plan_v1(uint32_t op, const uint8_t* data, uint32_t bytes) {
+// Mesh and patch projections consume the same validated options. The packet
+// owns an output span followed by positions and indices or patch side counts.
+FRAME_WASM_EXPORT uint32_t frame_wasm_uv_unwrap(uint8_t* data, uint32_t bytes) {
     using namespace frame;
     using namespace frame::editor::uv;
     setLastError("");
-    if (!readableRange(data, bytes)) { setLastError("Invalid UV plan buffer"); return 0u; }
-    size_t off = 0u;
-    std::vector<uint8_t> out;
+    size_t offset = 0;
+    uint32_t flags, points, elements, selected;
+    double padding, scale;
+    std::string_view method, axis;
+    if (!readableRange(data, bytes, 1, alignof(f64)) ||
+        !readU32Packet(data, bytes, offset, flags) || !readU32Packet(data, bytes, offset, points) ||
+        !readU32Packet(data, bytes, offset, elements) || !readU32Packet(data, bytes, offset, selected) ||
+        !readF64Packet(data, bytes, offset, padding) || !readF64Packet(data, bytes, offset, scale) ||
+        !readStrViewPacket(data, bytes, offset, method) || !readStrViewPacket(data, bytes, offset, axis)) {
+        setLastError("Malformed UV unwrap packet");
+        return 0;
+    }
+    const bool patch = flags & 1u, partial = flags & 2u;
+    const u64 start = (u64(offset) + 7) & ~u64(7);
+    const u64 output = start + u64(selected) * sizeof(f64);
+    const u64 positions = output + (patch ? u64(points) * sizeof(Vec2d) : u64(elements) * sizeof(Vec2f));
+    const u64 indices = positions + u64(points) * (patch ? sizeof(Vec3d) : sizeof(Vec3f));
+    if ((flags & ~3u) || (patch ? partial : elements % 3u != 0) || (!partial && selected) ||
+        indices + u64(elements) * sizeof(u32) != bytes) {
+        setLastError("Invalid UV unwrap layout");
+        return 0;
+    }
+    uv_tools::UvFaces faces{};
+    std::string error;
+    if (parseUnwrapRequest(method, axis, padding, scale, faces, error) != Status::Ok) {
+        setLastError(std::move(error));
+        return 0;
+    }
+    const std::span<const u32> ids{reinterpret_cast<const u32*>(data + size_t(indices)), elements};
+    if (patch) {
+        faces.counts = ids;
+        faces.corners = {reinterpret_cast<const Vec3d*>(data + size_t(positions)), points};
+        if (uv_tools::projectUvFaces(faces, {}, {reinterpret_cast<Vec2d*>(data + size_t(output)), points})) return 1;
+        setLastError("Invalid UV projection or patch cell layout");
+        return 0;
+    }
+    std::vector<u32> subset;
+    if (partial) {
+        const std::span<const f64> raw{reinterpret_cast<const f64*>(data + size_t(start)), selected};
+        if (validateUvSubset(raw, elements / 3, nullptr, subset, error) != Status::Ok) {
+            setLastError(std::move(error));
+            return 0;
+        }
+        faces.subset = subset;
+    }
+    faces.positions = {reinterpret_cast<const Vec3f*>(data + size_t(positions)), points};
+    faces.indices = ids;
+    if (uv_tools::projectUvFaces(faces, {reinterpret_cast<Vec2f*>(data + size_t(output)), elements}, {})) return 1;
+    setLastError("Invalid UV projection or face index");
+    return 0;
+}
 
-    if (op == 0u) {
-        // parseUnwrapRequest: f64 padding, f64 scale, str method, str axis
-        double padding = 0.01, scale = 1.0;
-        std::string_view method, axis;
-        if (!readF64Packet(data, bytes, off, padding) || !readF64Packet(data, bytes, off, scale) ||
-            !readStrViewPacket(data, bytes, off, method) || !readStrViewPacket(data, bytes, off, axis)) {
-            setLastError("Malformed uv.unwrap plan packet");
-            return 0u;
-        }
-        UnwrapPlan plan{};
-        std::string err;
-        const Status st = parseUnwrapRequest(method, axis, padding, scale, plan, err);
-        appendU32Le(out, static_cast<uint32_t>(st));
-        appendU32Le(out, static_cast<uint32_t>(plan.method));
-        appendU32Le(out, plan.axis);
-        appendU32Le(out, static_cast<uint32_t>(err.size()));
-        appendF64Le(out, plan.padding);
-        appendF64Le(out, plan.scale);
-        if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
-        return storeBytesResult(std::move(out));
+// One aligned packet contains the request, optional face IDs, then the working
+// coordinates. Rejecting an edit never publishes a partially modified buffer.
+FRAME_WASM_EXPORT uint32_t frame_wasm_uv_transform(uint8_t* data, uint32_t bytes) {
+    using namespace frame;
+    using namespace frame::editor::uv;
+    setLastError("");
+    size_t offset = 0;
+    uint32_t flags, nt, ns, np, points, faces;
+    double rotation, padding;
+    if (!readableRange(data, bytes, 1, alignof(f64)) ||
+        !readU32Packet(data, bytes, offset, flags) || !readU32Packet(data, bytes, offset, nt) ||
+        !readU32Packet(data, bytes, offset, ns) || !readU32Packet(data, bytes, offset, np) ||
+        !readU32Packet(data, bytes, offset, points) || !readU32Packet(data, bytes, offset, faces) ||
+        !readF64Packet(data, bytes, offset, rotation) || !readF64Packet(data, bytes, offset, padding)) {
+        setLastError("Malformed UV transform packet");
+        return 0;
     }
-    if (op == 1u) {
-        // validateTransformRequest
-        uint32_t flags = 0u, tLen = 0u, sLen = 0u, pLen = 0u;
-        double rotateDeg = 0.0, padding = 0.01;
-        if (!readU32Packet(data, bytes, off, flags) || !readU32Packet(data, bytes, off, tLen) ||
-            !readU32Packet(data, bytes, off, sLen) || !readU32Packet(data, bytes, off, pLen) ||
-            !readF64Packet(data, bytes, off, rotateDeg) || !readF64Packet(data, bytes, off, padding)) {
-            setLastError("Malformed uv.transform plan packet");
-            return 0u;
-        }
-        TransformPlan plan{};
-        std::string err;
-        Status st = Status::Ok;
-        const bool badExplicit = ((flags & 8u) && tLen != 2u) || ((flags & 16u) && sLen != 1u && sLen != 2u) || ((flags & 32u) && pLen != 2u);
-        if (badExplicit || tLen > 8u || sLen > 8u || pLen > 8u) {
-            st = Status::InvalidArgument;
-            err = "Invalid UV transform vector arguments";
-        } else if ((bytes - off) / 8u < static_cast<size_t>(tLen) + sLen + pLen) {
-            setLastError("Truncated uv.transform plan packet");
-            return 0u;
-        } else {
-            std::vector<double> t(tLen), s(sLen), p(pLen);
-            for (uint32_t i = 0u; i < tLen; ++i) readF64Packet(data, bytes, off, t[i]);
-            for (uint32_t i = 0u; i < sLen; ++i) readF64Packet(data, bytes, off, s[i]);
-            for (uint32_t i = 0u; i < pLen; ++i) readF64Packet(data, bytes, off, p[i]);
-            st = validateTransformRequest(t, s, (flags & 1u) != 0u, (flags & 2u) != 0u,
-                                          rotateDeg, p, (flags & 4u) != 0u, padding, plan, err);
-        }
-        appendU32Le(out, static_cast<uint32_t>(st));
-        appendU32Le(out, plan.hasPivot ? 1u : 0u);
-        appendU32Le(out, plan.normalize ? 1u : 0u);
-        appendU32Le(out, static_cast<uint32_t>(err.size()));
-        appendF64Le(out, plan.tx); appendF64Le(out, plan.ty);
-        appendF64Le(out, plan.sx); appendF64Le(out, plan.sy);
-        appendF64Le(out, plan.rotateDeg);
-        appendF64Le(out, plan.pu); appendF64Le(out, plan.pv);
-        appendF64Le(out, plan.padding);
-        if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
-        return storeBytesResult(std::move(out));
+    const bool mesh = flags & 64u, partial = flags & 128u;
+    const u64 vectorBytes = (u64(nt) + ns + np + faces) * sizeof(f64);
+    const u64 pointBytes = u64(points) * (mesh ? sizeof(Vec2f) : sizeof(Vec2d));
+    if ((flags & ~255u) || (nt && !(flags & 8u)) || (ns && !(flags & 16u)) || (np && !(flags & 32u)) ||
+        (mesh ? points % 3 != 0 : partial) || (!partial && faces) || vectorBytes + pointBytes != bytes - offset) {
+        setLastError("Invalid UV transform layout");
+        return 0;
     }
-    if (op == 2u) {
-        // validateTemplateOptions + parseCssColorRgba8
-        double width = 1024.0, height = 1024.0, lineWidth = 0.0;
-        uint32_t hasLineWidth = 0u;
-        std::string_view bg, ink;
-        if (!readF64Packet(data, bytes, off, width) || !readF64Packet(data, bytes, off, height) ||
-            !readF64Packet(data, bytes, off, lineWidth) || !readU32Packet(data, bytes, off, hasLineWidth) ||
-            !readStrViewPacket(data, bytes, off, bg) || !readStrViewPacket(data, bytes, off, ink)) {
-            setLastError("Malformed uv.renderTemplate options packet");
-            return 0u;
-        }
-        uint32_t outW = 0u, outH = 0u, bgRgba = 0xff1f1b19u, inkRgba = 0xffd6e25cu;
-        std::string err;
-        const Status st = validateTemplateOptions(width, height, hasLineWidth != 0u, lineWidth, bg, ink,
-                                                  outW, outH, bgRgba, inkRgba, err);
-        appendU32Le(out, static_cast<uint32_t>(st));
-        appendU32Le(out, outW);
-        appendU32Le(out, outH);
-        appendU32Le(out, bgRgba);
-        appendU32Le(out, inkRgba);
-        appendU32Le(out, static_cast<uint32_t>(err.size()));
-        if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
-        return storeBytesResult(std::move(out));
+    const auto read = [&](uint32_t count) {
+        const auto* p = reinterpret_cast<const f64*>(data + offset);
+        offset += size_t(count) * sizeof(f64);
+        return std::span<const f64>{p, count};
+    };
+    const VectorInput t = (flags & 8u) ? VectorInput(read(nt)) : std::nullopt;
+    const VectorInput s = (flags & 16u) ? VectorInput(read(ns)) : std::nullopt;
+    const VectorInput p = (flags & 32u) ? VectorInput(read(np)) : std::nullopt;
+    TransformPlan plan;
+    std::string error;
+    if (validateTransformRequest(t, s, flags & 1u, flags & 2u, rotation, p, flags & 4u,
+                                 padding, plan, error) != Status::Ok) {
+        setLastError(std::move(error));
+        return 0;
     }
-    if (op == 3u) {
-        // validatePatchUvSet
-        uint32_t cellCount = 0u, targetCount = 0u, newCoordCount = 0u, hasOld = 0u, oldCoordCount = 0u;
-        if (!readU32Packet(data, bytes, off, cellCount) || !readU32Packet(data, bytes, off, targetCount) ||
-            !readU32Packet(data, bytes, off, newCoordCount) || !readU32Packet(data, bytes, off, hasOld) ||
-            !readU32Packet(data, bytes, off, oldCoordCount)) {
-            setLastError("Malformed patch UV set header");
-            return 0u;
-        }
-        const uint64_t u32Needed = uint64_t(cellCount) + uint64_t(targetCount) * 2u + 1u +
-                                   (hasOld ? uint64_t(cellCount) + 1u : 0u);
-        const uint64_t coordBytes = (uint64_t(newCoordCount) + (hasOld ? oldCoordCount : 0u)) * 16u;
-        const uint64_t payload = u32Needed * 4u + coordBytes;
-        if (payload > bytes - off || payload > ExpansionBudget::remainingBytes()) {
-            setLastError("Truncated patch UV set payload");
-            return 0u;
-        }
-        std::vector<uint32_t> cellSides(cellCount), targets(targetCount), loopOffsets(static_cast<size_t>(targetCount) + 1u);
-        if (cellCount) { std::memcpy(cellSides.data(), data + off, static_cast<size_t>(cellCount) * 4u); off += static_cast<size_t>(cellCount) * 4u; }
-        if (targetCount) { std::memcpy(targets.data(), data + off, static_cast<size_t>(targetCount) * 4u); off += static_cast<size_t>(targetCount) * 4u; }
-        std::memcpy(loopOffsets.data(), data + off, loopOffsets.size() * 4u); off += loopOffsets.size() * 4u;
-        std::vector<Vec2d> newCoords(newCoordCount);
-        for (uint32_t i = 0u; i < newCoordCount; ++i) {
-            readF64Packet(data, bytes, off, newCoords[i].x);
-            readF64Packet(data, bytes, off, newCoords[i].y);
-        }
-        std::vector<uint32_t> oldOffsets;
-        std::vector<Vec2d> oldCoords;
-        if (hasOld) {
-            oldOffsets.resize(static_cast<size_t>(cellCount) + 1u);
-            std::memcpy(oldOffsets.data(), data + off, oldOffsets.size() * 4u); off += oldOffsets.size() * 4u;
-            oldCoords.resize(oldCoordCount);
-            for (uint32_t i = 0u; i < oldCoordCount; ++i) {
-                readF64Packet(data, bytes, off, oldCoords[i].x);
-                readF64Packet(data, bytes, off, oldCoords[i].y);
-            }
-        }
-        bool changed = false;
-        std::string err;
-        const Status st = validatePatchUvSet(cellCount, cellSides, targets, loopOffsets, newCoords, oldOffsets, oldCoords, changed, err);
-        appendU32Le(out, static_cast<uint32_t>(st));
-        appendU32Le(out, changed ? 1u : 0u);
-        appendU32Le(out, static_cast<uint32_t>(err.size()));
-        if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
-        return storeBytesResult(std::move(out));
+    if (!mesh) {
+        if (plan.apply({reinterpret_cast<Vec2d*>(data + offset), points})) return 2;
+        setLastError("UV transform produced non-finite coordinates");
+        return 0;
     }
-    setLastError("Unknown UV plan op");
-    return 0u;
+    std::vector<u32> order;
+    std::optional<std::span<const u32>> subset;
+    if (partial) {
+        std::vector<u8> membership;
+        if (validateUvSubset(read(faces), points / 3, &membership, order, error) != Status::Ok) {
+            setLastError(std::move(error));
+            return 0;
+        }
+        subset = order;
+    }
+    const std::span<Vec2f> uv{reinterpret_cast<Vec2f*>(data + offset), points};
+    bool changed = false;
+    if (!plan.applyFaces(uv, {}, subset, uv, changed, error)) {
+        setLastError(std::move(error));
+        return 0;
+    }
+    return changed ? 2u : 1u;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_uv_template_options(uint8_t* data, uint32_t bytes) {
+    using namespace frame::editor::uv;
+    setLastError("");
+    size_t off = 0;
+    double width, height, lineWidth;
+    uint32_t hasLineWidth;
+    std::string_view bg, ink;
+    if (!readableRange(data, bytes, 1, alignof(uint32_t)) ||
+        !readF64Packet(data, bytes, off, width) || !readF64Packet(data, bytes, off, height) ||
+        !readF64Packet(data, bytes, off, lineWidth) || !readU32Packet(data, bytes, off, hasLineWidth) ||
+        !readStrViewPacket(data, bytes, off, bg) || !readStrViewPacket(data, bytes, off, ink)) {
+        setLastError("Malformed uv.renderTemplate options packet");
+        return 0;
+    }
+    uint32_t out[4]{};
+    std::string error;
+    if (validateTemplateOptions(width, height, hasLineWidth != 0, lineWidth, bg, ink,
+                                out[0], out[1], out[2], out[3], error) != Status::Ok) {
+        setLastError(std::move(error));
+        return 0;
+    }
+    std::memcpy(data, out, sizeof(out));
+    return 1;
+}
+
+// Each selected row has a 16-byte header (sides, next size, previous size,
+// change flag). Float64 loops follow all headers. No unselected cell crosses
+// the boundary. Only a successful packet may be published by the host.
+FRAME_WASM_EXPORT uint32_t frame_wasm_uv_patch(uint8_t* data, uint32_t bytes, uint32_t rows, uint32_t supplied) {
+    using namespace frame;
+    using namespace frame::editor::uv;
+    setLastError("");
+    const u64 header = u64(rows) * 4 * sizeof(u32);
+    if (!rows || supplied > 1 || header > bytes || !readableRange(data, bytes, 1, alignof(Vec2d))) {
+        setLastError("Malformed patch UV header");
+        return 0;
+    }
+    auto* keys = reinterpret_cast<u32*>(data);
+    size_t off = static_cast<size_t>(header);
+    bool any = false;
+    std::string error;
+    for (u32 i = 0; i < rows; ++i, keys += 4) {
+        const size_t n = keys[1], m = keys[2];
+        const u64 size = (u64(n) + m) * sizeof(Vec2d);
+        if (size > bytes - off) {
+            setLastError("Truncated patch UV payload");
+            return 0;
+        }
+        const auto* p = reinterpret_cast<const Vec2d*>(data + off);
+        const auto sides = supplied ? std::optional<size_t>(keys[0]) : std::nullopt;
+        bool changed;
+        if (patchLoopChange({p + n, m}, {p, n}, sides, changed, error) != Status::Ok) {
+            setLastError(std::move(error));
+            return 0;
+        }
+        keys[3] = changed;
+        any |= changed;
+        off += static_cast<size_t>(size);
+    }
+    if (off != bytes) {
+        setLastError("Unexpected patch UV payload");
+        return 0;
+    }
+    return any ? 2 : 1;
 }
 
 FRAME_WASM_EXPORT int32_t frame_wasm_normal_map_settings_v1(

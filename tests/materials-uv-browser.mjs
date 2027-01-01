@@ -424,7 +424,12 @@ export async function materialSharingChecks(page){
     await call('edit.history',{action:'undo'});check('Rename Undo restores the shared label',await inspectName(paint.uid)===longName);
     await call('edit.history',{action:'redo'});check('Rename Redo restores the short label',await inspectName(paint.uid)==='Night');
     const renamed=await call('scene.export',{includeData:true});await call('scene.open',{name:'renamed.hash',base64:renamed.base64});
-    check('A shared rename survives saving and opening',await inspectName(paint.uid)==='Night'&&(await state()).materials.length===one.materials.length);
+    const reopened=await state();
+    check('A shared rename retains its UID and all four sets of material tags',
+      reopened.materials.find(m=>m.uid===paint.uid)?.name==='Night'&&reopened.objects.length===4&&
+      reopened.objects.every(o=>{const saved=slots(reopened,o.hash);return saved.length===blue.length&&saved.every((id,i)=>id===blue[i]);}));
+    check('HASH keeps the ten authored finishes and omits the unused generated Default',
+      reopened.materials.length===blue.length&&blue.every(id=>reopened.materials.some(m=>m.uid===id)));
 
     for(const type of ['tree','human']){
       await call('scene.new');const first=await call('scene.create',{type}),initial=await state();

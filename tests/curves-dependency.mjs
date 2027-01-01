@@ -23,7 +23,7 @@ function channels(values,frames = values.map((_,i)=>i),readOnly=false,soft=false
 
 function dependency(html,core) {
   const names = ['frameCurveDimensions','frameKeyNumbers','frameHasAxis','frameSortedFrames','frameBaseNumbers',
-    'frameSampleCurveComponent','frameCurvesChannelLabel','frameCurvesNormalizeDepAxes','frameCurvesDependencyData'];
+    'frameCurvesChannelLabel','frameCurvesNormalizeDepAxes','frameCurvesDependencyData'];
   if (html.includes('function frameCurvesTriangulate2D(')) names.push('frameCurvesTriangulate2D');
   const code = names.map(name=>extractFunction(html,name)).join('\n');
   const state = {};

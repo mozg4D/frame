@@ -50,6 +50,9 @@ inline u32 animatedInk(u32 color,bool tracked,bool keyed) {
     return keyed?palette::kAnimKeyed:tracked?palette::kAnimTrack:color;
 }
 
+// Inclusive travel of a released click, in the input surface's own pixels.
+constexpr f32 clickTravelPx(bool touch) noexcept { return touch ? 6.0f : 4.0f; }
+
 inline constexpr f32 kPanelWidth=256.f, kToolSize=32.f, kObjectRowHeight=17.f;
 
 } // namespace frame::ui

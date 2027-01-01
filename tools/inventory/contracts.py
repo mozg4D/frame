@@ -226,16 +226,16 @@ def public_rows(scan, sources, registry):
         locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_write_stl(', 'frame::io::writeStlTriangles(') +
         locate(sources, WEB, 'FrameWasmCore.stlRecords(raw,world,first,', 'ex.frame_wasm_write_stl('),
         'Transform coordinates, account for reflection and emit binary triangle records. Hosts supply mesh spans and headers.', 'U7', 'shared')
-    add('uv.inspect', 'portable Patch UV statistics',
+    add('uv.inspect', 'portable polygon and Patch UV statistics',
         locate(sources, 'geometry/uv_tools.cpp', 'bool measureUv(') +
-        locate(sources, 'editor/frame_ai_animation.cpp', 'measurePatch(stats, table, cells)', 'uv_tools::measureUv(stats, {}, loops,', 'uv_tools::measureUv(stats, cornerUvs,') +
+        locate(sources, 'editor/frame_ai_animation.cpp', 'measurePatch(stats, table, cells)', 'uv_tools::measureUv(stats, {}, loops,', 'uv_tools::measureUv(stats, cm.uvs,') +
         locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_uv_cell_stats(', 'frame_wasm_uv_stats(', 'uv_tools::measureUv(') +
         locate(sources, WEB, 'FrameWasmCore.uvStats(uv,0,counts)', 'ex.frame_wasm_uv_cell_stats(', 'ex.frame_wasm_uv_stats('),
         'Measure translated Float64 Patch loops and polygon corner UVs through uv_tools::measureUv.', 'U5', 'shared')
-    add('uv.inspect', 'host UV storage access and separate desktop polygon diagnostics',
-        locate(sources, 'editor/frame_ai_animation.cpp', 'uv_tools::computeUvDiagnostics(cm)') +
+    add('uv.inspect', 'host UV storage access and coverage field',
+        locate(sources, 'editor/frame_ai_animation.cpp', 'cm.indices, &coverage)') +
         locate(sources, WEB, 'const uv=await readUV(mesh),triCount=mesh.triangleCount,maxItems='),
-        'Desktop adds texel-coverage diagnostics while WebGPU reads the authored corner buffer.', 'U5')
+        'Desktop requests Float32 coverage on indexed UVs while WebGPU reads the authored corner buffer.', 'U5')
     for name in ('material.create', 'material.rename', 'material.texture'):
         add(name, 'portable material validation and texture edits',
             locate(sources, 'editor/material_edit.cpp', 'Status validateCreate(', 'Status validateRename(',
@@ -280,16 +280,39 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'FrameWasmCore.appearanceReport(', 'ex.frame_wasm_appearance_report_v1('),
         'Compute exact raw corner UV SHA-256 digests, corner samples and tail-masked face popcounts on both hosts.',
         'U5', 'shared')
-    for name in ('uv.set', 'uv.unwrap', 'uv.transform', 'uv.renderTemplate'):
-        add(name, 'portable UV edit planning and template colors',
-            locate(sources, 'editor/uv_edit.cpp', 'Status parseUnwrapRequest(', 'Status validateTransformRequest(',
-                   'Status validateUvSubset(', 'bool parseCssColorRgba8(', 'Status validateTemplateOptions(', 'Status validatePatchUvSet(') +
-            locate(sources, 'editor/frame_ai_animation.cpp', 'uv::parseUnwrapRequest(', 'uv::validateTransformRequest(', 'uv::validateTemplateOptions(') +
-            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_uv_plan_v1(') +
-            locate(sources, WEB, 'FrameWasmCore.uvPlanUnwrap(', 'FrameWasmCore.uvPlanTransform(',
-                   'FrameWasmCore.uvPlanTemplate(', 'FrameWasmCore.uvValidatePatchSet(', 'ex.frame_wasm_uv_plan_v1('),
-            'Share unwrap, UV transform, subset/patch-UV validation and portable CSS RGBA8 color parsing without host DOM canvas.',
-            'U5', 'shared')
+    add('uv.unwrap', 'portable indexed, partial and Patch projection',
+        locate(sources, 'editor/uv_edit.cpp', 'Status parseUnwrapRequest(', 'Status validateUvSubset(') +
+        locate(sources, 'geometry/uv_tools.cpp', 'bool projectUvFaces(', 'bool measureUv(') +
+        locate(sources, 'editor/frame_ai_animation.cpp', 'uv::parseUnwrapRequest(', 'uv_tools::projectUvFaces(faces, projected, {})',
+               'uv_tools::projectUvFaces(projection, {}, coords)', 'uv_tools::measureUv(stats, projected,') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_uv_unwrap(', 'parseUnwrapRequest(method, axis,',
+               'validateUvSubset(raw, elements / 3,', 'uv_tools::projectUvFaces(faces,') +
+        locate(sources, WEB, 'FrameWasmCore.uvUnwrapMesh(', 'FrameWasmCore.uvUnwrapCells(', 'ex.frame_wasm_uv_unwrap('),
+        'Apply authoring options to the original face slots and Patch loops, then measure the published corner layout.', 'U5', 'shared')
+    add('uv.transform', 'portable UV affine edit and normalization',
+        locate(sources, 'editor/uv_edit.cpp', 'Status validateTransformRequest(', 'Status validateUvSubset(',
+               'bool transformPoints(', 'bool TransformPlan::apply(', 'bool TransformPlan::applyFaces(') +
+        locate(sources, 'editor/frame_ai_animation.cpp', 'uv::validateTransformRequest(', 'uv::validateUvSubset(',
+               'plan.applyFaces(source.uvs,', 'transform.apply(coords)') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_uv_transform(', 'validateTransformRequest(t, s,',
+               'validateUvSubset(read(faces),', 'plan.applyFaces(uv,', 'plan.apply({reinterpret_cast<Vec2d*>') +
+        locate(sources, WEB, 'FrameWasmCore.uvTransform(uv,a,subset)', 'FrameWasmCore.uvTransform(uv,a)', 'ex.frame_wasm_uv_transform('),
+        'Validate parameters, select each face once and apply the same Float64 edit before writing mesh or Patch UVs.', 'U5', 'shared')
+    add('uv.set', 'portable Patch UV validation and change detection',
+        locate(sources, 'editor/uv_edit.cpp', 'Status patchLoopChange(') +
+        locate(sources, 'editor/frame_ai_animation.cpp', 'patchCommand(scene, id, args, Operation::UvSet)', 'uv::patchLoopChange(old, loop,') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_uv_patch(', 'patchLoopChange({p + n, m},') +
+        locate(sources, WEB, 'await uvCommitPatch(n,info,subset,loops)', 'FrameWasmCore.uvPatchChanges(', 'ex.frame_wasm_uv_patch('),
+        'Validate supplied Patch corner counts and finite UVs. Compare each requested loop before publishing one reversible edit.', 'U5', 'shared')
+    add('uv.renderTemplate', 'portable UV template colors and raster',
+        locate(sources, 'editor/uv_edit.cpp', 'bool parseCssColorRgba8(', 'Status validateTemplateOptions(') +
+        locate(sources, 'geometry/uv_tools.cpp', 'bool renderUvTemplate(') +
+        locate(sources, 'editor/frame_ai_animation.cpp', 'uv::validateTemplateOptions(', 'uv_tools::renderUvTemplate(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_uv_template_options(', 'validateTemplateOptions(width,') +
+        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_uv_template(', 'uv_tools::renderUvTemplate(') +
+        locate(sources, WEB, 'FrameWasmCore.uvPlanTemplate(', 'FrameWasmCore.uvTemplate(',
+               'ex.frame_wasm_uv_template_options(', 'ex.frame_wasm_uv_template('),
+        'Validate template dimensions and CSS colors and encode the UV layout into a PNG.', 'U5', 'shared')
     add('material.texture', 'portable normal-map range and settings',
         locate(sources, 'geometry/normal_map_kernel.cpp', 'void analyzeQuantileRange(', 'NormalMapPreset resolveNormalMapSettings(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_normal_map_settings_v1(') +
@@ -300,18 +323,17 @@ def public_rows(scan, sources, registry):
         locate(sources, 'editor/ungroup.cpp', 'u32 projectStock(', 'projectBrowser(nodes, sheets)') +
         locate(sources, 'geometry/stock_audit.cpp', 'StockSheetReport auditStockSheet(', 'shapeToShapeDistance(',
                'void StockYield::finish()', 'StockAuditBatchReport auditStockBatch(', 'auto rep = auditStockSheet(sheet,') +
-        locate(sources, 'editor/frame_ai_views.cpp', 'projectStock(tree, stock, sheets, roots, discover)',
-               'stock_audit::auditStockBatch(sheetInputs,') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_stock_layout_v1(', 'editor::projectStock(') +
-        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'writeStockSheetBody(w, rep)',
-               'frame_wasm_stock_audit_batch_v1(', 'stock_audit::auditStockBatch(') +
-        locate(sources, WEB, 'FrameWasmCore.stockLayout(nodes,roots,frameLookupNode)', 'ex.frame_wasm_stock_layout_v1(',
-               'FrameWasmCore.stockAuditBatch(sheetInputs,', 'ex.frame_wasm_stock_audit_batch_v1('),
-        'Expand stock groups, follow consumer chains, deduplicate generators, validate allowances and audit multi-sheet layouts.', 'U4', 'shared')
+        locate(sources, 'editor/stock_layout.cpp', 'StockRow stockRow(', 'projectStock(tree, stock, rows, roots, discover)',
+               'CommandResult StockLayout::audit(', 'stock_audit::auditStockBatch(inputs,', 'const auto& placement = data[part.owner]') +
+        locate(sources, 'editor/frame_ai_views.cpp', 'layout.project(tree, stock, roots, discover)', 'return layout.audit(data,') +
+        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_stock_plan_v1(', 'layout->project(tree, stock,',
+               'frame_wasm_stock_audit_v1(', 'layout->audit(items,') +
+        locate(sources, WEB, 'FrameWasmCore.stockAudit(nodes,roots,', 'ex.frame_wasm_stock_plan_v1(', 'ex.frame_wasm_stock_audit_v1('),
+        'Resolve individual sheet placements, pivots and consumer chains. Audit geometry and emit one ordered result.', 'U4', 'shared')
     add('stock.audit', 'host stock cage extraction',
-        locate(sources, 'editor/frame_ai_views.cpp', 'auto resolveCageMm =', 'auto batch = stock_audit::auditStockBatch(sheetInputs,') +
-        locate(sources, WEB, 'const roots=a.sheets===undefined?', 'const batch = FrameWasmCore.stockAuditBatch(sheetInputs,'),
-        'Hosts bind document IDs and supply control nets in world mm.', 'U4')
+        locate(sources, 'editor/frame_ai_views.cpp', 'for (const auto [slot, fields] : layout.reads())', 'return layout.audit(data,') +
+        locate(sources, WEB, 'const roots=a.sheets===undefined?', 'stockReadback(ex,mem,takeBytes,handle,list,read,opts){'),
+        'Bind requested control nets, identifiers and transforms to the shared layout.', 'U4')
     add('measure.gap', 'portable mesh clearance',
         locate(sources, 'geometry/clearance_kernel.hpp', 'const char* setMode(std::string_view name)') +
         locate(sources, 'geometry/clearance_kernel.cpp', 'bool groupParts(', 'bool normalizeDirection(',
@@ -918,18 +940,18 @@ def public_rows(scan, sources, registry):
     cut = 'geometry/spline_line_cut.cpp'
     pane = 'editor/selection_tools.cpp'
     add('Spline Split', 'portable cubic subdivision',
-        locate(sources, spline, 'bool splitSpan(', 'u32 splitSegment(', 'if (!splitSpan(',
-               'bool SplitPlan::prepare(', 'if (!plan.prepare(', 'SplitPlan::insertion(i, ref.reversed)') +
-        locate(sources, edit, 'spline_authoring::splitSegment(cage, segIdx, t, 0.001)') +
-        locate(sources, APP, 'spline_edit::subdivideSegmentAt(next.cage, hit.index, hit.segmentT)') +
-        locate(sources, wire, 'frame_wasm_spline_split(', 'frame::spline_authoring::splitSpan(',
-               'frame_wasm_spline_split_edit(', 'plan.prepare(adjacent, occupied)', 'frame::spline_authoring::planSplitLinks(') +
-        locate(sources, WEB, 'K().splitSplineSegment(n.splineData,', 'K().splitSplineSegment(d, id, .5)',
-               'requireSplineWasm().splineSplit(', 'ex.frame_wasm_spline_split_edit('),
+        locate(sources, spline, 'bool ControlInsert::split(', 'u32 ControlInsert::append(', 'if (!split({edge.b,',
+               'u32 splitSegment(', 'edit.append(cage, segIdx,', 'ControlInsert::insertion(i, ref.reversed)') +
+        locate(sources, edit, 'spline_authoring::splitSegment(cage, segIdx, t, 0.001, false, connect)') +
+        locate(sources, pane, 'bool SplineSelectionState::click(', 'spline_edit::subdivideSegmentAt(next.cage, hit.index, hit.segmentT, from)') +
+        locate(sources, APP, 'splineControlState.click(scene, source, surface, hit,') +
+        locate(sources, wire, 'frame_wasm_spline_insert_v1(', 'edit.reserveKeys()', 'edit.split({left,', 'ControlInsert::insertion(') +
+        locate(sources, WEB, 'K().splitSplineSegment(data,h.segment,h.t,from)', 'requireSplineWasm().splineInsert(',
+               'ex.frame_wasm_spline_insert_v1('),
         'Share cubic subdivision, ID allocation and insertion order for the sequence and oriented cell references.', 'U4', 'shared')
     add('Spline Split', 'host reference binding and history',
-        locate(sources, WEB, 's.segments.splice(edits[1], 0, h)', 'targets[i].splice(') +
-        locate(sources, spline, 'ids.insert(ids.begin() + plan.position, fIdx)'),
+        locate(sources, WEB, 'seq.segments.splice(w[1],0,right)', 'refs[i].splice(') +
+        locate(sources, spline, 'ids.insert(ids.begin() + edit.position, right)'),
         'Bind one span and its incident references to host storage. Apply the shared plan inside the existing edit transaction.', 'U4')
     add('Spline copy', 'portable spline copy plan',
         locate(sources, spline, 'bool planSplineCopies(', 'u32 applySplineCopyOrExtrude(') +
@@ -944,12 +966,12 @@ def public_rows(scan, sources, registry):
         'Attach the mutated cage to host state and commit through the host journal.', 'U4')
     for op in ('animation.seek', 'animation.trajectory', 'animation.sampleTransforms'):
         add(op, 'portable animation segment sampling',
-            locate(sources, 'scene/animation_eval.cpp', 'f64 evalCubicSegment(', 'const f64 v = evalCubicSegment(',
-                   'void limitHandles(', 'f64 solveBezierTime(', 'f64 evalCubicScalar(') +
+            locate(sources, 'scene/animation_eval.cpp', 'f64 evalCubicSegment(', 'return evalCubicSegment(k0.frame',
+                   'void limitHandles(', 'u = solveUnitTime(u1, u2, target)', 'f64 evalCubicScalar(') +
             locate(sources, 'scene/animation.cpp', 'f64 AnimationTrack::evaluate(', 'return anim::evalCubicSegment(') +
-            locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_anim_sample_batch(', 'frame::anim::evalTrackAxisBatch(') +
-            locate(sources, WEB, 'function frameSampleRaw(', 'globalThis.frameWasm.animSampleTrackAxis(',
-                   'ex.frame_wasm_anim_sample_batch(paKeysPtr,cnt'),
+            locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_anim_frame_v1(', 'row.value = anim::evalTrackAxis(') +
+            locate(sources, WEB, 'function frameSampleRaw(', 'globalThis.frameWasm.animSampleTrack(',
+                   'ex.frame_wasm_anim_frame_v1(paTextPtr,keys'),
             'Sample Step, hard and cubic intervals with relative handle times and proportional clamping.', 'U6', 'shared')
     for op, native_call, web_call, residual in (
             ('animation.seek', 'scene.animation().evaluateIntoScene(scene, clock.currentFrame);',
@@ -998,9 +1020,9 @@ def public_rows(scan, sources, registry):
             locate(sources, 'editor/animation_edit.cpp', 'Status planKeyEdit(', 'Status applyPsrToLocalMm(') +
             locate(sources, 'editor/frame_ai_animation.cpp', 'anim_edit::planKeyEdit(') +
             locate(sources, 'scene/animation.cpp', 'editor::anim_edit::applyPsrToLocalMm(', 'editor::anim_edit::insertKeyDeCasteljau(') +
-            locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_anim_plan_key_v1(', 'frame_wasm_anim_apply_psr_v1(') +
-            locate(sources, WEB, 'FrameWasmCore.animPlanKey(', 'FrameWasmCore.animApplyPsr(',
-                   'ex.frame_wasm_anim_plan_key_v1,', 'ex.frame_wasm_anim_apply_psr_v1('),
+            locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_anim_plan_key_v1(', 'frame_wasm_anim_frame_v1(') +
+            locate(sources, WEB, 'FrameWasmCore.animPlanKey(', 'FrameWasmCore.animSetTransform(', 'FrameWasmCore.animPlayback(',
+                   'ex.frame_wasm_anim_plan_key_v1,', 'ex.frame_wasm_anim_frame_v1('),
             'Share keyframe validation, no-op Redo preservation, de Casteljau insertion and shear-preserving PSR.', 'U6', 'shared')
     add('animation.tangent', 'portable spatial tangent editing',
         locate(sources, 'editor/animation_edit.cpp', 'Status editSpatialTangent(') +

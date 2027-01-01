@@ -953,6 +953,18 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         return finishSurface(task, mesh);
     };
 
+    auto publishPatch = [&](EntityId id, u32 slot, CanonicalMesh&& mesh) {
+        mesh.name = names_[slot];
+        const u32 previous = meshIndices_[slot];
+        mesh.hasAuthoredUv = false;
+        if (previous < meshes.size() && meshes[previous].hasAuthoredUv &&
+            uv_tools::projectUvBox(mesh) && meshes[previous].hasCustomUvProjection) {
+            mesh.uvProjectionMatrix = meshes[previous].uvProjectionMatrix;
+            mesh.hasCustomUvProjection = true;
+        }
+        assignGeneratedMesh(id, std::move(mesh));
+    };
+
     auto countDistinctCells = [](const CanonicalMesh& m, const SplineCageData& cg) -> u32 {
         if (!m.triCellIds.empty()) {
             std::unordered_set<u32> seen;
@@ -995,19 +1007,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         static_cast<u32>(sd->cage.segments.size()),
                         countDistinctCells(cm, sd->cage), detail, lod, std::move(layout), controls, detail, std::move(refinedEdges)
                     };
-                    cm.name = names_[i];
-                    const u32 prevMi = meshIndices_[i];
-                    if (prevMi < meshes.size() && meshes[prevMi].hasAuthoredUv) {
-                        uv_tools::applyUvProjection(cm, uv_tools::UvProjectionKind::Box);
-                        cm.hasAuthoredUv = true;
-                        if (meshes[prevMi].hasCustomUvProjection) {
-                            cm.uvProjectionMatrix    = meshes[prevMi].uvProjectionMatrix;
-                            cm.hasCustomUvProjection = true;
-                        }
-                    } else {
-                        cm.hasAuthoredUv = false;
-                    }
-                    assignGeneratedMesh(id, std::move(cm));
+                    publishPatch(id, i, std::move(cm));
                 } else if (!keepPublishedTier()) {
                     clearGeneratedMesh(id);
                 }
@@ -1143,19 +1143,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         static_cast<u32>(cage.segments.size()),
                         countDistinctCells(cm, cage), 0, {}, {}, controls
                     };
-                    cm.name = names_[i];
-                    const u32 prevMi = meshIndices_[i];
-                    if (prevMi < meshes.size() && meshes[prevMi].hasAuthoredUv) {
-                        uv_tools::applyUvProjection(cm, uv_tools::UvProjectionKind::Box);
-                        cm.hasAuthoredUv = true;
-                        if (meshes[prevMi].hasCustomUvProjection) {
-                            cm.uvProjectionMatrix    = meshes[prevMi].uvProjectionMatrix;
-                            cm.hasCustomUvProjection = true;
-                        }
-                    } else {
-                        cm.hasAuthoredUv = false;
-                    }
-                    assignGeneratedMesh(id, std::move(cm));
+                    publishPatch(id, i, std::move(cm));
                     lastParamSolidCache_[id.raw] = {*pd, meshIndices_[i] != kInvalidU32, computeParamSolidSig()};
                 } else {
                     resolvedSplineSummaries_.erase(id.raw);

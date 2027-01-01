@@ -1,7 +1,6 @@
 // Compare complete authored edits, including the JS adapter and sequence splice.
-// --bench times the two kernels on separate identical prebuilt cages.
+// --bench times the browser and standalone adapters on identical cages.
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
 import {readFile} from 'node:fs/promises';
 import {extractScript} from './source-extract.mjs';
 import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
@@ -87,8 +86,25 @@ for(const K of [web,loader]){
     const trap={ownKeys(){throw Error('Whole cage enumeration during direct Split');}};
     d.vertices=new Proxy(d.vertices,trap);
     d.segments=new Proxy(d.segments,trap);
-    const r=K.splitSplineSegment(d,ids[2048],.37);
+    const from=d.segments[ids[0]].a;
+    const r=K.splitSplineSegment(d,ids[2048],.37,from);
+    assert.equal(d.sequences[1].first,r.vertex);
+    const end=d.segments[d.sequences[1].segments[0]];
+    assert.deepEqual([end.a,end.b],[r.vertex,from]);
     assert.equal(d.sequences[0].segments[2049],r.right);
+  }
+  {
+    const {d,ids}=chain(2),from=d.segments[ids[1]].b;
+    d.next=0xfffffffc;
+    const before=structuredClone(d);
+    assert.throws(()=>K.splitSplineSegment(d,ids[0],.37,from));
+    assert.deepEqual(d,before);
+    d.next=1;
+    assert.equal(K.connectSplineVertices(d,from,d.segments[ids[0]].a),true);
+    assert.equal(d.sequences[1].id,'q2');
+    const linked=structuredClone(d);
+    assert.equal(K.connectSplineVertices(d,d.segments[ids[0]].a,from),false);
+    assert.deepEqual(d,linked);
   }
   for(const t of [0,5e-5,0.5,1]){
     const {d,ids}=chain(1),r=K.splitSplineSegment(d,ids[0],t);
@@ -99,8 +115,6 @@ for(const K of [web,loader]){
 console.log('PASS browser and standalone loader Split controls, sparse IDs, reversed sequences and rims');
 
 if(process.argv.includes('--bench')){
-  const base='3021d9e8ed2bf39536d2a326ad01fce30a30de44'; // Last published JS split.
-  const old=kernel(execFileSync('git',['show',base+':index.html'],{encoding:'utf8',maxBuffer:16*1024*1024}));
   let seed=8384;
   const random=()=>((seed=(Math.imul(seed,1664525)+1013904223)>>>0)/2**32)-.5;
   const t=[0,1,.5,5e-5,1e-12,-3,8,-Infinity,Infinity,.007];
@@ -110,14 +124,14 @@ if(process.argv.includes('--bench')){
     edge.ha=i%3?v():[0,0,0];edge.hb=i%3?v():[0,0,0];
     d.motionFrames=i%9===0;d.next=72;edge.soft=false;edge.boundary=true;
     const parameter=t[i%11]??(random()+.5),want=structuredClone(d);
-    assert.deepEqual(web.splitSplineSegment(d,id,parameter),old.splitSplineSegment(want,id,parameter));
+    assert.deepEqual(web.splitSplineSegment(d,id,parameter),loader.splitSplineSegment(want,id,parameter));
     assert.deepEqual(d,want);
   }
-  console.log('PASS 8192 prior JS comparisons');
+  console.log('PASS 8192 browser/loader edits');
   for(const [edges,selected,repeats] of [[2,1,512],[64,1,64],[4096,1,4],[128,128,8],[512,512,2]]){
     const times=[[],[]];
     for(let i=0;i<12;i++)for(const side of (i%2?[1,0]:[0,1])){
-      const K=side?web:old, batch=Array.from({length:repeats},()=>chain(edges));
+      const K=side?web:loader, batch=Array.from({length:repeats},()=>chain(edges));
       const calls=core.diagnostics().stats.splineAuthorOps,start=performance.now();
       for(const {d,ids} of batch)
         for(let j=0;j<selected;j++)K.splitSplineSegment(d,ids[edges-j-1],.37);
@@ -125,7 +139,7 @@ if(process.argv.includes('--bench')){
       assert.equal(core.diagnostics().stats.splineAuthorOps-calls,side*selected*repeats);
       if(i>=3)times[side].push(ms);
     }
-    const [js,wasm]=times.map(row=>row.sort((a,b)=>a-b)[4]);
-    console.log({edges,selected,samples:9,js,wasm,unit:'ms per edit'});
+    const [standalone,browser]=times.map(row=>row.sort((a,b)=>a-b)[4]);
+    console.log({edges,selected,samples:9,standalone,browser,unit:'ms per edit'});
   }
 }

@@ -24,33 +24,53 @@ inline auto cubicSplitAt(const std::array<Vec3d, 4>& p, f64 t) {
     return std::pair{std::array{p[0], a, d, mid}, std::array{mid, e, c, p[3]}};
 }
 
-struct SplitSpan {
-    Vec3d point{}, leftA{}, leftB{}, rightA{}, rightB{};
+// A direct edit needs only one span, its position in the sequence and
+// locally addressed endpoints. A new midpoint can only touch its two halves.
+struct SplitSite {
+    u32 position = 0, first = kInvalidU32;
+    u32 previousA = kInvalidU32, previousB = kInvalidU32;
+    u32 connect = kInvalidU32;
+};
+
+struct ControlLink {
+    u32 a = kInvalidU32, b = kInvalidU32;
+    void observe(u32 x, u32 y);
+    bool pending() const { return a != b && a != kInvalidU32 && b != kInvalidU32; }
+};
+
+// Bind the inner endpoint of each half. The other endpoint and all
+// authored flags remain on the caller's original and copied segment.
+struct SplitHalf {
+    u32& join;
+    Vec3d& ha;
+    Vec3d& hb;
+};
+
+struct ControlInsert {
+    enum Slot : u32 { Vertex, Tail, Sequence, Bridge, SlotCount };
+    u32 next = 0, position = 0;
+    std::array<u32, SlotCount> keys{kInvalidU32, kInvalidU32, kInvalidU32, kInvalidU32};
+    ControlLink link;
+    Vec3d point{};
     f64 t = 0.5;
+
+    // The original left segment keeps its identity and optional properties.
+    // Validate the complete edit, including a possible link, before writing.
+    bool split(SplitHalf left, SplitHalf right, Vec3d start, Vec3d end, u32 mid,
+               SplitSite site, f64 parameter, f64 unitsPerMm, bool hasMotionFrames);
+    u32 append(SplineCageData& cage, u32 segment, f64 parameter, f64 unitsPerMm,
+               bool hasMotionFrames, SplitSite site = {});
+    bool reserveKeys();
+    bool retryKey(u32 slot);
+    static u32 insertion(u32 at, bool reverse) { return reverse ? at : at + 1; }
 };
 
-// The authored endpoints and their local handle vectors use the same unit.
-bool splitSpan(Vec3d a, Vec3d ha, Vec3d hb, Vec3d b, f64 t, f64 unitsPerMm,
-               bool hasMotionFrames, SplitSpan& out);
-
-// Direct Split needs only the current span, its predecessor and incident
-// boundary references. A stale browser counter can retry the occupied key
-// without touching the cage or transferring its dictionary.
-struct SplitPlan {
-    u32 next, position, vertex = 0, right = 0;
-    enum : u32 { FirstB = 1, PrevEndA = 2, PrevStartB = 4, PrevEndB = 8 };
-    bool prepare(u32 adjacent, u32 occupied = 0);
-    u32 append(SplineCageData& cage, u32 segIdx, f64 t, f64 unitsPerMm, bool preserveHandles) const;
-    static u32 insertion(u32 at, bool reversed) { return reversed ? at : at + 1; }
-};
-
-// Input pairs are [position, oriented edge or incident vertex pair].
-// Output pairs give a splice position and the reference to insert.
-bool planSplitLinks(std::span<u32> links);
+void appendConnection(SplineCageData& cage, ControlLink link, u32 sequence, u32 segment);
 
 // Synchronize the cage's ID counter once before a batch. Returns the new
 // vertex index. The right half is appended, retaining the original left ID.
-u32 splitSegment(SplineCageData& cage, u32 segIdx, f64 t, f64 unitsPerMm, bool hasMotionFrames = false);
+u32 splitSegment(SplineCageData& cage, u32 segIdx, f64 t, f64 unitsPerMm,
+                 bool hasMotionFrames = false, u32 connect = kInvalidU32);
 
 // Exact de Casteljau inverse for two adjacent cubics (orders 1..3, 128*eps*scale tolerance).
 bool unsplitCubic(const std::array<Vec3d, 4>& left,

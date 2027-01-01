@@ -18,7 +18,8 @@ export async function createActualBrowserFrameWasmBridge(runtime=WebAssembly, ht
   html??=await localSource();
   const source=section(html,'const {FrameWasmCore,measureClearance}=(()=>{','// A directional solid field');
   const codec=section(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();');
-  const start=new Function('WebAssembly','globalThis','capture',codec+
+  const materials=section(html,'// generated material bindings','// end material bindings');
+  const start=new Function('WebAssembly','globalThis','capture',materials+codec+
     '\nconst hash=createFrameHashCodec();\n'+
     'const FrameHash={...hash,attachWasm(ops){capture(ops);hash.attachWasm(ops);}};\n'+source+
     '\nreturn {core:FrameWasmCore,measureClearance};');

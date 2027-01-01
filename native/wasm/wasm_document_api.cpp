@@ -17,6 +17,8 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -307,6 +309,32 @@ FRAME_WASM_EXPORT uint64_t frame_wasm_command_close_v2(uint32_t ticket, uint32_t
 }
 
 namespace {
+
+// Session material numbers occupy two consecutive unpadded groups.
+struct MaterialFields {
+    static constexpr size_t scalarCount = 15, codeCount = 5;
+    f64 scalars[scalarCount];
+    u32 codes[codeCount];
+    static constexpr size_t bytes = sizeof(scalars) + sizeof(codes);
+
+    void bind(auto& material, auto transfer) {
+        MaterialRecord::withParameters(material, [&]<class... Field>(Field&... field) {
+            static_assert(sizeof...(field) == scalarCount + codeCount);
+            static_assert((std::is_same_v<std::remove_cv_t<Field>, u32> + ...) == codeCount);
+            [&]<size_t... I>(std::index_sequence<I...>) {
+                (transfer(field, column<I, Field...>()), ...);
+            }(std::index_sequence_for<Field...>{});
+        });
+    }
+
+    template<size_t I, class... Field>
+    auto& column() {
+        constexpr bool code[] = {std::is_same_v<std::remove_cv_t<Field>, u32>...};
+        constexpr auto slot = std::count(code, code + I, code[I]);
+        if constexpr (code[I]) return codes[slot];
+        else return scalars[slot];
+    }
+};
 
 struct HostByteReader {
     const u8* ptr = nullptr;
@@ -898,11 +926,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
                 appendStr(out, m.name);
                 const u8 mfl = (doc.scene.isDefaultMaterial(i) ? 1u : 0u) | (m.isRuntimeExternal ? 2u : 0u);
                 out.push_back(mfl);
-                const f64 sc[15] = {m.h, m.s, m.l, m.emm, m.rough, m.metal, m.opac, m.bump,
-                    m.alphaCutoff, m.aoStrength, m.heightBump, m.normalY, m.ior, m.sss, m.sssRadius};
-                appendRaw(out, sc, sizeof(sc));
-                const u32 iv[5] = {m.opacityChannel, m.roughChannel, m.metalChannel, m.aoChannel, m.alphaMode};
-                appendRaw(out, iv, sizeof(iv));
+                MaterialFields fields;
+                fields.bind(m, [](auto value, auto& column) { column = value; });
+                appendRaw(out, fields.scalars, sizeof(fields.scalars));
+                appendRaw(out, fields.codes, sizeof(fields.codes));
                 appendRaw(out, m.mapAssets.data(), sizeof(m.mapAssets));
                 for (const auto& mg : m.mapGuids) { mg.toWireBytes(gbuf); appendRaw(out, gbuf, 16u); }
             }
@@ -1027,7 +1054,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
         }
         if (sectionMask & 16u) { // kSyncMaterials
             u32 matCnt = 0u;
-            if (!r.u32v(matCnt) || !r.rows(matCnt, 16u + 4u + 1u + 15u * 8u + 5u * 4u)) { setLastError("SyncWebState: invalid material count"); return 0u; }
+            if (!r.u32v(matCnt) || !r.rows(matCnt, 16u + 4u + 1u + MaterialFields::bytes)) { setLastError("SyncWebState: invalid material count"); return 0u; }
             std::vector<MaterialRecord> nextMats;
             nextMats.reserve(matCnt);
             for (u32 i = 0u; i < matCnt; ++i) {
@@ -1035,18 +1062,15 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
                 MaterialRecord m{};
                 m.uid = Guid128::fromWireBytes(r.ptr + r.pos); r.pos += 16u;
                 u8 mfl = 0u;
-                if (!r.str(m.name) || !r.u8v(mfl) || !r.rem(15u * 8u + 5u * 4u)) {
+                if (!r.str(m.name) || !r.u8v(mfl) || !r.rem(MaterialFields::bytes)) {
                     setLastError("SyncWebState: truncated material fields"); return 0u;
                 }
                 m.isRuntimeExternal = (mfl & 2u) != 0u;
-                f64 sc[15]; std::memcpy(sc, r.ptr + r.pos, sizeof(sc)); r.pos += sizeof(sc);
-                u32 iv[5]; std::memcpy(iv, r.ptr + r.pos, sizeof(iv)); r.pos += sizeof(iv);
-                m.h = sc[0]; m.s = sc[1]; m.l = sc[2]; m.emm = sc[3]; m.rough = sc[4];
-                m.metal = sc[5]; m.opac = sc[6]; m.bump = sc[7]; m.alphaCutoff = sc[8];
-                m.aoStrength = sc[9]; m.heightBump = sc[10]; m.normalY = sc[11];
-                m.ior = sc[12]; m.sss = sc[13]; m.sssRadius = sc[14];
-                m.opacityChannel = iv[0]; m.roughChannel = iv[1]; m.metalChannel = iv[2];
-                m.aoChannel = iv[3]; m.alphaMode = iv[4];
+                MaterialFields fields;
+                std::memcpy(fields.scalars, r.ptr + r.pos, sizeof(fields.scalars));
+                std::memcpy(fields.codes, r.ptr + r.pos + sizeof(fields.scalars), sizeof(fields.codes));
+                r.pos += MaterialFields::bytes;
+                fields.bind(m, [](auto& value, auto column) { value = column; });
                 nextMats.push_back(std::move(m));
             }
             if (!nextMats.empty()) {

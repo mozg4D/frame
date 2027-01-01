@@ -13,6 +13,7 @@
 
 namespace frame::io { struct GltfDocument; struct PolygonInput; }
 namespace frame::clearance { struct ClearanceQueryPlan; }
+namespace frame::editor { class StockLayout; }
 
 namespace frame::wasm_abi {
 
@@ -188,6 +189,7 @@ uint32_t storeBytesResult(std::vector<uint8_t>&& bytes);
 std::unique_ptr<io::GltfDocument>* gltfDocumentSlot(uint32_t handle);
 std::unique_ptr<io::PolygonInput>* polygonInputSlot(uint32_t handle);
 std::unique_ptr<clearance::ClearanceQueryPlan>* clearancePlanSlot(uint32_t handle);
+std::unique_ptr<editor::StockLayout>* stockLayoutSlot(uint32_t handle);
 
 inline bool readableRange(const void* ptr, uint64_t count, size_t width = 1u, size_t alignment = 1u) {
     if (!ptr) return count == 0u;

@@ -367,15 +367,18 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_gesture_policy_v1(uint32_t ptr, uint32_t l
         w.u8v(st.pendingRelease ? 1u : 0u);
         return storeBytesResult(std::move(w.buf));
     }
-    case 1u: { // Drag threshold (D13: 2px plain mouse spline vs 6px other)
+    case static_cast<u8>(gesture::ThresholdUse::Gizmo):
+    case static_cast<u8>(gesture::ThresholdUse::Control):
+    case static_cast<u8>(gesture::ThresholdUse::Click): {
         u8 scopeU = 0u, isSpline = 0u, editPivot = 0u, ctrl = 0u, shift = 0u, dev = 0u;
         f32 uiScale = 1.0f;
         if (!r.u8v(scopeU) || !r.u8v(isSpline) || !r.u8v(editPivot) || !r.u8v(ctrl) ||
             !r.u8v(shift) || !r.u8v(dev) || !r.f32v(uiScale)) {
-            setLastError("frame_wasm_gesture_policy_v1: truncated op 1");
+            setLastError("frame_wasm_gesture_policy_v1: truncated pointer threshold");
             return 0u;
         }
         gesture::DragThresholdInput in{};
+        in.use = static_cast<gesture::ThresholdUse>(op);
         in.scope     = (scopeU == 1u) ? comp_sel::Scope::Components : comp_sel::Scope::Objects;
         in.isSpline  = (isSpline != 0u);
         in.editPivot = (editPivot != 0u);

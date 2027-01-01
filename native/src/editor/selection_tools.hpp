@@ -14,6 +14,8 @@
 
 namespace frame::editor {
 
+bool morphTopologyLocked(const SceneStore& scene, EntityId id);
+
 // A desktop selection belongs to the host. Store only authoring indices
 // and resolve the new owner handle after the scene restores its GUID.
 struct SplineSelectionState {
@@ -27,6 +29,8 @@ struct SplineSelectionState {
     void updateFaces(const SceneStore& scene, EntityId surface) const;
     HistoryCustomOp transition(SceneStore& scene, EntityId source, EntityId surface,
                                spline_edit::SplineSelection after, bool removeOwner = false) const;
+    bool click(SceneStore& scene, EntityId source, EntityId surface, const spline_edit::SplinePickHit& hit,
+               bool ctrl, bool shift, std::string& message) const;
     bool erase(SceneStore& scene, EntityId source, EntityId surface, std::string& message) const;
 };
 

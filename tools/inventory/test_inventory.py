@@ -149,7 +149,7 @@ class InventoryTests(unittest.TestCase):
     def test_spline_adapters_require_live_consumers_and_native_algorithms(self):
         pc = {'frame::' + name for name in ('spline_authoring::editTangents', 'spline_edit::setVertexHandles',
               'spline_authoring::TangentCarry::apply', 'spline_edit::ControlDrag::setHandle', 'spline_edit::ControlDrag::apply',
-              'spline_edit::subdivideSegmentAt', 'spline_authoring::splitSegment',
+              'editor::SplineSelectionState::click', 'spline_authoring::splitSegment', 'spline_authoring::ControlInsert::split',
               'cage_resolver::resolveCage', 'cage_resolver::resolveCageCells',
               'surface_builder::classifyQuad', 'surface_builder::classifySurfaceCell',
               'spline_authoring::planSplineCopies', 'spline_authoring::applySplineCopyOrExtrude',
@@ -157,12 +157,12 @@ class InventoryTests(unittest.TestCase):
         objects = {'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp', 'spline_line_cut.cpp',
                    'cage_resolver.cpp', 'spline_generators.cpp', 'surface_builder.cpp'}
         abi = {'frame_wasm_spline_' + name for name in
-               ('tangent_ends', 'set_soft', 'carry_handles', 'transform_v1', 'boundaries', 'delete_elements', 'set_sequence', 'split', 'split_edit', 'line_cut', 'extrude_v1')}
+               ('tangent_ends', 'set_soft', 'carry_handles', 'transform_v1', 'boundaries', 'delete_elements', 'set_sequence', 'insert_v1', 'line_cut', 'extrude_v1')}
         abi.update({'frame_wasm_spline_surface_kinds', 'frame_wasm_cage_resolve',
                     'frame_wasm_cage_translated_rings', 'frame_wasm_cage_ring_candidate'})
         reader = 'frame::(anonymous namespace)::readBoundaries'
         pc.add(reader)
-        web = {'frame::spline_authoring::splitSpan', reader}
+        web = {'frame::spline_authoring::ControlInsert::split', reader}
         rows = require_spline_links(pc, web, objects, abi, abi, abi)
         native = """ 0001:0000 ?resolveSplineCells@frame@@YA?AV?$vector@USplineCell@frame@@ 140001000 f spline_patch.cpp.obj
  0001:0010 ?resolveCage@cage_resolver@frame@@ 140001010 f cage_resolver.cpp.obj"""
@@ -194,9 +194,9 @@ class InventoryTests(unittest.TestCase):
         for symbol in ['frame::spline_authoring::planSplineCopies', 'frame::spline_authoring::applySplineCopyOrExtrude']:
             with self.assertRaisesRegex(ValueError, 'splineCopy'):
                 require_spline_links(pc - {symbol}, web, objects, abi, abi, abi)
-        self.assertFalse(rows['splineSplit']['desktopStandalone'])
+        self.assertTrue(rows['splineSplit']['desktopStandalone'])
         self.assertTrue(rows['splineSplit']['wasmStandalone'])
-        for symbol in ['frame::spline_authoring::splitSegment', 'frame::spline_edit::subdivideSegmentAt']:
+        for symbol in ['frame::spline_authoring::ControlInsert::split', 'frame::spline_authoring::splitSegment', 'frame::editor::SplineSelectionState::click']:
             with self.assertRaisesRegex(ValueError, 'splineSplit'):
                 require_spline_links(pc - {symbol}, web, objects, abi, abi, abi)
         with self.assertRaisesRegex(ValueError, 'splineSplit'):
@@ -559,10 +559,10 @@ class InventoryTests(unittest.TestCase):
                     require_mesh_record_links(*args[:i], required - {name}, *args[i+1:])
 
     def test_stock_links(self):
-        pc = {'frame::editor::projectStock', 'frame::stock_audit::auditStockSheet'}
-        web = {'frame::editor::projectBrowser', 'frame::stock_audit::(anonymous namespace)::shapeToShapeDistance'}
-        abi = {'frame_wasm_stock_layout_v1', 'frame_wasm_stock_audit_batch_v1'}
-        args = [pc, web, {'ungroup.cpp', 'stock_audit.cpp', 'frame_ai_views.cpp'}, abi, abi, abi]
+        pc = {'frame::editor::projectStock', 'frame::stock_audit::auditStockSheet', 'frame::editor::StockLayout::audit'}
+        web = {'frame::editor::projectBrowser', 'frame::stock_audit::(anonymous namespace)::shapeToShapeDistance', 'frame::editor::StockLayout::audit'}
+        abi = {'frame_wasm_stock_plan_v1', 'frame_wasm_stock_audit_v1'}
+        args = [pc, web, {'ungroup.cpp', 'stock_audit.cpp', 'stock_layout.cpp', 'frame_ai_views.cpp'}, abi, abi, abi]
         self.assertEqual(set(require_stock_links(*args)['wasmExports']), abi)
         for i, required in enumerate(args):
             for name in required:
@@ -585,13 +585,13 @@ class InventoryTests(unittest.TestCase):
                     require_clearance_links(*args[:i], required - {name}, *args[i+1:])
 
     def test_segment_links(self):
-        helpers = {'frame::anim::solveBezierTime', 'frame::anim::evalCubicScalar'}
-        abi = {'frame_wasm_anim_sample_batch'}
+        helpers = {'frame::anim::(anonymous namespace)::solveUnitTime', 'frame::anim::evalCubicScalar'}
+        abi = {'frame_wasm_anim_frame_v1'}
         args = [helpers | {'frame::AnimationTrack::evaluate', 'frame::anim::evalCubicSegment'},
-                helpers | {'frame::anim::evalTrackAxis'},
+                helpers | {'frame::anim::evalTrackAxis', 'frame::anim::evalCubicSegment'},
                 {'animation.cpp', 'animation_eval.cpp'}, abi, abi, abi]
         self.assertTrue(require_segment_links(*args)['desktopStandalone'])
-        self.assertFalse(require_segment_links(*args)['wasmStandalone'])
+        self.assertTrue(require_segment_links(*args)['wasmStandalone'])
         for i, required in enumerate(args):
             for name in required:
                 with self.assertRaises(ValueError):
@@ -1098,14 +1098,19 @@ class InventoryTests(unittest.TestCase):
                  'frame::editor::uv::parseCssColorRgba8'}
         uv_web = {'frame::editor::uv::validateTemplateOptions',
                   'frame::editor::uv::parseCssColorRgba8'}
-        uv_objs = {'uv_edit.cpp', 'frame_ai_animation.cpp'}
-        uv_abis = ['frame_wasm_uv_plan_v1']
+        uv_objs = {'uv_edit.cpp', 'uv_tools.cpp', 'frame_ai_animation.cpp'}
+        uv_abis = ['frame_wasm_uv_patch', 'frame_wasm_uv_template_options', 'frame_wasm_uv_unwrap', 'frame_wasm_uv_transform', 'frame_wasm_uv_template']
         uproof = require_uv_edit_links(uv_pc, uv_web, uv_objs, set(uv_abis), uv_abis, set(uv_abis))
         self.assertEqual(uproof['wasmExports'], uv_abis)
         self.assertTrue(uproof['wasmTemplateStandalone'])
         self.assertTrue(uproof['wasmCssColorStandalone'])
         with self.assertRaises(ValueError):
             require_uv_edit_links(uv_pc, uv_web, {'frame_ai_animation.cpp'}, set(uv_abis), uv_abis, set(uv_abis))
+        with self.assertRaises(ValueError):
+            require_uv_edit_links(uv_pc, uv_web, uv_objs - {'uv_tools.cpp'}, set(uv_abis), uv_abis, set(uv_abis))
+        for name in uv_abis:
+            with self.assertRaises(ValueError):
+                require_uv_edit_links(uv_pc, uv_web, uv_objs, set(uv_abis), uv_abis, set(uv_abis) - {name})
 
     def test_u4n_replica_eval_link_proof(self):
         pc = {'frame::SceneStore::objectRelativeFrame',
@@ -1193,7 +1198,7 @@ class InventoryTests(unittest.TestCase):
         a_objs = {'animation_edit.cpp', 'animation.cpp', 'frame_ai_animation.cpp', 'editor_ui_fields.cpp'}
         a_abis = ['frame_wasm_anim_plan_key_v1',
                   'frame_wasm_anim_timeline_v1',
-                  'frame_wasm_anim_apply_psr_v1',
+                  'frame_wasm_anim_frame_v1',
                   'frame_wasm_anim_timed_graph_v1',
                   'frame_wasm_curves_fit',
                   'frame_wasm_curves_grid',

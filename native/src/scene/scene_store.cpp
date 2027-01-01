@@ -1333,7 +1333,7 @@ u32 SceneStore::ensureDefaultMaterial() {
     if (isDefaultMaterial(0u)) return 0u;
     MaterialRecord def{};
     def.uid  = allocateFreshGuid();
-    def.name = "Default";
+    def.name = MaterialRecord::generatedName;
 
     if (materials_.empty()) {
         const u32 id = addMaterial(std::move(def));

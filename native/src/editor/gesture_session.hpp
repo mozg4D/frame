@@ -25,9 +25,10 @@ struct PivotKeyState {
     bool onFocusLost(bool& pivotEdit) noexcept;
 };
 
-// Unified pointer motion threshold gate (D13):
-// Plain mouse spline drag (scope==Spline && !editPivot && !ctrl && !shift && mouse) -> 2 CSS px;
-// all other drags -> 6 CSS px.
+// Distinguish dragging a control from dragging the transform gizmo.
+// Click travel is inclusive. A drag starts at the returned distance.
+enum class ThresholdUse : u8 { Gizmo = 1, Control = 2, Click = 3 };
+
 enum class PointerDevice : u8 {
     Mouse = 0,
     Touch = 1,
@@ -42,6 +43,7 @@ struct DragThresholdInput {
     bool            shift       = false;
     PointerDevice   device      = PointerDevice::Mouse;
     f32             uiScale     = 1.0f;
+    ThresholdUse    use         = ThresholdUse::Gizmo;
 };
 
 f32 computeDragThresholdPx(const DragThresholdInput& in) noexcept;

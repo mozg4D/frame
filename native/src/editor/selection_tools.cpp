@@ -1,7 +1,7 @@
 #include "editor/selection_tools.hpp"
 #include "editor/component_selection.hpp"
 #include "editor/spline_ops_edit.hpp"
-#include <unordered_set>
+#include "geometry/spline_authoring.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -10,6 +10,7 @@
 #include <utility>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace frame::editor {
 
@@ -125,12 +126,9 @@ bool cutSplineInView(const SceneStore& scene, EntityId id, std::span<const Canon
         error = "No editable spline in the active view";
         return false;
     }
-    const EntityId owner = scene.resolveMorphOwner(id);
-    if (owner.isValid()) {
-        if (const auto* tag = scene.morphTag(owner); tag && tag->enabled && tag->mode != MorphMode::Modelling) {
-            error = "Spline topology changes require Morph Modelling mode";
-            return false;
-        }
+    if (morphTopologyLocked(scene, id)) {
+        error = "Spline topology changes require Morph Modelling mode";
+        return false;
     }
     const u32 slot = scene.toDense(id);
     const auto parent = scene.parentOf(id);
@@ -267,6 +265,70 @@ HistoryCustomOp SplineSelectionState::transition(SceneStore& scene, EntityId sou
     return op;
 }
 
+bool morphTopologyLocked(const SceneStore& scene, EntityId id) {
+    const auto owner = scene.resolveMorphOwner(id);
+    const auto* tag = owner.isValid() ? scene.morphTag(owner) : nullptr;
+    return tag && tag->enabled && tag->mode != MorphMode::Modelling;
+}
+
+bool SplineSelectionState::click(SceneStore& scene, EntityId source, EntityId surface,
+                                 const spline_edit::SplinePickHit& hit, bool ctrl, bool shift,
+                                 std::string& message) const {
+    using Kind = spline_edit::SplinePickKind;
+    using spline_authoring::ControlInsert;
+    if (hit.kind == Kind::None || source != owner || !scene.isAlive(source) || !scene.isAlive(surface)) return false;
+    const auto* data = scene.splineData(source);
+    if (!data || hit.index >= (hit.kind == Kind::Vertex ? data->cage.vertices.size() : data->cage.segments.size())) return false;
+    const bool split = hit.kind == Kind::Segment;
+    const u32 from = controls.vertices.empty() ? kInvalidU32 : controls.vertices.front();
+    const bool connect = hit.kind == Kind::Vertex && controls.vertices.size() == 1 && from != hit.index;
+    if (!ctrl || mode != mesh_edit::EditMode::Vertex || (!split && !connect)) {
+        if (hit.kind == Kind::Handle) controls.selectHandle({hit.index, hit.handleIsStart});
+        else if (split) controls.selectSegment(hit.index, shift, ctrl);
+        else controls.selectVertex(hit.index, shift, ctrl);
+        dirty = true;
+        return true;
+    }
+    if (morphTopologyLocked(scene, source)) {
+        message = "Morph active: switch to Modelling mode for topology edits";
+        return true;
+    }
+    if (from != kInvalidU32 && from >= data->cage.vertices.size()) {
+        message = "Choose an existing spline vertex";
+        return true;
+    }
+
+    u32 vertex = hit.index;
+    ControlInsert insert{};
+    if (!split) {
+        insert.link = {from, vertex};
+        for (const auto& edge : data->cage.segments) insert.link.observe(edge.a, edge.b);
+        if (!insert.link.pending()) {
+            controls.selectVertex(vertex, false, false);
+            dirty = true;
+            return true;
+        }
+        insert.next = syncSplineNextId(data->cage);
+        if (!insert.reserveKeys()) { message = "Exhausted spline IDs"; return true; }
+    }
+    auto next = *data;
+    if (split) {
+        vertex = spline_edit::subdivideSegmentAt(next.cage, hit.index, hit.segmentT, from);
+        if (vertex == kInvalidU32) { message = "Cannot split this spline segment"; return true; }
+        message = "Inserted spline point #" + std::to_string(vertex);
+    } else {
+        spline_authoring::appendConnection(next.cage, insert.link, insert.keys[ControlInsert::Sequence],
+                                            insert.keys[ControlInsert::Bridge]);
+        next.cage.nextId = insert.next;
+        message = "Connected spline vertices";
+    }
+    auto selection = transition(scene, source, surface, {{vertex}, {}});
+    const auto publish = selection.sceneRedoFn;
+    scene.setSplineData(source, std::move(next), true, std::move(selection));
+    publish(scene);
+    return true;
+}
+
 bool SplineSelectionState::erase(SceneStore& scene, EntityId source, EntityId surface, std::string& message) const {
     using namespace spline_ops;
     const bool polygon = mode == mesh_edit::EditMode::Polygon && !cells.empty();
@@ -280,9 +342,7 @@ bool SplineSelectionState::erase(SceneStore& scene, EntityId source, EntityId su
             message = "Select an editable spline for these Patch cells";
             return false;
         }
-        const auto morph = scene.resolveMorphOwner(id);
-        const auto* tag = morph.isValid() ? scene.morphTag(morph) : nullptr;
-        const bool locked = tag && tag->enabled && tag->mode != MorphMode::Modelling;
+        const bool locked = morphTopologyLocked(scene, id);
         const auto topo = buildCageTopology(data->cage, visible);
         const auto editMode = polygon ? ElemMode::Polygon : mode == mesh_edit::EditMode::Edge ? ElemMode::Edge : ElemMode::Vertex;
         const HandleTarget handle{controls.activeHandle.segIdx, static_cast<u8>(controls.activeHandle.isStart ? 0 : 1)};

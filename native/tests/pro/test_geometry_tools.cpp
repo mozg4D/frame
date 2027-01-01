@@ -1,5 +1,4 @@
 // Standalone portable C++23 geometry contract suite. No CMake registration required.
-// Build/run instructions and intentionally active discrepancies: work/pro-w1b-geometry-tools.md.
 // All checks stay active under NDEBUG; a failing case does not suppress later cases.
 #include "tests/generator_fixture.hpp"
 #include "geometry/canonical_mesh.hpp"
@@ -8,6 +7,7 @@
 #include "geometry/retopology.hpp"
 #include "geometry/spline_edit.hpp"
 #include "geometry/uv_tools.hpp"
+#include "editor/uv_edit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -535,7 +535,7 @@ struct UvTestChart {
 
 // Connect full UV edges through exact (position, UV) corner identities.
 // Normal/shading aliases do not split charts; mere point contact does not join
-// them. This is independent of computeUvIslands and its vertex-index DSU.
+// them. This geometric chart check is independent of the UV corner statistics.
 std::vector<UvTestChart> uvTestCharts(const CanonicalMesh& mesh) {
     const size_t count = mesh.indices.size() / 3;
     TestDsu components(count);
@@ -695,37 +695,57 @@ CanonicalMesh uvTestDisconnectedQuads(bool splitAliases = false) {
     return mesh;
 }
 
+bool applyTestTransform(CanonicalMesh& mesh, const editor::uv::TransformPlan& plan) {
+    std::vector<Vec2f> out(mesh.indices.size());
+    std::string error;
+    bool changed = false;
+    if (!plan.applyFaces(mesh.uvs, mesh.indices, {}, out, changed, error) || !changed) return false;
+    for (size_t i = 0; i < out.size(); ++i) mesh.uvs[mesh.indices[i]] = out[i];
+    return true;
+}
+
+// Packing uses a fraction of the target shelf width before the layout is
+// normalized. Recover that width from the measured projected rectangles.
+double atlasMargin(const CanonicalMesh& mesh, double padding) {
+    double area = 0;
+    for (const auto& c : uvTestCharts(mesh)) area += (c.maxU - c.minU) * (c.maxV - c.minV);
+    return 1.18 * std::sqrt(area) * padding;
+}
+
 void addUvTests(Suite& suite) {
-    using Kind = uv_tools::UvProjectionKind;
-    const std::array<std::pair<Kind, const char*>, 8> projections{{
-        {Kind::SmartUnwrap, "smart"}, {Kind::Box, "box"},
-        {Kind::PlanarX, "planar_x"}, {Kind::PlanarY, "planar_y"},
-        {Kind::PlanarZ, "planar_z"}, {Kind::PlanarBestFit, "planar_best_fit"},
-        {Kind::Cylindrical, "cylindrical"}, {Kind::Spherical, "spherical"}}};
-    for (const auto& [kind, name] : projections) {
+    using Kind = uv_tools::UnwrapMethod;
+    struct Projection { Kind kind; u32 axis; const char* name; };
+    const std::array<Projection, 8> projections{{
+        {Kind::Atlas, 1, "atlas"}, {Kind::Box, 1, "box"},
+        {Kind::Planar, 0, "planar_x"}, {Kind::Planar, 1, "planar_y"},
+        {Kind::Planar, 2, "planar_z"}, {Kind::Grid, 1, "grid"},
+        {Kind::Cylindrical, 1, "cylindrical"}, {Kind::Spherical, 1, "spherical"}}};
+    for (const auto& [kind, axis, name] : projections) {
         suite.add(std::string("uv/projection.") + name + ".finite_and_geometry_invariant",
-                  [kind](Test& t) {
+                  [kind, axis](Test& t) {
             auto mesh = boxMesh({-1, -1.5f, -2}, {1, 1.5f, 2});
             const auto before = mesh;
-            REQUIRE(uv_tools::applyUvProjection(mesh, kind));
+            REQUIRE(test::projectUv(mesh, kind, .012, 1, axis));
             uvTestGeometryUnchanged(t, before, mesh);
             assertClosed(t, mesh);
             NEAR(signedVolume(mesh), 24.0, 1e-10);
             NEAR(surfaceArea(mesh), 52.0, 1e-10);
-            if (kind == Kind::SmartUnwrap) uvTestPacked(t, mesh, 6, 0.012);
+            if (kind == Kind::Atlas) uvTestPacked(t, mesh, 12, atlasMargin(mesh, .012));
+            if (kind == Kind::Grid) uvTestPacked(t, mesh, 12, .012 / 4);
             if (kind == Kind::Box) {
+                const auto charts = uvTestCharts(mesh);
+                REQUIRE(charts.size() == 6);
                 double area = 0;
                 for (size_t i = 0; i < mesh.indices.size() / 3; ++i)
                     area += std::abs(uvTestSignedTriangleArea(mesh, i));
-                // Unit physical box projection has determinant magnitude one
-                // on every axis-aligned face.
-                NEAR(area, 52.0, 1e-10);
+                const double width = (1 - 4 * .012) / 3, height = (1 - 3 * .012) / 2;
+                NEAR(area, 52 * width * height / 16, 3e-7);
             }
         });
     }
 
-    for (u8 axis = 0; axis < 4; ++axis) {
-        suite.add("uv/planar.analytic_area_axis_" + std::to_string(axis), [axis](Test& t) {
+    for (u8 axis = 0; axis < 3; ++axis) for (double scale : {1., .5}) {
+        suite.add("uv/planar.analytic_area_axis_" + std::to_string(axis) + (scale == 1 ? "" : "_half"), [axis, scale](Test& t) {
             CanonicalMesh mesh;
             const auto place = [axis](float x, float y) -> Vec3f {
                 if (axis == 0) return {0, x, y};
@@ -736,32 +756,30 @@ void addUvTests(Suite& suite) {
             mesh.indices = {0, 1, 2, 0, 2, 3};
             mesh.recomputeBounds();
             const auto before = mesh;
-            const Kind kind = axis == 0 ? Kind::PlanarX : axis == 1 ? Kind::PlanarY
-                              : axis == 2 ? Kind::PlanarZ : Kind::PlanarBestFit;
-            REQUIRE(uv_tools::applyUvProjection(mesh, kind));
+            REQUIRE(test::projectUv(mesh, Kind::Planar, .02, scale, axis));
             uvTestGeometryUnchanged(t, before, mesh);
             const auto charts = uvTestCharts(mesh);
             REQUIRE(charts.size() == 1);
             const double width = charts[0].maxU - charts[0].minU;
             const double height = charts[0].maxV - charts[0].minV;
-            NEAR(std::max(width, height), 0.96, 2e-7);
-            NEAR(std::min(width, height), 0.48, 2e-7);
+            NEAR(std::max(width, height), 0.96 * scale, 2e-7);
+            NEAR(std::min(width, height), 0.48 * scale, 2e-7);
             NEAR(charts[0].minU, 0.02, 2e-7);
-            NEAR(charts[0].minV, 0.02, 2e-7);
+            NEAR(charts[0].minV, .98 - (axis == 0 ? .96 : .48) * scale, 2e-7);
             const double area = std::abs(uvTestSignedTriangleArea(mesh, 0))
                               + std::abs(uvTestSignedTriangleArea(mesh, 1));
-            NEAR(area, 8.0 * (0.96 / 4.0) * (0.96 / 4.0), 2e-7);
+            NEAR(area, 8.0 * (0.96 / 4.0) * (0.96 / 4.0) * scale * scale, 2e-7);
         });
     }
 
-    suite.add("uv/box.physical_cube_size_area_jacobian", [](Test& t) {
+    suite.add("uv/box.physical_metre_area_jacobian", [](Test& t) {
         auto mesh = boxMesh({-1, -1.5f, -2}, {1, 1.5f, 2});
         const auto before = mesh;
-        REQUIRE(uv_tools::projectUvBox(mesh, 2.5f));
+        REQUIRE(uv_tools::projectUvBox(mesh));
         uvTestGeometryUnchanged(t, before, mesh);
         for (size_t tri = 0; tri < mesh.indices.size() / 3; ++tri)
             NEAR(std::abs(uvTestSignedTriangleArea(mesh, tri)),
-                 uvTestWorldTriangleArea(before, tri) / (2.5 * 2.5), 2e-7);
+                 uvTestWorldTriangleArea(before, tri), 2e-7);
     });
 
     for (bool spherical : {false, true}) {
@@ -769,16 +787,16 @@ void addUvTests(Suite& suite) {
                             : "uv/cylindrical.analytic_angles_and_wrap_seam",
                   [spherical](Test& t) {
             auto mesh = boxMesh({-1, -1.5f, -2}, {1, 1.5f, 2});
-            REQUIRE(uv_tools::applyUvProjection(mesh, spherical ? Kind::Spherical : Kind::Cylindrical));
+            REQUIRE(test::projectUv(mesh, spherical ? Kind::Spherical : Kind::Cylindrical));
             REQUIRE(finiteMesh(mesh) && mesh.uvs.size() == mesh.positions.size());
             for (size_t i = 0; i < mesh.positions.size(); ++i) {
                 const Vec3d p = d3(mesh.positions[i]);
-                const double longitude = std::atan2(p.z, p.x) / (2 * testPi) + 0.5;
+                const double longitude = std::atan2(p.x, p.z) / (2 * testPi);
                 const double difference = double(mesh.uvs[i].x) - longitude;
                 // Seam repair may add one whole U period, so U>1 is legal here.
                 NEAR(difference - std::round(difference), 0.0, 2e-7);
                 const double expectedV = spherical
-                    ? std::asin(p.y / dLength(p)) / testPi + 0.5 : p.y / 3.0 + 0.5;
+                    ? 0.5 - std::asin(p.y / dLength(p)) / testPi : 0.5 - p.y / 3.0;
                 NEAR(mesh.uvs[i].y, expectedV, 2e-7);
             }
             for (size_t tri = 0; tri < mesh.indices.size() / 3; ++tri) {
@@ -793,19 +811,16 @@ void addUvTests(Suite& suite) {
     }
 
     for (bool disconnected : {false, true}) {
-        suite.add(disconnected ? "uv/smart.disconnected_charts_density_and_packing"
-                               : "uv/smart.cuboid_charts_density_and_packing",
+        suite.add(disconnected ? "uv/atlas.disconnected_charts_density_and_packing"
+                               : "uv/atlas.cuboid_charts_density_and_packing",
                   [disconnected](Test& t) {
             auto mesh = disconnected ? uvTestDisconnectedQuads()
                                      : boxMesh({-1, -1.5f, -2}, {1, 1.5f, 2});
             const auto before = mesh;
-            uv_tools::UvUnwrapParams params;
-            params.angleLimitDeg = 30;
-            params.islandMargin = disconnected ? 0.04f : 0.025f;
-            params.normalizeDensity = true;
-            REQUIRE(uv_tools::unwrapUvSmart(mesh, params));
+            const double padding = disconnected ? .04 : .025;
+            REQUIRE(test::projectUv(mesh, Kind::Atlas, padding));
             uvTestGeometryUnchanged(t, before, mesh);
-            uvTestPacked(t, mesh, disconnected ? 3 : 6, params.islandMargin);
+            uvTestPacked(t, mesh, disconnected ? 6 : 12, atlasMargin(mesh, padding));
             const double densitySquared = std::abs(uvTestSignedTriangleArea(mesh, 0))
                                         / uvTestWorldTriangleArea(before, 0);
             CHECK(densitySquared > 0);
@@ -820,16 +835,21 @@ void addUvTests(Suite& suite) {
                   [scenario](Test& t) {
             auto mesh = uvTestDisconnectedQuads();
             const auto before = mesh;
-            uv_tools::UvTransformParams params;
-            if (scenario == 0) params.offset = {0.2f, -0.4f};
-            if (scenario == 1) { params.scale = {2.5f, 0.4f}; params.rotationDeg = 37; params.offset = {0.125f, -0.25f}; }
-            if (scenario == 2) { params.scale = {1.5f, 0.5f}; params.rotationDeg = 19; params.flipU = true; }
-            if (scenario == 3) { params.scale = {0.75f, 1.25f}; params.rotationDeg = -91; params.flipU = true; params.flipV = true; params.offset = {-0.3f, 0.2f}; }
-            if (scenario == 4) { params.scale = {-2, 3}; params.rotationDeg = -73; params.offset = {0.1f, 0.1f}; }
-            if (scenario == 5) { params.scale = {0, 2}; params.rotationDeg = 13; }
-            const double determinant = double(params.scale.x) * params.scale.y
-                                     * (params.flipU ? -1 : 1) * (params.flipV ? -1 : 1);
-            REQUIRE(uv_tools::transformUv(mesh, params));
+            std::array<double,2> translate{}, scale{1,1};
+            double rotation = 0;
+            const bool flipU = scenario == 2 || scenario == 3, flipV = scenario == 3;
+            if (scenario == 0) translate = {.2, -.4};
+            if (scenario == 1) { scale = {2.5, .4}; rotation = 37; translate = {.125, -.25}; }
+            if (scenario == 2) { scale = {1.5, .5}; rotation = 19; }
+            if (scenario == 3) { scale = {.75, 1.25}; rotation = -91; }
+            if (scenario == 4) { scale = {-2, 3}; rotation = -73; translate = {.1, .1}; }
+            if (scenario == 5) { scale = {0, 2}; rotation = 13; }
+            const double determinant = scale[0] * scale[1] * (flipU ? -1 : 1) * (flipV ? -1 : 1);
+            editor::uv::TransformPlan plan{};
+            std::string error;
+            REQUIRE(editor::uv::validateTransformRequest(translate, scale, flipU, flipV, rotation, {},
+                        false, .01, plan, error) == editor::uv::Status::Ok);
+            REQUIRE(applyTestTransform(mesh, plan));
             uvTestGeometryUnchanged(t, before, mesh);
             CHECK(mesh.indices == before.indices);
             CHECK(mesh.positions.size() == before.positions.size());
@@ -844,14 +864,17 @@ void addUvTests(Suite& suite) {
     }
 
     for (bool aliases : {false, true}) {
-        suite.add(aliases ? "uv/pack.shading_aliases_preserve_connected_charts"
-                          : "uv/pack.uniform_scale_preserves_aspect_and_relative_area",
+        suite.add(aliases ? "uv/normalize.shading_aliases_preserve_connected_charts"
+                          : "uv/normalize.uniform_scale_preserves_aspect_and_relative_area",
                   [aliases](Test& t) {
             auto mesh = uvTestDisconnectedQuads(aliases);
             const auto before = mesh;
             const auto oldCharts = uvTestCharts(before);
             REQUIRE(oldCharts.size() == 3);
-            REQUIRE(uv_tools::packUvIslands(mesh, 0.02f));
+            editor::uv::TransformPlan plan{};
+            plan.normalize = true;
+            plan.padding = .02;
+            REQUIRE(applyTestTransform(mesh, plan));
             uvTestGeometryUnchanged(t, before, mesh);
             uvTestPacked(t, mesh, 3, 0.02);
             const double firstArea = std::abs(uvTestSignedTriangleArea(before, 0));
@@ -871,7 +894,7 @@ void addUvTests(Suite& suite) {
                     NEAR(newSquared, oldSquared * scaleSquared, 3e-7);
                 }
             }
-            // Repacking must preserve each original UV chart as one connected
+            // Normalization must preserve each original UV chart as one connected
             // shape, even when its shared corners have shading aliases.
             const auto newCharts = uvTestCharts(mesh);
             CHECK(newCharts.size() == oldCharts.size());

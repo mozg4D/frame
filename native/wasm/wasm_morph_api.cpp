@@ -192,7 +192,7 @@ struct WireWriter {
 // Binary Codecs for frame::morph_math Structures
 // =============================================================================
 
-PointMap readPointMap(WireReader& r) {
+PointMap readPointMap(WireReader& r, bool rawControls = false) {
     PointMap pm;
     const uint32_t n = r.readU32();
     if (!r.canReadCount(n, 28u)) return pm;
@@ -200,7 +200,9 @@ PointMap readPointMap(WireReader& r) {
     for (uint32_t i = 0u; i < n && r.ok; ++i) {
         std::string id = r.readString();
         Vec3d p = r.readVec3d();
-        if (r.ok) pm.set(id, p);
+        if (!r.ok) break;
+        if (rawControls) id = mathKeyFromRaw(id);
+        pm.set(id, p);
     }
     return pm;
 }
@@ -533,21 +535,33 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_capture(const uint8_t* ptr, uint32_t
         return 0u;
     }
     WireReader r(ptr, len);
-    if (!r.expectTag("MRCP")) { setLastError("morph_capture invalid header"); return 0u; }
+    const bool relative = len >= 4 && std::memcmp(ptr, "MRCD", 4) == 0;
+    if (!r.expectTag(relative ? "MRCD" : "MRCP")) { setLastError("morph_capture invalid header"); return 0u; }
     const ReferenceData ref = readReferenceData(r);
-    const PointMap target = readPointMap(r);
-    const double q = r.readF64();
-    if (!r.ok) { setLastError("morph_capture truncated input"); return 0u; }
+    const PointMap target = readPointMap(r, relative);
+    const double q = relative ? 1.0 : r.readF64();
+    if (!r.ok || r.off != r.size) { setLastError("morph_capture malformed input"); return 0u; }
 
-    MorphKey out{};
-    std::string err;
-    if (!capturePoseKey(ref, target, q, out, &err)) {
-        setLastError(err.empty() ? "morph_capture failed" : err);
-        return 0u;
-    }
     WireWriter w;
-    w.writeTag("MRCO");
-    writeKey(w, out);
+    std::string err;
+    if (relative) {
+        std::vector<MorphKey> keys;
+        if (!captureDeltaKeys(ref, target, keys, &err)) {
+            setLastError(err.empty() ? "morph_capture failed" : err);
+            return 0u;
+        }
+        w.writeTag("MRCX");
+        w.writeU32(static_cast<uint32_t>(keys.size()));
+        for (const auto& key : keys) writeKey(w, key);
+    } else {
+        MorphKey out;
+        if (!capturePoseKey(ref, target, q, out, &err)) {
+            setLastError(err.empty() ? "morph_capture failed" : err);
+            return 0u;
+        }
+        w.writeTag("MRCO");
+        writeKey(w, out);
+    }
     return storeBytesResult(std::move(w.buf));
 }
 

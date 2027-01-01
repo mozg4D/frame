@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <numbers>
 #include <span>
 #include <vector>
@@ -124,11 +125,20 @@ CubicHit refineCubic(const Vec3d cp[4], Vec2d cursor, f64 lo, f64 hi, const Proj
 f64 normalizeAngleDeg(f64 angleDeg);
 f64 splineTurnIntegral(const Vec3d cp[4], f64 lo, f64 hi, f64 tolerance);
 void stationaryParameters(const Vec3d cp[4], std::vector<f64>& outRoots);
-bool adaptiveCubicBreaks(const Vec3d cp[4], f64 angleDeg, std::vector<AdaptiveBreak>& outBreaks);
+// One transient solver per cage. A borrowed row is valid until the next
+// adaptive sampling call on this thread or the end of the batch.
+class AdaptiveBatch {
+public:
+    AdaptiveBatch();
+    ~AdaptiveBatch();
+    std::span<const AdaptiveBreak> sample(const Vec3d cp[4], f64 angleDeg);
+private:
+    struct Workspace;
+    std::unique_ptr<Workspace> workspace;
+};
 
-// Borrow fixed endpoints or the caller's scratch for adaptive knots.
 std::span<const AdaptiveBreak> segmentKnots(const Vec3d cp[4], Vec3d ha, Vec3d hb, f64 angleDeg,
-                                            std::vector<AdaptiveBreak>& scratch);
+                                            AdaptiveBatch& batch);
 
 bool sampleCubicSegment(const Vec3d& p0,
                         const Vec3d& p3,

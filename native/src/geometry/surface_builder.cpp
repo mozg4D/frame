@@ -2577,16 +2577,17 @@ bool buildSplineCell(const SplineCageData& cage,
     std::vector<std::vector<Vec3d>> lpPos(fill.loops.size());
     std::vector<std::vector<u32>> lpIds(fill.loops.size());
     std::unordered_map<std::string, u32> bMap;
+    spline_sampling::AdaptiveBatch batch;
+    std::vector<f64> scratch;
     std::vector<spline_sampling::AdaptiveBreak> knotScratch;
     const auto sampledKnots = [&](u32 edge, const std::array<Vec3d, 4>& cp) -> std::span<const spline_sampling::AdaptiveBreak> {
         const auto& seg = cage.segments[edge];
         const f64 angle = seg.approxAngle && std::isfinite(*seg.approxAngle) && *seg.approxAngle > 0.0
             ? std::min(180., *seg.approxAngle) : static_cast<f64>(defaultAngle);
         const u32 divisions = options.refinement ? options.refinement->count(edge) : 0;
-        if (!divisions) return spline_sampling::segmentKnots(cp.data(), seg.ha, seg.hb, angle, knotScratch);
+        if (!divisions) return spline_sampling::segmentKnots(cp.data(), seg.ha, seg.hb, angle, batch);
         if (u64(divisions) + 1 > ExpansionBudget::available() / (sizeof(EdgeSamplePoint) + sizeof(f64))) return {};
-        std::vector<f64> scratch;
-        const auto row = fast_patch::cadEdgeKnots(cp[0], cp[3], seg.ha, seg.hb, angle, divisions, scratch);
+        const auto row = fast_patch::cadEdgeKnots(cp[0], cp[3], seg.ha, seg.hb, angle, divisions, scratch, batch);
         knotScratch.resize(row.size());
         for (size_t k = 0; k < row.size(); ++k) knotScratch[k] = {row[k], 0};
         return knotScratch;

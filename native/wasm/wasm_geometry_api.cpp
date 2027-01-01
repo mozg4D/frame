@@ -6,6 +6,7 @@
 #include <cstring>
 #include <type_traits>
 #include "geometry/clearance_kernel.hpp"
+#include "editor/stock_layout.hpp"
 #include "geometry/procedural_plants.hpp"
 #include "geometry/unite_kernel.hpp"
 #include "io/web_io.hpp"
@@ -36,6 +37,7 @@ struct BytesSlot {
     std::unique_ptr<io::GltfDocument> gltf;
     std::unique_ptr<io::PolygonInput> polygon;
     std::unique_ptr<clearance::ClearanceQueryPlan> clearancePlan;
+    std::unique_ptr<editor::StockLayout> stockLayout;
 };
 
 struct WebPlantSlot {
@@ -81,6 +83,11 @@ std::unique_ptr<io::PolygonInput>* polygonInputSlot(uint32_t handle) {
 std::unique_ptr<clearance::ClearanceQueryPlan>* clearancePlanSlot(uint32_t handle) {
     auto it = gBytes.find(handle);
     return it == gBytes.end() ? nullptr : &it->second.clearancePlan;
+}
+
+std::unique_ptr<editor::StockLayout>* stockLayoutSlot(uint32_t handle) {
+    auto it = gBytes.find(handle);
+    return it == gBytes.end() ? nullptr : &it->second.stockLayout;
 }
 
 } // namespace frame::wasm_abi

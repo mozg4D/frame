@@ -164,8 +164,8 @@ inline std::array<Vec3d, 4> reverseCp(const std::array<Vec3d, 4>& cp) {
 // even for hard spans, without inspecting unrelated cells or the whole graph.
 bool splitConstructionSpan(SplineCageData& data, u32 id, f64 t, std::string* error) {
     const u32 tail = static_cast<u32>(data.segments.size());
-    spline_authoring::SplitPlan plan{data.nextId, 0u};
-    if (!plan.prepare(0u) || plan.append(data, id, t, 1.0, true) == kInvalidU32) {
+    spline_authoring::ControlInsert edit{};
+    if (edit.append(data, id, t, 1.0, true) == kInvalidU32) {
         if (error) *error = "Invalid construction span or exhausted spline IDs";
         return false;
     }
@@ -2780,10 +2780,8 @@ bool buildSweepCage(const SplineCageData& left,
         if (!refine(U, su) || !refine(V, sv)) return false;
     }
 
-    const f64 la = (std::isfinite(left.approxAngle) && left.approxAngle > 0.0) ? left.approxAngle : 10.0;
-    const f64 ra = (std::isfinite(right.approxAngle) && right.approxAngle > 0.0) ? right.approxAngle : 10.0;
-    const f64 angle = std::min(la, ra);
-    outData = makeEmptyCage(angle);
+    const SweepSampling sampling = sweepSampling(left, right);
+    outData = makeEmptyCage(sampling.angle);
     std::unordered_map<u64, u32> pairs;
     auto pairKey = [](u32 s, u32 t) -> u64 { return (static_cast<u64>(s) << 32) | t; };
     for (u32 s : U.vertexOrder) {
@@ -2795,7 +2793,7 @@ bool buildSweepCage(const SplineCageData& left,
         }
     }
 
-    auto emit = [&](SweepAxis& axis, const SweepAxis& other, auto&& vertexFn) {
+    auto emit = [&](SweepAxis& axis, const SweepAxis& other, f64 angle, auto&& vertexFn) {
         for (u32 id : other.vertexOrder) axis.copies[id] = {};
         for (const auto& chain : axis.chains) {
             std::vector<u32> seqIds;
@@ -2882,16 +2880,18 @@ bool buildSweepCage(const SplineCageData& left,
                     outData.segments[key].soft = e.soft;
                     outData.segments[key].hasBoundary = true;
                     outData.segments[key].boundary = e.boundary || (!chain.closed && other.ends.count(sm.id));
-                    copyApprox(axis.data, span.id, outData, key);
+                    if (sampling.uniform) outData.segments[key].approxAngle = angle;
+                    else copyApprox(axis.data, span.id, outData, key);
                     axis.copies[sm.id][span.id] = {key, rev};
                 }
             }
         }
     };
 
-    emit(U, V, [&](u32 s, u32 t) { return pairs.at(pairKey(s, t)); });
+    emit(U, V, sampling.u, [&](u32 s, u32 t) { return pairs.at(pairKey(s, t)); });
     const u32 sweepRows = static_cast<u32>(outData.sequences.size());
-    emit(V, U, [&](u32 t, u32 s) { return pairs.at(pairKey(s, t)); });
+    const u32 uEdges = static_cast<u32>(outData.segments.size());
+    emit(V, U, sampling.v, [&](u32 t, u32 s) { return pairs.at(pairKey(s, t)); });
 
     auto opp = [](SplineCellEdgeRef r) { return SplineCellEdgeRef{r.edge, !r.reversed}; };
     std::vector<PendingFace> faces;
@@ -2932,7 +2932,7 @@ bool buildSweepCage(const SplineCageData& left,
     if (!spline_authoring::validateSplineEdit(outData, outError, true)) return false;
     stripStraightHandles(outData);
     if (appendCaps(U, V) && appendCaps(V, U) && finishConstructedSurface(outData, faces, "sweep", outPlan)) {
-        outPlan.hasSweepRows = true;
+        if (sampling.uniform) outPlan.sweepUEdges = uEdges;
         outPlan.sweepRows = sweepRows;
     }
     return true;
@@ -2965,6 +2965,18 @@ void appendSourceFace(GeneratedCellPlan& out, GeneratedFace&& face, size_t sourc
 // =============================================================================
 // Public API
 // =============================================================================
+
+SweepSampling sweepSampling(const SplineCageData& left, const SplineCageData& right) {
+    const auto base = [](f64 a) { return std::isfinite(a) && a > 0.0 ? a : 10.0; };
+    const auto uniform = [](const SplineCageData& c) {
+        return std::isfinite(c.approxAngle) && std::all_of(c.segments.begin(), c.segments.end(), [&](const auto& e) {
+            return !e.approxAngle || *e.approxAngle == c.approxAngle;
+        });
+    };
+    return {clampAngleDeg(std::min(base(left.approxAngle), base(right.approxAngle))),
+            clampAngleDeg(left.approxAngle), clampAngleDeg(right.approxAngle),
+            uniform(left) && uniform(right)};
+}
 
 FittedPlane fitPlaneNe(std::span<const Vec3d> points) {
     FittedPlane out{};
@@ -3548,7 +3560,7 @@ bool buildPlanarExtrusion(const SplineCageData& profile,
         // Keep their first-seen order for cap triangles and face-varying data.
         std::vector<u32> vertexIds(profile.vertices.size(), kInvalidU32);
         std::vector<std::vector<u32>> edgeIds(profile.segments.size());
-        std::vector<spline_sampling::AdaptiveBreak> scratch;
+        spline_sampling::AdaptiveBatch scratch;
         const auto hard = computeHardProfileVerts(profile);
         plan.positions.reserve(3u * profile.vertices.size());
         plan.isCornerVertex.reserve(profile.vertices.size());

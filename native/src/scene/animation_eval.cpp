@@ -381,19 +381,10 @@ SegmentHull segmentHull(const AxisKey* keys, u32 count, u32 index, TrackKind kin
     return {KeyMode::Soft, p[0], p[6], times[0], times[1], {p[1], p[3], p[5], p[7]}};
 }
 
-f64 solveBezierTime(f64 x0, f64 x1, f64 x2, f64 x3, f64 targetF) {
-    if (targetF <= x0) return 0.0;
-    if (targetF >= x3) return 1.0;
-    const f64 duration = x3 - x0;
-    if (!(duration > 0.0)) return 0.0;
-
-    // Solve in unit time [0, 1] so extreme offsets and subnormal spans keep full precision.
-    const f64 scale = std::isfinite(duration) ? 1.0 : 0.5;
-    const f64 dt = x3 * scale - x0 * scale;
-    const f64 u1 = std::clamp((x1 * scale - x0 * scale) / dt, 0.0, 1.0);
-    const f64 u2 = std::clamp((x2 * scale - x0 * scale) / dt, 0.0, 1.0);
-    const f64 target = segmentFraction(x0, x3, targetF);
-
+namespace {
+f64 solveUnitTime(f64 u1, f64 u2, f64 target) {
+    if (target <= 0.0) return 0.0;
+    if (target >= 1.0) return 1.0;
     auto evalX = [&](f64 u) -> f64 {
         const f64 m = 1.0 - u;
         return 3.0 * m * m * u * u1 + 3.0 * m * u * u * u2 + u * u * u;
@@ -428,6 +419,22 @@ f64 solveBezierTime(f64 x0, f64 x1, f64 x2, f64 x3, f64 targetF) {
         u = next;
     }
     return u;
+}
+} // namespace
+
+f64 solveBezierTime(f64 x0, f64 x1, f64 x2, f64 x3, f64 targetF) {
+    if (targetF <= x0) return 0.0;
+    if (targetF >= x3) return 1.0;
+    const f64 duration = x3 - x0;
+    if (!(duration > 0.0)) return 0.0;
+
+    // Solve in unit time [0, 1] so extreme offsets and subnormal spans keep full precision.
+    const f64 scale = std::isfinite(duration) ? 1.0 : 0.5;
+    const f64 dt = x3 * scale - x0 * scale;
+    const f64 u1 = std::clamp((x1 * scale - x0 * scale) / dt, 0.0, 1.0);
+    const f64 u2 = std::clamp((x2 * scale - x0 * scale) / dt, 0.0, 1.0);
+    const f64 target = segmentFraction(x0, x3, targetF);
+    return solveUnitTime(u1, u2, target);
 }
 
 f64 evalCubicScalar(f64 y0, f64 y1, f64 y2, f64 y3, f64 u) {
@@ -482,7 +489,7 @@ void extendAxisValueBounds(const AxisKey* keys, u32 count, bool keysOnly, f64& l
 
 f64 evalCubicSegment(f64 f0, f64 v0, KeyMode mode0, f64 outDt0, f64 outDv0,
                      f64 f1, f64 v1, KeyMode mode1, f64 inDt1, f64 inDv1,
-                     f64 targetF) {
+                     f64 targetF, SegmentTime* time) {
     if (!std::isfinite(f0) || !std::isfinite(f1) || !std::isfinite(v0) || !std::isfinite(v1) ||
         !std::isfinite(targetF)) {
         return std::isfinite(v0) ? v0 : 0.0;
@@ -502,11 +509,32 @@ f64 evalCubicSegment(f64 f0, f64 v0, KeyMode mode0, f64 outDt0, f64 outDv0,
     };
     f64 u1, u2;
     limitHandles(f0, f1, h, u1, u2);
-    const f64 u = solveBezierTime(0.0, u1, u2, 1.0, segmentFraction(f0, f1, targetF));
+    const f64 target = segmentFraction(f0, f1, targetF);
+    f64 u;
+    if (time && time->first == u1 && time->second == u2 && time->target == target) {
+        u = time->parameter;
+    } else {
+        u = solveUnitTime(u1, u2, target);
+        if (time) *time = {u1, u2, target, u};
+    }
     const f64 y1 = std::isfinite(v0 + h.ha) ? (v0 + h.ha) : v0;
     const f64 y2 = std::isfinite(v1 + h.hb) ? (v1 + h.hb) : v1;
     const f64 res = evalCubicScalar(v0, y1, y2, v1, u);
     return std::isfinite(res) ? res : v0;
+}
+
+f64 evalAxisSegment(const AxisKey* keys, u32 count, u32 lo, f64 frame, SegmentTime* time) {
+    if (!keys || count < 2 || lo >= count - 1) return std::numeric_limits<f64>::quiet_NaN();
+    const AxisKey& k0 = keys[lo];
+    const AxisKey& k1 = keys[lo + 1];
+    const auto left = static_cast<KeyMode>(k0.mode), right = static_cast<KeyMode>(k1.mode);
+    // Resolved keys already carry both tangents in the native layout.
+    const bool resolved = (left != KeyMode::Soft || (!k0.autoTangent && k0.hasTout && k0.hasHout)) &&
+                          (right == KeyMode::Hard || (!k1.autoTangent && k1.hasTin && k1.hasHin));
+    const auto h = resolved ? Handles{k0.tout, k0.hout, k1.tin, k1.hin}
+                            : resolveHandles(keys, count, lo);
+    return evalCubicSegment(k0.frame, k0.value, left, h.da, h.ha,
+                            k1.frame, k1.value, right, -h.db, h.hb, frame, time);
 }
 
 f64 evalTrackAxis(const AxisKey* keys,
@@ -515,49 +543,14 @@ f64 evalTrackAxis(const AxisKey* keys,
                   f64 minVal,
                   f64 maxVal,
                   f64 baseVal,
-                  f64 frame) {
-    if (!keys || count == 0u || std::isnan(frame)) {
-        return clampTrackOutput(baseVal, kind, minVal, maxVal);
-    }
-    if (count == 1u || frame <= keys[0].frame) {
-        return clampTrackOutput(keys[0].value, kind, minVal, maxVal);
-    }
-    if (frame >= keys[count - 1u].frame) {
-        return clampTrackOutput(keys[count - 1u].value, kind, minVal, maxVal);
-    }
-
-    u32 lo = 0u, hi = count - 1u;
-    while (hi - lo > 1u) {
-        const u32 mid = lo + ((hi - lo) >> 1u);
-        if (keys[mid].frame <= frame) lo = mid;
-        else hi = mid;
-    }
-
+                  f64 frame, SegmentTime* time) {
+    const auto [first, last] = sampleInterval(std::span(keys, keys ? count : 0u), frame);
+    if (!keys || first == count) return clampTrackOutput(baseVal, kind, minVal, maxVal);
+    const auto lo = static_cast<u32>(first);
     const AxisKey& k0 = keys[lo];
-    const AxisKey& k1 = keys[lo + 1u];
-    if (kind == TrackKind::Discrete)
+    if (first == last || kind == TrackKind::Discrete)
         return clampTrackOutput(k0.value, kind, minVal, maxVal);
-    const auto left = static_cast<KeyMode>(k0.mode), right = static_cast<KeyMode>(k1.mode);
-    const auto h = left == KeyMode::Soft || hasIncomingCurve(k1)
-        ? resolveHandles(keys, count, lo) : Handles{};
-    const f64 v = evalCubicSegment(k0.frame, k0.value, left, h.da, h.ha,
-                                   k1.frame, k1.value, right, -h.db, h.hb, frame);
-    return clampTrackOutput(v, kind, minVal, maxVal);
-}
-
-void evalTrackAxisBatch(const AxisKey* keys,
-                        u32 count,
-                        TrackKind kind,
-                        f64 minVal,
-                        f64 maxVal,
-                        f64 baseVal,
-                        const f64* frames,
-                        u32 frameCount,
-                        f64* outValues) {
-    if (!frames || !outValues) return;
-    for (u32 i = 0; i < frameCount; ++i) {
-        outValues[i] = evalTrackAxis(keys, count, kind, minVal, maxVal, baseVal, frames[i]);
-    }
+    return clampTrackOutput(evalAxisSegment(keys, count, lo, frame, time), kind, minVal, maxVal);
 }
 
 } // namespace frame::anim

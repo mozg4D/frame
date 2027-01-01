@@ -40,7 +40,7 @@ function textureHistoryFixture(html){
   frameUITransaction:0,frameBatchDepth:0,root:null,
   FrameAuthorData:{root:()=>c.root,changed:no,reset:no,history:x=>x,restoreNodes:x=>x,reserveNodes:()=>no,setRoot:x=>{c.root=x;},preflightHistory:no},FrameMorph:{sceneChannels:()=>c.frameChannels,historyState:()=>null,restoreEditor:no,request:no},FramePluginRecords:{bytes:()=>0,replacer:undefined,reviver:undefined},FramePlugins:{dispatch:no},
   framePackTrack:x=>x,frameUnpackTrack:x=>x,frameHistoryBudget:{bytes:1024*1024*1024,uiBytes:256*1024*1024,uiSlot:192},framePruneTextureCards:no,frameSyncMaterials:no,render:no,renderTree:no,renderMaterials:no,syncMaterial:no,frameIsPLAPath:()=>false,frameTarget:()=>true,frameEvaluateAnimation:no,frameRefreshAnimationUI:no,frameSelectEngineObjects:no,frameGetTrack:()=>null,$:()=>({dataset:{elementMode:'object'}}),window:{frameEngine:{requestLibrary:no,draw:no}},tagKey:(a,b)=>a+':'+b,
-  scene:{records:new Map(),meshes:[]},nativeIOBusy:false,appearanceSignature:'',appearanceRevision:0,polygonResources:new Map(),uvResources:new Map(),frameMapFields:[],frameMaterialDefaults:{},materialKeys:['h','s','l','emm','rough','metal','opac','bump'],materialNumber:(m,k)=>m[k]||0,refreshMaterialOwners:no,renderer:{},draw:no,shadingMode:'solid',
+  scene:{records:new Map(),meshes:[]},nativeIOBusy:false,appearanceSignature:'',appearanceRevision:0,polygonResources:new Map(),uvResources:new Map(),refreshMaterialOwners:no,renderer:{},draw:no,shadingMode:'solid',
   undoDepth:()=>frameSessionHistory(2).undoDepth,
   redoDepth:()=>frameSessionHistory(2).redoDepth,
   clearHistory:()=>{frameSessionHistory(8);frameHostLeases.clear();},
@@ -49,7 +49,7 @@ function textureHistoryFixture(html){
  c.node=n=>c.nodes.find(q=>q.id===n);c.children=n=>c.nodes.filter(q=>q.parent===n);c.own=h=>c.nodes.find(n=>n.nativeHash===h);
  c.rememberAppearance=(hash,type,value)=>{c.scene.records.set(hash,{id:hash,type,value});(c.scene.appearanceIds??=new Set()).add(hash);};c.putAppearance=(h,f,t,v)=>{const k=c.FrameHash.address(h,f);c.rememberAppearance(k,t,v);return k;};c.appearanceId=(h,f)=>c.FrameHash.address(h,f);c.appearanceValue=(h,f)=>c.scene.records.get(c.appearanceId(h,f))?.value;c.nativeValue=c.appearanceValue;
  c.window.frameMaterialState=()=>({library:c.materials,owners:c.nodes.map(n=>({hash:n.nativeHash,parent:null,tags:n.tags.filter(t=>t.kind==='material').map(t=>({uid:t.uid,kind:t.kind,materialUID:c.materials[t.material||0].uid}))})),assets:[],dirty:true});
- vm.createContext(c);vm.runInContext(range(html,'    let renderMaterialCache=null,','    function appearanceId(')+range(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();')+'\nconst FrameHash=createFrameHashCodec(),FrameValue=FrameHash.values;this.FrameHash=FrameHash;\n'+keySource+range(html,'function framePruneRemovedMaterials(','function remove(){')+range(html,'function frameMaterialTracks(','function materialCleanupPlan(')+range(html,'function replaceMaterials(','function deleteSelectedMaterials()')+range(html,'    function appearanceLibrary(','    function refreshMaterialOwners(')+range(html,'    async function decodeAppearancePlan(','    function validatePolygonSets(')+[
+ vm.createContext(c);vm.runInContext(range(html,'// generated material bindings','// end material bindings')+range(html,'    let renderMaterialCache=null,','    function appearanceId(')+range(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();')+'\nconst FrameHash=createFrameHashCodec(),FrameValue=FrameHash.values;this.FrameHash=FrameHash;\n'+keySource+range(html,'function framePruneRemovedMaterials(','function remove(){')+range(html,'function frameMaterialTracks(','function materialCleanupPlan(')+range(html,'function replaceMaterials(','function deleteSelectedMaterials()')+range(html,'    function appearanceLibrary(','    function refreshMaterialOwners(')+range(html,'    async function decodeAppearancePlan(','    function validatePolygonSets(')+[
  'function snapshot(){','function frameLastUiLeaseSnapshot(){','function checkpoint(before)','function commit(action, refresh=true)','function restore(value,heldAnimation=null){','const frameTextureRemovalHistory=','const frameHierarchySnapshots=','async function frameApplyUiLease(','function remove(){','function frameWithdrawChannels(','function frameSerializeChannels(','function frameRestoreChannels('
  ].map(x=>line(html,x)).join('\n')+'\n'+uiHistorySource(html)+range(html,'function createFrameNodeLookup(','const current =')+'\n'+range(html,'function descendants(id){','function treeOrder('),c);
  c.frameUndoUI=back=>c.replayUiFixture(back);
@@ -114,8 +114,7 @@ function fixture(html){
  for(const id of ['matList','texGrid','texScroll','frame-engine-canvas','tlCur','tlTotal'])elements.set(id,element(id));elements.get('frame-engine-canvas').dataset.elementMode='object';
  c.run(line(html,'function frameResourceURL(')+'\n'+line(html,'const frameModelExtensions=')+'\n'+line(html,'function frameIsModelFile('));
  c.FrameWasmCore=frameWasm;c.frameWasm=frameWasm;c.run(extractFunction(html,'frameUIMaterialSlots'));
- c.run(['const frameMapFields=','const frameMaterialDefaults=','const frameTextureSlots=','const frameMaterialKeys='].map(start=>line(html,start)).join('\n'));
- c.run(`this.frameMapFields=frameMapFields;this.frameMaterialDefaults=frameMaterialDefaults;this.frameTextureSlots=frameTextureSlots;this.materialKeys=frameMaterialKeys;`);c.materialNumber=(m,k)=>m[k]??c.frameMaterialDefaults[k]??0;
+ c.run('this.frameMaterialDefaults=frameMaterialDefaults;this.materialKeys=frameMaterialKeys;');
  c.run(range(html,'const frameMaterialAssets=new Map(),','function frameAuthoring('));c.run('this.frameMaterialAssets=frameMaterialAssets;this.frameAssetURLs=frameAssetURLs;this.frameTextureSources=frameTextureSources;');
  c.run(line(html,'function frameMaterialOwner(')+'\n'+range(html,'function frameMaterialEditTarget(','function frameSyncMaterialUV(')+'\n'+range(html,'async function instanceMaterialTexture(','async function assignTexture(')+range(html,'async function assignTexture(','const textureInput='));c.run(line(html,'    function materialHistoryReferences('));c.window.frameEngine.materialHistoryReferences=c.materialHistoryReferences;c.window.frameEngine.capturePolygonSelection=async()=>null;c.frameSetMaterialTag=(n,i)=>{n.tags=[{uid:'assigned',kind:'material',material:i,params:{}}];};
  c.run(range(html,"for(const button of all('.me-tex-btn')){const slot=button.dataset.map||'map',[field]",'\n\nfor(const area of'));
@@ -235,6 +234,28 @@ async function textureSlotDragChecks(){
  await test('Linked base alpha removes its last shelf reference together, while packed ORM survives until its last slot',async()=>{
   const c=fixture(html),m=c.materials[1];c.alpha=true;await c.loadMaterialTexture('blob:alpha','map');c.renderTextures();c.removeMaterialTexture('map');assert.equal(m.opacityAsset,undefined);assert.ok(!c.$('texGrid').children.some(card=>card.dataset.texture==='blob:alpha'));
   await c.loadMaterialTexture('blob:orm','roughAsset',m,null,true);c.renderTextures();for(const slot of ['roughAsset','metalAsset']){c.removeMaterialTexture(slot);assert.ok(c.$('texGrid').children.some(card=>card.dataset.texture==='blob:orm'));}c.removeMaterialTexture('aoAsset');assert.ok(!c.$('texGrid').children.some(card=>card.dataset.texture==='blob:orm'));
+ });
+ await test('HASH keeps valid modern optics in ambiguous rows and upgrades only a distinct former layout',async()=>{
+  const c=fixture(html),{K,T,address,newId,pack,index,read}=c.FrameHash;
+  const load=async rows=>{
+   const ids=rows.map(()=>newId()),items=[{id:K.materials,type:T.ids,value:ids}];
+   rows.forEach((value,i)=>items.push({id:address(ids[i],'parameters'),type:T.float64,value}));
+   const file=new Blob(await Promise.all(items.map(async r=>(await pack(r)).blob)));
+   const map=await index(file),decoded=new Map();
+   await c.decodeAppearancePlan(async(id,type)=>{
+    const meta=map.get(id);if(!meta)return;
+    assert.equal(meta.type,type);
+    const value=await read(file,meta);decoded.set(id,{id,type,value});return value;
+   },map,[],decoded);
+   return ids.map(id=>[...decoded.get(address(id,'parameters')).value]);
+  };
+  const base=[120,90,35,200,40,10,7,15,4,3,2,1,3,55,90,-0,-1];
+  const tails=[[2,1.5,2,4],[1,4,100,3],[20,1.7,20,4],[65,1.2,2,1],[2,3,4,5,6]];
+  assert.deepEqual(await load(tails.map(t=>Float64Array.from([...base,...t]))),
+   [[2,1.5,2],[1,4,100],[1.7,40,4],[1.2,100,1],[2,3,4]].map(t=>[...base,...t]));
+  assert.deepEqual(await load([Float64Array.from(base.slice(0,8))]),[base.slice(0,8)]);
+  for(const bad of [base.slice(0,7),[...base,15,0,0,0],[...base,20,1.7,20,4,2]])
+   await assert.rejects(load([Float64Array.from(bad)]),/Invalid HASH material parameters/);
  });
  await test('Native HASH stores one payload for all instances and reloads one decoded image object',async()=>{
   const c=fixture(html),a=c.materials[1],b=c.addMaterial(),bytes=new Uint8Array([137,80,78,71,1,2,3]);c.frameMaterialAsset('blob:one',bytes);await c.loadMaterialTexture('blob:one','map',a);const asset=a.colorAsset;await c.instanceMaterialTexture(asset,'opacityMap',a);await c.instanceMaterialTexture(asset,'map',b);await c.instanceMaterialTexture(asset,'normalAsset',b);c.syncMaterials();const {K,T}=c.FrameHash;assert.deepEqual([...c.scene.records.get(K.assets).value],[asset]);assert.equal([...c.scene.records.values()].filter(r=>r.type===T.bytes&&r.value===bytes).length,1);
@@ -387,6 +408,36 @@ async function textureSlotDragChecks(){
 })();
 export {textureSlotDragChecks};
 
+export async function materialLayoutChecks(){
+ const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
+ const readBoot=Function('crypto','globalThis',extractBetween(html,'// generated material bindings','const tabs = {tabPlugins:')+
+  '\nreturn {materials,frameMaterialValues,frameMaterialKeys,frameMaterialDefaults,frameMapFields,frameTextureSlots};');
+ const early=new Proxy({}, {get(){throw Error('Material boot cannot depend on WASM startup');}});
+ const boot=readBoot(webcrypto,early),initial=boot.materials[0],other=readBoot(webcrypto,early).materials[0];
+ assert.notEqual(initial.uid,other.uid);assert.match(initial.uid,/^[a-f0-9]{32}$/);
+ assert.equal(initial.name,'Default');assert.equal(initial.map,null);
+ assert.deepEqual(Object.keys(initial),['uid','name','h','s','l','emm','rough','metal','opac','bump','heightBump','ior','sss','sssRadius','map']);
+ assert.deepEqual(Object.keys(boot.frameMaterialDefaults),boot.frameMaterialKeys.slice(8));
+ checks.push({name:'Material identity, presence and order exist synchronously before the core starts',pass:true});
+ const core=await loadActualBrowserFrameWasmCore();
+ const values=core.validateMaterialCreate('Default',null).values;
+ assert.deepEqual([...boot.frameMaterialValues(initial)],values);
+ const params={h:15.125,s:16,l:17,emm:18,rough:19,metal:20,opac:21,bump:22,
+  opacityChannel:4,roughChannel:1,metalChannel:2,aoChannel:3,alphaMode:2,alphaCutoff:24,
+  aoStrength:25,heightBump:-26,normalY:-1,ior:1.75,sss:27,sssRadius:28.125};
+ assert.deepEqual(boot.frameMaterialKeys,Object.keys(params));
+ assert.deepEqual([...boot.frameMaterialValues(params)],core.validateMaterialCreate('Ordered',params).values);
+ for(const [name,[field,channel]] of Object.entries(boot.frameTextureSlots)){
+  const slot=core.parseTextureSlot(name);
+  assert.equal(slot.ok,true);assert.equal(boot.frameMapFields[slot.slot],field);
+  if(channel)assert.equal(channel,field.replace(/Asset$/,'Channel'));
+ }
+ assert.equal(Object.keys(boot.frameTextureSlots).length,7);
+ assert.equal(boot.frameMapFields[core.parseTextureSlot('mr').slot],'metalRoughAsset');
+ checks.push({name:'Material order, defaults, editable maps and packed map agree with the shared operations',pass:true});
+ return {pass:true,checks,browserVerified:false,gpuVerified:false};
+}
+
 export async function pathEmitterChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
  const check=(name,value)=>{assert.ok(value,name);checks.push({name,pass:true});};
@@ -437,6 +488,7 @@ export async function atlasPlannerChecks(){
 }
 
 export const materialsUvCpuStages = [
+  {id: "materialLayoutCPU", run: materialLayoutChecks},
   {id: "atlasPlannerCPU", run: atlasPlannerChecks},
   {id: "pathEmitterCPU", run: pathEmitterChecks},
   {id: "textureDndSourceContract", run: textureDndSourceContractChecks},

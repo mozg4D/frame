@@ -535,7 +535,7 @@ export async function renderMaterialFrameCacheChecks(){
 export async function materialThumbnailCacheChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];const check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
-  const thumbSrc=extractFunction(html,'frameMaterialThumbnailStamp')+'\n'+extractFunction(html,'materialThumbnail');let encodes=0,draws=0;
+  const thumbSrc=extractStatement(html,'const frameMaterialDefaults=')+'\n'+extractFunction(html,'frameMaterialThumbnailStamp')+'\n'+extractFunction(html,'materialThumbnail');let encodes=0,draws=0;
   const materials=[{uid:'default',name:'Default',h:0,s:0,l:50,emm:0,rough:50,metal:0,opac:0,bump:0},{uid:'metal',name:'Metal',h:30,s:80,l:40,emm:0,rough:10,metal:100,opac:0,bump:0}],cache=new Map();
   const document={createElement:()=>({getContext:()=>({}),toDataURL:()=>`data:image/png;fixture,${++encodes}`})};
   const api=Function('materials','materialThumbnails','document','renderMatToCanvas',thumbSrc+';return {thumbnail:materialThumbnail};')(materials,cache,document,()=>{draws++;});
@@ -1110,7 +1110,7 @@ function createSplineWorker(html,core){
     if(op==='resolve')assert.equal(reply.wasmStats.cageResolves,1);
     if(op==='generate'){
       assert.ok(reply.result.sgo instanceof Uint8Array);
-      return core.decodeGenerator(reply.result);
+      return core.decodeGenerator(reply.result,args.type==='sweep');
     }
     return reply.result;
   };
@@ -1154,6 +1154,33 @@ export async function splineWorkerSingleMessageChecks(){
     assert(compareWorkerCells(send,core,data).indices.length>0);
     checks.push({name:args.type+' generated cage resolves the same ordered cells',pass:true});
   }
+  const params={movement:'tangent'},inputs=[ringCage(4),structuredClone(path)];
+  const sweep=(data,options=params)=>send('generate',{type:'sweep',inputs:data,params:options});
+  const first=sweep(inputs),reuse=(base,parts,options=params)=>core.reuseSweep(base.data,base.resolved,parts,options);
+  inputs[0].approximation.angle=23.51;
+  inputs[1].approximation.angle=8.25;
+  inputs[1].segments.e.approximation={angle:8.25};
+  const updated=reuse(first,inputs);
+  assert.equal(updated.data.vertices,first.data.vertices);
+  assert.equal(updated.resolved.fills,first.resolved.fills);
+  assert.deepEqual(updated,sweep(inputs));
+  assert.equal(first.data.approximation.angle,15);
+  assert.equal(core.reuseSweep(first.data,updated.resolved,inputs,params),undefined);
+  for(const change of [
+    ([ring])=>ring.vertices.v0[0]+=1e-13,
+    ([ring])=>ring.segments.s1.boundary=true,
+    ([ring])=>ring.segments.s1.approximation={angle:7},
+    ([ring])=>ring.sequences[0].segments.reverse(),
+    ([ring])=>ring.segments=Object.fromEntries(Object.entries(ring.segments).reverse()),
+    (parts,options)=>options.movement='parallel'
+  ]){
+    const parts=structuredClone(inputs),options={...params};
+    change(parts,options);
+    const {packed}=reuse(updated,parts,options);
+    assert.ok(packed instanceof Uint8Array);
+    assert.deepEqual(sweep(packed,options),sweep(parts,options));
+  }
+  checks.push({name:'Sweep shares the control net only for matching inputs and uniform angles',pass:true});
   const data=gridCage(3,3,10,2);
   const initial=compareWorkerCells(send,core,data);
   assert.throws(()=>send('surface',{data}),/Unknown spline operation/);

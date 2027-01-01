@@ -53,12 +53,14 @@ u32 projectBrowser(std::span<BrowserNode> nodes, std::span<BrowserRow> rows);
 double revealRow(double scroll, double extent, double top, double height);
 
 // Stock uses the same authoring slots and child links as Objects. Each
-// Instance or direct profile contributes at most one link to a consumer.
+// Instance or direct profile contributes at most one consumer link. A
+// profile Instance on a sheet is a separate blank with its own uses.
 struct StockRow {
     enum Flag : u32 { Group = 1, Profile = 2, Generator = 4, Instance = 8, Disabled = 16,
-                      Walking = 32, Resolved = 64, Listed = 128 };
+                      Walking = 32, Resolved = 64, Listed = 128, Placed = 256 };
     u32 flags, source = kInvalidU32;
     u32 firstUse = kInvalidU32, nextUse = kInvalidU32, consumer = kInvalidU32, lastProfile = kInvalidU32;
+    u32 profile = kInvalidU32, blank = kInvalidU32;
 };
 // Input order is retained for explicit roots. Empty and absent are distinct.
 u32 projectStock(std::span<BrowserNode> nodes, std::span<StockRow> stock, std::span<BrowserRow> sheets,

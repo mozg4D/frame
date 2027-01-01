@@ -238,72 +238,29 @@ morph_math::MorphModel MorphTag::buildMathModel(i32 isolatePoseIdx, f64 isolateF
         ch.curveMeta = pose.curveMeta;
         ch.transformGroups = pose.transformGroups;
 
-        if (isDirectLinearPose(pose) && (!pose.deltas.empty() || !pose.handleDeltas.empty())) {
-            ch.directDeltas = true;
-            ch.relativeHandles = isSplineDomain;
-            std::unordered_set<std::string> seen;
-            ch.deltas.reserve(pose.deltas.size() + pose.handleDeltas.size());
-            for (const auto& [vi, d] : pose.deltas) {
-                const std::string id = idForVert(vi);
-                if (!id.empty() && seen.insert(id).second) {
-                    ch.deltas.emplace_back(id, Vec3d{static_cast<f64>(d.x), static_cast<f64>(d.y), static_cast<f64>(d.z)});
-                }
-            }
-            for (const auto& [hk, hd] : pose.handleDeltas) {
-                const std::string mk = morph_math::mathKeyFromRaw(hk);
-                if (!mk.empty() && seen.insert(mk).second) {
-                    ch.deltas.emplace_back(mk, Vec3d{static_cast<f64>(hd.x), static_cast<f64>(hd.y), static_cast<f64>(hd.z)});
-                }
-            }
-        } else if (!pose.keys.empty() || pose.hasKeysField || pose.nativeCurves) {
+        if (!pose.keys.empty() || pose.hasKeysField || pose.nativeCurves) {
             ch.keys = pose.keys;
         } else if (!pose.deltas.empty() || !pose.handleDeltas.empty()) {
-            // Exact PWA `poseCapturedKeys` parity: capture region key from posed delta target!
-            morph_math::ReferenceData posedRef = model.reference;
-            std::unordered_map<std::string, size_t> vLookup;
-            vLookup.reserve(posedRef.vertices.size() * 2u);
-            for (size_t i = 0; i < posedRef.vertices.size(); ++i) vLookup.emplace(posedRef.vertices[i].first, i);
-            std::unordered_set<std::string> appliedV;
-            for (const auto& [vi, d] : pose.deltas) {
-                const std::string id = idForVert(vi);
-                if (id.empty() || !appliedV.insert(id).second) continue;
-                auto it = vLookup.find(id);
-                if (it != vLookup.end()) {
-                    posedRef.vertices[it->second].second = posedRef.vertices[it->second].second +
-                        Vec3d{static_cast<f64>(d.x), static_cast<f64>(d.y), static_cast<f64>(d.z)};
+            const size_t count = pose.deltas.size() + pose.handleDeltas.size();
+            ch.directDeltas = isDirectLinearPose(pose);
+            ch.relativeHandles = ch.directDeltas && isSplineDomain;
+            std::unordered_set<std::string> seen;
+            morph_math::PointMap pending;
+            if (ch.directDeltas) ch.deltas.reserve(count);
+            else pending.reserve(count);
+            auto add = [&](const std::string& id, Vec3f d) {
+                if (id.empty()) return;
+                const Vec3d delta{d.x, d.y, d.z};
+                if (ch.directDeltas) {
+                    if (seen.insert(id).second) ch.deltas.emplace_back(id, delta);
+                } else if (!pending.contains(id)) {
+                    // Several shading aliases can refer to one logical vertex.
+                    pending.set(id, delta);
                 }
-            }
-            for (const auto& [hk, hd] : pose.handleDeltas) {
-                const Vec3d hdv{static_cast<f64>(hd.x), static_cast<f64>(hd.y), static_cast<f64>(hd.z)};
-                if (hk.rfind("ha:", 0) == 0 || hk.rfind("hb:", 0) == 0) {
-                    const bool isHa = (hk[1] == 'a');
-                    const std::string sid = hk.substr(3);
-                    for (auto& seg : posedRef.segments) {
-                        if (seg.id == sid) {
-                            if (isHa) seg.ha = seg.ha + hdv;
-                            else      seg.hb = seg.hb + hdv;
-                            break;
-                        }
-                    }
-                } else if (hk.rfind("fi:", 0) == 0 || hk.rfind("fo:", 0) == 0) {
-                    const bool isIn = (hk[1] == 'i');
-                    const std::string vid = hk.substr(3);
-                    for (auto& fh : posedRef.freeHandles) {
-                        if (fh.vertexId == vid) {
-                            if (isIn && fh.hasIn)   fh.in  = fh.in  + hdv;
-                            if (!isIn && fh.hasOut) fh.out = fh.out + hdv;
-                            break;
-                        }
-                    }
-                }
-            }
-            const morph_math::PointMap targetPts = morph_math::extractPoints(posedRef);
-            morph_math::MorphKey k0{};
-            k0.q = 0.0;
-            morph_math::MorphKey k1{};
-            if (morph_math::capturePoseKey(model.reference, targetPts, 1.0, k1)) {
-                ch.keys = {std::move(k0), std::move(k1)};
-            }
+            };
+            for (const auto& [vi, d] : pose.deltas) add(idForVert(vi), d);
+            for (const auto& [hk, d] : pose.handleDeltas) add(morph_math::mathKeyFromRaw(hk), d);
+            if (!ch.directDeltas) morph_math::captureDeltaKeys(model.reference, pending, ch.keys);
         }
         model.morphs.push_back(std::move(ch));
     }
@@ -915,41 +872,56 @@ bool MorphTag::evaluatePolygon(CanonicalMesh& mesh, std::vector<u32>* splitSourc
     return true;
 }
 
+bool MorphTag::appendPolygonRows(const CanonicalMesh& mesh, std::span<const u32> splitSources) {
+    if (splitSources.empty()) return true;
+    const size_t beforeCount = restPositions.size();
+    if (isSplineDomain || mesh.positions.size() > kInvalidU32 || mesh.positions.size() < beforeCount ||
+        mesh.positions.size() - beforeCount != splitSources.size() ||
+        std::any_of(splitSources.begin(), splitSources.end(), [&](u32 v) { return v >= beforeCount; }))
+        return false;
+    // Only new shading rows need a rest value and sparse pose deltas.
+    // Link them in corner order, using the same lists for logical IDs.
+    std::vector<u32> first(beforeCount, kInvalidU32), next(splitSources.size());
+    for (size_t i = splitSources.size(); i-- > 0;) {
+        const u32 source = splitSources[i];
+        next[i] = first[source];
+        first[source] = static_cast<u32>(i);
+    }
+    restPositions.reserve(mesh.positions.size());
+    for (u32 source : splitSources) restPositions.push_back(restPositions[source]);
+    for (auto& pose : poses) {
+        const size_t authoredDeltas = pose.deltas.size();
+        for (size_t d = 0; d < authoredDeltas; ++d) {
+            const auto [vertex, delta] = pose.deltas[d];
+            if (vertex >= beforeCount) continue;
+            for (u32 a = first[vertex]; a != kInvalidU32; a = next[a])
+                pose.deltas.emplace_back(static_cast<u32>(beforeCount + a), delta);
+        }
+    }
+    if (polygonLogicalAliases.empty()) {
+        // Until the first split each row identified one logical vertex.
+        polygonLogicalAliases.resize(beforeCount);
+        for (size_t v = 0; v < beforeCount; ++v)
+            polygonLogicalAliases[v].push_back(static_cast<u32>(v));
+    }
+    for (auto& aliases : polygonLogicalAliases) {
+        const size_t existing = aliases.size();
+        for (size_t j = 0; j < existing; ++j) {
+            const u32 vertex = aliases[j];
+            if (vertex >= beforeCount) continue;
+            for (u32 a = first[vertex]; a != kInvalidU32; a = next[a])
+                aliases.push_back(static_cast<u32>(beforeCount + a));
+        }
+    }
+    restIndices = mesh.indices;
+    return true;
+}
+
 bool MorphTag::applyPolygon(CanonicalMesh& mesh, std::vector<u32>* appended) {
     const size_t beforeCount = mesh.positions.size();
     std::vector<u32> splitSources;
     if (beforeCount != restPositions.size() || !evaluatePolygon(mesh, &splitSources)) return false;
-    if (!splitSources.empty()) {
-        // Only new shading rows need a rest value and sparse pose deltas.
-        // Link them in corner order, using the same lists for logical IDs.
-        std::vector<u32> first(beforeCount, kInvalidU32), next(splitSources.size());
-        for (size_t i = splitSources.size(); i-- > 0;) {
-            const u32 source = splitSources[i];
-            next[i] = first[source];
-            first[source] = static_cast<u32>(i);
-        }
-        restPositions.reserve(mesh.positions.size());
-        for (u32 source : splitSources) restPositions.push_back(restPositions[source]);
-        for (auto& pose : poses) {
-            const size_t authoredDeltas = pose.deltas.size();
-            for (size_t d = 0; d < authoredDeltas; ++d) {
-                const auto [vertex, delta] = pose.deltas[d];
-                if (vertex >= beforeCount) continue;
-                for (u32 a = first[vertex]; a != kInvalidU32; a = next[a])
-                    pose.deltas.emplace_back(static_cast<u32>(beforeCount + a), delta);
-            }
-        }
-        for (auto& aliases : polygonLogicalAliases) {
-            const size_t existing = aliases.size();
-            for (size_t j = 0; j < existing; ++j) {
-                const u32 vertex = aliases[j];
-                if (vertex >= beforeCount) continue;
-                for (u32 a = first[vertex]; a != kInvalidU32; a = next[a])
-                    aliases.push_back(static_cast<u32>(beforeCount + a));
-            }
-        }
-        restIndices = mesh.indices;
-    }
+    if (!appendPolygonRows(mesh, splitSources)) return false;
     if (appended) *appended = std::move(splitSources);
     return true;
 }

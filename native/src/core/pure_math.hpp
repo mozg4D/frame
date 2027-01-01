@@ -3,6 +3,8 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <span>
@@ -18,6 +20,15 @@ namespace frame {
 // formula grammar. Fields use display normalization and built-in constants.
 using FormulaVariables = std::unordered_map<std::string, f64>;
 bool parseFiniteExpression(std::string_view input, f64& outValue, const FormulaVariables* variables = nullptr);
+
+// Also used when dropping an identity matrix from an animated HASH record.
+inline bool valuesEqual(std::span<const f64> a, std::span<const f64> b, f64 tolerance) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (!(std::abs(a[i] - b[i]) <= tolerance * std::max({1., std::abs(a[i]), std::abs(b[i])}))) return false;
+    }
+    return true;
+}
 
 // Scale-relative computed-zero display tolerance (16 * DBL_EPSILON * max finite |value|).
 f64 numericRoundoffTolerance(std::span<const f64> values);

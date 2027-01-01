@@ -235,7 +235,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_profile_paths_v1
     _frame_wasm_selection_roots_v1
     _frame_wasm_browser_rows_v1
-    _frame_wasm_stock_layout_v1
     _frame_wasm_property_plan_v1
     _frame_wasm_property_replay_v1
     _frame_wasm_transform_plan_v1
@@ -311,8 +310,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_fast_patch_plan_free
     _frame_wasm_fast_patch_hard_edges_v2
     _frame_wasm_fast_patch_subdiv_key
-    _frame_wasm_uv_unwrap_mesh
-    _frame_wasm_uv_unwrap_cells
+    _frame_wasm_uv_unwrap
     _frame_wasm_uv_transform
     _frame_wasm_uv_cell_stats
     _frame_wasm_color
@@ -327,7 +325,8 @@ set(CORE_IO_EXPORTS
     _frame_wasm_material_shortcut_v1
     _frame_wasm_material_insert_v1
     _frame_wasm_appearance_report_v1
-    _frame_wasm_uv_plan_v1
+    _frame_wasm_uv_patch
+    _frame_wasm_uv_template_options
     _frame_wasm_normal_map_settings_v1
     _frame_wasm_overlay_faces
     _frame_wasm_material_masks
@@ -341,8 +340,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_spline_tangent_ends
     _frame_wasm_spline_points_v1
     _frame_wasm_spline_pick_v1
-    _frame_wasm_spline_split
-    _frame_wasm_spline_split_edit
+    _frame_wasm_spline_insert_v1
     _frame_wasm_spline_boundaries
     _frame_wasm_spline_primitive
     _frame_wasm_spline_font_control_bytes
@@ -382,7 +380,8 @@ set(CORE_IO_EXPORTS
     _frame_wasm_patch_remap_v1
     _frame_wasm_mesh_edit_plan_v1
     _frame_wasm_clearance_plan_v1
-    _frame_wasm_stock_audit_batch_v1
+    _frame_wasm_stock_plan_v1
+    _frame_wasm_stock_audit_v1
     _frame_wasm_quad_patch_cage_v1
     _frame_wasm_surface_recognize
     _frame_wasm_spline_surface_kinds
@@ -420,10 +419,9 @@ set(CORE_IO_EXPORTS
     _frame_wasm_navigation_plane_v1
     _frame_wasm_anim_segment_control
     _frame_wasm_anim_curve_handles
-    _frame_wasm_anim_sample_batch
+    _frame_wasm_anim_frame_v1
     _frame_wasm_anim_plan_key_v1
     _frame_wasm_anim_timeline_v1
-    _frame_wasm_anim_apply_psr_v1
     _frame_wasm_anim_timed_graph_v1
     _frame_wasm_curves_dependency
     _frame_wasm_curves_fit

@@ -70,16 +70,16 @@ bool isExactFrame(f64 frame) noexcept {
 }
 
 Status applyPsrToLocalMm(const Mat4d& localMm,
-                         u16 psrMask,
-                         Vec3d posMm,
-                         Vec3d rotDeg,
-                         Vec3d scl,
+                         const PsrSample& sample,
                          Mat4d& outMm,
                          std::string* outError) noexcept {
     if (!localMm.finite()) {
         if (outError) *outError = "Non-finite local transform";
         return Status::InvalidArgument;
     }
+    const auto& values = sample.value;
+    const u16 psrMask = sample.mask;
+    const Vec3d posMm{values[0], values[1], values[2]}, rotDeg{values[3], values[4], values[5]}, scl{values[6], values[7], values[8]};
     const bool anyPos = (psrMask & 0x0007u) != 0u;
     const bool anyRot = (psrMask & 0x0038u) != 0u;
     const bool anyScl = (psrMask & 0x01C0u) != 0u;
@@ -673,13 +673,15 @@ Status planKeyEdit(const KeyEditRequest& req,
     }
 
     if (req.isPsr && req.checkPsrWorld) {
-        u16 psrMask = 0u;
-        Vec3d p{}, r{}, s{1.0, 1.0, 1.0};
-        if (req.psrGroup == 0u) { psrMask = static_cast<u16>(req.axisMask & 7u); p = {req.values[0], req.values[1], req.values[2]}; }
-        else if (req.psrGroup == 1u) { psrMask = static_cast<u16>((req.axisMask & 7u) << 3); r = {req.values[0], req.values[1], req.values[2]}; }
-        else if (req.psrGroup == 2u) { psrMask = static_cast<u16>((req.axisMask & 7u) << 6); s = {req.values[0], req.values[1], req.values[2]}; }
+        PsrSample sample;
+        for (u32 a = 0; a < 3; ++a) {
+            if ((req.axisMask & (1u << a)) && !sample.set(req.psrGroup * 3u + a, req.values[a])) {
+                if (outError) *outError = "Invalid transform group";
+                return Status::InvalidArgument;
+            }
+        }
         Mat4d composedLocal{};
-        const Status ps = applyPsrToLocalMm(req.localMm, psrMask, p, r, s, composedLocal, outError);
+        const Status ps = applyPsrToLocalMm(req.localMm, sample, composedLocal, outError);
         if (ps != Status::Ok) return ps;
         const Mat4d world = Mat4d::mulAffine(req.parentWorldMm, composedLocal);
         if (!world.finite()) {
@@ -1136,9 +1138,10 @@ Status evaluateTimedGraph(const TimedGraphRequest& req,
     const u32 owner = req.requestedSlots.empty() ? TargetRow::none : req.requestedSlots.front();
     std::vector<Mat4d> worlds(nodeCount);
     Mat4d ownerLocal;
-    const auto sampleAxis = [](const TimedGraphAxisTrack& tr, f64 f) {
+    anim::SegmentTime time;
+    const auto sampleAxis = [&time](const TimedGraphAxisTrack& tr, f64 f) {
         constexpr f64 inf = std::numeric_limits<f64>::infinity();
-        return anim::evalTrackAxis(tr.keys.data(), static_cast<u32>(tr.keys.size()), tr.kind, -inf, inf, 0.0, f);
+        return anim::evalTrackAxis(tr.keys.data(), static_cast<u32>(tr.keys.size()), tr.kind, -inf, inf, 0.0, f, &time);
     };
     auto evalSubsetAtFrame = [&](f64 frame, u32 head) -> Status {
         // Each dependency is written before its first read. Keep one workspace
@@ -1147,8 +1150,7 @@ Status evaluateTimedGraph(const TimedGraphRequest& req,
             if (rows[i].object == TargetRow::none) continue;
             const auto& nd = req.nodes[i];
             Mat4d local = nd.localMm;
-            u16 psrMask = 0u;
-            Vec3d pos{}, rot{}, scl{1.0, 1.0, 1.0};
+            PsrSample sample;
             for (u32 ax = 0; ax < 9u; ++ax) {
                 const auto* tr = byNode[i].ch[ax];
                 if (!tr) continue;
@@ -1157,19 +1159,10 @@ Status evaluateTimedGraph(const TimedGraphRequest& req,
                     if (outError) *outError = "Nonfinite sampled animation value";
                     return Status::Overflow;
                 }
-                psrMask |= static_cast<u16>(1u << ax);
-                if (ax == 0u) pos.x = v;
-                else if (ax == 1u) pos.y = v;
-                else if (ax == 2u) pos.z = v;
-                else if (ax == 3u) rot.x = v;
-                else if (ax == 4u) rot.y = v;
-                else if (ax == 5u) rot.z = v;
-                else if (ax == 6u) scl.x = std::max(v, 1e-9);
-                else if (ax == 7u) scl.y = std::max(v, 1e-9);
-                else scl.z = std::max(v, 1e-9);
+                sample.set(ax, v, PsrSample::ScalePolicy::PositivePlayback);
             }
-            if (psrMask) {
-                const Status st = applyPsrToLocalMm(local, psrMask, pos, rot, scl, local, outError);
+            if (sample.mask) {
+                const Status st = applyPsrToLocalMm(local, sample, local, outError);
                 if (st != Status::Ok) return st;
             }
             if (i == owner) ownerLocal = local;

@@ -370,7 +370,7 @@ def require_spline_links(pc, web, objects, functions, exports, refs, *, tangent_
     """Require both the desktop caller and the live WASM consumer of each spline operation."""
     linked = functions & set(exports) & refs
     operations = {
-        'splineSplit': ('spline_authoring::splitSpan', 'spline_authoring::splitSegment', ['split', 'split_edit']),
+        'splineSplit': ('spline_authoring::ControlInsert::split', 'spline_authoring::splitSegment', ['insert_v1']),
         'splineResolver': ('cage_resolver::resolveCage', 'cage_resolver::resolveCageCells',
                            ['resolve', 'translated_rings', 'ring_candidate']),
         'splineClassification': ('surface_builder::classifyQuad', 'surface_builder::classifySurfaceCell',
@@ -389,11 +389,8 @@ def require_spline_links(pc, web, objects, functions, exports, refs, *, tangent_
         decision, caller = 'frame::' + decision, 'frame::' + caller
         prefix = 'frame_wasm_cage_' if key == 'splineResolver' else 'frame_wasm_spline_'
         abi = [prefix + name for name in names]
-        # MSVC folds splitSpan into splitSegment in Release. Require both native
-        # call levels plus the separate WASM decision and its live ABI. The
-        # source contract also checks the actual call in each adapter.
         if key == 'splineSplit':
-            proof = {caller, 'frame::spline_edit::subdivideSegmentAt'} <= pc and decision in web
+            proof = {caller, 'frame::editor::SplineSelectionState::click'} <= pc and decision in pc & web
         elif key == 'splineResolver' and caller not in pc:
             proof = resolver_calls and 'frame::resolveSplineCells' in pc and decision in pc and decision in web
         elif key == 'tangentCarry':
@@ -413,7 +410,7 @@ def require_spline_links(pc, web, objects, functions, exports, refs, *, tangent_
         if key in ('tangentEdit', 'splineResolver'):
             result[key]['desktopCallerStandalone'] = caller in pc
         if key == 'splineSplit':
-            result[key]['desktopEntry'] = 'frame::spline_edit::subdivideSegmentAt'
+            result[key]['desktopEntry'] = 'frame::editor::SplineSelectionState::click'
         if key == 'splineBoundary':
             result[key]['typedCheck'] = 'frame::validSplineBoundaries'
     return result
@@ -524,12 +521,11 @@ def require_mesh_record_links(pc, objects, functions, exports, refs):
 
 
 def require_stock_links(pc, web, objects, functions, exports, refs):
-    # The WASM linker folds both entry points into their wrappers. Require
-    # their hierarchy and geometric kernels in the shipping symbol table.
-    pc_ops = {'frame::editor::projectStock', 'frame::stock_audit::auditStockSheet'}
-    kernels = {'frame::editor::projectBrowser', 'frame::stock_audit::(anonymous namespace)::shapeToShapeDistance'}
-    abi = {'frame_wasm_stock_layout_v1', 'frame_wasm_stock_audit_batch_v1'}
-    if ({'ungroup.cpp', 'stock_audit.cpp', 'frame_ai_views.cpp'} - objects or
+    # Require the shared audit, placement consumers and geometry in deployed code.
+    pc_ops = {'frame::editor::projectStock', 'frame::stock_audit::auditStockSheet', 'frame::editor::StockLayout::audit'}
+    kernels = {'frame::editor::projectBrowser', 'frame::stock_audit::(anonymous namespace)::shapeToShapeDistance', 'frame::editor::StockLayout::audit'}
+    abi = {'frame_wasm_stock_plan_v1', 'frame_wasm_stock_audit_v1'}
+    if ({'ungroup.cpp', 'stock_audit.cpp', 'stock_layout.cpp', 'frame_ai_views.cpp'} - objects or
             pc_ops - pc or kernels - web or abi - (functions & set(exports) & refs)):
         raise ValueError('Missing stock layout, geometry or consumer')
     return dict(desktop=sorted(pc_ops), wasmKernels=sorted(kernels), wasmExports=sorted(abi),
@@ -559,13 +555,11 @@ def require_clearance_links(pc, web, objects, functions, exports, refs):
 def require_segment_links(pc, web, objects, functions, exports, refs):
     consumer = 'frame::AnimationTrack::evaluate'
     sampler = 'frame::anim::evalTrackAxis'
-    helpers = {'frame::anim::solveBezierTime', 'frame::anim::evalCubicScalar'}
+    helpers = {'frame::anim::(anonymous namespace)::solveUnitTime', 'frame::anim::evalCubicScalar'}
     kernel = 'frame::anim::evalCubicSegment'
-    abi = 'frame_wasm_anim_sample_batch'
-    # WASM LTO folds the segment function into the packed sampler. Verify
-    # both numerical kernels and the native segment symbol separately.
+    abi = 'frame_wasm_anim_frame_v1'
     if ({'animation.cpp', 'animation_eval.cpp'} - objects or helpers - (pc & web) or
-            {consumer, kernel} - pc or sampler not in web or abi not in functions & set(exports) & refs):
+            {consumer, kernel} - pc or {sampler, kernel} - web or abi not in functions & set(exports) & refs):
         raise ValueError('Missing animation sampler, numerical kernel or ABI')
     return dict(implementation=kernel, desktop=consumer, wasm=sampler,
                 numericalKernels=sorted(helpers), wasmExport=abi,
@@ -1048,13 +1042,13 @@ def require_material_edit_links(pc, web, objects, functions, exports, refs):
 
 
 def require_uv_edit_links(pc, web, objects, functions, exports, refs):
-    """Verify portable C++23 UV planning, subset validation and CSS template color parser linkage."""
+    """Verify the active UV edit, projection and template routes."""
     # MSVC LTCG folds single-caller validateTemplateOptions into registerAnimationAndUv while retaining parseCssColorRgba8.
     desktop_syms = ('frame::editor::uv::parseUnwrapRequest',
                     'frame::editor::uv::validateTransformRequest',
                     'frame::editor::uv::parseCssColorRgba8')
-    abis = ('frame_wasm_uv_plan_v1',)
-    needed_objs = {'uv_edit.cpp', 'frame_ai_animation.cpp'}
+    abis = ('frame_wasm_uv_patch', 'frame_wasm_uv_template_options', 'frame_wasm_uv_unwrap', 'frame_wasm_uv_transform', 'frame_wasm_uv_template')
+    needed_objs = {'uv_edit.cpp', 'uv_tools.cpp', 'frame_ai_animation.cpp'}
     linked = functions & set(exports) & refs
     if (needed_objs - objects
             or not set(desktop_syms) <= pc
@@ -1062,6 +1056,9 @@ def require_uv_edit_links(pc, web, objects, functions, exports, refs):
         raise ValueError('Missing portable UV planning / CSS color link evidence')
     return dict(desktop=desktop_syms[0], implementation=desktop_syms[0],
                 desktopOperations=list(desktop_syms), wasmExports=list(abis),
+                desktopPatchStandalone='frame::editor::uv::patchLoopChange' in pc,
+                desktopProjectionStandalone='frame::uv_tools::projectUvFaces' in pc,
+                desktopTransformStandalone='frame::editor::uv::TransformPlan::applyFaces' in pc,
                 wasmTemplateStandalone='frame::editor::uv::validateTemplateOptions' in web,
                 wasmCssColorStandalone='frame::editor::uv::parseCssColorRgba8' in web,
                 desktopTemplateStandalone='frame::editor::uv::validateTemplateOptions' in pc)
@@ -1143,7 +1140,7 @@ def require_anim_edit_links(pc, web, objects, functions, exports, refs):
                  'frame::editor::anim_edit::editSpatialTangent')
     abis = ('frame_wasm_anim_plan_key_v1',
             'frame_wasm_anim_timeline_v1',
-            'frame_wasm_anim_apply_psr_v1',
+            'frame_wasm_anim_frame_v1',
             'frame_wasm_anim_timed_graph_v1',
             'frame_wasm_curves_fit',
             'frame_wasm_curves_grid',
@@ -1676,6 +1673,8 @@ def link_report(registry, sources, desktop, wasm_dir):
         m = re.match(r' \w+:\w+\s+\?(\w+(?:@\w+)*@frame)@@', line)
         if m:
             pc.add('::'.join(reversed(m[1].split('@'))))
+        elif '?solveUnitTime@?A' in line and '@anim@frame@@' in line and line.endswith('animation_eval.cpp.obj'):
+            pc.add('frame::anim::(anonymous namespace)::solveUnitTime')
     web = set(re.findall(r'^\d+:(frame::[\w:]+)\(', wasm, re.M))
     if re.search(r'^\d+:bool frame::hash::encodeValues<(?:true|false),\s*(?:true|false)>\(', wasm, re.M):
         web.add('frame::hash::encodeValues')
@@ -1685,6 +1684,8 @@ def link_report(registry, sources, desktop, wasm_dir):
         web.add('frame::io::(anonymous namespace)::scanlines')
     if re.search(r'^\d+:frame::stock_audit::\(anonymous namespace\)::shapeToShapeDistance\(', wasm, re.M):
         web.add('frame::stock_audit::(anonymous namespace)::shapeToShapeDistance')
+    if re.search(r'^\d+:frame::anim::\(anonymous namespace\)::solveUnitTime\(double, double, double\)', wasm, re.M):
+        web.add('frame::anim::(anonymous namespace)::solveUnitTime')
     exports = sorted(n for n in registry['exports'] if n.startswith('frame_wasm_'))
     verify_wasm_symbols((wasm_dir / 'frame_core_io_wasm.wasm').read_bytes(), wasm, exports)
     # ICF can give two export names the same implementation address.

@@ -517,6 +517,26 @@ inline auto makeReadDouble() {
     };
 }
 
+// Nested command arguments accept a HASH identifier or a dense-order name.
+// Only measurement also accepts a live decimal handle in a string.
+inline EntityId resolveArgumentOwner(const SceneStore& scene, std::string_view token, bool handles = false) {
+    if (token.empty()) return EntityId::invalid();
+    if (const auto guid = Guid128::fromHex(token); guid && guid->isValid()) {
+        const auto id = scene.findByGuid(*guid);
+        if (scene.isAlive(id)) return id;
+    }
+    if (handles) {
+        u32 raw = 0;
+        const auto end = token.data() + token.size();
+        const auto [ptr, ec] = std::from_chars(token.data(), end, raw);
+        if (ec == std::errc{} && ptr == end && scene.isAlive(EntityId{raw})) return EntityId{raw};
+    }
+    const auto& names = scene.names();
+    for (u32 i = 0; i < scene.count(); ++i)
+        if (names[i] == token) return scene.entityIds()[i];
+    return EntityId::invalid();
+}
+
 inline auto makeResolveEntity(SceneStore& scene) {
     return [&scene](const CommandArgs& args, const std::string& key = "id") -> EntityId {
         if (const auto* e = CommandBus::getArg<EntityId>(args, key)) return *e;
@@ -662,11 +682,15 @@ inline bool isMeshSlotShared(const SceneStore& scene, EntityId id, u32 mi) {
     return scene.isMeshSlotShared(id, mi, false);
 }
 
-inline u32 assignDesktopMeshSlot(SceneStore& scene, std::vector<CanonicalMesh>& mv, EntityId id, CanonicalMesh cm) {
+// Return the displaced mesh for same-slot Undo. Copy-on-write leaves the
+// original slot intact, and history leases it by index.
+inline u32 assignDesktopMeshSlot(SceneStore& scene, std::vector<CanonicalMesh>& mv, EntityId id, CanonicalMesh cm,
+                                 CanonicalMesh* displaced = nullptr) {
     const u32 slot = scene.toDense(id);
     u32 mi = scene.meshIndices()[slot];
     const bool shared = (mi < mv.size()) && scene.isMeshSlotShared(id, mi, false);
     if (mi < mv.size() && !shared) {
+        if (displaced) *displaced = std::move(mv[mi]);
         mv[mi] = std::move(cm);
         scene.setMeshIndex(id, mi, mv[mi].sphere);
         return mi;

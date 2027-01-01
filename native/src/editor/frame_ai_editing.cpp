@@ -43,14 +43,6 @@ bool canonicalMeshMetricsFinite(const CanonicalMesh& cm) {
     return true;
 }
 
-// Both edits retain the same owner and component representation across
-// replay. The restored object may have a different transient EntityId.
-bool splineMorphLocked(SceneStore& scene, EntityId id) {
-    const EntityId owner = scene.resolveMorphOwner(id);
-    const auto* tag = owner.isValid() ? scene.morphTag(owner) : nullptr;
-    return tag && tag->enabled && tag->mode != MorphMode::Modelling;
-}
-
 spline_ops::ElemMode splineElementMode(std::string_view mode) {
     if (mode == "vertex") return spline_ops::ElemMode::Vertex;
     if (mode == "edge") return spline_ops::ElemMode::Edge;
@@ -1597,17 +1589,6 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 return true;
             };
 
-            auto resolveIdToken = [&](const std::string& tok) -> EntityId {
-                if (auto g = Guid128::fromHex(tok)) {
-                    const EntityId eid = scene.findByGuid(*g);
-                    if (eid.isValid() && scene.isAlive(eid)) return eid;
-                }
-                for (u32 i = 0; i < scene.count(); ++i) {
-                    if (scene.names()[i] == tok) return scene.entityIds()[i];
-                }
-                return EntityId::invalid();
-            };
-
             JobSystem jobs(1);
             if (worldSpace) scene.evaluateHierarchy(jobs);
 
@@ -1653,7 +1634,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 if (!idJ || idJ->kind != FrameValue::Kind::String || idJ->strVal.empty()) {
                     return {false, "Each item requires a valid string id"};
                 }
-                const EntityId eid = resolveIdToken(idJ->strVal);
+                const EntityId eid = resolveArgumentOwner(scene, idJ->strVal);
                 if (!eid.isValid() || !scene.isAlive(eid)) {
                     return {false, "Unknown entity id: " + idJ->strVal};
                 }
@@ -1759,7 +1740,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 return {false, "Bevel requires an editable spline cage", {}, "UNSUPPORTED"};
             }
 
-            const bool morphLocked = splineMorphLocked(scene, id);
+            const bool morphLocked = morphTopologyLocked(scene, id);
 
             SplineNodeData next = *sd;
             spline_edit::ensureCanonicalCageIds(next.cage);
@@ -2891,7 +2872,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const auto [id, sd] = resolveEditableSpline(reqId);
             if (!sd) return {false, "Entity has no spline cage"};
             const bool en = *CommandBus::getArg<bool>(args, "enabled");
-            const bool morphLocked = splineMorphLocked(scene, id);
+            const bool morphLocked = morphTopologyLocked(scene, id);
             std::vector<u32> segs;
             if (!splineRows(args, "segments", sd->cage.segments, 'e', segs) || segs.empty())
                 return {false, "Choose valid spline segments", {}, "INVALID_ARGUMENT"};
@@ -2912,7 +2893,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const EntityId reqId = *CommandBus::getArg<EntityId>(args, "id");
             const auto [id, sd] = resolveEditableSpline(reqId);
             if (!sd) return {false, "Entity has no spline cage"};
-            const bool morphLocked = splineMorphLocked(scene, id);
+            const bool morphLocked = morphTopologyLocked(scene, id);
             std::vector<u32> reqVerts, reqSegs;
             if (!splineRows(args, "vertices", sd->cage.vertices, 'v', reqVerts) ||
                 !splineRows(args, "segments", sd->cage.segments, 'e', reqSegs)) {
@@ -3022,7 +3003,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 }
             }
 
-            const bool morphLocked = splineMorphLocked(scene, id);
+            const bool morphLocked = morphTopologyLocked(scene, id);
             const u32 slot = scene.toDense(id);
             const auto parent = scene.parentOf(id);
             const bool isPatch = sd->isSurfacePatch || scene.kinds()[slot] == EntityKind::SplinePatch ||
@@ -3082,7 +3063,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const EntityId reqId = *CommandBus::getArg<EntityId>(args, "id");
             const auto [id, sd] = resolveEditableSpline(reqId);
             if (!sd) return {false, "Choose an editable spline", {}, "UNSUPPORTED"};
-            const bool morphLocked = splineMorphLocked(scene, id);
+            const bool morphLocked = morphTopologyLocked(scene, id);
             const f64 distMm = readDouble(args, "distance", std::numeric_limits<f64>::quiet_NaN());
             const bool inner = CommandBus::getArg<bool>(args, "inner") ? *CommandBus::getArg<bool>(args, "inner") : false;
 

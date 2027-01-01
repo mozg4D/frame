@@ -44,6 +44,14 @@ struct SweepGenOptions {
     bool parallelMovement = false; // false = 'tangent', true = 'parallel'
 };
 
+// A uniform change to either control net changes only its edge sampling.
+struct SweepSampling {
+    f64 angle, u, v;
+    bool uniform;
+};
+
+SweepSampling sweepSampling(const SplineCageData& left, const SplineCageData& right);
+
 struct GeneratorParams {
     GeneratorKind     kind = GeneratorKind::Extrude;
     ExtrudeGenOptions extrude{};
@@ -107,7 +115,7 @@ struct GeneratedCellPlan {
     u32         generatedCells = 0;
     u32         constructionSources = 0;
     u32         independentSources = 1;
-    bool        hasSweepRows = false;
+    u32         sweepUEdges = 0; // End of the first axis run for uniform sampling
     u32         sweepRows = 0;
     bool        hasForcedSelection = false;
     bool        forcedSelection = true;

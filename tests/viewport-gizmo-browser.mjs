@@ -1452,6 +1452,11 @@ export async function interactionFeedbackChecks(page){
   let original=(await call('spline.inspect',{id:n.hash})).data,keys=Object.keys(original.segments),edge=original.segments[keys[0]],point=await page.evaluate(([d,id])=>FrameSpline.K().cubicPoint(FrameSpline.K().segmentPoints(d,id),.31),[original,keys[0]]),xy=await project(n.hash,point);
   await call('scene.select',{ids:[n.hash],mode:'vertex',components:[]});await page.mouse.move(xy[0]+3,xy[1]+2);await page.keyboard.down('Control');await page.waitForFunction(()=>!document.querySelector('#frame-spline-insert').hidden,{},{timeout:1500});
   const marker=await page.locator('#frame-spline-insert').boundingBox();check('Ctrl hover marks the actual insertion point',!!marker&&Math.hypot(marker.x+marker.width/2-xy[0],marker.y+marker.height/2-xy[1])<7,{marker,xy});await page.screenshot({path:fileURLToPath(new URL('./results/interaction-insert.png',import.meta.url))});
+  await page.mouse.down();
+  const spanCount=()=>page.evaluate(hash=>Object.keys(frameNodeByHash(hash).splineData.segments).length,n.hash);
+  check('Ctrl press keeps the original span until release',await spanCount()===keys.length);
+  await page.keyboard.press('Escape');await page.mouse.up();
+  check('Escape cancels pending Ctrl insertion',await spanCount()===keys.length);
   await timed('spline.ctrlInsert',()=>page.mouse.click(xy[0]+3,xy[1]+2));await page.keyboard.up('Control');let data=(await call('spline.inspect',{id:n.hash})).data,newVertex=Object.keys(data.vertices).find(v=>!original.vertices[v]);
   check('Ctrl click in Vertex mode splits exactly one spline segment',Object.keys(data.segments).length===keys.length+1&&!!newVertex,{segments:Object.keys(data.segments),newVertex});
   const newAt=await project(n.hash,data.vertices[newVertex]);check('Inserted vertex matches the hover marker',Math.hypot(newAt[0]-marker.x-marker.width/2,newAt[1]-marker.y-marker.height/2)<.03,{newAt,marker});

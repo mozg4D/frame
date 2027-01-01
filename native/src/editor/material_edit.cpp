@@ -99,6 +99,13 @@ NumericOptions numericOptions(std::string_view key) noexcept {
     return opt;
 }
 
+Status setCreateParameter(std::string_view key, f64 value, MaterialRecord& out, std::string& outError) {
+    if (out.setNumber(key, value)) return Status::Ok;
+    outError = "Invalid material parameter: ";
+    outError.append(key);
+    return Status::InvalidArgument;
+}
+
 Status validateCreate(const hash::FrameValue* paramsObj,
                       std::optional<std::string_view> rawName,
                       bool shelfDefault,
@@ -113,8 +120,8 @@ Status validateCreate(const hash::FrameValue* paramsObj,
             return Status::InvalidArgument;
         }
         out.name.assign(*rawName);
-    } else {
-        out.name = shelfDefault ? ShelfInsert{0, existingCount}.name(0) : "Material";
+    } else if (shelfDefault) {
+        out.name = ShelfInsert{0, existingCount}.name(0);
     }
     if (paramsObj != nullptr && paramsObj->kind != hash::FrameValue::Kind::Null) {
         if (paramsObj->kind != hash::FrameValue::Kind::Object) {
@@ -122,10 +129,8 @@ Status validateCreate(const hash::FrameValue* paramsObj,
             return Status::InvalidArgument;
         }
         for (const auto& [key, val] : paramsObj->objectVal) {
-            if (!val.isNumber() || !out.setNumber(key, val.asNumber(std::numeric_limits<f64>::quiet_NaN()))) {
-                outError = "Invalid material parameter: " + key;
-                return Status::InvalidArgument;
-            }
+            const auto status = setCreateParameter(key, val.asNumber(std::numeric_limits<f64>::quiet_NaN()), out, outError);
+            if (status != Status::Ok) return status;
         }
     }
     return Status::Ok;

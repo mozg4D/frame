@@ -8,6 +8,7 @@ import {fileURLToPath} from "node:url";
 import {join} from "node:path";
 import {randomBytes, createHash, webcrypto} from "node:crypto";
 import {authorRuntime,frameWasm} from "./scene-data-runtime.mjs";
+import {freshBrowserCore} from "./wasm-browser-core.mjs";
 import vm from "node:vm";
 import {performance as _imp1_performance} from "node:perf_hooks";
 import {readFileSync} from "node:fs";
@@ -719,6 +720,116 @@ console.log('SHA-256 vectors, chunk boundaries, unchanged export receipts, >16 M
   })();
 }
 
+function shapeHistoryDriver(html,FrameHash,frameWasm,owners,instrument={}) {
+ const code=extractBetween(html,'function frameShapeTypeId(type) {','function framePublishShapes(owners) {')+
+  extractBetween(html,'function checkpoint(before) {','function restore(value, heldAnimation = null) {');
+ return Function('FrameHash','globalThis','nodes','structuredClone',`
+   const byHash=new Map(nodes.map(n=>[n.nativeHash,n])),frameNodeByHash=id=>byHash.get(id);
+   const frameChangedMaterials=new Set(),FrameAuthorData={changed(){}};
+   const frameHostLeases=new Map(),frameHistoryPins=new Set(),frameHierarchySnapshots=new WeakSet();
+   const frameHistoryBudget={uiSlot:192},frameRetainedUiBytes=()=>0,FramePluginRecords={bytes:()=>0};
+   const window={},frameTrimHistory=()=>{},renderAttributes=()=>{},framePublishShapes=()=>{};
+   const frameBatchContext=null,frameBatchDepth=0;
+   let frameUITransaction=0;
+   const frameSessionHistory=(op,options)=>globalThis.frameWasm.editorSessionHistory(globalThis.frameWasm.editorSession(),op,options);
+   ${code}
+   const live=(kind,hash)=>{const n=frameNodeByHash(hash);return n&&{exists:true,type:frameShapeTypeId(n.type),name:n.name};};
+   const write=(bytes,undo)=>framePublishHistoryBatch(globalThis.frameWasm.replayHistoryBatch(bytes,live,undo));
+   return {commit:action=>commit(action,false,{shapes:nodes}),capture:()=>frameCaptureShapeDelta(nodes),
+     pack:framePackShapeDelta,restore:saved=>frameRestoreShapeCapture(saved,nodes),write,
+     last:()=>Array.from(frameHostLeases.values()).at(-1),record:frameSessionHistory};
+ `)(FrameHash,{frameWasm},owners,instrument.clone||structuredClone);
+}
+function shapeHistorySpline(count,t,id) {
+ const vertices={},segments={},sequence={id:'q1',closed:false,first:'v0',segments:[]};
+ for(let i=0;i<=count;i++) {
+  const a='v'+i,b='v'+(i+1),s='s'+i,theta=(i+t+id)*.163;
+  vertices[a]=[i*2+1.22,Math.sin(theta)*.3,Math.cos(theta)*.17];
+  if(i<count){
+   segments[s]={a,b,ha:[i*2+1.917,Math.sin(theta+.02)*.34,Math.cos(theta+.02)*.14],
+     hb:[i*2+2.7,Math.sin(theta+.12)*.31,Math.cos(theta+.12)*.16],sequence:'q1',soft:!!(i%2)};
+   sequence.segments.push(s);
+  }
+ }
+ return {version:2,next:count*2+2,vertices,segments,sequences:[sequence],freeHandles:{},approximation:{angle:10}};
+}
+function shapeHistoryOwners(n,segments=64,t=0) {
+ return Array.from({length:n},(_,i)=>({id:i+1,nativeHash:(1000000+i).toString(16).padStart(32,'0'),name:'Path '+(i+1),type:'spline',
+  params:{'angle approximation':10},splineData:shapeHistorySpline(segments,t,i)}));
+}
+export async function hashShapeHistoryChecks() {
+  const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
+  const core=await freshBrowserCore();
+  let cloned=0,opened=0;
+  const rows=shapeHistoryOwners(15,64);
+  const shared=[1,-0,.125],view=new Float64Array([123,4.125,-0,99]).subarray(1,3);
+  rows[0].params.old='remove';rows[0].params.saved=undefined;
+  rows[0].splineData.extra={first:shared,second:shared,view};
+  rows[1].splineData.extra={'中🌿':'\ud800','\udfff':'kept'};
+  const h=shapeHistoryDriver(html,{...H,openSnapshot(...args){opened++;return H.openSnapshot(...args);}},
+    core,rows,{clone(v){cloned++;return structuredClone(v);}});
+  const saved=h.capture();
+  rows[0].splineData.extra.first[0]=9;
+  h.restore(saved);
+  const restored=rows[0].splineData.extra;
+  assert.equal(restored.first,restored.second);
+  assert.equal(restored.first[0],1);assert.ok(Object.is(restored.first[1],-0));
+  assert.notEqual(restored.first,shared);
+  cloned=0;
+  const before=FrameValue.encode(rows);
+  function edit(t) {
+    h.commit(()=>{
+      for(let i=0;i<rows.length;i++){
+        rows[i].splineData=shapeHistorySpline(64,t,i);
+        rows[i].params['angle approximation']=t+.125;
+      }
+      delete rows[0].params.old;
+      rows[0].params.typed=new Uint16Array([t,65535]);
+    });
+  }
+  const lease=()=>{
+    const x=h.last();
+    assert.equal(x.uiBytes,x.uiSnapshot.byteLength+192);
+    return {id:x.id,bytes:H.openSnapshot(x.uiSnapshot).historyBatch};
+  };
+  edit(1);const first=lease();
+  assert.equal(opened,0);assert.equal(cloned,0);
+  const middle=FrameValue.encode(rows);
+  assert.deepEqual(h.record(23,{gesture:41,first:first.id,pairs:[]}).combined,[]);
+  edit(2);const last=lease(),end=FrameValue.encode(rows);
+  const {combined}=h.record(23,{gesture:41,first:last.id,pairs:[[first,last]]});
+  assert.equal(combined.length,1);
+  h.write(combined[0],true);
+  assert.deepEqual(FrameValue.encode(rows),before);
+  assert.equal(Object.hasOwn(rows[0].params,'saved'),true);
+  assert.equal(Object.hasOwn(rows[0].params,'typed'),false);
+  assert.deepEqual(rows[0].splineData.extra.view,new Float64Array([4.125,-0]));
+  assert.notEqual(rows[0].splineData.extra.view.buffer,view.buffer);
+  h.write(first.bytes,false);
+  assert.deepEqual(FrameValue.encode(rows),middle);
+  h.write(last.bytes,false);
+  assert.deepEqual(FrameValue.encode(rows),end);
+  h.write(combined[0],true);h.write(combined[0],false);
+  assert.deepEqual(FrameValue.encode(rows),end);
+  const stable=h.last();
+  h.commit(()=>{});assert.equal(h.last(),stable);
+  h.commit(()=>{delete rows[0].splineData;rows[0].name='Renamed';});
+  const removed=lease();
+  h.write(removed.bytes,true);
+  assert.deepEqual(FrameValue.encode(rows),end);
+  h.write(removed.bytes,false);
+  assert.equal(Object.hasOwn(rows[0],'splineData'),false);
+  assert.equal(rows[0].name,'Renamed');
+  rows[0].name='Different';
+  assert.throws(()=>h.write(removed.bytes,true),{code:'HISTORY_CONFLICT'});
+  const capture=h.capture();
+  rows[1].type='cube';
+  assert.throws(()=>h.pack(capture),{code:'HISTORY_CONFLICT'});
+  return {pass:true,checks:['Preview rollback preserves aliases and signed zero',
+    'Scene Control folds two 15-owner spline updates with exact ordered and typed Undo/Redo',
+    'No-op, field and spline removal, name and owner conflicts']};
+}
+
 function hashValueWireChecks() {
   const pack = FrameValue.encode, read = FrameValue.decode;
   const checks = [];
@@ -730,6 +841,14 @@ function hashValueWireChecks() {
   exact([0,-1,2147483647,-2147483648],[14,4,0,1,254,255,255,255,15,255,255,255,255,15]);
   exact(Number.MAX_SAFE_INTEGER,[4,255,255,255,255,255,255,255,15]);
   exact({x:['x','\ud800']},[10,1,7,1,120,9,2,8,0,12,1,0,216]);
+  exact('x😀Ж',[7,7,120,240,159,152,128,208,150]);
+  exact('id🌿\ud800',[12,5,105,0,100,0,60,216,63,223,0,216]);
+  for(const text of ['α'.repeat(16384),'v'.repeat(1015)+'🌿'.repeat(8192)+'\u0000',
+      '\ufeff材料Сфера','\udfff'.repeat(1029),'a'.repeat(2048)+'\ud800']){
+    const sample={[text]:[text,'plain',text]};
+    assert.deepEqual(read(pack(sample)),sample);
+  }
+  checks.push('UTF-8 growth, repeated field names, pairs and isolated UTF-16 code units');
   assert.deepEqual(read(pack([1,,3])),[1,undefined,3]);
   assert.deepEqual(read(pack([-0,0.25,1])),[-0,0.25,1]);
   checks.push('Vector kinds, safe integers, interned strings, lone surrogates and absent array entries');
@@ -756,6 +875,7 @@ function hashValueWireChecks() {
 
 export const hashCpuStages = [
   {id: "hashValueWire", run: hashValueWireChecks},
+  {id: "hashShapeHistory", run: hashShapeHistoryChecks},
   {id: "hashNativeState", run: hashNativeStateChecks},
   {id: "hashBulkReader", run: hashBulkReaderChecks},
   {id: "hashBinaryContract", run: hashBinaryContractChecks},

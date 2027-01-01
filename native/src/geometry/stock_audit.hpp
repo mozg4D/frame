@@ -13,17 +13,16 @@ namespace frame::stock_audit {
 struct StockContourInput {
     std::string              id;
     std::string              name;
-    SplineCageData           cage;
+    const SplineCageData*    cage = nullptr;
     Mat4d                    worldMatrix = Mat4d::identity(); // World transform in mm
     f64                      coordScale  = 1.0;               // 1.0 for mm cages, 1000.0 for metre cages
-    u32                      consumerCount = 0;
     std::vector<std::string> consumerIds;
 };
 
 struct StockSheetInput {
     std::string                    id;
     std::string                    name;
-    SplineCageData                 sheetCage;
+    const SplineCageData*          sheetCage = nullptr;
     Mat4d                          worldMatrix        = Mat4d::identity();
     f64                            coordScale         = 1.0;
     std::vector<StockContourInput> contours;

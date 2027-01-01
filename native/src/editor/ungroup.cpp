@@ -1,3 +1,4 @@
+#include <utility>
 #include "editor/ungroup.hpp"
 #include "editor/selection.hpp"
 #include "editor/component_selection.hpp"
@@ -325,25 +326,39 @@ u32 projectStock(std::span<BrowserNode> nodes, std::span<StockRow> stock, std::s
         const u32 i = row.denseSlot, p = nodes[i].parent;
         if (p != end) stock[i].flags |= stock[p].flags & S::Disabled;
     }
-    // Resolve shared suffixes once, including disabled sources of live Instances.
+    // Preserve the direct chain for pivot cancellation. Resolve the geometry
+    // and the nearest physical blank independently in one bottom-up walk.
+    for (u32 i = 0; i < n; ++i) if (stock[i].flags & S::Profile) {
+        stock[i].profile = stock[i].blank = i;
+        if (nodes[i].parent != end && (stock[nodes[i].parent].flags & S::Profile))
+            stock[i].flags |= S::Placed;
+    }
     auto unresolved = [&](u32 i) { return i != end && (stock[i].flags & S::Instance) && !(stock[i].flags & S::Resolved); };
     for (u32 i = 0; i < n; ++i) if (unresolved(i)) {
-        u32 target = i;
-        while (unresolved(target)) {
-            if (stock[target].flags & S::Walking) return end;
-            stock[target].flags |= S::Walking;
-            target = stock[target].source;
+        u32 head = end;
+        for (u32 j = i; unresolved(j); j = stock[j].source) {
+            auto& row = stock[j];
+            if (row.flags & S::Walking) return end;
+            row.flags |= S::Walking;
+            row.nextUse = head;
+            head = j;
         }
-        if (target != end && (stock[target].flags & S::Instance)) target = stock[target].source;
-        for (u32 j = i; unresolved(j);) {
-            auto& s = stock[j];
-            s.flags = (s.flags & ~S::Walking) | S::Resolved;
-            j = s.source;
-            s.source = target;
+        while (head != end) {
+            const u32 j = head, p = nodes[j].parent;
+            auto& row = stock[j];
+            head = std::exchange(row.nextUse, end);
+            row.flags = (row.flags & ~S::Walking) | S::Resolved;
+            if (row.source == end) continue;
+            row.profile = stock[row.source].profile;
+            row.blank = stock[row.source].blank;
+            if (row.profile != end && p != end && (stock[p].flags & S::Profile)) {
+                row.flags |= S::Placed;
+                row.blank = j;
+            }
         }
     }
     auto link = [&](u32 profile, u32 use, u32 consumer) {
-        if (profile == end || !(stock[profile].flags & S::Profile)) return;
+        if (profile == end) return;
         auto& s = stock[use];
         s.consumer = consumer;
         s.nextUse = stock[profile].firstUse;
@@ -355,23 +370,24 @@ u32 projectStock(std::span<BrowserNode> nodes, std::span<StockRow> stock, std::s
         if (flags & S::Disabled) continue;
         if (flags & S::Instance) {
             const auto p = nodes[i].parent;
-            link(stock[i].source, i, p != end && (stock[p].flags & S::Generator) ? p : i);
+            if (!(flags & S::Placed))
+                link(stock[i].blank, i, p != end && (stock[p].flags & S::Generator) ? p : i);
         } else if (flags & S::Generator) {
             for (u32 c = nodes[i].first; c != end; c = nodes[c].next)
-                if (stock[c].flags & S::Profile) link(c, c, i);
+                if ((stock[c].flags & (S::Profile | S::Disabled)) == S::Profile) link(c, c, i);
         }
     }
     // Collapse repeated references under one generator without scanning older consumers.
     u32 count = 0;
-    for (u32 i = 0; i < n; ++i) if (stock[i].flags & S::Profile) {
+    for (u32 i = 0; i < n; ++i) if (stock[i].blank == i) {
         for (auto* p = &stock[i].firstUse; *p != end;) {
             auto& use = stock[*p];
             auto& last = stock[use.consumer].lastProfile;
             if (last == i) *p = use.nextUse;
             else { last = i; p = &use.nextUse; }
         }
-        if (discover) for (u32 c = nodes[i].first; c != end; c = nodes[c].next)
-            if (stock[c].flags & S::Profile) { sheets[count++].denseSlot = i; break; }
+        if (discover && (stock[i].flags & S::Profile)) for (u32 c = nodes[i].first; c != end; c = nodes[c].next)
+            if (stock[c].flags & S::Placed) { sheets[count++].denseSlot = i; break; }
     }
     if (!discover) for (u32 root : roots) {
         if (root >= n) return end;

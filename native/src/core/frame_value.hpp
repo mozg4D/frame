@@ -148,7 +148,8 @@ bool encodeFrameValueKey(std::span<const FrameValue* const> fields, std::vector<
 // or extract unique wire strings as "FVS1" without constructing a host tree.
 bool buildFrameValueFromStream(std::span<const u8> stream, ValueEncodeFlags flags,
                                FrameValue& out, std::string* outError = nullptr);
-bool flattenFrameValueToTape(const FrameValue& value, std::vector<u8>& outTape);
+bool flattenFrameValueToTape(const FrameValue& value, std::vector<u8>& outTape,
+                             std::span<const FrameValueRows> rows = {});
 
 // Fixed-schema command records can write the same FVT1 stream without a temporary tree.
 // Names and text are borrowed until finish(). The field estimate only reserves storage.

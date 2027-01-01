@@ -11,7 +11,8 @@
 #include "geometry/belt_routing.hpp"
 #include "editor/clearance_measurement.hpp"
 #include "geometry/patch_mask.hpp"
-#include "geometry/stock_audit.hpp"
+#include "editor/stock_layout.hpp"
+#include <deque>
 #include "geometry/mesh_incidence.hpp"
 
 #include <bit>
@@ -865,24 +866,6 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
     // =========================================================================
     bus.registerCommand(Operation::MeasureGap,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
-            auto resolveEntityToken = [&](std::string_view tok) -> EntityId {
-                if (tok.empty()) return EntityId::invalid();
-                if (tok.size() == 32u) {
-                    if (const auto g = Guid128::fromHex(tok); g && g->isValid()) {
-                        const EntityId e = scene.findByGuid(*g);
-                        if (e.isValid() && scene.isAlive(e)) return e;
-                    }
-                }
-                u32 raw = 0;
-                const auto end = tok.data() + tok.size();
-                const auto [ptr, ec] = std::from_chars(tok.data(), end, raw);
-                if (ec == std::errc{} && ptr == end && scene.isAlive(EntityId{raw})) return EntityId{raw};
-                for (u32 i = 0; i < scene.count(); ++i) {
-                    if (scene.names()[i] == tok) return scene.entityIds()[i];
-                }
-                return EntityId::invalid();
-            };
-
             auto invalid = [](std::string message) {
                 return CommandResult{false, std::move(message), {}, "INVALID_ARGUMENT"};
             };
@@ -899,11 +882,11 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                         out.reserve(j.arrayVal.size());
                         for (const auto& el : j.arrayVal) {
                             if (el.kind != FrameValue::Kind::String) return invalid("Expected object IDs");
-                            out.push_back(resolveEntityToken(el.strVal));
+                            out.push_back(resolveArgumentOwner(scene, el.strVal, true));
                             if (!out.back().isValid()) return {false, "Object not found: " + el.strVal, {}, "NOT_FOUND"};
                         }
                     } else if (const auto* s = input.literal()) {
-                        out.push_back(resolveEntityToken(*s));
+                        out.push_back(resolveArgumentOwner(scene, *s, true));
                         if (!out.back().isValid()) return {false, "Object not found: " + *s, {}, "NOT_FOUND"};
                     }
                 }
@@ -944,7 +927,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 if (exJ && exJ->kind == FrameValue::Kind::Array) {
                     for (const auto& el : exJ->arrayVal) {
                         if (el.kind != FrameValue::Kind::String) continue;
-                        const EntityId e = resolveEntityToken(el.strVal);
+                        const EntityId e = resolveArgumentOwner(scene, el.strVal, true);
                         qOpt.excludedIds.push_back(e.isValid() ? scene.guids()[scene.toDense(e)].toHex() : el.strVal);
                     }
                 }
@@ -952,8 +935,8 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     for (const auto& el : epJ->arrayVal) {
                         if (el.kind == FrameValue::Kind::Array && el.arrayVal.size() == 2u &&
                             el.arrayVal[0].kind == FrameValue::Kind::String && el.arrayVal[1].kind == FrameValue::Kind::String) {
-                            const EntityId ea = resolveEntityToken(el.arrayVal[0].strVal);
-                            const EntityId eb = resolveEntityToken(el.arrayVal[1].strVal);
+                            const EntityId ea = resolveArgumentOwner(scene, el.arrayVal[0].strVal, true);
+                            const EntityId eb = resolveArgumentOwner(scene, el.arrayVal[1].strVal, true);
                             const std::string sa = ea.isValid() ? scene.guids()[scene.toDense(ea)].toHex() : el.arrayVal[0].strVal;
                             const std::string sb = eb.isValid() ? scene.guids()[scene.toDense(eb)].toHex() : el.arrayVal[1].strVal;
                             qOpt.excludedPairTuples.emplace_back(sa, sb);
@@ -1154,20 +1137,6 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             JobSystem jobs(1);
             scene.evaluateHierarchy(jobs);
 
-            auto resolveEntityTok = [&](std::string_view tok) -> EntityId {
-                if (tok.empty()) return EntityId::invalid();
-                if (tok.size() == 32u) {
-                    if (auto g = Guid128::fromHex(tok); g && g->isValid()) {
-                        const EntityId e = scene.findByGuid(*g);
-                        if (e.isValid() && scene.isAlive(e)) return e;
-                    }
-                }
-                for (u32 i = 0; i < scene.count(); ++i) {
-                    if (scene.names()[i] == tok) return scene.entityIds()[i];
-                }
-                return EntityId::invalid();
-            };
-
             auto parseVec3 = [](const FrameValue* j, Vec3d& out) -> bool {
                 if (!j || j->kind != FrameValue::Kind::Array || j->arrayVal.size() != 3u) return false;
                 for (int k = 0; k < 3; ++k) {
@@ -1208,7 +1177,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 EntityId ent = EntityId::invalid();
                 if (const auto* idJ = rj.findKey("id"); idJ && idJ->kind == FrameValue::Kind::String && !idJ->strVal.empty()) {
                     rl.id = idJ->strVal;
-                    ent = resolveEntityTok(idJ->strVal);
+                    ent = resolveArgumentOwner(scene, idJ->strVal);
                 }
                 if (ent.isValid() && scene.isAlive(ent)) {
                     const u32 sl = scene.toDense(ent);
@@ -1298,7 +1267,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
 
                     EntityId parentId = EntityId::invalid();
                     if (const auto* pJ = cj.findKey("parent"); pJ && pJ->kind == FrameValue::Kind::String && !pJ->strVal.empty()) {
-                        parentId = resolveEntityTok(pJ->strVal);
+                        parentId = resolveArgumentOwner(scene, pJ->strVal);
                         if (!parentId.isValid()) return {false, "Unknown create.parent entity: " + pJ->strVal};
                     }
                     std::string objName = (mode == "spline") ? "Belt Pitch" : "Belt Surface";
@@ -1368,8 +1337,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             if (!meshes && state->effects) {
                 return suspendHostCommand(*state, scene, args);
             }
-            JobSystem jobs(1);
-            scene.evaluateHierarchy(jobs);
+            refreshTransforms(scene, *state);
 
             const f64 cutterAllow = CommandBus::getArg<f64>(args, "cutterAllowance")
                 ? *CommandBus::getArg<f64>(args, "cutterAllowance") : 0.0;
@@ -1377,45 +1345,9 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 ? *CommandBus::getArg<f64>(args, "edgeAllowance") : 0.0;
             const bool checkEdge = CommandBus::getArg<bool>(args, "checkSheetEdge")
                 ? *CommandBus::getArg<bool>(args, "checkSheetEdge") : false;
-            if (!std::isfinite(cutterAllow) || cutterAllow < 0.0 ||
-                !std::isfinite(edgeAllow) || edgeAllow < 0.0) {
-                return {false, "cutterAllowance and edgeAllowance must be finite and nonnegative", {}, "INVALID_ARGUMENT"};
-            }
-
-            auto resolveCageMm = [&](EntityId e, SplineCageData& outCage, f64& outScale) -> bool {
-                if (const auto* sd = scene.splineData(e); sd && !sd->cage.vertices.empty() && !sd->cage.segments.empty()) {
-                    outCage = sd->cage;
-                    outScale = 1000.0;
-                    return true;
-                }
-                if (const auto* ps = scene.paramSplineDesc(e)) {
-                    SplineCageData tmp{};
-                    parametric::generateParamSpline(*ps, tmp);
-                    if (!tmp.vertices.empty() && !tmp.segments.empty()) {
-                        outCage = std::move(tmp);
-                        outScale = 1000.0;
-                        return true;
-                    }
-                }
-                return false;
-            };
             std::vector<u32> roots;
             bool discover = true;
             const auto addSheetCandidate = [&](EntityId root) { roots.push_back(scene.toDense(root)); };
-            auto resolveEntityTok = [&](std::string_view tok) -> EntityId {
-                if (tok.empty()) return EntityId::invalid();
-                if (tok.size() == 32u) {
-                    if (auto g = Guid128::fromHex(tok); g && g->isValid()) {
-                        const EntityId e = scene.findByGuid(*g);
-                        if (e.isValid() && scene.isAlive(e)) return e;
-                    }
-                }
-                for (u32 i = 0; i < scene.count(); ++i) {
-                    if (scene.names()[i] == tok) return scene.entityIds()[i];
-                }
-                return EntityId::invalid();
-            };
-
             if (auto it = args.find("sheets"); it != args.end() && !std::holds_alternative<std::monostate>(it->second)) {
                 discover = false;
                 if (const auto* eid = std::get_if<EntityId>(&it->second)) {
@@ -1427,14 +1359,14 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     if (j.kind == FrameValue::Kind::Array) {
                         for (const auto& el : j.arrayVal) {
                             if (el.kind != FrameValue::Kind::String) return {false, "sheets elements must be strings"};
-                            const EntityId e = resolveEntityTok(el.strVal);
+                            const EntityId e = resolveArgumentOwner(scene, el.strVal);
                             if (!e.isValid()) return {false, "Unknown stock sheet entity: " + el.strVal};
                             addSheetCandidate(e);
                         }
                     } else {
                         const auto* s = input.literal();
                         if (!s) return {false, "Invalid sheets"};
-                        const EntityId e = resolveEntityTok(*s);
+                        const EntityId e = resolveArgumentOwner(scene, *s);
                         if (!e.isValid()) return {false, "Unknown stock sheet entity: " + *s};
                         addSheetCandidate(e);
                     }
@@ -1442,116 +1374,49 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             }
             using S = StockRow;
             std::vector<BrowserNode> tree(scene.count());
-            std::vector<BrowserRow> sheets(scene.count());
             std::vector<S> stock(scene.count());
             for (u32 i = 0; i < scene.count(); ++i) {
                 const auto id = scene.entityIds()[i];
                 tree[i] = {scene.parentSlots()[i], scene.siblingOrderOf(id), 0};
-                auto& row = stock[i];
-                switch (scene.kinds()[i]) {
-                    case EntityKind::Group: row.flags = S::Group; break;
-                    case EntityKind::Spline: case EntityKind::ParamSpline: row.flags = S::Profile; break;
-                    case EntityKind::Extrude: case EntityKind::Lathe: case EntityKind::Sweep:
-                    case EntityKind::SplinePatch: row.flags = S::Generator; break;
-                    case EntityKind::Instance:
-                        row.flags = S::Instance;
-                        if (auto* p = scene.instanceParams(id); p && p->sourceGuid.isValid())
-                            row.source = scene.toDense(scene.findByGuid(p->sourceGuid));
-                        break;
-                    default: break;
+                const auto* ref = scene.kinds()[i] == EntityKind::Instance ? scene.instanceParams(id) : nullptr;
+                const u32 source = ref && ref->sourceGuid.isValid() ? scene.toDense(scene.findByGuid(ref->sourceGuid)) : kInvalidU32;
+                stock[i] = stockRow(scene.kinds()[i], (scene.flags()[i] & kEntityEnabled) != 0, source);
+            }
+            StockLayout layout;
+            if (!layout.project(tree, stock, roots, discover))
+                return {false, "Invalid stock hierarchy", {}, "INVALID_ARGUMENT"};
+            std::vector<StockData> data(layout.reads().size());
+            std::vector<u32> counts;
+            std::deque<SplineCageData> generated;
+            size_t index = 0;
+            for (const auto [slot, fields] : layout.reads()) {
+                auto& item = data[index++];
+                const auto owner = scene.entityIds()[slot];
+                if (fields & StockRead::Identity) item.id = scene.guids()[slot].toHex();
+                if (fields & StockRead::Placement) {
+                    item.name = scene.names()[slot];
+                    item.world = scene.worldFrames()[slot].millimetres();
                 }
-                if (!(scene.flags()[i] & kEntityEnabled)) row.flags |= S::Disabled;
-            }
-            const auto count = projectStock(tree, stock, sheets, roots, discover);
-            if (count == kInvalidU32) return {false, "Invalid stock hierarchy", {}, "INVALID_ARGUMENT"};
-            std::vector<stock_audit::StockSheetInput> sheetInputs;
-            sheetInputs.reserve(count);
-
-            for (u32 i = 0; i < count; ++i) {
-                const u32 ssl = sheets[i].denseSlot;
-                const EntityId sheetId = scene.entityIds()[ssl];
-                stock_audit::StockSheetInput sinp{};
-                sinp.id = scene.guids()[ssl].toHex();
-                sinp.name = scene.names()[ssl];
-                sinp.worldMatrix = Mat4d::unpackAffine(scene.worldFrames()[ssl].packedMm().data());
-                if (!resolveCageMm(sheetId, sinp.sheetCage, sinp.coordScale)) continue;
-
-                for (u32 csl = tree[ssl].first; csl != kInvalidU32; csl = tree[csl].next) {
-                    if (!(stock[csl].flags & S::Profile)) continue;
-                    const auto ch = scene.entityIds()[csl];
-                    stock_audit::StockContourInput cinp{};
-                    cinp.id = scene.guids()[csl].toHex();
-                    cinp.name = scene.names()[csl];
-                    cinp.worldMatrix = Mat4d::unpackAffine(scene.worldFrames()[csl].packedMm().data());
-                    if (!resolveCageMm(ch, cinp.cage, cinp.coordScale)) continue;
-                    for (u32 k = stock[csl].firstUse; k != kInvalidU32; k = stock[k].nextUse)
-                        cinp.consumerIds.push_back(scene.guids()[stock[k].consumer].toHex());
-                    cinp.consumerCount = static_cast<u32>(cinp.consumerIds.size());
-                    sinp.contours.push_back(std::move(cinp));
+                if (fields & StockRead::Pivot) item.pivot = scene.pivotFrames()[slot].millimetres();
+                if (fields & StockRead::Occurrences) {
+                    if (counts.empty()) {
+                        std::vector<EvaluatedOccurrence> occurrences;
+                        scene.collectEvaluatedOccurrences(occurrences, false);
+                        counts.resize(scene.count());
+                        for (const auto& occ : occurrences)
+                            if (const auto source = scene.toDense(occ.sourceId); source < counts.size()) ++counts[source];
+                    }
+                    item.occurrences = counts[slot];
                 }
-                sheetInputs.push_back(std::move(sinp));
-            }
-
-            auto batch = stock_audit::auditStockBatch(sheetInputs, cutterAllow, edgeAllow, checkEdge);
-            if (!batch.ok) {
-                return {false, batch.error.empty() ? "Stock audit failed" : batch.error, {}, "INVALID_ARGUMENT"};
-            }
-
-            using namespace reply;
-            const auto& sum = batch.summary;
-            auto summary = record({{"sheetCount", sum.sheetCount}, {"sheetAreaMm2", sum.sheetAreaMm2},
-                {"installedAreaMm2", sum.installedAreaMm2}, {"spareAreaMm2", sum.spareAreaMm2},
-                {"totalUsedAreaMm2", sum.totalUsedAreaMm2}, {"wasteAreaMm2", sum.wasteAreaMm2},
-                {"installedYieldPct", sum.installedYieldPct}, {"spareYieldPct", sum.spareYieldPct},
-                {"totalYieldPct", sum.totalYieldPct}, {"installedCount", sum.installedCount},
-                {"spareCount", sum.spareCount}, {"violationCount", sum.violationCount}});
-            const auto violation = [](const auto& v, const stock_audit::StockSheetReport* sheet = nullptr) {
-                auto row = object(sheet ? 12 : 10);
-                if (sheet) {
-                    field(row, "sheetId", sheet->id);
-                    field(row, "sheetName", sheet->name);
+                if (fields & StockRead::Cage) {
+                    if (const auto* ps = scene.paramSplineDesc(owner)) {
+                        auto& cage = generated.emplace_back();
+                        parametric::generateParamSpline(*ps, cage);
+                        item.cage = &cage;
+                    } else if (const auto* sd = scene.splineData(owner)) item.cage = &sd->cage;
                 }
-                field(row, "kind", v.kind);
-                field(row, "idA", v.idA); field(row, "nameA", v.nameA);
-                field(row, "idB", v.idB); field(row, "nameB", v.nameB);
-                field(row, "gapMm", v.gapMm); field(row, "requiredMm", v.requiredMm);
-                field(row, "overlapping", v.overlapping);
-                field(row, "pointA", xyz(v.pointA)); field(row, "pointB", xyz(v.pointB));
-                return row;
-            };
-            auto spares = array(batch.spares.size()), violations = array(batch.clearanceViolations.size());
-            for (const auto& sp : batch.spares) {
-                const auto& r = batch.sheets[sp.sheetIndex];
-                const auto& c = r.contours[sp.contourIndex];
-                item(spares, record({{"sheetId", r.id}, {"sheetName", r.name}, {"id", c.id}, {"name", c.name},
-                    {"areaMm2", c.areaMm2}, {"widthMm", c.widthMm}, {"heightMm", c.heightMm}}));
             }
-            for (const auto& bv : batch.clearanceViolations) {
-                const auto& r = batch.sheets[bv.sheetIndex];
-                item(violations, violation(r.clearanceViolations[bv.violationIndex], &r));
-            }
-            auto result = CommandResult::fields({{"ok", true}, {"units", "mm"}, {"cutterAllowanceMm", batch.cutterAllowanceMm},
-                {"edgeAllowanceMm", batch.edgeAllowanceMm}, {"summary", std::move(summary)}, {"sheets", array()},
-                {"spares", std::move(spares)}, {"clearanceViolations", std::move(violations)}});
-            result.value->bind(result.value->root, "sheets", std::move(batch.sheets), [violation](const auto& r, Value& row) {
-                auto contours = array(r.contours.size()), errors = array(r.clearanceViolations.size());
-                for (const auto& c : r.contours)
-                    item(contours, record({{"id", c.id}, {"name", c.name}, {"areaMm2", c.areaMm2},
-                        {"perimeterMm", c.perimeterMm}, {"widthMm", c.widthMm}, {"heightMm", c.heightMm},
-                        {"minGapToPeerMm", c.minGapToPeerMm}, {"minGapToEdgeMm", c.minGapToEdgeMm},
-                        {"consumed", c.consumed}, {"spare", c.spare}, {"outOfBounds", c.outOfBounds},
-                        {"consumerCount", c.consumerCount}, {"consumerIds", list(c.consumerIds)}}));
-                for (const auto& v : r.clearanceViolations) item(errors, violation(v));
-                row = record({{"id", r.id}, {"name", r.name}, {"sheetAreaMm2", r.sheetAreaMm2},
-                    {"sheetWidthMm", r.sheetWidthMm}, {"sheetHeightMm", r.sheetHeightMm},
-                    {"installedAreaMm2", r.installedAreaMm2}, {"spareAreaMm2", r.spareAreaMm2},
-                    {"totalUsedAreaMm2", r.totalUsedAreaMm2}, {"wasteAreaMm2", r.wasteAreaMm2},
-                    {"installedYieldPct", r.installedYieldPct}, {"spareYieldPct", r.spareYieldPct},
-                    {"totalYieldPct", r.totalYieldPct}, {"installedCount", r.installedCount}, {"spareCount", r.spareCount},
-                    {"minContourGapMm", r.minContourGapMm}, {"contours", std::move(contours)},
-                    {"clearanceViolations", std::move(errors)}});
-            });
-            return result;
+            return layout.audit(data, 1000.0, cutterAllow, edgeAllow, checkEdge);
         });
 
     bus.registerCommand(Operation::DiagnosticsNormals,

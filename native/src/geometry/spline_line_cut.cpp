@@ -613,19 +613,9 @@ bool execute(const SplineCageData& input,
             }
             const u32 aIdx = ensureVertex(b.a), bIdx = ensureVertex(b.b);
             existing.insert(key(aIdx, bIdx));
-            const u32 si = static_cast<u32>(result.segments.size());
-            SplineSequence q{};
-            q.id = spline_authoring::nextBase36Id(result.nextId, 'q');
-            q.first = aIdx;
-            q.segments.push_back(si);
-            SplineSegment e{};
-            e.id = spline_authoring::nextBase36Id(result.nextId, 's');
-            e.a = aIdx;
-            e.b = bIdx;
-            e.sequence = q.id;
-            outResult.segments.push_back(e.id);
-            result.segments.push_back(std::move(e));
-            result.sequences.push_back(std::move(q));
+            const u32 sequence = result.nextId++;
+            spline_authoring::appendConnection(result, {aIdx, bIdx}, sequence, result.nextId++);
+            outResult.segments.push_back(result.segments.back().id);
         }
         connectSplineCellPaths(result, firstBridge);
     }

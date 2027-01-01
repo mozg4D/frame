@@ -8,6 +8,8 @@
 #include "scene/curves_dependency.hpp"
 
 #include <algorithm>
+#include <array>
+#include <span>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -185,28 +187,56 @@ FRAME_WASM_EXPORT int32_t frame_wasm_anim_curve_handles(const frame::anim::AxisK
     return 1;
 }
 
-FRAME_WASM_EXPORT int32_t frame_wasm_anim_sample_batch(const void* keysPtr,
-                                                       uint32_t keyCount,
-                                                       uint32_t kind,
-                                                       double minVal,
-                                                       double maxVal,
-                                                       double baseVal,
-                                                       const double* framesPtr,
-                                                       uint32_t frameCount,
-                                                       double* outPtr) {
-    if (keyCount > 0u && !readableRange(keysPtr, keyCount, sizeof(frame::anim::AxisKey), alignof(frame::anim::AxisKey))) {
-        return 0;
+namespace {
+// Contiguous views of one scratch lease, in address order. Each axis consumes
+// the next key window. Unkeyed axes carry a base value. The final PSR axis
+// of an owner consumes its packed HASH local. No retained channel mirror.
+struct PlaybackAxis {
+    double value, min, max;
+    uint32_t count;
+    uint8_t kind, psr, last, reserved; // psr = 0 (ordinary value) or 1..9
+};
+struct PlaybackLocal {
+    std::array<double, 12> packed;
+    uint32_t present, reserved;
+};
+static_assert(sizeof(PlaybackAxis) == 32 && sizeof(PlaybackLocal) == 104);
+} // namespace
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_anim_frame_v1(const frame::anim::AxisKey* keys, uint32_t keyCount,
+                                                    PlaybackAxis* axes, uint32_t axisCount,
+                                                    PlaybackLocal* locals, uint32_t poseCount, double time) {
+    using namespace frame;
+    using namespace frame::editor::anim_edit;
+    if (!axisCount || !readableRange(keys, keyCount, sizeof(*keys), alignof(anim::AxisKey)) ||
+        !writableRange(axes, axisCount, sizeof(*axes), alignof(PlaybackAxis)) ||
+        !writableRange(locals, poseCount, sizeof(*locals), alignof(PlaybackLocal)) ||
+        (keyCount && reinterpret_cast<uintptr_t>(keys + keyCount) > reinterpret_cast<uintptr_t>(axes)) ||
+        (poseCount && reinterpret_cast<uintptr_t>(axes + axisCount) > reinterpret_cast<uintptr_t>(locals))) return 0;
+    PsrSample sample;
+    anim::SegmentTime curveTime;
+    uint32_t pose = 0;
+    for (auto& row : std::span(axes, axisCount)) {
+        if (row.count > keyCount || row.kind > 2 || row.psr > 9 || row.last > 1 || row.reserved ||
+            (!row.psr && (sample.mask || row.last)) || (row.psr && !row.count && !std::isfinite(row.value))) return 0;
+        row.value = anim::evalTrackAxis(keys, row.count, static_cast<anim::TrackKind>(row.kind),
+                                         row.min, row.max, row.value, time, &curveTime);
+        if (row.count) keys += row.count;
+        keyCount -= row.count;
+        if (!row.psr) continue;
+        const auto axis = row.psr - 1u;
+        if ((sample.mask & (1u << axis)) || !sample.set(axis, row.value)) return 0;
+        if (!row.last) continue;
+        if (pose >= poseCount) return 0;
+        auto& dst = locals[pose++];
+        if (dst.present > 1 || dst.reserved) return 0;
+        Mat4d local = dst.present ? Mat4d::unpackAffine(dst.packed.data()) : Mat4d::identity();
+        if (applyPsrToLocalMm(local, sample, local) != Status::Ok) return 0;
+        dst.packed = local.packedAffine();
+        dst.present = !valuesEqual(dst.packed, Mat4d::identity().packedAffine(), 1e-12);
+        sample = {};
     }
-    if (frameCount > 0u && (!readableRange(framesPtr, frameCount, sizeof(double), alignof(double)) ||
-                            !writableRange(outPtr, frameCount, sizeof(double), alignof(double)))) {
-        return 0;
-    }
-    const auto* keys = keyCount > 0u ? reinterpret_cast<const frame::anim::AxisKey*>(keysPtr) : nullptr;
-    const auto tk = (kind == 1u) ? frame::anim::TrackKind::Integer
-                  : (kind == 2u) ? frame::anim::TrackKind::Discrete
-                                 : frame::anim::TrackKind::Number;
-    frame::anim::evalTrackAxisBatch(keys, keyCount, tk, minVal, maxVal, baseVal, framesPtr, frameCount, outPtr);
-    return 1;
+    return !sample.mask && pose == poseCount && !keyCount;
 }
 
 FRAME_WASM_EXPORT int32_t frame_wasm_curves_fit(uint32_t axis, double lo, double hi,
@@ -631,42 +661,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_anim_timeline_v1(uint32_t op,
     state12[10] = static_cast<double>(static_cast<uint32_t>(phys));
     state12[11] = 0.0;
     return static_cast<uint32_t>(st);
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_anim_apply_psr_v1(const double* local12,
-                                                        uint32_t psrMask,
-                                                        const double* psr9,
-                                                        double* out12) {
-    using namespace frame::editor::anim_edit;
-    if (!readableRange(local12, 12u, sizeof(double), alignof(double)) ||
-        !readableRange(psr9, 9u, sizeof(double), alignof(double)) ||
-        !writableRange(out12, 12u, sizeof(double), alignof(double))) {
-        frame::wasm_abi::setLastError("anim_apply_psr_v1 buffer out of bounds");
-        return 0u;
-    }
-    frame::Mat4d loc = frame::Mat4d::identity();
-    loc.m[0] = local12[0]; loc.m[1] = local12[1]; loc.m[2]  = local12[2];
-    loc.m[4] = local12[3]; loc.m[5] = local12[4]; loc.m[6]  = local12[5];
-    loc.m[8] = local12[6]; loc.m[9] = local12[7]; loc.m[10] = local12[8];
-    loc.m[12]= local12[9]; loc.m[13]= local12[10];loc.m[14] = local12[11];
-
-    frame::Mat4d res{};
-    std::string err;
-    const Status st = applyPsrToLocalMm(
-        loc, static_cast<uint16_t>(psrMask & 0x1FFu),
-        {psr9[0], psr9[1], psr9[2]},
-        {psr9[3], psr9[4], psr9[5]},
-        {psr9[6], psr9[7], psr9[8]},
-        res, &err);
-    if (st != Status::Ok) {
-        frame::wasm_abi::setLastError(err.empty() ? "Invalid animated PSR transform" : err);
-        return 0u;
-    }
-    out12[0] = res.m[0]; out12[1] = res.m[1]; out12[2]  = res.m[2];
-    out12[3] = res.m[4]; out12[4] = res.m[5]; out12[5]  = res.m[6];
-    out12[6] = res.m[8]; out12[7] = res.m[9]; out12[8]  = res.m[10];
-    out12[9] = res.m[12];out12[10]= res.m[13];out12[11] = res.m[14];
-    return 1u;
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_anim_plan_key_v1(const uint8_t* ptr, uint32_t bytes) {

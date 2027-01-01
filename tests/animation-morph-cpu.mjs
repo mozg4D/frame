@@ -20,15 +20,23 @@ const sha=s=>createHash('sha256').update(s).digest('hex'),plain=v=>JSON.parse(JS
 function part(source,start,end='\n'){return end==='\n'?extractStatement(source,start):extractBetween(source,start,end);}
 function transaction(source){return part(source,'function frameAnimationTransaction(','async function frameAddAttributeKeys(');}
 function animationTransactionFixture({source=html,oldTransaction=false,oldInsert=false,rollbackV1=false}={}){
- const e=authoringStampFixture(),counts={evaluate:0,refresh:0,draw:0,selection:0},transforms={position:[0,0,0],rotation:[0,0,0],scale:[1,1,1]};
+ const e=authoringStampFixture(),counts={evaluate:0,refresh:0,draw:0,selection:0};
  Object.assign(e,{frameCurves:{selection:[],context:[],editing:false},frameAnimationRevision:0,counts,activeTab:'tabAttributes',playing:false,FRAME_TRANSFORM_FIELDS:['position','rotation','scale'],lastAttrKey:null,selectionArea:'objects',FrameSpline:{sourceNode:n=>n,request:()=>{}},syncHUD:()=>{},frameDrawCurves:()=>counts.draw++,renderAttributes:()=>{},current:()=>e.nodes[0],node:id=>e.nodes.find(n=>n.id===id),numberOptions:()=>({}),frameCurvesChannels:()=>[],frameCurvesBeginSelection:()=>counts.selection++,frameRefreshAnimationUI:()=>counts.refresh++,FramePluginTags:{params:()=>{}},throwEvaluation:0,throwEvaluationAlways:false});
  e.materials.push({uid:'default',rough:10},{uid:'material',rough:30});
  e.frameDefaultMaterials=[e.materials[0]];e.frameShareBoundMaterials=()=>{};
  // Execute the actual editor restoration too: ordinary restore clears ephemeral Curves selection.
  e.selectionVersion=0;e.frameShowCurves=()=>{};e.FrameMorph.restoreEditor=vm.runInContext('('+part(source,'function restoreEditor(','  function sceneChannels(')+')',e);
- e.window.frameEngine.animationTransform=(hash,path,value)=>{if(value!==undefined)transforms[path]=structuredClone(value);return structuredClone(transforms[path]);};
- e.window.frameEngine.uiFrames=()=>[{hash:e.nodes[0].nativeHash,values:structuredClone(transforms)}];
- e.window.frameEngine.restoreUIFrames=frames=>{for(const [path,value]of Object.entries(frames?.[0]?.values||{}))transforms[path]=structuredClone(value);};
+ // Use the editor's real HASH matrix adapter and playback bindings. Only the
+ // UI snapshot transport and the final GPU publication are fixture-owned.
+ const hash=e.nodes[0].nativeHash;
+ e.scene.records=new Map();e.poseWorlds=new Map();e.poseRecordCache={records:e.scene.records,objects:[{hash}]};
+ vm.runInContext(part(source,'const FM=(()=>{','const CAMERA_RELATIVE_WGSL=')+
+   ['nativeRecord','nativePut','nativeValue','objectLocal','putPackedFrame','publishAnimationFrame',
+    'animationPlayback','animationTransform'].map(n=>extractFunction(source,n)).join('\n'),e);
+ e.window.frameEngine.animationPlayback=e.animationPlayback;
+ e.window.frameEngine.animationTransform=e.animationTransform;
+ e.window.frameEngine.uiFrames=()=>[{hash,matrix:e.nativeValue(hash,'matrix')??null}];
+ e.window.frameEngine.restoreUIFrames=frames=>e.publishAnimationFrame(hash,frames?.[0]?.matrix??null);
  e.window.frameEngine.animationFinish=()=>{};
  e.creaseWrites=[];e.window.frameEngine.setMeshCreaseAngle=e.window.frameEngine.setAnimatedPolygonCrease=(owner,value)=>e.creaseWrites.push([owner,value]);
  e.FramePlugins.dispatch=kind=>{if(kind==='animation'){counts.evaluate++;if(e.throwEvaluationAlways||e.throwEvaluation-->0)throw Error('injected evaluation failure');}};
@@ -37,11 +45,110 @@ function animationTransactionFixture({source=html,oldTransaction=false,oldInsert
  vm.runInContext(code,e);
  e.seed=(path='position',owner='a')=>{let tracks=e.frameChannels.get(owner);if(!tracks)e.frameChannels.set(owner,tracks=new Map());const t={kind:'number',dimensions:path==='param:size x'||path==='material:rough'?1:3,base:path==='param:size x'?100:path==='material:rough'?30:[0,0,0],keys:new Map()};for(const [f,v]of [[0,0],[20,20],[40,10]])t.keys.set(f,{v:t.dimensions===1?100+v:[v,v*2,v*3],interp:'soft',auto:[true,true,true]});tracks.set(path,t);return t;};
  e.seed();e.channels=[{h:'a',path:'position',axis:0,id:'a|position|0'}];e.timelineFrame=0;
- e.state=()=>e.snapshot();e.insert=(frame=10,channels=e.channels,value=null)=>e.frameCurvesInsertAt(frame,channels,value);e.tracks=()=>JSON.stringify(e.frameSerializeChannels());e.native=()=>plain(transforms);
+ e.state=()=>e.snapshot();e.insert=(frame=10,channels=e.channels,value=null)=>e.frameCurvesInsertAt(frame,channels,value);e.tracks=()=>JSON.stringify(e.frameSerializeChannels());e.native=()=>plain(Object.fromEntries(e.FRAME_TRANSFORM_FIELDS.map(path=>[path,e.animationTransform(hash,path)])));
  return e;
+}
+function morphCaptureFixture(size, {source=html, polygon=false}={}) {
+ const e=animationTransactionFixture({source}), n=e.nodes[0], scope=e.frameChannels.get(n.id);
+ scope.clear();e.Map=Map; // Same realm as the binary Morph track writer.
+ const vertices=Object.fromEntries(Array.from({length:size},(_,i)=>[i,[i,1,2]]));
+ const ref={vertices,segments:{},freeHandles:{}}, reads={references:0,samples:0,syncs:0};
+ if(!polygon){
+  ref.segments['edge:0']={a:'0',b:'1',ha:[1,2,3],hb:[4,5,6]};
+  ref.freeHandles['1']={in:[7,8,9],out:[0,0,0]};
+  n.splineData=structuredClone(ref);
+  n.splineData.vertices['1'][2]=17;
+  n.splineData.segments['edge:0'].hb[1]=-6;
+  n.splineData.freeHandles['1'].in[0]=92;
+  ref.vertices=new Proxy(vertices,{ownKeys:v=>{reads.references++;return Reflect.ownKeys(v);}});
+ }else{n.type='mesh';delete n.splineData;}
+ const p={id:'P',name:'Pose',interpolation:'Linear',keys:[{q:0,regions:[]}]};
+ n.tags=[{kind:'morph',uid:'fixture',poses:[p],active:p.id,reference:ref,params:{mode:'Edit',Pose:25}}];
+ e.frameCurves.morphPose={owner:n.id,pose:p.id,reference:ref,dirty:true};
+ e.timelineFrame=25;e.frameUITransaction=true;
+ e.FrameSpline.selection=()=>new Set();e.FrameSpline.componentVertices=()=>new Set();
+ e.frameCurvesChooseContext=()=>{};
+ e.frameEngine={scene:{meshes:[{hashId:n.nativeHash}]},morphEnsure:async()=>{},morphCapture:async()=>[[1,[10,0,1]]]};
+ const wasm=e.frameWasm;
+ e.frameWasm={...wasm,animSampleTrack(...args){reads.samples++;return wasm.animSampleTrack(...args);},
+  morphSyncTracks(...args){reads.syncs++;return wasm.morphSyncTracks(...args);}};
+ const m=vm.runInContext('(()=>{'+part(source,'const FrameMorphMath = (() => {','window.FrameSplinePhysics=(()=>{')+';return FrameMorph;})()',e);
+ return {e,n,ref,p,scope,reads,record:chosen=>m.capture(n,undefined,chosen),read:path=>m.poseValue(n,path),
+  model:()=>m.model(n,n.tags[0],ref).morphs[0]};
 }
 async function animationTransactionChecks(){
  const checks=[],timings=[];async function check(name,fn){const t=performance.now();try{await fn();checks.push({name,pass:true,ms:performance.now()-t});}catch(error){checks.push({name,pass:false,error:error.stack});}}
+ await check('Arc and Spline model bindings capture a delta pose once and respect explicit empty keys',()=>{
+  const {e,p,model}=morphCaptureFixture(8);
+  delete p.keys;p.interpolation='Spline';p.deltas=[['v:1',[2,3,4]],['ha:edge:0',[0,5,0]]];
+  let calls=0;const capture=e.frameWasm.morphCaptureDeltas;
+  e.frameWasm.morphCaptureDeltas=(...args)=>{calls++;return capture(...args);};
+  const first=model().keys;
+  assert.deepEqual(Array.from(first,k=>k.q),[0,1]);assert.ok(first[1].regions.length);
+  assert.equal(model().keys,first);assert.equal(calls,1);
+  p.interpolation='Arc';p.deltas=[['v:2',[2,3,4]]];
+  assert.notEqual(model().keys,first);assert.equal(calls,2);
+  p.keys=[];assert.equal(model().keys,p.keys);assert.equal(calls,2);
+  delete p.keys;p.interpolation='Linear';assert.equal(model().directDeltas,true);assert.equal(calls,2);
+ });
+ await check('Morph Set Key indexes only selected controls and never samples values it overwrites',async()=>{
+  const {e,n,ref,scope,reads,record,read}=morphCaptureFixture(128);
+  const path='pose:P:hb:edge:0', selected=[{path}];
+  read(path)[0]=-123;
+  assert.equal(ref.segments['edge:0'].hb[0],4);
+  assert.equal(reads.references,0);
+  await record(selected);
+  assert.deepEqual([...scope.keys()],[path]);
+  const track=scope.get(path), k=track.keys.get(25);
+  assert.deepEqual(Array.from(k.v),[4,-6,6]);
+  assert.deepEqual(Array.from(k.auto),[true,true,true]);
+  assert.deepEqual(Array.from(k.modes),['soft','soft','soft']);
+  assert.deepEqual(Array.from(track.base),[4,5,6]);
+  assert.notEqual(track.base,ref.segments['edge:0'].hb);
+  assert.equal(reads.syncs,1);assert.equal(reads.samples,0);
+  assert.equal(reads.references,1,'only the shared track writer needs all reference vertices');
+  n.splineData.segments['edge:0'].hb[0]=26;
+  assert.equal(k.v[0],4);
+  e.timelineFrame=50;
+  await record(selected);
+  assert.equal(track.keys.get(50).v[0],26);
+  assert.equal(k.v[0],4);assert.equal(reads.samples,0);
+  assert.equal(e.frameCurves.morphPose.dirty,false);
+ });
+ await check('Morph Set Key visits authored fields once, retaining point, segment, free handle and polygon order',async()=>{
+  for(const polygon of [false,true]){
+   const size=128,{scope,reads,record}=morphCaptureFixture(size,{polygon});
+   await record();
+   const expected=Array.from({length:size},(_,i)=>'pose:P:'+(polygon?'':'v:')+i);
+   if(!polygon)expected.push('pose:P:ha:edge:0','pose:P:hb:edge:0','pose:P:fi:1','pose:P:fo:1');
+   assert.deepEqual([...scope.keys()],expected);
+   const get=key=>Array.from(scope.get('pose:P:'+key).keys.get(25).v);
+   if(polygon){assert.deepEqual(get('1'),[11,1,3]);assert.deepEqual(get('0'),[0,1,2]);}
+   else {assert.deepEqual(get('v:1'),[1,1,17]);assert.deepEqual(get('fi:1'),[92,8,9]);}
+   assert.equal(reads.samples,0);assert.equal(reads.syncs,1);
+   if(!polygon)assert.equal(reads.references,2,'field enumeration plus one shared track write');
+  }
+ });
+ await check('A seek groups PSR once, preserves sparse base axes and publishes before nested consumers',()=>{
+  const e=animationTransactionFixture(),h=e.nodes[0].nativeHash,fields=e.frameChannels.get('a');
+  const pos=fields.get('position'),rot=e.seed('rotation'),scl=e.seed('scale');
+  pos.base=[0,9,0];for(const k of pos.keys.values())k.axes=[0,2];
+  for(const k of scl.keys.values())k.v=[2,3,4];
+  for(const k of rot.keys.values())k.v=[0,0,90];
+  // Deliberately order scale before rotation, with a non-transform in between.
+  e.seed('param:size x');fields.delete('rotation');fields.set('rotation',rot);
+  let writes=0;const store=e.nativePut;
+  e.nativePut=(...a)=>{if(a[2]==='matrix')writes++;return store(...a);};
+  e.poseWorlds.set(h,{});e.frameEvaluateAnimation(20);
+  const first=e.nativeValue(h,'matrix');
+  assert.equal(writes,1);assert.equal(e.poseWorlds.size,0);assert.equal(e.poseRecordCache.objects[0].matrix,first);
+  assert.deepEqual(Array.from(first.slice(9)),[20,9,60]);assert.equal(e.nodes[0].params['size x'],120);
+  assert.ok(Math.abs(first[1]-2)<1e-11&&Math.abs(first[3]+3)<1e-11&&Math.abs(first[8]-4)<1e-11);
+  pos.keys.get(20).v[0]=-17;e.frameEvaluateAnimation(20);
+  assert.equal(e.nativeValue(h,'matrix')[9],-17);assert.equal(first[9],20);assert.equal(writes,2);
+  for(const path of ['position','rotation','scale'])e.animationTransform(h,path,path==='scale'?[1,1,1]:[0,0,0]);
+  assert.equal(e.nativeValue(h,'matrix'),undefined);assert.equal(e.poseRecordCache.objects[0].matrix,undefined);
+ });
  await check('Historical missing-call negative control leaves keys and tangents changed without an Undo entry',async()=>{const e=animationTransactionFixture({oldTransaction:true,oldInsert:true}),before=e.tracks();assert.throws(()=>e.insert(),/frameSyncMotionPath is not defined/);assert.notEqual(e.tracks(),before);assert.ok(e.frameGetTrack('a','position').keys.has(10));assert.equal(e.frameAnimationRevision,0);assert.deepEqual(e.counts,{evaluate:0,refresh:0,draw:0,selection:0});assert.equal(e.undoDepth(),0);await e.replayUiFixture(true);assert.ok(e.frameGetTrack('a','position').keys.has(10));});
  await check('Removing the missing call alone does not repair exceptional partial mutations',()=>{const e=animationTransactionFixture({oldTransaction:true}),before=e.tracks();assert.throws(()=>e.frameAnimationTransaction([],()=>{e.frameInsertCurveKey(e.frameGetTrack('a','position'),10,0);throw Error('partial');}),/partial/);assert.notEqual(e.tracks(),before);assert.equal(e.undoDepth(),0);assert.equal(e.frameAnimationRevision,0);});
  await check('Position insertion preserves sampled curves, one checkpoint and exact Undo/Redo',async()=>{const e=animationTransactionFixture(),before=e.tracks(),sample=()=>Array.from({length:81},(_,i)=>e.frameSampleRaw(e.frameGetTrack('a','position'),i/2));const values=sample(),stamp=e.stamp();const result=e.insert();assert.equal(result.length,1);assert.ok(e.frameGetTrack('a','position').keys.has(10));const next=sample();for(let i=0;i<values.length;i++)for(let a=0;a<3;a++)assert.ok(Math.abs(values[i][a]-next[i][a])<1e-8);assert.equal(e.undoDepth(),1);assert.equal(e.frameAnimationRevision,1);assert.equal(e.counts.evaluate,1);assert.equal(e.counts.refresh,1);assert.equal(e.counts.selection,1);assert.equal(e.stamp().revision,stamp.revision+1);const after=e.tracks();await e.replayUiFixture(true);assert.equal(e.tracks(),before);assert.equal(e.undoDepth(),0);assert.equal(e.redoDepth(),1);await e.replayUiFixture(false);assert.equal(e.tracks(),after);assert.equal(e.undoDepth(),1);assert.equal(e.redoDepth(),0);assert.equal(e.frameUITransaction,0);});

@@ -669,10 +669,10 @@ bool toggleVertexSmooth(SplineCageData& cage, u32 vertIdx) {
     return true;
 }
 
-u32 subdivideSegmentAt(SplineCageData& cage, u32 segIdx, f64 t) {
+u32 subdivideSegmentAt(SplineCageData& cage, u32 segIdx, f64 t, u32 connect) {
     const u32 oldNext = cage.nextId;
     cage.nextId = syncSplineNextId(cage);
-    const u32 vertex = spline_authoring::splitSegment(cage, segIdx, t, 0.001);
+    const u32 vertex = spline_authoring::splitSegment(cage, segIdx, t, 0.001, false, connect);
     if (vertex == kInvalidU32) cage.nextId = oldNext;
     return vertex;
 }
