@@ -1,6 +1,7 @@
 #include "scene_store_internal.hpp"
 #include "core/expansion_budget.hpp"
 #include "editor/replica_graph.hpp"
+#include "editor/inspection.hpp"
 #include "editor/selection.hpp"
 #include "geometry/spline_sampling.hpp"
 #include <bit>
@@ -489,6 +490,72 @@ bool SceneStore::collectGeneratorLocalOccurrencesFor(EntityId genId,
         if (outRecoverable) *outRecoverable = false;
     }
     return ok;
+}
+
+bool SceneStore::measureObjectBounds(std::span<const EntityId> roots, std::span<const CanonicalMesh> meshes,
+                                     const Mat4d& worldToBasis, const Mat4d* symmetry,
+                                     Vec3d& outMin, Vec3d& outMax, f64* restMax, f64* worldSpan) const {
+    using editor::PointBounds;
+    PointBounds result, world;
+    const Mat4d identity{};
+    const bool inWorld = std::ranges::equal(worldToBasis.m, identity.m);
+    f64 rest = 0.;
+    auto extendRest = [&](const auto& v) {
+        rest = std::max({rest, std::abs(f64(v.x)), std::abs(f64(v.y)), std::abs(f64(v.z))});
+    };
+    auto measureMesh = [&](u32 mi, const Mat4d& pose, bool placed) {
+        const CanonicalMesh* cm = mi < meshes.size() ? &meshes[mi] : nullptr;
+        HostMeshMeta meta;
+        if (cm ? cm->positions.empty() : (!meshes.empty() || !resolveMeshMeta(mi, meta) ||
+                                          meta.localBounds.min.x > meta.localBounds.max.x)) return false;
+        const Aabb3f& box = cm ? cm->bounds : meta.localBounds;
+        if (restMax) { extendRest(box.min); extendRest(box.max); }
+        const auto points = cm ? std::span<const Vec3f>(cm->positions) : std::span<const Vec3f>{};
+        const auto place = [&](const Mat4d& f) {
+            if (placed) return f;
+            return cm ? cm->placedFrame(f) : meshPlacedFrame(mi, f);
+        };
+        const auto w = symmetry ? Mat4d::mulAffine(*symmetry, pose) : pose;
+        result.addGeometry(place(inWorld ? w : Mat4d::mulAffine(worldToBasis, w)), box, points);
+        if (worldSpan && !inWorld) world.addGeometry(place(w), box, points);
+        return true;
+    };
+
+    // Walk each selected tree once. An evaluated Cloner or Symmetry already
+    // includes its input branches. Instance children remain independent.
+    std::vector<EvaluatedOccurrence> occurrences;
+    const std::function<bool(EntityId, u32)> visit = [&](EntityId id, u32 slot) {
+        const auto kind = kinds_[slot];
+        if (kind == EntityKind::Cloner || kind == EntityKind::Instance || kind == EntityKind::Symmetry) {
+            occurrences.clear();
+            collectGeneratorOccurrencesFor(id, occurrences);
+            bool any = false;
+            for (const auto& occ : occurrences) any |= measureMesh(occ.meshIndex, occ.world, true);
+            if (any) return kind == EntityKind::Instance;
+        }
+        const Mat4d w = worldTransforms_[slot].metres();
+        if (meshIndices_[slot] != kInvalidU32 && measureMesh(meshIndices_[slot], w, false)) return true;
+        if (const auto* sd = splineData(id); sd && !sd->cage.vertices.empty()) {
+            const auto frame = symmetry ? Mat4d::mulAffine(*symmetry, w) : w;
+            const auto local = inWorld ? frame : Mat4d::mulAffine(worldToBasis, frame);
+            for (const auto& v : sd->cage.vertices) {
+                if (restMax) extendRest(v.pos);
+                result.add(local.transformPoint(v.pos));
+                if (worldSpan && !inWorld) world.add(frame.transformPoint(v.pos));
+            }
+        }
+        return true;
+    };
+    for (EntityId root : roots) visitSubtree(root, visit);
+    if (result.empty()) return false;
+    outMin = result.min;
+    outMax = result.max;
+    if (restMax) *restMax = rest;
+    if (worldSpan) {
+        const Vec3d span = inWorld ? result.max - result.min : world.max - world.min;
+        *worldSpan = std::max({0., span.x, span.y, span.z});
+    }
+    return true;
 }
 
 bool SceneStore::collectGeneratorOccurrencesFor(EntityId genId,

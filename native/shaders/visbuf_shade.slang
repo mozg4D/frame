@@ -141,15 +141,8 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
     float3 n2 = unpackOctNormal(v2.octNormal);
     float3 localN = normalize(n0 * bd.lambda.x + n1 * bd.lambda.y + n2 * bd.lambda.z);
     float3 worldN = transformNormalWorld(inst, localN);
-    float3 V;
-    if (isOrthoCamera()) {
-        float4 pNear = mul(gFrame.invViewProjCameraRel, float4(pixelNdc, 1.0f, 1.0f));
-        float4 pFar  = mul(gFrame.invViewProjCameraRel, float4(pixelNdc, 0.01f, 1.0f));
-        V = normalize(pNear.xyz / pNear.w - pFar.xyz / pFar.w);
-    } else {
-        V = normalize(-posRel);
-    }
-    if (dot(worldN, V) < 0.0f) worldN = -worldN;
+    float3 V = viewportToEye(posRel, pixelNdc);
+    worldN = frameVisibleNormal(worldN, V);
 
     FrameMaterialParams mat;
     mat.isClosed = (mesh.lod1CountAndFlags & kMeshClosedSolidFlag) != 0u;

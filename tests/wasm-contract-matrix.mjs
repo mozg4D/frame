@@ -628,14 +628,14 @@ export async function wasmContractMatrix() {
     const core=await loadActualBrowserFrameWasmCore(),raw=api.exports.frame_wasm_alloc(128);
     try {
       const p=(raw+7)&~7, end=api.memory.buffer.byteLength;
-      const zoom=api.exports.frame_wasm_cursor_zoom_v1, plane=api.exports.frame_wasm_navigation_plane_v1;
+      const zoom=api.exports.frame_wasm_cursor_zoom, plane=api.exports.frame_wasm_navigation_plane_v1;
       const out=new Float64Array(api.memory.buffer,p,12);
       out.fill(17);
       for(const addr of [0,p+2,end-8]){
-        assert.equal(zoom(0,20,50,100,100,1,2,2,1,addr),0);
+        assert.equal(zoom(0,20,50,100,100,1,1,2,2,1,2,1,addr),0);
         assert.equal(plane(addr,1,1,p),0);assert.equal(plane(p,1,1,addr),0);
       }
-      for(const bad of [0,-1,Infinity,NaN])assert.equal(zoom(0,20,50,100,100,1,bad,2,1,p),0);
+      for(const bad of [0,-1,Infinity,NaN])assert.equal(zoom(0,20,50,100,100,1,1,2,bad,1,2,1,p),0);
       assert.ok(out.every(v=>v===17));
       for (const x of [-1000,1000,1000.001,-1000.001]) {
         const hit=core.navigationPlane([x,10,25],[0,-1,0],null,null,.001);
@@ -643,9 +643,32 @@ export async function wasmContractMatrix() {
       }
       assert.deepEqual(core.navigationPlane([5,100,25],[0,-1,0],[0,1,0],[0,50,0],.001),[5,50,25]);
       assert.equal(core.navigationPlane([5,100,25],[1,0,0],null,null,.001),null);
-      assert.equal(core.cursorZoom(false,0,0,100,100,1,2,2,-1),null);
-      assert.deepEqual(core.cursorZoom(false,75,25,100,100,1,2,2,4),[-.5,-.5,.5,.5,2]);
-      assert.deepEqual(core.cursorZoom(true,75,25,100,100,1,2,1,0),[-.25,-.25,0,0,0]);
+      assert.equal(core.cursorZoom(false,0,0,100,100,1,2,-1,2,2,1),null);
+      assert.deepEqual(core.cursorZoom(false,75,25,100,100,1,2,4,2,2,1),[-.5,-.5,.5,.5,2,2]);
+      assert.deepEqual(core.cursorZoom(true,75,25,100,100,1,1,0,2,2,1),[-.25,-.25,0,0,0,2]);
+      for(const source of [3,4,0xffffffff])assert.equal(zoom(0,20,50,100,100,1,1,source,2,1,2,1,p),0);
+      for(const ortho of [true,false]){
+        const wheel=core.cursorZoom(ortho,75,25,100,100,1,2,4,0,-3000);
+        const drag=core.cursorZoom(ortho,75,25,100,100,1,2,4,1,23,-10,1.75);
+        assert.ok(Math.abs(wheel[5]/Math.exp(3000*(ortho?.004:.0015))-1)<1e-14);
+        assert.ok(Math.abs(drag[5]/(1.75*Math.exp(33*(ortho?.03:.007/Math.SQRT2)))-1)<1e-14);
+        assert.equal(core.cursorZoom(ortho,75,25,100,100,1,2,4,0,Number.MAX_VALUE),null);
+      }
+      const uv=api.exports.frame_wasm_uv_view;
+      for(const addr of [0,p+1,end-8])assert.equal(uv(1,0,0,1,100,100,50,50,30,addr),0);
+      assert.equal(uv(3,0,0,1,100,100,50,50,30,p),0);
+      assert.ok(out.every(v=>v===17));
+      const fit=core.uvView(0,null,-10000,-400,30000,200);
+      assert.equal(fit.cx,10000);assert.equal(fit.cy,-100);assert.equal(fit.scale,.86/40000);
+      const moved=core.uvView(2,fit,600,400,43,-7);
+      const pin=v=>[v.cx+10/(400*v.scale),v.cy-20/(400*v.scale)];
+      const near=core.uvView(1,moved,600,400,310,180,-12000);
+      assert.ok(near.scale>128&&pin(near).every((v,i)=>Math.abs(v-pin(moved)[i])<1e-10));
+      const back=core.uvView(1,near,600,400,310,180,12000);
+      assert.ok(Math.abs(back.scale/fit.scale-1)<1e-14&&Math.abs(back.cx-moved.cx)<1e-9);
+      assert.equal(core.uvView(0,null,NaN,0,1,1),null);
+      assert.equal(core.uvView(1,fit,600,0,310,180,1),null);
+      assert.equal(core.uvView(2,fit,600,400,Infinity,0),null);
     } finally {api.exports.frame_wasm_free(raw);}
   });
 

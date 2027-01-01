@@ -10,6 +10,22 @@ Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for acceptance criteria.
 - `build-wasm.cmd speed --deploy` embeds the compressed module and digest into `index.html`. The standalone editor, Player and EXE web exporter carry this source. The raw WASM file is a local tool and test input.
 - Desktop links DX12 directly without PIX instrumentation. Check the final PE imports after SDK changes. The four shared shader parity probes are compiled for tests and excluded from the editor bundle.
 
+## Navigation and surface visibility
+
+[Cursor zoom and the UV view](src/core/pure_math.cpp) consume wheel motion, drag deltas and pinch distances in both editors. The window adapters supply pane dimensions, pointer positions and device units. Compare the anchor before and after a gesture with `camera-lines-cpu`, `viewLive` and `highresTexturesUv`. Check projection representability after computing the requested scale.
+
+Solid and transparent raster passes draw both sides. Use [frameVisibleNormal](shaders/shared/frame_viewport_math.slang) with the view direction at the hit. Orthographic rays are parallel. Keep stored normals, indices, CAD operations and exports in authored space. [OpticalVolume](src/geometry/mesh_incidence.cpp) streams oriented edge balances and signed volume for refraction and subsurface scattering. This rendering classification does not certify manifold topology. Use `inspectTopology` for exact incidence diagnostics. Transform the physical outside by the inverse transpose, including for mirrored instances.
+
+Run `twoSidedSurface` in the browser and `Phase4WorklistPaging`, `Meshletizer` and `Stage3DxrPathTracerAndStreamline` on DX12. Check a camera inside an opaque enclosure, selection, lines, a reversed mesh and the refracted footprint of a finite emitter. [Shared sampling](shaders/shared/frame_sampling.h) uses the absolute sample index for progressive rendering. Streamline and its primary ray share the same Halton offset.
+
+## Scene Control and scene publication
+
+[pack_programs.py](cmake/pack_programs.py) extracts the same program and control mount code from the editor for WebView2. Register input handlers on each panel root, including separate window documents. A program may restore a live preview, commit a batch and adjust dependent objects in successive calls. Keep those replies ordered. Publish the settled scene once. Live-only transforms remain outside history. `Wave5SceneControlAndFirstClicks` checks the panel, overlays, child windows and Undo/Redo on a private desktop. Run the CPU and hardware browser tests in `scene-control-ai` as well.
+
+Measure the time from a range input to the submitted scene transform and the corresponding image. Report presentation statistics separately from command replies. Verify every frame around release, including a second gesture on the same axis. Keep private documents and captures out of the repository.
+
+The desktop prepares independent spline profiles and mesh packs in parallel, then publishes in scene order. `Phase4WorklistPaging` compares changed resident slots against a complete upload after repeated buffer growth. Preserve the existing resource until the last referencing GPU fence completes.
+
 ## Windows idle and pointer checks
 
 After the release build, run `python tests/native-idle.py` at DPR 1 on a private desktop. The test covers idle intervals after Save and file polling, Hub inspection, hover, selection, playback, zoom and Render. Changed highlights must still produce feedback.

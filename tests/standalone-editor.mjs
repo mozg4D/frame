@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import {copyFile, mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {writeOfflineEditor} from '../tools/standalone-editor.mjs';
+import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -25,7 +26,7 @@ async function open(path) {
 }
 try {
   const path = join(dir,'renamed editor.html');
-  await copyFile(new URL('../Frame.html',import.meta.url),path);
+  await writeOfflineEditor(path);
   const editor = await open(path);
   const result = await editor.evaluate(async () => {
     const info = frameEngine.renderer.device.adapterInfo;

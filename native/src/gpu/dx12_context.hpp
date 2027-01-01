@@ -211,7 +211,8 @@ public:
 
     // Non-blocking batched/ring-staged sub-range buffer upload (zero waitIdle stalls on deformation/patch edits)
     void queueBufferUpload(GpuBuffer& dstBuffer, u64 dstOffset, const void* data, u64 sizeBytes);
-    void queueGpuBufferCopy(GpuBuffer& dstBuffer, u64 dstOffset, const GpuBuffer& srcBuffer, u64 srcOffset, u64 sizeBytes);
+    // Preserve resident contents before staging changes into an enlarged GPU buffer.
+    void preserveBuffer(const GpuBuffer& source, const GpuBuffer& destination);
     u64  flushStagedUploads();
     bool hasPendingStagedUploads() const { return activeStagedCopySlot_ != kInvalidU32; }
 
@@ -294,15 +295,21 @@ private:
         u64             sizeBytes   = 0;
     };
 
+    struct BufferGrowth {
+        ID3D12Resource* source;
+        ID3D12Resource* destination;
+        u64 bytes;
+        void record(ID3D12GraphicsCommandList7* cmd) const;
+    };
     struct StagedCopySlot {
         ComPtr<ID3D12CommandAllocator>     allocator;
         ComPtr<ID3D12GraphicsCommandList7> cmdList;
         GpuBuffer                          uploadRing;
         u64                                uploadOffset = 0;
         std::vector<OverflowUploadPage>    overflowPages;
+        std::vector<BufferGrowth>          growth;
         std::vector<StagedBufferCopy>      copies;
         std::vector<ID3D12Resource*>       uniqueTargets;
-        std::vector<ID3D12Resource*>       uniqueGpuSources;
         u64                                fenceValue = 0;
     };
 

@@ -52,7 +52,6 @@ enum class SplineShapeType : u8 {
 };
 
 constexpr u32 kSplineBlobMagic    = 0x31504C53u; // "SLP1" little-endian (index.html createFrameSplineCodec)
-constexpr u32 kGeneratorSplinePatch = static_cast<u32>(SplineShapeType::SplinePatch);
 
 const char* splineShapeTypeName(SplineShapeType type);
 
@@ -289,16 +288,5 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                          const SplinePatchOptions& options,
                          CanonicalMesh& outMesh,
                          std::string* outError = nullptr);
-
-// Pure data-only Generator implementation for SYNC-001 (AuthoringBlob -> CanonicalMesh).
-// Accepts either a raw SPL1 SplineAuthoringBlob (type Spline or SplinePatch) in `input.payload`.
-class SplinePatchGenerator final : public IGeometryGenerator {
-public:
-    const char* name() const override { return "SplinePatch"; }
-    bool generate(const GeneratorInputBlob& input, CanonicalMesh& outMesh) const override;
-};
-
-// Helper: constructs a smooth curved spherical/rounded quad-cage cube (6 curved 4-sided Gregory cells) for testing/demos.
-SplineCageData makeTestCurvedCubeCage(f32 halfExtent = 1.0f, f32 bulge = 0.35f);
 
 } // namespace frame

@@ -34,6 +34,18 @@ inline f64 dihedralCos(Vec3d a, Vec3d b, bool sameDirection) {
     return sameDirection ? -d : d;
 }
 
+// Streaming optical classification for DXR and WebGPU. Visibility and
+// selection are always two-sided. Topology diagnostics use exact edge mates.
+class OpticalVolume {
+    Vec3d origin{};
+    f64 sum = 0, correction = 0;
+    u64 balance = 0, check = 0;
+    size_t triangles = 0;
+public:
+    void add(Vec3f a, Vec3f b, Vec3f c);
+    ShellWinding winding() const;
+};
+
 struct Topology {
     using Edge = std::array<u32, 2>;
     struct Crease { Edge vertices, faces; f64 angle; };

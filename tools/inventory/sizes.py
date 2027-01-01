@@ -15,7 +15,7 @@ from links import embedded_core, pe_layout, wasm_layout
 
 
 HOSTED = ['index.html', 'frame-sw.js']
-ARTIFACTS = HOSTED + ['Frame.exe', 'Frame.html']
+ARTIFACTS = HOSTED + ['Frame.exe']
 SECTION = ['custom', 'type', 'import', 'function', 'table', 'memory', 'global', 'export',
            'start', 'element', 'code', 'data', 'dataCount', 'tag']
 COMPRESS = """

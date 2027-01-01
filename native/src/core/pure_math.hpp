@@ -61,13 +61,33 @@ inline constexpr f64 kMaxFovDeg = 180.0 - 128.0 * std::numeric_limits<f64>::epsi
 constexpr bool validFovDeg(f64 degrees) { return degrees >= kMinFovDeg && degrees <= kMaxFovDeg; }
 
 // Pixel origin is the pane top-left. Pan is the translation applied in view
-// space. The host supplies its absolute zoom scale and clipping limits.
+// space. Wheel events use logical pixels or Win32 notches. Pinch and drag
+// use the absolute scale captured at the start of the gesture.
+enum class ZoomSource : u32 { WheelPixels, Drag, Pinch, WheelNotches };
+
+struct ZoomMotion {
+    ZoomSource source;
+    f64 x, y = 0.0;
+
+    static ZoomMotion notches(f64 steps) { return {ZoomSource::WheelNotches, steps}; }
+    static ZoomMotion drag(f64 dx, f64 dy) { return {ZoomSource::Drag, dx, dy}; }
+};
+
 struct CursorZoom {
     Vec2d pan{}, cursor{};
-    f64 depth = 0.0;
+    f64 depth = 0.0, scale = 0.0;
 };
-bool solveCursorZoom(bool ortho, Vec2d pixel, Vec2d size, f64 zoom, f64 requested,
-                     f64 focal, f64 depth, CursorZoom& result);
+bool solveCursorZoom(bool ortho, Vec2d pixel, Vec2d size, f64 zoom, f64 start,
+                     ZoomMotion motion, f64 focal, f64 depth, CursorZoom& result);
+
+// Normalized UV center and screen fraction per UV unit survive pane resizes.
+struct UvView {
+    Vec2d center{0.5, 0.5};
+    f64 scale = 0.86;
+    bool fit(Vec2d lo, Vec2d hi);
+    bool pan(Vec2d size, Vec2d delta);
+    bool wheel(Vec2d size, Vec2d pixel, f64 pixels);
+};
 
 // A remembered surface contributes its depth only. A miss on the finite XZ
 // guide leaves the caller's orbit pivot and surface memory untouched.

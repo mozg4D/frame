@@ -605,14 +605,15 @@ class InventoryTests(unittest.TestCase):
                 require_curve_bounds_links(*args[:i], set(), *args[i+1:])
 
     def test_zoom_links(self):
-        pc = {'frame::ViewportCamera::zoomAtCursor', 'frame::ViewportCamera::resolveNavigationAnchor',
+        pc = {'frame::ui::EditorUi::renderStandaloneToolWindow',
+              'frame::ViewportCamera::zoomAtCursor', 'frame::ViewportCamera::resolveNavigationAnchor',
               'frame::pickVisibleSplineWorldPoint', 'frame::projectedChordParameter', 'frame::navigationPlaneMm',
               'frame::pickProjectedChord', 'frame::navigationWinner', 'frame::ViewportCamera::resolveSceneAnchor'}
-        abi = {'frame_wasm_cursor_zoom_v1', 'frame_wasm_navigation_plane_v1',
+        abi = {'frame_wasm_uv_view', 'frame_wasm_cursor_zoom', 'frame_wasm_navigation_plane_v1',
                'frame_wasm_pick_chord_v1', 'frame_wasm_navigation_winner_v1'}
-        objects = {'pure_math.cpp', 'viewport_camera.cpp'}
+        objects = {'pure_math.cpp', 'viewport_camera.cpp', 'editor_ui_windows.cpp'}
         proof = require_zoom_links(pc, set(), objects, abi, list(abi), abi)
-        self.assertEqual(set(proof), {'cursorZoom', 'navigationPlane', 'chordParameter',
+        self.assertEqual(set(proof), {'uvView', 'cursorZoom', 'navigationPlane', 'chordParameter',
                                       'navigationChord', 'navigationWinner'})
         for missing in abi:
             with self.assertRaises(ValueError):

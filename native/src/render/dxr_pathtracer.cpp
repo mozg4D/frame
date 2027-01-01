@@ -1,6 +1,7 @@
 #include "render/dxr_pathtracer.hpp"
 #include "render/shader_source.hpp"
 #include "render/sample_count.hpp"
+#include "../../shaders/shared/frame_sampling.h"
 
 #include <algorithm>
 #include <cmath>
@@ -48,18 +49,6 @@ struct ResolvePush {
     u32 flags;
 };
 static_assert(sizeof(ResolvePush) == 48);
-
-f32 haltonSeqCpu(u32 index, u32 baseVal) {
-    f32 f = 1.0f;
-    f32 r = 0.0f;
-    u32 i = index;
-    while (i > 0u) {
-        f /= static_cast<f32>(baseVal);
-        r += f * static_cast<f32>(i % baseVal);
-        i /= baseVal;
-    }
-    return r;
-}
 
 gpu::GpuTexture createStorageTex(gpu::Dx12Context& ctx, u32 w, u32 h, DXGI_FORMAT fmt, const wchar_t* name) {
     gpu::GpuTexture t = ctx.createTexture2D(w, h, fmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 1, nullptr, name);
@@ -139,11 +128,6 @@ void PathTracerTargets::resize(gpu::Dx12Context& ctx, u32 rW, u32 rH, u32 oW, u3
 // =============================================================================
 // DxrPathTracer
 // =============================================================================
-
-Vec2f DxrPathTracer::computeHaltonJitterPx(u32 sampleIndex) {
-    const u32 phase = (sampleIndex % 16u) + 1u;
-    return {haltonSeqCpu(phase, 2u) - 0.5f, haltonSeqCpu(phase, 3u) - 0.5f};
-}
 
 bool DxrPathTracer::init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir, bool deferPsos) {
     ctx_       = &ctx;
@@ -442,7 +426,7 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     }
 
     // 5. Denoise / Upscale via NVIDIA Streamline (DLSS-RR or DLSS-SR) OR Progressive + Edge-Stopping A-Trous
-    const Vec2f jitterPx = computeHaltonJitterPx(st.sampleIndex);
+    const Vec2f jitterPx = frameStreamlineJitter(st.sampleIndex);
     gpu::DlssCameraParams slCam{};
     slCam.viewCameraRel             = camera.viewCameraRel();
     slCam.projReverseZ              = camera.projReverseZ();

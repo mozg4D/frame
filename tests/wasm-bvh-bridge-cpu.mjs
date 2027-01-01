@@ -112,6 +112,23 @@ export async function wasmBVHBridgeCPU() {
   const checks = [], check = name => checks.push({name, pass: true});
   const parts = closedParts(), expected = build(parts);
   assert.equal(expected.isClosed, true);
+  assert.equal(expected.inward, false);
+  for (const [size,offset] of [[1e-9,0],[.125,1e5]]) {
+    const p=closedParts();
+    p[0]=p[0].map((v,i)=>size*v+(i%3===0?-offset:offset));
+    const closed=build(p);
+    assert.equal(closed.isClosed,true);
+    assert.equal(closed.inward,false);
+    for (const idx of p[2]) for(let i=0;i<idx.length;i+=3) [idx[i+1],idx[i+2]]=[idx[i+2],idx[i+1]];
+    const inside=build(p);
+    assert.equal(inside.isClosed,true);
+    assert.equal(inside.inward,true);
+    assert.deepEqual(probe.run(p),inside);
+    p[4][2]-=3;
+    p[2][2]=p[2][2].slice(0,-3);
+    assert.equal(build(p).isClosed,false);
+  }
+  check('Tiny and translated volumes preserve their outside across reversed winding and open faces');
   assert.equal(expected.triCount, 4);
   assert.deepEqual([expected.boundsMin, expected.boundsMax], [[0,0,0],[2,2,2]]);
   const faces = Array.from({length: 4}, (_, i) => [...expected.triShading.slice(i*4, i*4+4)]).sort((a,b) => a[3]-b[3]);

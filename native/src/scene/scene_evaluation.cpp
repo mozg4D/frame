@@ -4,6 +4,7 @@
 #include "editor/animation_edit.hpp"
 #include "geometry/boolean_kernel.hpp"
 #include "geometry/fast_patch_topology.hpp"
+#include "geometry/rmf_ribbon_plan.hpp"
 #include "geometry/spline_generators.hpp"
 #include "geometry/spline_outline_cage.hpp"
 #include "geometry/spline_sampling.hpp"
@@ -849,31 +850,40 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         fullGpuUploadPending_ = true;
     };
 
-    SplineCageData::Bounds controls;
-    auto evalPatch = [&](const SplineCageData& cage, const SplinePatchOptions& opts, CanonicalMesh& outCm) -> bool {
-        // Floating Origin rebase for distant cages so Float32 GPU/CPU FastPatch keeps full precision (DSG-02..05).
-        Vec3d originM{};
-        const bool rebase = patchControlOrigin(cage, originM, &controls);
+    const auto& evaluate = gpuPatchFn ? gpuPatchFn : hostPatchEvaluator;
+    struct SurfaceTask {
+        RmfRibbonWork work;
+        Vec3d origin{};
+        SplineCageData::Bounds controls;
+        bool ready = false;
+    };
+    auto prepareSurface = [&](SurfaceTask& task, const SplineCageData& cage, SplinePatchOptions opts, CanonicalMesh& mesh) {
+        // Keep the authored controls in Float64 and evaluate a distant cage
+        // around its own origin. Both compute and CPU consumers plan in mm.
         SplineCageData shifted;
-        const SplineCageData* evalCage = &cage;
-        if (rebase) {
+        const auto* source = &cage;
+        if (patchControlOrigin(cage, task.origin, &task.controls)) {
             shifted = cage;
-            for (auto& v : shifted.vertices) v.pos = v.pos - originM;
-            evalCage = &shifted;
+            for (auto& v : shifted.vertices) v.pos = v.pos - task.origin;
+            source = &shifted;
         }
-        const auto& evaluate = gpuPatchFn ? gpuPatchFn : hostPatchEvaluator;
-        if (evaluate && evaluate(*evalCage, opts, outCm) && !outCm.indices.empty()) {
-            if (rebase) outCm.localOrigin = originM;
-            return true;
+        if (evaluate) task.ready = task.work.prepare(*source, opts);
+        else {
+            opts.coordScale = 1000.;
+            task.ready = evaluateSplinePatch(*source, opts, mesh);
         }
-        // Match HTML/WASM & Dx12SplinePatchGenerator: evaluate planar/cell tolerances in millimetres (1000x scene metres).
-        SplineCageData mmCage = *evalCage;
-        rescaleSplineCage(mmCage, 1000.0);
-        if (!evaluateSplinePatch(mmCage, opts, outCm)) return false;
-        for (auto& p : outCm.positions) p = p * 0.001f;
-        if (rebase) outCm.localOrigin = originM;
-        outCm.recomputeBounds();
+    };
+    auto finishSurface = [&](SurfaceTask& task, CanonicalMesh& mesh) {
+        if (!task.ready || (evaluate && !evaluate(task.work, mesh)) || mesh.indices.empty()) return false;
+        mesh.localOrigin = task.origin;
         return true;
+    };
+    SplineCageData::Bounds controls;
+    auto evalPatch = [&](const SplineCageData& cage, const SplinePatchOptions& opts, CanonicalMesh& mesh) {
+        SurfaceTask task;
+        prepareSurface(task, cage, opts, mesh);
+        controls = task.controls;
+        return finishSurface(task, mesh);
     };
 
     auto countDistinctCells = [](const CanonicalMesh& m, const SplineCageData& cg) -> u32 {
@@ -905,7 +915,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         if (!detail) opts.lodScale = 1.0f;
         if (opts.autoLod && !detail) opts.outLodProfile = &lod;
         std::weak_ptr<const RmfRibbonLayout> layout;
-        if (!detail && (gpuPatchFn || hostPatchEvaluator)) opts.outLayout = &layout;
+        if (!detail && evaluate) opts.outLayout = &layout;
         if (k == EntityKind::Spline) {
             const SplineNodeData* sd = splineData(id);
             if (sd && sd->isSurfacePatch && !sd->cage.vertices.empty()) {
@@ -1358,34 +1368,72 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         }
     }
 
-    // Pass 1: SplinePatch surfaces (standalone & parent generator!) + Extrude / Lathe / Sweep
+    // Display profiles read only source curves and their relative frames.
+    // Prepare one independent task per available worker. GPU commands, slot
+    // assignment, pivots and publication retain the original entity order.
+    struct ProfileTask {
+        EntityId owner;
+        SurfaceTask surface;
+        CanonicalMesh mesh;
+        bool built = false, hasInputs = false, planar = false;
+    };
+    const auto activeSurface = [&](u32 i) {
+        const auto id = entityIds_[i].raw;
+        return (flags_[i] & kEntityEnabled) && (!scoped || changedOwners.contains(id) || lodOnlyIds.contains(id));
+    };
+    const auto isProfile = [](EntityKind k) {
+        return k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep;
+    };
+    std::vector<ProfileTask> profiles;
+    size_t nextProfile = 0;
+    auto prepareProfiles = [&](u32 first) {
+        profiles.clear();
+        nextProfile = 0;
+        const u32 width = jobs ? jobs->threadCount() : 1;
+        for (u32 j = first; j < n && profiles.size() < width; ++j)
+            if (isProfile(kinds_[j]) && activeSurface(j)) profiles.emplace_back().owner = entityIds_[j];
+        // Populate the lazy hierarchy indexes before concurrent const reads.
+        ensureChildIndex();
+        ensureConstrainedPoseCache();
+        auto build = [&](u32 begin, u32 end) {
+            for (u32 j = begin; j < end; ++j) {
+                auto& task = profiles[j];
+                ProfileSurface source;
+                task.built = buildGeneratorCage(task.owner, source, ProfilePurpose::Display);
+                task.hasInputs = !source.consumed.empty();
+                if (!task.built) continue;
+                task.planar = !source.planar.indices.empty();
+                if (task.planar) task.mesh = std::move(source.planar);
+                else prepareSurface(task.surface, source.cage, {}, task.mesh);
+            }
+        };
+        const u32 count = static_cast<u32>(profiles.size());
+        if (jobs) jobs->parallelFor(count, 1u, build);
+        else build(0, count);
+    };
     for (u32 i = 0; i < n; ++i) {
+        if (!activeSurface(i)) continue;
         const EntityId id = entityIds_[i];
-        if (scoped && !changedOwners.contains(id.raw) && !lodOnlyIds.contains(id.raw)) continue;
-        if ((flags_[i] & kEntityEnabled) == 0) continue;
         const EntityKind k = kinds_[i];
-
         if (k == EntityKind::Spline || k == EntityKind::SplinePatch) {
             evaluateSplinePatchEntity(i, id);
-        } else if (k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep) {
-            CanonicalMesh generated{};
-            ProfileSurface surface;
-            if (!buildGeneratorCage(id, surface, ProfilePurpose::Display)) {
+        } else if (isProfile(k)) {
+            if (nextProfile == profiles.size()) prepareProfiles(i);
+            auto& task = profiles[nextProfile++];
+            if (!task.built) {
                 const auto* ep = extrudeParams(id);
-                // Keep the last valid fillet during editing. A removed profile
-                // must always clear its old geometry.
-                if (!ep || surface.consumed.empty() ||
+                // A removed profile clears even a previously valid fillet.
+                if (!ep || !task.hasInputs ||
                     std::max({ep->startBevelSize, ep->endBevelSize, ep->bevelSize}) <= 0)
                     clearGeneratedMesh(id);
                 continue;
             }
-            if (!surface.planar.indices.empty()) {
-                generated = std::move(surface.planar);
-                resolvedSplineSummaries_.erase(id.raw);
-            } else if (!evalPatch(surface.cage, {}, generated) || generated.indices.empty()) {
+            auto& generated = task.mesh;
+            if (task.planar) resolvedSplineSummaries_.erase(id.raw);
+            else if (!finishSurface(task.surface, generated)) {
                 clearGeneratedMesh(id);
                 continue;
-            } else resolvedSplineSummaries_[id.raw].controls = controls;
+            } else resolvedSplineSummaries_[id.raw].controls = task.surface.controls;
             if (k == EntityKind::Extrude && !explicitPivots_[i] && generated.bounds.min.x <= generated.bounds.max.x) {
                 if (localPivots_[i] == SceneFrame{}) {
                     const auto& p = generated.bounds.min;

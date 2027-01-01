@@ -149,11 +149,13 @@ public:
     static void initProcessDpiAwareness();
     static bool pumpMessages();
 
-    bool create(Dx12Context& ctx, const std::wstring& title, u32 widthDip, u32 heightDip, bool show = true, bool useStreamlineSwapChain = true);
+    bool create(Dx12Context& ctx, const std::wstring& title, u32 widthDip, u32 heightDip, bool show = true, bool useStreamlineSwapChain = true, bool paceInput = false);
     void destroy();
 
     void handleResizeIfNeeded();
     void present(bool vsync);
+    // False when the scene owner has work before the next swap-chain slot.
+    bool waitForFrame(HANDLE workReady);
 
     HWND             hwnd() const { return hwnd_; }
     u32              width() const { return width_; }
@@ -217,6 +219,8 @@ private:
     Dx12Context*         ctx_  = nullptr;
     HWND                 hwnd_ = nullptr;
     ComPtr<IDXGISwapChain4> swapChain_;
+    HANDLE frameReady_ = nullptr;
+    bool awaitFrame_ = false;
     std::array<ComPtr<ID3D12Resource>, kBackBufferCount> backBuffers_{};
     std::array<u32, kBackBufferCount>                    rtvSlots_{kInvalidU32, kInvalidU32, kInvalidU32};
 

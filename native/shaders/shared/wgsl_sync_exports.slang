@@ -1,5 +1,5 @@
 #include "shared/frame_pbr.slang"
-#include "shared/frame_viewport_math.slang"
+#include "shared/frame_sampling.h"
 #include "shared/frame_patch_math.slang"
 
 // Minimal Slang -> WGSL extraction roots used by tools/sync-slang-wgsl.mjs (Phase 5c).
@@ -36,7 +36,8 @@ void csSyncPtViewport(uint3 dtid : SV_DispatchThreadID,
     float2 du = frameCubeAxisUVDeriv(s.c.xyz, s.b.xyz, axis);
     float  mc = frameMapChannel(s.d, ch);
     float3 pn = framePerturbWorldNormal(s.b.xyz, s.a.xyz, s.c.xyz, uv, du, s.d.xyz, s.c.w);
-    outBuf[dtid.x] = float4(cw + pn, mc + uv.x + du.y);
+    float2 r2 = frameBlueR2(dtid.xy, axis, ch);
+    outBuf[dtid.x] = float4(cw + pn, mc + uv.x + du.y + r2.x);
 }
 
 // 2. PathTracer TRACE_WGSL: equirect + Fresnel + GGX + multi-scatter + Smart Glass + Smart SSS
@@ -84,7 +85,7 @@ void csSyncVpMaterial(uint3 dtid : SV_DispatchThreadID,
     outBuf[dtid.x] = float4(cw, mc + uv.x + uv.y);
 }
 
-// 5. Viewport polygon wire shader: perceptual wireframe contrast modulation
+// 5. Viewport surface lighting and wire contrast
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void csSyncVpWire(uint3 dtid : SV_DispatchThreadID,
@@ -92,7 +93,7 @@ void csSyncVpWire(uint3 dtid : SV_DispatchThreadID,
                   RWStructuredBuffer<float4> outBuf) {
     SyncBuf4 s = inBuf[dtid.x];
     float3 c = frameModulateWireStroke(s.a.xyz, s.b.xyz, s.a.w, s.b.w > 0.5f, s.c.x);
-    outBuf[dtid.x] = float4(c, 1.0f);
+    outBuf[dtid.x] = float4(c, frameVisibleNormal(s.c.xyz, s.d.xyz).x);
 }
 
 // 6. FastPatch COMMON: safe unit/norm, quintic s5, cubic Bezier eval/deriv/tangent, Hermite, idealSpeed

@@ -73,6 +73,38 @@ std::vector<u32> edgeMates(std::span<const u32> indices, std::span<const u32> ro
     return mate;
 }
 
+void OpticalVolume::add(Vec3f a, Vec3f b, Vec3f c) {
+    // Opposite directed edges cancel across shading and UV seams. Stream two
+    // independent edge sums to avoid a second adjacency table per render mesh.
+    auto edge = [&](u64 u, u64 v) {
+        if (u == v) return;
+        const u64 lo = std::min(u, v), hi = std::max(u, v);
+        const u64 first = detail::mixRow(lo ^ std::rotl(hi, 29));
+        const u64 second = detail::mixRow(hi + std::rotl(lo, 17));
+        balance += u < v ? first : -first;
+        check   += u < v ? second : -second;
+    };
+    const auto key = [](Vec3f p) { return detail::mixRow(detail::positionKey(p)); };
+    const u64 i = key(a), j = key(b), k = key(c);
+    edge(i, j);
+    edge(j, k);
+    edge(k, i);
+
+    // Rebase first, then accumulate in double. A change of model units or
+    // distance from the origin must not turn a volume into thin glass.
+    if (!triangles++) origin = {a.x, a.y, a.z};
+    auto relative = [&](Vec3f p) { return Vec3d{p.x, p.y, p.z} - origin; };
+    const f64 term = dot(relative(a), cross(relative(b), relative(c))) - correction;
+    const f64 next = sum + term;
+    correction = (next - sum) - term;
+    sum = next;
+}
+
+ShellWinding OpticalVolume::winding() const {
+    if (triangles < 4 || balance || check || !std::isfinite(sum) || sum == 0) return ShellWinding::Open;
+    return sum > 0 ? ShellWinding::Outward : ShellWinding::Inward;
+}
+
 Topology inspectTopology(std::span<const Vec3f> positions, std::span<const u32> indices,
                          f64 angle, std::optional<std::span<const u32>> patchHard, bool detail,
                          std::vector<u32>* firstRows) {

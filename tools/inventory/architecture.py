@@ -30,6 +30,7 @@ DECISIONS = {
     'Point projection': 'pointProjection',
     'portable camera dependencies': 'parentAssignment',
     'portable transfer camera and channel references': 'parentAssignment',
+    'inspection view': 'uvView',
     'portable cursor zoom': 'cursorZoom',
     'portable navigation plane': 'navigationPlane',
     'portable projected chord parameter': 'chordParameter',
@@ -798,7 +799,7 @@ def architecture(rows, links, sources, index):
             + locate(sources, 'render/dxr_accel.cpp', 'BuildRaytracingAccelerationStructure(',
                      'D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL'),
         'Browser WheelEvent units and Win32 wheel detents enter different event queues':
-            locate(sources, WEB, "onNavigation('wheel',event=>{", 'const unit=event.deltaMode===1?16:')
+            locate(sources, WEB, "onNavigation('wheel',event=>{", 'FrameWasmCore.wheelPixels(event,canvas.clientHeight)', 'wheelPixels(event,height){')
             + locate(sources, 'gpu/win32_window.cpp', 'GET_WHEEL_DELTA_WPARAM(wp)'),
         'The graphics host owns resource fences, LOD installation and draw scheduling':
             locate(sources, WEB, 'async function runFastPatchLodQueue(', 'function bindFastPatchLodToMesh(')

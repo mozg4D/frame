@@ -2029,7 +2029,14 @@ try{
     let pixels=0;for(let i=3;i<rgba.length;i+=4)if(rgba[i]>96)pixels++;return pixels;
   })),[original.colorAsset,winter.colorAsset]);
   assert.ok(coverage[1]<0.45*coverage[0],JSON.stringify(coverage));
-  await assert.rejects(call('scene.update',{id,params:{trunks:9}}));assert.equal((await object(id)).params.trunks,1);
+  await assert.rejects(call('scene.update',{id,params:{trunks:0}}));
+  assert.equal((await object(id)).params.trunks,1);
+  const grove=await call('scene.update',{id,params:{trunks:9}});
+  assert.equal(grove.params.trunks,9);
+  assert.notEqual((await digest(id)).positionsSHA256,summerMesh.positionsSHA256);
+  await call('edit.history',{action:'undo'});
+  assert.equal((await object(id)).params.trunks,1);
+  assert.equal((await digest(id)).positionsSHA256,summerMesh.positionsSHA256);
   const compact=await saved(),stored=await page.evaluate(async({id,data})=>{
     const file=new Blob([Uint8Array.from(atob(data),v=>v.charCodeAt(0))]),records=await FrameHash.index(file);
     const get=async field=>{const row=records.get(FrameHash.address(id,field));return row?FrameHash.read(file,row):null;};

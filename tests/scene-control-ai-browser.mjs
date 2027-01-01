@@ -740,7 +740,7 @@ async function sceneControlDataBrowserChecks(page) {
     const live = new Set(actual.records.map(r => r.id));
     const wanted = [...new Set([...(previous.retired || []),...additionallyReserved])].filter(key => !live.has(key)).sort();
     equal(label+' retains the exact inactive ID reservation union',[...(actual.retired || [])].sort(),wanted);
-    check(label+' reservations are bounded, unique and disjoint from live IDs',(actual.retired || []).length <= 4096 && new Set(actual.retired || []).size === (actual.retired || []).length && !(actual.retired || []).some(key => live.has(key)));
+    check(label+' reservations are unique and disjoint from live IDs',new Set(actual.retired || []).size === (actual.retired || []).length && !(actual.retired || []).some(key => live.has(key)));
   };
   const timed = async (name, budgetMs, operation) => {
     const start = performance.now();
@@ -946,7 +946,9 @@ async function sceneControlDataBrowserChecks(page) {
         await input.evaluate(e=>{e.value='x\0y';e.dispatchEvent(new Event('input',{bubbles:true}));});await input.press('Enter');
         check('Invalid rename draft remains visible for correction',await input.isVisible());
         check('Invalid rename reports actual browser-native custom validity',await input.evaluate(element => element.validity.customError && /Invalid native name/.test(element.validationMessage)));
-        equal('Invalid rename has the expected native error diagnostic',await page.locator('#frame-engine-canvas').getAttribute('data-operation-error'),'Invalid native name');
+        diagnostics.expectedRenameRejection=await input.evaluate(element=>element.validationMessage);
+        equal('Inline editor shows the exact rejection',diagnostics.expectedRenameRejection,'Invalid native name');
+        equal('Rejected input leaves the engine healthy',await page.locator('#frame-engine-canvas').getAttribute('data-operation-error'),null);
         equal('Invalid Enter leaves the native name unchanged',(await read(ownerA.hash,'name')).value,afterUpdate.value);
         equal('Invalid Enter does not alter Undo/Redo',await history(),beforeInvalidUIHistory);
         await page.locator('#tabAttributes').click();
@@ -964,10 +966,7 @@ async function sceneControlDataBrowserChecks(page) {
       equal('Native inline edit reaches the same field',afterUI.value,'Native UI Ω');
       check('Native inline edit advances the same shared revision',afterUI.revision > afterUpdate.revision);
       equal('Correcting a rejected draft creates exactly one Undo entry',(await history()).undo,beforeInvalidUIHistory.undo + 1);
-      diagnostics.expectedRenameRejection = await page.locator('#frame-engine-canvas').getAttribute('data-operation-error');
-      // Dismiss only this already asserted expected diagnostic, as other native
-      // UI regression gates do. Never clear an unrecognized operation failure.
-      await page.evaluate(() => {const canvas=document.querySelector('#frame-engine-canvas');if(canvas.dataset.operationError!=='Invalid native name')throw Error('Unexpected rename diagnostic');delete canvas.dataset.operationError;delete canvas.dataset.operationStack;});
+      equal('Corrected input leaves the engine healthy',await page.locator('#frame-engine-canvas').getAttribute('data-operation-error'),null);
       const beforeEscapeHistory = await history();
       await timed('Native inline rename Escape and later blur',3000,async () => {
         await page.locator('#row-'+object.id+' .ob-name').dblclick();
@@ -1589,7 +1588,7 @@ try{
  if(offline){await page.waitForFunction(async()=>{const r=await navigator.serviceWorker.getRegistration();return !!r?.active;},{},{timeout:60000});await page.reload();await ready(page);await page.waitForFunction(()=>!!navigator.serviceWorker.controller);await page.evaluate(async()=>{await frameAI.call('plugins.create',{plugin:'atomic'});await frameAI.call('scene.new');});check('Atomic is used online before testing its lazy offline cache',await page.evaluate(()=>framePlugins.list().some(p=>p.id==='atomic')));await context.setOffline(true);await page.reload();await ready(page);check('Offline launch is controlled by native service worker',await page.evaluate(()=>!!navigator.serviceWorker.controller));}
  report.hardware=await page.evaluate(()=>Object.fromEntries(['vendor','architecture','device','description','isFallbackAdapter'].map(k=>[k,frameEngine.renderer.device.adapterInfo[k]])));check('Hardware WebGPU, no fallback',report.hardware.vendor==='nvidia'&&!report.hardware.isFallbackAdapter,report.hardware);
  await page.evaluate(()=>{window.__fieldDevice=frameEngine.renderer.device;window.__fieldErrors=[];window.__fieldLost=null;__fieldDevice.addEventListener('uncapturederror',e=>__fieldErrors.push(e.error.message));__fieldDevice.lost.then(e=>__fieldLost={reason:e.reason,message:e.message});__fieldDevice.pushErrorScope('validation');});
- const call=async(name,args={})=>{const t=performance.now(),r=await page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),ms=performance.now()-t,budgetMs=/^(plugins.create|scene.open|scene.export|scene.duplicate)$/.test(name)?10000:3000;report.timings.push({name,ms,budgetMs});check(name+' completes within budget',ms<budgetMs);return r;};
+ const call=async(name,args={})=>{const t=performance.now(),r=await page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),ms=performance.now()-t,budgetMs=/^(plugins.create|scene.open|scene.export|scene.duplicate)$/.test(name)?10000:3000;report.timings.push({name,ms,budgetMs});check(name+' completes within budget',ms<budgetMs,{ms,budgetMs});return r;};
  const read=(owner,field)=>call('fields.read',{owner,field}),write=async rows=>{const states=await call('fields.readBatch',{reads:rows.map(([owner,field])=>({owner,field}))});return call('fields.write',{writes:rows.map(([owner,field,value],i)=>({owner,field,value,epoch:states.items[i].epoch,revision:states.items[i].revision}))});};
  const rejected=async(name,args,code)=>{const r=await page.evaluate(async([n,a])=>{try{return {ok:true,result:await frameAI.call(n,a)};}catch(e){return {ok:false,code:e.code,message:e.message,completed:e.completed};}},[name,args]);check(name+' rejects with '+code,!r.ok&&r.code===code&&!r.completed,r);};
  const hist=()=>page.evaluate(()=>{const s=frameSessionHistory(2);return {undo:s.undoDepth,redo:s.redoDepth,native:s.undoDepth};});

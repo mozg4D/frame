@@ -1172,7 +1172,6 @@ u32 Dx12Context::acquireStagedCopySlot() {
     slot.uploadOffset = 0;
     slot.copies.clear();
     slot.uniqueTargets.clear();
-    slot.uniqueGpuSources.clear();
     activeStagedCopySlot_ = chosen;
     return chosen;
 }
@@ -1222,47 +1221,28 @@ void Dx12Context::queueBufferUpload(GpuBuffer& dstBuffer, u64 dstOffset, const v
     }
 }
 
-void Dx12Context::queueGpuBufferCopy(GpuBuffer& dstBuffer,
-                                     u64 dstOffset,
-                                     const GpuBuffer& srcBuffer,
-                                     u64 srcOffset,
-                                     u64 sizeBytes) {
-    if (sizeBytes == 0 || !dstBuffer.valid() || !srcBuffer.valid() || dstBuffer.resource.Get() == srcBuffer.resource.Get()) {
+void Dx12Context::BufferGrowth::record(ID3D12GraphicsCommandList7* cmd) const {
+    auto src = makeBufferBarrier(source, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
+                                 D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+    emitBarriers(cmd, {&src, 1}, {});
+    cmd->CopyBufferRegion(destination, 0, source, 0, bytes);
+    auto dst = makeBufferBarrier(destination, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL,
+                                 D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+    emitBarriers(cmd, {&dst, 1}, {});
+}
+
+void Dx12Context::preserveBuffer(const GpuBuffer& source, const GpuBuffer& destination) {
+    FRAME_ASSERT(source.sizeBytes < destination.sizeBytes);
+    BufferGrowth move{source.resource.Get(), destination.resource.Get(), source.sizeBytes};
+    if (frameRecordingMask_) {
+        move.record(frameCmds_[activeFrameIdx_].cmdList.Get());
         return;
     }
-
-    if (frameRecordingMask_ != 0u) {
-        auto* cmd = frameCmds_[activeFrameIdx_].cmdList.Get();
-        D3D12_BUFFER_BARRIER pre[2]{
-            makeBufferBarrier(srcBuffer.resource.Get(), D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
-                              D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE),
-            makeBufferBarrier(dstBuffer.resource.Get(), D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
-                              D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST),
-        };
-        emitBarriers(cmd, pre, {});
-        cmd->CopyBufferRegion(dstBuffer.resource.Get(), dstOffset, srcBuffer.resource.Get(), srcOffset, sizeBytes);
-        D3D12_BUFFER_BARRIER post[2]{
-            makeBufferBarrier(srcBuffer.resource.Get(), D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL,
-                              D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
-            makeBufferBarrier(dstBuffer.resource.Get(), D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL,
-                              D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
-        };
-        emitBarriers(cmd, post, {});
-        return;
-    }
-
-    const u32 slotIdx = acquireStagedCopySlot();
-    StagedCopySlot& slot = stagedCopyPool_[slotIdx];
-    ID3D12Resource* dstRes = dstBuffer.resource.Get();
-    ID3D12Resource* srcRes = srcBuffer.resource.Get();
-    slot.copies.push_back({dstRes, dstOffset, srcRes, srcOffset, sizeBytes});
-    if (std::find(slot.uniqueTargets.begin(), slot.uniqueTargets.end(), dstRes) == slot.uniqueTargets.end()) {
-        slot.uniqueTargets.push_back(dstRes);
-    }
-    if (std::find(slot.uniqueGpuSources.begin(), slot.uniqueGpuSources.end(), srcRes) == slot.uniqueGpuSources.end() &&
-        std::find(slot.uniqueTargets.begin(), slot.uniqueTargets.end(), srcRes) == slot.uniqueTargets.end()) {
-        slot.uniqueGpuSources.push_back(srcRes);
-    }
+    // A repeated resize must observe all writes to the previous allocation.
+    if (activeStagedCopySlot_ != kInvalidU32 && !stagedCopyPool_[activeStagedCopySlot_].copies.empty())
+        flushStagedUploads();
+    const auto index = acquireStagedCopySlot();
+    stagedCopyPool_[index].growth.push_back(move);
 }
 
 u64 Dx12Context::flushStagedUploads() {
@@ -1271,23 +1251,15 @@ u64 Dx12Context::flushStagedUploads() {
     activeStagedCopySlot_ = kInvalidU32;
 
     StagedCopySlot& slot = stagedCopyPool_[slotIdx];
-    if (slot.copies.empty()) return lastSignaledDirectFence_;
+    if (slot.copies.empty() && slot.growth.empty()) return lastSignaledDirectFence_;
 
     DX_CHECK(slot.allocator->Reset());
     DX_CHECK(slot.cmdList->Reset(slot.allocator.Get(), nullptr));
+    for (const auto& move : slot.growth) move.record(slot.cmdList.Get());
+    slot.growth.clear();
 
     std::vector<D3D12_BUFFER_BARRIER> barriers;
-    barriers.reserve(slot.uniqueTargets.size() + slot.uniqueGpuSources.size());
-    for (ID3D12Resource* srcRes : slot.uniqueGpuSources) {
-        if (std::find(slot.uniqueTargets.begin(), slot.uniqueTargets.end(), srcRes) == slot.uniqueTargets.end()) {
-            barriers.push_back(makeBufferBarrier(
-                srcRes,
-                D3D12_BARRIER_SYNC_ALL,
-                D3D12_BARRIER_SYNC_COPY,
-                D3D12_BARRIER_ACCESS_COMMON,
-                D3D12_BARRIER_ACCESS_COPY_SOURCE));
-        }
-    }
+    barriers.reserve(slot.uniqueTargets.size());
     for (ID3D12Resource* dstRes : slot.uniqueTargets) {
         barriers.push_back(makeBufferBarrier(
             dstRes,
@@ -1303,16 +1275,6 @@ u64 Dx12Context::flushStagedUploads() {
     }
 
     barriers.clear();
-    for (ID3D12Resource* srcRes : slot.uniqueGpuSources) {
-        if (std::find(slot.uniqueTargets.begin(), slot.uniqueTargets.end(), srcRes) == slot.uniqueTargets.end()) {
-            barriers.push_back(makeBufferBarrier(
-                srcRes,
-                D3D12_BARRIER_SYNC_COPY,
-                D3D12_BARRIER_SYNC_ALL,
-                D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                D3D12_BARRIER_ACCESS_SHADER_RESOURCE));
-        }
-    }
     for (ID3D12Resource* dstRes : slot.uniqueTargets) {
         barriers.push_back(makeBufferBarrier(
             dstRes,
@@ -1329,7 +1291,6 @@ u64 Dx12Context::flushStagedUploads() {
     slot.fenceValue = signalDirectQueue();
     slot.copies.clear();
     slot.uniqueTargets.clear();
-    slot.uniqueGpuSources.clear();
     return slot.fenceValue;
 }
 

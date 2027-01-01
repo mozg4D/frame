@@ -156,7 +156,7 @@ bool Win32Window::pumpMessages() {
     return true;
 }
 
-bool Win32Window::create(Dx12Context& ctx, const std::wstring& title, u32 widthDip, u32 heightDip, bool show, bool useStreamlineSwapChain) {
+bool Win32Window::create(Dx12Context& ctx, const std::wstring& title, u32 widthDip, u32 heightDip, bool show, bool useStreamlineSwapChain, bool paceInput) {
     ctx_ = &ctx;
     HINSTANCE hInst = GetModuleHandleW(nullptr);
 
@@ -231,6 +231,7 @@ bool Win32Window::create(Dx12Context& ctx, const std::wstring& title, u32 widthD
     scd.AlphaMode   = DXGI_ALPHA_MODE_IGNORE;
     scd.Flags       = ctx.caps().tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
 
+    if (paceInput) scd.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     ComPtr<IDXGISwapChain1> sc1;
     // Match DXGI factory & D3D12 queue proxy parity: native factory MUST receive native queue (never an SL proxy queue!).
     IDXGIFactory7*      scFactory = useStreamlineSwapChain ? ctx.swapChainFactory() : ctx.factory();
@@ -238,6 +239,10 @@ bool Win32Window::create(Dx12Context& ctx, const std::wstring& title, u32 widthD
     DX_CHECK(scFactory->CreateSwapChainForHwnd(scQueue, hwnd_, &scd, nullptr, nullptr, &sc1));
     DX_CHECK(ctx.factory()->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER));
     DX_CHECK(sc1.As(&swapChain_));
+    if (paceInput) {
+        frameReady_ = swapChain_->GetFrameLatencyWaitableObject();
+        awaitFrame_ = true;
+    }
 
     createBackBufferRtvs();
     pendingResize_    = false;
@@ -254,6 +259,9 @@ void Win32Window::destroy() {
     releasePointerLock();
     if (ctx_) ctx_->waitIdle();
     releaseBackBufferRtvs();
+    if (frameReady_) CloseHandle(frameReady_);
+    frameReady_ = nullptr;
+    awaitFrame_ = false;
     swapChain_.Reset();
     if (hwnd_) {
         SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
@@ -297,7 +305,8 @@ void Win32Window::handleResizeIfNeeded() {
 
     ctx_->waitIdle();
     releaseBackBufferRtvs();
-    const UINT flags = ctx_->caps().tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    UINT flags = ctx_->caps().tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    if (frameReady_) flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     DX_CHECK(swapChain_->ResizeBuffers(kBackBufferCount, pendingWidth_, pendingHeight_, DXGI_FORMAT_R8G8B8A8_UNORM, flags));
     width_  = pendingWidth_;
     height_ = pendingHeight_;
@@ -310,8 +319,26 @@ void Win32Window::present(bool vsync) {
     const UINT syncInterval = vsync ? 1 : 0;
     const UINT flags        = (!vsync && ctx_->caps().tearingSupported) ? DXGI_PRESENT_ALLOW_TEARING : 0;
     const HRESULT hr = swapChain_->Present(syncInterval, flags);
+    awaitFrame_ = vsync && hr == S_OK;
     if (hr != DXGI_STATUS_OCCLUDED && hr != DXGI_ERROR_WAS_STILL_DRAWING) {
         DX_CHECK(hr);
+    }
+}
+
+bool Win32Window::waitForFrame(HANDLE workReady) {
+    if (!frameReady_ || !awaitFrame_) return true;
+    // Prefer a ready slot. While the compositor is busy the scene thread can
+    // answer commands, including a second input waiting on the first reply.
+    const HANDLE handles[] = {frameReady_, workReady};
+    for (;;) {
+        const DWORD ready = MsgWaitForMultipleObjectsEx(2, handles, INFINITE, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE);
+        if (ready == WAIT_OBJECT_0 + 1) return false;
+        if (ready != WAIT_OBJECT_0 + 2) {
+            awaitFrame_ = false;
+            return true;
+        }
+        MSG msg{};
+        PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
     }
 }
 

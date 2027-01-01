@@ -17,7 +17,7 @@
 #include "geometry/retopology.hpp"
 #include "geometry/spline_edit.hpp"
 #include "geometry/spline_line_cut.hpp"
-#include "geometry/spline_patch.hpp"
+#include "tests/spline_fixture.hpp"
 #include "scene/scene_store.hpp"
 #include "scene/viewport_camera.hpp"
 

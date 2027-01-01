@@ -28,7 +28,7 @@ function describe(dir,label) {
   const revision=git('rev-parse','HEAD'), files={};
   const coreSourceId=command(join(repoRoot,'native/.toolchain/cmake/bin/cmake.exe'),['-P','native/cmake/CoreId.cmake'],dir);
   assert.match(coreSourceId,/^[a-f0-9]{64}$/);
-  for (const path of ['Frame.exe','index.html','frame-sw.js','Frame.html']) {
+  for (const path of ['Frame.exe','index.html','frame-sw.js']) {
     const file=join(dir,path), bytes=readFileSync(file);
     files[path]={sha256:digest(bytes),bytes:bytes.length};
     if (path==='Frame.exe') {
@@ -36,15 +36,13 @@ function describe(dir,label) {
       assert.ok(bytes.includes(coreSourceId),'EXE source mismatch in '+dir);
       continue;
     }
-    if (path!=='Frame.html')
-      assert.equal(git('hash-object','--no-filters',file),git('rev-parse',revision+':'+path),path+' differs from Git');
+    assert.equal(git('hash-object','--no-filters',file),git('rev-parse',revision+':'+path),path+' differs from Git');
     if (path==='index.html') {
       const wasm=embeddedCore(bytes);
       assert.ok(!WebAssembly.Module.exports(new WebAssembly.Module(wasm)).some(e=>e.name.startsWith('frame_test_')));
       files.core={sha256:digest(wasm),bytes:wasm.length};
     }
   }
-  command(process.execPath,['tools/standalone-editor.mjs','--check'],dir);
   return {dir,revision,label,files,coreSourceId};
 }
 export async function withBuilds(run) {

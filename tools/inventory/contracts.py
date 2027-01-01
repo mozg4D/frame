@@ -1343,6 +1343,12 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, "name === 'app.describe' && deps.augmentDescribe", 'FrameWasmCore.editorSessionExec('),
         'Share canonical API version, units, capability notes and catalog-derived Hub tool schemas across Desktop, PWA and MCP Hub via live WasmDocumentSession.',
         'U13a', 'shared')
+    add('uv.window', 'inspection view',
+        locate(sources, 'core/pure_math.cpp', 'bool UvView::fit(', 'bool UvView::pan(', 'bool UvView::wheel(') +
+        locate(sources, 'ui/editor_ui_windows.cpp', 'uvView_.fit(', 'uvView_.pan(', 'uvView_.wheel(') +
+        locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_uv_view(') +
+        locate(sources, WEB, 'core.uvView(0,', 'core.uvView(1,', 'core.uvView(2,', 'ex.frame_wasm_uv_view('),
+        'Fit UV bounds, pan and keep the cursor anchor with a normalized view.', 'U5', 'shared')
     add('uv.window', 'host UV window lifecycle adapter',
         locate(sources, 'editor/frame_ai_animation.cpp', handlers['uv.window'], 'state->viewport.uvWindow') +
         locate(sources, APP, 'hostUvWindowRuntime->openOrFocus =') +
@@ -1609,8 +1615,8 @@ def public_rows(scan, sources, registry):
     add('Cursor zoom', 'portable cursor zoom',
         locate(sources, math, 'bool solveCursorZoom(') +
         locate(sources, camera, 'void ViewportCamera::zoomAtCursor(', 'if (!solveCursorZoom(') +
-        locate(sources, adapter, 'frame_wasm_cursor_zoom_v1(', 'frame::solveCursorZoom(') +
-        locate(sources, WEB, 'function zoomAt(', 'FrameWasmCore.cursorZoom(', 'ex.frame_wasm_cursor_zoom_v1('),
+        locate(sources, adapter, 'frame_wasm_cursor_zoom(', 'frame::solveCursorZoom(') +
+        locate(sources, WEB, 'function zoomAt(', 'FrameWasmCore.cursorZoom(', 'ex.frame_wasm_cursor_zoom('),
         'Apply perspective or orthographic zoom about cursor depth even for a nearby spline sample.', 'U3', 'shared')
     add('Cursor zoom', 'portable navigation plane',
         locate(sources, math, 'bool navigationPlaneMm(') +

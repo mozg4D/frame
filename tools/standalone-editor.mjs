@@ -1,7 +1,8 @@
 // Build an independent editor. Keep the served index and the Player's
 // source identity identical, with no second WASM copy inside an export.
 import {embeddedCore} from './embedded-core.mjs';
-import {readFile, readdir, writeFile} from 'node:fs/promises';
+import {mkdir, readFile, readdir, writeFile} from 'node:fs/promises';
+import {pathToFileURL} from 'node:url';
 import {gzipSync} from 'node:zlib';
 
 const root = new URL('../', import.meta.url);
@@ -10,18 +11,8 @@ const mime = {
   html:'text/html', js:'text/javascript', json:'application/json',
   font:'application/octet-stream', svg:'image/svg+xml', hash:'application/x-frame-hash', webp:'image/webp'
 };
-const files = ['index.html', 'font', 'frame-icon.svg', 'plugins/index.json', 'plugins/icons.json'];
-for (const manifest of JSON.parse(await read('plugins/index.json'))) {
-  const dir = 'plugins/' + manifest.slice(0, manifest.lastIndexOf('/') + 1);
-  files.push('plugins/' + manifest, dir + 'plugin.js', dir + 'icon.svg');
-}
-for (const [dir, suffix] of [['models','.hash'], ['textures','.webp']]) {
-  for (const file of (await readdir(new URL(dir, root))).sort()) {
-    if (file.endsWith(suffix)) files.push(dir + '/' + file);
-  }
-}
 
-// This bootstrap runs only in Frame.html. Blob URLs stay valid for the
+// This bootstrap runs only in the offline editor. Blob URLs stay valid for the
 // document's lifetime, including dynamic imports and Save as HTML.
 async function openEditor(archive) {
   const base = new URL('.', location.href);
@@ -53,7 +44,7 @@ async function openEditor(archive) {
       deferred.delete(href);
     }
     const url = urls.get(href);
-    if (!url) throw Error('Resource missing from Frame.html: ' + path);
+    if (!url) throw Error('Missing offline resource: ' + path);
     return url;
   };
   const editor = source.replace('<link rel="manifest" href="./manifest.webmanifest">', '')
@@ -64,20 +55,36 @@ async function openEditor(archive) {
   document.close();
 }
 
-const archive = [];
-for (const path of files) {
-  const data = await read(path);
-  const type = mime[path.split('.').pop()];
-  if (!type) throw Error('Unknown resource type ' + path);
-  if (path === 'index.html') embeddedCore(data);
-  const bytes = path === 'font' ? data : gzipSync(data, {level:9});
-  archive.push([path, type, bytes.toString('base64').match(/.{1,8192}/g)]);
+export async function writeOfflineEditor(output) {
+  const files = ['index.html', 'font', 'frame-icon.svg', 'plugins/index.json', 'plugins/icons.json'];
+  for (const manifest of JSON.parse(await read('plugins/index.json'))) {
+    const dir = 'plugins/' + manifest.slice(0, manifest.lastIndexOf('/') + 1);
+    files.push('plugins/' + manifest, dir + 'plugin.js', dir + 'icon.svg');
+  }
+  for (const [dir, suffix] of [['models','.hash'], ['textures','.webp']]) {
+    for (const file of (await readdir(new URL(dir, root))).sort()) {
+      if (file.endsWith(suffix)) files.push(dir + '/' + file);
+    }
+  }
+  const archive = [];
+  for (const path of files) {
+    const data = await read(path);
+    const type = mime[path.split('.').pop()];
+    if (!type) throw Error('Unknown resource type ' + path);
+    if (path === 'index.html') embeddedCore(data);
+    const bytes = path === 'font' ? data : gzipSync(data, {level:9});
+    archive.push([path, type, bytes.toString('base64').match(/.{1,8192}/g)]);
+  }
+  const html = '<!doctype html>\n<html lang="en"><meta charset="utf-8"><title>Frame</title><body>\n<script>\n(' +
+    openEditor.toString() + ')([' + archive.map(row => JSON.stringify(row).replaceAll('<', '\\u003c')).join(',\n') +
+    ']).catch(error=>{document.body.textContent=error.message;console.error(error);});\n</script></body></html>\n';
+  await writeFile(output, html);
+  return Buffer.byteLength(html);
 }
-const html = '<!doctype html>\n<html lang="en"><meta charset="utf-8"><title>Frame</title><body>\n<script>\n(' +
-  openEditor.toString() + ')([' + archive.map(row => JSON.stringify(row).replaceAll('<', '\\u003c')).join(',\n') +
-  ']).catch(error=>{document.body.textContent=error.message;console.error(error);});\n</script></body></html>\n';
-const output = new URL('Frame.html', root);
-if (process.argv.includes('--check')) {
-  if ((await readFile(output, 'utf8')).replaceAll('\r\n','\n') !== html) throw Error('Stale Frame.html');
-} else await writeFile(output, html);
-console.log('Frame.html', Buffer.byteLength(html), 'bytes,', files.length, 'embedded resources');
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  const dir = new URL('native/build/offline/', root);
+  await mkdir(dir, {recursive:true});
+  const size = await writeOfflineEditor(new URL('index.html',dir));
+  console.log('native/build/offline/index.html', size, 'bytes');
+}

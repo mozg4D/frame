@@ -315,7 +315,7 @@ function materialFixture(html,core){
  const nativeValue=(hash,field)=>field==='projection'?projections.get(hash):undefined;
  const scope=extractBetween(html,'let renderMaterialCache=','function appearanceId(');assert.ok(hasCode(scope,'function currentRenderMaterialCache('));
  const source=scope+'\n'+replaceCode(extract('projectionNormalMatrix','projectionOwner'),'function projectionMatrix(','function nativeProjectionMatrix(')+'\nfunction projectionMatrix(mesh){counters.projectionBuilds++;return nativeProjectionMatrix(mesh);}\n'+extract('releaseMaterialTable','releaseMaterialState');
- const api=Function('scene','FrameHash','materialLibraryGPU','ensureImportedUV','localMeshBox','polygonSet','makeGPUBuffer','releaseGPU','GPUBufferUsage','nativeValue','FM','meshAllocator','counters','renderer',source+';return {materialMeshGPU,releaseMaterialTable,projectionMatrix,withRenderMaterials,invalidateRenderMaterials,currentRenderMaterialCache};')(scene,FrameHash,()=>{counters.materialCalls=(counters.materialCalls||0)+1;return state;},mesh=>mesh.uv,mesh=>mesh.box,id=>sets.get(id),(device,descriptor)=>allocate(descriptor.label,descriptor.size),releaseGPU,GPUBufferUsage,nativeValue,FM,()=>allocate,counters,r);
+ const api=Function('scene','FrameHash','materialLibraryGPU','ensureImportedUV','localMeshBox','polygonSet','makeGPUBuffer','releaseGPU','GPUBufferUsage','nativeValue','FM','meshAllocator','counters','renderer',source+';return {materialMeshGPU,rebindPatchMaterials,releaseMaterialTable,projectionMatrix,withRenderMaterials,invalidateRenderMaterials,currentRenderMaterialCache};')(scene,FrameHash,()=>{counters.materialCalls=(counters.materialCalls||0)+1;return state;},mesh=>mesh.uv,mesh=>mesh.box,id=>sets.get(id),(device,descriptor)=>allocate(descriptor.label,descriptor.size),releaseGPU,GPUBufferUsage,nativeValue,FM,()=>allocate,counters,r);
  const library=ids=>{const value=new Proxy([...ids],{get(target,key,receiver){if(key==='map'||key==='join')counters.libraryScans++;if(typeof key==='string'&&/^\d+$/.test(key))counters.libraryReads++;return Reflect.get(target,key,receiver);}});scene.records.set('library',{value});return value;};
  const mesh=(hash='source',source=null)=>({hashId:hash,materialTags:[{materialUID:'a'}],appearanceKey:'base:a',positions:source?.positions||allocate(hash+' positions'),indices:source?.indices||allocate(hash+' indices'),normals:allocate(hash+' normals'),connected:{flags:allocate(hash+' flags')},renderIndices:allocate(hash+' render indices'),shadingBindGroup:{},drawIds:new Map([[0,allocate(hash+' draw IDs')]]),objectFrame:allocate(hash+' frame'),frameWorld:FM.I(),box:{min:[-2,-3,-4],max:[8,17,26]},triangleCount:24,...source?{replicaSource:source}:{}});
  const mask=(token,words=[0x5,0xa],byteLength=words.length*4)=>{const resource=allocate(token,words.length*4);resource.bytes.set(new Uint8Array(Uint32Array.from(words).buffer));const set={token,resource,count:words.length,byteLength};sets.set(token,set);return set;};
@@ -351,6 +351,22 @@ async function materialBindingCacheChecks(root=new URL('../',import.meta.url)){
   const f=fixture(html),m=f.mesh();f.library(['a','b']);f.mask('mask-one',[1]);m.materialTags=[{materialUID:'a'},{materialUID:'b',mask:'mask-one'}];m.appearanceKey='masked:one';f.invoke(m);const before=m.materialTable,group=m.materialBindings.groups.get(m).group;
   f.mask('mask-two',[2]);m.materialTags=[{materialUID:'a'},{materialUID:'b',mask:'mask-two'}];m.appearanceKey='masked:two';f.invoke(m);assert.ok(before.destroyed);assert.equal(f.words(m).at(-1),2);assert.notEqual(m.materialBindings.groups.get(m).group,group);
   const table=m.materialTable,groups=f.counters.groups;m.shadingBindGroup={};f.invoke(m);assert.equal(m.materialTable,table);assert.equal(f.counters.groups,groups+1);
+ });
+ check('A patch changing LOD between path tracing and raster rebinds only that replica in the same frame',()=>{
+  const f=fixture(html),source=f.mesh(),m=f.mesh('copy',source);
+  f.r.materialState=f.state;f.library(['a']);
+  f.api.withRenderMaterials(()=>{
+   const parent=f.invoke(source),before=f.invoke(m),table=m.materialTable,cache=f.api.currentRenderMaterialCache();
+   cache.uv.set(m,{});cache.ensuredUV.set(m,{});
+   m.positions=f.allocate('another tier');m.normals=f.allocate('tier normals');m.shadingBindGroup={};
+   f.api.rebindPatchMaterials(m,{});
+   assert.ok(!cache.uv.has(m)&&!cache.ensuredUV.has(m));
+   assert.equal(f.invoke(source),parent);
+   assert.notEqual(f.invoke(m),before);
+   assert.equal(m.materialTable,table);
+   assert.equal(f.binding(m,0).buffer,m.positions);
+   assert.equal(f.binding(m,3).buffer,m.normals);
+  });
  });
  check('UV replacement, geometry replacement and paged parts bind current native resources',()=>{
   const f=fixture(html),m=f.mesh();f.library(['a']);m.uv={resource:f.allocate('UV one')};f.invoke(m);assert.equal(f.binding(m,11).buffer,m.uv.resource);
@@ -545,14 +561,24 @@ export async function splineHighlightWorkChecks() {
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),source=extractBetween(html,'let splineHighlightState=null;','function clearSplineWire('),checks=[];
 function fixture(count=10000){
  const counters={world:0,active:0,owners:0,allocations:0,writes:0},owners=new Map(),displays=new Map(),identity=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
- const display=i=>({hash:String(i),selection:new Set(),selectionRevision:0,lineValues:new Float32Array(6),ranges:new Map([['edge',{line:0,length:6}]]),data:{},buffers:[],groups:[]});for(let i=0;i<count;i++){const d=display(i);displays.set(d.hash,d);owners.set(d.hash,{hash:d.hash});}
+ const display=i=>{const d={hash:String(i),selection:new Set(),selectionRevision:0,lineValues:new Float32Array(6),ranges:new Map([['edge',{line:0,length:6}]]),data:{},buffers:[],groups:[]};prepare(env.renderer,d);return d;};
  const env={scene:{meshes:Array.from({length:count},()=>({objectFrame:{},splineHighlightActive:false}))},elementMode:'object',objectSelection:[],splineHover:null,renderer:{device:{queue:{writeBuffer(){counters.writes++;}}}},splineDisplays:displays,frameNodeByHash(hash){counters.owners++;return owners.get(hash);},objectWorld(){counters.world++;return identity;},FrameSpline:{isActive(){counters.active++;return false;},isEditable(){return true;},componentEdges(data,selection){return selection;},generatorSources(){return [];}},makeGPUBuffer(){counters.allocations++;return {};},GPUBufferUsage:{STORAGE:1,COPY_DST:2},releaseGPU(){},FM:{},splineWireSlot(){throw Error('Unexpected endpoint mapping');}};
- const sync=Function('env',`with(env){${source};return syncSplineHighlights;}`)(env);return {env,counters,displays,display,sync};
+ const {sync,prepare}=Function('env',`with(env){${source};return {sync:syncSplineHighlights,prepare:prepareSplineLineFlags};}`)(env);
+ for(let i=0;i<count;i++){const d=display(i);displays.set(d.hash,d);owners.set(d.hash,{hash:d.hash});}
+ return {env,counters,displays,display,sync,prepare};
 }
 function check(name,fn){fn();checks.push({name,pass:true});}
 check('10000 inactive cages allocate once and camera/affine changes perform no world-frame or active-source queries',()=>{const f=fixture();f.sync();assert.equal(f.counters.allocations,10000);assert.equal(f.counters.world,0);assert.equal(f.counters.active,0);const before={...f.counters};for(let i=0;i<10;i++)f.sync();assert.deepEqual(f.counters,before);});
 check('Edge selection uploads highlights and switching back clears exactly before entering the idle path',()=>{const f=fixture(2);f.sync();f.env.elementMode='edge';f.env.objectSelection=['0'];const d=f.displays.get('0');d.selection.add('edge');d.selectionRevision++;f.sync();assert.equal(d.lineStates[0],1);assert.equal(f.counters.world,2);f.env.elementMode='object';f.sync();assert.equal(d.lineStates[0],0);const before={...f.counters};f.env.splineHover={hash:'0',key:'edge',segment:true};f.sync();assert.deepEqual(f.counters,before,'irrelevant component hover does not rebuild zero object-mode edge states');});
-check('New and same-count replacement displays allocate their current line flags in inactive modes',()=>{const f=fixture(3);f.sync();const before=f.counters.allocations;const next=f.display(1);f.displays.set('1',next);f.sync();assert.equal(f.counters.allocations,before+1);assert(next.lineFlags);const added=f.display(9);f.displays.set('9',added);f.sync();assert.equal(f.counters.allocations,before+2);assert(added.lineFlags);});
+check('New and same-count replacement displays allocate their current line flags in inactive modes',()=>{const f=fixture(3);f.sync();const before=f.counters.allocations;const next=f.display(1);assert(next.lineFlags);f.displays.set('1',next);f.sync();assert.equal(f.counters.allocations,before+1);assert(next.lineFlags);const added=f.display(9);f.displays.set('9',added);f.sync();assert.equal(f.counters.allocations,before+2);assert(added.lineFlags);});
+check('A published cage has bindable flags before any camera or highlight pass and after a sample count change',()=>{
+ const f=fixture(1),d=f.displays.get('0'),first=d.lineFlags;
+ assert.ok(first);assert.equal(d.lineStates.length,1);
+ d.groups.push(new Map());d.lineValues=new Float32Array(18);f.prepare(f.env.renderer,d);
+ assert.ok(d.lineFlags);assert.notEqual(d.lineFlags,first);assert.deepEqual(d.buffers,[d.lineFlags]);
+ assert.equal(d.groups.length,0);assert.equal(d.lineStates.length,3);assert.equal(f.counters.writes,0);
+ f.prepare(f.env.renderer,d);f.sync();assert.equal(f.counters.allocations,2);
+});
 check('Selected hover states remain exact in edge and polygon modes',()=>{const f=fixture(1);f.env.elementMode='polygon';f.env.objectSelection=['0'];f.env.splineHover={hash:'0',key:'edge',cell:true};const d=f.displays.get('0');d.selection.add('edge');f.sync();assert.equal(d.lineStates[0],3);f.env.splineHover=null;d.selectionRevision++;f.sync();assert.equal(d.lineStates[0],1);});
 const report={pass:true,native:false,sourceSHA256:createHash('sha256').update(html).digest('hex'),checks};await mkdir(new URL('results/',import.meta.url),{recursive:true});await writeFile(new URL('results/spline-highlight-work.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
     return finalizeCapturedScript("splineHighlightWork", _logs);

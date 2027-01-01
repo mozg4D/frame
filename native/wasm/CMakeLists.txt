@@ -415,7 +415,8 @@ set(CORE_IO_EXPORTS
     _frame_wasm_target_orient
     _frame_wasm_pick_chord_v1
     _frame_wasm_navigation_winner_v1
-    _frame_wasm_cursor_zoom_v1
+    _frame_wasm_cursor_zoom
+    _frame_wasm_uv_view
     _frame_wasm_navigation_plane_v1
     _frame_wasm_anim_segment_control
     _frame_wasm_anim_curve_handles

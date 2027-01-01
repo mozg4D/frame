@@ -16,69 +16,6 @@ namespace frame {
 
 namespace {
 
-// Fast quantized position-edge check to detect watertight closed solids (enables hardware backface culling
-// in Mesh Shader SV_CullPrimitive while keeping open CAD sheets 100% two-sided in the exact same draw call!).
-bool detectClosedSolid(const CanonicalMesh& mesh) {
-    const size_t triCount = mesh.indices.size() / 3;
-    if (triCount < 4 || mesh.positions.empty()) return false;
-
-    const f32 scale = std::max(mesh.sphere.r, 1e-3f);
-    const f32 invGrid = 10000.0f / scale;
-
-    auto posKey = [&](u32 idx) -> u64 {
-        const Vec3f& p = mesh.positions[idx];
-        const i64 qx = static_cast<i64>(std::llround(p.x * invGrid));
-        const i64 qy = static_cast<i64>(std::llround(p.y * invGrid));
-        const i64 qz = static_cast<i64>(std::llround(p.z * invGrid));
-        const u64 ux = static_cast<u64>(qx) & 0x1FFFFFull;
-        const u64 uy = static_cast<u64>(qy) & 0x1FFFFFull;
-        const u64 uz = static_cast<u64>(qz) & 0x1FFFFFull;
-        return ux | (uy << 21) | (uz << 42);
-    };
-
-    struct EdgeCount { i32 balance = 0; u32 uses = 0; };
-    std::unordered_map<u64, EdgeCount> edges;
-    edges.reserve(triCount * 2);
-
-    auto addEdge = [&](u64 ka, u64 kb) {
-        if (ka == kb) return;
-        const bool fwd = ka < kb;
-        const u64 lo = fwd ? ka : kb;
-        const u64 hi = fwd ? kb : ka;
-        const u64 key = lo ^ (hi * 0x9e3779b97f4a7c15ull + (lo << 6) + (lo >> 2));
-        EdgeCount& ec = edges[key];
-        ec.balance += fwd ? 1 : -1;
-        ec.uses    += 1;
-    };
-
-    f64 signedVol6 = 0.0;
-    const size_t nv = mesh.positions.size();
-    for (size_t t = 0; t < triCount; ++t) {
-        const u32 i0 = mesh.indices[t * 3 + 0];
-        const u32 i1 = mesh.indices[t * 3 + 1];
-        const u32 i2 = mesh.indices[t * 3 + 2];
-        if (i0 >= nv || i1 >= nv || i2 >= nv) return false;
-        const u64 k0 = posKey(i0);
-        const u64 k1 = posKey(i1);
-        const u64 k2 = posKey(i2);
-        addEdge(k0, k1);
-        addEdge(k1, k2);
-        addEdge(k2, k0);
-        const Vec3d a{mesh.positions[i0].x, mesh.positions[i0].y, mesh.positions[i0].z};
-        const Vec3d b{mesh.positions[i1].x, mesh.positions[i1].y, mesh.positions[i1].z};
-        const Vec3d c{mesh.positions[i2].x, mesh.positions[i2].y, mesh.positions[i2].z};
-        signedVol6 += dot(a, cross(b, c));
-    }
-
-    u32 openEdges = 0;
-    for (const auto& [k, ec] : edges) {
-        if (ec.uses < 2 || ec.balance != 0) ++openEdges;
-    }
-    return openEdges == 0 && signedVol6 > 0.0;
-}
-
-// A mesh shader group needs one sphere and a conservative normal cone. Work
-// from the actual indexed corners, including aliases and degenerate faces.
 void finishMeshlet(GpuMeshlet& group, const MeshletizedMesh& out) {
     auto point = [&](u32 local) { return out.vertices[out.meshletVertices[group.vertexOffset + local]].pos; };
     Aabb3f box{};
@@ -90,30 +27,6 @@ void finishMeshlet(GpuMeshlet& group, const MeshletizedMesh& out) {
         radius2 = std::max(radius2, dot(delta, delta));
     }
     group.boundRadius = std::nextafter(std::sqrt(radius2), std::numeric_limits<f32>::infinity());
-
-    std::array<Vec3f, kMaxMeshletTriangles> normals;
-    Vec3f sum{};
-    for (u32 i = 0; i < group.triangleCount; ++i) {
-        const u32 tri = out.meshletTriangles[group.triangleOffset + i];
-        const auto a = point(tri & kTriIdxMask);
-        const auto b = point((tri >> 8) & kTriIdxMask);
-        const auto c = point((tri >> 16) & kTriIdxMask);
-        const auto n = cross(b - a, c - a);
-        const f32 len = length(n);
-        if (!(len > 0) || !std::isfinite(len)) return;
-        normals[i] = n / len;
-        sum = sum + normals[i];
-    }
-    group.coneAxis = normalize(sum);
-    f32 cosine = 1;
-    for (u32 i = 0; i < group.triangleCount; ++i)
-        cosine = std::min(cosine, dot(group.coneAxis, normals[i]));
-    // The shader compares the view direction with sin(half-angle). Widen
-    // for float rounding and leave culling disabled across a hemisphere.
-    if (cosine > 0) {
-        cosine = std::max(0.0f, cosine - 1e-6f);
-        group.coneCutoff = std::sqrt(1.0f - cosine * cosine);
-    }
 }
 
 u32 appendMeshlets(MeshletizedMesh& out, const CanonicalMesh& mesh,
@@ -759,19 +672,7 @@ bool updateMeshletVerticesAndBoundsInPlace(const CanonicalMesh& mesh,
         computeMeshCurvatureInvMax(mesh, ml.curvBendInvMax, ml.curvGaussInvMax);
     }
 
-    for (auto& gml : ml.meshlets) {
-        Aabb3f bb{};
-        for (u32 k = 0; k < gml.vertexCount; ++k) {
-            const u32 idxPos = gml.vertexOffset + k;
-            if (idxPos < ml.meshletVertices.size()) {
-                const u32 vIdx = ml.meshletVertices[idxPos];
-                if (vIdx < ml.vertices.size()) bb.expand(ml.vertices[vIdx].pos);
-            }
-        }
-        gml.boundCenter = bb.center();
-        gml.boundRadius = std::max(bb.radius(), 1e-4f);
-        gml.coneCutoff  = 1.0f; // Conservative: deformed normals may flip orientation
-    }
+    for (auto& group : ml.meshlets) finishMeshlet(group, ml);
     return true;
 }
 
@@ -802,7 +703,7 @@ bool MeshletizedMesh::syncMaterialTable(const CanonicalMesh& mesh) {
     return changed;
 }
 
-MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
+MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh, bool silhouetteLod) {
     MeshletizedMesh out{};
     const size_t vCount = mesh.positions.size();
     const size_t iCount = mesh.indices.size();
@@ -811,10 +712,15 @@ MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
     const size_t triCount = iCount / 3;
     for (const auto& p : mesh.positions)
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return out;
-    for (u32 row : mesh.indices) if (row >= vCount) return out;
+    geometry::OpticalVolume volume;
+    for (size_t i = 0; i < iCount; i += 3) {
+        const u32 a = mesh.indices[i], b = mesh.indices[i + 1], c = mesh.indices[i + 2];
+        if (a >= vCount || b >= vCount || c >= vCount) return out;
+        volume.add(mesh.positions[a], mesh.positions[b], mesh.positions[c]);
+    }
     out.localSphere    = mesh.sphere;
     out.totalTriangles   = static_cast<u32>(triCount);
-    out.isClosedSolid         = detectClosedSolid(mesh);
+    out.winding               = volume.winding();
     out.hasAuthoredUv         = mesh.hasAuthoredUv;
     out.hasCustomUvProjection = mesh.hasCustomUvProjection;
     out.uvProjectionMatrix    = mesh.uvProjectionMatrix;
@@ -850,7 +756,7 @@ MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
 
     // The sub-10px Solid proxy borrows the source vertex buffer. Keep exact
     // geometry when it cannot be reduced safely to at most two groups.
-    if (out.lod0MeshletCount > 1 && out.totalTriangles > 64) {
+    if (silhouetteLod && out.lod0MeshletCount > 1 && out.totalTriangles > 64) {
         auto proxy = mesh.indices;
         cad::reduceProxy(mesh.positions, proxy, std::clamp(out.totalTriangles / 8, 24u, 56u),
                          cad::ProxyPurpose::Silhouette);

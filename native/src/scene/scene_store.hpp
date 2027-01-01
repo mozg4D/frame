@@ -53,6 +53,8 @@
 
 namespace frame {
 
+struct RmfRibbonWork;
+
 namespace editor { enum class HierarchyOp : uint32_t; struct HierarchyRow; struct HierarchyWrite; struct ReplayOrder; }
 namespace hash { struct FrameValue; }
 
@@ -1197,7 +1199,7 @@ public:
     const AnimationSystem& animation() const { return animation_; }
 
     // Optional GPU SplinePatch evaluator callback (wired to Dx12SplinePatchGenerator in frame_native!)
-    using GpuSplinePatchFn = std::function<bool(const SplineCageData&, const SplinePatchOptions&, CanonicalMesh&)>;
+    using GpuSplinePatchFn = std::function<bool(RmfRibbonWork&, CanonicalMesh&)>;
     // Synchronous editor commands may evaluate the scene before the render loop.
     // Use the same host evaluator for both paths, including after scene.clear().
     GpuSplinePatchFn      hostPatchEvaluator;
@@ -1324,6 +1326,9 @@ public:
     // Read-only preorder. Returning false prunes the current branch.
     void visitSubtree(EntityId root, const std::function<bool(EntityId, u32)>& descend) const;
     std::vector<EntityId> subtreeOf(EntityId root) const;
+    bool measureObjectBounds(std::span<const EntityId> roots, std::span<const CanonicalMesh> meshes,
+                             const Mat4d& worldToBasis, const Mat4d* symmetry, Vec3d& outMin, Vec3d& outMax,
+                             f64* restMax = nullptr, f64* worldSpan = nullptr) const;
     bool                  isAncestorOf(EntityId candidateAncestor, EntityId node) const;
     struct TimedTransform { Guid128 id; SceneFrame world; };
     std::vector<TimedTransform> sampleWorldTransforms(std::span<const EntityId> owners, f64 frame) const;

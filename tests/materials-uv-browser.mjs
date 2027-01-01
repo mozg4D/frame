@@ -891,7 +891,28 @@ try{
   ]);
   await uvPopup.waitForLoadState('domcontentloaded');
   await page.waitForFunction(()=>FrameUVWindow.status().connected===true,{},{timeout:10000});
-  await uvPopup.waitForTimeout(150);
+  uvPopup.on('pageerror',e=>errors.push(e.stack||e.message));
+  await uvPopup.waitForFunction(()=>document.title.includes(' · UV · Frame'));
+  const uvMotion=await uvPopup.evaluate(()=>{
+    const c=document.querySelector('#uv-canvas'),ctx=c.getContext('2d'),rect=ctx.rect.bind(ctx),r=c.getBoundingClientRect();
+    let box;
+    ctx.rect=(x,y,w,h)=>{box={x,y,w,h};return rect(x,y,w,h);};
+    const fit=()=>{window.dispatchEvent(new KeyboardEvent('keydown',{key:'f'}));return box;};
+    const x=Math.round(r.width*.63),y=Math.round(r.height*.41);
+    const tick=dy=>{
+      c.dispatchEvent(new WheelEvent('wheel',{clientX:x+r.left,clientY:y+r.top,deltaY:dy,cancelable:true}));
+      return box;
+    };
+    const pin=b=>[(x*c.width/r.width-b.x)/b.w,(y*c.height/r.height-b.y)/b.h];
+    const a=fit(),near=tick(-4600),far=tick(8100),reset=fit();
+    ctx.rect=rect;
+    const anchor=pin(a);
+    return {start:a.w,near:near.w,far:far.w,side:Math.min(c.width,c.height),
+      fixed:[near,far].every(b=>pin(b).every((v,i)=>Math.abs(v-anchor[i])<1e-9)),
+      reset:a.w===reset.w&&a.x===reset.x&&a.y===reset.y};
+  });
+  check('UV wheel keeps the exact cursor anchor and fits again outside the former zoom interval',
+    uvMotion.near>128*uvMotion.side&&uvMotion.far<.05*uvMotion.side&&uvMotion.fixed&&uvMotion.reset,uvMotion);
   const popupInspect=await uvPopup.evaluate(()=>({
     title:document.title,
     hasCanvas:!!document.querySelector('canvas#uv-canvas'),

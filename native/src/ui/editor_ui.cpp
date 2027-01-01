@@ -117,8 +117,7 @@ void EditorUi::resetForNewScene() {
     selectedTagChipIdx_  = 0u;
     selectedTagMatId_    = kInvalidU32;
     closeContextMenu();
-    uvPan_               = {0.0f, 0.0f};
-    uvZoom_              = 1.0f;
+    uvView_              = {};
     uvPanning_           = false;
     treeAllFolded_       = false;
     foldSnapshot_.clear();

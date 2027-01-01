@@ -224,7 +224,7 @@ def run(args):
                    pluginRows=dict(packages), pluginReportSHA256=digest(OUT / 'plugins.jsonl'),
                    routes=sum(dispositions.values()), byWork=dict(by_work), dispositions=dict(dispositions),
                    artifacts={p: dict(bytes=Path(p).stat().st_size, sha256=digest(p))
-                              for p in ('index.html', 'frame-sw.js', 'Frame.html', 'Frame.exe')},
+                              for p in ('index.html', 'frame-sw.js', 'Frame.exe')},
                    reportSHA256=digest(OUT / 'routes.jsonl'), problems=problems)
     store('summary.json', summary)
     if problems:
@@ -240,7 +240,7 @@ def run(args):
         for link_key in ('shippedText', 'sameCode', 'sameWasm', 'frameExports', 'libraries',
                          'hardwareSelection', 'commandValidation', 'commands', 'parentAssignment', 'replicaLinks',
                          'cameraOrientation', 'pointProjection', 'patchDetail', 'patchIncidence', 'patchSampling', 'patchOrigin',
-                         'cursorZoom', 'navigationPlane', 'chordParameter', 'navigationChord', 'navigationWinner',
+                         'uvView', 'cursorZoom', 'navigationPlane', 'chordParameter', 'navigationChord', 'navigationWinner',
                          'creaseCosine', 'curvePlot', 'curveBounds', 'meshClearance', 'meshRecords', 'stockAudit', 'radiance', 'animationSegment',
                          'splineResolver', 'splineClassification',
                          'splineSplit', 'splineCopy', 'splineCut', 'tangentEdit', 'tangentCarry', 'splineBoundary', 'selection',

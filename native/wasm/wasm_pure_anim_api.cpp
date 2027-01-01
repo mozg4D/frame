@@ -106,17 +106,36 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_navigation_winner_v1(double mesh, double c
     return static_cast<uint32_t>(frame::navigationWinner(mesh, curve, plugin));
 }
 
-FRAME_WASM_EXPORT int32_t frame_wasm_cursor_zoom_v1(int32_t ortho, double x, double y,
-                                                   double width, double height, double zoom, double requested,
-                                                   double focal, double depth, double* out5) {
-    if (!writableRange(out5, 5u, sizeof(double), alignof(double))) return 0;
+FRAME_WASM_EXPORT int32_t frame_wasm_cursor_zoom(int32_t ortho, double x, double y, double width, double height,
+                                                 double zoom, double start, uint32_t source, double a, double b,
+                                                 double focal, double depth, double* out6) {
+    if (!writableRange(out6, 6u, sizeof(double), alignof(double)) ||
+        source > static_cast<uint32_t>(frame::ZoomSource::Pinch)) return 0;
     frame::CursorZoom step{};
-    if (!frame::solveCursorZoom(ortho != 0, {x, y}, {width, height}, zoom, requested, focal, depth, step)) return 0;
-    out5[0] = step.pan.x;
-    out5[1] = step.pan.y;
-    out5[2] = step.cursor.x;
-    out5[3] = step.cursor.y;
-    out5[4] = step.depth;
+    if (!frame::solveCursorZoom(ortho != 0, {x, y}, {width, height}, zoom, start,
+                                {static_cast<frame::ZoomSource>(source), a, b}, focal, depth, step)) return 0;
+    out6[0] = step.pan.x;
+    out6[1] = step.pan.y;
+    out6[2] = step.cursor.x;
+    out6[3] = step.cursor.y;
+    out6[4] = step.depth;
+    out6[5] = step.scale;
+    return 1;
+}
+
+FRAME_WASM_EXPORT int32_t frame_wasm_uv_view(uint32_t op, double cx, double cy, double scale, double a, double b,
+                                             double x, double y, double pixels, double* out3) {
+    if (!writableRange(out3, 3u, sizeof(double), alignof(double))) return 0;
+    frame::UvView view{{cx, cy}, scale};
+    switch (op) {
+        case 0: if (!view.fit({a, b}, {x, y})) return 0; break;
+        case 1: if (!view.wheel({a, b}, {x, y}, pixels)) return 0; break;
+        case 2: if (!view.pan({a, b}, {x, y})) return 0; break;
+        default: return 0;
+    }
+    out3[0] = view.center.x;
+    out3[1] = view.center.y;
+    out3[2] = view.scale;
     return 1;
 }
 

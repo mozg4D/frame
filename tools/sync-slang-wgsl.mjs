@@ -149,8 +149,9 @@ const TARGETS = [
   {
     id: 'pathtracer-viewport-triplanar',
     entry: 'csSyncPtViewport',
-    sources: ['shared/frame_viewport_math.slang', 'shared/frame_color.h', 'shared/wgsl_sync_exports.slang'],
+    sources: ['shared/frame_sampling.h', 'shared/frame_viewport_math.slang', 'shared/frame_color.h', 'shared/wgsl_sync_exports.slang'],
     wrap(decls) {
+      const r2 = findByPrefix(decls, 'fn', 'frameBlueR2').name;
       const cw = findByPrefix(decls, 'fn', 'frameCubeWeights').name;
       const uv = findByPrefix(decls, 'fn', 'frameCubeAxisUV').name;
       const du = findByPrefix(decls, 'fn', 'frameCubeAxisUVDeriv').name;
@@ -158,6 +159,7 @@ const TARGETS = [
       const pn = findByPrefix(decls, 'fn', 'framePerturbWorldNormal').name;
       return [
         `fn cubeWeights(n: vec3f) -> vec3f { return ${cw}(n); }`,
+        `fn blueR2(p: vec2u, sampleIdx: u32, salt: u32) -> vec2f { return ${r2}(p, sampleIdx, salt); }`,
         `fn cubeAxisDelta(p: vec3f, n: vec3f, axis: u32) -> vec2f { return ${du}(p, n, axis); }`,
         `fn cubeAxisUV(p: vec3f, n: vec3f, axis: u32) -> vec2f { return ${uv}(p, n, axis); }`,
         `fn mapChannel(s: vec4f, ch: f32) -> f32 { return ${mc}(s, u32(ch)); }`,
@@ -230,7 +232,9 @@ const TARGETS = [
     sources: ['shared/frame_viewport_math.slang', 'shared/frame_color.h', 'shared/wgsl_sync_exports.slang'],
     wrap(decls) {
       const mw = findByPrefix(decls, 'fn', 'frameModulateWireStroke').name;
-      return `fn frameModulateWireStroke(col: vec3f, distPx: vec3f, frequency: f32, lightWire: bool, luma: f32) -> vec3f { return ${mw}(col, distPx, frequency, lightWire, luma); }`;
+      const vn = findByPrefix(decls, 'fn', 'frameVisibleNormal').name;
+      return `fn frameVisibleNormal(n: vec3f, toEye: vec3f) -> vec3f { return ${vn}(n, toEye); }
+fn frameModulateWireStroke(col: vec3f, distPx: vec3f, frequency: f32, lightWire: bool, luma: f32) -> vec3f { return ${mw}(col, distPx, frequency, lightWire, luma); }`;
     },
   },
   {

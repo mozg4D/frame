@@ -54,7 +54,6 @@
 #include "geometry/fast_patch_topology.hpp"
 #include "geometry/planar_triangulation.hpp"
 #include "geometry/frame_parametric.hpp"
-#include "geometry/gpu_geometry_generator.hpp"
 #include "geometry/mesh_boolean.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "geometry/mesh_unite.hpp"
@@ -72,7 +71,7 @@
 #include "geometry/spline_outline_cage.hpp"
 #include "io/hash_plan.hpp"
 #include "io/file_policy.hpp"
-#include "geometry/spline_patch.hpp"
+#include "tests/spline_fixture.hpp"
 #include "geometry/spline_primitives.hpp"
 #include "geometry/spline_sampling.hpp"
 #include "geometry/source_accuracy.hpp"
@@ -272,6 +271,30 @@ static void testCoreMath() {
     CHECK(std::abs(nearPt.z / nearPt.w - 1.0f) < 1e-5f, "Reverse-Z maps near plane to 1.0");
     CHECK((farPt.z / farPt.w) > 0.0f && (farPt.z / farPt.w) < 1e-4f, "Reverse-Z maps far plane near 0.0");
 
+    {
+        UvView uv;
+        CHECK(uv.fit({-10000, -400}, {30000, 200}) && uv.scale == 0.86 / 40000 &&
+              uv.center.x == 10000 && uv.center.y == -100, "Large UV bounds fit the entire unit tile and authored span");
+        const Vec2d pane{600, 400}, pixel{310, 180};
+        CHECK(uv.pan(pane, {43, -7}), "UV view pans in canvas pixels");
+        const UvView before = uv;
+        const auto pin = [&]() { return Vec2d{uv.center.x + 10 / (400 * uv.scale), uv.center.y - 20 / (400 * uv.scale)}; };
+        const auto start = pin();
+        CHECK(uv.wheel(pane, pixel, -12000) && uv.scale > 128 && std::abs(pin().x - start.x) < 1e-10 &&
+              std::abs(pin().y - start.y) < 1e-10, "UV zoom keeps the world sample under the cursor beyond the former range");
+        CHECK(uv.wheel(pane, pixel, 12000) && std::abs(uv.scale / before.scale - 1) < 1e-14 &&
+              std::abs(uv.center.x - before.center.x) < 1e-9, "UV zoom reverses across large spans");
+        const auto current = uv;
+        CHECK(!uv.wheel({600, 0}, pixel, 1) && !uv.wheel(pane, pixel, std::numeric_limits<f64>::max()) &&
+              !uv.pan(pane, {std::numeric_limits<f64>::infinity(), 0}) &&
+              uv.scale == current.scale && uv.center.x == current.center.x, "Unrepresentable UV motion leaves the view intact");
+        CursorZoom zoom{};
+        CHECK(solveCursorZoom(true, pixel, pane, 1, 1, {ZoomSource::WheelPixels, -3000}, 1, 0, zoom) &&
+              std::abs(zoom.scale / std::exp(12.0) - 1) < 1e-14, "Core zoom retains complete pixel events");
+        CHECK(solveCursorZoom(false, pixel, pane, 1, 1.75, ZoomMotion::drag(23, -10), 2, 4, zoom) &&
+              std::abs(zoom.scale / (1.75 * std::exp(33 * 0.007 / std::sqrt(2.0))) - 1) < 1e-14, "Right drag uses the captured scale");
+    }
+
     for (const f64 extent : {1e-20, 1e-8, 2e8, 1e25}) {
         ViewportCamera cam(ViewKind::Top);
         cam.setOrthoCenterAndHalfHeightMm({}, extent * 1000.0);
@@ -285,7 +308,7 @@ static void testCoreMath() {
         CHECK(cam.projectWorldToScreen({extent * 0.5, 0, 0}, 100, 100, screen) && std::abs(screen.x - 75) < 1e-4f, "Ortho projection follows span");
         const auto mm = cam.projectWorldMmToScreen(nullptr, {extent * 500, 0, 0}, 100, 100);
         CHECK(mm.visible && std::abs(mm.screen.x - 75) < 1e-8, "Shared projection agrees with ortho span");
-        cam.zoomAtCursor(1, 75, 50, 100, 100, nullptr);
+        cam.zoomAtCursor(ZoomMotion::notches(1), 75, 50, 100, 100, nullptr);
         CHECK(std::abs(cam.orthoHalfHeight() / extent - 0.87) < 1e-14 && cam.projectWorldToScreen({extent * 0.5, 0, 0}, 100, 100, screen) &&
               std::abs(screen.x - 75) < 1e-4f, "Ortho wheel keeps cursor anchor at each scale");
         cam.restorePose(before);
@@ -294,7 +317,7 @@ static void testCoreMath() {
         cam.setViewKind(ViewKind::Perspective);
         cam.setTargetAndAngles({}, 0, 0, extent);
         const Vec3d origin{};
-        cam.zoomAtCursor(1, 50, 50, 100, 100, &origin);
+        cam.zoomAtCursor(ZoomMotion::notches(1), 50, 50, 100, 100, &origin);
         CHECK(std::abs(cam.distance() / extent - 0.87) < 1e-14 && cam.projectWorldToScreen({}, 100, 100, screen) &&
               cam.projectWorldMmToScreen(nullptr, {}, 100, 100).visible &&
               std::abs(screen.x - 50) < 1e-4f, "Perspective wheel respects depth without a world-unit cap");
@@ -622,10 +645,25 @@ static void testMeshletizer() {
     duplicate.positions[0].x = std::numeric_limits<f32>::quiet_NaN();
     CHECK(buildMeshlets(duplicate).meshlets.empty(), "Invalid coordinates cannot reach culling or proxy construction");
     const CanonicalMesh knot = primitives::makeHeroTorusKnot(3.0f, 128, 24);
-    const MeshletizedMesh ml = buildMeshlets(knot);
+    const MeshletizedMesh ml = buildMeshlets(knot, true);
     CHECK(ml.totalTriangles == knot.indices.size() / 3, "Meshletizer preserves exact triangle count");
     CHECK(ml.lod0MeshletCount > 0, "Meshletizer emits LOD0 meshlets");
-    CHECK(ml.isClosedSolid, "HeroTorusKnot detected as watertight closed solid");
+    CHECK(ml.winding != ShellWinding::Open, "HeroTorusKnot detected as watertight closed solid");
+    for (const auto [side, offset] : {std::pair{1e-9f, 0.f}, std::pair{.125f, 1e5f}}) {
+        auto box = primitives::makeCube(side, side, side);
+        for (auto& p : box.positions) p = p + Vec3f{offset, -offset, offset};
+        box.recomputeBounds();
+        CHECK(buildMeshlets(box).winding == ShellWinding::Outward, "Optical classification ignores units and translation");
+        for (size_t i = 0; i < box.indices.size(); i += 3) std::swap(box.indices[i + 1], box.indices[i + 2]);
+        CHECK(buildMeshlets(box).winding == ShellWinding::Inward, "Reversed UV seams still enclose the same volume");
+        box.positions.front().x = std::nextafter(box.positions.front().x, 0.f);
+        CHECK(buildMeshlets(box).winding == ShellWinding::Open, "A representable crack in a seamed box stays open");
+    }
+    const auto exact = buildMeshlets(knot);
+    CHECK(!exact.lod1MeshletCount && exact.meshlets.size() == ml.lod0MeshletCount &&
+          exact.meshletTriToCanonTri == ml.meshletTriToCanonTri &&
+          std::ranges::equal(exact.meshletTriangles, std::span(ml.meshletTriangles).first(exact.totalTriangles)),
+          "Default packing skips unused proxy construction and keeps every exact triangle");
     CHECK(ml.lod1MeshletCount > 0 && ml.lod1MeshletCount <= 2, "Meshletizer emits compact silhouette LOD1");
 
     u32 sumTris = 0;
@@ -639,34 +677,25 @@ static void testMeshletizer() {
     CHECK(sumTris == ml.totalTriangles, "Sum of LOD0 meshlet triangles matches canonical mesh");
     CHECK(ml.meshletTriToCanonTri.size() == sumTris && ml.lod1MeshletOffset == ml.lod0MeshletCount &&
           ml.resolveCanonicalTriangle(ml.lod1MeshletOffset, 0) == kInvalidU32, "Only exact triangles are pickable");
-    bool bounded = true, conservative = true, hasCone = false;
+    bool bounded = true;
     for (const auto& m : ml.meshlets) {
-        hasCone |= m.coneCutoff < 0.99f;
         for (u32 i = 0; i < m.triangleCount; ++i) {
             const u32 word = ml.meshletTriangles[m.triangleOffset + i];
-            Vec3f p[3]{};
             for (u32 k = 0; k < 3; ++k) {
                 const u32 local = (word >> (8 * k)) & kTriIdxMask;
                 if (local >= m.vertexCount) { bounded = false; continue; }
                 const u32 row = ml.meshletVertices[m.vertexOffset + local];
                 if (row >= knot.positions.size()) { bounded = false; continue; }
-                p[k] = knot.positions[row];
-                bounded &= length(p[k] - m.boundCenter) <= m.boundRadius + 1e-6f;
-            }
-            if (m.coneCutoff < 0.99f) {
-                const auto n = normalize(cross(p[1] - p[0], p[2] - p[0]));
-                const f32 cosine = dot(n, m.coneAxis);
-                conservative &= cosine > 0 && cosine * cosine + m.coneCutoff * m.coneCutoff >= 0.99999f;
+                bounded &= length(knot.positions[row] - m.boundCenter) <= m.boundRadius + 1e-6f;
             }
         }
     }
     CHECK(bounded, "Both LODs use original vertices inside their culling spheres");
-    CHECK(hasCone && conservative, "Enabled culling cones contain every face normal");
     auto ids = ml.meshletTriToCanonTri;
     std::sort(ids.begin(), ids.end());
     CHECK(!ids.empty() && ids.front() == 0 && ids.back() + 1 == ml.totalTriangles &&
           std::adjacent_find(ids.begin(), ids.end()) == ids.end(), "Meshlet traversal visits each ID exactly once");
-    const auto repeat = buildMeshlets(knot);
+    const auto repeat = buildMeshlets(knot, true);
     CHECK(ml.meshletVertices == repeat.meshletVertices && ml.meshletTriangles == repeat.meshletTriangles &&
           ml.meshletTriToCanonTri == repeat.meshletTriToCanonTri, "Both levels have deterministic packing");
     // The forest fixture instances this source 60,025 times. Keeping every
@@ -675,7 +704,7 @@ static void testMeshletizer() {
     oak.density = 100;
     CanonicalMesh tree{};
     CHECK(plants::generateProceduralPlant(oak, tree, 1, 2), "Dense oak generated");
-    const auto forest = buildMeshlets(tree);
+    const auto forest = buildMeshlets(tree, true);
     CHECK(forest.lod1MeshletCount > 0 && forest.lod1MeshletCount <= 2 &&
           forest.meshletTriToCanonTri.size() == tree.indices.size() / 3, "Distant foliage keeps a compact proxy and exact picking");
     Aabb3f crown{};
@@ -689,7 +718,7 @@ static void testMeshletizer() {
     std::printf("  HeroTorusKnot: %u tris -> %u LOD0 meshlets (avg %.1f tris/ml) + %u LOD1 proxy meshlet | closed=%d\n",
                 ml.totalTriangles, ml.lod0MeshletCount,
                 static_cast<f64>(ml.totalTriangles) / ml.lod0MeshletCount,
-                ml.lod1MeshletCount, ml.isClosedSolid ? 1 : 0);
+                ml.lod1MeshletCount, ml.winding != ShellWinding::Open ? 1 : 0);
 }
 
 #if !defined(FRAME_TEST_CPU_ONLY)
@@ -993,13 +1022,11 @@ static void testSplinePatchGenerator() {
         CHECK(!resolveSplineCells(5, endpoints, 4, doubled, duplicate), "Projection ordinals cannot alias");
     }
 
-    // 2. Pure data-only IGeometryGenerator contract (AuthoringBlob -> CanonicalMesh)
-    SplinePatchGenerator gen;
-    GeneratorInputBlob genIn{};
-    genIn.generatorTypeId = kGeneratorSplinePatch;
-    genIn.payload = encoded;
+    // 2. Evaluate the exact authored settings admitted by the file codec.
+    SplinePatchOptions patchOptions;
     CanonicalMesh cm{};
-    CHECK(gen.generate(genIn, cm), "SplinePatchGenerator::generate succeeded");
+    CHECK(decoded.data && readSplinePatchSettings(decoded, patchOptions.mode, patchOptions.subdiv, patchOptions.autoLod) &&
+          evaluateSplinePatch(*decoded.data, patchOptions, cm), "Evaluate the decoded cage with its authored settings");
     CHECK(cm.positions.size() > 100 && cm.indices.size() >= 6 * 6 * 6 * 2 * 3, "SplinePatch generated expected quad grid tris");
     CHECK(cm.normals.size() == cm.positions.size(), "SplinePatch generated analytical normals");
     CHECK(cm.uvs.size() == cm.positions.size(), "SplinePatch generated UVs");
@@ -2041,6 +2068,93 @@ static void testPhase4WorklistPaging(JobSystem& jobs, const std::filesystem::pat
     }
     (void)heroId;
 
+    // Publish into an existing scene, including multiple changes before one
+    // submission, then compare against a fresh pack of the identical meshes.
+    {
+        using Change = render::VisBufRenderer::MeshChange;
+        auto variant = meshlets;
+        const auto first = buildMeshlets(primitives::makeSphere(0.4f, 128u, 64u));
+        const auto bigger = buildMeshlets(primitives::makeSphere(0.4f, 160u, 90u));
+        const auto hero = buildMeshlets(primitives::makeSphere(0.73f, 192u, 90u));
+        const u64 bytes = renderer.verticesBuf().sizeBytes;
+        const u32 boxBase = renderer.meshVertexBases()[0], glassBase = renderer.meshVertexBases()[2];
+        const std::array firstEdit{Change{1,&first}, Change{3,&hero}};
+        CHECK(renderer.replaceMeshes(firstEdit) && dx12.hasPendingStagedUploads() &&
+              renderer.verticesBuf().sizeBytes > bytes &&
+              renderer.meshVertexBases()[0] == boxBase && renderer.meshVertexBases()[2] == glassBase,
+              "Growing resident surfaces leaves stationary box and glass slots in place");
+        const std::array secondEdit{Change{1,&bigger}};
+        CHECK(renderer.replaceMeshes(secondEdit), "A second edit preserves the preceding staged publication");
+        variant[1] = bigger;
+        variant[3] = hero;
+        auto compare = [&](const char* label) {
+            render::CullStats st{};
+            render::PickResultCpu before{}, after{};
+            const auto actual = renderOnce(targetsA, render::ShadingMode::SolidWire, false, 0, 0, 0, 1, st, before);
+            renderer.uploadMeshes(variant);
+            const auto expected = renderOnce(targetsB, render::ShadingMode::SolidWire, false, 0, 0, 0, 1, st, after);
+            CHECK(!actual.empty() && actual == expected && before.hitValid && before.entityRaw == after.entityRaw, label);
+        };
+        compare("Resized GPU streams reproduce the complete image and center pick of a fresh upload");
+        dx12.beginFrameCommands(0);
+        const std::array shrink{Change{1,&meshlets[1]}, Change{3,&meshlets[3]}};
+        const auto wide = buildMeshlets(primitives::makeSphere(0.74f, 244u, 130u));
+        const std::array grow{Change{3,&wide}};
+        CHECK(renderer.replaceMeshes(shrink) && renderer.replaceMeshes(grow),
+              "Resident replacements also work inside an open Direct command list");
+        dx12.submitFrameCommands(0);
+        variant[1] = meshlets[1];
+        variant[3] = wide;
+        compare("Frame-local growth preserves every prior write to a neighboring mesh");
+    }
+
+    // A closed wall between the eye and a second object must own depth,
+    // color and picking even when viewed from the inside.
+    {
+        auto cube = primitives::makeCube(2.f, 2.f, 2.f);
+        auto reversed = cube;
+        for (auto& n : reversed.normals) n = n * -1.f;
+        for (size_t i = 0; i < reversed.indices.size(); i += 3)
+            std::swap(reversed.indices[i], reversed.indices[i + 1]);
+        const std::array walls{buildMeshlets(cube), buildMeshlets(reversed),
+                               buildMeshlets(primitives::makeSphere(1.f, 64u, 32u))};
+        CHECK(walls[0].winding == ShellWinding::Outward && walls[1].winding == ShellWinding::Inward &&
+              walls[2].winding == ShellWinding::Outward && walls[2].lod0MeshletCount > 8,
+              "Seamed cubes and the sphere retain their physical outside in both meshlet paths");
+        renderer.uploadMeshes(walls);
+        SceneStore interior;
+        EntityCreateDesc d{};
+        d.kind = EntityKind::Mesh;
+        d.meshIndex = 0;
+        d.localSphere = cube.sphere;
+        const auto wall = interior.createEntity(d);
+        d.local = Mat4d::translation({0., 0., -3.});
+        const auto behind = interior.createEntity(d);
+        cam.setTargetAndAngles({0., 0., -1.}, 0., 0., 1.);
+        materials.syncFromScene(interior, {});
+        for (auto mode : {render::ShadingMode::Solid, render::ShadingMode::SolidWire, render::ShadingMode::SolidIsoparms}) {
+            std::array<int, 3> base{};
+            for (u32 i = 0; i < walls.size(); ++i) {
+                interior.setMeshIndex(wall, i, walls[i].localSphere);
+                interior.setLocalTransform(wall, Mat4d::scale({i == 2 ? -1. : 1., 1., 1.}));
+                interior.evaluateHierarchy(jobs);
+                interior.syncGpuInstances(cam.positionWorld(), jobs, gpuInsts, dirtySlots);
+                render::CullStats stats{};
+                render::PickResultCpu pick{};
+                const auto image = renderOnce(targetsA, mode, true, 0u, 0u, 0u, 2, stats, pick);
+                CHECK(pick.hitValid && pick.entityRaw == wall.raw && pick.entityRaw != behind.raw &&
+                      std::abs(pick.hitPosCamRel.z + 1.f) < 0.01f, "Interior wall occludes exterior geometry in both culling tiers");
+                CHECK(image.size() == 512 * 512 * 4, "Interior viewport pixel readback");
+                if (image.size() != 512 * 512 * 4) continue;
+                for (u32 channel = 0; channel < 3; ++channel) {
+                    const int value = image[(237 * 512 + 291) * 4 + channel];
+                    if (!i) base[channel] = value;
+                    if (i == 1) CHECK(std::abs(base[channel] - value) <= 1, "Reversed normals and winding preserve interior shading");
+                }
+            }
+        }
+    }
+
     renderer.setWorklistLimitsForTest(0u, 0u, 0u);
     targetsA.destroy(dx12);
     targetsB.destroy(dx12);
@@ -2190,6 +2304,15 @@ static void testEditorCoreGizmoCommandBus(JobSystem& jobs) {
 }
 
 #if !defined(FRAME_TEST_CPU_ONLY)
+static bool evaluateGpuCage(render::Dx12SplinePatchGenerator& gpu, const SplineCageData& cage,
+                            const SplinePatchOptions& options, CanonicalMesh& mesh, f64* elapsed = nullptr) {
+    RmfRibbonWork work;
+    const f64 start = Clock::nowMs();
+    const bool ok = work.prepare(cage, options) && gpu.evaluate(work, mesh);
+    if (elapsed) *elapsed = Clock::nowMs() - start;
+    return ok;
+}
+
 // Exercise the host gesture and Direct queue. Read back only at the checkpoints.
 // A release may retessellate. The held gesture must keep distant cells intact.
 static void testResidentSplineDrag(JobSystem& jobs, gpu::Dx12Context& dx12, const std::filesystem::path& shaders,
@@ -2200,8 +2323,8 @@ static void testResidentSplineDrag(JobSystem& jobs, gpu::Dx12Context& dx12, cons
     render::ViewportTargets target;
     constexpr u32 w = 640, h = 360;
     target.resize(dx12, w, h);
-    const SceneStore::GpuSplinePatchFn evaluate = [&](const auto& cage, const auto& opts, auto& mesh) {
-        return gpuSpline.evaluateCageOnGpu(cage, opts, 1.0f, mesh);
+    const SceneStore::GpuSplinePatchFn evaluate = [&](RmfRibbonWork& work, CanonicalMesh& mesh) {
+        return gpuSpline.evaluate(work, mesh);
     };
 
     SplineCageData cluster;
@@ -2322,7 +2445,7 @@ static void testResidentSplineDrag(JobSystem& jobs, gpu::Dx12Context& dx12, cons
         SplineCageData shifted = scene.splineData(id)->cage;
         for (auto& v : shifted.vertices) v.pos = v.pos - origin;
         CanonicalMesh reference;
-        const bool exact = evaluate(shifted, scene.splinePatchOptions(id), reference) &&
+        const bool exact = evaluateGpuCage(gpuSpline, shifted, scene.splinePatchOptions(id), reference) &&
             reference.indices == assets.canonical[mi].indices && reference.positions.size() == resident.vertices.size();
         CHECK(exact, "Small motion preserves the reference plan");
         f32 error = 0;
@@ -2457,7 +2580,10 @@ static void testStage2MaterialsAndGpuRmfSplinePatch(JobSystem& jobs,
         cam.updateMatrices(640.0f / 360.0f, sc.gpuOrigin());
 
         auto* cmd = dx12.beginFrameCommands(0);
-        renderer.syncInstances(cmd, 0, gpuInst, full, dirty);
+        renderer.syncInstances(cmd, 0, gpuInst, full, dirty, &matSys);
+        std::vector<GpuSceneLight> lights;
+        const u32 occupied = sc.collectGpuLights(lights);
+        renderer.syncLights(cmd, 0, lights, occupied);
         renderer.renderViewport(cmd, 0, targets, nullptr, cam, sc.gpuOrigin(),
                                 sc.count(), render::ShadingMode::Solid, false, 320, 180, 0.0f, false, &matSys);
         dx12.submitFrameCommands(0);
@@ -2476,31 +2602,19 @@ static void testStage2MaterialsAndGpuRmfSplinePatch(JobSystem& jobs,
         renderer.shutdown();
     }
 
-    // 2. SYNC-006 GPU RMF-Ribbon SplinePatch directly on DX12 Compute Queue (IGpuGeometryGenerator)
+    // 2. SYNC-006 GPU RMF-Ribbon SplinePatch directly on DX12 Compute Queue
     render::Dx12SplinePatchGenerator gpuSpline;
     CHECK(gpuSpline.init(dx12, shaderDir), "Dx12SplinePatchGenerator init on ComputeQueue");
 
-    // 2a. Curved quad cube via IGpuGeometryGenerator::dispatchGenerate (zero-readback VRAM output)
+    // 2a. Curved quad cube through the production compute and canonical readback path.
     {
-        SplineAuthoringBlob blob{};
-        blob.type = SplineShapeType::SplinePatch;
-        blob.params.push_back({"fsubdivision", 6.0});
-        blob.data = makeTestCurvedCubeCage(1.0f, 0.35f);
-        std::vector<u8> spl1;
-        CHECK(encodeSplineBlob(blob, spl1), "encodeSplineBlob for GPU RMF-Ribbon");
-
-        GeneratorInputBlob genIn{};
-        genIn.generatorTypeId = kGeneratorSplinePatch;
-        genIn.payload = std::move(spl1);
-        GpuGeneratedMeshRef gpuRef{};
-        CHECK(gpuSpline.dispatchGenerate(genIn, gpuRef), "IGpuGeometryGenerator::dispatchGenerate on DX12 ComputeQueue");
-        CHECK(gpuRef.valid && gpuRef.vertexSrvIndex != kInvalidU32 && gpuRef.vertexCount > 200 && gpuRef.triangleCount == 432,
-              "GPU RMF-Ribbon generated valid VRAM GpuVertex[] buffer");
-
-        RmfRibbonPlan plan{};
-        CHECK(buildRmfRibbonPlan(*blob.data, SplinePatchOptions{.mode = SplinePatchMode::Organic, .subdiv = 6}, plan), "buildRmfRibbonPlan curved cube");
-        CanonicalMesh rbMesh{};
-        CHECK(gpuSpline.readbackToCanonicalMesh(plan, rbMesh), "Readback GPU RMF-Ribbon vertices for parity check");
+        const auto cage = makeTestCurvedCubeCage(1.0f, 0.35f);
+        CanonicalMesh rbMesh;
+        f64 elapsed = 0;
+        CHECK(evaluateGpuCage(gpuSpline, cage, {.mode = SplinePatchMode::Organic, .subdiv = 6}, rbMesh, &elapsed),
+              "Evaluate the curved cube through the shared plan");
+        CHECK(rbMesh.positions.size() > 200 && rbMesh.indices.size() == 432 * 3,
+              "Curved quad cube has the expected vertex and triangle counts");
 
         bool allFinite = true;
         f64 vol6 = 0.0;
@@ -2516,20 +2630,20 @@ static void testStage2MaterialsAndGpuRmfSplinePatch(JobSystem& jobs,
                     static_cast<f64>(a.z) * (static_cast<f64>(b.x) * c.y - static_cast<f64>(b.y) * c.x);
         }
         CHECK(allFinite && vol6 / 6.0 > 7.0, "GPU RMF-Ribbon curved cube is finite with positive outward volume");
-        std::printf("  GPU RMF-Ribbon curved cube (ComputeQueue): %u verts, %u tris, vol=%.3f, gpuTime=%.3f ms\n",
-                    gpuRef.vertexCount, gpuRef.triangleCount, vol6 / 6.0, gpuRef.lastGpuMs);
+        std::printf("  GPU RMF-Ribbon curved cube (ComputeQueue): %zu verts, %zu tris, vol=%.3f, elapsed=%.3f ms\n",
+                    rbMesh.positions.size(), rbMesh.indices.size() / 3, vol6 / 6.0, elapsed);
 
         // Measure the full plan once. A 4x Instance must choose a finer tier for its source.
         SceneStore scene;
         u32 dispatches = 0;
-        scene.hostPatchEvaluator = [&](const SplineCageData& cage, const SplinePatchOptions& options, CanonicalMesh& mesh) {
-            const bool ok = gpuSpline.evaluateCageOnGpu(cage, options, 1.0f, mesh);
+        scene.hostPatchEvaluator = [&](RmfRibbonWork& work, CanonicalMesh& mesh) {
+            const bool ok = gpuSpline.evaluate(work, mesh);
             if (ok) ++dispatches;
             return ok;
         };
         EntityCreateDesc patch{};
         patch.kind = EntityKind::Spline;
-        patch.splineData.cage = *blob.data;
+        patch.splineData.cage = cage;
         patch.splineData.isSurfacePatch = true;
         patch.splineData.patchMode = SplinePatchMode::Organic;
         patch.splineData.subdiv = 8;
@@ -2626,14 +2740,13 @@ static void testStage2MaterialsAndGpuRmfSplinePatch(JobSystem& jobs,
         CHECK(hash::loadHashFile(uniquePath, doc), "loadHashFile unique-patches.hash for GPU RMF test");
         for (const auto& obj : doc.objects) {
             if (obj.spline.has_value() && obj.spline->data.has_value()) {
-                RmfRibbonPlan plan{};
-                CHECK(buildRmfRibbonPlan(*obj.spline->data, SplinePatchOptions{.subdiv = 6}, plan),
-                      "buildRmfRibbonPlan on unique-patches.hash (2304 cells)");
-                GpuGeneratedMeshRef ref{};
-                CHECK(gpuSpline.evaluatePlanOnComputeQueue(plan, 0.001f, ref),
-                      "DX12 ComputeQueue evaluated 2304 RMF-Ribbon cells directly into VRAM");
-                std::printf("  GPU RMF-Ribbon unique-patches.hash: %u cells -> %u verts, %u tris in %.3f ms (ComputeQueue, zero readback!)\n",
-                            ref.cellCount, ref.vertexCount, ref.triangleCount, ref.lastGpuMs);
+                RmfRibbonWork work;
+                CHECK(buildRmfRibbonPlan(*obj.spline->data, SplinePatchOptions{.subdiv = 6}, work.plan),
+                      "Plan all authored cells in the file's millimetre coordinates");
+                CanonicalMesh dense;
+                CHECK(gpuSpline.evaluate(work, dense) && dense.positions.size() == work.plan.aliasCount &&
+                      dense.indices.size() == size_t(work.plan.triCount) * 3 && work.plan.cellCount == 2304,
+                      "Evaluate every planned cell and vertex through the DX12 commit path");
                 SceneStore scene;
                 EntityCreateDesc patch{};
                 patch.kind = EntityKind::SplinePatch;
@@ -2648,8 +2761,8 @@ static void testStage2MaterialsAndGpuRmfSplinePatch(JobSystem& jobs,
                 scene.evaluateHierarchy(jobs);
                 std::vector<CanonicalMesh> meshes;
                 std::vector<u32> rebuilt;
-                const SceneStore::GpuSplinePatchFn solve = [&](const auto& cage, const auto& opts, auto& mesh) {
-                    return gpuSpline.evaluateCageOnGpu(cage, opts, 1.0f, mesh);
+                const SceneStore::GpuSplinePatchFn solve = [&](RmfRibbonWork& work, CanonicalMesh& mesh) {
+                    return gpuSpline.evaluate(work, mesh);
                 };
                 CHECK(scene.evaluateCadGenerators(meshes, rebuilt, solve) && rebuilt.size() == 1 &&
                       scene.splinePreviewOwner(id, scene.cadGeneratorRevision()) == owner,
@@ -2880,7 +2993,7 @@ static void testStage3DxrPathTracerAndStreamline(JobSystem& jobs,
             std::vector<MeshletizedMesh> inMls;
             inMls.push_back(buildMeshlets(outerBox));
             inMls.push_back(buildMeshlets(extGrid));
-            CHECK(inMls[0].isClosedSolid, "Enclosing cube detected as closed solid");
+            CHECK(inMls[0].winding == ShellWinding::Outward, "Enclosing cube detected as closed solid");
             visBuf.uploadMeshes(inMls);
             CHECK(pt.syncMeshes(inMls, visBuf), "Synced BLASes for inside-volume occlusion test");
 
@@ -2904,16 +3017,11 @@ static void testStage3DxrPathTracerAndStreamline(JobSystem& jobs,
             extDesc.local = Mat4d::translation({0.0, 0.0, -2.5});
             const EntityId extId = inSc.createEntity(extDesc);
 
-            matSys.syncFromScene(inSc, repoRoot);
-            inSc.evaluateHierarchy(jobs);
-
             ViewportCamera inCam;
             inCam.setTargetAndAngles({0.0, 0.0, -1.0}, 0.0, 0.0, 1.0); // eye at (0,0,0), looking along -Z
             inCam.updateMatrices(640.0f / 360.0f, inSc.gpuOrigin());
             std::vector<GpuInstanceData> inInst;
             std::vector<u32> inDirty;
-            const bool inFull = inSc.syncGpuInstances(inCam.positionWorld(), jobs, inInst, inDirty);
-
             render::PathTracerSettings isoCfg{};
             isoCfg.denoiser      = render::PathTracerDenoiser::Progressive;
             isoCfg.dlssQuality   = gpu::DlssQuality::Off;
@@ -2923,26 +3031,29 @@ static void testStage3DxrPathTracerAndStreamline(JobSystem& jobs,
             isoCfg.showIsoparms  = true;
             isoCfg.showGrid      = false;
             isoCfg.enableAtrous  = false;
-            isoCfg.envRevision   = matSys.envRevision();
-
-            const u32 fIdx = frameSeq % gpu::kFramesInFlight;
-            auto* cmd = dx12.beginFrameCommands(fIdx);
-            visBuf.syncInstances(cmd, fIdx, inInst, inFull, inDirty, &matSys);
-            visBuf.renderViewport(cmd, fIdx, targets, nullptr, inCam, inSc.gpuOrigin(),
-                                  static_cast<u32>(inInst.size()), render::ShadingMode::RenderIsoparms,
-                                  false, 320u, 180u, 0.0f, false, &matSys, true);
-            CHECK(pt.render(cmd, fIdx, targets, visBuf, inSc, inCam, isoCfg, 0u),
-                  "DXR RenderIsoparms inside closed solid rendered cleanly");
-            dx12.submitFrameCommands(fIdx);
-            dx12.waitIdle();
-            ++frameSeq;
-
+            auto drawInterior = [&] {
+                matSys.syncFromScene(inSc, repoRoot);
+                inSc.evaluateHierarchy(jobs);
+                inSc.syncGpuInstances(inCam.positionWorld(), jobs, inInst, inDirty);
+                isoCfg.envRevision = matSys.envRevision();
+                const u32 fIdx = frameSeq++ % gpu::kFramesInFlight;
+                auto* cmd = dx12.beginFrameCommands(fIdx);
+                visBuf.syncInstances(cmd, fIdx, inInst, true, inDirty, &matSys);
+                const auto mode = isoCfg.showIsoparms ? render::ShadingMode::RenderIsoparms : render::ShadingMode::Render;
+                visBuf.renderViewport(cmd, fIdx, targets, nullptr, inCam, inSc.gpuOrigin(),
+                                      static_cast<u32>(inInst.size()), mode, false, 320u, 180u, 0.0f, false, &matSys, true);
+                pt.resetAccumulation();
+                CHECK(pt.render(cmd, fIdx, targets, visBuf, inSc, inCam, isoCfg, 0u), "DXR renders inside closed solid");
+                dx12.submitFrameCommands(fIdx);
+                dx12.waitIdle();
+                return visBuf.readbackColorRgbaSync(targets);
+            };
+            const auto inRgba = drawInterior();
             render::PickResultCpu centerPk{};
             CHECK(visBuf.pickPixelSync(targets, inCam, static_cast<u32>(inInst.size()), 320u, 180u, centerPk) &&
                       centerPk.hitValid != 0u && centerPk.entityRaw == wallId.raw && centerPk.entityRaw != extId.raw,
                   "Center pick inside closed solid during RenderIsoparms hits inner wall, not external object");
 
-            const auto inRgba = visBuf.readbackColorRgbaSync(targets);
             u32 cyanIsoPx = 0u;
             for (u32 y = 40u; y < 320u; ++y) {
                 for (u32 x = 120u; x < 520u; ++x) {
@@ -2956,6 +3067,42 @@ static void testStage3DxrPathTracerAndStreamline(JobSystem& jobs,
             CHECK(cyanIsoPx == 0u, "Zero external cyan isoparm pixels leak through enclosing closed solid during RenderIsoparms");
             std::printf("  Inside-volume RenderIsoparms: pickEntity=%u (wall=%u, ext=%u), cyanIsoPx=%u\n",
                         centerPk.entityRaw, wallId.raw, extId.raw, cyanIsoPx);
+
+            // View the same finite emitter through the exit interface of glass.
+            // Reversing the triangles or mirroring the volume cannot turn it into an entrance.
+            MaterialRecord glass{}, emitter{};
+            glass.h = glass.s = glass.rough = 0;
+            glass.l = glass.opac = 100;
+            glass.ior = 1.5;
+            emitter.h = 0;
+            emitter.s = 100;
+            emitter.l = 50;
+            emitter.emm = 300;
+            inSc.setEntityMaterial(wallId, inSc.addMaterial(glass));
+            inSc.setEntityMaterial(extId, inSc.addMaterial(emitter));
+            isoCfg.showIsoparms = false;
+            auto redMask = [&] {
+                const auto rgba = drawInterior();
+                std::vector<u8> mask;
+                for (size_t j = 0; j < rgba.size(); j += 4)
+                    mask.push_back(rgba[j] > rgba[j + 1] + 60 && rgba[j] > rgba[j + 2] + 60);
+                return mask;
+            };
+            const auto throughGlass = redMask();
+            const auto lit = std::ranges::count(throughGlass, 1);
+            CHECK(lit > 0 && lit < 640 * 360, "Finite red emitter visible through the inside of glass");
+            inSc.setLocalTransform(wallId, Mat4d::scale({-1., 1., 1.}));
+            const auto reflected = redMask();
+            inSc.setLocalTransform(wallId, Mat4d::identity());
+            for (size_t j = 0; j < outerBox.indices.size(); j += 3) std::swap(outerBox.indices[j+1], outerBox.indices[j+2]);
+            inMls[0] = buildMeshlets(outerBox);
+            visBuf.uploadMeshes(inMls);
+            CHECK(pt.syncMeshes(inMls, visBuf), "Replace the DXR wall with its reversed winding");
+            const auto reversed = redMask();
+            std::printf("  Inside glass: emitter=%zu, mirror=%zu, reversed=%zu\n",
+                        size_t(lit), size_t(std::ranges::count(reflected, 1)), size_t(std::ranges::count(reversed, 1)));
+            CHECK(throughGlass == reflected && throughGlass == reversed,
+                  "Glass exit refraction is independent of winding and mirror transforms");
         }
 
         // 3. In-place Async ComputeQueue BLAS Refit (ready for Stage 4 Morph/Neira/SplinePatch!)
@@ -5800,7 +5947,7 @@ static void testCoreIoAndCamerasAndGizmo(JobSystem& jobs) {
 
             // Cursor-anchored zoom keeps anchor world point pinned to the EXACT same screen pixel!
             const auto poseBefore = cam.capturePose();
-            cam.zoomAtCursor(2.0, px.x, px.y, 1280, 720, &pt);
+            cam.zoomAtCursor(ZoomMotion::notches(2.0), px.x, px.y, 1280, 720, &pt);
             cam.updateMatrices(1280.0f / 720.0f, {});
             Vec2f pxAfter{};
             CHECK(cam.projectWorldToScreen(pt, 1280, 720, pxAfter), "projectWorldToScreen after zoomAtCursor");
@@ -5811,7 +5958,7 @@ static void testCoreIoAndCamerasAndGizmo(JobSystem& jobs) {
                 Vec3d r{}, u{}, f{};
                 cam.basisFloat64(r,u,f);
                 const auto nearSpline = pt + r * 0.05;
-                cam.zoomAtCursor(3.0, px.x, px.y, 1280, 720, &nearSpline);
+                cam.zoomAtCursor(ZoomMotion::notches(3.0), px.x, px.y, 1280, 720, &nearSpline);
                 CHECK(cam.projectWorldToScreen(pt, 1280, 720, pxAfter) &&
                       std::abs(pxAfter.x - px.x) < 0.001f && std::abs(pxAfter.y - px.y) < 0.001f &&
                       length(cam.rememberedSurfacePoint() - nearSpline) < 1e-10,
@@ -8192,9 +8339,9 @@ static void testFullCoreDx12Sync009OrganicIsoparmsAndGlass(JobSystem& jobs, cons
     const SplineCageData curvedCube = makeTestCurvedCubeCage(0.8f, 0.35f);
     CanonicalMesh cadMesh{}, orgMesh{};
     f64 cadMs = 0.0, orgMs = 0.0;
-    CHECK(gpuSp.evaluateCageOnGpu(curvedCube, SplinePatchOptions{.mode = SplinePatchMode::Cad, .subdiv = 6}, 1.0f, cadMesh, &cadMs),
+    CHECK(evaluateGpuCage(gpuSp, curvedCube, SplinePatchOptions{.mode = SplinePatchMode::Cad, .subdiv = 6}, cadMesh, &cadMs),
           "GPU CAD RMF-Ribbon SplinePatch succeeded");
-    CHECK(gpuSp.evaluateCageOnGpu(curvedCube, SplinePatchOptions{.mode = SplinePatchMode::Organic, .subdiv = 16}, 1.0f, orgMesh, &orgMs),
+    CHECK(evaluateGpuCage(gpuSp, curvedCube, SplinePatchOptions{.mode = SplinePatchMode::Organic, .subdiv = 16}, orgMesh, &orgMs),
           "GPU Organic 1-pass csOrganicEval SplinePatch (N=16) succeeded");
     CanonicalMesh cpuOrgMesh{};
     CHECK(evaluateSplinePatch(curvedCube, SplinePatchOptions{.mode = SplinePatchMode::Organic, .subdiv = 16}, cpuOrgMesh),
@@ -10311,7 +10458,7 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
         cam.updateMatrices(static_cast<f32>(kW) / static_cast<f32>(kH), {0.0, 0.0, 0.0});
         const Vec3d farSurf{0.0, 1.0, -50.0};
         const f64 distBefore = length(cam.positionWorld() - farSurf);
-        cam.zoomAtCursor(3.0, kW * 0.5f, kH * 0.5f, kW, kH, &farSurf, true);
+        cam.zoomAtCursor(ZoomMotion::notches(3.0), kW * 0.5f, kH * 0.5f, kW, kH, &farSurf, true);
         const f64 distAfter = length(cam.positionWorld() - farSurf);
         CHECK(distAfter < distBefore * 0.72, "zoomAtCursor scales cleanly toward far anchor even from small prior distance_");
     }
@@ -11080,11 +11227,11 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
         Vec2f before{}, after{};
         CHECK(fromSurface && length(anchor - surface) < 1e-9 && view.projectWorldToScreen(anchor, kW, kH, before),
               "Navigation chooses the mesh over the fallback plane");
-        view.zoomAtCursor(1, px, py, kW, kH, &anchor);
+        view.zoomAtCursor(ZoomMotion::notches(1), px, py, kW, kH, &anchor);
         CHECK(!read(view, 17, 3, kW, x) && view.projectWorldToScreen(anchor, kW, kH, after) &&
               std::hypot(after.x - before.x, after.y - before.y) < 0.01,
               "Wheel keeps the hit under the pointer and rejects depth from before the zoom");
-        view.zoomAtCursor(-1, px, py, kW, kH, &anchor);
+        view.zoomAtCursor(ZoomMotion::notches(-1), px, py, kW, kH, &anchor);
         CHECK(length(view.positionWorld() - cam.positionWorld()) < 1e-8,
               "A reverse tick around the sampled point restores the original eye");
         view = cam;
@@ -14577,10 +14724,18 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                 const std::string gN = sc.guids()[sc.toDense(idN)].toHex();
 
                 const std::string jsCode =
+                    "let slider;"
+                    "export function release() { slider.dispatchEvent(new Event('change', {bubbles:true})); }"
                     "export async function activate(ctx) {"
                     "  const unreg = ctx.control.register(({ document, root }) => {"
                     "    const h = document.createElement('h1'); h.textContent = 'Native Kinematic Rig';"
-                    "    root.append(h);"
+                    "    slider = document.createElement('input'); slider.type = 'range';"
+                    "    slider.onchange = async () => {"
+                    "      await ctx.api.call('transform.setLiveBatch',{items:[{id:'" + gX + "',position:[0,0,0]}]});"
+                    "      await ctx.api.batch([{ name:'transform.apply',args:{ids:['" + gX + "'],position:[250,0,0]} }],{atomic:true});"
+                    "      await ctx.api.call('transform.setLiveBatch',{items:[{id:'" + gN + "',position:[250,125,60]}]});"
+                    "    };"
+                    "    root.append(h, slider);"
                     "  });"
                     "  await ctx.api.call('transform.setLiveBatch', {"
                     "    coordinates: 'world',"
@@ -14646,6 +14801,43 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                 CHECK(sc.undoDepth() == undoBeforeWebView,
                       "W5.1 live WebView2 transform.setLiveBatch created ZERO Undo entries in native SceneStore");
 
+                // Simulate the program's range release. A reset and a follower correction
+                // surround the one undoable edit and must never present as separate frames.
+                const auto checkRange = [&](const std::string& program, const std::string& method, const auto& observe) {
+                    const auto ticket = request("invoke", {{"owner",std::string("scene")},{"id",program},{"method",method}});
+                    CHECK(!ticket.getString("jobId").empty(), "Range change queued");
+                    const auto releasedBy = Clock::nowMs() + 6000.;
+                    while (Clock::nowMs() < releasedBy) {
+                        if (host.pump(bus, sc)) {
+                            sc.evaluateHierarchy(jobs);
+                            const bool held = host.settlingControl();
+                            observe(held);
+                            if (!held) return;
+                        }
+                        const HANDLE work = host.workReady();
+                        const DWORD left = DWORD(std::max(0., std::ceil(releasedBy - Clock::nowMs())));
+                        const auto wake = MsgWaitForMultipleObjectsEx(1, &work, left, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE);
+                        CHECK(wake == WAIT_OBJECT_0 || wake == WAIT_OBJECT_0 + 1, "Change replies wake the scene owner");
+                    }
+                    CHECK(false, "Range changes must finish");
+                };
+                bool sawReset = false, sawBatch = false, settled = false;
+                checkRange(progId, "release", [&](bool held) {
+                    const double x = sc.worldTransforms()[sc.toDense(idX)].translationVec().x;
+                    const double z = sc.worldTransforms()[sc.toDense(idN)].translationVec().z;
+                    sawReset |= held && std::abs(x) < 1e-9;
+                    sawBatch |= held && std::abs(x - 0.250) < 1e-9 && std::abs(z - 0.040) < 1e-9;
+                    settled = !held && std::abs(x - 0.250) < 1e-9 && std::abs(z - 0.060) < 1e-9;
+                });
+                CHECK(sawReset && sawBatch && settled && sc.undoDepth() == undoBeforeWebView + 1,
+                      "W5.1 release presents only the settled pose and adds one history item");
+                CHECK(bus.dispatch("edit.history", {{"action", std::string("undo")}}).ok &&
+                      std::abs(sc.localTransforms()[sc.toDense(idX)].translationVec().x) < 1e-9,
+                      "W5.1 one Undo returns to the drag origin");
+                CHECK(bus.dispatch("edit.history", {{"action", std::string("redo")}}).ok &&
+                      std::abs(sc.localTransforms()[sc.toDense(idX)].translationVec().x - 0.250) < 1e-9,
+                      "W5.1 one Redo returns to the committed pose");
+
                 // Clear scene (New) -> verify panel unmounts and empty instructions restore
                 sc.clear();
                 host.syncDocument(sc, editor::scene_control::programPlans(sc), sc.documentGeneration(), true);
@@ -14680,14 +14872,23 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                         return simFullscreen;
                     });
 
+                    CHECK(bus.dispatch("scene.create", {{"type",std::string("cube")}}).ok, "W5.2 create overlay target");
+                    const auto target = sc.entityIds().back();
+                    const std::string targetGuid = sc.guids()[sc.toDense(target)].toHex();
                     const std::string multiJs =
                         "export function activate(ctx) {"
-                        "  const state = { clicks: 0, mounted: {} };"
+                        "  const state = { clicks: 0, mounted: {} }, actions = { snapshot:()=>state };"
+                        "  function slider(document,root,key,x) {"
+                        "    const el=document.createElement('input');el.type='range';root.append(el);"
+                        "    const set=v=>ctx.api.call('transform.setLiveBatch',{items:[{id:'" + targetGuid + "',position:[v,0,0]}]});"
+                        "    el.onchange=async()=>{await set(0);await set(x);};"
+                        "    actions[key]=()=>el.dispatchEvent(new document.defaultView.Event('change',{bubbles:true}));"
+                        "  }"
                         "  ctx.control.register(({ document, root, surface }) => {"
                         "    state.mounted[surface.id] = { docOk: document !== window.document, tag: root.getAttribute('data-surface-id') };"
                         "    const b = document.createElement('button'); b.id = 'btn-spawn'; b.textContent = 'Spawn';"
                         "    b.onclick = () => { state.clicks++; };"
-                        "    root.append(b);"
+                        "    root.append(b);slider(document,root,'overlay',40);"
                         "  }, { id: 'ov-tl', mode: 'overlay', anchor: 'top-left', x: 16, y: 16, width: 240, height: 110, background: '#181a1f' });"
                         "  const lowerRight = ctx.control.register(({ document, root, surface }) => {"
                         "    state.mounted[surface.id] = { docOk: document !== window.document, tag: root.getAttribute('data-surface-id') };"
@@ -14695,7 +14896,7 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                         "  }, { id: 'ov-br', mode: 'overlay', anchor: 'bottom-right', right: 20, bottom: 20, width: 220, height: 90, zIndex: 80 });"
                         "  ctx.control.register(({ document, root, surface }) => {"
                         "    state.mounted[surface.id] = { docOk: document !== window.document, title: document.title };"
-                        "    const d = document.createElement('div'); d.textContent = 'Win A'; root.append(d);"
+                        "    const d = document.createElement('div'); d.textContent = 'Win A'; root.append(d);slider(document,root,'windowed',80);"
                         "  }, { id: 'win-a', mode: 'window', title: 'Inspector A', width: 360, height: 420 });"
                         "  ctx.control.register(({ document, root, surface }) => {"
                         "    state.mounted[surface.id] = { docOk: document !== window.document, title: document.title };"
@@ -14706,7 +14907,7 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                         "    try { lowerRight.update({width}); } catch (e) { if (e instanceof TypeError) ++rejected; }"
                         "  }"
                         "  state.optionsOK = rejected === 3 && lowerRight.inspect().width === 220;"
-                        "  return {exports:{snapshot:()=>state}};"
+                        "  return {exports:actions};"
                         "}";
 
                     auto ad2 = bus.dispatch("authorData.get", {{"owner", std::string("scene")}});
@@ -14757,6 +14958,17 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                     CHECK(all4Mounted && mounted("win-a")->getString("title") == "Inspector A" &&
                           mounted("win-b")->getString("title") == "Inspector B",
                           "W5.2 dedicated external windows receive their exact titles in real WebView2");
+                    for (const auto [method, position] : {std::pair{"overlay", 0.04}, std::pair{"windowed", 0.08}}) {
+                        const u32 depth = sc.undoDepth();
+                        bool reset = false, visible = false;
+                        checkRange(p2Id, method, [&](bool held) {
+                            const double x = sc.worldTransforms()[sc.toDense(target)].translationVec().x;
+                            reset |= held && std::abs(x) < 1e-9;
+                            visible |= !held && std::abs(x - position) < 1e-9;
+                        });
+                        CHECK(reset && visible && sc.undoDepth() == depth,
+                              "W5.2 child windows hide temporary resets and preserve live-only history");
+                    }
                     const auto anchored = [](const V& surface, int x, int y) {
                         const auto* rect = surface.findKey("computedRect");
                         return rect && rect->getNumber("x") == x && rect->getNumber("y") == y;
@@ -15067,7 +15279,7 @@ static void testWave6Cat1To3Parity(JobSystem& jobs,
         // OP-03.03: Cursor-anchored zoom (Perspective + Ortho)
         const Vec3d eyeBeforeZoom = persp.positionWorld();
         const Vec3d zoomAnchor = persp.targetWorld();
-        persp.zoomAtCursor(2.0, 640.0f, 400.0f, 1280u, 800u, &zoomAnchor, true);
+        persp.zoomAtCursor(ZoomMotion::notches(2.0), 640.0f, 400.0f, 1280u, 800u, &zoomAnchor, true);
         CHECK(length(persp.positionWorld() - zoomAnchor) < length(eyeBeforeZoom - zoomAnchor),
               "W6.1 OP-03.03 Perspective cursor-anchored zoom moves closer to anchor");
 
@@ -15076,7 +15288,7 @@ static void testWave6Cat1To3Parity(JobSystem& jobs,
         topCam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 1.0);
         const f64 hhBefore = topCam.orthoHalfHeight();
         const Vec3d orthoAnchor{0.2, 0.0, 0.1};
-        topCam.zoomAtCursor(2.0, 640.0f, 400.0f, 1280u, 800u, &orthoAnchor, false);
+        topCam.zoomAtCursor(ZoomMotion::notches(2.0), 640.0f, 400.0f, 1280u, 800u, &orthoAnchor, false);
         CHECK(topCam.orthoHalfHeight() < hhBefore,
               "W6.1 OP-03.03 Ortho cursor-anchored zoom decreases ortho half-height");
         topCam.pan(40.0f, -20.0f, 800.0f, -1.0);
@@ -20701,7 +20913,7 @@ static void testWave4Dx12MultiQueueRetirementAndInPlaceMesh(JobSystem& jobs, con
         SplineCageData patchCage = makeTestCurvedCubeCage(0.55f, 0.25f);
         const SplinePatchOptions patchOpts{.mode = SplinePatchMode::Organic, .subdiv = 8u, .autoLod = false};
         CanonicalMesh patchCanon0{};
-        CHECK(gpuSp.evaluateCageOnGpu(patchCage, patchOpts, 1.0f, patchCanon0) && !patchCanon0.indices.empty(),
+        CHECK(evaluateGpuCage(gpuSp, patchCage, patchOpts, patchCanon0) && !patchCanon0.indices.empty(),
               "W4.3 Initial GPU SplinePatch evaluation succeeded");
         const u64 pooledRbCap0 = gpuSp.readbackBufferCapacityBytes();
         CHECK(pooledRbCap0 >= patchCanon0.positions.size() * sizeof(GpuVertex),
@@ -20834,7 +21046,7 @@ static void testWave4Dx12MultiQueueRetirementAndInPlaceMesh(JobSystem& jobs, con
         // - Mesh 1: deform CanonicalMesh vertices directly (testing lazy static-BLAS -> updatable-BLAS promotion!)
         for (auto& v : patchCage.vertices) v.pos.y += 1.05;
         CanonicalMesh patchCanon1{};
-        CHECK(gpuSp.evaluateCageOnGpu(patchCage, patchOpts, 1.0f, patchCanon1) &&
+        CHECK(evaluateGpuCage(gpuSp, patchCage, patchOpts, patchCanon1) &&
               patchCanon1.positions.size() == patchCanon0.positions.size() &&
               patchCanon1.indices.size() == patchCanon0.indices.size(),
               "W4.3 Deformed GPU SplinePatch evaluation preserved exact vertex/triangle topology");
@@ -20916,18 +21128,6 @@ static void testWave4Dx12MultiQueueRetirementAndInPlaceMesh(JobSystem& jobs, con
                   sampleChromaBMinusR(ptRgba, vt.width, vt.height, boxRaisedPx) < -35,
                   "W4.1/W4.3 DXR PathTracer pixels confirm refitted & promoted BLASes moved cleanly from Y=0 to Y=+1.05");
         }
-
-        // Also verify zero-readback ComputeQueue -> DirectQueue GPU-to-GPU sub-range vertex copy!
-        RmfRibbonPlan directPlan{};
-        CHECK(buildRmfRibbonPlan(patchCage, patchOpts, directPlan), "W4.3 Built RmfRibbonPlan for zero-readback GPU copy");
-        GpuGeneratedMeshRef genRef{};
-        CHECK(gpuSp.evaluatePlanOnComputeQueue(directPlan, 1.0f, genRef, false) &&
-              genRef.vertexCount == mls[0].vertices.size(),
-              "W4.3 evaluatePlanOnComputeQueue(copyToReadback=false) dispatched zero-readback compute eval");
-        CHECK(visBuf.updateMeshVerticesFromGpuBuffer(0u, gpuSp.outputVertexBuffer(), genRef.vertexCount,
-                                                     mls[0].meshlets, gpuSp.lastComputeFenceValue()) &&
-              visBuf.meshUploadRevision() == uploadRev0,
-              "W4.3 updateMeshVerticesFromGpuBuffer queued cross-queue GPU-to-GPU sub-range copy without mega-buffer rebuild");
 
         dx12.waitIdle();
         vt.destroy(dx12);
@@ -30372,6 +30572,48 @@ static void testPortableUngroup(JobSystem& jobs) {
         CHECK(points.min.x == x-4 && points.min.y == 7 && points.min.z == -13 &&
               points.max.x == x+7 && points.max.y == 13 && points.max.z == -9,
               "Point bounds keep the full Float64 origin of each occurrence");
+        CanonicalMesh wedge;
+        wedge.positions = {{0,0,0},{1,0,0},{0,2,0},{0,0,3}};
+        wedge.indices = {0,1,2, 1,2,3, 0,3,2, 0,1,3};
+        wedge.localOrigin = {0.25,-0.5,0.125};
+        wedge.recomputeBounds();
+        SceneStore hierarchy;
+        EntityCreateDesc group;
+        group.kind = EntityKind::Group;
+        group.local = Mat4d::translation({x,0,0});
+        const EntityId top = hierarchy.createEntity(group);
+        group.local = Mat4d{};
+        group.parent = top;
+        for (int i = 0; i < 96; ++i) group.parent = hierarchy.createEntity(group);
+        EntityCreateDesc shape;
+        shape.parent = group.parent;
+        shape.meshIndex = 0;
+        shape.local = Mat4d{{0,1,0,0, -1,0,0,0, 0.5,0,1,0, 7,12,-3,1}};
+        const auto leaf = hierarchy.createEntity(shape);
+        hierarchy.evaluateHierarchy(jobs);
+        const auto pose = hierarchy.worldTransforms()[hierarchy.toDense(leaf)];
+        const Mat4d reflect{{-1,0,0,0, 0,1,0,0, 0,0,1,0, 2*x,0,0,1}};
+        const Mat4d basis{{1,0,0,0, 1,1,0,0, 0,1,1,0, -x,0,0,1}};
+        const auto world = Mat4d::mulAffine(reflect, pose);
+        PointBounds expected, global;
+        expected.addPoints(wedge.placedFrame(Mat4d::mulAffine(basis,world)), wedge.positions);
+        global.addPoints(wedge.placedFrame(world), wedge.positions);
+        Vec3d lo, hi;
+        double rest = 0., span = 0.;
+        const Vec3d extent = global.max - global.min;
+        CHECK(hierarchy.measureObjectBounds({&top,1}, {&wedge,1}, basis, &reflect, lo, hi, &rest, &span) &&
+              lo.x == expected.min.x && lo.y == expected.min.y && lo.z == expected.min.z &&
+              hi.x == expected.max.x && hi.y == expected.max.y && hi.z == expected.max.z &&
+              rest == 3. && span == std::max({extent.x,extent.y,extent.z}),
+              "Deep mirrored group bounds match every rotated vertex in the sheared basis at a large origin");
+        PointBounds exact;
+        exact.addGeometry(m, wedge.bounds, wedge.positions);
+        PointBounds brute;
+        brute.addPoints(m, wedge.positions);
+        CHECK(exact.min.x == brute.min.x && exact.max.x == brute.max.x &&
+              exact.min.y == brute.min.y && exact.max.y == brute.max.y &&
+              exact.min.z == brute.min.z && exact.max.z == brute.max.z,
+              "Axis permutation and reflection use the exact two-corner bound");
         using Kind = InspectionKind;
         InspectionRow rows[6]{};
         rows[0].kind = rows[1].kind = rows[2].kind = Kind::Group;
@@ -35916,8 +36158,7 @@ static void testMorphAndSurfaceEditing() {
         nc.orbit(kNanD3d, 0.0);
         nc.pan(kNanD3d, 0.0, 600.0f);
         nc.pan(10.0, 0.0, kNanF3d);
-        nc.zoom(kNanD3d);
-        nc.zoomAtCursor(kNanD3d, 400.0f, 300.0f, 800u, 600u);
+        nc.zoomAtCursor(ZoomMotion::notches(kNanD3d), 400.0f, 300.0f, 800u, 600u);
         nc.frameBounds({0.0, 0.0, 0.0}, {0.0, 0.0, kNanD3d});
         nc.setTargetAndAngles({0.0, 0.0, 0.0}, 0.0, 0.0, kNanD3d);
         CHECK(std::isfinite(nc.positionWorld().x) && std::isfinite(nc.distance()) &&

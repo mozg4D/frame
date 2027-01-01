@@ -9,13 +9,23 @@
 namespace frame::geometry {
 namespace detail {
 
+inline u64 mixRow(u64 key) {
+    key = (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9ull;
+    key = (key ^ (key >> 27)) * 0x94d049bb133111ebull;
+    key ^= key >> 31;
+    return key;
+}
+
+inline u64 positionKey(Vec3f p) {
+    auto bits = [](f32 c) { return c == 0 ? 0u : std::bit_cast<u32>(c); };
+    return ((u64{bits(p.x)} << 32) | bits(p.y)) ^ (bits(p.z) * 0x9e3779b97f4a7c15ull);
+}
+
 // One row index per occupied slot. Resolve collisions against the original
 // arrays so even tiny CAD details cannot be lost to a quantized hash.
 template<bool powerOfTwo = false, class Equal>
 u32 findRow(std::vector<u32>& table, u64 key, u32 row, Equal same) {
-    key = (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9ull;
-    key = (key ^ (key >> 27)) * 0x94d049bb133111ebull;
-    key ^= key >> 31;
+    key = mixRow(key);
     size_t slot = powerOfTwo ? static_cast<size_t>(key) & (table.size() - 1) : key % table.size();
     while (table[slot] != kInvalidU32) {
         if (same(table[slot])) return table[slot];
@@ -27,8 +37,7 @@ u32 findRow(std::vector<u32>& table, u64 key, u32 row, Equal same) {
 
 template<bool powerOfTwo = false, class PointAt>
 u32 positionRow(std::vector<u32>& table, u32 row, Vec3f p, PointAt get) {
-    auto bits = [](f32 c) { return c == 0 ? 0u : std::bit_cast<u32>(c); };
-    const u64 key = ((u64{bits(p.x)} << 32) | bits(p.y)) ^ (bits(p.z) * 0x9e3779b97f4a7c15ull);
+    const u64 key = positionKey(p);
     return findRow<powerOfTwo>(table, key, row, [&](u32 j) {
         const auto q = get(j);
         return p.x == q.x && p.y == q.y && p.z == q.z;

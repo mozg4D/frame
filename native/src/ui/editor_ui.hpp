@@ -182,7 +182,6 @@ struct EditorUiState {
     Vec2f                      passiveVertexPreviewPx{};
     Vec4f                      passiveVertexPreviewClipPx{};
     bool                       enableHiZ       = true;
-    bool                       enableAutoLod   = false;
     bool                       marqueeMode     = false;
     bool                       vsync           = true;
     bool                       hasDetached     = false;
@@ -1008,8 +1007,7 @@ private:
     u32                                pendingDetachedPaneIdx_ = 0;
 
     // UV inspection window
-    Vec2f            uvPan_{0.0f, 0.0f};
-    f32              uvZoom_            = 1.0f;
+    UvView           uvView_{};
     bool             uvPanning_         = false;
 
     // Timeline / Curve Editor dragging & interactive keyframe/tangent/marquee/2D/3D view state

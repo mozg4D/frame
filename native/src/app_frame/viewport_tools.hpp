@@ -67,6 +67,8 @@
 namespace frame::app {
 
 struct SceneAssets {
+    JobSystem* workers = nullptr;
+    bool silhouetteLod = false;
     std::vector<CanonicalMesh>    canonical;
     std::vector<MeshletizedMesh>  meshlets;
     std::vector<BoundingSphere4f> spheres;
@@ -89,11 +91,17 @@ struct SceneAssets {
             slotAlive.resize(canonical.size());
             std::erase_if(freeSlots, [&](u32 idx) { return idx >= canonical.size(); });
         }
-        while (slotAlive.size() < canonical.size()) slotAlive.push_back(1u);
-        while (spheres.size() < canonical.size())   spheres.push_back(canonical[spheres.size()].sphere);
-        while (meshlets.size() < canonical.size()) {
-            const u32 idx = static_cast<u32>(meshlets.size());
-            meshlets.push_back(buildMeshlets(canonical[idx]));
+        const auto first = static_cast<u32>(meshlets.size());
+        if (first < canonical.size()) {
+            slotAlive.resize(canonical.size());
+            spheres.resize(canonical.size());
+            meshlets.resize(canonical.size());
+            const u32 count = static_cast<u32>(canonical.size()) - first;
+            auto pack = [&](u32 begin, u32 end) {
+                for (u32 i = begin; i < end; ++i) packSlot(first + i);
+            };
+            if (workers) workers->parallelFor(count, 1u, pack);
+            else pack(0, count);
         }
         return changed;
     }
@@ -104,28 +112,28 @@ struct SceneAssets {
             const u32 idx = freeSlots.back();
             freeSlots.pop_back();
             if (idx < canonical.size() && idx < slotAlive.size() && slotAlive[idx] == 0u) {
-                spheres[idx]   = cm.sphere;
-                meshlets[idx]  = buildMeshlets(cm);
                 canonical[idx] = std::move(cm);
-                slotAlive[idx] = 1u;
+                packSlot(idx);
                 return idx;
             }
         }
         const u32 idx = static_cast<u32>(canonical.size());
-        spheres.push_back(cm.sphere);
-        meshlets.push_back(buildMeshlets(cm));
         canonical.push_back(std::move(cm));
-        slotAlive.push_back(1u);
+        syncAppendedFromCanonical();
         return idx;
+    }
+
+    // The caller synchronizes sizes once before workers touch disjoint slots.
+    void packSlot(u32 idx) {
+        slotAlive[idx] = 1u;
+        spheres[idx]   = canonical[idx].sphere;
+        meshlets[idx]  = buildMeshlets(canonical[idx], silhouetteLod);
     }
 
     void rebuildMesh(u32 idx) {
         const auto existing = meshlets.size();
         syncAppendedFromCanonical();
-        if (idx >= existing || idx >= canonical.size()) return;
-        slotAlive[idx] = 1u;
-        spheres[idx]   = canonical[idx].sphere;
-        meshlets[idx]  = buildMeshlets(canonical[idx]);
+        if (idx < existing && idx < canonical.size()) packSlot(idx);
     }
 
     u32 collectGarbage(const SceneStore& scene,
@@ -148,8 +156,7 @@ struct SceneAssets {
             } else {
                 slotAlive[i] = 1u;
                 if (outLiveMask[i] != 0u && meshlets[i].vertices.empty() && !canonical[i].positions.empty()) {
-                    spheres[i]  = canonical[i].sphere;
-                    meshlets[i] = buildMeshlets(canonical[i]);
+                    packSlot(i);
                 }
             }
         }

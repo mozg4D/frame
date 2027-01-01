@@ -427,18 +427,75 @@ NavigationHit navigationWinner(f64 mesh, f64 curve, f64 plugin) {
     return std::isfinite(mesh) ? NavigationHit::Mesh : NavigationHit::Miss;
 }
 
-bool solveCursorZoom(bool ortho, Vec2d pixel, Vec2d size, f64 zoom, f64 requested,
-                     f64 focal, f64 depth, CursorZoom& result) {
-    if (!(size.x > 0 && size.y > 0 && zoom > 0 && requested > 0) ||
-        !std::isfinite(size.x) || !std::isfinite(size.y) ||
-        !std::isfinite(zoom) || !std::isfinite(requested)) return false;
+namespace {
+bool validPane(Vec2d size) {
+    return size.x > 0 && size.y > 0 && std::isfinite(size.x) && std::isfinite(size.y);
+}
+
+Vec2d anchoredShift(Vec2d offset, f64 before, f64 after) {
+    const f64 delta = before / after - 1;
+    return {offset.x / before * delta, offset.y / before * delta};
+}
+
+bool changeUv(UvView& view, Vec2d center, f64 scale) {
+    if (!(scale > 0) || !std::isfinite(scale) || !std::isfinite(center.x) || !std::isfinite(center.y)) return false;
+    view = {center, scale};
+    return true;
+}
+} // namespace
+
+bool UvView::fit(Vec2d lo, Vec2d hi) {
+    if (!(lo.x <= hi.x && lo.y <= hi.y)) return false;
+    lo = {std::min(0.0, lo.x), std::min(0.0, lo.y)};
+    hi = {std::max(1.0, hi.x), std::max(1.0, hi.y)};
+    const f64 span = std::max(hi.x - lo.x, hi.y - lo.y);
+    return changeUv(*this, {(lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5}, 0.86 / span);
+}
+
+bool UvView::pan(Vec2d size, Vec2d delta) {
+    if (!validPane(size)) return false;
+    const f64 s = std::min(size.x, size.y) * scale;
+    return changeUv(*this, {center.x - delta.x / s, center.y - delta.y / s}, scale);
+}
+
+bool UvView::wheel(Vec2d size, Vec2d pixel, f64 pixels) {
+    if (!validPane(size)) return false;
+    const f64 side = std::min(size.x, size.y);
+    const f64 next = scale * std::exp(-pixels * 0.0014);
+    const f64 requested = side * next;
+    if (!(requested > 0 && requested <= std::numeric_limits<f32>::max())) return false;
+    const Vec2d shift = anchoredShift({pixel.x - size.x * 0.5, pixel.y - size.y * 0.5}, side * scale, requested);
+    return changeUv(*this, {center.x - shift.x, center.y - shift.y}, next);
+}
+
+bool solveCursorZoom(bool ortho, Vec2d pixel, Vec2d size, f64 zoom, f64 start,
+                     ZoomMotion motion, f64 focal, f64 depth, CursorZoom& result) {
+    if (!validPane(size) || !(zoom > 0 && start > 0) || !std::isfinite(zoom) || !std::isfinite(start)) return false;
+    f64 requested;
+    switch (motion.source) {
+        case ZoomSource::WheelPixels:
+            requested = zoom * std::exp(-motion.x * (ortho ? 0.004 : 0.0015));
+            break;
+        case ZoomSource::Drag:
+            requested = start * std::exp((motion.x - motion.y) * (ortho ? 3.0 / size.y : 0.007 / std::sqrt(2.0)));
+            break;
+        case ZoomSource::Pinch:
+            if (!(motion.x > 0 && motion.y > 0)) return false;
+            requested = start * motion.x / motion.y;
+            break;
+        case ZoomSource::WheelNotches:
+            requested = zoom / std::pow(0.87, motion.x);
+            break;
+        default: return false;
+    }
+    if (!(requested > 0) || !std::isfinite(requested)) return false;
     const f64 x = (pixel.x / size.x * 2 - 1) * (size.x / size.y);
     const f64 y = 1 - pixel.y / size.y * 2;
     CursorZoom step{};
+    step.scale = requested;
     if (ortho) {
         if (!projectionScaleFits(requested) || !projectionScaleFits(requested / (size.x / size.y))) return false;
-        const f64 delta = zoom / requested - 1;
-        step.pan = {x / zoom * delta, y / zoom * delta};
+        step.pan = anchoredShift({x, y}, zoom, requested);
     } else {
         if (!(focal > 0 && depth > 0) || !std::isfinite(focal)) return false;
         const f64 next = depth / (requested / zoom);

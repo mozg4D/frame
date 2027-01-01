@@ -21,6 +21,29 @@ struct PointBounds {
     void addPoints(const Mat4d& frame, std::span<const Vec3f> points) {
         for (const auto& p : points) add(frame.transformPoint({p.x, p.y, p.z}));
     }
+    // A local box is exact under axis permutations, translations and scales.
+    // Under rotation or shear it can only prove containment. Refine an
+    // extending box with the actual vertices to preserve exact dimensions.
+    void addGeometry(const Mat4d& frame, const Aabb3f& box, std::span<const Vec3f> points) {
+        if (points.empty()) return addBox(frame, box);
+        if (box.min.x <= box.max.x && box.min.y <= box.max.y && box.min.z <= box.max.z) {
+            const auto single = [&](int row) {
+                return (frame.m[row] != 0.) + (frame.m[row + 4] != 0.) + (frame.m[row + 8] != 0.) <= 1;
+            };
+            if (single(0) && single(1) && single(2)) {
+                add(frame.transformPoint({box.min.x, box.min.y, box.min.z}));
+                add(frame.transformPoint({box.max.x, box.max.y, box.max.z}));
+                return;
+            }
+            if (!empty()) {
+                PointBounds hull;
+                hull.addBox(frame, box);
+                if (min.x <= hull.min.x && min.y <= hull.min.y && min.z <= hull.min.z &&
+                    max.x >= hull.max.x && max.y >= hull.max.y && max.z >= hull.max.z) return;
+            }
+        }
+        addPoints(frame, points);
+    }
     void addBox(const Mat4d& frame, const auto& b) {
         if (b.min.x > b.max.x || b.min.y > b.max.y || b.min.z > b.max.z) return;
         for (u32 i = 0; i < 8; ++i)

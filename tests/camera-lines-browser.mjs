@@ -389,6 +389,93 @@ async function adaptiveMaterialChecks(page,call,check){
  check('Subpixel mesh retains a softer visible stroke at the same view scale',spacing<1&&coarse.min< -5&&subpixel.min< -1&&Math.abs(subpixel.min/coarse.min)<.72,{spacing,coarse,subpixel});
 }
 
+async function twoSidedSurfaceChecks(page){
+ const checks=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
+ const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+' '+JSON.stringify(detail));};
+ const vertices=[-120,-120,-120, 120,-120,-120, 120,120,-120, -120,120,-120,
+                 -120,-120,120, 120,-120,120, 120,120,120, -120,120,120];
+ const indices=[0,2,1,0,3,2, 4,5,6,4,6,7, 1,2,6,1,6,5, 0,4,7,0,7,3, 0,1,5,0,5,4, 3,7,6,3,6,2];
+ try{
+  await page.mouse.move(5,5);
+  for(const storage of ['auto','texture']){
+   const colors=new Map();
+   for(const variant of ['outward','inward','instance']){
+    await call('scene.new');
+    const box=await call('mesh.create',{storage,vertices,indices:variant==='inward'?indices.slice().reverse():indices});
+    const behind=await call('mesh.create',{storage,vertices:[-260,-260,240,260,-260,240,0,260,240],indices:[0,2,1]});
+    for(const [owner,h] of [[box,0],[behind,240]]){
+     const material=await call('material.create',{params:{h,s:95,l:53}});
+     await call('material.assign',{id:owner.hash,material:material.uid});
+    }
+    let target=box;
+    if(variant==='instance'){
+     target=await call('scene.create',{type:'instance',params:{object:box.hash}});
+     await call('scene.update',{id:box.hash,visible:false});
+    }
+    await call('scene.select',{ids:[]});
+    await call('view.set',{index:0,single:true,mode:'object',shading:'solid',camera:[0,0,1,0,0,0,0,0,0,0,-20,20]});
+    const point=(await call('view.project',{point:[13,29,120]})).screen;
+    const label=storage+' '+variant;
+    for(const shading of ['solid','solid-wire','solid-isoparms']){
+     await call('view.set',{shading});
+     const pixel=(await call('diagnostics.pixels',{points:[point]})).colors[0];
+     const hit=(await call('view.pick',{x:point[0],y:point[1]})).point;
+     const ref=colors.get(shading)||pixel;
+     check(label+' '+shading+' inside wall and ray',pixel[0]>pixel[2]*2&&pixel[0]>45&&
+       pixel.every((v,i)=>Math.abs(v-ref[i])<=1)&&Math.abs(hit?.[2]-120)<.01,{point,pixel,ref,hit});
+     colors.set(shading,pixel);
+    }
+    if(variant==='outward'){
+     // Force the two octahedral poles on the live GPU stream, leaving
+     // triangle winding, logical vertex IDs and object transforms intact.
+     await call('view.set',{shading:'solid'});
+     for(const pole of [0,0x7fff7fff]){
+      await page.evaluate(async({id,pole})=>{
+       const gpu=frameEngine.renderer.device,mesh=frameEngine.scene.meshes.find(m=>m.hashId===id);
+       const data=Uint32Array.of(pole);
+       for(const part of mesh.parts||[mesh])for(let i=0;i<part.normalCount;++i)gpu.queue.writeBuffer(part.normals,i*8+4,data);
+       await frameEngine.draw(true);
+      },{id:box.hash,pole});
+      const pixel=(await call('diagnostics.pixels',{points:[point]})).colors[0],ref=colors.get('solid');
+      check(label+' independent normal sign '+pole,pixel.every((v,i)=>Math.abs(v-ref[i])<=1),{pixel,ref});
+     }
+    }
+    await page.mouse.click(...point);
+    const selected=(await call('scene.inspect')).objects.filter(o=>o.selected).map(o=>o.hash);
+    check(label+' inside click selects nearer wall',selected.length===1&&selected[0]===target.hash,{selected,id:target.hash});
+    await page.mouse.move(5,5);
+   }
+  }
+  // Sample the exit interface from inside glass. A finite emitter makes a
+  // reversed refraction ratio visible at the boundary of its image.
+  const points=Array.from({length:25*17},(_,i)=>[(i%25+.5)/25,(Math.floor(i/25)+.5)/17]);
+  let baseline;
+  for(const variant of ['outward','inward','mirrored']){
+   await call('scene.new');
+   const box=await call('mesh.create',{vertices,indices:variant==='inward'?indices.slice().reverse():indices});
+   const emitter=await call('mesh.create',{vertices:[-70,-70,260, 70,-70,260, 70,70,260, -70,70,260],indices:[0,2,1,0,3,2]});
+   if(variant==='mirrored')await call('transform.setLiveBatch',{items:[{id:box.hash,matrix:[-1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]}]});
+   const glass=await call('material.create',{params:{h:0,s:0,l:100,rough:0,metal:0,opac:100,ior:1.5}});
+   const red=await call('material.create',{params:{h:0,s:100,l:50,emm:300}});
+   await call('material.assign',{id:box.hash,material:glass.uid});
+   await call('material.assign',{id:emitter.hash,material:red.uid});
+   await call('scene.select',{ids:[]});
+   await call('view.set',{index:0,single:true,mode:'object',shading:'solid',camera:[0,0,1,0,0,0,0,0,0,0,-20,20]});
+   await call('scene.create',{type:'render',params:{realtime:'off',samples:8,environment:'off','resolution x':150,'resolution y':102}});
+   await call('scene.select',{ids:[]});
+   await call('render.export',{kind:'image',download:false});
+   const pixels=(await call('render.pixels',{points,linear:true})).colors;
+   const mask=pixels.map(([r,g,b])=>r>g+.2&&r>b+.2),lit=mask.filter(Boolean).length;
+   baseline??=mask;
+   const changed=mask.filter((v,i)=>v!==baseline[i]).length;
+   check(variant+' glass seen from inside',mask[Math.floor(mask.length/2)]&&lit<points.length&&!changed,
+     {lit,changed,center:pixels[Math.floor(mask.length/2)]});
+  }
+  return {pass:true,checks};
+ }catch(error){return {pass:false,checks,error:error.stack};}
+ finally{await call('scene.new');}
+}
+
 async function plainPolygonLinesBrowserChecks(page){
  const checks=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));};
@@ -1698,6 +1785,7 @@ export const cameraLinesBrowserStages = [
   {id: "perspectiveClippingBrowser", run: perspectiveClippingBrowserChecks},
   {id: "splinePaletteBrowser", run: splinePaletteBrowserChecks},
   {id: "splineDepthBrowser", run: splineDepthBrowserChecks, isolated: true},
+  {id: "twoSidedSurface", run: twoSidedSurfaceChecks},
   {id: "plainPolygonLinesBrowser", run: plainPolygonLinesBrowserChecks},
   {id: "cameraView", run: cameraViewChecks},
   {id: "cameraAntialias", run: cameraAntialiasChecks},

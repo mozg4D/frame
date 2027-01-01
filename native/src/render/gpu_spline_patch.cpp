@@ -40,8 +40,6 @@ bool Dx12SplinePatchGenerator::init(gpu::Dx12Context& ctx, const std::filesystem
     DX_CHECK(dev->CreateCommandList(
         0, D3D12_COMMAND_LIST_TYPE_COMPUTE, computeAlloc_.Get(), nullptr, IID_PPV_ARGS(&computeCmd_)));
     DX_CHECK(computeCmd_->Close());
-    lastComputeFenceVal_ = 0;
-    readbackFresh_       = false;
 
     if (!deferPsos) ensurePipelines();
     return true;
@@ -63,18 +61,8 @@ void Dx12SplinePatchGenerator::ensurePipelines() {
     for (u32 i = 0u; i < kDeferredPsoCount; ++i) compileDeferredPso(i);
 }
 
-void Dx12SplinePatchGenerator::waitComputeIdle() {
-    if (!ctx_ || !ctx_->computeQueue() || !ctx_->computeFence()) return;
-    if (lastComputeFenceVal_ > 0) {
-        ctx_->waitForComputeFenceValue(lastComputeFenceVal_);
-    } else {
-        ctx_->waitForComputeFenceValue(ctx_->signalComputeQueue());
-    }
-}
-
 void Dx12SplinePatchGenerator::shutdown() {
     if (!ctx_) return;
-    waitComputeIdle();
 
     layouts_.clear();
     layoutBytes_ = 0;
@@ -87,9 +75,6 @@ void Dx12SplinePatchGenerator::shutdown() {
     ctx_->destroyBuffer(readbackStaging_);
 
     uploadStagingCap_ = readbackStagingCap_ = 0;
-    lastComputeFenceVal_ = 0;
-    lastAliasCount_      = 0;
-    readbackFresh_       = false;
 
     psoPrepEdges_.Reset();
     psoPrepCells_.Reset();
@@ -121,22 +106,6 @@ void Dx12SplinePatchGenerator::ensureBuffer(gpu::GpuBuffer& buf, u32 needed, con
                              uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE, name);
     ctx_->createBufferSrv(buf, count, stride, false);
     if (uav) ctx_->createBufferUav(buf, count, stride);
-}
-
-bool Dx12SplinePatchGenerator::dispatchGenerate(const GeneratorInputBlob& input, GpuGeneratedMeshRef& outRef) {
-    outRef = GpuGeneratedMeshRef{};
-    if (!ctx_ || input.payload.empty()) return false;
-
-    SplineAuthoringBlob blob{};
-    if (!decodeSplineBlob(input.payload, blob) || !blob.data.has_value()) {
-        return false;
-    }
-    SplinePatchOptions opts{};
-    if (!readSplinePatchSettings(blob, opts.mode, opts.subdiv, opts.autoLod)) return false;
-
-    RmfRibbonPlan plan{};
-    if (!buildRmfRibbonPlan(*blob.data, opts, plan)) return false;
-    return evaluatePlanOnComputeQueue(plan, 1.0f, outRef);
 }
 
 void Dx12SplinePatchGenerator::recordPlan(ID3D12GraphicsCommandList7* cmd,
@@ -286,18 +255,10 @@ void Dx12SplinePatchGenerator::recordPreview(ID3D12GraphicsCommandList7* cmd, u3
     gpu::Dx12Context::emitBarriers(cmd, {&finish, 1}, {});
 }
 
-bool Dx12SplinePatchGenerator::evaluatePlanOnComputeQueue(const RmfRibbonPlan& plan,
-                                                          f32 posScale,
-                                                          GpuGeneratedMeshRef& outRef,
-                                                          bool copyToReadback) {
-    outRef = GpuGeneratedMeshRef{};
+bool Dx12SplinePatchGenerator::evaluate(RmfRibbonWork& work, CanonicalMesh& outMesh) {
+    auto& plan = work.plan;
+    constexpr f32 posScale = 0.001f;
     if (!ctx_ || plan.edgeCount == 0 || plan.cellCount == 0 || plan.aliasCount == 0) return false;
-
-    const f64 t0 = Clock::nowMs();
-    if (lastComputeFenceVal_ > 0) {
-        ctx_->waitForComputeFenceValue(lastComputeFenceVal_);
-    }
-    readbackFresh_ = false;
 
     const u32 aliasCount = plan.aliasCount;
     if (plan.aliasTasks.size() < size_t(aliasCount) * 4u || plan.aliasUvs.size() < aliasCount) return false;
@@ -316,7 +277,7 @@ bool Dx12SplinePatchGenerator::evaluatePlanOnComputeQueue(const RmfRibbonPlan& p
     DX_CHECK(computeCmd_->Reset(computeAlloc_.Get(), nullptr));
     recordPlan(computeCmd_.Get(), plan, posScale, meta, outVerticesBuf_);
 
-    if (copyToReadback) {
+    {
         const u64 rbBytes = static_cast<u64>(aliasCount) * sizeof(GpuVertex);
         ensureReadbackBuffer(rbBytes);
 
@@ -331,122 +292,38 @@ bool Dx12SplinePatchGenerator::evaluatePlanOnComputeQueue(const RmfRibbonPlan& p
             D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL,
             D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
         gpu::Dx12Context::emitBarriers(computeCmd_.Get(), {&postCopy, 1}, {});
-    } else {
-        auto postOut = gpu::Dx12Context::makeBufferBarrier(
-            outVerticesBuf_.resource.Get(),
-            D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL,
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
-        gpu::Dx12Context::emitBarriers(computeCmd_.Get(), {&postOut, 1}, {});
     }
 
     DX_CHECK(computeCmd_->Close());
     ID3D12CommandList* lists[] = {computeCmd_.Get()};
     ctx_->computeQueue()->ExecuteCommandLists(1, lists);
-    lastComputeFenceVal_ = ctx_->signalComputeQueue();
-    ctx_->waitForComputeFenceValue(lastComputeFenceVal_);
-
-    lastAliasCount_ = aliasCount;
-    lastPosScale_   = posScale;
-    readbackFresh_  = copyToReadback;
-
-    // Conservative local sphere from cage control points (zero GPU readback!)
-    Aabb3f cageBox{};
-    for (const Vec4f& p : plan.cageVerts) {
-        cageBox.expand({p.x * posScale, p.y * posScale, p.z * posScale});
-    }
-    const Vec3f c = cageBox.center();
-
-    outRef.backendHandle  = reinterpret_cast<u64>(outVerticesBuf_.resource.Get());
-    outRef.vertexSrvIndex = outVerticesBuf_.srvIndex;
-    outRef.vertexCount    = aliasCount;
-    outRef.triangleCount  = plan.triCount;
-    outRef.cellCount      = plan.cellCount;
-    outRef.lastGpuMs      = static_cast<f32>(Clock::nowMs() - t0);
-    outRef.localSphere    = {c.x, c.y, c.z, std::max(cageBox.radius() * 1.35f, 0.01f)};
-    outRef.valid          = true;
-    return true;
-}
-
-bool Dx12SplinePatchGenerator::readbackToCanonicalMesh(const RmfRibbonPlan& plan, CanonicalMesh& outMesh) {
-    if (!ctx_ || !outVerticesBuf_.valid() || lastAliasCount_ == 0 || plan.aliasCount != lastAliasCount_) return false;
-    if (lastComputeFenceVal_ > 0) {
-        ctx_->waitForComputeFenceValue(lastComputeFenceVal_);
-    }
-
-    const u64 bytes = static_cast<u64>(lastAliasCount_) * sizeof(GpuVertex);
-    if (!readbackFresh_ || !readbackStaging_.valid() || readbackStagingCap_ < bytes) {
-        ensureReadbackBuffer(bytes);
-
-        DX_CHECK(computeAlloc_->Reset());
-        DX_CHECK(computeCmd_->Reset(computeAlloc_.Get(), nullptr));
-        auto b0 = gpu::Dx12Context::makeBufferBarrier(
-            outVerticesBuf_.resource.Get(),
-            D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
-            D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_SOURCE);
-        gpu::Dx12Context::emitBarriers(computeCmd_.Get(), {&b0, 1}, {});
-        computeCmd_->CopyBufferRegion(readbackStaging_.resource.Get(), 0, outVerticesBuf_.resource.Get(), 0, bytes);
-        auto b1 = gpu::Dx12Context::makeBufferBarrier(
-            outVerticesBuf_.resource.Get(),
-            D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL,
-            D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
-        gpu::Dx12Context::emitBarriers(computeCmd_.Get(), {&b1, 1}, {});
-        DX_CHECK(computeCmd_->Close());
-        ID3D12CommandList* lists[] = {computeCmd_.Get()};
-        ctx_->computeQueue()->ExecuteCommandLists(1, lists);
-        lastComputeFenceVal_ = ctx_->signalComputeQueue();
-        ctx_->waitForComputeFenceValue(lastComputeFenceVal_);
-        readbackFresh_ = true;
-    }
+    ctx_->waitForComputeFenceValue(ctx_->signalComputeQueue());
 
     outMesh = CanonicalMesh{};
     outMesh.name = "GpuRmfRibbonSplinePatch";
-    outMesh.positions.resize(lastAliasCount_);
-    outMesh.normals.resize(lastAliasCount_);
-    outMesh.uvs.resize(lastAliasCount_);
-    outMesh.vertexEdgeFlags.resize(lastAliasCount_);
-    outMesh.indices      = plan.indices;
-    outMesh.patchHardEdges = plan.patchHardEdges;
-    outMesh.triCellIds   = plan.triCellIds;
-    outMesh.triEdgeFlags = plan.triEdgeFlags;
+    outMesh.positions.resize(aliasCount);
+    outMesh.normals.resize(aliasCount);
+    outMesh.uvs.resize(aliasCount);
+    outMesh.vertexEdgeFlags.resize(aliasCount);
+    outMesh.indices      = std::move(plan.indices);
+    outMesh.patchHardEdges = std::move(plan.patchHardEdges);
+    outMesh.triCellIds   = std::move(plan.triCellIds);
+    outMesh.triEdgeFlags = std::move(plan.triEdgeFlags);
     outMesh.hasAuthoredUv = plan.hasAuthoredUv;
 
     const auto* verts = static_cast<const GpuVertex*>(readbackStaging_.mapped);
-    for (u32 i = 0; i < lastAliasCount_; ++i) {
+    for (u32 i = 0; i < aliasCount; ++i) {
         outMesh.positions[i]       = verts[i].pos;
         outMesh.normals[i]         = unpackOctNormal(verts[i].octNormal);
         outMesh.uvs[i]             = verts[i].uv;
         outMesh.vertexEdgeFlags[i] = verts[i].edgeFlags;
     }
     for (const auto& [aid, p] : plan.exactBoundaryPosOverrides) {
-        if (aid < outMesh.positions.size()) outMesh.positions[aid] = p * lastPosScale_;
+        if (aid < outMesh.positions.size()) outMesh.positions[aid] = p * posScale;
     }
     outMesh.recomputeBounds();
-    return true;
-}
-
-bool Dx12SplinePatchGenerator::evaluateCageOnGpu(const SplineCageData& cage,
-                                                 const SplinePatchOptions& options,
-                                                 f32 posScale,
-                                                 CanonicalMesh& outMesh,
-                                                 f64* outGpuMs) {
-    RmfRibbonPlan plan{};
-    SplinePatchOptions planOpts = options;
-    planOpts.coordScale = 1000.0;
-    // Consume the same rows that were just uploaded. Keep a bounded FIFO
-    // across meshes and let old scene summaries release their references.
-    RmfRibbonLayout layout;
-    auto* retain = options.outLayout && options.lodScale == 1.0f ? &layout : nullptr;
-    std::string error;
-    if (!buildRmfRibbonPlan(cage, planOpts, plan, &error, retain)) {
-        if (!error.empty()) std::fprintf(stderr, "Frame CAD plan: %s\n", error.c_str());
-        return false;
-    }
-    posScale *= 0.001f;
-    GpuGeneratedMeshRef ref{};
-    if (!evaluatePlanOnComputeQueue(plan, posScale, ref, true)) return false;
-    if (outGpuMs) *outGpuMs = static_cast<f64>(ref.lastGpuMs);
-    if (!readbackToCanonicalMesh(plan, outMesh)) return false;
-    if (retain && layout.gpuCellCount) {
+    auto& layout = work.layout;
+    if (work.destination && layout.gpuCellCount) {
         layout.cellDefs = std::move(plan.cellDefs);
         layout.aliasTasks = std::move(plan.aliasTasks);
         constexpr size_t budget = 8u << 20;
@@ -458,7 +335,7 @@ bool Dx12SplinePatchGenerator::evaluateCageOnGpu(const SplineCageData& cage,
             }
             layouts_.push_back(std::make_shared<RmfRibbonLayout>(std::move(layout)));
             layoutBytes_ += bytes;
-            *options.outLayout = layouts_.back();
+            *work.destination = layouts_.back();
         }
     }
     return true;

@@ -25,7 +25,7 @@ struct GpuVertex {
 };
 static_assert(sizeof(GpuVertex) == 32);
 
-// 48-byte GPU meshlet header (3 x float4, directly readable in MS / Compute / VisBuf Shade)
+// Two 16-byte rows consumed by the visibility and shading passes.
 struct GpuMeshlet {
     u32   vertexOffset   = 0; // Offset into global meshletVertices[]
     u32   triangleOffset = 0; // Offset into global meshletTriangles[] (1 u32 = i0|(i1<<8)|(i2<<16)|(matSlot<<24))
@@ -34,12 +34,11 @@ struct GpuMeshlet {
 
     Vec3f boundCenter{};      // Local-space bounding sphere center
     f32   boundRadius    = 0.0f;
-
-    Vec3f coneAxis{};         // Local-space backface culling cone axis
-    f32   coneCutoff     = 1.0f; // >= 1.0 disables cone cull (degenerate/full-sphere meshlet)
 };
-static_assert(sizeof(GpuMeshlet) == 48);
+static_assert(sizeof(GpuMeshlet) == 32);
 
+enum class ShellWinding : u8 { Open, Outward, Inward };
+constexpr u32 kMeshInwardFlag           = 1u << 26;
 constexpr u32 kMeshHasSoftWeightsFlag   = 1u << 28;
 constexpr u32 kMeshHasCurvatureMaskFlag = 1u << 29;
 constexpr u32 kMeshHasAuthoredUvFlag    = 1u << 30;
@@ -74,7 +73,7 @@ struct GpuMeshDesc {
     u32 meshletTriangleBase = 0;
     u32 totalTriangles      = 0;
     u32 lod1MeshletOffset   = 0; // Local offset inside this mesh's meshlets for compact silhouette LOD1
-    u32 lod1CountAndFlags   = 0; // Low 16 bits = lod1MeshletCount; bit 27 = CustomUvProj; bit 28 = SoftW; bit 29 = CurvMask; bit 30 = AuthoredUv; bit 31 = ClosedSolid
+    u32 lod1CountAndFlags   = 0; // Low 16 bits = lod1MeshletCount; bit 26 = Inward; bit 27 = CustomUvProj; bit 28 = SoftW; bit 29 = CurvMask; bit 30 = AuthoredUv; bit 31 = ClosedSolid
     u32 matTableBase        = 0; // Offset into global meshMaterialTable[] (maps 1-based triMatSlot -> global materialId)
     u32 matTableCount       = 0; // Number of entries in meshMaterialTable[] for this mesh
     f32 curvBendInvMax      = 0.0f; // 1 / 95th-percentile local Bend curvature (matches Web 256-bin log2 histogram)
@@ -236,7 +235,7 @@ struct MeshletizedMesh {
     u32                     lod0MeshletCount  = 0;
     u32                     lod1MeshletOffset = 0;
     u32                     lod1MeshletCount  = 0;
-    bool                    isClosedSolid          = false;
+    ShellWinding            winding           = ShellWinding::Open;
     bool                    hasAuthoredUv          = false;
     bool                    hasCustomUvProjection  = false;
     Mat4d                   uvProjectionMatrix     = Mat4d::identity();
@@ -256,8 +255,8 @@ struct MeshletizedMesh {
     }
 };
 
-// Converts CanonicalMesh into cache-optimized 64-vert / 64-tri Meshlets with bounding spheres & normal cones.
-MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh);
+// Converts CanonicalMesh into cache-optimized 64-vert / 64-tri Meshlets with bounding spheres.
+MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh, bool silhouetteLod = false);
 
 // Computes 64-bit topology & triangle-metadata hashes for verifying in-place vertex deformation compatibility.
 void computeCanonicalMeshTopoHashes(const CanonicalMesh& mesh, u64& outIndicesHash, u64& outTriMetaHash);
@@ -270,20 +269,6 @@ void computeMeshCurvatureInvMax(const CanonicalMesh& mesh, f32& outBendInvMax, f
 bool updateMeshletVerticesAndBoundsInPlace(const CanonicalMesh& mesh,
                                            MeshletizedMesh& ml,
                                            bool recomputeCurvatureScale = false);
-
-// Isolated pure-data Generator contract (CPU fallback / WASM path).
-struct GeneratorInputBlob {
-    u32              generatorTypeId = 0;
-    u64              paramsHash      = 0;
-    std::vector<u8>  payload;
-};
-
-class IGeometryGenerator {
-public:
-    virtual ~IGeometryGenerator() = default;
-    virtual const char* name() const = 0;
-    virtual bool generate(const GeneratorInputBlob& input, CanonicalMesh& outMesh) const = 0;
-};
 
 // Shared PWA + Native Cloner Surface Area-CDF & 32-bit LCG Surface Sampler
 bool computeSurfaceSampleAreas(const f32* posPtr, u32 vertCount,

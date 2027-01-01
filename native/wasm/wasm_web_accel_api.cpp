@@ -6,6 +6,7 @@
 #include "geometry/fast_patch_topology.hpp"
 #include "geometry/frame_parametric.hpp"
 #include "geometry/mesh_edit.hpp"
+#include "geometry/mesh_incidence.hpp"
 #include "geometry/patch_mask.hpp"
 #include "geometry/quad_spline_patch.hpp"
 #include "scene/material_aliases.hpp"
@@ -193,7 +194,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_bvh_build_blas(
         slot->triShading.assign(4u, 0u);
         slot->header.nodeCount = 1u;
         slot->header.triCount = 0u;
-        slot->header.isClosed = 0u;
+        slot->header.winding = 0u;
         slot->header.nodesPtr = ptrToU32(slot->nodes.data());
         slot->header.triGeomPtr = ptrToU32(slot->triGeom.data());
         slot->header.triShadingPtr = ptrToU32(slot->triShading.data());
@@ -216,8 +217,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_bvh_build_blas(
     const float kInf = std::numeric_limits<float>::infinity();
     float gMinX = kInf, gMinY = kInf, gMinZ = kInf;
     float gMaxX = -kInf, gMaxY = -kInf, gMaxZ = -kInf;
-    uint32_t edgeSum1 = 0u, edgeSum2 = 0u;
-    double signedVol6 = 0.0;
+    frame::geometry::OpticalVolume volume;
     uint32_t tOut = 0u;
 
     for (uint32_t p = 0; p < partCount; ++p) {
@@ -250,27 +250,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_bvh_build_blas(
             const float x1 = posPtr[v1], y1 = posPtr[v1 + 1u], z1 = posPtr[v1 + 2u];
             const float x2 = posPtr[v2], y2 = posPtr[v2 + 1u], z2 = posPtr[v2 + 2u];
 
-            const uint32_t triVerts[3] = {lv0, lv1, lv2};
-            for (int e = 0; e < 3; ++e) {
-                const uint32_t ea = triVerts[e];
-                const uint32_t eb = triVerts[(e + 1) % 3];
-                const bool fwd = ea < eb;
-                const uint32_t lo = fwd ? ea : eb;
-                const uint32_t hi = fwd ? eb : ea;
-                uint32_t h1 = ((lo ^ 0x9e3779b9u) * 0x85ebca6bu) ^ ((hi ^ 0xc2b2ae35u) * 0x27d4eb2du);
-                h1 = (h1 ^ (h1 >> 15)) * 0x2c1b3c6du;
-                uint32_t h2 = ((hi ^ 0x517cc1b7u) * 0x1b873593u) ^ ((lo ^ 0x165667b1u) * 0xcc9e2d51u);
-                h2 = (h2 ^ (h2 >> 16)) * 0x846ca68bu;
-                edgeSum1 += fwd ? h1 : (0u - h1);
-                edgeSum2 += fwd ? h2 : (0u - h2);
-            }
-
-            const double dx0 = x0, dy0 = y0, dz0 = z0;
-            const double dx1 = x1, dy1 = y1, dz1 = z1;
-            const double dx2 = x2, dy2 = y2, dz2 = z2;
-            signedVol6 += dx0 * (dy1 * dz2 - dz1 * dy2) +
-                          dy0 * (dz1 * dx2 - dx1 * dz2) +
-                          dz0 * (dx1 * dy2 - dy1 * dx2);
+            volume.add({x0, y0, z0}, {x1, y1, z1}, {x2, y2, z2});
 
             const size_t o3 = static_cast<size_t>(tOut) * 3u;
             srcV0[o3] = x0; srcV0[o3 + 1u] = y0; srcV0[o3 + 2u] = z0;
@@ -485,7 +465,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_bvh_build_blas(
     WasmBlasHeader& h = slot->header;
     h.nodeCount = nodeCount;
     h.triCount = totalTris;
-    h.isClosed = (totalTris >= 4u && edgeSum1 == 0u && edgeSum2 == 0u && std::abs(signedVol6) > 1e-6) ? 1u : 0u;
+    h.winding = static_cast<uint32_t>(volume.winding());
     h.nodesPtr = ptrToU32(slot->nodes.data());
     h.triGeomPtr = ptrToU32(slot->triGeom.data());
     h.triShadingPtr = ptrToU32(slot->triShading.data());

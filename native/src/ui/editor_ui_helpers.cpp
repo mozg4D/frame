@@ -260,88 +260,6 @@ bool measureRootsBoundsInBasis(const SceneStore& scene,
     auto worldSpanMax = [&]() -> f64 {
         return anyPt ? std::max({0.0, wMx.x - wMn.x, wMx.y - wMn.y, wMx.z - wMn.z}) : 0.0;
     };
-    auto pushMeshAabb = [&](const Mat4d& dispW, const Aabb3f& b) {
-        if (b.min.x > b.max.x) return;
-        const Vec3d c{0.5 * (b.min.x + b.max.x), 0.5 * (b.min.y + b.max.y), 0.5 * (b.min.z + b.max.z)};
-        const Vec3d e{0.5 * (b.max.x - b.min.x), 0.5 * (b.max.y - b.min.y), 0.5 * (b.max.z - b.min.z)};
-        restMax = std::max({restMax,
-                            static_cast<f64>(std::max(std::abs(b.min.x), std::abs(b.max.x))),
-                            static_cast<f64>(std::max(std::abs(b.min.y), std::abs(b.max.y))),
-                            static_cast<f64>(std::max(std::abs(b.min.z), std::abs(b.max.z)))});
-        const Vec3d wc = dispW.transformPoint(c);
-        const Vec3d wx{dispW.m[0], dispW.m[1], dispW.m[2]};
-        const Vec3d wy{dispW.m[4], dispW.m[5], dispW.m[6]};
-        const Vec3d wz{dispW.m[8], dispW.m[9], dispW.m[10]};
-        const f64 pcx = dot(wc, axX), pcy = dot(wc, axY), pcz = dot(wc, axZ);
-        const f64 rx = std::abs(dot(wx, axX)) * e.x + std::abs(dot(wy, axX)) * e.y + std::abs(dot(wz, axX)) * e.z;
-        const f64 ry = std::abs(dot(wx, axY)) * e.x + std::abs(dot(wy, axY)) * e.y + std::abs(dot(wz, axY)) * e.z;
-        const f64 rz = std::abs(dot(wx, axZ)) * e.x + std::abs(dot(wy, axZ)) * e.y + std::abs(dot(wz, axZ)) * e.z;
-        mn.x = std::min(mn.x, pcx - rx); mx.x = std::max(mx.x, pcx + rx);
-        mn.y = std::min(mn.y, pcy - ry); mx.y = std::max(mx.y, pcy + ry);
-        mn.z = std::min(mn.z, pcz - rz); mx.z = std::max(mx.z, pcz + rz);
-        const f64 wex = std::abs(wx.x) * e.x + std::abs(wy.x) * e.y + std::abs(wz.x) * e.z;
-        const f64 wey = std::abs(wx.y) * e.x + std::abs(wy.y) * e.y + std::abs(wz.y) * e.z;
-        const f64 wez = std::abs(wx.z) * e.x + std::abs(wy.z) * e.y + std::abs(wz.z) * e.z;
-        wMn.x = std::min(wMn.x, wc.x - wex); wMx.x = std::max(wMx.x, wc.x + wex);
-        wMn.y = std::min(wMn.y, wc.y - wey); wMx.y = std::max(wMx.y, wc.y + wey);
-        wMn.z = std::min(wMn.z, wc.z - wez); wMx.z = std::max(wMx.z, wc.z + wez);
-        anyPt = true;
-    };
-
-    // Fast O(N) path for large multi-selections (e.g. Ctrl+A on 500k objects):
-    // zero unordered_sets, zero subtreeOf() allocations, zero per-vertex mesh loops!
-    if (roots.size() > 64u && !scene.hasActiveGenerators()) {
-        const u32 n = scene.count();
-        const auto& worlds  = scene.worldTransforms();
-        const auto& mIdxs   = scene.meshIndices();
-        const auto& spheres = scene.localSpheres();
-        const auto& flags   = scene.flags();
-        const auto& parents = scene.parentSlots();
-        const bool allSel   = (scene.selectedCount() == n);
-
-        auto measureSlot = [&](u32 slot) {
-            const Mat4d mw = scene.placedEntityWorld(scene.entityIds()[slot], worlds[slot]);
-            const u32 mIdx = mIdxs[slot];
-            if (mIdx < meshes.size() && meshes[mIdx].bounds.min.x <= meshes[mIdx].bounds.max.x) {
-                pushMeshAabb(mw, meshes[mIdx].bounds);
-            } else if (mIdx != kInvalidU32 && spheres[slot].r > 0.0f) {
-                const auto& ls = spheres[slot];
-                const Vec3d wc = mw.transformPoint({ls.x, ls.y, ls.z});
-                const f64 r = static_cast<f64>(ls.r) * mw.maxAxisScale();
-                const f64 pcx = dot(wc, axX), pcy = dot(wc, axY), pcz = dot(wc, axZ);
-                mn.x = std::min(mn.x, pcx - r); mx.x = std::max(mx.x, pcx + r);
-                mn.y = std::min(mn.y, pcy - r); mx.y = std::max(mx.y, pcy + r);
-                mn.z = std::min(mn.z, pcz - r); mx.z = std::max(mx.z, pcz + r);
-                wMn.x = std::min(wMn.x, wc.x - r); wMx.x = std::max(wMx.x, wc.x + r);
-                wMn.y = std::min(wMn.y, wc.y - r); wMx.y = std::max(wMx.y, wc.y + r);
-                wMn.z = std::min(wMn.z, wc.z - r); wMx.z = std::max(wMx.z, wc.z + r);
-                anyPt = true;
-            }
-        };
-
-        if (allSel) {
-            for (u32 slot = 0; slot < n; ++slot) measureSlot(slot);
-        } else {
-            for (u32 slot = 0; slot < n; ++slot) {
-                bool included = (flags[slot] & kEntitySelected) != 0u;
-                if (!included) {
-                    u32 p = parents[slot];
-                    u32 guard = 0u;
-                    while (p != kInvalidU32 && p < n && guard++ < 64u) {
-                        if (flags[p] & kEntitySelected) { included = true; break; }
-                        p = parents[p];
-                    }
-                }
-                if (included) measureSlot(slot);
-            }
-        }
-        if (!anyPt) return false;
-        outMin = mn; outMax = mx;
-        if (outRestMaxAbs)  *outRestMaxAbs  = restMax;
-        if (outWorldMaxAbs) *outWorldMaxAbs = worldSpanMax();
-        return true;
-    }
-
     if (roots.size() == 1 && compSel &&
         (!compSel->vertices.empty() || !compSel->edges.empty() || !compSel->faces.empty())) {
         const EntityId sel = roots[0];
@@ -385,76 +303,11 @@ bool measureRootsBoundsInBasis(const SceneStore& scene,
         }
     }
 
-    std::unordered_set<u32> subtreeRaws;
-    std::unordered_set<u32> ownersWithOcc;
-    std::vector<EvaluatedOccurrence> freshOccs;
-    for (EntityId root : roots) {
-        for (EntityId desc : scene.subtreeOf(root)) {
-            if (!scene.isAlive(desc)) continue;
-            subtreeRaws.insert(desc.raw);
-            const EntityKind dk = scene.kinds()[scene.toDense(desc)];
-            if (dk == EntityKind::Cloner || dk == EntityKind::Instance || dk == EntityKind::Symmetry) {
-                scene.collectGeneratorOccurrencesFor(desc, freshOccs);
-            }
-        }
-    }
-    for (const auto& occ : freshOccs) {
-        if (!subtreeRaws.contains(occ.ownerId.raw)) continue;
-        if (occ.meshIndex < meshes.size() && !meshes[occ.meshIndex].positions.empty()) {
-            ownersWithOcc.insert(occ.ownerId.raw);
-            const CanonicalMesh& cm = meshes[occ.meshIndex];
-            for (const Vec3f& p : cm.positions) {
-                restMax = std::max({restMax, static_cast<f64>(std::abs(p.x)), static_cast<f64>(std::abs(p.y)), static_cast<f64>(std::abs(p.z))});
-                pushWorldPt(occ.world.transformPoint({p.x, p.y, p.z}));
-            }
-        }
-    }
-    auto consumedBySelectedGen = [&](EntityId eid) -> bool {
-        EntityId cur = scene.parentOf(eid);
-        while (cur.isValid() && scene.isAlive(cur)) {
-            if (ownersWithOcc.contains(cur.raw)) {
-                const EntityKind pk = scene.kinds()[scene.toDense(cur)];
-                if (pk == EntityKind::Cloner || pk == EntityKind::Symmetry ||
-                    pk == EntityKind::Boolean || pk == EntityKind::Unite) {
-                    return true;
-                }
-            }
-            cur = scene.parentOf(cur);
-        }
-        return false;
-    };
-
-    for (EntityId root : roots) {
-        for (EntityId desc : scene.subtreeOf(root)) {
-            if (!scene.isAlive(desc)) continue;
-            if (ownersWithOcc.contains(desc.raw) || consumedBySelectedGen(desc)) continue;
-            const u32 slot = scene.toDense(desc);
-            const Mat4d dispW = symActive
-                                    ? Mat4d::mulAffine(symSourceToOcc, scene.worldTransforms()[slot])
-                                    : scene.worldTransforms()[slot];
-            const u32 mIdx = scene.meshIndices()[slot];
-            if (mIdx < meshes.size() && !meshes[mIdx].positions.empty()) {
-                const Mat4d meshW = scene.placedEntityWorld(desc, scene.worldTransforms()[slot]);
-                const Mat4d meshDispW = symActive ? Mat4d::mulAffine(symSourceToOcc, meshW) : meshW;
-                for (const Vec3f& p : meshes[mIdx].positions) {
-                    restMax = std::max({restMax, static_cast<f64>(std::abs(p.x)), static_cast<f64>(std::abs(p.y)), static_cast<f64>(std::abs(p.z))});
-                    pushWorldPt(meshDispW.transformPoint({p.x, p.y, p.z}));
-                }
-            } else if (const SplineNodeData* sd = scene.splineData(desc); sd && !sd->cage.vertices.empty()) {
-                for (const auto& v : sd->cage.vertices) {
-                    restMax = std::max({restMax, std::abs(v.pos.x), std::abs(v.pos.y), std::abs(v.pos.z)});
-                    pushWorldPt(dispW.transformPoint(v.pos));
-                }
-            }
-        }
-    }
-
-    if (!anyPt) return false;
-    outMin = mn;
-    outMax = mx;
-    if (outRestMaxAbs)  *outRestMaxAbs  = restMax;
-    if (outWorldMaxAbs) *outWorldMaxAbs = worldSpanMax();
-    return true;
+    Mat4d toBasis;
+    for (u32 i = 0; i < 3; ++i)
+        for (u32 j = 0; j < 3; ++j) toBasis.m[i * 4 + j] = basis.m[j * 4 + i];
+    return scene.measureObjectBounds(roots, meshes, toBasis, symActive ? &symSourceToOcc : nullptr,
+                                     outMin, outMax, outRestMaxAbs, outWorldMaxAbs);
 }
 
 bool buildSelectionCoordContext(const SceneStore& scene,

@@ -1,6 +1,5 @@
 #include "frame_ai_internal.hpp"
 #include "editor/selection_tools.hpp"
-#include "editor/inspection.hpp"
 #include "editor/spline_ops_edit.hpp"
 #include "editor/mesh_ops_edit.hpp"
 #include "geometry/mesh_incidence.hpp"
@@ -115,128 +114,14 @@ struct ObjectTransform {
     }
 
     Vec3d measureSizeMm(const Mat4d& measBasis, f64* outRestMaxMm = nullptr, f64* outWorldSpanMm = nullptr) const {
-        const Mat4d bInv = Mat4d::inverseAffine(measBasis);
-        PointBounds bounds;
-        PointBounds worldBox;
-        f64 restMaxM = 0.0;
-        std::unordered_set<u32> subRaws, occOwners;
-        std::vector<EvaluatedOccurrence> freshOccs;
-        for (EntityId eid : roots) {
-            for (EntityId desc : scene.subtreeOf(eid)) {
-                if (!scene.isAlive(desc)) continue;
-                subRaws.insert(desc.raw);
-                const EntityKind dk = scene.kinds()[scene.toDense(desc)];
-                if (dk == EntityKind::Cloner || dk == EntityKind::Instance || dk == EntityKind::Symmetry) {
-                    scene.collectGeneratorOccurrencesFor(desc, freshOccs);
-                }
-            }
-        }
-        for (const auto& occ : freshOccs) {
-            if (!subRaws.contains(occ.ownerId.raw)) continue;
-            if (meshes && occ.meshIndex < meshes->size() && !(*meshes)[occ.meshIndex].positions.empty()) {
-                occOwners.insert(occ.ownerId.raw);
-                const auto& cm = (*meshes)[occ.meshIndex];
-                if (outRestMaxMm) {
-                    const auto& b = cm.bounds;
-                    restMaxM = std::max({restMaxM, static_cast<f64>(std::abs(b.min.x)), static_cast<f64>(std::abs(b.max.x)),
-                                                   static_cast<f64>(std::abs(b.min.y)), static_cast<f64>(std::abs(b.max.y)),
-                                                   static_cast<f64>(std::abs(b.min.z)), static_cast<f64>(std::abs(b.max.z))});
-                }
-                const Mat4d occW = symActive
-                    ? Mat4d::mulAffine(scene.activeSymmetryOccurrence().sourceToOcc, occ.world)
-                    : occ.world;
-                const Mat4d m = Mat4d::mulAffine(bInv, occW);
-                bounds.addPoints(m, cm.positions);
-                if (outWorldSpanMm) worldBox.addPoints(occW, cm.positions);
-            } else if (HostMeshMeta meta{}; !meshes && scene.resolveMeshMeta(occ.meshIndex, meta) &&
-                       meta.localBounds.min.x <= meta.localBounds.max.x) {
-                occOwners.insert(occ.ownerId.raw);
-                const auto& b = meta.localBounds;
-                if (outRestMaxMm) {
-                    restMaxM = std::max({restMaxM, static_cast<f64>(std::abs(b.min.x)), static_cast<f64>(std::abs(b.max.x)),
-                                                   static_cast<f64>(std::abs(b.min.y)), static_cast<f64>(std::abs(b.max.y)),
-                                                   static_cast<f64>(std::abs(b.min.z)), static_cast<f64>(std::abs(b.max.z))});
-                }
-                const Mat4d occW = symActive
-                    ? Mat4d::mulAffine(scene.activeSymmetryOccurrence().sourceToOcc, occ.world)
-                    : occ.world;
-                const Mat4d m = Mat4d::mulAffine(bInv, occW);
-                for (int ix = 0; ix < 2; ++ix)
-                    for (int iy = 0; iy < 2; ++iy)
-                        for (int iz = 0; iz < 2; ++iz) {
-                            const Vec3d pt{ix ? b.max.x : b.min.x, iy ? b.max.y : b.min.y, iz ? b.max.z : b.min.z};
-                            bounds.add(m.transformPoint(pt));
-                            if (outWorldSpanMm) worldBox.add(occW.transformPoint(pt));
-                        }
-            }
-        }
-        auto consumedBySelectedGen = [&](EntityId desc) -> bool {
-            EntityId cur = scene.parentOf(desc);
-            while (cur.isValid() && scene.isAlive(cur)) {
-                if (occOwners.contains(cur.raw)) {
-                    const EntityKind pk = scene.kinds()[scene.toDense(cur)];
-                    if (pk == EntityKind::Cloner || pk == EntityKind::Symmetry ||
-                        pk == EntityKind::Boolean || pk == EntityKind::Unite) {
-                        return true;
-                    }
-                }
-                cur = scene.parentOf(cur);
-            }
-            return false;
-        };
-        for (EntityId eid : roots) {
-            for (EntityId desc : scene.subtreeOf(eid)) {
-                if (!scene.isAlive(desc) || occOwners.contains(desc.raw) || consumedBySelectedGen(desc)) continue;
-                const u32 sl = scene.toDense(desc);
-                const Mat4d wM = symActive
-                    ? Mat4d::mulAffine(scene.activeSymmetryOccurrence().sourceToOcc, scene.worldTransforms()[sl])
-                    : scene.worldTransforms()[sl];
-                const Mat4d m = Mat4d::mulAffine(bInv, wM);
-                const u32 mi = scene.meshIndices()[sl];
-                if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
-                    const auto& mesh = (*meshes)[mi];
-                    if (outRestMaxMm) {
-                        const auto& b = mesh.bounds;
-                        restMaxM = std::max({restMaxM, static_cast<f64>(std::abs(b.min.x)), static_cast<f64>(std::abs(b.max.x)),
-                                                       static_cast<f64>(std::abs(b.min.y)), static_cast<f64>(std::abs(b.max.y)),
-                                                       static_cast<f64>(std::abs(b.min.z)), static_cast<f64>(std::abs(b.max.z))});
-                    }
-                    bounds.addPoints(mesh.placedFrame(m), mesh.positions);
-                    if (outWorldSpanMm) worldBox.addPoints(mesh.placedFrame(wM), mesh.positions);
-                } else if (HostMeshMeta meta{}; !meshes && scene.resolveMeshMeta(mi, meta) &&
-                           meta.localBounds.min.x <= meta.localBounds.max.x) {
-                    const auto& b = meta.localBounds;
-                    if (outRestMaxMm) {
-                        restMaxM = std::max({restMaxM, static_cast<f64>(std::abs(b.min.x)), static_cast<f64>(std::abs(b.max.x)),
-                                                       static_cast<f64>(std::abs(b.min.y)), static_cast<f64>(std::abs(b.max.y)),
-                                                       static_cast<f64>(std::abs(b.min.z)), static_cast<f64>(std::abs(b.max.z))});
-                    }
-                    const Mat4d pm = scene.meshPlacedFrame(mi, m);
-                    const Mat4d pw = scene.meshPlacedFrame(mi, wM);
-                    for (int ix = 0; ix < 2; ++ix)
-                        for (int iy = 0; iy < 2; ++iy)
-                            for (int iz = 0; iz < 2; ++iz) {
-                                const Vec3d pt{ix ? b.max.x : b.min.x, iy ? b.max.y : b.min.y, iz ? b.max.z : b.min.z};
-                                bounds.add(pm.transformPoint(pt));
-                                if (outWorldSpanMm) worldBox.add(pw.transformPoint(pt));
-                            }
-                } else if (const auto* sd = scene.splineData(desc); sd && !sd->cage.vertices.empty()) {
-                    for (const auto& v : sd->cage.vertices) {
-                        if (outRestMaxMm) restMaxM = std::max({restMaxM, std::abs(v.pos.x), std::abs(v.pos.y), std::abs(v.pos.z)});
-                        bounds.add(m.transformPoint(v.pos));
-                        if (outWorldSpanMm) worldBox.add(wM.transformPoint(v.pos));
-                    }
-                }
-            }
-        }
-        if (!bounds.empty()) {
-            const Vec3d szMm = (bounds.max - bounds.min) * 1000.0;
-            if (outRestMaxMm) *outRestMaxMm = restMaxM * 1000.0;
-            if (outWorldSpanMm) {
-                const Vec3d ws = (worldBox.max - worldBox.min) * 1000.0;
-                *outWorldSpanMm = std::max({0.0, ws.x, ws.y, ws.z});
-            }
-            return szMm;
+        const auto geometry = meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
+        Vec3d lo, hi;
+        if (scene.measureObjectBounds(roots, geometry, Mat4d::inverseAffine(measBasis),
+                                      symActive ? &scene.activeSymmetryOccurrence().sourceToOcc : nullptr,
+                                      lo, hi, outRestMaxMm, outWorldSpanMm)) {
+            if (outRestMaxMm) *outRestMaxMm *= 1000.;
+            if (outWorldSpanMm) *outWorldSpanMm *= 1000.;
+            return (hi - lo) * 1000.;
         }
         const Vec3d fallbackMm = leadFrame().columnLengths() * 1000.0;
         if (outRestMaxMm) *outRestMaxMm = 0.0;

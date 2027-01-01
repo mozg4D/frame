@@ -1,4 +1,5 @@
 #include "visbuf_lighting.slang"
+#include "shared/frame_sampling.h"
 
 // Hardware DXR 1.1 Inline RayQuery Path Tracer (SM 6.6 Bindless):
 // - Shares unified PBR GGX + Multi-Scatter + Smart Glass + Smart SSS math with web Frame (shared/frame_pbr.slang)
@@ -38,28 +39,7 @@ struct PathTracePush {
     uint  flags;         // 8 reset, 9 accumulate, 10 ground, 11 alpha, 12..15 Halton, 16..23 bounces, 24 saturated
 };
 
-// Camera subpixel jitter is stored in gFrame.hizParams.xy during PT dispatch? No — keep gFrame intact!
-// The Halton phase still matches the C++ Streamline frame index modulo 16.
 [[vk::push_constant]] ConstantBuffer<PathTracePush> gPt : register(b0);
-
-// --- Deterministic Halton(2, 3) subpixel jitter matching C++ host exactly ---
-inline float haltonSeq(uint index, uint baseVal) {
-    float f = 1.0f;
-    float r = 0.0f;
-    uint  i = index;
-    while (i > 0u) {
-        f /= float(baseVal);
-        r += f * float(i % baseVal);
-        i /= baseVal;
-    }
-    return r;
-}
-
-inline float2 getJitterOffsetPx(uint sampleIdx, bool jitterEnabled) {
-    if (!jitterEnabled) return float2(0.0f, 0.0f);
-    uint phase = (sampleIdx % 16u) + 1u;
-    return float2(haltonSeq(phase, 2u) - 0.5f, haltonSeq(phase, 3u) - 0.5f);
-}
 
 // --- PCG32 Fast High-Quality RNG ---
 inline uint pcgHash(inout uint state) {
@@ -70,15 +50,6 @@ inline uint pcgHash(inout uint state) {
 
 inline float rand01(inout uint rng) {
     return float(pcgHash(rng) >> 8u) * (1.0f / 16777216.0f);
-}
-
-// Spatiotemporal Blue-Noise (IGN) + Generalized Golden Ratio R2 QMC sequence:
-// High-frequency blue-noise spectrum at low SPP + O(N^-0.75) low-discrepancy convergence at high SPP.
-inline float2 ptBlueR2(uint2 px, uint sampleNum, uint dim) {
-    float ign0 = frameIgn(px, dim * 7u);
-    float ign1 = frameIgn(px ^ uint2(17u, 29u), dim * 7u + 3u);
-    float n    = float((sampleNum & 4095u) + 1u);
-    return frac(float2(ign0, ign1) + n * float2(0.7548776662f, 0.5698402910f));
 }
 
 // --- Orthonormal Basis & Cosine/GGX VNDF Sampling (delegated to shared/frame_pbr.slang) ---
@@ -192,9 +163,10 @@ inline HitSurface resolveHitSurface(uint instIdx, uint primIdx, float2 bary, flo
     HitSurface s;
     s.posGpu = p0 * w.x + p1 * w.y + p2 * w.z;
 
-    float3 rawNg = cross(p1 - p0, p2 - p0);
-    float  ngLen2 = dot(rawNg, rawNg);
-    float3 geoN = ngLen2 > 1e-24f ? (rawNg * rsqrt(ngLen2)) : -rayDir;
+    // Inverse-transpose preserves the physical outside under mirrors and shear.
+    float3 rawNg = cross(v1.pos - v0.pos, v2.pos - v0.pos);
+    if ((mesh.lod1CountAndFlags & kMeshInwardFlag) != 0u) rawNg = -rawNg;
+    float3 geoN = dot(rawNg, rawNg) > 0.0f ? transformNormalWorld(inst, rawNg) : -rayDir;
 
     float3 n0 = unpackOctNormal(v0.octNormal);
     float3 n1 = unpackOctNormal(v1.octNormal);
@@ -667,12 +639,12 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
         uint rng = (px.x * 1973u) ^ (px.y * 9277u) ^ (sampleNum * 26699u + 911u);
         pcgHash(rng);
 
-        // Exact Halton jitter matching Streamline jitterOffset (for sIdx==0), blue-noise R2 stratified for extra spp
-        float2 jitterPx = (sIdx == 0u)
-            ? getJitterOffsetPx(jitterPhase, true)
-            : (ptBlueR2(px, sampleNum, 0u) - 0.5f);
-
-        float2 uv  = (float2(px) + 0.5f - jitterPx) * invRender;
+        // Progressive sampling is indexed by sample, independent of the frame
+        // and batch partition. DLSS needs its exact primary-ray motion offset.
+        float2 pixelOffset = !useAccum && sIdx == 0u
+            ? 0.5f - frameStreamlineJitter(jitterPhase)
+            : frameBlueR2(px, sampleNum, 0u);
+        float2 uv = (float2(px) + pixelOffset) * invRender;
         float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
 
         float4 pNear = mul(gFrame.invViewProjCameraRel, float4(ndc, 1.0f, 1.0f));
@@ -876,10 +848,10 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
                 }
             }
 
-            float2 uLightSel  = (bounce == 0) ? ptBlueR2(px, sampleNum, 1u) : float2(rand01(rng), rand01(rng));
-            float2 uLightDisk = (bounce == 0) ? ptBlueR2(px, sampleNum, 2u) : float2(rand01(rng), rand01(rng));
-            float2 uBsdfLobe  = (bounce == 0) ? ptBlueR2(px, sampleNum, 3u) : float2(rand01(rng), rand01(rng));
-            float2 uBsdfDir   = (bounce == 0) ? ptBlueR2(px, sampleNum, 4u) : float2(rand01(rng), rand01(rng));
+            float2 uLightSel  = (bounce == 0) ? frameBlueR2(px, sampleNum, 3u) : float2(rand01(rng), rand01(rng));
+            float2 uLightDisk = (bounce == 0) ? frameBlueR2(px, sampleNum, 7u) : float2(rand01(rng), rand01(rng));
+            float2 uBsdfLobe  = (bounce == 0) ? frameBlueR2(px, sampleNum, 11u) : float2(rand01(rng), rand01(rng));
+            float2 uBsdfDir   = (bounce == 0) ? frameBlueR2(px, sampleNum, 15u) : float2(rand01(rng), rand01(rng));
 
             // 1. Smart Glass Branch (transmission > 0.01)
             if (surf.mat.transmission > 0.01f && uBsdfLobe.x < surf.mat.transmission) {

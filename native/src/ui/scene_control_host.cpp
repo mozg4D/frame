@@ -10,6 +10,7 @@
 #include <dwmapi.h>
 #include <objbase.h>
 #include <shlwapi.h>
+#include <system_error>
 
 #if defined(FRAME_HAS_WEBVIEW2) && FRAME_HAS_WEBVIEW2
 #include <WebView2.h>
@@ -263,7 +264,47 @@ label{display:inline-flex;align-items:center;gap:6px}
 
 const post = msg => window.chrome?.webview?.postMessage(JSON.stringify(msg));
 const pendingNative = new Map();
-let reqSerial = 0;
+// A control can reset its preview, await a transaction, then correct followers.
+// Mark calls from the release event and its reply microtasks only. Independent
+// timers must not keep the scene waiting for an ever-growing request queue.
+const turn = new MessageChannel();
+let change = null, turnId = 0, reqSerial = 0;
+function finishChange() {
+  if (change?.deferred) post({ type: 'controlSettled' });
+  change = null;
+}
+function beginReplyTurn() {
+  change.issuing = true;
+  turn.port2.postMessage(++turnId);
+}
+turn.port1.onmessage = ({data}) => {
+  if (!change || data !== turnId) return;
+  change.issuing = false;
+  if (!change.waiting.size) finishChange();
+};
+function observeRange(root) {
+  function begin(event) {
+    if (event.target?.type !== 'range') return;
+    finishChange();
+    change = {root, waiting: new Set(pendingNative.keys()), deferred: false};
+    beginReplyTurn();
+  }
+  function input(event) { if (event.target?.type === 'range') finishChange(); }
+  root.addEventListener('change', begin, true);
+  root.addEventListener('input', input, true);
+  return () => {
+    root.removeEventListener('change', begin, true);
+    root.removeEventListener('input', input, true);
+    if (change?.root === root) finishChange();
+  };
+}
+function postCommand(message) {
+  if (change?.issuing) {
+    change.waiting.add(message.id);
+    message.deferFrame = change.deferred = true;
+  }
+  post(message);
+}
 
 function unwrapCallResponse(raw) {
   let obj = raw;
@@ -297,7 +338,7 @@ function nativeCall(tool, args = {}) {
   const id = 'ai_' + (++reqSerial);
   return new Promise((resolve, reject) => {
     pendingNative.set(id, { resolve, reject, kind: 'call' });
-    post({ type: 'aiCall', id, tool, args: args ?? {} });
+    postCommand({ type: 'aiCall', id, tool, args: args ?? {} });
   });
 }
 
@@ -305,7 +346,7 @@ function nativeBatch(calls, { stopOnError = true, atomic = false } = {}) {
   const id = 'ai_' + (++reqSerial);
   return new Promise((resolve, reject) => {
     pendingNative.set(id, { resolve, reject, kind: 'batch' });
-    post({ type: 'aiBatch', id, calls: calls || [], stopOnError: !!stopOnError, atomic: !!atomic });
+    postCommand({ type: 'aiBatch', id, calls: calls || [], stopOnError: !!stopOnError, atomic: !!atomic });
   });
 }
 
@@ -336,7 +377,10 @@ const pendingFullscreenReqs = new Map();
 const FrameSceneControl = (() => {
   const host = window.chrome.webview.hostObjects.sync.frameSurfaces;
   const layoutKeys = ['anchor','x','y','right','bottom','width','height','minWidth','minHeight','maxWidth','maxHeight'];
-  const {entries,makeDefaultConfig,validateOpts,computeOverlayRect,surfaceSnapshot,register,list}=createControlSurfaces({
+  const {entries,makeDefaultConfig,validateOpts,computeOverlayRect,surfaceSnapshot,register,list,
+   autoEntries,defaultMounted,mountDefaultInto,clearMounted,releaseSlot,syncSlotNav,invokeMount,
+   effectiveDefaultOverlay,resolvedModeOf,allowsNavigation,report}=createControlSurfaces({
+    readDefaultMode:()=>defaultMode, isInline:()=>hostMetrics.playerInline, observeRange,
     validateSurface(opts,isPatch) {
       const entries = host.validate(isPatch,...Object.entries(opts).flat());
       if (typeof entries === 'string') throw TypeError(entries);
@@ -357,10 +401,8 @@ const FrameSceneControl = (() => {
       } else syncEntry(entry);
     }
   });
-  const defaultMounted = new Map();
-  let navigationOwners = 0, defaultMode = 'auto', defaultOverlayOpen = false, defaultOverlayWin = null, defaultOverlaySlotReady = false;
+  let defaultMode = 'auto', defaultOverlayOpen = false, defaultOverlayWin = null, defaultOverlaySlotReady = false;
   let defaultConfig = makeDefaultConfig();
-  const report = err => console.error('Scene Control panel failed', err);
 )FRAME_SC_1",
 R"FRAME_SC_1B(
   function serializeSurfaceCfg(id, cfg, order, modeOverride) {
@@ -376,58 +418,6 @@ R"FRAME_SC_1B(
       resizable: cfg.resizable !== false,
       background: cfg.background || '#202020'
     };
-  }
-
-  function releaseSlot(slot) {
-    if (!slot) return;
-    slot.live = false;
-    if (slot.ownsNavigation) { slot.ownsNavigation = false; navigationOwners = Math.max(0, navigationOwners - 1); }
-    try { slot.dispose?.(); } catch (err) { report(err); }
-    try { slot.root?.remove?.(); } catch {}
-  }
-
-  function syncSlotNav(slot, want) {
-    if (!slot) return;
-    const next = !!want;
-    if (next === slot.ownsNavigation) return;
-    slot.ownsNavigation = next;
-    navigationOwners = Math.max(0, navigationOwners + (next ? 1 : -1));
-  }
-
-  function invokeMount(entry, win, doc, root, ownsNav) {
-    const slot = { root, live: true, dispose: null, ownsNavigation: !!ownsNav };
-    if (slot.ownsNavigation) navigationOwners++;
-    try {
-      const res = entry.mount({ window: win, document: doc, root, host: window, surface: entry.handle });
-      Promise.resolve(res).then(dispose => {
-        if (typeof dispose !== 'function') return;
-        if (slot.live) slot.dispose = dispose;
-        else try { dispose(); } catch (err) { report(err); }
-      }, err => {
-        if (slot.live) { root.textContent = err.message; root.setAttribute('role', 'alert'); }
-        report(err);
-      });
-    } catch (err) {
-      root.textContent = err.message;
-      root.setAttribute('role', 'alert');
-      report(err);
-    }
-    return slot;
-  }
-
-  function autoEntries() {
-    const list = [];
-    for (const e of entries.values()) if (e.mode === 'auto') list.push(e);
-    return list;
-  }
-
-  function effectiveDefaultOverlay() {
-    return defaultMode === 'overlay' || (defaultMode === 'auto' && !!hostMetrics.playerInline);
-  }
-
-  function resolvedModeOf(entry) {
-    if (entry.mode === 'overlay' || entry.mode === 'window') return entry.mode;
-    return effectiveDefaultOverlay() ? 'overlay' : 'window';
   }
 
   function snapshotOf(entry) {
@@ -500,30 +490,13 @@ R"FRAME_SC_1B(
     declEl.hidden = !any;
   }
 
-  function clearDefault() {
-    for (const slot of defaultMounted.values()) releaseSlot(slot);
-    defaultMounted.clear();
-  }
 )FRAME_SC_1B",
 R"FRAME_SC_1C(
-  function mountDefaultInto(win, doc, container, ownsNav) {
-    const autos = autoEntries();
-    for (const [entry, slot] of defaultMounted) {
-      if (!entries.has(entry.id) || entry.mode !== 'auto') { defaultMounted.delete(entry); releaseSlot(slot); }
-    }
-    for (const entry of autos) {
-      if (defaultMounted.has(entry)) continue;
-      const section = doc.createElement('section');
-      container.append(section);
-      defaultMounted.set(entry, invokeMount(entry, win, doc, section, ownsNav && !entry.defaultNavigation));
-    }
-  }
-
   function syncDefault() {
     const autos = autoEntries();
     if (effectiveDefaultOverlay()) {
       if (!defaultOverlayOpen) {
-        clearDefault();
+        clearMounted();
         if (defaultOverlayWin) { post({ type: 'surfaceDestroy', id: '__default__' }); defaultOverlayWin = null; defaultOverlaySlotReady = false; }
         publishStatus();
         return;
@@ -536,19 +509,19 @@ R"FRAME_SC_1C(
         try {
           const doc = defaultOverlayWin.document;
           const root = doc.getElementById('frame-surface-root') || doc.body;
-          mountDefaultInto(defaultOverlayWin, doc, root, true);
+          mountDefaultInto(defaultOverlayWin, doc, root, defaultConfig.visible !== false, autos);
         } catch {}
       }
       publishStatus();
       return;
     }
     if (defaultOverlayWin) {
-      clearDefault();
+      clearMounted();
       post({ type: 'surfaceDestroy', id: '__default__' });
       defaultOverlayWin = null;
       defaultOverlaySlotReady = false;
     }
-    mountDefaultInto(window, document, contentEl, false);
+    mountDefaultInto(window, document, contentEl, false, autos);
     renderDeclarative();
     const hasDecl = !declEl.hidden;
     emptyEl.hidden = autos.length > 0 || hasDecl;
@@ -623,8 +596,8 @@ R"FRAME_SC_1C(
         const root = doc.getElementById('frame-surface-root') || doc.body;
         doc.documentElement.style.background = defaultConfig.background || '#202020';
         doc.body.style.background = defaultConfig.background || '#202020';
-        clearDefault();
-        mountDefaultInto(childWin, doc, root, true);
+        clearMounted();
+        mountDefaultInto(childWin, doc, root, defaultConfig.visible !== false);
       } catch (err) { report(err); }
       publishStatus();
       return;
@@ -666,7 +639,7 @@ R"FRAME_SC_1C(
 
   function handleSurfaceClosedFromNative(id) {
     if (id === '__default__') {
-      clearDefault();
+      clearMounted();
       defaultOverlayWin = null;
       defaultOverlaySlotReady = false;
       defaultOverlayOpen = false;
@@ -741,7 +714,7 @@ R"FRAME_SC_1D(
     for (const k of Object.keys(p)) if (Object.hasOwn(defaultConfig, k)) defaultConfig[k] = p[k];
     const nowOverlay = effectiveDefaultOverlay();
     if (nowOverlay !== prevEffectiveOverlay) {
-      clearDefault();
+      clearMounted();
       if (nowOverlay) {
         post({ type: 'defaultWindowCmd', action: 'close' });
         defaultOverlayOpen = defaultConfig.visible !== false;
@@ -818,7 +791,7 @@ R"FRAME_SC_1D(
   function reset() {
     for (const entry of [...entries.values()]) teardownSurface(entry, true);
     entries.clear();
-    clearDefault();
+    clearMounted();
     if (defaultOverlayWin) { post({ type: 'surfaceDestroy', id: '__default__' }); defaultOverlayWin = null; defaultOverlaySlotReady = false; }
     defaultOverlayOpen = false;
     defaultMode = 'auto';
@@ -847,7 +820,7 @@ R"FRAME_SC_1D(
   return Object.freeze({
     register, open, focus, close, update, remove, list, inspect, fullscreen, reset,
     sync: syncDefault,
-    get defaultNavigation() { return navigationOwners === 0; },
+    get defaultNavigation() { return allowsNavigation(); },
     setDeclarative(list) { declarativePrograms = Array.isArray(list) ? list : []; syncDefault(); },
     setHostMetrics,
     handleSurfaceClosedFromNative
@@ -931,6 +904,7 @@ window.chrome?.webview?.addEventListener('message', ev => {
     const p = pendingNative.get(msg.id);
     if (!p) return;
     pendingNative.delete(msg.id);
+    if (change?.waiting.delete(msg.id)) beginReplyTurn();
     try {
       if (p.kind === 'listTools') p.resolve(msg.result?.tools || msg.result || []);
       else if (p.kind === 'batch') p.resolve(msg.result);
@@ -950,7 +924,7 @@ window.chrome?.webview?.addEventListener('message', ev => {
       playing: !!msg.playing
     };
     plans.invalidate({ document: docChanged });
-    if (docChanged) FrameSceneControl.reset();
+    if (docChanged) { finishChange(); FrameSceneControl.reset(); }
     FrameSceneControl.setDeclarative(msg.declarativePrograms || []);
     runtime.reconcile();
     publishStatus();
@@ -1362,8 +1336,13 @@ LRESULT CALLBACK sceneControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
 } // namespace
 
+SceneControlHost::SceneControlHost() : workReady_(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {
+    if (!workReady_) throw std::system_error(GetLastError(), std::system_category(), "Scene Control work event");
+}
+
 SceneControlHost::~SceneControlHost() {
     shutdown();
+    CloseHandle(workReady_);
 }
 
 bool SceneControlHost::isCompiledWithWebView2() const {
@@ -1464,6 +1443,7 @@ void pumpOwnerSendMessagesIfSameThread(HWND owner) {
 }
 
 void SceneControlHost::shutdown() {
+    deferScene_ = false;
     if (!threadStarted_.exchange(false, std::memory_order_acq_rel)) return;
     stopRequested_.store(true, std::memory_order_seq_cst);
     if (HWND h = hwnd_.load(std::memory_order_seq_cst)) {
@@ -2280,7 +2260,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                         replyCv_.notify_all();
                         return S_OK;
                     }
-                    if (type == "aiCall" || type == "aiBatch" || type == "listTools" || type == "declWidget" || type == "fullscreenReq") {
+                    if (type == "aiCall" || type == "aiBatch" || type == "listTools" || type == "declWidget" || type == "fullscreenReq" || type == "controlSettled") {
                         PendingAiRequest req{};
                         req.kind = type;
                         if (const auto* idJ = j.findKey("id"); idJ && idJ->kind == FrameValue::Kind::String) req.id = idJ->strVal;
@@ -2293,11 +2273,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                         {
                             std::lock_guard<std::mutex> lk(fromWebMutex_);
                             incomingAi_.push_back(std::move(req));
-                            if (incomingAi_.size() == 1) {
-                                wakePipe();
-                                if (HWND owner = ownerHwnd_.load(std::memory_order_acquire))
-                                    PostMessageW(owner, WM_NULL, 0, 0);
-                            }
+                            if (incomingAi_.size() == 1) wakeOwner();
                         }
                         return S_OK;
                     }
@@ -2498,6 +2474,11 @@ bool SceneControlHost::pump(editor::CommandBus& bus,
     bool mutated = false;
     for (auto& req : work) {
         const auto& j = req.payload;
+        if (req.kind == "controlSettled") {
+            mutated |= deferScene_;
+            deferScene_ = false;
+            continue;
+        }
         if (req.kind == "fullscreenReq") {
             bool fsState = false;
             std::optional<bool> desired;
@@ -2549,8 +2530,10 @@ bool SceneControlHost::pump(editor::CommandBus& bus,
         }
 
         const std::string respJson = editor::executeFrameAiRequest(req.payload, req.isolated, bus, scene);
-        if (req.kind == "aiBatch" || (req.kind == "aiCall" && !editor::isReadOnlyToolName(req.tool)))
+        if (req.kind == "aiBatch" || (req.kind == "aiCall" && !editor::isReadOnlyToolName(req.tool))) {
+            deferScene_ |= j.getBool("deferFrame");
             mutated = true;
+        }
         if (onToolExecuted) onToolExecuted(req.tool.empty() ? req.kind : req.tool);
 
         std::string reply = "{\"type\":\"aiResult\",\"id\":" + jsonEscape(req.id) + ",\"result\":" + respJson + "}";

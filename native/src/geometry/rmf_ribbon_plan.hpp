@@ -73,6 +73,20 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                         std::string* outError = nullptr, RmfRibbonLayout* retain = nullptr);
 
 
+// The scene owns preparation. Only the ordered upload and readback touch
+// the DX12 device. Drag layout rows share the compiled plan until upload.
+struct RmfRibbonWork {
+    RmfRibbonPlan plan;
+    RmfRibbonLayout layout;
+    std::weak_ptr<const RmfRibbonLayout>* destination = nullptr;
+
+    bool prepare(const SplineCageData& cage, SplinePatchOptions options) {
+        options.coordScale = 1000.;
+        destination = options.lodScale == 1.f ? options.outLayout : nullptr;
+        return buildRmfRibbonPlan(cage, options, plan, nullptr, destination ? &layout : nullptr);
+    }
+};
+
 // The compact task names an authored cell and a global shading vertex.
 // The preview metadata starts with one u32 boundary row index per alias.
 // Interior aliases use zero. Exact positions follow the padded index rows.

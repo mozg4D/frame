@@ -270,13 +270,13 @@ async function cpu() {
       const hit=project(ortho);
       assert.equal(hit.visible,true);
       assert.deepEqual(hit.screen,[75,50]);
-      const step=frameWasm.cursorZoom(ortho,75,50,100,100,zoom,zoom/0.87,1,distance);
+      const step=frameWasm.cursorZoom(ortho,75,50,100,100,zoom,1,distance,2,1,.87);
       assert.ok(Math.abs(step[0]/distance+.065)<1e-14);
       if (!ortho) assert.ok(Math.abs(step[4]/distance-.87)<1e-14);
     }
   }
   for(const requested of [0,1e-45,1e45,Infinity])
-    assert.equal(frameWasm.cursorZoom(true,50,50,100,100,1,requested,1,1),null);
+    assert.equal(frameWasm.cursorZoom(true,50,50,100,100,1,1,1,2,requested,1),null);
   console.log('PASS shared viewport projection and cursor zoom at tiny and distant anchors');
   const oak = {height:200001,trunks:12,branching:76,'conifer shape':0,growth:100,'leaf density':88};
   const fits = changes => frameWasm.plantExpansionFits(2,{...oak,...changes});

@@ -319,7 +319,8 @@ frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_tlas_build.slang"
     ENTRY csBuildTlasInstances PROFILE cs_6_6 OUTPUT_NAME dxr_tlas_build DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_pathtrace.slang"
-    ENTRY csDxrPathTrace PROFILE cs_6_6 OUTPUT_NAME dxr_pathtrace DEPENDS ${SLANG_LIGHTING_DEPS})
+    ENTRY csDxrPathTrace PROFILE cs_6_6 OUTPUT_NAME dxr_pathtrace DEPENDS ${SLANG_LIGHTING_DEPS}
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_sampling.h")
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_resolve.slang"
     ENTRY csPtAtrousDenoise PROFILE cs_6_6 OUTPUT_NAME dxr_atrous DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_resolve.slang"

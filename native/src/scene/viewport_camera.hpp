@@ -107,8 +107,7 @@ public:
     OrbitDragAnchor beginOrbitDrag(Vec3d pivotWorld, bool rememberSurface = false);
     void            updateOrbitDrag(const OrbitDragAnchor& anchor, f64 totalDeltaYawRad, f64 totalDeltaPitchRad);
     void pan(f64 deltaRightPx, f64 deltaUpPx, f32 viewportHeightPx, f64 overrideDepth = -1.0);
-    void zoom(f64 wheelSteps);
-    void zoomAtCursor(f64 wheelSteps,
+    void zoomAtCursor(ZoomMotion motion,
                       f32 px,
                       f32 py,
                       u32 viewW,

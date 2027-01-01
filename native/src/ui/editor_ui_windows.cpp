@@ -443,7 +443,7 @@ void EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
         const Vec4f ur = uiTree.nodeRectPx(uvCanvasNode);
         const f32 uw = std::max(ur.z - ur.x, 1.0f);
         const f32 uh = std::max(ur.w - ur.y, 1.0f);
-        const f32 baseScale = std::min(uw, uh) * 0.86f;
+        const Vec2d size{uw, uh};
 
         EntityId targetEnt = (uvViewerTarget_.isValid() && scene.isAlive(uvViewerTarget_))
                                  ? uvViewerTarget_
@@ -459,52 +459,28 @@ void EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
             targetSp = scene.splinePatchParams(targetEnt);
         }
 
-        // Compute UV bounds union [0,1]^2 for HTML-parity Fit!
         auto fitUvView = [&]() {
-            f32 minU = 0.0f, minV = 0.0f, maxU = 1.0f, maxV = 1.0f;
-            if (meshIdx < meshes.size()) {
-                for (const Vec2f& uv : meshes[meshIdx].uvs) {
-                    if (!std::isfinite(uv.x) || !std::isfinite(uv.y)) continue;
-                    minU = std::min(minU, uv.x); maxU = std::max(maxU, uv.x);
-                    minV = std::min(minV, uv.y); maxV = std::max(maxV, uv.y);
+            Vec2d lo{}, hi{};
+            auto include = [&](const auto& loop) {
+                for (const auto& p : loop) {
+                    if (!std::isfinite(p.x) || !std::isfinite(p.y)) continue;
+                    lo.x = std::min(lo.x, f64(p.x)); hi.x = std::max(hi.x, f64(p.x));
+                    lo.y = std::min(lo.y, f64(p.y)); hi.y = std::max(hi.y, f64(p.y));
                 }
-            }
+            };
+            if (meshIdx < meshes.size()) include(meshes[meshIdx].uvs);
             if (targetSp && targetSp->hasPatchUV) {
-                auto include = [&](const auto& loop) {
-                    for (auto p : loop) {
-                        const f32 u = static_cast<f32>(p.x), v = static_cast<f32>(p.y);
-                        if (!std::isfinite(u) || !std::isfinite(v)) continue;
-                        minU = std::min(minU, u); maxU = std::max(maxU, u);
-                        minV = std::min(minV, v); maxV = std::max(maxV, v);
-                    }
-                };
                 for (const auto& loop : targetSp->patchUV.byIndex) include(loop);
                 for (const auto& [key, loop] : targetSp->patchUV.byKey) include(loop);
             }
-            const f32 spanU = std::max(maxU - minU, 1e-4f);
-            const f32 spanV = std::max(maxV - minV, 1e-4f);
-            const f32 span  = std::max(spanU, spanV);
-            uvZoom_ = std::clamp(1.0f / span, 0.05f, 128.0f);
-            const f32 sNow  = baseScale * uvZoom_;
-            const f32 midU  = 0.5f * (minU + maxU);
-            const f32 midV  = 0.5f * (minV + maxV);
-            uvPan_ = {(0.5f - midU) * sNow, (0.5f - midV) * sNow};
+            uvView_.fit(lo, hi);
             uvNeedsInitialFit_ = false;
         };
         if (uvNeedsInitialFit_) fitUvView();
 
-        // Always allow Pan / Zoom / Fit even when mesh has empty UVs!
         if (insideRect(input.mouseX, input.mouseY, ur)) {
-            if (std::abs(input.wheelDelta) > 1e-4f) {
-                const f32 oldZoom = uvZoom_;
-                const f32 newZoom = std::clamp(uvZoom_ * (input.wheelDelta > 0 ? 1.15f : 0.87f), 0.05f, 128.0f);
-                const f32 ratio   = newZoom / std::max(oldZoom, 1e-4f);
-                const f32 mxRel   = input.mouseX - ((ur.x + ur.z) * 0.5f + uvPan_.x);
-                const f32 myRel   = input.mouseY - ((ur.y + ur.w) * 0.5f + uvPan_.y);
-                uvPan_.x -= mxRel * (ratio - 1.0f);
-                uvPan_.y -= myRel * (ratio - 1.0f);
-                uvZoom_ = newZoom;
-            }
+            if (input.wheelDelta != 0)
+                uvView_.wheel(size, {input.mouseX - ur.x, input.mouseY - ur.y}, -100.0 * input.wheelDelta);
             if (input.leftDoubleClicked) {
                 fitUvView();
             } else if (input.leftJustPressed || input.middleJustPressed || input.rightDown) {
@@ -516,21 +492,21 @@ void EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
         }
         if (uvPanning_) {
             if (input.leftDown || input.middleDown || input.rightDown) {
-                uvPan_.x += input.mouseDeltaX;
-                uvPan_.y += input.mouseDeltaY;
+                uvView_.pan(size, {input.mouseDeltaX, input.mouseDeltaY});
             } else {
                 uvPanning_ = false;
             }
         }
 
-        const f32 s  = baseScale * uvZoom_;
-        const f32 cx = (ur.x + ur.z) * 0.5f + uvPan_.x;
-        const f32 cy = (ur.y + ur.w) * 0.5f + uvPan_.y;
-        auto uvToPx = [&](f32 u, f32 v) -> Vec2f { return {cx + (u - 0.5f) * s, cy + (v - 0.5f) * s}; };
+        const f64 s = std::min(size.x, size.y) * uvView_.scale;
+        auto uvToPx = [&](f64 u, f64 v) -> Vec2f {
+            return {f32((ur.x + ur.z) * 0.5 + (u - uvView_.center.x) * s),
+                    f32((ur.y + ur.w) * 0.5 + (v - uvView_.center.y) * s)};
+        };
 
         const Vec2f p00 = uvToPx(0.0f, 0.0f), p11 = uvToPx(1.0f, 1.0f);
         const Vec4f domR{p00.x, p00.y, p11.x, p11.y};
-        uiRenderer.pushCheckerRect(domR, ur, packRgba8(0x22, 0x25, 0x2B, 255), packRgba8(0x28, 0x2C, 0x34, 255), std::max(8.0f * sc, s / 16.0f));
+        uiRenderer.pushCheckerRect(domR, ur, packRgba8(0x22, 0x25, 0x2B, 255), packRgba8(0x28, 0x2C, 0x34, 255), std::max(8.0f * sc, f32(s / 32.0)));
         if (targetMatId < scene.materials().size()) {
             const u32 aIdx = scene.materials()[targetMatId].mapAssets[kMapColor];
             const u32 tSrv = (aIdx != kInvalidU32) ? matSys.textureSrvForAsset(scene, aIdx) : kInvalidU32;
@@ -557,8 +533,8 @@ void EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
                     const Vec2d& a = poly[k];
                     const Vec2d& b = poly[(k + 1u) % n];
                     if (!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(b.x) || !std::isfinite(b.y)) continue;
-                    uiRenderer.pushLine(uvToPx(static_cast<f32>(a.x), static_cast<f32>(a.y)),
-                                        uvToPx(static_cast<f32>(b.x), static_cast<f32>(b.y)), ur, lw, col);
+                    uiRenderer.pushLine(uvToPx(a.x, a.y),
+                                        uvToPx(b.x, b.y), ur, lw, col);
                 }
             };
             if (!targetSp->patchUV.byIndex.empty()) {

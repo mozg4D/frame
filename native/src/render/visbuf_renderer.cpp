@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 
 namespace frame::render {
 
@@ -400,8 +401,7 @@ void VisBufRenderer::shutdown() {
     psoVisBufMeshCutout_.Reset();
     psoVisBufWboit_.Reset();
     psoWboitComposite_.Reset();
-    psoLineMeshSeeThrough_.Reset();
-    psoLineMeshSolidIso_.Reset();
+    psoEdgeLines_.Reset();
     psoWorldLinesDepth_.Reset();
     psoWorldLinesNoDepth_.Reset();
     psoHizMip0_.Reset();
@@ -416,7 +416,6 @@ void VisBufRenderer::shutdown() {
     meshVertexCounts_.clear();
     uploadedMeshDescs_.clear();
     meshCapacity_.clear();
-    meshEnd_ = {};
     meshStaticFlags_.clear();
     meshResidentMask_.clear();
     cachedMeshMatKind_.clear();
@@ -533,38 +532,10 @@ void VisBufRenderer::ensureDeferredPso(u32 index) {
     case 3u:
         psoWboitComposite_ = makeComputePso(*ctx_, shaderDir_ / "visbuf_wboit_composite.dxil", L"PsoWboitComposite");
         break;
-    case 4u: {
-        auto lineMsBytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "line_mesh_ms.dxil");
-        auto linePsBytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "line_mesh_ps.dxil");
-        D3DX12_MESH_SHADER_PIPELINE_STATE_DESC lineDesc{};
-        lineDesc.pRootSignature                     = rootSig;
-        lineDesc.AS                                 = {nullptr, 0};
-        lineDesc.MS                                 = {lineMsBytes.data(), lineMsBytes.size()};
-        lineDesc.PS                                 = {linePsBytes.data(), linePsBytes.size()};
-        lineDesc.BlendState                         = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
-        lineDesc.BlendState.RenderTarget[0].BlendEnable = FALSE;
-        lineDesc.SampleMask                         = UINT_MAX;
-        lineDesc.RasterizerState                    = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
-        lineDesc.RasterizerState.CullMode           = D3D12_CULL_MODE_NONE;
-        lineDesc.DepthStencilState                  = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
-        lineDesc.DepthStencilState.DepthEnable      = TRUE;
-        lineDesc.DepthStencilState.DepthWriteMask   = D3D12_DEPTH_WRITE_MASK_ALL;
-        lineDesc.DepthStencilState.DepthFunc        = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
-        lineDesc.PrimitiveTopologyType              = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
-        lineDesc.NumRenderTargets                   = 1;
-        lineDesc.RTVFormats[0]                      = DXGI_FORMAT_R8G8B8A8_UNORM;
-        lineDesc.DSVFormat                          = DXGI_FORMAT_D32_FLOAT;
-        lineDesc.SampleDesc                         = {1, 0};
-        auto lineStream = CD3DX12_PIPELINE_STATE_STREAM2(lineDesc);
-        D3D12_PIPELINE_STATE_STREAM_DESC lineStreamDesc{sizeof(lineStream), &lineStream};
-        DX_CHECK(dev->CreatePipelineState(&lineStreamDesc, IID_PPV_ARGS(&psoLineMeshSeeThrough_)));
-        psoLineMeshSeeThrough_->SetName(L"PsoLineMeshSeeThrough");
-        break;
-    }
-    case 5u:
+    case 4u:
         psoMarqueeClear_ = makeComputePso(*ctx_, shaderDir_ / "marquee_clear.dxil", L"PsoMarqueeClear");
         break;
-    case 6u:
+    case 5u:
         psoMarqueeSelect_ = makeComputePso(*ctx_, shaderDir_ / "marquee_select.dxil", L"PsoMarqueeSelect");
         break;
     }
@@ -615,47 +586,37 @@ void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir, boo
     DX_CHECK(dev->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&psoVisBufMesh_)));
     psoVisBufMesh_->SetName(L"PsoVisBufDirectMeshShader");
 
-    // 5. Native 1px Hardware Line-List Mesh Shader PSO (Solid Classified Cage Isoparms; See-Through deferred)
+    // Every visible edge competes for the nearest line sample, including
+    // intersections where more than one primitive passes the face test.
     {
         auto lineMsBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "line_mesh_ms.dxil");
         auto linePsBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "line_mesh_ps.dxil");
         D3DX12_MESH_SHADER_PIPELINE_STATE_DESC lineDesc{};
-        lineDesc.pRootSignature = rootSig;
-        lineDesc.AS             = {nullptr, 0};
-        lineDesc.MS             = {lineMsBytes.data(), lineMsBytes.size()};
-        lineDesc.PS             = {linePsBytes.data(), linePsBytes.size()};
-        lineDesc.BlendState     = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
-        auto& rt0 = lineDesc.BlendState.RenderTarget[0];
-        rt0.BlendEnable           = TRUE;
-        rt0.SrcBlend              = D3D12_BLEND_SRC_ALPHA;
-        rt0.DestBlend             = D3D12_BLEND_INV_SRC_ALPHA;
-        rt0.BlendOp               = D3D12_BLEND_OP_ADD;
-        rt0.SrcBlendAlpha         = D3D12_BLEND_ONE;
-        rt0.DestBlendAlpha        = D3D12_BLEND_INV_SRC_ALPHA;
-        rt0.BlendOpAlpha          = D3D12_BLEND_OP_ADD;
-        rt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-        lineDesc.SampleMask              = UINT_MAX;
-        lineDesc.RasterizerState         = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
-        lineDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-        lineDesc.DepthStencilState       = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
-        lineDesc.DepthStencilState.DepthEnable    = FALSE;
-        lineDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-        lineDesc.PrimitiveTopologyType   = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
-        lineDesc.NumRenderTargets        = 1;
-        lineDesc.RTVFormats[0]           = DXGI_FORMAT_R8G8B8A8_UNORM;
-        lineDesc.DSVFormat               = DXGI_FORMAT_UNKNOWN;
-        lineDesc.SampleDesc              = {1, 0};
-
-        // Solid+Isoparms classified cage overlay (uses SRV VisBuf+Depth certification inside PS -> zero Z-bias!)
-        auto isoStream = CD3DX12_PIPELINE_STATE_STREAM2(lineDesc);
-        D3D12_PIPELINE_STATE_STREAM_DESC isoStreamDesc{sizeof(isoStream), &isoStream};
-        DX_CHECK(dev->CreatePipelineState(&isoStreamDesc, IID_PPV_ARGS(&psoLineMeshSolidIso_)));
-        psoLineMeshSolidIso_->SetName(L"PsoLineMeshSolidIso");
+        lineDesc.pRootSignature                     = rootSig;
+        lineDesc.AS                                 = {nullptr, 0};
+        lineDesc.MS                                 = {lineMsBytes.data(), lineMsBytes.size()};
+        lineDesc.PS                                 = {linePsBytes.data(), linePsBytes.size()};
+        lineDesc.BlendState                         = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+        lineDesc.BlendState.RenderTarget[0].BlendEnable = FALSE;
+        lineDesc.SampleMask                         = UINT_MAX;
+        lineDesc.RasterizerState                    = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
+        lineDesc.RasterizerState.CullMode           = D3D12_CULL_MODE_NONE;
+        lineDesc.DepthStencilState                  = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
+        lineDesc.DepthStencilState.DepthEnable      = TRUE;
+        lineDesc.DepthStencilState.DepthWriteMask   = D3D12_DEPTH_WRITE_MASK_ALL;
+        lineDesc.DepthStencilState.DepthFunc        = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        lineDesc.PrimitiveTopologyType              = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+        lineDesc.NumRenderTargets                   = 1;
+        lineDesc.RTVFormats[0]                      = DXGI_FORMAT_R8G8B8A8_UNORM;
+        lineDesc.DSVFormat                          = DXGI_FORMAT_D32_FLOAT;
+        lineDesc.SampleDesc                         = {1, 0};
+        auto lineStream = CD3DX12_PIPELINE_STATE_STREAM2(lineDesc);
+        D3D12_PIPELINE_STATE_STREAM_DESC lineStreamDesc{sizeof(lineStream), &lineStream};
+        DX_CHECK(dev->CreatePipelineState(&lineStreamDesc, IID_PPV_ARGS(&psoEdgeLines_)));
+        psoEdgeLines_->SetName(L"PsoEdgeLines");
     }
 
-    if (!deferSecondaryPsos) {
-        ensureDeferredPsos();
-    }
+    if (!deferSecondaryPsos) ensureDeferredPsos();
 
     // 6. 3D Depth-Tested World Line-List PSO (for dangling SplinePatch spans & 3D editable cages)
     {
@@ -812,7 +773,8 @@ static u8 packMeshDescriptor(GpuMeshDesc& d, const MeshletizedMesh& m) {
     d.totalTriangles      = m.totalTriangles;
     d.lod1MeshletOffset   = m.lod1MeshletOffset;
     d.lod1CountAndFlags   = (m.lod1MeshletCount & 0xFFFFu) |
-                            (m.isClosedSolid ? kMeshClosedSolidFlag : 0u) |
+                            (m.winding != ShellWinding::Open ? kMeshClosedSolidFlag : 0u) |
+                            (m.winding == ShellWinding::Inward ? kMeshInwardFlag : 0u) |
                             (m.hasAuthoredUv ? kMeshHasAuthoredUvFlag : 0u) |
                             (m.hasCurvatureMask ? kMeshHasCurvatureMaskFlag : 0u) |
                             (m.hasSoftWeights ? kMeshHasSoftWeightsFlag : 0u);
@@ -828,6 +790,28 @@ static u8 packMeshDescriptor(GpuMeshDesc& d, const MeshletizedMesh& m) {
         }
     }
     return sFlags;
+}
+
+// Use the placement granularity already paid for by each geometry stream.
+static u64 meshStorageBytes(u64 elements, u32 stride) {
+    constexpr u64 page = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    const u64 bytes = elements * stride;
+    const u64 rounded = (bytes + page / 2 + page - 1) / page * page;
+    return std::min<u64>(rounded / stride, UINT32_MAX) * stride;
+}
+
+static void allocateMeshStream(gpu::Dx12Context& ctx, gpu::GpuBuffer& buffer, u64 bytes,
+                               u32 stride, bool vertices, const wchar_t* name) {
+    auto next = ctx.createBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT,
+        vertices ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE, name);
+    const auto count = static_cast<u32>(bytes / stride);
+    if (vertices) ctx.createBufferUav(next, count, stride);
+    ctx.createBufferSrv(next, count, stride, false);
+    if (buffer.valid()) {
+        ctx.preserveBuffer(buffer, next);
+        ctx.destroyBuffer(buffer);
+    }
+    buffer = std::move(next);
 }
 
 void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes, std::span<const u8> activeMeshMask) {
@@ -901,24 +885,11 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes, std::
     }
     sceneFlagsDirty_ = true;
 
-    meshEnd_ = {static_cast<u32>(allVerts.size()), static_cast<u32>(allMeshlets.size()),
-        static_cast<u32>(allMlVerts.size()), static_cast<u32>(allMlTris.size()), static_cast<u32>(allMatTable.size())};
     auto makeAndUpload = [&]<typename T>(gpu::GpuBuffer& buf, const std::vector<T>& vec, const wchar_t* name) {
-        // Keep at least half a placement page available per geometry stream.
-        // Rounded allocation costs at most one extra page per stream for the scene.
-        constexpr u64 page = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-        const u64 size = std::max<u64>(vec.size(), 1) * sizeof(T);
-        const u64 spare = std::is_same_v<T, GpuMeshDesc> ? 0 : page / 2;
-        const u64 aligned = (size + spare + page - 1) / page * page;
-        const auto count = static_cast<u32>(std::min<u64>(aligned / sizeof(T), UINT32_MAX));
-        constexpr bool vertices = std::is_same_v<T, GpuVertex>;
-        buf = ctx_->createBuffer(static_cast<u64>(count) * sizeof(T), D3D12_HEAP_TYPE_DEFAULT,
-                                 vertices ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE, name);
-        if constexpr (vertices) ctx_->createBufferUav(buf, count, sizeof(T));
-        if (!vec.empty()) {
-            ctx_->uploadBufferDataSync(buf, 0, vec.data(), vec.size() * sizeof(T));
-        }
-        ctx_->createBufferSrv(buf, count, sizeof(T), false);
+        const u64 bytes = std::is_same_v<T, GpuMeshDesc> ? std::max<size_t>(1, vec.size()) * sizeof(T)
+                                                       : meshStorageBytes(vec.size(), sizeof(T));
+        allocateMeshStream(*ctx_, buf, bytes, sizeof(T), std::is_same_v<T, GpuVertex>, name);
+        if (!vec.empty()) ctx_->uploadBufferDataSync(buf, 0, vec.data(), vec.size() * sizeof(T));
     };
 
     makeAndUpload(meshesBuf_,       allDescs,    L"MegaMeshes");
@@ -943,51 +914,120 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes, std::
 
 // Plan every range before staging the first byte. A failed fit requests a
 // compact upload. Repeated shrink/grow edits keep their largest resident range.
-bool VisBufRenderer::replaceMesh(u32 slot, const MeshletizedMesh& mesh) {
-    if (!ctx_ || previewMesh_ != kInvalidU32 || !isMeshResident(slot) ||
-        mesh.vertices.empty() || mesh.meshlets.empty()) return false;
-    auto desc = uploadedMeshDescs_[slot];
-    auto cap = meshCapacity_[slot], end = meshEnd_;
-    auto fit = [](const gpu::GpuBuffer& buf, size_t stride, size_t n, u32& base, u32& room, u32& tail) {
-        if (n <= room) return true;
-        if (base + room != tail) base = tail;
-        const u64 stop = u64(base) + n;
-        if (stop > buf.sizeBytes / stride || stop > UINT32_MAX) return false;
-        tail = static_cast<u32>(stop);
-        room = static_cast<u32>(n);
+bool VisBufRenderer::replaceMeshes(std::span<const MeshChange> changes) {
+    if (changes.empty()) return true;
+    if (!ctx_ || previewMesh_ != kInvalidU32) return false;
+    struct Row { GpuMeshDesc desc; MeshExtent room, need; };
+    std::vector<Row> rows;
+    rows.reserve(changes.size());
+    for (const auto& [slot, ptr] : changes) {
+        if (!isMeshResident(slot) || (!rows.empty() && changes[rows.size()-1].slot >= slot) ||
+            !ptr || ptr->vertices.empty() || ptr->meshlets.empty()) return false;
+        const auto& m = *ptr;
+        const size_t materials = m.materialTable.size() + m.materialHigh.size();
+        if (std::max({m.vertices.size(), m.meshlets.size(), m.meshletVertices.size(),
+                      m.meshletTriangles.size(), materials}) > UINT32_MAX) return false;
+        rows.push_back({uploadedMeshDescs_[slot], meshCapacity_[slot],
+                        {u32(m.vertices.size()), u32(m.meshlets.size()), u32(m.meshletVertices.size()),
+                         u32(m.meshletTriangles.size()), u32(materials)}});
+    }
+
+    // If a slot grows, reclaim its old range and all holes left by prior
+    // edits. Unchanged descriptors never move. Grow each stream at most
+    // once for this publication, retaining its existing data on the GPU.
+    struct Growth { gpu::GpuBuffer* buffer; u64 bytes; u32 stride; const wchar_t* name; };
+    std::vector<Growth> grows;
+    auto plan = [&](u32 GpuMeshDesc::* base, u32 MeshExtent::* count, gpu::GpuBuffer& buffer,
+                    u32 stride, const wchar_t* name) {
+        std::vector<size_t> changed;
+        for (size_t i = 0; i < rows.size(); ++i)
+            if (rows[i].need.*count > rows[i].room.*count) changed.push_back(i);
+        if (changed.empty()) return true;
+
+        std::vector<std::pair<u32, u32>> occupied;
+        occupied.reserve(meshCapacity_.size());
+        size_t omit = 0;
+        for (size_t slot = 0; slot < meshCapacity_.size(); ++slot) {
+            if (omit < changed.size() && slot == changes[changed[omit]].slot) {
+                ++omit;
+                continue;
+            }
+            const u32 n = meshCapacity_[slot].*count;
+            if (n) occupied.emplace_back(uploadedMeshDescs_[slot].*base, n);
+        }
+        std::sort(occupied.begin(), occupied.end());
+        u32 tail = 0;
+        std::multimap<u32,u32> holes;
+        for (auto [start, n] : occupied) {
+            if (start > tail) holes.emplace(start - tail, tail);
+            tail = start + n;
+        }
+        std::sort(changed.begin(), changed.end(), [&](size_t a, size_t b) {
+            return rows[a].need.*count > rows[b].need.*count;
+        });
+        for (auto i : changed) {
+            auto& row = rows[i];
+            const u32 n = row.need.*count;
+            auto hole = holes.lower_bound(n);
+            if (hole == holes.end()) {
+                if (n > UINT32_MAX - tail) return false;
+                row.desc.*base = tail;
+                tail += n;
+            } else {
+                row.desc.*base = hole->second;
+                if (hole->first > n) holes.emplace(hole->first - n, hole->second + n);
+                holes.erase(hole);
+            }
+            row.room.*count = n;
+        }
+        if (u64(tail) * stride > buffer.sizeBytes)
+            grows.push_back({&buffer, meshStorageBytes(tail, stride), stride, name});
         return true;
     };
-    if (!fit(verticesBuf_, sizeof(GpuVertex), mesh.vertices.size(), desc.vertexBase, cap.vertices, end.vertices) ||
-        !fit(meshletsBuf_, sizeof(GpuMeshlet), mesh.meshlets.size(), desc.meshletBase, cap.meshlets, end.meshlets) ||
-        !fit(meshletVertsBuf_, sizeof(u32), mesh.meshletVertices.size(), desc.meshletVertexBase, cap.links, end.links) ||
-        !fit(meshletTrisBuf_, sizeof(u32), mesh.meshletTriangles.size(), desc.meshletTriangleBase, cap.triangles, end.triangles) ||
-        !fit(meshMatTableBuf_, sizeof(u32), mesh.materialTable.size() + mesh.materialHigh.size(),
-             desc.matTableBase, cap.materials, end.materials)) return false;
-
-    meshStaticFlags_[slot] = packMeshDescriptor(desc, mesh);
-    meshMaterialPalettes_[slot] = mesh.materialTable;
-    meshVertexBases_[slot] = desc.vertexBase;
-    meshVertexCounts_[slot] = static_cast<u32>(mesh.vertices.size());
-    meshCapacity_[slot] = cap;
-    meshEnd_ = end;
-    uploadedMeshDescs_[slot] = desc;
-    auto upload = [&]<class T>(gpu::GpuBuffer& dst, u64 start, const std::vector<T>& data) {
-        ctx_->queueBufferUpload(dst, start * sizeof(T), data.data(), data.size() * sizeof(T));
-    };
-    upload(verticesBuf_, desc.vertexBase, mesh.vertices);
-    upload(meshletsBuf_, desc.meshletBase, mesh.meshlets);
-    upload(meshletVertsBuf_, desc.meshletVertexBase, mesh.meshletVertices);
-    upload(meshletTrisBuf_, desc.meshletTriangleBase, mesh.meshletTriangles);
-    upload(meshMatTableBuf_, desc.matTableBase, mesh.materialTable);
-    upload(meshMatTableBuf_, desc.matTableBase + mesh.materialTable.size(), mesh.materialHigh);
-    ctx_->queueBufferUpload(meshesBuf_, u64(slot) * sizeof(desc), &desc, sizeof(desc));
+    if (!plan(&GpuMeshDesc::vertexBase, &MeshExtent::vertices, verticesBuf_, sizeof(GpuVertex), L"MegaVertices") ||
+        !plan(&GpuMeshDesc::meshletBase, &MeshExtent::meshlets, meshletsBuf_, sizeof(GpuMeshlet), L"MegaMeshlets") ||
+        !plan(&GpuMeshDesc::meshletVertexBase, &MeshExtent::links, meshletVertsBuf_, sizeof(u32), L"MegaMeshletVerts") ||
+        !plan(&GpuMeshDesc::meshletTriangleBase, &MeshExtent::triangles, meshletTrisBuf_, sizeof(u32), L"MegaMeshletTris") ||
+        !plan(&GpuMeshDesc::matTableBase, &MeshExtent::materials, meshMatTableBuf_, sizeof(u32), L"MegaMeshMatTable"))
+        return false;
+    if (!grows.empty()) {
+        u64 bytes = 0;
+        for (const auto& g : grows) bytes += g.bytes;
+        DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+        if (SUCCEEDED(ctx_->adapter()->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory)) &&
+            memory.Budget && memory.CurrentUsage + bytes > memory.Budget) return false;
+        for (const auto& g : grows)
+            allocateMeshStream(*ctx_, *g.buffer, g.bytes, g.stride, g.buffer == &verticesBuf_, g.name);
+    }
+    for (size_t i = 0; i < changes.size(); ++i) {
+        const auto& [slot, ptr] = changes[i];
+        const auto& mesh = *ptr;
+        auto& row = rows[i];
+        auto& desc = row.desc;
+        meshStaticFlags_[slot] = packMeshDescriptor(desc, mesh);
+        meshMaterialPalettes_[slot] = mesh.materialTable;
+        meshVertexBases_[slot] = desc.vertexBase;
+        meshVertexCounts_[slot] = static_cast<u32>(mesh.vertices.size());
+        meshCapacity_[slot] = row.room;
+        uploadedMeshDescs_[slot] = desc;
+        auto upload = [&]<class T>(gpu::GpuBuffer& dst, u64 start, const std::vector<T>& data) {
+            ctx_->queueBufferUpload(dst, start * sizeof(T), data.data(), data.size() * sizeof(T));
+        };
+        upload(verticesBuf_, desc.vertexBase, mesh.vertices);
+        upload(meshletsBuf_, desc.meshletBase, mesh.meshlets);
+        upload(meshletVertsBuf_, desc.meshletVertexBase, mesh.meshletVertices);
+        upload(meshletTrisBuf_, desc.meshletTriangleBase, mesh.meshletTriangles);
+        upload(meshMatTableBuf_, desc.matTableBase, mesh.materialTable);
+        upload(meshMatTableBuf_, desc.matTableBase + mesh.materialTable.size(), mesh.materialHigh);
+        ctx_->queueBufferUpload(meshesBuf_, u64(slot) * sizeof(desc), &desc, sizeof(desc));
+    }
     sceneFlagsDirty_ = worklistPagesDirty_ = true;
     ++meshUploadRevision_;
     ++pickGeometryRevision_;
     return true;
 }
 
-// Only meshlets using a changed alias lack a trustworthy cone and sphere.
+// Only meshlets using a changed alias lack a trustworthy sphere.
 // Mark those headers once for the gesture. CPU meshlets remain canonical.
 bool VisBufRenderer::beginSplinePreview(u32 mi, const RmfRibbonDrag& drag, const MeshletizedMesh& mesh) {
     if (!ctx_ || previewMesh_ != kInvalidU32 || !drag.ready || drag.ranges.empty() ||
@@ -1099,45 +1139,14 @@ bool VisBufRenderer::updateMeshVerticesInPlace(u32 meshIdx, const MeshletizedMes
     return true;
 }
 
-bool VisBufRenderer::updateMeshVerticesFromGpuBuffer(u32 meshIdx,
-                                                     const gpu::GpuBuffer& srcGpuVertices,
-                                                     u32 vertexCount,
-                                                     std::span<const GpuMeshlet> updatedMeshlets,
-                                                     u64 waitComputeFenceVal) {
-    ++pickGeometryRevision_;
-    if (!ctx_ || !verticesBuf_.valid() || !srcGpuVertices.valid() ||
-        meshIdx >= meshVertexBases_.size() || meshIdx >= meshVertexCounts_.size()) {
-        return false;
-    }
-    if (vertexCount != meshVertexCounts_[meshIdx] ||
-        srcGpuVertices.sizeBytes < static_cast<u64>(vertexCount) * sizeof(GpuVertex)) {
-        return false;
-    }
-    if (waitComputeFenceVal > 0 && ctx_->computeFence()) {
-        DX_CHECK(ctx_->directQueue()->Wait(ctx_->computeFence(), waitComputeFenceVal));
-    }
-    if (vertexCount > 0) {
-        const u64 byteOff = static_cast<u64>(meshVertexBases_[meshIdx]) * sizeof(GpuVertex);
-        ctx_->queueGpuBufferCopy(verticesBuf_, byteOff, srcGpuVertices, 0ull, static_cast<u64>(vertexCount) * sizeof(GpuVertex));
-    }
-    if (!updatedMeshlets.empty() && meshIdx < uploadedMeshDescs_.size() && meshletsBuf_.valid()) {
-        const GpuMeshDesc& d = uploadedMeshDescs_[meshIdx];
-        const u32 expectedMl = d.meshletCount + (d.lod1CountAndFlags & 0xFFFFu);
-        if (updatedMeshlets.size() == expectedMl) {
-            ctx_->queueBufferUpload(meshletsBuf_,
-                                    static_cast<u64>(d.meshletBase) * sizeof(GpuMeshlet),
-                                    updatedMeshlets.data(),
-                                    updatedMeshlets.size() * sizeof(GpuMeshlet));
-        }
-    }
-    return true;
-}
-
 bool VisBufRenderer::updateMeshMaterialTableInPlace(u32 mi, const MeshletizedMesh& mesh, bool slotsChanged) {
     if (!ctx_ || !isMeshResident(mi)) return false;
     auto& d = uploadedMeshDescs_[mi];
     const auto& table = mesh.materialTable;
-    if (table.size() + mesh.materialHigh.size() > meshCapacity_[mi].materials) return replaceMesh(mi, mesh);
+    if (table.size() + mesh.materialHigh.size() > meshCapacity_[mi].materials) {
+        const MeshChange change{mi, &mesh};
+        return replaceMeshes({&change, 1});
+    }
     if (d.matTableCount != table.size()) {
         d.matTableCount = static_cast<u32>(table.size());
         ctx_->queueBufferUpload(meshesBuf_, u64(mi) * sizeof(d), &d, sizeof(d));
@@ -1997,9 +2006,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     cullPush.stageIndex      = 0u;
     cullPush.maxOccluded     = effOccCap;
     cullPush.maxLargeItems   = effLargeCap;
-    const bool disableClosedBackfaceCull = isPureWireOrIso || skipShadingAndBlit;
-    cullPush.lodFlags        = (isPureWireOrIso ? 2u : (enableAutoLod ? 1u : 0u)) |
-                               (disableClosedBackfaceCull ? 32u : 0u);
+    cullPush.lodFlags        = isPureWireOrIso ? 2u : (enableAutoLod ? 1u : 0u);
     cullPush.instStart       = 0u;
     cullPush.instEnd         = instanceCount;
     cullPush.mlSliceStart    = 0u;
@@ -2142,7 +2149,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
             cmd->SetPipelineState(psoVisBufMesh_.Get());
         }
 
-        const u32 meshFlags = passFilter | (bindCutout ? 4u : 0u) | (skipShadingAndBlit ? 8u : 0u);
+        const u32 meshFlags = passFilter | (bindCutout ? 4u : 0u);
         VisMeshPushConstants meshPush{drawMeshletsBuf_.srvIndex, countersBuf_.srvIndex, passIdx, meshFlags};
         cmd->SetGraphicsRoot32BitConstants(0, sizeof(meshPush) / 4, &meshPush, 0);
         cmd->ExecuteIndirect(cmdSigDispatchMesh_.Get(), 1, indirectArgsBuf_.resource.Get(), passIdx == 0u ? 16u : 64u, nullptr, 0);
@@ -2385,7 +2392,9 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
             }
 
             // 7.0 Exact HTML Perspective XZ [-1,1]m guide grid + positive 1m RGB axes (before surface lines, WBOIT & spline cages!)
-            if (isPureWireOrIso) {
+            const bool doLineMeshPass = hasInstances && (isPureWireOrIso ||
+                ((mode == ShadingMode::SolidIsoparms || mode == ShadingMode::SolidWire) && sceneHasClassifiedEdges_));
+            if (isPureWireOrIso || doLineMeshPass) {
                 targets.ensureWireDepthTarget(*ctx_);
                 wireDepthDsv = ctx_->dsvHeap().cpu(targets.wireDepthBuf.dsvIndex);
                 cmd->ClearDepthStencilView(wireDepthDsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
@@ -2393,8 +2402,6 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
             emitPerspectiveGuides();
 
             // 7a. Native 1px Hardware Line-List Pass (Pure See-Through Wire/Isoparms OR Solid+Classified Cage Isoparms/Wire!)
-            const bool doLineMeshPass = hasInstances && (isPureWireOrIso ||
-                ((mode == ShadingMode::SolidIsoparms || mode == ShadingMode::SolidWire) && sceneHasClassifiedEdges_));
             if (doLineMeshPass) {
                 if (!colorInRtv) {
                     auto cToRtv = gpu::Dx12Context::makeTextureBarrier(
@@ -2406,38 +2413,29 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                     colorInRtv = true;
                 }
 
-                if (isPureWireOrIso) ensureDeferredPso(4u);
-                ID3D12PipelineState* linePso = isPureWireOrIso ? psoLineMeshSeeThrough_.Get() : psoLineMeshSolidIso_.Get();
                 const u32 lineFlags =
                     ((mode == ShadingMode::IsoparmsOnly || mode == ShadingMode::SolidIsoparms) ? 1u : 0u) |
                     (isPureWireOrIso ? 4u : 2u);
                 LineMeshPushConstants lp{drawMeshletsBuf_.srvIndex, countersBuf_.srvIndex, 0u, lineFlags};
-                if (!multiPage) {
+                auto drawLines = [&](u32 pass) {
+                    lp.passIndex = pass;
                     cmd->RSSetViewports(1, &vp);
                     cmd->RSSetScissorRects(1, &scissor);
-                    cmd->OMSetRenderTargets(1, &colorRtv, FALSE, isPureWireOrIso ? &wireDepthDsv : nullptr);
-                    cmd->SetPipelineState(linePso);
+                    cmd->OMSetRenderTargets(1, &colorRtv, FALSE, &wireDepthDsv);
+                    cmd->SetPipelineState(psoEdgeLines_.Get());
                     cmd->SetGraphicsRoot32BitConstants(0, sizeof(lp) / 4, &lp, 0);
-                    cmd->ExecuteIndirect(cmdSigDispatchMesh_.Get(), 1, indirectArgsBuf_.resource.Get(), 16u, nullptr, 0);
-                    if (useHiZPass1 && !isPureWireOrIso) {
-                        lp.passIndex = 1u;
-                        cmd->SetGraphicsRoot32BitConstants(0, sizeof(lp) / 4, &lp, 0);
-                        cmd->ExecuteIndirect(cmdSigDispatchMesh_.Get(), 1, indirectArgsBuf_.resource.Get(), 64u, nullptr, 0);
-                    }
-                } else {
-                    const u32 lineCullFlags = 2u | (disableClosedBackfaceCull ? 32u : 0u); // skipHiZ
+                    cmd->ExecuteIndirect(cmdSigDispatchMesh_.Get(), 1, indirectArgsBuf_.resource.Get(), pass ? 64u : 16u, nullptr, 0);
+                };
+                if (multiPage) {
                     for (const WorklistPage& pg : worklistPages_) {
                         resetCullCounters(false);
-                        dispatchPageInstances(pg, lineCullFlags);
+                        dispatchPageInstances(pg, 2u); // Face visibility is certified at the sample.
                         finalizeCullIndirect(0u, false);
-                        cmd->RSSetViewports(1, &vp);
-                        cmd->RSSetScissorRects(1, &scissor);
-                        cmd->OMSetRenderTargets(1, &colorRtv, FALSE, isPureWireOrIso ? &wireDepthDsv : nullptr);
-                        cmd->SetPipelineState(linePso);
-                        lp.passIndex = 0u;
-                        cmd->SetGraphicsRoot32BitConstants(0, sizeof(lp) / 4, &lp, 0);
-                        cmd->ExecuteIndirect(cmdSigDispatchMesh_.Get(), 1, indirectArgsBuf_.resource.Get(), 16u, nullptr, 0);
+                        drawLines(0u);
                     }
+                } else {
+                    drawLines(0u);
+                    if (useHiZPass1 && !isPureWireOrIso) drawLines(1u);
                 }
             }
 
@@ -3094,8 +3092,8 @@ std::vector<EntityId> VisBufRenderer::marqueeSelectSync(ViewportTargets& targets
                                                   D3D12_RESOURCE_FLAG_NONE, L"MarqueeReadback");
     }
 
+    ensureDeferredPso(4u);
     ensureDeferredPso(5u);
-    ensureDeferredPso(6u);
     auto* cmd = ctx_->beginUtilityCommands();
 
     // Transition VisBuf RENDER_TARGET -> SHADER_RESOURCE and prepare UAVs

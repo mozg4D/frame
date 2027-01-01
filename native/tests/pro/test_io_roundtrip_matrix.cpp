@@ -501,7 +501,7 @@ struct TempDirectory {
 #include "core/job_system.hpp"
 #include "core/utf8_path.hpp"
 #include "geometry/canonical_mesh.hpp"
-#include "geometry/spline_patch.hpp"
+#include "tests/spline_fixture.hpp"
 #include "io/hash_codec.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/mesh_io.hpp"

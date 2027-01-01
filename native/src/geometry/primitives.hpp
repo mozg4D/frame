@@ -13,7 +13,7 @@ CanonicalMesh makeBeveledBox(f32 sizeX = 1.0f, f32 sizeY = 1.0f, f32 sizeZ = 1.0
 // Subdivided planar quad grid on XZ plane (Y = 0, facing +Y)
 CanonicalMesh makePlane(f32 sizeX = 2.0f, f32 sizeZ = 2.0f, u32 segX = 4, u32 segZ = 4);
 
-// Smooth UV sphere (tests normal-cone culling and specular highlights)
+// Smooth UV sphere (tests curved silhouettes and specular highlights)
 CanonicalMesh makeSphere(f32 radius = 0.55f, u32 segU = 24, u32 segV = 14);
 
 // Smooth Torus (curved non-convex CAD/organic shape)

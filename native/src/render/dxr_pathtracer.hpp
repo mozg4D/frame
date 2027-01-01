@@ -120,9 +120,6 @@ public:
     const DxrAccelStats&    accelStats() const { return accel_.stats(); }
     DxrAccelManager&        accel() { return accel_; }
 
-    // Deterministic Halton(2,3) jitter matching dxr_pathtrace.slang exactly
-    static Vec2f computeHaltonJitterPx(u32 sampleIndex);
-
 private:
     struct PerViewportPtState {
         PathTracerTargets  targets{};

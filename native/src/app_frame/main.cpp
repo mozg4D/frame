@@ -302,7 +302,7 @@ int main(int argc, char** argv) {
         }
     }
     gpu::Win32Window mainWin;
-    if (!mainWin.create(dx12, initialWinTitle.c_str(), 1440, 860, !isHeadlessAiBoot, !skipStreamline)) {
+    if (!mainWin.create(dx12, initialWinTitle.c_str(), 1440, 860, !isHeadlessAiBoot, !skipStreamline, !isHeadlessAiBoot && !benchmarkMode)) {
         std::fprintf(stderr, "Failed to create main Win32 window\n");
         showStartupErrorDialog("Failed to create DirectX 12 application window / swapchain.");
         return 1;
@@ -320,8 +320,8 @@ int main(int argc, char** argv) {
     const bool gpuSplineReady = gpuSplineGen.init(dx12, shaderDir, deferSecondaryPsos);
     SceneStore::GpuSplinePatchFn gpuPatchFn;
     if (gpuSplineReady) {
-        gpuPatchFn = [&gpuSplineGen](const SplineCageData& cage, const SplinePatchOptions& opts, CanonicalMesh& outMesh) -> bool {
-            return gpuSplineGen.evaluateCageOnGpu(cage, opts, 1.0f, outMesh);
+        gpuPatchFn = [&gpuSplineGen](RmfRibbonWork& work, CanonicalMesh& mesh) {
+            return gpuSplineGen.evaluate(work, mesh);
         };
     }
 
@@ -466,13 +466,16 @@ int main(int argc, char** argv) {
     scene.hostUniteEvaluator = gpuUniteReady ? &gpuUniteEval : nullptr;
     SceneClipboard         clipboard;
     SceneAssets            assets;
+    assets.workers = &jobs;
+    assets.silhouetteLod = initialAutoLod;
     scene.setCanonicalMeshesRef(&assets.canonical);
     // File importers may bind the scene to a temporary destination vector.
     // Transfer ownership and both mesh references together before it expires.
     auto installSceneMeshes = [&](std::vector<CanonicalMesh>& imported) {
         assets.clear();
         scene.setCanonicalMeshesRef(&assets.canonical);
-        for (auto& mesh : imported) assets.addMesh(std::move(mesh));
+        assets.canonical = std::move(imported);
+        assets.syncAppendedFromCanonical();
         scene.setSurfaceClonerMeshes(assets.canonical);
     };
     editor::CommandBus     cmdBus;
@@ -617,16 +620,70 @@ int main(int argc, char** argv) {
         if (scene.hasDirtyTransforms()) scene.evaluateHierarchy(jobs);
     };
     bool dxrBlasDirty = false;
-    auto rebuildChangedMesh = [&](u32 mi) {
-        assets.rebuildMesh(mi);
-        if (!gpuMeshesDirty && (mi >= assets.meshlets.size() || !renderer.replaceMesh(mi, assets.meshlets[mi])))
-            gpuMeshesDirty = true;
-        if (pathTracer.isSupported()) dxrBlasDirty = true;
+    auto publishChangedMeshes = [&](std::span<const u32> changed, bool deformation = true) {
+        const size_t existing = assets.meshlets.size();
+        if (assets.syncAppendedFromCanonical()) gpuMeshesDirty = true;
+        if (changed.empty()) return;
+        // Each mesh owns its CPU buffers. A generated mesh may be reported by
+        // several passes, so dispatch once per slot before recording GPU work.
+        std::vector<u32> slots(changed.begin(), changed.end());
+        std::sort(slots.begin(), slots.end());
+        slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+        std::erase_if(slots, [&](u32 mi) { return mi >= existing || mi >= assets.canonical.size(); });
+        if (slots.empty()) return;
+        struct Update { bool curvature = false, refit = false; };
+        std::vector<Update> changes(slots.size());
+        if (deformation) {
+            for (u32 s = 0; s < scene.count(); ++s) {
+                const u32 mi = scene.meshIndices()[s];
+                if (mi < slots.front() || mi > slots.back()) continue;
+                const auto found = std::lower_bound(slots.begin(), slots.end(), mi);
+                if (found == slots.end() || *found != mi) continue;
+                const EntityId eid = scene.entityIds()[s];
+                scene.updateLocalSphere(eid, assets.canonical[mi].sphere);
+                changes[found - slots.begin()].curvature |= scene.curvatureTag(eid) != nullptr;
+            }
+        }
+        const auto refitSlots = deformation && !gpuMeshesDirty ? renderer.meshVertexBases().size() : 0u;
+        jobs.parallelFor(static_cast<u32>(slots.size()), 1u, [&](u32 begin, u32 end) {
+            for (u32 i = begin; i < end; ++i) {
+                const u32 mi = slots[i];
+                const auto& cm = assets.canonical[mi];
+                if (mi < refitSlots && updateMeshletVerticesAndBoundsInPlace(cm, assets.meshlets[mi], changes[i].curvature)) {
+                    assets.spheres[mi] = cm.sphere;
+                    changes[i].refit = true;
+                } else {
+                    assets.packSlot(mi);
+                }
+            }
+        });
+        std::vector<render::VisBufRenderer::MeshChange> replacements;
+        if (!gpuMeshesDirty) {
+            for (size_t i = 0; i < slots.size(); ++i) {
+                const u32 mi = slots[i];
+                const auto& mesh = assets.meshlets[mi];
+                if (!changes[i].refit || !renderer.updateMeshVerticesInPlace(mi, mesh, true, true))
+                    replacements.push_back({mi, &mesh});
+            }
+            if (!replacements.empty()) {
+                gpuMeshesDirty = !renderer.replaceMeshes(replacements);
+                if (pathTracer.isSupported()) dxrBlasDirty = true;
+            }
+        }
+        if (gpuMeshesDirty || !pathTracer.isSupported() || dxrBlasDirty) return;
+        for (u32 mi : slots) {
+            const auto& mesh = assets.meshlets[mi];
+            if (mesh.vertices.empty()) continue;
+            const auto va = renderer.verticesBuf().gpuAddress() +
+                static_cast<u64>(renderer.meshVertexBases()[mi]) * sizeof(GpuVertex);
+            if (!pathTracer.refitMeshBlas(mi, va, static_cast<u32>(mesh.vertices.size()))) {
+                dxrBlasDirty = true;
+                break;
+            }
+        }
     };
     scene.hostPatchPublisher = [&](std::span<const u32> rebuilt) {
-        const auto existing = assets.meshlets.size();
-        if (assets.syncAppendedFromCanonical()) gpuMeshesDirty = true;
-        for (u32 mi : rebuilt) if (mi < existing) rebuildChangedMesh(mi);
+        publishChangedMeshes(rebuilt, false);
         scene.setSurfaceClonerMeshes(assets.canonical);
         if (scene.hasDirtyTransforms()) scene.evaluateHierarchy(jobs);
     };
@@ -4721,7 +4778,7 @@ int main(int argc, char** argv) {
                 if (stop.stop_requested()) return;
                 hasInput = static_cast<bool>(std::getline(std::cin, line));
                 received.store(true);
-                sceneControlHost.wakePipe();
+                sceneControlHost.wakeOwner();
             }
         });
         for (;;) {
@@ -4873,7 +4930,6 @@ int main(int argc, char** argv) {
         for (auto& p : panes) p.shadingMode = uiState.shadingMode;
     }
     uiState.enableHiZ     = true;
-    uiState.enableAutoLod = initialAutoLod;
     uiState.vsync         = !benchmarkMode && !isStandaloneShot;
     uiState.ptDenoiser    = initialDenoiser;
     uiState.dlssQuality   = initialDlssQuality;
@@ -5072,52 +5128,6 @@ int main(int argc, char** argv) {
         gizmo.clearHover();
         gizmo.resetOrthoQuantStep();
         editorUi.cancelActiveInteractions(scene, gizmo, assets.canonical, &compSel);
-    };
-
-    // Zero-stall batched sub-range MegaVertices + MegaMeshlets upload + ComputeQueue DXR BLAS refit
-    // for interactive SplinePatch edits, component/morph deformations, and spline physics / point-deform animations!
-    auto updateDeformedMeshesFast = [&](std::span<const u32> meshIndices) {
-        if (meshIndices.empty()) return;
-        std::vector<u32> fastUpdated;
-        fastUpdated.reserve(meshIndices.size());
-
-        for (u32 mi : meshIndices) {
-            if (mi >= assets.canonical.size()) continue;
-            const auto& cm = assets.canonical[mi];
-            assets.spheres[mi] = cm.sphere;
-            bool meshHasCurvTag = false;
-            for (u32 s = 0; s < scene.count(); ++s) {
-                if (scene.meshIndices()[s] == mi) {
-                    const EntityId eid = scene.entityIds()[s];
-                    scene.updateLocalSphere(eid, cm.sphere);
-                    if (!meshHasCurvTag && scene.curvatureTag(eid) != nullptr) meshHasCurvTag = true;
-                }
-            }
-            bool fastOk = false;
-            if (!gpuMeshesDirty && mi < assets.meshlets.size() && mi < renderer.meshVertexBases().size()) {
-                auto& ml = assets.meshlets[mi];
-                if (updateMeshletVerticesAndBoundsInPlace(cm, ml, meshHasCurvTag) &&
-                    renderer.updateMeshVerticesInPlace(mi, ml, true, true)) {
-                    fastOk = true;
-                    fastUpdated.push_back(mi);
-                }
-            }
-            if (!fastOk) rebuildChangedMesh(mi);
-        }
-
-        if (!gpuMeshesDirty && pathTracer.isSupported() && !dxrBlasDirty) {
-            for (u32 mi : fastUpdated) {
-                const auto& ml = assets.meshlets[mi];
-                if (ml.vertices.empty()) continue;
-                const D3D12_GPU_VIRTUAL_ADDRESS va =
-                    renderer.verticesBuf().gpuAddress() +
-                    static_cast<u64>(renderer.meshVertexBases()[mi]) * sizeof(GpuVertex);
-                if (!pathTracer.refitMeshBlas(mi, va, static_cast<u32>(ml.vertices.size()))) {
-                    dxrBlasDirty = true;
-                    break;
-                }
-            }
-        }
     };
 
     struct WorldLinesFrameCache {
@@ -5675,10 +5685,14 @@ int main(int argc, char** argv) {
     auto waitForWork = [&](f64 deadline) {
         const f64 ms = std::ceil((deadline - Clock::nowSeconds()) * 1000.0);
         const DWORD timeout = static_cast<DWORD>(std::clamp(ms, 1.0, kFilePollSec * 1000.0));
-        MsgWaitForMultipleObjectsEx(0, nullptr, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        const HANDLE ready = sceneControlHost.workReady();
+        MsgWaitForMultipleObjectsEx(1, &ready, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         lastTimeMs = 0.0; // Never advance newly started playback by the time spent asleep.
     };
     while (mainWin.isOpen()) {
+        bool redraw = false;
+        while (!mainWin.waitForFrame(sceneControlHost.workReady()))
+            redraw |= sceneControlHost.pump(cmdBus, scene, onScToolExecuted);
         std::optional<u64> splineStep;
         mainWin.input().beginFrame();
         for (auto& dw : detachedWindows) {
@@ -5690,7 +5704,6 @@ int main(int argc, char** argv) {
 
         if (!gpu::Win32Window::pumpMessages() || !mainWin.isOpen()) break;
 
-        bool redraw = false;
         mainWin.syncMouseHoverState();
         for (auto& dw : detachedWindows) {
             if (dw.win) dw.win->syncMouseHoverState();
@@ -5833,6 +5846,7 @@ int main(int argc, char** argv) {
         }
         const bool mainMin = mainWin.isMinimized() || mainWin.width() == 0 || mainWin.height() == 0;
         if (mainMin && !anyDetachedVisible) {
+            if (sceneControlHost.isStarted()) sceneControlHost.pump(cmdBus, scene, onScToolExecuted);
             if (scene.animation().timeline().playing) scene.animation().stopPlayback();
             waitForWork(Clock::nowSeconds() + kFilePollSec);
             continue;
@@ -5847,8 +5861,11 @@ int main(int argc, char** argv) {
             redraw |= sceneControlHost.pump(cmdBus, scene, onScToolExecuted);
             redraw |= uiState.sceneControlWindowOpen != isToolWindowOpen(ui::StandaloneToolKind::SceneControl);
         }
-        syncSceneControlIfNeeded(false);
-        notifySceneControlLifecycleEvents();
+        const bool settlingControl = sceneControlHost.settlingControl();
+        if (!settlingControl) {
+            syncSceneControlIfNeeded(false);
+            notifySceneControlLifecycleEvents();
+        }
 
         const auto& in = mainWin.input();
         if (in.displayChanged || in.focusGained) uiRenderer.refreshTextSettings();
@@ -5915,13 +5932,13 @@ int main(int argc, char** argv) {
         if (redraw || gpuMeshesDirty || scene.animation().timeline().playing || nowActivitySec >= nextRedrawSec) {
             pendingFrames = 2u;
         }
-        const bool overlayOnly = !pendingFrames && !benchmarkMode && !isStandaloneShot;
+        const bool overlayOnly = (!pendingFrames || settlingControl) && !benchmarkMode && !isStandaloneShot;
         const bool updateUi = progressChanged || nowActivitySec >= nextUiSec;
         // All visible views must also clear the final bounds flash, including
         // a window whose cursor has not moved since selection changed.
         const bool updateBounds = boundsFlashStartSec >= 0.0 && nowActivitySec >= nextUiSec;
         if (overlayOnly && !mainPaint.hover && !childHover && !updateUi) {
-            f64 wake = std::min(nextRedrawSec, nextUiSec);
+            f64 wake = settlingControl ? nextUiSec : std::min(nextRedrawSec, nextUiSec);
             if (!exePlayerMode) wake = std::min(wake, lastFilePollSec + kFilePollSec);
             if (!userInteracting && !shaderPrecompiler.done.load(std::memory_order_acquire))
                 wake = std::min(wake, std::max(precompileAt, nowActivitySec + 0.05));
@@ -5930,7 +5947,7 @@ int main(int argc, char** argv) {
             waitForWork(wake);
             continue;
         }
-        if (pendingFrames) --pendingFrames;
+        if (!overlayOnly && pendingFrames) --pendingFrames;
         if (!mainMin && !overlayOnly) updatePaneRects();
         const bool pointerOnUi = overlayOnly && (editorUi.capturesMouse() ||
             (in.mouseInside && editorLayout.blocksViewportAt(in.mouseX, in.mouseY)));
@@ -7534,7 +7551,7 @@ int main(int argc, char** argv) {
                 if (!scene.animation().pointTracks().empty()) {
                     std::vector<u32> pdReb;
                     if (scene.animation().evaluatePointDeforms(scene, assets.canonical, static_cast<f64>(fi), &pdReb)) {
-                        updateDeformedMeshesFast(pdReb);
+                        publishChangedMeshes(pdReb);
                     }
                 }
                 scene.evaluateHierarchy(jobs);
@@ -7543,21 +7560,13 @@ int main(int argc, char** argv) {
                         editor::anim_edit::PhysicsClockAction::StepOne) {
                     std::vector<u32> physReb;
                     if (scene.stepSplinePhysics(1.0 / 60.0, &assets.canonical, physReb, gpuPatchFn)) {
-                        bool addedNewMesh = false;
-                        if (assets.syncAppendedFromCanonical()) addedNewMesh = true;
-                        if (addedNewMesh) gpuMeshesDirty = true;
-                        updateDeformedMeshesFast(physReb);
+                        publishChangedMeshes(physReb);
                     }
                 }
                 if (scene.hasCadGenerators()) {
                     std::vector<u32> rebuilt;
                     if (scene.evaluateCadGenerators(assets.canonical, rebuilt, gpuPatchFn, quadPatchGpuFn, &jobs)) {
-                        bool addedNewMesh = false;
-                        if (assets.syncAppendedFromCanonical()) addedNewMesh = true;
-                        if (addedNewMesh) gpuMeshesDirty = true;
-                        std::sort(rebuilt.begin(), rebuilt.end());
-                        rebuilt.erase(std::unique(rebuilt.begin(), rebuilt.end()), rebuilt.end());
-                        updateDeformedMeshesFast(rebuilt);
+                        publishChangedMeshes(rebuilt);
                     }
                 }
                 if (!gpuMeshesDirty &&
@@ -8291,7 +8300,7 @@ int main(int argc, char** argv) {
                         if (gizmo.updateComponentDrag(scene, assets.canonical[mi], compTopo, activeCam, pw, ph, lx, ly, false, assets.canonical, pickSurfDepth, mainSnapOcc)) {
                             solveDraggedPolygon(ow, mi);
                             const u32 rebMi = mi;
-                            updateDeformedMeshesFast({&rebMi, 1});
+                            publishChangedMeshes({&rebMi, 1});
                             compTopoDirty = true;
                         }
                     } else {
@@ -9281,9 +9290,9 @@ int main(int argc, char** argv) {
                     } else if (mainViewportPressOwned && in.rightDown && in.dragged &&
                                !(activePaneIdx == 0u && lookThroughCamera && scene.isCameraNavigationOwnedByAnimation(activeCameraEntity))) {
                         // Frame contract: Right-drag = cursor-anchored Zoom!
-                        const f64 zoomDelta = static_cast<f64>(in.mouseDeltaX - in.mouseDeltaY) * 0.025;
-                        if (std::abs(zoomDelta) > 1e-6) {
-                            activeCam.zoomAtCursor(zoomDelta,
+                        const auto motion = ZoomMotion::drag(in.mouseDeltaX, in.mouseDeltaY);
+                        if (motion.x != motion.y) {
+                            activeCam.zoomAtCursor(motion,
                                                    mainRightZoomAnchorPx.x, mainRightZoomAnchorPx.y,
                                                    pw, ph,
                                                    mainRightZoomAnchorValid ? &mainRightZoomAnchor : nullptr,
@@ -9293,11 +9302,11 @@ int main(int argc, char** argv) {
                         }
                     }
                     bool camMovedByWheel = false;
-                    if (std::abs(in.wheelDelta) > 1e-4f && !uiBlocksNow &&
+                    if (in.wheelDelta != 0 && !uiBlocksNow &&
                         !(activePaneIdx == 0u && lookThroughCamera && scene.isCameraNavigationOwnedByAnimation(activeCameraEntity))) {
                         bool wheelFromSurf = false;
                         const Vec3d wheelAnchor = resolveNavAnchor(activePaneIdx, lx, ly, pw, ph, wheelAfterHover(), wheelFromSurf);
-                        activeCam.zoomAtCursor(in.wheelDelta, lx, ly, pw, ph, &wheelAnchor, wheelFromSurf);
+                        activeCam.zoomAtCursor(ZoomMotion::notches(in.wheelDelta), lx, ly, pw, ph, &wheelAnchor, wheelFromSurf);
                         if (mainViewportPressOwned && in.leftDown && !activeCam.isOrtho()) {
                             mainOrbitAnchor  = activeCam.beginOrbitDrag(wheelAnchor, wheelFromSurf);
                             mainOrbitAccumDx = 0.0;
@@ -10099,7 +10108,7 @@ int main(int argc, char** argv) {
                         if (gizmo.updateComponentDrag(scene, assets.canonical[dCompMeshIdx], compTopo, dCam, paneW, paneH, dlx, dly, false, assets.canonical, -1.0f, dSnapOcc)) {
                             solveDraggedPolygon(dCompOwner, dCompMeshIdx);
                             const u32 rebMi = dCompMeshIdx;
-                            updateDeformedMeshesFast({&rebMi, 1});
+                            publishChangedMeshes({&rebMi, 1});
                             compTopoDirty = true;
                         }
                     } else {
@@ -10597,17 +10606,17 @@ int main(int argc, char** argv) {
                 } else if (din.middleDown) {
                     dCam.pan(din.mouseDeltaX, din.mouseDeltaY, static_cast<f32>(paneH), dw.panSurfaceDepth);
                 } else if (din.rightDown && din.dragged) {
-                    const f64 zd = static_cast<f64>(din.mouseDeltaX - din.mouseDeltaY) * 0.025;
-                    if (std::abs(zd) > 1e-6) {
-                        dCam.zoomAtCursor(zd, dw.rightZoomAnchorPx.x, dw.rightZoomAnchorPx.y, paneW, paneH,
+                    const auto motion = ZoomMotion::drag(din.mouseDeltaX, din.mouseDeltaY);
+                    if (motion.x != motion.y) {
+                        dCam.zoomAtCursor(motion, dw.rightZoomAnchorPx.x, dw.rightZoomAnchorPx.y, paneW, paneH,
                                           dw.hasRightZoomAnchor ? &dw.rightZoomAnchor : nullptr, false);
                         dw.orbitAnchor.valid = false;
                     }
                 }
-                if (std::abs(din.wheelDelta) > 1e-4f) {
+                if (din.wheelDelta != 0) {
                     bool wf = false;
                     const Vec3d wa = resolveDetachedNavAnchor(wheelAfterHover(), wf);
-                    dCam.zoomAtCursor(din.wheelDelta, dlx, dly, paneW, paneH, &wa, wf);
+                    dCam.zoomAtCursor(ZoomMotion::notches(din.wheelDelta), dlx, dly, paneW, paneH, &wa, wf);
                     if (din.leftDown && !dCam.isOrtho()) {
                         dw.orbitAnchor  = dCam.beginOrbitDrag(wa, wf);
                         dw.orbitAccumDx = 0.0;
@@ -11160,10 +11169,7 @@ int main(int argc, char** argv) {
                 } else if (physAct == 2u) {
                     std::vector<u32> physRebuilt;
                     if (scene.stepSplinePhysics(1.0 / 60.0, &assets.canonical, physRebuilt, gpuPatchFn)) {
-                        bool addedNewMesh = false;
-                        if (assets.syncAppendedFromCanonical()) addedNewMesh = true;
-                        if (addedNewMesh) gpuMeshesDirty = true;
-                        updateDeformedMeshesFast(physRebuilt);
+                        publishChangedMeshes(physRebuilt);
                     }
                 }
             }
@@ -11176,7 +11182,7 @@ int main(int argc, char** argv) {
                 lastPointDeformRev   = animRev;
                 std::vector<u32> pdReb;
                 if (scene.animation().evaluatePointDeforms(scene, assets.canonical, curF, &pdReb)) {
-                    updateDeformedMeshesFast(pdReb);
+                    publishChangedMeshes(pdReb);
                 }
             }
         }
@@ -11316,12 +11322,7 @@ int main(int argc, char** argv) {
         if (scene.hasCadGenerators() && !splinePartialDragActive) {
             std::vector<u32> rebuiltMeshes;
             if (scene.evaluateCadGenerators(assets.canonical, rebuiltMeshes, gpuPatchFn, quadPatchGpuFn, &jobs)) {
-                bool addedNewMesh = false;
-                if (assets.syncAppendedFromCanonical()) addedNewMesh = true;
-                if (addedNewMesh) gpuMeshesDirty = true;
-                std::sort(rebuiltMeshes.begin(), rebuiltMeshes.end());
-                rebuiltMeshes.erase(std::unique(rebuiltMeshes.begin(), rebuiltMeshes.end()), rebuiltMeshes.end());
-                updateDeformedMeshesFast(rebuiltMeshes);
+                publishChangedMeshes(rebuiltMeshes);
             }
         }
         syncMeshPalettes();
@@ -11499,7 +11500,7 @@ int main(int argc, char** argv) {
                                     cursorX,
                                     cursorY,
                                     timeSec,
-                                    uiState.enableAutoLod,
+                                    assets.silhouetteLod,
                                     &materials,
                                     doDxr,
                                     writePickAndStats,

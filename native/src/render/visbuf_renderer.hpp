@@ -73,7 +73,7 @@ struct CullStats {
     u32 pass2Instances      = 0;
     u32 occludedRetested    = 0;
     u32 totalVisMeshlets    = 0; // Surviving meshlets actually emitted to Direct MS+PS!
-    u32 totalCandMeshlets   = 0; // Pre-normal-cone candidate meshlets of visible instances
+    u32 totalCandMeshlets   = 0; // Candidate meshlets of visible instances
     u32 pass1DrawMeshlets   = 0;
     u32 pass2DrawMeshlets   = 0;
     u32 drawMeshletOverflow = 0; // Non-zero only if a draw worklist overflowed (must remain 0 with paging)
@@ -117,7 +117,7 @@ struct ViewportTargets {
     gpu::GpuTexture visBuf;      // R32G32_UINT (InstanceID | Meshlet+TriID)
     gpu::GpuTexture depthBuf;    // D32_FLOAT (Reverse-Z)
     u32             depthRoDsv = kInvalidU32; // Read-only DSV for simultaneous depth-test + SRV read
-    gpu::GpuTexture wireDepthBuf; // Dedicated D32_FLOAT (Reverse-Z) for Pure Wire / Isoparms deterministic occlusion
+    gpu::GpuTexture wireDepthBuf; // Dedicated D32_FLOAT (Reverse-Z) for deterministic nearest-line visibility
     gpu::GpuTexture hizTex;      // R32_FLOAT mip chain (Min-depth pyramid)
     gpu::GpuTexture colorTex;    // R8G8B8A8_UNORM shaded viewport output
     gpu::GpuTexture motionTex;   // R16G16_FLOAT motion vectors (DLSS-RR ready)
@@ -164,7 +164,7 @@ struct ViewportTargets {
 
 class VisBufRenderer {
 public:
-    static constexpr u32 kDeferredPsoCount = 7u;
+    static constexpr u32 kDeferredPsoCount = 6u;
 
     bool init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir, bool deferSecondaryPsos = false);
     void shutdown();
@@ -192,17 +192,10 @@ public:
     bool endSplinePreview(const RmfRibbonDrag& drag, std::span<const MeshletizedMesh> meshes);
     u32 previewMesh() const { return previewMesh_; }
 
-    // P1-14 / P1-22: Updates a single mesh's resident vertices (and optional soft-weight flag / meshlet bounds)
-    // in-place without destroying mega-buffers or resetting DXR accumulation. Returns false if full upload is required.
-    bool replaceMesh(u32 slot, const MeshletizedMesh& mesh);
+    struct MeshChange { u32 slot; const MeshletizedMesh* mesh; };
+    // Sorted, distinct resident slots. Plan all streams before changing any GPU bindings.
+    bool replaceMeshes(std::span<const MeshChange> changes);
     bool updateMeshVerticesInPlace(u32 meshIdx, const MeshletizedMesh& mesh, bool updateSoftFlag = false, bool updateMeshletBounds = false);
-
-    // Zero-readback GPU-to-GPU sub-range vertex update from a ComputeQueue output buffer (e.g. Dx12SplinePatchGenerator).
-    bool updateMeshVerticesFromGpuBuffer(u32 meshIdx,
-                                         const gpu::GpuBuffer& srcGpuVertices,
-                                         u32 vertexCount,
-                                         std::span<const GpuMeshlet> updatedMeshlets = {},
-                                         u64 waitComputeFenceVal = 0);
 
     // A palette remap needs no triangle upload. A painted mask also changes packed slots.
     bool updateMeshMaterialTableInPlace(u32 meshIdx, const MeshletizedMesh& mesh, bool slotsChanged);
@@ -353,8 +346,7 @@ private:
     gpu::ComPtr<ID3D12PipelineState> psoVisBufMeshCutout_;
     gpu::ComPtr<ID3D12PipelineState> psoVisBufWboit_;
     gpu::ComPtr<ID3D12PipelineState> psoWboitComposite_;
-    gpu::ComPtr<ID3D12PipelineState> psoLineMeshSeeThrough_;
-    gpu::ComPtr<ID3D12PipelineState> psoLineMeshSolidIso_;
+    gpu::ComPtr<ID3D12PipelineState> psoEdgeLines_;
     gpu::ComPtr<ID3D12PipelineState> psoWorldLinesDepth_;
     gpu::ComPtr<ID3D12PipelineState> psoWorldLinesNoDepth_;
     gpu::ComPtr<ID3D12PipelineState> psoHizMip0_;
@@ -491,7 +483,6 @@ private:
         u32 vertices, meshlets, links, triangles, materials;
     };
     std::vector<MeshExtent> meshCapacity_;
-    MeshExtent meshEnd_{};
     std::vector<u8>               meshStaticFlags_; // bit0=hasSoftWeights, bit1=hasClassifiedEdges
     std::vector<u8>               meshResidentMask_; // 1 = mesh vertices/meshlets uploaded to VRAM mega-buffers
     std::vector<u8>               cachedMeshMatKind_; // bit0=trans, bit1=cutout per mesh

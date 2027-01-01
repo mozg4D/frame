@@ -21,7 +21,7 @@ constexpr uint32_t kAbiVersion = 1u;
 struct alignas(8) WasmBlasHeader {
     uint32_t nodeCount;
     uint32_t triCount;
-    uint32_t isClosed;      // 0 or 1
+    uint32_t winding;       // ShellWinding: open, outward, inward
     uint32_t nodesPtr;      // f32[nodeCount * 16]
     uint32_t triGeomPtr;    // f32[triCount * 12]
     uint32_t triShadingPtr; // u32[triCount * 4]

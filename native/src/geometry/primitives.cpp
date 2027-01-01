@@ -328,7 +328,7 @@ CanonicalMesh makeSphere(f32 radius, u32 segU, u32 segV) {
     for (u32 v = 0; v <= segV; ++v) {
         const f32 tv = static_cast<f32>(v) / static_cast<f32>(segV);
         const f32 phi = tv * kPiF;
-        const f32 sp = std::sin(phi), cp = std::cos(phi);
+        const f32 sp = v == segV ? 0.f : std::sin(phi), cp = std::cos(phi);
         for (u32 u = 0; u <= segU; ++u) {
             const f32 tu = static_cast<f32>(u) / static_cast<f32>(segU);
             const f32 theta = (u == segU) ? 0.0f : (tu * 2.0f * kPiF);

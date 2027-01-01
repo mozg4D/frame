@@ -9,6 +9,12 @@ static const uint   kFrameViewportBgU8     = 16u;
 static const float  kFrameViewportBgSrgb   = 16.0f / 255.0f;
 static const float  kFrameOrthoMinorShade  = 0.19f * (20.0f / 29.0f);
 
+// Viewport lighting has no privileged winding. Keep the authored normal
+// untouched for geometric operations, texture projection and refraction.
+inline float3 frameVisibleNormal(float3 normal, float3 toEye) {
+    return dot(normal, toEye) < 0.0f ? -normal : normal;
+}
+
 // --- Cubic Triplanar Projection & Tangent-Space Normal Perturbation ---
 inline float3 frameCubeWeights(float3 n) {
     float3 a = abs(normalize(n));

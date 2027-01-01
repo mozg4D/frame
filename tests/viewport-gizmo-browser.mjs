@@ -2146,8 +2146,11 @@ export async function solidLinesChecks(page,check){
  await page.locator('#btnSolid').click();await expect('Both controls off selects helpers-only','off','off');
  // Observe actual native draw submission, including indexed surface/component draws.
  const draws=await page.evaluate(async()=>{const r=frameEngine.renderer,p=GPURenderPassEncoder.prototype,original={setPipeline:p.setPipeline,draw:p.draw,drawIndexed:p.drawIndexed},current=new WeakMap(),rows=[];p.setPipeline=function(value){current.set(this,value);return original.setPipeline.call(this,value);};for(const name of ['draw','drawIndexed'])p[name]=function(...args){const pipeline=current.get(this);rows.push({name,label:pipeline?.label,grid:pipeline===r.gridPipeline||pipeline===r.orthoGridPipeline,presentation:pipeline===r.hoverPresentation.pipeline,count:args[0]});return original[name].apply(this,args);};try{await frameAI.call('diagnostics.frame',{frames:3});return rows;}finally{Object.assign(p,original);}});
- // The final three-vertex cached-color blit is presentation, not scene geometry.
- check('Helpers-only submits grid and axes without geometry or component draws',draws.some(r=>r.grid&&r.count>0)&&draws.every(r=>r.grid||r.presentation&&r.name==='draw'&&r.count===3),draws);
+ // The shared device also paints UI quads on separate canvases during these frames.
+ const helpersOnly = row => row.name === 'draw' && (
+   row.grid || (row.presentation && row.count === 3) || (row.label === 'Frame UI' && row.count === 6)
+ );
+ check('Helpers-only submits grid and axes without geometry or component draws',draws.some(r=>r.grid&&r.count>0)&&draws.every(helpersOnly),draws);
  await call('scene.select',{ids:[light.hash],mode:'object'});await call('diagnostics.frame',{frames:2});check('Selected light helper remains visible with both controls off',await helper().isVisible()&&!!await helper().getAttribute('d'));
  await call('scene.select',{ids:[]});await call('diagnostics.frame',{frames:2});check('Unselected light helper remains visible with both controls off',await helper().isVisible()&&!!await helper().getAttribute('d'));
  await call('scene.delete',{ids:[light.hash,mesh.hash]});await call('view.set',{index:0,single:true,mode:'object',shading:'solid'});

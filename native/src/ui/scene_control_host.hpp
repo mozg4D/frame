@@ -47,7 +47,7 @@ struct HostViewportMetrics {
 // =============================================================================
 class SceneControlHost {
 public:
-    SceneControlHost() = default;
+    SceneControlHost();
     ~SceneControlHost();
 
     SceneControlHost(const SceneControlHost&) = delete;
@@ -87,6 +87,7 @@ public:
     bool isCompiledWithWebView2() const;
     bool isStarted() const { return threadStarted_.load(std::memory_order_acquire); }
     bool isRuntimeReady() const { return shellReady_.load(std::memory_order_acquire); }
+    bool settlingControl() const { return deferScene_ && isRuntimeReady(); }
     bool isWindowVisible() const { return windowVisible_.load(std::memory_order_acquire); }
     bool hasInitError() const { return initFailed_.load(std::memory_order_acquire); }
     std::string lastError() const;
@@ -114,15 +115,16 @@ public:
                        u32 timeoutMs = 5000u,
                        const std::function<void(const std::string& toolName)>& onToolExecuted = nullptr);
 
-    // Drains queued WebView2 postMessage AI requests on the main thread via executeFrameAiJson.
+    // Drains queued WebView2 postMessage AI requests on the main thread via executeFrameAiRequest.
     // Returns true if any command mutated scene state (caller should sync GPU transforms/meshes).
     bool pump(editor::CommandBus& bus,
               SceneStore& scene,
               const std::function<void(const std::string& toolName)>& onToolExecuted = nullptr);
 
-    // In pipe mode either an input line or a program request wakes the owner.
-    void wakePipe() { pipeWork_.test_and_set(); pipeWork_.notify_one(); }
-    void waitPipe() { pipeWork_.wait(false); pipeWork_.clear(); }
+    // The desktop and pipe hosts both drain the same queue on the scene thread.
+    HANDLE workReady() const { return workReady_; }
+    void wakeOwner() { SetEvent(workReady_); }
+    void waitPipe() { WaitForSingleObject(workReady_, INFINITE); }
 
     editor::CommandResult requestCommand(std::string_view op, const editor::CommandArgs& args,
         editor::CommandBus& bus, SceneStore& scene, u32 timeoutMs,
@@ -149,7 +151,8 @@ private:
         u32 isolated = 0;
     };
 
-    std::atomic_flag pipeWork_{};
+    bool deferScene_ = false; // Scene thread only, ordered with incomingAi_.
+    const HANDLE workReady_;
     std::atomic<bool> threadStarted_{false};
     std::atomic<bool> shellReady_{false};
     std::atomic<u32> eventMask_{0};

@@ -63,7 +63,7 @@ struct GpuMeshDesc {
     uint meshletTriangleBase;
     uint totalTriangles;
     uint lod1MeshletOffset;  // Mesh-local offset for compact silhouette LOD1
-    uint lod1CountAndFlags;  // Low 16 bits = lod1MeshletCount; bit 27 = kMeshHasCustomUvProjFlag; bit 30 = kMeshHasAuthoredUvFlag; bit 31 = kMeshClosedSolidFlag
+    uint lod1CountAndFlags;  // Low 16 bits = lod1MeshletCount; bit 26 = kMeshInwardFlag; bit 27 = kMeshHasCustomUvProjFlag; bit 30 = kMeshHasAuthoredUvFlag; bit 31 = kMeshClosedSolidFlag
     uint matTableBase;       // Offset into meshMatTable[]
     uint matTableCount;
     float curvBendInvMax;    // 1 / 95th-percentile local Bend curvature (Web parity)
@@ -102,8 +102,6 @@ struct GpuMeshlet {
     uint   triangleCount;
     float3 boundCenter;
     float  boundRadius;
-    float3 coneAxis;
-    float  coneCutoff;
 };
 
 // Compact surviving meshlet emitted directly to Direct Mesh Shader (MS+PS, zero Amplification Shader!)
@@ -156,6 +154,7 @@ static const uint kFrameFlagHasActiveCurv     = 1u << 1;
 static const uint kFrameFlagHasSoftSelection  = 1u << 2;
 static const uint kFrameFlagHideGrid          = 1u << 3;
 static const uint kFrameFlagTransformBgCache  = 1u << 4;
+static const uint kMeshInwardFlag            = 1u << 26;
 static const uint kMeshHasCustomUvProjFlag    = 1u << 27;
 static const uint kMeshHasSoftWeightsFlag     = 1u << 28;
 static const uint kMeshHasCurvatureMaskFlag   = 1u << 29;
@@ -314,6 +313,13 @@ inline bool projectSphereToUv(float3 viewCenter, float radius, float P00, float 
 
 inline bool isOrthoCamera() {
     return (gFrame.bindless4.z & 1u) != 0u;
+}
+
+inline float3 viewportToEye(float3 posRel, float2 pixelNdc) {
+    if (!isOrthoCamera()) return normalize(-posRel);
+    float4 pNear = mul(gFrame.invViewProjCameraRel, float4(pixelNdc, 1.0f, 1.0f));
+    float4 pFar  = mul(gFrame.invViewProjCameraRel, float4(pixelNdc, 0.01f, 1.0f));
+    return normalize(pNear.xyz / pNear.w - pFar.xyz / pFar.w);
 }
 
 inline uint cameraViewKind() {

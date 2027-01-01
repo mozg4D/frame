@@ -180,28 +180,15 @@ void ViewportCamera::pan(f64 deltaRightPx, f64 deltaUpPx, f32 viewportHeightPx, 
     recomputePose();
 }
 
-void ViewportCamera::zoom(f64 wheelSteps) {
-    if (!std::isfinite(wheelSteps)) return;
-    const f64 factor = std::pow(0.87, wheelSteps);
-    if (!std::isfinite(factor) || !(factor > 0.0)) return;
-    if (isOrtho() ? setHalfHeight(orthoHalfHeight_ * factor) : setDistance(distance_ * factor))
-        recomputePose();
-}
-
-void ViewportCamera::zoomAtCursor(f64 wheelSteps,
+void ViewportCamera::zoomAtCursor(ZoomMotion motion,
                                   f32 px,
                                   f32 py,
                                   u32 viewW,
                                   u32 viewH,
                                   const Vec3d* anchorWorld,
                                   bool rememberAnchorSurface) {
-    if (!std::isfinite(wheelSteps) || !std::isfinite(px) || !std::isfinite(py)) return;
-    if (viewW == 0 || viewH == 0) {
-        zoom(wheelSteps);
-        return;
-    }
-    const f64 factor = std::pow(0.87, wheelSteps);
-    if (!std::isfinite(factor) || !(factor > 0.0)) return;
+    if (viewW == 0 || viewH == 0 || !std::isfinite(px) || !std::isfinite(py) ||
+        !std::isfinite(motion.x) || !std::isfinite(motion.y)) return;
     const Vec3d* safeAnchor = (anchorWorld && finiteVec3(*anchorWorld)) ? anchorWorld : nullptr;
     Vec3d r{}, u{}, f{};
     basisFloat64(r, u, f);
@@ -209,7 +196,7 @@ void ViewportCamera::zoomAtCursor(f64 wheelSteps,
     const f64 tanHalf = std::tan(fovYRad_ * 0.5);
     Vec3d anchor{};
     bool fromSurface = false;
-    const f64 current = ortho ? 1.0 / orthoHalfHeight_ : 1.0, requested = current / factor;
+    const f64 current = ortho ? 1.0 / orthoHalfHeight_ : 1.0;
     f64 depth = 0.0;
     if (!ortho) {
         anchor = resolveNavigationAnchor(px, py, viewW, viewH, safeAnchor, true, &fromSurface);
@@ -217,11 +204,11 @@ void ViewportCamera::zoomAtCursor(f64 wheelSteps,
     }
 
     CursorZoom step{};
-    if (!solveCursorZoom(ortho, {px, py}, {f64(viewW), f64(viewH)}, current, requested,
+    if (!solveCursorZoom(ortho, {px, py}, {f64(viewW), f64(viewH)}, current, current, motion,
                          1.0 / tanHalf, depth, step)) return;
     const Vec3d shift = r * step.pan.x + u * step.pan.y;
     const Vec3d target = (ortho ? target_ : positionWorld_ + f * depth) - shift;
-    if (!finiteVec3(target) || !(ortho ? setHalfHeight(1.0 / requested) : setDistance(step.depth))) return;
+    if (!finiteVec3(target) || !(ortho ? setHalfHeight(1.0 / step.scale) : setDistance(step.depth))) return;
     if (!ortho) {
         if (fromSurface && rememberAnchorSurface) rememberSurfacePoint(anchor);
         rememberedDepth_ = distance_;

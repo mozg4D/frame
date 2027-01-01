@@ -40,7 +40,7 @@ struct VisPrimPsInFiltered {
 
 groupshared float4 sClipPos[64];
 
-inline bool cullVisTriangle(float4 c0, float4 c1, float4 c2, GpuInstanceData inst, GpuMeshDesc mesh, bool allowClosedBackfaceCull) {
+inline bool cullVisTriangle(float4 c0, float4 c1, float4 c2) {
     if (c0.w <= 0.0f && c1.w <= 0.0f && c2.w <= 0.0f) return true;
     if (c0.w > 0.0f && c1.w > 0.0f && c2.w > 0.0f) {
         float2 p0 = c0.xy / c0.w;
@@ -50,18 +50,6 @@ inline bool cullVisTriangle(float4 c0, float4 c1, float4 c2, GpuInstanceData ins
         float2 mn = min(min(p0, p1), p2);
         float2 mx = max(max(p0, p1), p2);
         if (mx.x < -1.0f || mn.x > 1.0f || mx.y < -1.0f || mn.y > 1.0f) return true;
-
-        if (allowClosedBackfaceCull && (mesh.lod1CountAndFlags & kMeshClosedSolidFlag) != 0u) {
-            float3 col0 = float3(inst.r0.x, inst.r1.x, inst.r2.x);
-            float3 col1 = float3(inst.r0.y, inst.r1.y, inst.r2.y);
-            float3 col2 = float3(inst.r0.z, inst.r1.z, inst.r2.z);
-            float  detSign = (dot(col0, cross(col1, col2)) < 0.0f) ? -1.0f : 1.0f;
-            // Account for view-matrix handedness (Frame Perspective & Top include world-Z reflection: det(view) = -1; BUG-C009)
-            float3x3 vM = (float3x3)gFrame.viewCameraRel;
-            float  viewDetSign = (dot(vM[0], cross(vM[1], vM[2])) < 0.0f) ? -1.0f : 1.0f;
-            float area2 = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
-            if (area2 * detSign * viewDetSign <= 0.0f) return true;
-        }
 
         float2 s0 = (float2(p0.x, -p0.y) * 0.5f + 0.5f) * gFrame.viewportSize.xy;
         float2 s1 = (float2(p1.x, -p1.y) * 0.5f + 0.5f) * gFrame.viewportSize.xy;
@@ -132,7 +120,7 @@ void msMeshletEmit(uint gtid : SV_GroupThreadID,
         uint i2 = (packed >> 16u) & kTriIdxMask;
         outTris[gtid] = uint3(i0, i1, i2);
 
-        bool cull = cullVisTriangle(sClipPos[i0], sClipPos[i1], sClipPos[i2], inst, mesh, (gPush.pad & 8u) == 0u);
+        bool cull = cullVisTriangle(sClipPos[i0], sClipPos[i1], sClipPos[i2]);
 
         VisPrimOutFast po;
         po.visId = uint2(dm.instanceIdx + 1u, (dm.localMeshlet << 8u) | (gtid & 0xFFu));
@@ -235,7 +223,7 @@ void msMeshletEmitFiltered(uint gtid : SV_GroupThreadID,
                 float4 c0 = sClipPos[i0], c1 = sClipPos[i1], c2 = sClipPos[i2];
                 if (c0.w <= 0.0f && c1.w <= 0.0f && c2.w <= 0.0f) cull = true;
             } else {
-                cull = cullVisTriangle(sClipPos[i0], sClipPos[i1], sClipPos[i2], inst, mesh, (gPush.pad & 8u) == 0u);
+                cull = cullVisTriangle(sClipPos[i0], sClipPos[i1], sClipPos[i2]);
             }
         }
 
@@ -358,17 +346,10 @@ WboitPsOut psVisBufWboit(VisVertexOut pin, VisPrimPsInFiltered primIn, float3 ba
                               unpackOctNormal(v1.octNormal) * bary.y +
                               unpackOctNormal(v2.octNormal) * bary.z);
     float3 worldN = transformNormalWorld(inst, localN);
-    float3 V;
-    if (isOrthoCamera()) {
-        float2 uv = pin.pos.xy * gFrame.viewportSize.zw;
-        float2 pixelNdc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
-        float4 pNear = mul(gFrame.invViewProjCameraRel, float4(pixelNdc, 1.0f, 1.0f));
-        float4 pFar  = mul(gFrame.invViewProjCameraRel, float4(pixelNdc, 0.01f, 1.0f));
-        V = normalize(pNear.xyz / pNear.w - pFar.xyz / pFar.w);
-    } else {
-        V = normalize(-posRel);
-    }
-    if (dot(worldN, V) < 0.0f) worldN = -worldN;
+    float2 uvScreen = pin.pos.xy * gFrame.viewportSize.zw;
+    float2 pixelNdc = float2(uvScreen.x * 2.0f - 1.0f, 1.0f - uvScreen.y * 2.0f);
+    float3 V = viewportToEye(posRel, pixelNdc);
+    worldN = frameVisibleNormal(worldN, V);
 
     FrameMaterialParams mat;
     mat.isClosed = (mesh.lod1CountAndFlags & kMeshClosedSolidFlag) != 0u;

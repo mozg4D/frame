@@ -582,20 +582,23 @@ def require_curve_bounds_links(pc, web, objects, functions, exports, refs):
 def require_zoom_links(pc, web, objects, functions, exports, refs):
     linked = functions & set(exports) & refs
     result = {}
+    if {'pure_math.cpp', 'viewport_camera.cpp', 'editor_ui_windows.cpp'} - objects:
+        raise ValueError('Missing viewport or UV object file')
     for key, impl, caller, abi in [
+        ('uvView', 'UvView::wheel', 'ui::EditorUi::renderStandaloneToolWindow', 'uv_view'),
         ('cursorZoom', 'solveCursorZoom', 'ViewportCamera::zoomAtCursor', 'cursor_zoom'),
-        ('navigationPlane', 'navigationPlaneMm', 'ViewportCamera::resolveNavigationAnchor', 'navigation_plane'),
-        ('chordParameter', 'projectedChordParameter', 'pickVisibleSplineWorldPoint', 'pick_chord'),
-        ('navigationChord', 'pickProjectedChord', 'pickVisibleSplineWorldPoint', 'pick_chord'),
-        ('navigationWinner', 'navigationWinner', 'ViewportCamera::resolveSceneAnchor', 'navigation_winner'),
+        ('navigationPlane', 'navigationPlaneMm', 'ViewportCamera::resolveNavigationAnchor', 'navigation_plane_v1'),
+        ('chordParameter', 'projectedChordParameter', 'pickVisibleSplineWorldPoint', 'pick_chord_v1'),
+        ('navigationChord', 'pickProjectedChord', 'pickVisibleSplineWorldPoint', 'pick_chord_v1'),
+        ('navigationWinner', 'navigationWinner', 'ViewportCamera::resolveSceneAnchor', 'navigation_winner_v1'),
     ]:
         impl, caller = 'frame::' + impl, 'frame::' + caller
-        abi = 'frame_wasm_' + abi + '_v1'
+        abi = 'frame_wasm_' + abi
         # Release MSVC folds the zoom, hit and priority functions into the
         # linked camera consumers. Keep the standalone-symbol flags explicit.
-        folded = key in {'cursorZoom', 'navigationChord', 'navigationWinner'}
+        folded = key in {'uvView', 'cursorZoom', 'navigationChord', 'navigationWinner'}
         required = {caller} if folded else {impl, caller}
-        if {'pure_math.cpp', 'viewport_camera.cpp'} - objects or required - pc or abi not in linked:
+        if required - pc or abi not in linked:
             raise ValueError('Missing linked viewport operation ' + key)
         result[key] = dict(implementation=impl, desktop=caller, wasmExport=abi,
                            desktopStandalone=impl in pc, wasmStandalone=impl in web)

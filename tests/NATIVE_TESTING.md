@@ -11,7 +11,7 @@ Run commands from the repository root with Node.js 22 or later and the pinned de
 | Commands and transactions | [Command catalogue](../native/src/editor/command_catalog.cpp), `node tests/command-contract.mjs` on a fresh pair | Live editor state, cancellation and replay in both hosts |
 | Shader or render changes | `node tools/sync-slang-wgsl.mjs --check` and the relevant numerical contracts | DX12 and WebGPU pixels and timing on a physical adapter |
 | Windows input and Browser | `node tests/viewport-gizmo-browser.mjs --headless --only=buttonRelease,objectEnable,objectBrowserMarquee` | Native input on an isolated desktop, see [host checks](../native/WEB_SYNC.md) |
-| Popups and editor packaging | `node tests/documentation-cpu.mjs`, `node tools/standalone-editor.mjs --check` | `node tests/popup-packaging.mjs --headless`, `node tests/standalone-editor.mjs --binary=Frame.exe` |
+| Popups and editor packaging | `node tests/documentation-cpu.mjs` | `node tests/popup-packaging.mjs --headless`, `node tests/standalone-editor.mjs --binary=Frame.exe` |
 
 Use `--only=<stage,...>` on suites that expose a stage list. Confirm that the report contains the requested stages. The browser suites start an isolated server and Chromium context. Set `FRAME_BROWSER` to an alternate Chromium executable when needed. Keep hardware probes separate from compiler and benchmark workloads.
 
@@ -40,7 +40,7 @@ The portable bridge exercises command handling without a window. Desktop mode st
 
 ## Release pair
 
-Build the optimized WASM and the Windows release from one source tree using `npm run build:pair`. This runs [the pair](runtime-pair.mjs), checks the command catalogue, packages the editor and checks the standalone application. See [build inputs and ownership](../UNIFIED_CORE_PLAN.md). The root `Frame.exe` and `Frame.html` are generated release files. Keep them out of Git.
+Build the optimized WASM and the Windows release from one source tree using `npm run build:pair`. This runs [the pair](runtime-pair.mjs), checks the command catalogue, generates a temporary offline editor and verifies the standalone application. See [build inputs and ownership](../UNIFIED_CORE_PLAN.md). The root `Frame.exe` and `Frame.html` are generated release files. Keep them out of Git.
 
 For focused reruns use the matching executable. With `--binary` omitted, the pair runner uses the root `Frame.exe`.
 

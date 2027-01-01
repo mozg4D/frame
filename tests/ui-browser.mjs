@@ -5,6 +5,7 @@ import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {writeOfflineEditor} from '../tools/standalone-editor.mjs';
 import {launch, ready} from '../tools/browser.mjs';
 
 const standalone = process.argv.includes('--standalone');
@@ -29,7 +30,12 @@ try {
     });
     if (!standalone) await page.reload();
   }
-  if (standalone) await page.goto(pathToFileURL('Frame.html').href);
+  if (standalone) {
+    dir = await mkdtemp(join(tmpdir(),'frame-ui-'));
+    const editor = join(dir,'index.html');
+    await writeOfflineEditor(editor);
+    await page.goto(pathToFileURL(editor).href);
+  }
   await ready(page);
   const device = await page.evaluate(async () => {
     const adapter = await navigator.gpu.requestAdapter();
@@ -321,7 +327,7 @@ try {
   });
   const bytes = Buffer.from(exported,'base64');
   assert.ok(bytes.includes('"path":"font"'));
-  dir = await mkdtemp(join(tmpdir(),'frame-ui-'));
+  dir ??= await mkdtemp(join(tmpdir(),'frame-ui-'));
   const path = join(dir,'Mixed.html');
   await writeFile(path,bytes);
   await page.close();

@@ -27,7 +27,7 @@ struct CullPush {
     uint stageIndex;        // csCullInstances: live preview mesh or invalid. csFinalizeIndirect: 0 = after InstanceCull, 1 = after LargeMeshletCull, 2 = accumulate page counters
     uint maxOccluded;
     uint maxLargeItems;
-    uint lodFlags;          // bit0=autoLod, bit1=skipHiZ, bit2=onlyMoving, bit3=onlyStationary, bit4=onlyTrans, bit5=noBackfaceCull, bit6=useCurrentFrameHiZ
+    uint lodFlags;          // bit0=autoLod, bit1=skipHiZ, bit2=onlyMoving, bit3=onlyStationary, bit4=onlyTrans, bit6=useCurrentFrameHiZ
     uint instStart;         // Pass 0 start instance index (page base)
     uint instEnd;           // Pass 0 exclusive end instance index (page limit)
     uint mlSliceStart;      // Optional LOD0 meshlet offset for giant single-instance slicing
@@ -35,13 +35,16 @@ struct CullPush {
 };
 ConstantBuffer<CullPush> gPush : register(b0);
 
+inline float meshletScale(GpuInstanceData inst) {
+    float3 x = float3(inst.r0.x, inst.r1.x, inst.r2.x);
+    float3 y = float3(inst.r0.y, inst.r1.y, inst.r2.y);
+    float3 z = float3(inst.r0.z, inst.r1.z, inst.r2.z);
+    return sqrt(max(dot(x, x), max(dot(y, y), dot(z, z))));
+}
+
 inline bool isMeshletVisible(GpuInstanceData inst,
                              GpuMeshlet ml,
-                             float3 c0, float3 c1, float3 c2,
-                             float sx, float sy, float sz,
                              float maxScale,
-                             bool uniformPos,
-                             bool closedSolid,
                              uint passIndex,
                              bool testHiZ) {
     if (ml.boundRadius < 0.0f) return true; // Incident meshlet in an active spline preview.
@@ -50,22 +53,6 @@ inline bool isMeshletVisible(GpuInstanceData inst,
     float  worldRad   = ml.boundRadius * maxScale;
 
     if (!frustumTestSphere(centerRel, worldRad)) return false;
-
-    // Exact normal-cone backface culling (conservative sphere bound in perspective, exact parallel ray in ortho)
-    if ((gPush.lodFlags & 32u) == 0u && closedSolid && uniformPos && ml.coneCutoff < 0.99f) {
-        float3 coneAxisWorld = normalize(transformVectorWorld(inst, ml.coneAxis));
-        if (isOrthoCamera()) {
-            float3 camFwd = normalize(-gFrame.viewCameraRel[2].xyz);
-            if (dot(camFwd, coneAxisWorld) >= ml.coneCutoff) {
-                return false;
-            }
-        } else {
-            float dist = length(centerRel);
-            if (dot(centerRel, coneAxisWorld) >= ml.coneCutoff * dist + worldRad * (1.0f + max(ml.coneCutoff, 0.0f))) {
-                return false;
-            }
-        }
-    }
 
     if (testHiZ) {
         if (passIndex == 0u) {
@@ -197,28 +184,21 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
     }
 
     // 4. Two-tier meshlet dispatch:
-    //    - Small/medium CAD parts (<= 8 meshlets): inline normal-cone + frustum cull & emit straight to DrawMeshlets[]!
+    //    - Small/medium CAD parts (<= 8 meshlets): inline frustum cull & emit straight to DrawMeshlets[]!
     //    - Large hero meshes (> 8 meshlets): emit 64-meshlet LargeMeshItem chunks for full-wave csCullLargeMeshlets!
     bool isSmall = (mlCount <= 8u);
 
     if (isSmall) {
         StructuredBuffer<GpuMeshlet> meshlets = ResourceDescriptorHeap[gFrame.bindless0.w];
 
-        float3 c0 = float3(inst.r0.x, inst.r1.x, inst.r2.x);
-        float3 c1 = float3(inst.r0.y, inst.r1.y, inst.r2.y);
-        float3 c2 = float3(inst.r0.z, inst.r1.z, inst.r2.z);
-        float  sx = length(c0), sy = length(c1), sz = length(c2);
-        float  maxScale = max(max(sx, sy), sz);
-        float  det = dot(c0, cross(c1, c2));
-        bool   uniformPos  = (det > 0.0f) && (abs(sx - sy) < maxScale * 1e-3f) && (abs(sy - sz) < maxScale * 1e-3f);
-        bool   closedSolid = (mesh.lod1CountAndFlags & kMeshClosedSolidFlag) != 0u;
+        float maxScale = meshletScale(inst);
 
         uint survivingIds[8];
         uint survCount = 0u;
         for (uint k = 0u; k < mlCount; ++k) {
             uint localMl = mlStart + k;
             GpuMeshlet ml = meshlets[mesh.meshletBase + localMl];
-            if (isMeshletVisible(inst, ml, c0, c1, c2, sx, sy, sz, maxScale, uniformPos, closedSolid, gPush.passIndex, false)) {
+            if (isMeshletVisible(inst, ml, maxScale, gPush.passIndex, false)) {
                 survivingIds[survCount++] = localMl;
             }
         }
@@ -300,14 +280,7 @@ void csCullLargeMeshlets(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     bool visible = false;
     uint localMl = item.mlStart + gtid;
     if (gtid < item.mlCount) {
-        float3 c0 = float3(inst.r0.x, inst.r1.x, inst.r2.x);
-        float3 c1 = float3(inst.r0.y, inst.r1.y, inst.r2.y);
-        float3 c2 = float3(inst.r0.z, inst.r1.z, inst.r2.z);
-        float  sx = length(c0), sy = length(c1), sz = length(c2);
-        float  maxScale = max(max(sx, sy), sz);
-        float  det = dot(c0, cross(c1, c2));
-        bool   uniformPos  = (det > 0.0f) && (abs(sx - sy) < maxScale * 1e-3f) && (abs(sy - sz) < maxScale * 1e-3f);
-        bool   closedSolid = (mesh.lod1CountAndFlags & kMeshClosedSolidFlag) != 0u;
+        float maxScale = meshletScale(inst);
 
         GpuMeshlet ml = meshlets[mesh.meshletBase + localMl];
         bool skipHiZ = (gPush.lodFlags & 2u) != 0u;
@@ -315,7 +288,7 @@ void csCullLargeMeshlets(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
         // Never drop large-mesh meshlets in Pass 1 via prev-Hi-Z without a Pass 2 retest list (prevents 1-frame popping on hero meshes!).
         bool testMlHiZ = ((gPush.passIndex != 0u) || useCurrHiZ) && !skipHiZ;
         uint hiZPass   = useCurrHiZ ? 1u : gPush.passIndex;
-        visible = isMeshletVisible(inst, ml, c0, c1, c2, sx, sy, sz, maxScale, uniformPos, closedSolid, hiZPass, testMlHiZ);
+        visible = isMeshletVisible(inst, ml, maxScale, hiZPass, testMlHiZ);
     }
 
     uint drawCntOff = (gPush.passIndex == 0u) ? 0u : 16u;
