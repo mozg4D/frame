@@ -1197,30 +1197,6 @@ bool saveHashFile(const std::filesystem::path& path,
 // High-level SceneStore <-> HASH Bridges
 // ============================================================================
 
-u32 frameHslToRgba8(f64 hDeg, f64 sPct, f64 lPct, f64 opacityPct) {
-    const f64 h = std::fmod(std::fmod(hDeg, 360.0) + 360.0, 360.0) / 360.0;
-    const f64 s = std::clamp(sPct * 0.01, 0.0, 1.0);
-    const f64 l = std::clamp(lPct * 0.01, 0.0, 1.0);
-    auto hue2rgb = [](f64 p, f64 q, f64 t) -> f64 {
-        if (t < 0.0) t += 1.0;
-        if (t > 1.0) t -= 1.0;
-        if (t < 1.0 / 6.0) return p + (q - p) * 6.0 * t;
-        if (t < 0.5) return q;
-        if (t < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
-        return p;
-    };
-    f64 r = l, g = l, b = l;
-    if (s > 1e-6) {
-        const f64 q = l < 0.5 ? l * (1.0 + s) : l + s - l * s;
-        const f64 p = 2.0 * l - q;
-        r = hue2rgb(p, q, h + 1.0 / 3.0);
-        g = hue2rgb(p, q, h);
-        b = hue2rgb(p, q, h - 1.0 / 3.0);
-    }
-    const f64 a = 1.0 - std::clamp(opacityPct * 0.01, 0.0, 1.0);
-    return packRgba8Float(static_cast<f32>(r), static_cast<f32>(g), static_cast<f32>(b), static_cast<f32>(a));
-}
-
 namespace {
 
 void importAuthorDataEnvelope(const FrameValue& value, Guid128 owner, SceneStore& scene) {
@@ -4262,30 +4238,6 @@ bool exportSceneToHash(const SceneStore& scene,
     }
 
     // 2. Export SceneStore materials + synthesize materials for any unindexed entities
-    auto rgba8ToHsl = [](u32 rgba, f64& outH, f64& outS, f64& outL, f64& outOpacPct) {
-        const f64 r = static_cast<f64>(rgba & 0xFFu) / 255.0;
-        const f64 g = static_cast<f64>((rgba >> 8) & 0xFFu) / 255.0;
-        const f64 b = static_cast<f64>((rgba >> 16) & 0xFFu) / 255.0;
-        const f64 a = static_cast<f64>((rgba >> 24) & 0xFFu) / 255.0;
-        const f64 mx = std::max({r, g, b});
-        const f64 mn = std::min({r, g, b});
-        const f64 d  = mx - mn;
-        outL = (mx + mn) * 0.5;
-        if (d < 1e-9) {
-            outH = 0.0;
-            outS = 0.0;
-        } else {
-            outS = (outL > 0.5) ? d / (2.0 - mx - mn) : d / (mx + mn);
-            if (mx == r)      outH = (g - b) / d + (g < b ? 6.0 : 0.0);
-            else if (mx == g) outH = (b - r) / d + 2.0;
-            else              outH = (r - g) / d + 4.0;
-            outH *= 60.0;
-        }
-        outS *= 100.0;
-        outL *= 100.0;
-        outOpacPct = std::clamp((1.0 - a) * 100.0, 0.0, 100.0);
-    };
-
     std::vector<Guid128> matOrder;
     const auto& sceneMats = scene.materials();
     matOrder.reserve(sceneMats.size() + 8);
@@ -4350,7 +4302,13 @@ bool exportSceneToHash(const SceneStore& scene,
             MaterialRecord mr{};
             mr.uid  = mUid;
             mr.name = "Material " + std::to_string(matOrder.size());
-            rgba8ToHsl(colors[i], mr.h, mr.s, mr.l, mr.opac);
+            const auto rgba = colors[i];
+            const auto hsl = color::frameSrgbToHsl((rgba & 255u) / 255., ((rgba >> 8) & 255u) / 255.,
+                                                     ((rgba >> 16) & 255u) / 255.);
+            mr.h = hsl.x;
+            mr.s = hsl.y;
+            mr.l = hsl.z;
+            mr.opac = (1. - (rgba >> 24) / 255.) * 100.;
             if (matTypes[i] == 1u && mr.opac < 5.0) mr.opac = 92.0; // Smart Glass
             mr.rough     = static_cast<f64>(roughs[i]) / 2.55;
             mr.metal     = static_cast<f64>(metals[i]) / 2.55;

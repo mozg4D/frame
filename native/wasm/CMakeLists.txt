@@ -315,6 +315,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_uv_unwrap_cells
     _frame_wasm_uv_transform
     _frame_wasm_uv_cell_stats
+    _frame_wasm_color
     _frame_wasm_material_profiles
     _frame_wasm_glb_writer
     _frame_wasm_glb_stream

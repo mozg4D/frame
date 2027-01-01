@@ -281,9 +281,6 @@ bool exportSceneToHash(const SceneStore& scene,
                        bool compress = true,
                        const ViewportCamera* perspectiveCamera = nullptr);
 
-// Helper: convert Frame material HSL (h:0..360, s:0..100, l:0..100) to RGBA8 color
-u32 frameHslToRgba8(f64 hDeg, f64 sPct, f64 lPct, f64 opacityPct = 0.0);
-
 // API data and embedded binary resources use standard padded Base64.
 std::string encodeBase64(std::span<const u8> bytes);
 

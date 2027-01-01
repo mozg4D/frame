@@ -48,8 +48,6 @@ inline uint packRgba8Unorm(float4 c) {
 }
 
 inline uint resolvePartLineColor(GpuInstanceData inst, bool solidOverlay) {
-    // Exact index.html `unshadedLineColor` (delegated to shared/frame_viewport_math.slang),
-    // used in both Perspective and Orthographic views; selected objects highlight brighter.
     float3 baseSrgb = float3(0.5f, 0.5f, 0.5f);
     if ((inst.flagsAndMaterial & kEntityUseMaterialId) != 0u && gFrame.bindless3.x != kInvalidVisId) {
         uint mid = (inst.flagsAndMaterial >> 8u) & 0xFFFFFFu;

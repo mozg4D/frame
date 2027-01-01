@@ -1,4 +1,5 @@
 #pragma once
+#include "shared/frame_color.h"
 
 // Shared Frame Viewport / Triplanar / Wireframe / Line Tint / Grid / Dither math (Phase 4).
 // Compiles identically via Slang -> DXIL (SM 6.6 native DX12) and Slang -> WGSL (WebGPU).
@@ -6,9 +7,7 @@
 
 static const uint   kFrameViewportBgU8     = 16u;
 static const float  kFrameViewportBgSrgb   = 16.0f / 255.0f;
-static const float3 kFrameSurfaceCageColor = float3(0.18095f, 0.3542f, 0.4158f);
 static const float  kFrameOrthoMinorShade  = 0.19f * (20.0f / 29.0f);
-static const float  kFrameOrthoMajorShade  = 0.28f * (20.0f / 29.0f);
 
 // --- Cubic Triplanar Projection & Tangent-Space Normal Perturbation ---
 inline float3 frameCubeWeights(float3 n) {
@@ -85,48 +84,10 @@ inline float3 frameApplyPlainWireStroke(float3 col, float3 unlitAlbedo, float3 d
     return frameModulateWireStroke(col, distPx, frequency, lightWire, luma);
 }
 
-// --- Unshaded Line Part Tint (matches index.html unshadedLineColor) ---
-inline float3 frameHslHueToRgb(float hueDeg) {
-    float h = frac(hueDeg * (1.0f / 360.0f)) * 6.0f;
-    float m2 = h - 2.0f * floor(h * 0.5f);
-    float x = 1.0f - abs(m2 - 1.0f);
-    if (h < 1.0f) return float3(1.0f, x, 0.0f);
-    if (h < 2.0f) return float3(x, 1.0f, 0.0f);
-    if (h < 3.0f) return float3(0.0f, 1.0f, x);
-    if (h < 4.0f) return float3(0.0f, x, 1.0f);
-    if (h < 5.0f) return float3(x, 0.0f, 1.0f);
-    return float3(1.0f, 0.0f, x);
-}
-
+// DX12 has an instance ID and a decoded base color. The PWA supplies
+// authored HSL and a stable occurrence key to the same tint function.
 inline float3 frameUnshadedLineTint(float3 baseSrgb, uint entitySeed) {
-    float cMax = max(baseSrgb.r, max(baseSrgb.g, baseSrgb.b));
-    float cMin = min(baseSrgb.r, min(baseSrgb.g, baseSrgb.b));
-    float delta = cMax - cMin;
-    float hue = 0.0f;
-    if (delta > 0.04f) {
-        if (cMax == baseSrgb.r) {
-            float raw = (baseSrgb.g - baseSrgb.b) / delta + 6.0f;
-            hue = 60.0f * (raw - 6.0f * floor(raw * (1.0f / 6.0f)));
-        } else if (cMax == baseSrgb.g) {
-            hue = 60.0f * ((baseSrgb.b - baseSrgb.r) / delta + 2.0f);
-        } else {
-            hue = 60.0f * ((baseSrgb.r - baseSrgb.g) / delta + 4.0f);
-        }
-    } else {
-        uint seed = (entitySeed + 1u) * 2654435761u;
-        seed = (seed ^ (seed >> 16u)) * 0x85ebca6bu;
-        hue = float((seed ^ (seed >> 13u)) % 360u);
-    }
-    float3 rgb = frameHslHueToRgb(hue);
-    const float kTargetLuma = kFrameOrthoMajorShade + 0.09f;
-    const float kSpread = 0.14f;
-    float base = kTargetLuma - kSpread * dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
-    return saturate(float3(base, base, base) + rgb * kSpread);
-}
-
-inline float3 frameSelectedLineTint(float3 c) {
-    float l = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
-    return saturate(float3(l + 0.28f, l + 0.28f, l + 0.28f) + (c - float3(l, l, l)) * 2.4f);
+    return framePartTint(frameSrgbToHsl(baseSrgb.r, baseSrgb.g, baseSrgb.b), (entitySeed + 1u) * 2654435761u);
 }
 
 // --- Analytic Orthographic CAD World Grid + Positive 1m RGB Axes (matches index.html orthoGridData) ---

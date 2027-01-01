@@ -250,12 +250,12 @@ def public_rows(scan, sources, registry):
     for name in ('material.create', 'material.assign', 'material.remove'):
         add(name, 'portable material shelf and inheritance',
             locate(sources, 'editor/material_edit.cpp', 'ShelfCommand shelfShortcut(', 'ShelfInsert shelfInsert(',
-                   'ShelfFocus selectShelf(', 'void planMaterialAliases(', 'bool shouldAutoSplitMaterial(',
+                   'ShelfFocus selectShelf(', 'bool shouldAutoSplitMaterial(',
                    'void planMaterialCleanup(', 'void resolveEffectiveMaterialChains(') +
             locate(sources, 'scene/scene_store.cpp', 'editor::material::shouldAutoSplitMaterial(') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_material_shelf_plan_v1(', 'frame_wasm_material_select_v1(',
                    'frame_wasm_material_shortcut_v1(', 'frame_wasm_material_insert_v1(') +
-            locate(sources, WEB, 'FrameWasmCore.materialAliases(', 'FrameWasmCore.materialShouldAutoSplit(',
+            locate(sources, WEB, 'FrameWasmCore.packedMaterialName(', 'FrameWasmCore.materialShouldAutoSplit(',
                    'FrameWasmCore.materialCleanupPlan(', 'FrameWasmCore.resolveEffectiveMaterials(', 'ex.frame_wasm_material_shelf_plan_v1(',
                    'ex.frame_wasm_material_select_v1(', 'ex.frame_wasm_material_shortcut_v1(', 'ex.frame_wasm_material_insert_v1('),
             'Share material alias deduplication, auto-split policy, unused cleanup and own->replica->inherited precedence with cycle safety.',

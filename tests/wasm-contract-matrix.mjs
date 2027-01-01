@@ -1125,6 +1125,33 @@ export async function wasmContractMatrix() {
     assert.deepEqual([...meshes[0].indices], [0,1,2]);
   });
 
+  await check('Shared color conversion and part tints retain low chroma and Unicode occurrence keys', async () => {
+    const core = await loadActualBrowserFrameWasmCore();
+    for(const [r,g,b] of [[0,0,0],[1,1,1],[.25,.250000000001,.25],[.9,.8,.7],[.42,.91,.01],[.12,.12,.79]]){
+      const hsl=core.materialHsl(r,g,b),rgb=core.materialRgb(...hsl);
+      assert.ok(rgb.every((x,i)=>Math.abs(x-[r,g,b][i])<2e-15));
+    }
+    assert.deepEqual(core.materialRgb(-120,100,50),[0,0,1]);
+    assert.deepEqual(core.materialHsl(1,1-Number.EPSILON/2,1),[300,100,100]);
+    const red=core.lineTints('A',[0,100,50]);
+    const luma=([r,g,b])=>r*.2126+g*.7152+b*.0722;
+    assert.ok(Math.abs(luma(red.normal)-(.28*20/29+.09))<1e-14);
+    assert.ok(Math.abs(luma(red.selected)-luma(red.normal)-.28)<1e-14);
+    const packed=c=>c.slice(0,3).reduce((n,v,i)=>n|(Math.round(v*255)<<(8*i)),0);
+    assert.equal(red.rgb,packed(red.normal));assert.equal(red.highlight,packed(red.selected));
+    assert.deepEqual(core.lineTints('B',[0,100,50]),red);
+    const key='panel/日/𠀋', muted=core.lineTints(key,[220,0,80]);
+    assert.notDeepEqual(muted.normal,core.lineTints('panel/日/𠀌',[220,0,80]).normal);
+    core.lineTints('longer'.repeat(8000),[320,0,20]);
+    assert.deepEqual(muted,core.lineTints(key,[30,0,10]));
+    assert.deepEqual(core.lineTints(null).normal,[.18095,.3542,.4158,1]);
+    const {materials}=await decodeWorkerFile(core,'obj',Buffer.from(
+      'mtllib tint.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl Pearl\nf 1 2 3\n'),
+      ()=>Buffer.from('newmtl Pearl\nKd 0.25 0.250000000001 0.25\n'));
+    assert.equal(materials[0].h,120);
+    assert.ok(materials[0].s>0&&materials[0].s<1e-8);
+  });
+
   await check('Wavefront material discovery stays inside the OBJ project and preserves source spans', async () => {
     const core = await loadActualBrowserFrameWasmCore(), calls=[];
     const obj=Buffer.from([
@@ -3074,7 +3101,15 @@ export async function wasmContractMatrix() {
 
     // 2. Shelf aliases, auto-split, cleanup plan & effective material chains
     const mats = [{ ...matDefs, l: 20 }, { ...matDefs, l: 20 }, { ...matDefs, l: 90 }];
-    const aliases = core.materialAliases(mats, [0, 1, 2], matKeys, matDefs, () => '');
+    for (const name of ['ARM.png','tile.ORM-2.jpg','rock_Arm_ao','a ORM b','石_oRm.jpeg']) assert(core.packedMaterialName(name));
+    for (const name of ['', 'warm.png','normal.dds','armature.png','xORM.png']) assert(!core.packedMaterialName(name));
+    const {remap:aliases} = core.materialCleanupPlan(mats, 0xffffffff, null, matKeys, matDefs, () => '', [0, 1, 2]);
+    const late = core.materialCleanupPlan([...mats,mats[1]],3,new Set([1,2]),matKeys,matDefs,()=>0);
+    assert.deepEqual([...late.remap],[[0,3],[1,3]]);
+    assert.deepEqual([...late.toDelete],[0,1]);
+    const live = core.materialCleanupPlan(mats,0xffffffff,new Set([1,2]),matKeys,matDefs,()=>0);
+    assert.deepEqual([...live.remap],[[0,1]]);
+    assert.deepEqual([...live.toDelete],[0]);
     assert.equal(aliases.get(1), 0);
     assert.equal(core.materialShouldAutoSplit({ isDefault: true, hasTargetOwner: true, hasTargetTag: true, userCount: 1, targetCount: 1 }), true);
     assert.equal(core.materialShouldAutoSplit({ isDefault: false, hasTargetOwner: true, hasTargetTag: true, userCount: 2, targetCount: 1 }), true);
@@ -3165,6 +3200,9 @@ export async function wasmContractMatrix() {
     const materialPacket = ex.frame_wasm_alloc(64);
     try {
       const packet = new Uint32Array(api.memory.buffer, materialPacket, 16);
+      assert.equal(ex.frame_wasm_color(2, 0, 0, 0, materialPacket, 0x80000000), 0);
+      assert.equal(ex.frame_wasm_color(3, 0, 0, 0, materialPacket + 1, 0), 0);
+      assert.equal(ex.frame_wasm_color(4, 0, 0, 0, materialPacket, 0), 0);
       packet.set([0x80000000, 0, 1, 0, 0, 0]);
       assert.equal(ex.frame_wasm_appearance_report_v1(materialPacket, 24), 0);
       packet.set([0, 0, 0, 0xffffffff, 1, 0]);
@@ -3173,6 +3211,10 @@ export async function wasmContractMatrix() {
       assert.equal(ex.frame_wasm_uv_plan_v1(3, materialPacket, 24), 0);
       packet.set([0xffffffff, 0]);
       assert.equal(ex.frame_wasm_material_shelf_plan_v1(2, materialPacket, 8), 0);
+      packet.set([0,0,0,0]);
+      assert.equal(ex.frame_wasm_material_shelf_plan_v1(0, materialPacket, 12), 0);
+      assert.equal(ex.frame_wasm_material_shelf_plan_v1(2, materialPacket + 1, 8), 0);
+      packet.set([0xffffffff, 0]);
       assert.equal(ex.frame_wasm_material_tags_plan_v1(4, materialPacket, 8), 0);
       assert.equal(ex.frame_wasm_normal_map_settings_v1(0, 0, materialPacket, 0xffffffff, 0xffffffff, materialPacket), -1);
     } finally { ex.frame_wasm_free(materialPacket); }

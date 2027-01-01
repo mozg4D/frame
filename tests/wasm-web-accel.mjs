@@ -1234,7 +1234,7 @@ async function main() {
         }
         const materialParams=Array.from({length:20},(_,i)=>'p'+i);
         const finishes=[{p0:0},{p0:-0},{p19:1e-9},{p0:0,map:'A'},{p0:0},{p0:0,map:'A'},{p0:0,map:'B'}];
-        assert.deepEqual([...core.materialAliases(finishes,[4,5,1,3,2,6,0],materialParams,{},m=>m.map)],
+        assert.deepEqual([...core.materialCleanupPlan(finishes,0xffffffff,null,materialParams,{},m=>m.map,[4,5,1,3,2,6,0]).remap],
             [[3,5],[0,4]],'stable material order, map identities, signed zero and the last Float64 field');
         const materialLayout={ranges:[[5,32],[37,6],[0,5]]},bits=new Uint32Array(2);
         core.patchMask(materialLayout,bits,[1,2]);

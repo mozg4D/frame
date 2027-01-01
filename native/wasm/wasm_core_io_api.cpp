@@ -3588,21 +3588,25 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_material_shelf_plan_v1(uint32_t op, const 
     size_t off = 0u;
     std::vector<uint8_t> out;
 
-    if (op == 0u) {
-        // planMaterialAliases: u32 count, u32 pad, ShelfAliasRow rows[count]
-        uint32_t count = 0u, pad = 0u;
-        if (!readU32Packet(data, bytes, off, count) || !readU32Packet(data, bytes, off, pad) ||
-            (bytes - off) / sizeof(ShelfAliasRow) < count ||
-            uint64_t(count) * (sizeof(ShelfAliasRow) + 4u) > ExpansionBudget::remainingBytes()) {
-            setLastError("Malformed material alias table");
+    if (op == 0u || op == 2u) {
+        uint32_t count = 0u, defaultIdx = 0u;
+        const bool aliasesOnly = op == 0u;
+        // During planning only remap, flags, the ordered indices and hash slots
+        // need storage. The input stays borrowed until the result is written.
+        if (!readU32Packet(data, bytes, off, count) || !readU32Packet(data, bytes, off, defaultIdx) ||
+            bytes - off != uint64_t(count) * sizeof(ShelfAliasRow) ||
+            reinterpret_cast<uintptr_t>(data + off) % alignof(ShelfAliasRow) ||
+            uint64_t(count) * (aliasesOnly ? 12u : 17u) + 4u > ExpansionBudget::remainingBytes()) {
+            setLastError("Malformed material shelf table");
             return 0u;
         }
-        std::vector<ShelfAliasRow> rows(count);
-        if (count > 0u) std::memcpy(rows.data(), data + off, static_cast<size_t>(count) * sizeof(ShelfAliasRow));
-        planMaterialAliases(rows);
-        out.reserve(4u + static_cast<size_t>(count) * 4u);
+        const auto* rows = reinterpret_cast<const ShelfAliasRow*>(data + off);
+        CleanupPlan plan;
+        planMaterialCleanup({rows, count}, defaultIdx, plan, aliasesOnly);
+        out.reserve(4u + static_cast<size_t>(count) * (aliasesOnly ? 4u : 5u));
         appendU32Le(out, count);
-        for (const auto& r : rows) appendU32Le(out, r.alias);
+        for (u32 r : plan.remap) appendU32Le(out, r);
+        out.insert(out.end(), plan.toDelete.begin(), plan.toDelete.end());
         return storeBytesResult(std::move(out));
     }
     if (op == 1u) {
@@ -3619,31 +3623,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_material_shelf_plan_v1(uint32_t op, const 
         in.userCount      = w[1];
         in.targetCount    = w[2];
         appendU32Le(out, shouldAutoSplitMaterial(in) ? 1u : 0u);
-        return storeBytesResult(std::move(out));
-    }
-    if (op == 2u) {
-        // planMaterialCleanup: u32 count, u32 defaultIdx, u8 isUsed[count] padded to 8B, ShelfAliasRow rows[count]
-        uint32_t count = 0u, defaultIdx = 0u;
-        if (!readU32Packet(data, bytes, off, count) || !readU32Packet(data, bytes, off, defaultIdx)) {
-            setLastError("Malformed cleanup header");
-            return 0u;
-        }
-        const uint64_t usedBytes = (uint64_t(count) + 7u) & ~uint64_t(7u);
-        if (usedBytes > bytes - off || (bytes - off - usedBytes) / sizeof(ShelfAliasRow) < count ||
-            uint64_t(count) * (sizeof(ShelfAliasRow) + 10u) > ExpansionBudget::remainingBytes()) {
-            setLastError("Truncated cleanup payload");
-            return 0u;
-        }
-        const std::span<const u8> isUsed(data + off, count);
-        off += usedBytes;
-        std::vector<ShelfAliasRow> rows(count);
-        if (count > 0u) std::memcpy(rows.data(), data + off, static_cast<size_t>(count) * sizeof(ShelfAliasRow));
-        CleanupPlan plan;
-        planMaterialCleanup(rows, defaultIdx, isUsed, plan);
-        out.reserve(4u + static_cast<size_t>(count) * 5u);
-        appendU32Le(out, count);
-        for (u32 r : plan.remap) appendU32Le(out, r);
-        out.insert(out.end(), plan.toDelete.begin(), plan.toDelete.end());
         return storeBytesResult(std::move(out));
     }
     if (op == 3u) {
@@ -3672,6 +3651,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_material_shelf_plan_v1(uint32_t op, const 
             appendU32Le(out, static_cast<uint32_t>(r.kind));
             appendU32Le(out, r.sourceRow);
         }
+        return storeBytesResult(std::move(out));
+    }
+    if (op == 4u) {
+        const auto file = std::string_view(reinterpret_cast<const char*>(data), bytes);
+        appendU32Le(out, isPackedMaterialMap(file) ? 1u : 0u);
         return storeBytesResult(std::move(out));
     }
     setLastError("Unknown material shelf op");

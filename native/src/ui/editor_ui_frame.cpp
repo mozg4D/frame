@@ -878,10 +878,19 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         }
     }
 
+    const auto materialOwner = [&](u32 slot) -> UiContext::ActionOwner {
+        if (activeMaterial_ >= scene.materials().size()) return {};
+        const auto& material = scene.materials()[activeMaterial_];
+        const auto index = material.textureIndex(slot);
+        const Guid128 texture = index < scene.textureAssets().size() ? scene.textureAssets()[index].uid : Guid128{};
+        const auto selection = selectionArea_ == SelectionArea::Materials && !scene.isDefaultMaterial(activeMaterial_)
+                             ? 0u : scene.selectionRevision();
+        return {material.uid, texture, selection, material.mapChannel(slot)};
+    };
     // Keyboard focus belongs to the original menu and selected row.
     // Text-field Enter must never trigger a second menu activation.
-    if (menuOpen_ && ((menuMaterial_.isValid() && (activeMaterial_ >= scene.materials().size() ||
-            scene.materials()[activeMaterial_].uid != menuMaterial_)) ||
+    if (menuOpen_ && ((menuMaterial_.object.isValid() &&
+         menuMaterial_ != materialOwner(menuOwner_ == "tex-slot" ? menuContextSlot_ : kInvalidU32)) ||
         ((menuOwner_ == "browser" || menuOwner_ == "tag" || menuOwner_ == "morph-row" || menuOwner_ == "motion") &&
          !scene.isAlive(menuContextEntity_)))) closeContextMenu();
     if (input.leftJustPressed || input.rightJustPressed || wasEditingText) menuHeldKey_ = 0;
@@ -1582,7 +1591,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     u32 activeTextEditNode  = 0;
     EntityId refDropOwner   = EntityId::invalid();
     std::array<u32, 3> hslBarNodes{0, 0, 0};
-    std::array<u32, 8> matTexSlotNodes{0, 0, 0, 0, 0, 0, 0, 0};
+    std::array<u32, kMapSlotCount> matTexSlotNodes{};
     struct VisibleMatTag {
         EntityId owner;
         u32 chipIdx, matId, node, box;
@@ -2052,61 +2061,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             if (activeTab_ == PanelTab::MatEditor) {
                 emitTabActionBtn(IconId::TabAddMaterial, kActMatAdd);
             } else if (activeTab_ == PanelTab::Materials) {
-                bool showDelUnused = false;
-                const auto& mats = scene.materials();
-                const bool hasDef = scene.isDefaultMaterial(0u);
-                const u32 origCount = static_cast<u32>(mats.size());
-                if (origCount > (hasDef ? 1u : 0u)) {
-                    auto matsEqual = [](const MaterialRecord& a, const MaterialRecord& b) -> bool {
-                        const auto pa = a.toParamsArray();
-                        const auto pb = b.toParamsArray();
-                        for (size_t k = 0; k < pa.size(); ++k) {
-                            if (std::abs(pa[k] - pb[k]) > 1e-4) return false;
-                        }
-                        return a.mapAssets == b.mapAssets;
-                    };
-                    const u32 firstMut = hasDef ? 1u : 0u;
-                    std::vector<u32> dedup(origCount);
-                    for (u32 i = 0; i < origCount; ++i) dedup[i] = i;
-                    for (u32 i = firstMut; i < origCount && !showDelUnused; ++i) {
-                        for (u32 j = firstMut; j < i; ++j) {
-                            if (dedup[j] == j && matsEqual(mats[i], mats[j])) {
-                                dedup[i] = j;
-                                showDelUnused = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!showDelUnused) {
-                        std::vector<bool> used(origCount, false);
-                        if (hasDef) used[0] = true;
-                        for (u32 mid : scene.materialIds()) {
-                            if (mid < origCount) used[dedup[mid]] = true;
-                        }
-                        for (u32 si = 0; si < scene.count(); ++si) {
-                            const auto* fts = scene.materialTags(scene.entityIds()[si]);
-                            if (!fts) continue;
-                            for (const auto& tgTag : *fts) {
-                                if (tgTag.materialId < origCount) used[dedup[tgTag.materialId]] = true;
-                            }
-                        }
-                        for (const auto& cm : meshes) {
-                            for (u32 gMid : cm.materialPalette) {
-                                if (gMid < origCount) used[dedup[gMid]] = true;
-                            }
-                        }
-                        for (u32 i = firstMut; i < origCount; ++i) {
-                            if (!used[i]) { showDelUnused = true; break; }
-                        }
-                    }
-                }
-                if (!showDelUnused) {
-                    for (u32 si = 0; si < scene.count(); ++si) {
-                        const auto* fts = scene.materialTags(scene.entityIds()[si]);
-                        if (fts && !fts->empty()) { showDelUnused = true; break; }
-                    }
-                }
-                if (showDelUnused) {
+                if (scene.hasMaterialCleanup(meshes)) {
                     emitTabActionBtn(IconId::TabDeleteUnused, kActMatCleanup);
                 }
             }
@@ -3255,38 +3210,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     uiTree.endBox(); // topP
 
                     // Remaining Material Editor rows (exact HTML order & UV-gated AO!)
-                    bool matHasUv = false;
-                    {
-                        const auto& mIdxs = scene.meshIndices();
-                        const auto& matIds = scene.materialIds();
-                        const auto& eids = scene.entityIds();
-                        const u32 matSz = static_cast<u32>(scene.materials().size());
-                        for (u32 si = 0; si < scene.count() && !matHasUv; ++si) {
-                            const u32 mi = mIdxs[si];
-                            if (mi >= meshes.size() || !meshes[mi].hasAuthoredUv || meshes[mi].uvs.empty()) continue;
-                            EntityId cur = eids[si];
-                            u32 guard = 0;
-                            while (cur.isValid() && scene.isAlive(cur) && guard++ < scene.count()) {
-                                const u32 csl = scene.toDense(cur);
-                                const auto* fts = scene.materialTags(cur);
-                                const bool hasFaceTags = (fts && !fts->empty());
-                                const bool hasBaseMat  = (matIds[csl] != kInvalidU32 && matIds[csl] < matSz);
-                                const u32 cmi = mIdxs[csl];
-                                const bool hasPal = (cmi < meshes.size() && !meshes[cmi].materialPalette.empty());
-                                if (hasBaseMat || hasFaceTags || hasPal) {
-                                    if (hasBaseMat && matIds[csl] == activeMaterial_) matHasUv = true;
-                                    if (hasFaceTags) {
-                                        for (const auto& tg : *fts) if (tg.materialId == activeMaterial_) matHasUv = true;
-                                    }
-                                    if (hasPal) {
-                                        for (u32 pm : meshes[cmi].materialPalette) if (pm == activeMaterial_) matHasUv = true;
-                                    }
-                                    break;
-                                }
-                                cur = scene.parentOf(cur);
-                            }
-                        }
-                    }
+                    const bool matHasUv = scene.materialHasUv(activeMaterial_, meshes);
 
                     BoxStyle restP{};
                     restP.dir    = FlexDir::Column;
@@ -4191,7 +4115,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             panelScrollDip_        = std::clamp(panelScrollDip_, 0.0f, maxScDip);
         }
     }
-    for (u32 s = 0; s < 8; ++s) {
+    for (u32 s = 0; s < kMapSlotCount; ++s) {
         lastMatTexSlotRects_[s] = matTexSlotNodes[s] ? uiTree.nodeRectPx(matTexSlotNodes[s]) : Vec4f{};
     }
 
@@ -4289,10 +4213,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             uiRenderer.pushIcon(IconId::TexClearSmall,
                                 {cx - 7.0f * sc, cy - 6.0f * sc, cx + 7.0f * sc, cy + 6.0f * sc},
                                 lastPanelsRect_);
-            if (s == kMapOpacity || s == kMapRough || s == kMapMetal || s == kMapAo) {
-                const u32 ch = (s == kMapOpacity) ? mat.opacityChannel
-                             : (s == kMapRough)   ? mat.roughChannel
-                             : (s == kMapMetal)   ? mat.metalChannel : mat.aoChannel;
+            if (const auto ch = mat.mapChannel(s); ch != kInvalidU32) {
                 static constexpr const char* kChLetters[5] = {"R", "G", "B", "A", "L"};
                 const char* chTxt = kChLetters[std::min(ch, 4u)];
                 uiRenderer.pushRect({tr.x, tr.w - 10.0f * sc, tr.x + 7.0f * sc, tr.w},
@@ -5349,12 +5270,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             if (action.index < sceneTexAssetIndices.size())
                 return {{}, scene.textureAssets()[sceneTexAssetIndices[action.index]].uid};
             return {{}, {}, action.index - sceneTexAssetIndices.size() + 1};
-        case kActMenu: return {{}, menuMaterial_, menuRevision_};
+        case kActMenu: return {{}, menuMaterial_.object, menuRevision_};
+        case kActMatNormalY: return materialOwner(kMapNormal);
+        case kActMatPreviewDrag: return materialOwner(kInvalidU32);
         default:
-            if (action.id == kActMatPreviewDrag ||
-                (action.id >= kActMatSlotBase && action.id < kActMatSlotBase + lastMatTexSlotRects_.size()) ||
-                (action.id >= kActMatPalBase && action.id < kActMatPalBase + std::size(kMaterialPaletteHsl)))
-                return {{}, material(activeMaterial_)};
+            if (action.id >= kActMatSlotBase && action.id < kActMatSlotBase + kMapSlotCount)
+                return materialOwner(action.id - kActMatSlotBase);
+            if (action.id >= kActMatPalBase && action.id < kActMatPalBase + std::size(kMaterialPaletteHsl))
+                return materialOwner(kInvalidU32);
         }
         return {};
     });
@@ -5541,7 +5464,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             assetDragStartX_ = input.mouseX;
             assetDragStartY_ = input.mouseY;
             assetDragMatIdx_ = activeMaterial_;
-            assetDragUid_ = scene.materials()[activeMaterial_].uid;
+            assetDragOwner_ = materialOwner(kInvalidU32);
         } else if (actPressed == kActMatCard || actPressed == kActMatCardRename) {
             const u32 mi = press.index;
             if (mi < scene.materials().size()) {
@@ -5550,14 +5473,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 assetDragStartX_ = input.mouseX;
                 assetDragStartY_ = input.mouseY;
                 assetDragMatIdx_ = mi;
-                assetDragUid_ = scene.materials()[mi].uid;
+                assetDragOwner_ = {scene.materials()[mi].uid};
             }
-        } else if (actPressed >= kActMatSlotBase && actPressed < kActMatSlotBase + 8u) {
+        } else if (actPressed >= kActMatSlotBase && actPressed < kActMatSlotBase + kMapSlotCount) {
             const u32 slotIdx = actPressed - kActMatSlotBase;
             if (activeMaterial_ < scene.materials().size()) {
                 const auto& m = scene.materials()[activeMaterial_];
-                u32 ai = m.mapAssets[slotIdx];
-                if (ai == kInvalidU32 && (slotIdx == kMapRough || slotIdx == kMapMetal)) ai = m.mapAssets[kMapMetalRough];
+                const u32 ai = m.textureIndex(slotIdx);
                 if (ai != kInvalidU32 && ai < scene.textureAssets().size()) {
                     assetDragKind_        = DragAssetKind::Texture;
                     assetDragging_        = false;
@@ -5565,7 +5487,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     assetDragStartX_      = input.mouseX;
                     assetDragStartY_      = input.mouseY;
                     assetDragTexAssetIdx_ = ai;
-                    assetDragUid_ = scene.textureAssets()[ai].uid;
+                    assetDragOwner_ = materialOwner(slotIdx);
                     assetDragTexPath_     = scene.textureAssets()[ai].path;
                     assetDragTexSrv_      = matSys.textureSrvForAsset(scene, ai);
                 }
@@ -5579,13 +5501,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             assetDragStartX_      = input.mouseX;
             assetDragStartY_      = input.mouseY;
             assetDragTexPath_.clear();
-            assetDragUid_ = {};
+            assetDragOwner_ = {};
             assetDragTexAssetIdx_ = kInvalidU32;
             assetDragTexSrv_      = kInvalidU32;
             if (ci < sceneTexAssetIndices.size()) {
                 const u32 ai = sceneTexAssetIndices[ci];
                 assetDragTexAssetIdx_ = ai;
-                assetDragUid_ = scene.textureAssets()[ai].uid;
+                assetDragOwner_.asset = scene.textureAssets()[ai].uid;
                 assetDragTexSrv_ = matSys.textureSrvForAsset(scene, ai);
                 if (ai < scene.textureAssets().size()) assetDragTexPath_ = scene.textureAssets()[ai].path;
             } else {
@@ -5850,9 +5772,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     // Drop a material or texture only after the gesture completes.
     if (assetDragKind_ != DragAssetKind::None) {
         const bool stale = assetDragKind_ == DragAssetKind::Material
-            ? assetDragMatIdx_ >= scene.materials().size() || scene.materials()[assetDragMatIdx_].uid != assetDragUid_
-            : assetDragTexAssetIdx_ != kInvalidU32 && (assetDragTexAssetIdx_ >= scene.textureAssets().size() ||
-                scene.textureAssets()[assetDragTexAssetIdx_].uid != assetDragUid_);
+            ? assetDragMatIdx_ >= scene.materials().size() || scene.materials()[assetDragMatIdx_].uid != assetDragOwner_.object
+            : (assetDragSrcSlot_ != kInvalidU32 && assetDragOwner_ != materialOwner(assetDragSrcSlot_)) ||
+              (assetDragTexAssetIdx_ != kInvalidU32 && (assetDragTexAssetIdx_ >= scene.textureAssets().size() ||
+               scene.textureAssets()[assetDragTexAssetIdx_].uid != assetDragOwner_.asset));
         if (stale || input.keyPressed == VK_ESCAPE || input.touchPanning || (!input.leftDown && !input.leftJustReleased)) {
             if (assetDragging_) suppressNextAssetClick_ = true;
             assetDragKind_        = DragAssetKind::None;
@@ -5912,7 +5835,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     // Check drop onto ANY Material Editor texture slot (supports embedded HASH assets & slot-to-slot copy!)
                     bool droppedSlot = false;
                     if (activeTab_ == PanelTab::MatEditor) {
-                        for (u32 s = 0; s < 8; ++s) {
+                        for (u32 s = 0; s < kMapSlotCount; ++s) {
                             if (insideRect(input.mouseX, input.mouseY, lastMatTexSlotRects_[s])) {
                                 activeMapSlot_ = s;
                                 droppedSlot = true;
@@ -6116,24 +6039,18 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     // 11. Handle Right-Click Context Menus inside Sidebar / Panel
     // -------------------------------------------------------------------------
     if (actRight != 0) {
-        if (actRight >= kActMatSlotBase && actRight < kActMatSlotBase + 8u) {
+        if (actRight >= kActMatSlotBase && actRight < kActMatSlotBase + kMapSlotCount) {
             const u32 slotIdx = actRight - kActMatSlotBase;
             activeMapSlot_    = slotIdx;
             menuContextSlot_  = slotIdx;
-            const bool hasMap = (activeMaterial_ < scene.materials().size() &&
-                                 (scene.materials()[activeMaterial_].mapAssets[slotIdx] != kInvalidU32 ||
-                                  ((slotIdx == kMapRough || slotIdx == kMapMetal) && scene.materials()[activeMaterial_].mapAssets[kMapMetalRough] != kInvalidU32)));
+            const bool hasMap = activeMaterial_ < scene.materials().size() && scene.materials()[activeMaterial_].textureIndex(slotIdx) != kInvalidU32;
             std::vector<PopupMenuItem> items;
             items.push_back({"Load texture", EditorHostEvent::LoadMaterialMap});
             if (hasMap) {
                 items.push_back({"Remove texture", EditorHostEvent::None, kActMenuClearMap});
-                if (slotIdx == kMapOpacity || slotIdx == kMapRough || slotIdx == kMapMetal || slotIdx == kMapAo) {
-                    const auto& m = scene.materials()[activeMaterial_];
-                    const u32 curCh = (slotIdx == kMapOpacity) ? m.opacityChannel
-                                    : (slotIdx == kMapRough)   ? m.roughChannel
-                                    : (slotIdx == kMapMetal)   ? m.metalChannel : m.aoChannel;
+                if (const auto curCh = scene.materials()[activeMaterial_].mapChannel(slotIdx); curCh != kInvalidU32) {
                     constexpr const char* kChNames[5] = {"R", "G", "B", "A", "Luminance"};
-                    for (u32 c = 0; c < 5; ++c) {
+                    for (u32 c = 0; c < std::size(kChNames); ++c) {
                         PopupMenuItem ci{}; ci.label = kChNames[c]; ci.uiAction = kActMenuMapChBase + c; ci.checked = (curCh == c);
                         items.push_back(ci);
                     }
@@ -6141,7 +6058,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 }
             }
             openMenu(input.mouseX, input.mouseY, "tex-slot", std::move(items));
-            if (activeMaterial_ < scene.materials().size()) menuMaterial_ = scene.materials()[activeMaterial_].uid;
+            menuMaterial_ = materialOwner(menuContextSlot_);
         } else if (actRight == kActMatCard || actRight == kActMatCardRename) {
             const u32 mi = right.index;
             if (mi < scene.materials().size() && !scene.isDefaultMaterial(mi)) {
@@ -6157,7 +6074,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 items.push_back({"Rename",    EditorHostEvent::None, kActMenuMatRen});
                 items.push_back({"Delete",    EditorHostEvent::None, kActMenuMatDel});
                 openMenu(input.mouseX, input.mouseY, "mat-card", std::move(items));
-                menuMaterial_ = scene.materials()[mi].uid;
+                menuMaterial_ = materialOwner(kInvalidU32);
             }
         } else if (actRight == kActRowTagCurv || actRight == kActRowTagPhys || actRight == kActRowTagQuadPatch) {
             if (right.index < scene.count()) {
@@ -6637,10 +6554,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         scene.coalesceUndoEntriesSince(startMark, "Clear Texture Map");
                     } else if (item.uiAction == kActMenuMapOrm && activeMaterial_ < scene.materials().size()) {
                         const auto& curM = scene.materials()[activeMaterial_];
-                        u32 aIdx = curM.mapAssets[menuContextSlot_];
-                        if (aIdx == kInvalidU32 && (menuContextSlot_ == kMapRough || menuContextSlot_ == kMapMetal)) {
-                            aIdx = curM.mapAssets[kMapMetalRough];
-                        }
+                        const u32 aIdx = curM.textureIndex(menuContextSlot_);
                         if (aIdx != kInvalidU32 && aIdx < scene.textureAssets().size()) {
                             const bool uv = scene.materialHasUv(activeMaterial_, meshes);
                             commitOneShotMaterialEdit(scene, [&](MaterialRecord& m) {
@@ -7086,15 +7000,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     return true;
                 }, "Flip Normal Y");
             }
-        } else if (actClicked >= kActMatSlotBase && actClicked < kActMatSlotBase + 8u) {
+        } else if (actClicked >= kActMatSlotBase && actClicked < kActMatSlotBase + kMapSlotCount) {
             if (suppressNextAssetClick_) {
                 suppressNextAssetClick_ = false;
             } else {
                 const u32 slotIdx = actClicked - kActMatSlotBase;
                 activeMapSlot_ = slotIdx;
-                const bool hasMap = (activeMaterial_ < scene.materials().size() &&
-                                     (scene.materials()[activeMaterial_].mapAssets[slotIdx] != kInvalidU32 ||
-                                      ((slotIdx == kMapRough || slotIdx == kMapMetal) && scene.materials()[activeMaterial_].mapAssets[kMapMetalRough] != kInvalidU32)));
+                const bool hasMap = activeMaterial_ < scene.materials().size() && scene.materials()[activeMaterial_].textureIndex(slotIdx) != kInvalidU32;
                 if (hasMap) {
                     const SceneStore::UndoMark startMark = scene.undoMark();
                     ensureEditableMaterial(scene, bus);
@@ -7104,7 +7016,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     hostEvent = EditorHostEvent::LoadMaterialMap;
                 }
             }
-        } else if (actClicked >= kActMatPalBase && actClicked < kActMatPalBase + 21u) {
+        } else if (actClicked >= kActMatPalBase && actClicked < kActMatPalBase + std::size(kMaterialPaletteHsl)) {
             const auto& ph = kMaterialPaletteHsl[actClicked - kActMatPalBase];
             if (activeMaterial_ < scene.materials().size()) {
                 commitOneShotMaterialEdit(scene, [&](MaterialRecord& m) {

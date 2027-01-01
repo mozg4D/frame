@@ -96,6 +96,7 @@ public:
     struct ActionOwner {
         Guid128 object{}, asset{};
         u64 revision = 0;
+        u32 channel = kInvalidU32;
         bool operator==(const ActionOwner&) const = default;
     };
     void matchOwner(auto&& identify) {

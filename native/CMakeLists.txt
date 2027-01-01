@@ -233,6 +233,7 @@ set(SLANG_SHARED_UNITE_RESTORE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame
 set(SLANG_SHARED_UNITE_QEF     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_unite_qef.slang")
 set(SLANG_SHARED_UNITE_RELAX   "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_unite_relax.slang")
 set(SLANG_COMMON_DEPS "${SLANG_COMMON}" "${SLANG_SHARED_PBR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_color.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_studio.h" "${SLANG_SHARED_VIEWPORT}")
 set(SLANG_LIGHTING_DEPS ${SLANG_COMMON_DEPS} "${SLANG_VIS_LIGHT}")
 set(SLANG_PROBE_DEPS ${SLANG_COMMON_DEPS} "${SLANG_SHARED_CURV}" "${SLANG_SHARED_PATCH}")

@@ -37,4 +37,32 @@ inline void plan(u32 count, auto&& params, auto&& group, auto&& sameBindings, au
     }
 }
 
+// Default has priority regardless of its slot. Used rows precede unused ones,
+// so a live binding can never be redirected to a row scheduled for deletion.
+// A fixed record has an external owner and cannot participate in coalescing.
+enum class Use : u8 { Unused, Live, Fixed };
+
+inline void cleanup(u32 count, u32 defaultId, auto&& usage, auto&& params, auto&& group,
+                    auto&& sameBindings, auto&& accept, bool mapUnused = true) {
+    std::vector<u32> order;
+    order.reserve(count);
+    if (defaultId < count) order.push_back(defaultId);
+    for (u32 i = 0; i < count; ++i) {
+        if (i == defaultId) continue;
+        if (usage(i) == Use::Fixed) accept(i, i, false);
+        else if (usage(i) == Use::Live) order.push_back(i);
+    }
+    const auto live = order.size();
+    for (u32 i = 0; i < count; ++i) {
+        if (i == defaultId || usage(i) != Use::Unused) continue;
+        if (mapUnused) order.push_back(i);
+        else accept(i, kInvalidU32, true);
+    }
+    plan(static_cast<u32>(order.size()),
+         [&](u32 i) -> decltype(auto) { return params(order[i]); },
+         [&](u32 i) { return group(order[i]); },
+         [&](u32 i, u32 j) { return sameBindings(order[i], order[j]); },
+         [&](u32 i, u32 j) { accept(order[i], order[j], i >= live || i != j); });
+}
+
 } // namespace frame::material_aliases

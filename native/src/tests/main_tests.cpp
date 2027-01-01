@@ -3254,6 +3254,51 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
     // 1b. Commit 2C regressions: C-03/C-04 GUID-keyed material Undo, C-18 plantMatBindings prune,
     // C-19 coalesceUndoEntriesSince texture leases, C-16 transferHistory protection & step cap, C-35 material Undo deadlock.
     {
+        CHECK(isPackedMaterialMap("Arm.png") && isPackedMaterialMap("oak.oRm-2.png") &&
+              isPackedMaterialMap("rough ARM 2.dds") && isPackedMaterialMap("tile_ORM") &&
+              !isPackedMaterialMap("warm.png") && !isPackedMaterialMap("normal.png") &&
+              !isPackedMaterialMap("x.armature.jpg"), "Packed material names match complete tokens");
+        SceneStore host;
+        host.ensureDefaultMaterial();
+        auto add = [&](double hue) {
+            MaterialRecord rec{}; rec.uid = host.allocateFreshGuid(); rec.h = hue; rec.s = 60.; rec.l = 45.;
+            return host.addMaterial(std::move(rec));
+        };
+        const auto first = add(90.);
+        const auto different = add(std::nextafter(90., 100.));
+        const u32 entries[]{first, different};
+        HostMeshMeta meta{}; meta.flags = kHostMeshValid | kHostMeshHasUvs;
+        const auto index = host.allocHostMeshSlot(meta, entries);
+        EntityCreateDesc polygon{}; polygon.kind = EntityKind::Mesh; polygon.meshIndex = index;
+        host.createEntity(polygon);
+        CHECK(!host.hasMaterialCleanup({}) && host.materialHasUv(different),
+              "Host UV palettes keep exact Float64 distinctions and retain live materials");
+        const auto duplicate = add(90.);
+        const auto uid = host.materials()[duplicate].uid;
+        EntityCreateDesc plant{}; plant.kind = EntityKind::Plant; plant.name = "Bound";
+        plant.plantParams = plants::defaultPlantParams(plants::PlantPreset::Oak, 0.001);
+        plant.plantParams.librarySlots.push_back({host.allocateFreshGuid().toHex(), uid.toHex(), 0u, {}});
+        const auto tree = host.createEntity(plant);
+        const auto assigned = [&]() {
+            const auto* p = host.plantParams(tree);
+            return p && !p->librarySlots.empty() ? p->librarySlots.front().materialUid : std::string{};
+        };
+        CHECK(host.hasMaterialCleanup({}) && host.cleanupAndDeduplicateMaterialsWithUndo({}) == 1u &&
+              assigned() == host.materials()[first].uid.toHex() && !host.hasMaterialCleanup({}),
+              "Shared cleanup remaps library slot UIDs even before mesh generation");
+        CHECK(host.undo() && assigned() == uid.toHex() && host.redo() && assigned() == host.materials()[first].uid.toHex(),
+              "Undo and Redo exchange original library material identities");
+        CHECK(host.deleteMaterialWithUndo(first) && host.meshMaterialPalette(index).size() == 2 &&
+              host.meshMaterialPalette(index)[0] == 0 && host.meshMaterialPalette(index)[1] == 1 &&
+              host.undo() && host.meshMaterialPalette(index)[0] == first && host.meshMaterialPalette(index)[1] == different &&
+              host.redo() && host.meshMaterialPalette(index)[1] == 1, "Host palettes survive delete, Undo and Redo");
+        const auto patchMat = add(36.);
+        EntityCreateDesc patch{}; patch.kind = EntityKind::SplinePatch; patch.materialId = patchMat;
+        patch.splinePatchParams.hasPatchUV = true;
+        host.createEntity(patch);
+        CHECK(host.materialHasUv(patchMat), "Authored Patch UV enables material UV without a polygon mesh");
+    }
+    {
         // C-03 & C-04: cleanupAndDeduplicateMaterialsWithUndo + deleteMaterialWithUndo + deduplicateMaterialIfIdenticalWithUndo
         // across intervening Delete+Undo (swap-pop + EntityId generation bump).
         SceneStore ms;
@@ -3283,7 +3328,9 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
         const Guid128 g2 = ms.guids()[ms.toDense(e2)];
         MaterialFaceTag ft{}; ft.tagUid = ms.allocateFreshGuid(); ft.materialId = mBlue; ft.faceIndices = {0u, 1u};
         ms.setMaterialTags(e0, {ft});
+        CHECK(ms.hasMaterialCleanup(mMeshes), "C-03 exact match enables cleanup");
         CHECK(ms.cleanupAndDeduplicateMaterialsWithUndo(mMeshes) == 1u, "C-03 cleanup removes 1 duplicate");
+        CHECK(!ms.hasMaterialCleanup(mMeshes), "C-03 a live face mask alone does not enable cleanup");
         CHECK(ms.deleteEntitiesWithUndo(std::span<const EntityId>(&e0, 1u), true) && ms.undo(),
               "C-03 Delete+Undo bumps E0 generation and swap-pops slots");
         CHECK(ms.undo(), "C-03 Undo cleanupAndDeduplicateMaterialsWithUndo");
@@ -10717,6 +10764,25 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
         const auto leftChip = input.mouseX + 4;
         input.pressLeft(leftChip, y); input.releaseLeft(leftChip, y, true, false); tick();
         CHECK(browser.activeMaterialIndex() == first, "Middle-pan reveals and activates the first tag");
+        const auto mapA = scene.addTextureAsset({}), mapB = scene.addTextureAsset({});
+        CHECK(scene.setMaterialMapAssetWithUndo(first, kMapRough, mapA), "Bind first image for held texture test");
+        browser.setActiveTab(ui::PanelTab::MatEditor);
+        tick();
+        const auto box = browser.lastMatTexSlotRectsPx()[kMapRough];
+        const auto xTex = (box.x + box.z) * .5f, yTex = (box.y + box.w) * .5f;
+        CHECK(box.z > box.x && box.w > box.y, "Roughness slot has a native hit box");
+        input.pressLeft(xTex, yTex); tick();
+        CHECK(scene.materials()[first].mapAssets[kMapRough] == mapA, "Texture remains bound until release");
+        CHECK(scene.setMaterialMapAssetWithUndo(first, kMapRough, mapB), "Rebind texture during the hold");
+        const auto depth = scene.undoDepth();
+        input.releaseLeft(xTex, yTex, true, false); tick();
+        CHECK(scene.materials()[first].mapAssets[kMapRough] == mapB && scene.undoDepth() == depth,
+              "Releasing an old texture button preserves the replacement");
+        input.pressLeft(xTex, yTex); tick();
+        input.releaseLeft(xTex, yTex, true, false); tick();
+        CHECK(scene.materials()[browser.activeMaterialIndex()].mapAssets[kMapRough] == kInvalidU32 &&
+              scene.undoDepth() == depth + 1 && scene.undo() && scene.materials()[first].mapAssets[kMapRough] == mapB,
+              "A fresh press and release removes the replacement once and Undo restores it");
     }
     {
         SceneStore scene;
@@ -23174,9 +23240,9 @@ static void testU5aMaterialsAndUv() {
         rows[0].params[0] = 10.0; rows[0].bindingGroup = 0u;
         rows[1].params[0] = 10.0; rows[1].bindingGroup = 0u;
         rows[2].params[0] = 90.0; rows[2].bindingGroup = 0u;
-        const u8 used[3] = {1u, 1u, 0u};
+        rows[0].used = rows[1].used = 1u;
         mat::CleanupPlan cp{};
-        mat::planMaterialCleanup(rows, 0u, used, cp);
+        mat::planMaterialCleanup(rows, 0u, cp);
         CHECK(cp.remap.size() == 3u && cp.remap[1] == 0u && cp.toDelete[0] == 0u &&
               cp.toDelete[1] == 1u && cp.toDelete[2] == 1u,
               "U5a planMaterialCleanup deduplicates duplicate onto canonical index and deletes unused");
@@ -25894,6 +25960,23 @@ static void testSharedPwaCore(JobSystem& jobs) {
               cmdDec.objectVal[1].first == "b" && cmdDec.objectVal[2].first == "u",
               "U14a CommandKey sorts object members in UTF-8 scalar order");
 
+        {
+            io::ObjMaterials tint;
+            tint.read("newmtl Pearl\nKd 0.25 0.250000000001 0.25\n", "subtle.mtl");
+            CHECK(tint.size() == 1 && tint[0].h == 120 && tint[0].s > 0 && tint[0].s < 1e-8,
+                  "A sub-Float32 difference in authored MTL survives as green chroma");
+            const auto pearl = color::frameHslToSrgb(tint[0].h, tint[0].s, tint[0].l);
+            CHECK(std::abs(pearl.y - 0.250000000001) < 1e-15 && pearl.x == pearl.z,
+                  "Imported MTL returns to the authored Float64 color");
+            const auto nearWhite = color::frameSrgbToHsl(1., std::nextafter(1., 0.), 1.);
+            CHECK(nearWhite.x == 300. && nearWhite.y == 100., "Adjacent bright colors have finite hue and saturation");
+            const auto gray = color::frameSrgbToHsl(.4, .4, .4);
+            CHECK(gray.x == 0. && gray.y == 0. && gray.z == 40., "Neutral RGB has zero chroma");
+            const auto red = color::framePartTint({0., 100., 50.}, 0u);
+            CHECK(red.x > red.y && red.y == red.z && std::abs(dot(red, color::kFrameTintLuma) -
+                  (color::kFrameOrthoMajorShade + .09)) < 1e-14 && color::frameSelectedLineTint(red).x > red.x,
+                  "Unshaded line luminance and selection use the same color functions as DX12");
+        }
         // 2. Shared in-memory MTL parser
         io::ObjMaterials mats;
         mats.read("newmtl Glass # note\nKd 0.2 0.4 0.8\nKe 0.5 0.1 0.0\nNs 100\nd 0.4\nNi 1.52\n", "palette.mtl");

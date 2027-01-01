@@ -1460,6 +1460,7 @@ public:
     bool deleteMaterialWithUndo(u32 materialId);
     bool deleteMaterialsBatchWithUndo(std::span<const u32> materialIds,
                                       std::optional<MaterialShelfSelection> selection = {});
+    bool hasMaterialCleanup(std::span<const CanonicalMesh> meshes) const { return planShelfCleanup(meshes, nullptr); }
     u32  cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> meshes);
     u32  findIdenticalMaterial(u32 matId, bool includeDefault = true) const;
     u32  countMaterialUsers(u32 matId) const;
@@ -1896,7 +1897,9 @@ private:
     void refreshHistoryTextureBytes();
     void resolveMaterialTextureGuids(MaterialRecord& material) const;
     struct MaterialBindingsSnapshot;
-    u32 applyMaterialAliasesWithUndo(std::span<CanonicalMesh>, std::vector<u32> aliases, HistoryEntry entry);
+    bool planShelfCleanup(std::span<const CanonicalMesh> meshes, std::vector<u32>* aliases) const;
+    u32 applyMaterialAliasesWithUndo(std::vector<u32> aliases, HistoryEntry entry,
+                                     std::optional<MaterialShelfSelection> selection = {});
     u32 commitMaterialBinding(HistoryEntry entry, u32 materialId);
     void captureMaterialTextureGuids(MaterialRecord& material) const;
     std::unordered_map<u32, u32> replaceMaterialsPreservingExternal(const std::vector<MaterialRecord>& targetMats);

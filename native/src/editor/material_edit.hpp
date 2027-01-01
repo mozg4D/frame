@@ -232,11 +232,9 @@ ShelfFocus selectShelf(const ShelfPick& input, std::vector<u32>& members, ShelfF
 struct ShelfAliasRow {
     material_aliases::Params params{};
     u32                      bindingGroup = 0;
-    u32                      alias        = 0;
+    u32                      used = 0;
 };
 static_assert(sizeof(ShelfAliasRow) == 168);
-
-void planMaterialAliases(std::span<ShelfAliasRow> rows);
 
 struct AutoSplitInput {
     bool isDefault      = false;
@@ -258,8 +256,7 @@ struct CleanupPlan {
 // Compacts unused materials & aliases duplicates onto first canonical match (preserving Default at defaultIdx).
 void planMaterialCleanup(std::span<const ShelfAliasRow> allRows,
                          u32 defaultIdx,
-                         std::span<const u8> isUsed,
-                         CleanupPlan& out);
+                         CleanupPlan& out, bool aliasesOnly = false);
 
 // Effective material inheritance precedence: own -> replicaSource -> ancestor with unmasked tag.
 enum class EffectiveSourceKind : u8 {

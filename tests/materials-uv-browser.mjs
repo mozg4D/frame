@@ -166,7 +166,29 @@ export async function textureSlotDragBrowserChecks(page){
  const hoverDrop=async(selector,d,drop=false)=>{await page.locator(selector).dispatchEvent('dragover',{dataTransfer:d});if(drop)await page.locator(selector).dispatchEvent('drop',{dataTransfer:d});};
  try{
   await call('render.stop');await call('scene.open',{url:'tests/scenes/material-models/BoxTextured.glb'});const owner=(await inspect()).objects.find(n=>n.mesh),src=await call('material.create',{name:'Texture instance source',params:{rough:47,bump:35,normalY:-1}}),dst=await call('material.create',{name:'Texture instance destination',params:{rough:61,bump:29,normalY:1}});await call('material.assign',{id:owner.hash,material:src.uid});await call('view.set',{index:0,single:true,shading:'solid',mode:'object',focus:owner.hash});
-  const base64=await page.evaluate(()=>{const c=document.createElement('canvas');c.width=c.height=4;const x=c.getContext('2d');x.fillStyle='rgb(90,160,220)';x.fillRect(0,0,4,4);return c.toDataURL('image/png').split(',')[1];});await call('material.texture',{material:src.uid,slot:'roughness',base64,channel:'g'});const asset=(await material(src.uid)).roughAsset;await gpuInstance(asset,true);await select(src.uid);
+  const base64=await page.evaluate(()=>{const c=document.createElement('canvas');c.width=c.height=4;const x=c.getContext('2d');x.fillStyle='rgb(90,160,220)';x.fillRect(0,0,4,4);return c.toDataURL('image/png').split(',')[1];});await call('material.texture',{material:src.uid,slot:'roughness',base64,channel:'g'});const asset=(await material(src.uid)).roughAsset;
+  await select(src.uid);
+  const rough=await point('#btnRoughnessTex');
+  // External commands are serialized behind active gestures. Rebind the
+  // live record in place, as an evaluation update would during a hold.
+  const rebind=channel=>page.evaluate(([uid,channel])=>{
+    const row=frameMaterialState().library.find(m=>m.uid===uid);
+    const before=row.roughAsset;row.roughChannel=channel;return before;
+  },[src.uid,channel]);
+  await page.mouse.move(rough.x,rough.y);
+  await page.mouse.down();
+  try {
+    check('Texture slot waits for release',await rebind(0)===asset);
+  } finally { await page.mouse.up(); }
+  const replaced=await material(src.uid);
+  check('Pointer release cannot remove a rebound channel',replaced.roughAsset===asset&&replaced.roughChannel===0,replaced);
+  const roughButton=page.locator('#btnRoughnessTex');
+  await roughButton.focus();await page.keyboard.down('Enter');
+  try { await rebind(1); }
+  finally { await page.keyboard.up('Enter'); }
+  const keyed=await material(src.uid);
+  check('Key release cannot remove a rebound channel',keyed.roughAsset===asset&&keyed.roughChannel===1,keyed);
+  await gpuInstance(asset,true);
   await measure('Native roughness to metalness instance',()=>drag('#btnRoughnessTex','#btnMetalnessTex'));let m=await material(src.uid);check('Native drop retains source UID and target scalar settings',m.roughAsset===asset&&m.metalAsset===asset&&m.roughChannel===1&&m.metalChannel===0,m);
   await call('edit.history',{action:'undo'});m=await material(src.uid);check('One Undo removes only the new instance',m.roughAsset===asset&&!m.metalAsset,m);await call('edit.history',{action:'redo'});check('Redo restores exact instance identity',(await material(src.uid)).metalAsset===asset);await checkGPU('Initial slot drop / Undo / Redo',asset);
   await select(src.uid);const before=await material(src.uid);await measure('Native Escape cancellation',()=>drag('#btnRoughnessTex','#btnEmissiveTex',true));check('Escape preserves source, destination and settings',JSON.stringify(await material(src.uid))===JSON.stringify(before));for(const key of ['Enter','Space']){await drag('#btnRoughnessTex','#btnEmissiveTex',true);await page.locator('#btnRoughnessTex').focus();await page.keyboard.press(key);await inspect();check(key+' activates slot after a canceled drag',!(await material(src.uid)).roughAsset);await call('edit.history',{action:'undo'});await select(src.uid);}await measure('Native self drop',()=>drag('#btnRoughnessTex','#btnRoughnessTex'));check('Self drop keeps the source texture',(await material(src.uid)).roughAsset===asset);

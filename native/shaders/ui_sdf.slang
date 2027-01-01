@@ -81,15 +81,6 @@ inline float sdTriangle(float2 p, float2 p0, float2 p1, float2 p2) {
     return -sqrt(d.x) * (d.y >= 0.0f ? 1.0f : -1.0f);
 }
 
-inline float3 uiHslToSrgb(float hDeg, float sPct, float lPct) {
-    float h = frac(hDeg / 360.0f) * 360.0f;
-    float s = saturate(sPct * 0.01f);
-    float l = saturate(lPct * 0.01f);
-    float a = s * min(l, 1.0f - l);
-    float3 k = fmod(float3(0.0f, 8.0f, 4.0f) + h / 30.0f, 12.0f);
-    return l - a * clamp(min(k - 3.0f, 9.0f - k), -1.0f, 1.0f);
-}
-
 // Matches index.html renderBaseMatToCanvas studio sphere preview!
 inline float3 sampleHtmlStudioEnv(float2 uv, float blurNorm) {
     float v = saturate(uv.y);
@@ -125,7 +116,7 @@ inline float4 shadeMaterialSphere(float2 uv, UiQuad q) {
     float sss   = saturate(float((q.pad0 >> 24u) & 0xFFu) / 255.0f);
     float ior   = max(1.0f, asfloat(q.pad1));
 
-    float3 base = uiHslToSrgb(hDeg, sPct, lPct);
+    float3 base = frameHslToSrgb(hDeg, sPct, lPct);
     float reflection = pow((ior - 1.0f) / (ior + 1.0f), 2.0f);
     float blurNorm = pow(rough, 1.5f) * (20.0f / 53.0f);
     float bodyAlpha = saturate(1.0f - opac);
@@ -261,7 +252,7 @@ UiPixel psUiQuad(UiVertOut pin) {
         if(axis==0) h+=(t-.5f)*60;
         else if(axis==1) s=clamp(s+(t-.5f)*100,0.f,100.f);
         else l=clamp(l+(t-.5f)*100,0.f,100.f);
-        col=float4(uiHslToSrgb(h,s,l),fill.a);
+        col=float4(frameHslToSrgb(h,s,l),fill.a);
     } else if(kind==8u) {
         float cell=max(q.borderWidthPx,4.f);
         int2 idx=int2(floor((pin.pxPos-q.rectPx.xy)/cell));

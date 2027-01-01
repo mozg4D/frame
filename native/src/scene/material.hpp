@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/math.hpp"
+#include "../../shaders/shared/frame_color.h"
 #include "core/types.hpp"
 
 #include <algorithm>
@@ -25,6 +26,20 @@ enum MaterialMapSlot : u32 {
     kMapAo         = 7,
     kMapSlotCount  = 8,
 };
+
+// ARM and ORM are map tokens. Substrings such as the end of "warm" are ordinary names.
+inline bool isPackedMaterialMap(std::string_view name) noexcept {
+    constexpr std::string_view separators = "_. -";
+    while (!name.empty()) {
+        const auto end = name.find_first_of(separators);
+        const auto token = name.substr(0, end);
+        if (token.size() == 3 && (token[0] == 'A' || token[0] == 'a' || token[0] == 'O' || token[0] == 'o') &&
+            (token[1] == 'R' || token[1] == 'r') && (token[2] == 'M' || token[2] == 'm')) return true;
+        if (end == name.npos) break;
+        name.remove_prefix(end + 1);
+    }
+    return false;
+}
 
 struct MaterialMapEdit {
     u32 channel = kInvalidU32;
@@ -88,16 +103,35 @@ struct MaterialRecord {
         return false;
     }
 
+    static auto channelField(auto& material, u32 slot) -> decltype(&material.roughChannel) {
+        switch (slot) {
+        case kMapOpacity: return &material.opacityChannel;
+        case kMapRough: return &material.roughChannel;
+        case kMapMetal: return &material.metalChannel;
+        case kMapAo: return &material.aoChannel;
+        default: return nullptr;
+        }
+    }
+
+    u32 mapChannel(u32 slot) const {
+        const auto* field = channelField(*this, slot);
+        return field ? *field : kInvalidU32;
+    }
+
     bool setMapChannel(u32 slot, u32 channel) {
-        u32* dst = slot == kMapOpacity ? &opacityChannel : slot == kMapRough ? &roughChannel :
-                   slot == kMapMetal ? &metalChannel : slot == kMapAo ? &aoChannel : nullptr;
-        if (!dst || channel > 4 || *dst == channel) return false;
-        *dst = channel;
+        auto* field = channelField(*this, slot);
+        if (!field || channel > 4 || *field == channel) return false;
+        *field = channel;
         return true;
     }
 
-    // Asset indices are local identities. WASM uses small tokens for equal JS
-    // references, desktop supplies both the index and the persistent image UID.
+    u32 textureIndex(u32 slot) const noexcept {
+        if (slot >= kMapSlotCount) return kInvalidU32;
+        return (slot == kMapRough || slot == kMapMetal) && mapAssets[slot] == kInvalidU32
+             ? mapAssets[kMapMetalRough] : mapAssets[slot];
+    }
+
+    // WASM supplies local tokens for JS references. Desktop also retains the image UID.
     bool editMap(u32 slot, u32 image, Guid128 guid = {}, MaterialMapEdit op = {}) {
         if (slot >= kMapSlotCount) return false;
         bool changed = false;
@@ -147,25 +181,12 @@ struct MaterialRecord {
         return setMapChannel(slot, op.channel) || changed;
     }
 
-    // Match hsl2rgb in the editor. Keep the conversion in Float64 until the
-    // final GPU write, including very dark finishes and tiny saturations.
-    static Vec3d hslChannels(f64 hDeg, f64 sPct, f64 lPct) {
-        const f64 h = hDeg < 0.0 ? std::fmod(hDeg, 360.0) + 360.0 : hDeg;
-        const f64 l = std::clamp(lPct / 100, 0., 1.);
-        const f64 a = std::clamp(sPct / 100, 0., 1.) * std::min(l, 1. - l);
-        auto channel = [&](f64 n) {
-            const f64 k = std::fmod(n + h / 30, 12.);
-            return l - a * std::clamp(std::min(k - 3., 9. - k), -1., 1.);
-        };
-        return {channel(0), channel(8), channel(4)};
-    }
-
     static Vec3f hslToSrgb(f64 hDeg, f64 sPct, f64 lPct) {
-        const auto v = hslChannels(hDeg, sPct, lPct);
+        const auto v = color::frameHslToSrgb(hDeg, sPct, lPct);
         return {static_cast<f32>(v.x), static_cast<f32>(v.y), static_cast<f32>(v.z)};
     }
     static Vec3d hslLinearChannels(f64 hDeg, f64 sPct, f64 lPct) {
-        const auto v = hslChannels(hDeg, sPct, lPct);
+        const auto v = color::frameHslToSrgb(hDeg, sPct, lPct);
         auto linear = [](f64 c) { return std::pow(std::max(c, 0.), 2.2); };
         return {linear(v.x), linear(v.y), linear(v.z)};
     }

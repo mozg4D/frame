@@ -3065,11 +3065,7 @@ int main(int argc, char** argv) {
             }
             return mid;
         }
-        std::string lowerStem = imgPath.stem().string();
-        for (char& ch : lowerStem) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        const bool isOrmFile = (lowerStem.ends_with("_orm") || lowerStem.ends_with("-orm") ||
-                                lowerStem.ends_with("_arm") || lowerStem.ends_with("-arm") ||
-                                lowerStem.find("_orm_") != std::string::npos || lowerStem.find("_arm_") != std::string::npos);
+        const bool isOrmFile = isPackedMaterialMap(pathToUtf8(imgPath.filename()));
 
         if (scene.materials().empty()) cmdBus.dispatch("material.create");
         const SceneStore::UndoMark startMark = scene.undoMark();
@@ -3080,8 +3076,8 @@ int main(int argc, char** argv) {
             {.packed = packed, .uv = packed && scene.materialHasUv(matId, assets.canonical), .load = true, .alpha = colorHasAlpha});
         scene.coalesceUndoEntriesSince(startMark, "Assign Texture");
         materials.syncFromScene(scene, textureBase());
-        static const char* kSlotNames[8] = {"Color", "Opacity", "Emission", "MetalRough", "Rough", "Metal", "Normal", "AO"};
-        statusBanner = std::string("Loaded ") + kSlotNames[mapSlot] + " map: " + imgPath.filename().string();
+        static const char* kSlotNames[kMapSlotCount] = {"Color", "Opacity", "Emission", "MetalRough", "Rough", "Metal", "Normal", "AO"};
+        statusBanner = std::string("Loaded ") + kSlotNames[mapSlot] + " map: " + pathToUtf8(imgPath.filename());
         return matId;
     };
 
@@ -6067,7 +6063,7 @@ int main(int argc, char** argv) {
                 bool handled = false;
                 if (editorUi.activeTab() == ui::PanelTab::MatEditor) {
                     const auto& slotRects = editorUi.lastMatTexSlotRectsPx();
-                    for (u32 s = 0; s < 8u; ++s) {
+                    for (u32 s = 0; s < slotRects.size(); ++s) {
                         const Vec4f& r = slotRects[s];
                         if (dropX >= r.x && dropX <= r.z && dropY >= r.y && dropY <= r.w) {
                             applyTextureFileToMaterial(imgPath, s);

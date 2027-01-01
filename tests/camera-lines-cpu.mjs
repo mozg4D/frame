@@ -555,7 +555,8 @@ export function checkCageUniformColors(html){
  const block=extractBetween(html,'const splineUniformValues=','function drawSplineDisplays(');
  const colors=[],[write,tangent]=Function('renderer',block+';return [writeSplineDisplayFrame,splineTangentColor];')({device:{queue:{writeBuffer:(_,offset,data)=>colors.push(Array.from(data.slice(16)))}}});
  const frame=new Float64Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]),buffer={},tint=[.35,.28,.21,1];
- write(buffer,frame);write(buffer,frame,tint);write(buffer,frame,[...tint]);write(buffer,frame);write({},frame,tangent);
+ const cage=cameraCore.lineTints(null).normal;
+ write(buffer,frame,cage);write(buffer,frame,tint);write(buffer,frame,[...tint]);write(buffer,frame,cage);write({},frame,tangent);
  assert.deepEqual(colors,[[.18095,.3542,.4158,1],tint,[.18095,.3542,.4158,1],[.435,.51,.565,1]].map(c=>c.map(Math.fround)));
  return true;
 }

@@ -1,4 +1,5 @@
 #include "io/field_reader.hpp"
+#include "../../shaders/shared/frame_color.h"
 #include "io/web_io.hpp"
 #include "io/uri.hpp"
 #include "geometry/position_index.hpp"
@@ -26,23 +27,6 @@ namespace {
 inline f64 clamp01(f64 v) {
     if (!std::isfinite(v)) return 0.0;
     return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
-}
-
-inline void rgbToHslWeb(f64 r, f64 g, f64 b, f64& outH, f64& outS, f64& outL) {
-    const f64 hi = std::max({r, g, b});
-    const f64 lo = std::min({r, g, b});
-    const f64 d = hi - lo;
-    const f64 l = (hi + lo) * 0.5;
-    f64 h = 0.0;
-    if (d != 0.0) {
-        if (hi == r) h = ((g - b) / d + (g < b ? 6.0 : 0.0)) * 60.0;
-        else if (hi == g) h = ((b - r) / d + 2.0) * 60.0;
-        else h = ((r - g) / d + 4.0) * 60.0;
-    }
-    const f64 den = 1.0 - std::abs(2.0 * l - 1.0);
-    outH = h;
-    outS = (d != 0.0 && den > 0.0) ? (d / den) * 100.0 : 0.0;
-    outL = l * 100.0;
 }
 
 using hash::FrameValue;
@@ -804,7 +788,10 @@ bool GltfDocument::decode(std::span<const ExternalResource> externalResources,
             const f64 sr = std::pow(std::max(0.0, c[0]), 1.0 / 2.2);
             const f64 sgC = std::pow(std::max(0.0, c[1]), 1.0 / 2.2);
             const f64 sb = std::pow(std::max(0.0, c[2]), 1.0 / 2.2);
-            rgbToHslWeb(sr, sgC, sb, gm.h, gm.s, gm.l);
+            const auto hsl = color::frameSrgbToHsl(sr, sgC, sb);
+            gm.h = hsl.x;
+            gm.s = hsl.y;
+            gm.l = hsl.z;
 
             gm.rough = roughFactor * 100.0;
             gm.metal = metalFactor * 100.0;

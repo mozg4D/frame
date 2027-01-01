@@ -443,7 +443,7 @@ public:
     void ensureEditableMaterial(SceneStore& scene, editor::CommandBus& bus);
     void          syncActiveMaterialToSelection(const SceneStore& scene);
     EntityId      uvViewerTarget() const { return uvViewerTarget_; }
-    const std::array<Vec4f, 8>& lastMatTexSlotRectsPx() const { return lastMatTexSlotRects_; }
+    const std::array<Vec4f, kMapSlotCount>& lastMatTexSlotRectsPx() const { return lastMatTexSlotRects_; }
     EntityId      browserRowEntityAtPx(const SceneStore& scene, f32 xPx, f32 yPx) const;
     u32           pendingTextureAssetIdx() const { return pendingTextureAssetIdx_; }
     bool          consumeUvProjectionChanged(EntityId& outEnt, Mat4d& outBefore, Mat4d& outAfter, bool& outBeforeHad, bool& outRecordUndo);
@@ -859,14 +859,14 @@ private:
     f32                   assetDragStartX_      = 0.0f;
     f32                   assetDragStartY_      = 0.0f;
     u32                   assetDragMatIdx_      = 0;
-    Guid128               assetDragUid_{};
+    UiContext::ActionOwner assetDragOwner_{};
     u32                   assetDragSrcSlot_     = kInvalidU32;
     bool                  suppressNextAssetClick_ = false;
     std::filesystem::path assetDragTexPath_;
     u32                   assetDragTexAssetIdx_ = kInvalidU32;
     u32                   assetDragTexSrv_      = kInvalidU32;
     u32                   pendingTextureAssetIdx_ = kInvalidU32;
-    std::array<Vec4f, 8>  lastMatTexSlotRects_{};
+    std::array<Vec4f, kMapSlotCount>  lastMatTexSlotRects_{};
     Vec4f                 lastTabMatEditorRect_{};
     struct RowMatTagHitRect {
         EntityId entity  = EntityId::invalid();
@@ -958,7 +958,7 @@ private:
     u32                        menuHeldKey_       = 0;
     i32                        menuHeldRow_       = -1;
     u64                        menuRevision_      = 0;
-    Guid128                    menuMaterial_{};
+    UiContext::ActionOwner     menuMaterial_{};
 
     // Auto-fading Toast notice (#shareNotice / status)
     std::string toastText_;

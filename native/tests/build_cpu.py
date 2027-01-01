@@ -25,7 +25,7 @@ def sha(path: Path) -> str:
 
 def source_identity() -> dict[str, str]:
     files = [ROOT / "index.html", ROOT / "native/CMakeLists.txt", ROOT / "native/tests/CMakeLists.txt", Path(__file__).resolve()]
-    for folder in (ROOT / "native/src", ROOT / "native/tests"):
+    for folder in (ROOT / "native/src", ROOT / "native/tests", ROOT / "native/shaders/shared"):
         files += [path for path in folder.rglob("*") if path.is_file() and
                   (path.suffix in (".cpp", ".hpp", ".h", ".c", ".cmake", ".py") or path.name == "CMakeLists.txt")]
     return {path.relative_to(ROOT).as_posix(): sha(path) for path in sorted(set(files))}

@@ -96,28 +96,6 @@ std::string objTextureName(const TextureAssetRecord& asset, size_t index, std::s
 
 constexpr const char* objMapKeys[kMapSlotCount] = {"map_Kd", "map_d", "map_Ke", "map_ORM", "map_Pr", "map_Pm", "norm", "map_AO"};
 
-void rgbToFrameHsl(f32 r, f32 g, f32 b, f64& outH, f64& outS, f64& outL) {
-    const f64 rf = std::clamp<f64>(r, 0.0, 1.0);
-    const f64 gf = std::clamp<f64>(g, 0.0, 1.0);
-    const f64 bf = std::clamp<f64>(b, 0.0, 1.0);
-    const f64 mx = std::max({rf, gf, bf});
-    const f64 mn = std::min({rf, gf, bf});
-    const f64 d  = mx - mn;
-    outL = (mx + mn) * 0.5;
-    if (d < 1e-9) {
-        outH = 0.0;
-        outS = 0.0;
-    } else {
-        outS = (outL > 0.5) ? d / (2.0 - mx - mn) : d / (mx + mn);
-        if (mx == rf)      outH = (gf - bf) / d + (gf < bf ? 6.0 : 0.0);
-        else if (mx == gf) outH = (bf - rf) / d + 2.0;
-        else               outH = (rf - gf) / d + 4.0;
-        outH *= 60.0;
-    }
-    outS *= 100.0;
-    outL *= 100.0;
-}
-
 #ifndef __EMSCRIPTEN__
 void readMtlFile(const ImportFiles& files, std::string_view library, SceneStore& scene,
                  ObjMaterials& catalog, std::vector<u32>& materialIds) {
@@ -186,10 +164,10 @@ void ObjMaterials::read(std::string_view text, std::string_view library) {
         // libraries win when two different files define the same name.
         auto [it, inserted] = named.try_emplace(m.name, index);
         if (!inserted && it->second >= first) it->second = index;
-        rgbToFrameHsl(static_cast<f32>(clamp01(cur.kd[0])),
-                      static_cast<f32>(clamp01(cur.kd[1])),
-                      static_cast<f32>(clamp01(cur.kd[2])),
-                      m.h, m.s, m.l);
+        const auto hsl = color::frameSrgbToHsl(clamp01(cur.kd[0]), clamp01(cur.kd[1]), clamp01(cur.kd[2]));
+        m.h = hsl.x;
+        m.s = hsl.y;
+        m.l = hsl.z;
         m.rough = cur.rough * 100.0;
         m.metal = cur.metal * 100.0;
         m.emm   = cur.emm * 100.0;

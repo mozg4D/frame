@@ -2373,6 +2373,42 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_uv_cell_stats(const frame::Vec2d* points, 
     return uvStatsResult({}, loops, heap.remaining);
 }
 
+// Modes 0 and 1 return three doubles. Part and cage tints also return the
+// selected triplet, followed by two RGB8 words for the segment batches.
+FRAME_WASM_EXPORT int32_t frame_wasm_color(uint32_t mode, double a, double b, double c,
+                                            double* out, uint32_t keyLength) {
+    using namespace frame;
+    using namespace frame::color;
+    constexpr size_t tintBytes = 6 * sizeof(double) + 2 * sizeof(u32);
+    if (mode > 3 || (mode != 2 && keyLength) ||
+        !readableRange(out, tintBytes + uint64_t(keyLength) * sizeof(u16), 1, alignof(double))) return 0;
+    Vec3d value;
+    if (mode == 0) value = frameHslToSrgb(a, b, c);
+    else if (mode == 1) value = frameSrgbToHsl(a, b, c);
+    else if (mode == 2) {
+        const auto* key = reinterpret_cast<const u16*>(reinterpret_cast<const u8*>(out) + tintBytes);
+        u32 seed = 2166136261u;
+        for (u32 i = 0; i < keyLength; ++i) seed = (seed ^ key[i]) * 16777619u;
+        value = framePartTint({a, b, c}, seed);
+    } else value = kFrameSurfaceCageColor;
+    out[0] = value.x;
+    out[1] = value.y;
+    out[2] = value.z;
+    if (mode >= 2) {
+        const auto selected = frameSelectedLineTint(value);
+        out[3] = selected.x;
+        out[4] = selected.y;
+        out[5] = selected.z;
+        const auto pack = [](Vec3d v) {
+            return packRgba8(static_cast<u8>(v.x * 255. + .5), static_cast<u8>(v.y * 255. + .5),
+                             static_cast<u8>(v.z * 255. + .5), 0);
+        };
+        const u32 packed[]{pack(value), pack(selected)};
+        std::memcpy(out + 6, packed, sizeof(packed));
+    }
+    return 1;
+}
+
 // Compact authored parameters and layer IDs in place. Solid uses the 28-word
 // layout with an empty first record. PT uses 32 words and a shaded default.
 FRAME_WASM_EXPORT int32_t frame_wasm_material_profiles(uint8_t* data, uint32_t count, uint32_t path) {

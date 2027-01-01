@@ -39,7 +39,8 @@ async function sourceFiles(directory) {
 export async function sourceIdentity({native = false, executable} = {}) {
   const files = ['index.html', 'tests/shared-contract-suite.mjs', 'tests/native-test-harness.mjs', 'tests/native-shared.mjs', 'tests/web-shared.mjs', 'tests/suite.js', 'tests/features-suite.js', 'tests/view-suite.js'];
   if (native) files.push('native/tests/frame_core_bridge.cpp',
-    ...(await sourceFiles(resolve(repoRoot, 'native/src'))).map(p => relative(repoRoot, p)));
+    ...(await sourceFiles(resolve(repoRoot, 'native/src'))).map(p => relative(repoRoot, p)),
+    ...(await sourceFiles(resolve(repoRoot, 'native/shaders/shared'))).map(p => relative(repoRoot, p)));
   else files.push('tools/browser.mjs');
   if (executable) files.push(resolve(executable));
   const result = {};
@@ -188,7 +189,7 @@ export async function nativeBuildSources(root) {
       else if (entry.isFile() && (/\.(?:cpp|hpp|h|c|cmake|py)$/.test(entry.name) || entry.name === 'CMakeLists.txt')) paths.add(relative(root, path).split(sep).join('/'));
     }
   }
-  for (const directory of ['native/src', 'native/tests']) await walk(join(root, directory));
+  for (const directory of ['native/src', 'native/tests', 'native/shaders/shared']) await walk(join(root, directory));
   return [...paths].sort();
 }
 
@@ -343,7 +344,7 @@ export async function nativeHarnessSelfChecks() {
   await check('Build provenance rejects changed sources and swapped executables', async () => {
     const root = await mkdtemp(join(tmpdir(), 'frame-build-receipt-test-'));
     try {
-      const sources = ['native/CMakeLists.txt', 'native/tests/CMakeLists.txt', 'native/tests/build_cpu.py', 'index.html', 'native/src/core/test.cpp', 'native/tests/check_runner.py', 'native/src/geometry/mesh.hpp'];
+      const sources = ['native/CMakeLists.txt', 'native/tests/CMakeLists.txt', 'native/tests/build_cpu.py', 'index.html', 'native/src/core/test.cpp', 'native/shaders/shared/frame_color.h', 'native/tests/check_runner.py', 'native/src/geometry/mesh.hpp'];
       const hashes = {};
       for (const path of sources) { await mkdir(join(root, path, '..'), {recursive: true}); await writeFile(join(root, path), path); hashes[path] = digest(path); }
       const executable = join(root, 'test-executable'), receiptPath = join(root, 'receipt.json');
@@ -353,9 +354,11 @@ export async function nativeHarnessSelfChecks() {
       await writeFile(receiptPath, JSON.stringify(receipt));
       const inspect = () => verifyNativeBuildReceipt({root, receiptPath, binaries: {frame_core_tests: executable}});
       assert.equal((await inspect()).pass, true);
-      await writeFile(join(root, sources[3]), 'changed source');
-      assert.match((await inspect()).error, /Changed or unbound source/);
-      await writeFile(join(root, sources[3]), sources[3]);
+      for (const file of ['index.html', 'native/shaders/shared/frame_color.h']) {
+        await writeFile(join(root, file), 'changed source');
+        assert.match((await inspect()).error, /Changed or unbound source/);
+        await writeFile(join(root, file), file);
+      }
       await writeFile(executable, 'different executable');
       assert.match((await inspect()).error, /Executable does not match/);
       await rm(receiptPath);

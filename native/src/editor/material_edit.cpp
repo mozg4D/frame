@@ -593,17 +593,6 @@ ShelfFocus selectShelf(const ShelfPick& p, std::vector<u32>& members, ShelfFocus
     return focus;
 }
 
-void planMaterialAliases(std::span<ShelfAliasRow> rows) {
-    if (rows.empty()) return;
-    const u32 n = static_cast<u32>(rows.size());
-    material_aliases::plan(
-        n,
-        [&](u32 i) -> const auto& { return rows[i].params; },
-        [&](u32 i) { return rows[i].bindingGroup; },
-        [&](u32 i, u32 j) { return rows[i].bindingGroup == rows[j].bindingGroup; },
-        [&](u32 i, u32 alias) { rows[i].alias = alias; });
-}
-
 bool shouldAutoSplitMaterial(const AutoSplitInput& in) noexcept {
     if (in.isDefault) return true;
     if (in.hasTargetTag) {
@@ -618,42 +607,21 @@ bool shouldAutoSplitMaterial(const AutoSplitInput& in) noexcept {
 
 void planMaterialCleanup(std::span<const ShelfAliasRow> allRows,
                          u32 defaultIdx,
-                         std::span<const u8> isUsed,
-                         CleanupPlan& out) {
-    const u32 n = static_cast<u32>(allRows.size());
+                         CleanupPlan& out, bool aliasesOnly) {
+    const auto n = static_cast<u32>(allRows.size());
     out.remap.resize(n);
-    out.toDelete.assign(n, 0u);
-    for (u32 i = 0; i < n; ++i) out.remap[i] = i;
-    if (n == 0u) return;
-
-    std::vector<u32> order;
-    std::vector<u32> unused;
-    order.reserve(n);
-    unused.reserve(n);
-    if (defaultIdx < n) order.push_back(defaultIdx);
-    for (u32 i = 0; i < n; ++i) {
-        if (i == defaultIdx) continue;
-        const bool used = (i < isUsed.size() && isUsed[i] != 0u);
-        if (used) order.push_back(i);
-        else unused.push_back(i);
+    out.toDelete.resize(aliasesOnly ? 0u : n);
+    const auto params = [&](u32 i) -> const auto& { return allRows[i].params; };
+    const auto group = [&](u32 i) { return allRows[i].bindingGroup; };
+    const auto equal = [&](u32 i, u32 j) { return group(i) == group(j); };
+    if (aliasesOnly) {
+        material_aliases::plan(n, params, group, equal, [&](u32 i, u32 j) { out.remap[i] = j; });
+        return;
     }
-    for (u32 u : unused) {
-        order.push_back(u);
-        out.toDelete[u] = 1u;
-    }
-    if (order.size() >= 2u) {
-        std::vector<ShelfAliasRow> packed(order.size());
-        for (size_t i = 0; i < order.size(); ++i) packed[i] = allRows[order[i]];
-        planMaterialAliases(packed);
-        for (size_t i = 0; i < order.size(); ++i) {
-            if (packed[i].alias != i) {
-                const u32 orig = order[i];
-                const u32 target = order[packed[i].alias];
-                out.remap[orig] = target;
-                if (orig != defaultIdx) out.toDelete[orig] = 1u;
-            }
-        }
-    }
+    material_aliases::cleanup(n, defaultIdx,
+        [&](u32 i) { return allRows[i].used ? material_aliases::Use::Live : material_aliases::Use::Unused; },
+        params, group, equal,
+        [&](u32 i, u32 j, bool drop) { out.remap[i] = j; out.toDelete[i] = u8(drop); });
 }
 
 void resolveEffectiveMaterialChains(std::span<const EffectiveOwnerRow> rows,

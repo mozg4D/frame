@@ -149,7 +149,7 @@ const TARGETS = [
   {
     id: 'pathtracer-viewport-triplanar',
     entry: 'csSyncPtViewport',
-    sources: ['shared/frame_viewport_math.slang', 'shared/wgsl_sync_exports.slang'],
+    sources: ['shared/frame_viewport_math.slang', 'shared/frame_color.h', 'shared/wgsl_sync_exports.slang'],
     wrap(decls) {
       const cw = findByPrefix(decls, 'fn', 'frameCubeWeights').name;
       const uv = findByPrefix(decls, 'fn', 'frameCubeAxisUV').name;
@@ -212,7 +212,7 @@ const TARGETS = [
   {
     id: 'viewport-material-triplanar',
     entry: 'csSyncVpMaterial',
-    sources: ['shared/frame_viewport_math.slang', 'shared/wgsl_sync_exports.slang'],
+    sources: ['shared/frame_viewport_math.slang', 'shared/frame_color.h', 'shared/wgsl_sync_exports.slang'],
     wrap(decls) {
       const cw = findByPrefix(decls, 'fn', 'frameCubeWeights').name;
       const uv = findByPrefix(decls, 'fn', 'frameCubeAxisUV').name;
@@ -227,7 +227,7 @@ const TARGETS = [
   {
     id: 'viewport-wire-stroke',
     entry: 'csSyncVpWire',
-    sources: ['shared/frame_viewport_math.slang', 'shared/wgsl_sync_exports.slang'],
+    sources: ['shared/frame_viewport_math.slang', 'shared/frame_color.h', 'shared/wgsl_sync_exports.slang'],
     wrap(decls) {
       const mw = findByPrefix(decls, 'fn', 'frameModulateWireStroke').name;
       return `fn frameModulateWireStroke(col: vec3f, distPx: vec3f, frequency: f32, lightWire: bool, luma: f32) -> vec3f { return ${mw}(col, distPx, frequency, lightWire, luma); }`;
