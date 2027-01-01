@@ -74,6 +74,24 @@ export async function navigationLodCPU() {
       assert.equal(frames.length, 1);
       assert.equal(env.cameraFrameRequested, true);
     });
+  check('A release hides the temporary pose from queued and new navigation frames',
+    ({env, frames}) => {
+      let renders=0;
+      env.renderFrame=()=>{ ++renders; };
+      env.draw(false,false,true);
+      assert.equal(frames.length,1);
+      env.frameControlTurn=-1;
+      frames.shift()();
+      assert.equal(renders,0);
+      env.draw();
+      env.draw(false,false,true);
+      assert.equal(frames.length,0);
+      env.frameControlTurn=0;
+      env.draw(false);
+      assert.equal(frames.length,1);
+      frames.shift()();
+      assert.equal(renders,1);
+    });
   check('A grouped batch records one deferred draw for all mutations', ({env, frames}) => {
     env.frameBatchContext = {groupPresentation: true};
     env.draw();

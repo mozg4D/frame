@@ -7,7 +7,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
 <meta name="frame-wasm" content="sha256-HuFydAoVN0mB3T2xaVq4VpeP9h2X8Kpu9GLmMtVnFf0=">
-<meta name="frame-version" content="2027 01 jan 13:28">
+<meta name="frame-version" content="2027 01 jan 13:49">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -44177,6 +44177,9 @@ window.frameEngine=(()=>{
     // A one-shot rAF coalesces input events. It never reschedules itself.
     let navigationScene=null,frameNavigation=null,navigationRevision=0,cameraFrameRequested=false;
     function holdSceneFrame(cameraOnly){
+      // A release may restore the joint before its continuation commits the
+      // authored position. Even a queued navigation frame must skip that pose.
+      if(frameControlTurn<0)return true;
       if(cameraOnly)return false;
       if(frameBatchContext?.groupPresentation){
         frameBatchContext.drawRequested=true;
@@ -44201,7 +44204,12 @@ window.frameEngine=(()=>{
           const navigation=cameraFrameRequested;
           pendingFrame=null;cameraFrameRequested=false;
           try{
-            if(!holdSceneFrame(navigation))renderFrame();
+            if(holdSceneFrame(navigation)){
+              cameraFrameRequested=navigation;
+              resolve();
+              return;
+            }
+            renderFrame();
             if(navigation&&gpu&&renderer===gpu){
               const submitted={scene};
               const clear=()=>{if(gpu.navigationFrameFence===submitted)gpu.navigationFrameFence=null;};
@@ -79120,7 +79128,11 @@ return splinePipelinePromise;
           else if (settleResources)
             await settle(allowGesture);
           const batch=!!(policy & Admission.Batch);
-          if(batch&&controlGesture&&(frameControlTurn||pendingFrame)){
+          // The shared range observer sends the desktop release token for
+          // direct calls as well as batches. Its final reply reopens drawing.
+          if(controlTurn<0&&controlGesture===frameRangeGesture&&!tool.annotations.readOnlyHint)
+            frameControlTurn=controlTurn;
+          if(batch&&controlGesture&&frameControlTurn>=0&&(frameControlTurn||pendingFrame)){
             // The next preview can arrive in the same event turn as the live
             // followers. Submit that complete pose before mutating it again.
             const held=frameControlTurn;

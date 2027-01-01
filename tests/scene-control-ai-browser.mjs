@@ -1403,7 +1403,20 @@ export function activate(ctx) {
         badge.dataset.result = owner.name;
       } catch (e) { badge.dataset.result = e.message; }
     };
-    root.append(badge);
+    const range=document.createElement('input');
+    range.type='range';
+    range.id='release-pose';
+    const live=x=>ctx.call('transform.setLiveBatch',{coordinates:'local',items:[{
+      id:range.dataset.joint,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,x,0,0,1]}]});
+    range.oninput=()=>{range.job=live(38)};
+    range.onchange=()=>{
+      range.job=(async()=>{
+        await live(0);
+        await frameEngine.draw(false);
+        await ctx.call('transform.apply',{ids:[range.dataset.joint],coordinates:'world',position:[38,0,0]});
+      })();
+    };
+    root.append(badge,range);
   }, {
     id: 'hud-br',
     mode: 'overlay',
@@ -1453,6 +1466,51 @@ export function activate(ctx) {
     Math.abs(layout1.br.y - (Math.round(layout1.views.h) - 80 - 20)) <= 1 &&
     layout1.br.w === 200 && layout1.br.h === 80 && layout1.br.z === '80',
     layout1);
+
+  const release = await page.evaluate(async()=>{
+    const range=document.querySelector('#release-pose');
+    const {hash}=await frameAI.call('scene.create',{type:'cube',name:'Release joint'});
+    range.dataset.joint=hash;
+    const fire=type=>range.dispatchEvent(new Event(type,{bubbles:true}));
+    const position=()=>frameEngine.pluginLocal(hash)[12];
+    await frameAI.call('edit.history',{action:'clear'});
+    fire('pointerdown');fire('input');await range.job;
+    await frameEngine.draw();
+    const before=position(),submitted=[],queue=GPUQueue.prototype,canvas=GPUCanvasContext.prototype;
+    const submit=queue.submit,acquire=canvas.getCurrentTexture;
+    let active=false;
+    try{
+      canvas.getCurrentTexture=function(){
+        if(this===frameEngine.renderer.context)active=true;
+        return acquire.call(this);
+      };
+      queue.submit=function(buffers){
+        const result=submit.call(this,buffers);
+        if(active){submitted.push(position());active=false;}
+        return result;
+      };
+      fire('pointerup');fire('change');await range.job;
+      // A range settles on a posted task. A pair of animation frames need
+      // not straddle that task, so wait for the actual presentation.
+      await new Promise((resolve,reject)=>{
+        const timer=setTimeout(()=>reject(Error('Range never presented after release')),10000);
+        const inspect=()=>{
+          if(!submitted.length){requestAnimationFrame(inspect);return;}
+          clearTimeout(timer);resolve();
+        };
+        inspect();
+      });
+    }finally{
+      queue.submit=submit;canvas.getCurrentTexture=acquire;
+    }
+    const after=position(),{undoDepth}=await frameAI.call('edit.history',{action:'status'});
+    await frameAI.call('edit.history',{action:'undo'});const undone=position();
+    await frameAI.call('edit.history',{action:'redo'});
+    return {before,after,submitted,undoDepth,undone,redone:position()};
+  });
+  check('No temporary joint pose reaches a canvas between two direct release commands',
+    release.before===38&&release.after===38&&release.submitted.length&&release.submitted.every(x=>x===38),release);
+  check('Release is one reversible edit',release.undoDepth===1&&release.undone===0&&release.redone===38,release);
 
   const badge = page.locator('#hud-br-label');
   await badge.hover();
