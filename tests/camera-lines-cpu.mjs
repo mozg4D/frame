@@ -502,17 +502,18 @@ export async function cameraViewStateChecks(){
   assert.equal(fields.samples,64);
   assert.deepEqual([samples.minimum,samples.maximum,samples.integer],[1,undefined,true]);
   assert.ok(!Object.hasOwn(fields,'denoiser')&&!Object.hasOwn(fields,'quality'));
-  const codecCode=extractFunction(html,'createFrameSplineCodec');
-  const codec=Function('definitions','defaults','FrameParameters',codecCode+';return createFrameSplineCodec(["render"]);')(
-    {render:['Camera','camera',fields]},()=>({}),{validate(_,p){assert.ok(Number.isSafeInteger(p.samples)&&p.samples>=1);}});
-  const roundTrip=params=>codec.decode(codec.encode({type:'render',params}).slice()).params;
+  const cameraDefaults=cameraCore.creationCatalog().byKey.get('render').hashDefaults;
+  const roundTrip=params=>{
+    const bytes=cameraCore.encodeSplineShape({type:'render',params}).slice();
+    return {...cameraDefaults,...cameraCore.decodeSplineShape(bytes).params};
+  };
   const base={'resolution x':123,'resolution y':77,samples:1024,renderer:'Path tracer',environment:'image','environment image':'sky',realtime:'off','realtime during navigation':false};
-  assert.deepEqual(roundTrip(base),base);
+  assert.deepEqual(roundTrip(base),{...cameraDefaults,...base});
   const vp={...base,renderer:'Viewport',samples:50000};
-  assert.deepEqual(roundTrip(vp),vp);
+  assert.deepEqual(roundTrip(vp),{...cameraDefaults,...vp});
   for(const legacy of ['Interactive PI','Interactive GI','Cached GI']){
     const migrated=roundTrip({...base,renderer:legacy,denoiser:'off',quality:85});
-    assert.deepEqual(migrated,base);assert.deepEqual(roundTrip(migrated),base);
+    assert.deepEqual(migrated,{...cameraDefaults,...base});assert.deepEqual(roundTrip(migrated),migrated);
   }
   assert.throws(()=>roundTrip({...base,samples:0}));
   assert.throws(()=>roundTrip({...base,samples:1.5}));

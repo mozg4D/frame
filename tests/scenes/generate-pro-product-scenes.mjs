@@ -63,20 +63,19 @@ export function loadProductionCodecs() {
     const boltLabels = extractStatement(html, 'const boltLabels =');
     const parameterSource = between(html, 'const FrameParameters=(()=>{', 'const FrameFields=(()=>{');
     const authorDataSource = between(html, 'const FrameAuthorData=(()=>{', 'const FrameParameters=(()=>{');
-    const splineSource = between(html, 'function frameCellLoops(', '// The cubic kernel, workers and GPU pipelines are lazy');
     const tagSource = extractStatement(html, 'const tagDefinitions =');
     const validatePhysics = between(html, 'function frameValidatePatchUV(', 'function frameAuthoring(');
     const validateAuthoring = between(html, 'function frameValidateMorphKeys(', 'function frameUIMaterialSlots(');
     // The only host stub is "no optional plugin is loaded". All schema/codec/
     // cage validation below is the shipped implementation, not a second codec.
-    const factory = new Function('types', 'FrameValue', 'FramePlugins', 'K', 'globalThis',
+    const factory = new Function('FrameValue', 'FramePlugins', 'K', 'globalThis',
       boltLabels + '\n' + definitionsSource +
       '\n' + extractStatement(html, 'const defaults = (type,') + '\n' +
-      authorDataSource + parameterSource + tagSource + splineSource +
-      '\nconst S=createFrameSplineCodec(types);const FrameSpline={encodeShape:S.encode,K:()=>K};\n' +
+      authorDataSource + parameterSource + tagSource +
+      '\nconst FrameSpline={encodeShape:globalThis.frameWasm.encodeSplineShape,K:()=>K};\n' +
       validatePhysics + validateAuthoring +
-      '\nreturn {S,plants:FramePlants,definitions,validateAuthoring:frameValidateAuthoring,validateAuthorData:FrameAuthorData.envelope};');
-    return {H, K, ...factory(shapeTypes, H.values, {owner: () => null}, K, {frameWasm})};
+      '\nreturn {plants:FramePlants,definitions,validateAuthoring:frameValidateAuthoring,validateAuthorData:FrameAuthorData.envelope};');
+    return {H, K, frameWasm, ...factory(H.values, {owner: () => null}, K, {frameWasm})};
   })();
 }
 
@@ -508,7 +507,7 @@ function landscapeScene(plants) {
   return s;
 }
 
-async function encodeScene(s,{H,S,validateAuthoring,validateAuthorData}) {
+async function encodeScene(s,{H,frameWasm,validateAuthoring,validateAuthorData}) {
   const {K,T}=H,records=[],seen=new Set();
   const put=(key,type,value)=>{
     assert(!seen.has(key),'Duplicate HASH address '+key);seen.add(key);records.push({id:key,type,value});
@@ -526,7 +525,7 @@ async function encodeScene(s,{H,S,validateAuthoring,validateAuthorData}) {
     field(n.hash,'matrix',T.float64,Float64Array.from(n.matrix));
     if(n.pivot)field(n.hash,'pivot',T.float64,Float64Array.from(n.pivot));
     field(n.hash,'flags',T.bytes,Uint8Array.of((n.visible===false?0:1)|(n.enabled===false?0:2)));
-    if(shapeTypes.includes(n.type))field(n.hash,'spline',T.bytes,S.encode({type:n.type,params:n.params,...n.data?{data:n.data}:{}}));
+    if(shapeTypes.includes(n.type))field(n.hash,'spline',T.bytes,frameWasm.encodeSplineShape({type:n.type,params:n.params,...n.data?{data:n.data}:{}}));
     if(n.mesh){field(n.hash,'positions',T.float32,n.mesh.positions);field(n.hash,'indices',T.uint32,n.mesh.indices);}
     if(n.light)field(n.hash,'light',T.float64,Float64Array.from(n.light));
     if(n.authoring){validateAuthoring(n.authoring);field(n.hash,'parameters',T.value,n.authoring);}

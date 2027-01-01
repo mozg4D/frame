@@ -80,6 +80,7 @@ const char* fileErrorCode(FileError err) noexcept {
 }
 
 std::string_view modelParser(std::string_view filename) noexcept {
+    if (filename.find('\0') != std::string_view::npos) return {};
     filename = filename.substr(0, filename.find_first_of("?#"));
     const auto dot = filename.rfind('.');
     if (dot == std::string_view::npos) return {};

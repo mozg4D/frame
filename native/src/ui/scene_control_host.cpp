@@ -337,7 +337,7 @@ const FrameSceneControl = (() => {
   const {entries,makeDefaultConfig,validateOpts,computeOverlayRect,surfaceSnapshot,register,list,
    autoEntries,defaultMounted,mountDefaultInto,clearMounted,releaseSlot,syncSlotNav,invokeMount,
    effectiveDefaultOverlay,resolvedModeOf,allowsNavigation,report,observeRange}=createControlSurfaces({
-    readDefaultMode:()=>defaultMode, isInline:()=>hostMetrics.playerInline, onControlSettled:turn=>post({type:'controlSettled',turn}),
+    readDefaultMode:()=>defaultMode, isInline:()=>hostMetrics.playerInline, onControlSettled:(turn,gesture)=>post({type:'controlSettled',turn,gesture}),
     validateSurface(opts,isPatch) {
       const entries = host.validate(isPatch,...Object.entries(opts).flat());
       if (typeof entries === 'string') throw TypeError(entries);
@@ -2416,6 +2416,9 @@ bool SceneControlHost::pump(editor::CommandBus& bus,
         const auto& j = req.payload;
         if (req.kind == "controlSettled") {
             const double turn = j.getNumber("turn");
+            const double serial = j.getNumber("gesture");
+            if (turn == 0 && serial > 0 && serial < 0x1p64 && std::floor(serial) == serial)
+                scene.finishControlGesture(static_cast<u64>(serial));
             if (pendingTurn_ != 0 && (turn == 0 || pendingTurn_ == turn)) {
                 mutated = true;
                 pendingTurn_ = 0;
@@ -2444,10 +2447,11 @@ bool SceneControlHost::pump(editor::CommandBus& bus,
             continue;
         }
         const auto mark = scene.undoMark();
+        const double rawGesture = j.getNumber("controlGesture");
+        const u64 gesture = rawGesture > 0 && rawGesture < 0x1p64 && rawGesture == std::floor(rawGesture)
+            ? static_cast<u64>(rawGesture) : 0;
         const auto record = [&] {
-            const double gesture = j.getNumber("controlGesture");
-            if (gesture > 0 && gesture < 0x1p64 && gesture == std::floor(gesture))
-                scene.recordControlSample(static_cast<u64>(gesture), mark);
+            if (gesture) scene.recordControlSample(gesture, mark);
         };
         if (req.kind == "declWidget") {
             const auto* pid = j.findKey("programId");
@@ -2481,7 +2485,11 @@ bool SceneControlHost::pump(editor::CommandBus& bus,
         }
 
         editor::ai_detail::BatchProjection batch{};
+        const auto* direct = gesture && req.kind == "aiCall" ? editor::publicCommand(req.tool) : nullptr;
+        const bool preview = gesture && scene.beginControlSample(
+            gesture, direct ? direct->operation : editor::Operation::Batch);
         const std::string respJson = editor::executeFrameAiRequest(req.payload, req.isolated, bus, scene, nullptr, &batch);
+        if (preview) scene.endControlPreview();
         record();
         if (req.kind == "aiBatch" || (req.kind == "aiCall" && !editor::isReadOnlyToolName(req.tool))) {
             const double turn = j.getNumber("deferFrame");

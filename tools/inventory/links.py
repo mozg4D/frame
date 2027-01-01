@@ -382,7 +382,7 @@ def require_spline_links(pc, web, objects, functions, exports, refs, *, tangent_
                         ['tangent_ends', 'set_soft']),
         'tangentCarry': ('spline_authoring::TangentCarry::apply', 'spline_edit::ControlDrag::setHandle',
                          ['carry_handles', 'transform_v1']),
-        'splineBoundary': ('(anonymous namespace)::readBoundaries', 'decodeSplineBlob', ['boundaries', 'delete_elements', 'set_sequence']),
+        'splineBoundary': ('(anonymous namespace)::readBoundaries', 'decodeSplineBlob', ['shape_v1', 'delete_elements', 'set_sequence']),
     }
     result = {}
     for key, (decision, caller, names) in operations.items():
@@ -537,7 +537,7 @@ def require_clearance_links(pc, web, objects, functions, exports, refs):
     shared = {'frame::clearance::' + name for name in
               ('nearestPrepared', 'triangleTriangleDistance', 'computeSweptClearance')}
     impl = shared | {'frame::clearance::groupParts', 'frame::clearance::normalizeDirection'}
-    abi = {'frame_wasm_clearance_parts_v1', 'frame_wasm_clearance_copies_v1',
+    abi = {'frame_wasm_clearance_parts_v1', 'frame_wasm_measure_geometry_v1',
            'frame_wasm_clearance_measure_v1', 'frame_wasm_clearance_plan_v1'}
     # LTO folds the projection loop into the shared measurement. Trace its
     # source binding and require the live grouping, projection and motion kernels.
@@ -1589,7 +1589,7 @@ def require_gizmo_gesture_links(pc, web, objects, functions, exports, refs):
     """Verify portable Gizmo Math & Gesture Session linked across Desktop and WASM."""
     needed_objs = {'gizmo_math.cpp', 'transform_gizmo.cpp'}
     abis = ('frame_wasm_marquee_clip_6p_v1',
-            'frame_wasm_bounds_flash_clip_v1',
+            'frame_wasm_bounds_flash_batch_v1',
             'frame_wasm_native_helper_v1',
             'frame_wasm_gizmo_math_v1',
             'frame_wasm_gesture_policy_v1')
@@ -1659,7 +1659,7 @@ def link_report(registry, sources, desktop, wasm_dir):
         if (' ??$referencesIn@V?$basic_string_view@D' in line and '@doc@frame@@YA?AV?$vector@UReference@doc@frame@@' in line
                 and ' f ' in line and line.endswith('documentation.cpp.obj')):
             pc.add('frame::doc::referencesIn')
-        if (' ?readBoundaries@?A0x' in line and '@frame@@' in line and 'BoundaryEdges@' in line and
+        if (' ?readBoundaries@?A0x' in line and '@frame@@' in line and 'SplineCageData@' in line and
                 ' f ' in line and line.endswith(':spline_patch.cpp.obj')):
             pc.add('frame::(anonymous namespace)::readBoundaries')
         if (' ?scanlines@?A0x' in line and '@io@frame@@' in line and 'RadianceImage@' in line and

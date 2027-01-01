@@ -182,6 +182,8 @@ set(CORE_IO_EXPORTS
     _frame_wasm_doc_v1
     _frame_wasm_instance_local_v1
     _frame_wasm_inspect_groups_v1
+    _frame_wasm_measure_relative_v1
+    _frame_wasm_measure_geometry_v1
     _frame_wasm_measure_points_v1
     _frame_wasm_light_profiles_v1
     _frame_wasm_studio_fill_v1
@@ -341,7 +343,8 @@ set(CORE_IO_EXPORTS
     _frame_wasm_spline_points_v1
     _frame_wasm_spline_pick_v1
     _frame_wasm_spline_insert_v1
-    _frame_wasm_spline_boundaries
+    _frame_wasm_spline_shape_v1
+    _frame_wasm_spline_target_v1
     _frame_wasm_spline_primitive
     _frame_wasm_spline_font_control_bytes
     _frame_wasm_spline_font_needed
@@ -436,7 +439,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_author_ledger
     _frame_wasm_author_validate_text
     _frame_wasm_clearance_parts_v1
-    _frame_wasm_clearance_copies_v1
     _frame_wasm_clearance_measure_v1
     _frame_wasm_belt_route
     _frame_wasm_hash_validate_plan_v1
@@ -466,7 +468,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_doc_session_mesh_meta_v1
     _frame_wasm_doc_session_views_v1
     _frame_wasm_marquee_clip_6p_v1
-    _frame_wasm_bounds_flash_clip_v1
+    _frame_wasm_bounds_flash_batch_v1
     _frame_wasm_native_helper_v1
     _frame_wasm_gizmo_math_v1
     _frame_wasm_gesture_policy_v1

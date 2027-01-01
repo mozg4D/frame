@@ -772,17 +772,16 @@ ArrowNudgeResult computeArrowKeyDelta(const ArrowNudgeInput& in) noexcept {
     return out;
 }
 
-void clipProjectedBoundsFlash(const std::array<BoundsClipCorner, 8>& corners,
-                              f64 nearP,
-                              f64 farP,
-                              f64 rectX0,
-                              f64 rectY0,
-                              f64 rectW,
-                              f64 rectH,
-                              f32 insetPx,
-                              bool allowSurroundingFallback,
-                              std::vector<BoundsFlashSegment>& outSegments) {
-    outSegments.clear();
+u32 clipProjectedBoundsFlash(const BoundsFlashView& view, Vec3d lo, Vec3d hi,
+                             BoundsFlashEdges& out, const Mat4d* frame) noexcept {
+    const auto& camera = view.projection;
+    const auto rectW = camera.width, rectH = camera.height;
+    const auto rectX0 = view.origin.x, rectY0 = view.origin.y;
+    const auto nearP = view.nearP, farP = view.farP;
+    const f64 invY = 1.0 / camera.halfHeight, invX = invY / (rectW / rectH);
+    struct BoundsClipCorner { f64 x, y, z, w; };
+    BoundsClipCorner corners[8];
+    u32 size = 0;
     auto evalPlanes = [&](const BoundsClipCorner& p, f64 outP[6]) noexcept {
         outP[0] = p.w + p.x;
         outP[1] = p.w - p.x;
@@ -791,9 +790,20 @@ void clipProjectedBoundsFlash(const std::array<BoundsClipCorner, 8>& corners,
         outP[4] = p.z - nearP;
         outP[5] = farP - p.z;
     };
-    auto isFiniteCorner = [](const BoundsClipCorner& p) noexcept {
-        return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) && std::isfinite(p.w);
-    };
+    f64 planes[8][6];
+    u32 outside = 63;
+    for (u32 i = 0; i < 8; ++i) {
+        const Vec3d p{(i & 1) ? hi.x : lo.x, (i & 2) ? hi.y : lo.y, (i & 4) ? hi.z : lo.z};
+        const auto v = camera.coordinates(frame ? frame->transformPoint(p) : p);
+        auto& c = corners[i];
+        c = {v.x * invX, v.y * invY, v.z, camera.ortho ? 1.0 : v.z};
+        if (!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z)) return 0;
+        evalPlanes(c, planes[i]);
+        for (u32 k = 0; k < 6 && outside; ++k) {
+            if (planes[i][k] >= 0.0) outside &= ~(1u << k);
+        }
+    }
+    if (outside) return 0;
 
     constexpr u32 kEdges[12][2] = {
         {0,1},{0,2},{0,4},{1,3},{1,5},{2,3},
@@ -802,10 +812,8 @@ void clipProjectedBoundsFlash(const std::array<BoundsClipCorner, 8>& corners,
     for (const auto& e : kEdges) {
         const BoundsClipCorner& p = corners[e[0]];
         const BoundsClipCorner& q = corners[e[1]];
-        if (!isFiniteCorner(p) || !isFiniteCorner(q)) continue;
-        f64 A[6]{}, B[6]{};
-        evalPlanes(p, A);
-        evalPlanes(q, B);
+        const auto& A = planes[e[0]];
+        const auto& B = planes[e[1]];
         f64 tLo = 0.0, tHi = 1.0;
         for (int k = 0; k < 6; ++k) {
             if (A[k] < 0.0 && B[k] < 0.0) { tHi = -1.0; break; }
@@ -826,32 +834,19 @@ void clipProjectedBoundsFlash(const std::array<BoundsClipCorner, 8>& corners,
         const Vec2d p0 = toPx(tLo);
         const Vec2d p1 = toPx(tHi);
         if (std::isfinite(p0.x) && std::isfinite(p0.y) && std::isfinite(p1.x) && std::isfinite(p1.y)) {
-            outSegments.push_back({p0, p1});
+            out[size++] = {p0, p1};
         }
     }
 
-    if (!outSegments.empty() || !allowSurroundingFallback) return;
-
-    f64 cp[8][6]{};
-    for (u32 i = 0u; i < 8u; ++i) {
-        if (!isFiniteCorner(corners[i])) return;
-        evalPlanes(corners[i], cp[i]);
-    }
-    for (int k = 0; k < 6; ++k) {
-        bool allOut = true;
-        for (u32 i = 0u; i < 8u; ++i) {
-            if (cp[i][k] >= 0.0) { allOut = false; break; }
-        }
-        if (allOut) return;
-    }
+    if (size || frame) return size;
 
     bool intersects = false;
     constexpr u32 kFaces[6][4] = {
         {0,1,3,2},{4,5,7,6},{0,1,5,4},{2,3,7,6},{0,2,6,4},{1,3,7,5}
     };
     for (const auto& face : kFaces) {
-        BoundsClipCorner poly[16]{};
-        BoundsClipCorner next[16]{};
+        // Each plane adds at most one vertex to a convex quadrilateral.
+        BoundsClipCorner poly[4 + 6], next[4 + 6];
         int count = 4;
         for (int i = 0; i < 4; ++i) poly[i] = corners[face[i]];
         for (int k = 0; k < 6 && count > 0; ++k) {
@@ -864,8 +859,8 @@ void clipProjectedBoundsFlash(const std::array<BoundsClipCorner, 8>& corners,
                 evalPlanes(b, pb);
                 const f64 da = pa[k];
                 const f64 db = pb[k];
-                if (da >= 0.0 && nextCount < 16) next[nextCount++] = a;
-                if ((da >= 0.0) != (db >= 0.0) && nextCount < 16) {
+                if (da >= 0.0) next[nextCount++] = a;
+                if ((da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0)) {
                     const f64 t = da / (da - db);
                     next[nextCount++] = {
                         a.x + (b.x - a.x) * t,
@@ -904,16 +899,17 @@ void clipProjectedBoundsFlash(const std::array<BoundsClipCorner, 8>& corners,
     }
 
     if (intersects) {
-        const f64 insetD = static_cast<f64>(insetPx);
+        const f64 insetD = view.insetPx;
         const f64 x0 = rectX0 + insetD;
         const f64 y0 = rectY0 + insetD;
         const f64 x1 = std::max(x0, rectX0 + rectW - insetD);
         const f64 y1 = std::max(y0, rectY0 + rectH - insetD);
-        outSegments.push_back({{x0, y0}, {x1, y0}});
-        outSegments.push_back({{x1, y0}, {x1, y1}});
-        outSegments.push_back({{x1, y1}, {x0, y1}});
-        outSegments.push_back({{x0, y1}, {x0, y0}});
+        out[size++] = {{x0, y0}, {x1, y0}};
+        out[size++] = {{x1, y0}, {x1, y1}};
+        out[size++] = {{x1, y1}, {x0, y1}};
+        out[size++] = {{x0, y1}, {x0, y0}};
     }
+    return size;
 }
 
 bool clipSegmentTo6Planes(const std::array<f64, 4>& a,

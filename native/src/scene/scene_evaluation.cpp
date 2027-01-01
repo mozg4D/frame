@@ -595,11 +595,6 @@ void SceneStore::collectPatchSources(EntityId owner, std::vector<SplineCageData>
     }
 }
 
-static bool patchControlOrigin(const SplineCageData& cage, Vec3d& origin, SplineCageData::Bounds* controls = nullptr) {
-    const auto hull = cage.controlBounds(controls);
-    return hull.valid() && fast_patch::controlOrigin(hull.min, hull.max, origin, 0.001);
-}
-
 bool SceneStore::resolvePatchCells(EntityId surface, std::span<const u32> cells,
     const std::function<bool(EntityId, std::span<const SplineCell>, std::span<const u32>)>& visit,
     std::string& error) const {
@@ -616,7 +611,7 @@ bool SceneStore::resolvePatchCells(EntityId surface, std::span<const u32> cells,
             // Single-source evaluation rebases before resolving. Merged
             // surfaces resolve each transformed source before concatenation.
             Vec3d origin{};
-            if (cages.size() == 1 && patchControlOrigin(cage, origin))
+            if (cages.size() == 1 && fast_patch::controlOrigin(cage, origin, nullptr, .001))
                 for (auto& v : cage.vertices) v.pos = v.pos - origin;
             rescaleSplineCage(cage, 1000.);
             cage.sourceCells = resolveSplineCells(cage);
@@ -675,7 +670,7 @@ bool SceneStore::resolvePatchSources(EntityId owner, SplineCageData* surface, st
             // Rebased evaluation resolves after shifting, unlike authoring masks.
             Vec3d origin;
             if (!infer) *surface = std::move(cage);
-            else if (!patchControlOrigin(*surface, origin)) surface->sourceCells = std::move(cage.sourceCells);
+            else if (!fast_patch::controlOrigin(*surface, origin, nullptr, .001)) surface->sourceCells = std::move(cage.sourceCells);
         }
     }
     if (merge) {
@@ -729,6 +724,10 @@ bool SceneStore::buildGeneratorCage(EntityId owner, ProfileSurface& out, Profile
         if (inputs.size() != before) out.consumed.push_back(child);
         if (gen.type == SplineShapeType::Sweep && inputs.size() == 2) break;
     }
+    // An empty generator or an unfinished Sweep is still being authored.
+    // It has no output and no diagnostic until its inputs are present.
+    if (purpose == ProfilePurpose::Display && (inputs.empty() || (gen.type == SplineShapeType::Sweep && inputs.size() < 2)))
+        return false;
     if (purpose == ProfilePurpose::MakeEditable && gen.type != SplineShapeType::Sweep && inputs.size() > 1) {
         for (const auto& input : inputs) {
             if (!spline_generators::buildGeneratorCageMeters(gen, {&input, 1}, out.sources.emplace_back(), &out.error)) return false;
@@ -911,20 +910,21 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         SplineCageData::Bounds controls;
         bool ready = false;
     };
-    auto prepareSurface = [&](SurfaceTask& task, const SplineCageData& cage, SplinePatchOptions opts, CanonicalMesh& mesh) {
+    auto prepareSurface = [&](SurfaceTask& task, const SplineCageData& cage, SplinePatchOptions opts,
+                              CanonicalMesh& mesh, std::string* error = nullptr) {
         // Keep the authored controls in Float64 and evaluate a distant cage
         // around its own origin. Both compute and CPU consumers plan in mm.
         SplineCageData shifted;
         const auto* source = &cage;
-        if (patchControlOrigin(cage, task.origin, &task.controls)) {
+        if (fast_patch::controlOrigin(cage, task.origin, &task.controls, .001, opts.mode == SplinePatchMode::Cad)) {
             shifted = cage;
             for (auto& v : shifted.vertices) v.pos = v.pos - task.origin;
             source = &shifted;
         }
-        if (evaluate) task.ready = task.work.prepare(*source, opts);
+        if (evaluate) task.ready = task.work.prepare(*source, opts, error);
         else {
             opts.coordScale = 1000.;
-            task.ready = evaluateSplinePatch(*source, opts, mesh);
+            task.ready = evaluateSplinePatch(*source, opts, mesh, error);
         }
     };
     auto finishSurface = [&](SurfaceTask& task, CanonicalMesh& mesh) {
@@ -1419,6 +1419,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         EntityId owner;
         SurfaceTask surface;
         CanonicalMesh mesh;
+        std::string error;
         bool built = false, hasInputs = false, planar = false;
     };
     const auto activeSurface = [&](u32 i) {
@@ -1426,7 +1427,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         return (flags_[i] & kEntityEnabled) && (!scoped || changedOwners.contains(id) || lodOnlyIds.contains(id));
     };
     const auto isProfile = [](EntityKind k) {
-        return k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep;
+        return k != EntityKind::SplinePatch && editor::profileGenerator(k);
     };
     std::vector<ProfileTask> profiles;
     size_t nextProfile = 0;
@@ -1445,10 +1446,13 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 ProfileSurface source;
                 task.built = buildGeneratorCage(task.owner, source, ProfilePurpose::Display);
                 task.hasInputs = !source.consumed.empty();
-                if (!task.built) continue;
+                if (!task.built) {
+                    task.error = std::move(source.error);
+                    continue;
+                }
                 task.planar = !source.planar.indices.empty();
                 if (task.planar) task.mesh = std::move(source.planar);
-                else prepareSurface(task.surface, source.cage, {}, task.mesh);
+                else prepareSurface(task.surface, source.cage, {}, task.mesh, &task.error);
             }
         };
         const u32 count = static_cast<u32>(profiles.size());
@@ -1456,7 +1460,10 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         else build(0, count);
     };
     for (u32 i = 0; i < n; ++i) {
-        if (!activeSurface(i)) continue;
+        if (!activeSurface(i)) {
+            if (!(flags_[i] & kEntityEnabled) && isProfile(kinds_[i])) clearEntityError(entityIds_[i]);
+            continue;
+        }
         const EntityId id = entityIds_[i];
         const EntityKind k = kinds_[i];
         if (k == EntityKind::Spline || k == EntityKind::SplinePatch) {
@@ -1466,6 +1473,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             auto& task = profiles[nextProfile++];
             if (!task.built) {
                 const auto* ep = extrudeParams(id);
+                setEntityError(id, std::move(task.error));
                 // A removed profile clears even a previously valid fillet.
                 if (!ep || !task.hasInputs ||
                     std::max({ep->startBevelSize, ep->endBevelSize, ep->bevelSize}) <= 0)
@@ -1475,9 +1483,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             auto& generated = task.mesh;
             if (task.planar) resolvedSplineSummaries_.erase(id.raw);
             else if (!finishSurface(task.surface, generated)) {
+                setEntityError(id, task.error.empty() ? "Generator surface evaluation failed" : std::move(task.error));
                 clearGeneratedMesh(id);
                 continue;
             } else resolvedSplineSummaries_[id.raw].controls = task.surface.controls;
+            clearEntityError(id);
             if (k == EntityKind::Extrude && !explicitPivots_[i] && generated.bounds.min.x <= generated.bounds.max.x) {
                 if (localPivots_[i] == SceneFrame{}) {
                     const auto& p = generated.bounds.min;

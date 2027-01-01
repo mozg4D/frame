@@ -936,7 +936,47 @@ static void testSplinePatchGenerator() {
         bytes[5] = bytes[6] = 255;
         CHECK(!decodeSplineBlob(bytes, restored), "SLP1 rejects an impossible count before reserving rows");
     }
-    // 1. Curved cube cage round-trip via SPL1 binary blob
+    {
+        SplineAuthoringBlob source{}, restored{};
+        source.type = SplineShapeType::Spline;
+        source.params.push_back({"label", std::string("ok")});
+        auto& data = source.data.emplace();
+        data.vertices = {{"v1", {}}, {"v2", {1., 0., 0.}}};
+        data.segments = {{"e", 0, 1, {}, {}, "q"}};
+        data.sequences = {{"q", false, 0, {0}}};
+        data.freeHandles = {{0, {}, {}}, {1, {}, {}}};
+        std::vector<u8> bytes;
+        CHECK(encodeSplineBlob(source, bytes) && decodeSplineBlob(bytes, restored), "Valid SLP1 author record");
+        bool unsupported = false;
+        auto bad = bytes;
+        bad[4] = 255;
+        CHECK(!decodeSplineBlob(bad, restored, nullptr, &unsupported) && unsupported &&
+              !decodeSplineBlob(std::span(bad).first(4), restored, nullptr, &unsupported) && !unsupported,
+              "Only unknown formats are skippable");
+        bad = bytes;
+        bad[9] = 0xff;
+        CHECK(!decodeSplineBlob(bad, restored), "Invalid SLP1 UTF-8");
+        bad = bytes;
+        bad[bad.size() - 56] = 0;
+        CHECK(!decodeSplineBlob(bad, restored), "Duplicate free handles are invalid");
+        bad = bytes;
+        bad[bad.size() - 124] = 1;
+        CHECK(!decodeSplineBlob(bad, restored), "The first vertex must start the stored sequence");
+    }
+    {
+        SplineAuthoringBlob restored{};
+        std::vector<u8> bytes;
+        for (auto type : {SplineShapeType::Square, SplineShapeType::Cylinder}) {
+            CHECK(encodeSplineBlob(type, {}, nullptr, 1., bytes), "Encode primitive without cage");
+            bytes.push_back(1);
+            CHECK(decodeSplineBlob(bytes, restored) && restored.type == type && !restored.data,
+                  "Primitive extension leaves fields unchanged");
+        }
+        CHECK(encodeSplineBlob(SplineShapeType::Spline, {}, nullptr, 1., bytes), "Encode spline without cage");
+        bytes.push_back(1);
+        CHECK(!decodeSplineBlob(bytes, restored), "Non-primitive extension is invalid");
+    }
+    // 1. Curved cube cage round-trip via SLP1 binary blob
     SplineAuthoringBlob blob{};
     blob.type = SplineShapeType::SplinePatch;
     blob.params.push_back({"fsubdivision", 6.0});
@@ -985,16 +1025,9 @@ static void testSplinePatchGenerator() {
     {
         constexpr u32 endpoints[] = {0,1, 1,2, 0,2, 0,1, 3,4, 3,4};
         constexpr u32 implicit[] = {0};
-        const std::vector<u8> legacy{1,0,0,0, 3,0,0,0, 0,0,0,0, 1,0,0,0, 2,0,0,0};
-        auto v3 = legacy;
-        CHECK(resolveSplineCells(5, endpoints, 3, v3, {}) && v3[8] == 6 && v3[12] == 2 && v3[16] == 5,
-              "Vertex slots resolve to the last parallel edge and a reversed closing edge");
         const std::vector<u8> wire{
             2,0,0,0, 1,0,0,0, 3,0,0,0, 0,0,0,0,0, 1,0,0,0,0, 2,0,0,0,0,
             1,0,0,0, 2,0,0,0, 4,0,0,0,0, 5,0,0,0,1};
-        auto projected = wire;
-        CHECK(resolveSplineCells(5, endpoints, 4, projected, implicit) && projected[12] == 3 && projected[26] == 1 &&
-              resolveSplineCells(5, endpoints, 4, projected, {}), "Indexed rims project once and keep parallel edges distinct");
         SplineCageData cage;
         cage.vertices.resize(5);
         for (size_t i = 0; i < std::size(endpoints); i += 2) {
@@ -1003,24 +1036,24 @@ static void testSplinePatchGenerator() {
             edge.b = endpoints[i+1];
         }
         size_t used = 0;
-        auto packet = projected;
+        auto packet = wire;
         packet.push_back(93);
-        CHECK(readSplineCells(packet, cage, used) && used == projected.size() && cage.sourceCells.size() == 2 &&
+        CHECK(readSplineCells(packet, cage, used, implicit) && used == wire.size() && cage.sourceCells.size() == 2 &&
               validSplineBoundaries(cage), "Edit packet stops at the first byte after the last cell");
-        CHECK(!resolveSplineCells(5, endpoints, 4, packet, {}), "Persisted cell section must end at the last reference");
+        const auto& rim = cage.sourceCells[0].loops[0];
+        CHECK(rim[0].edge == 3 && rim[1].edge == 1 && rim[2].edge == 2 && rim[2].reversed,
+              "Vertex slots resolve to the last parallel edge and a reversed closing edge");
         bool truncation = true;
-        for (size_t i = 0; i < projected.size(); ++i)
-            truncation &= !resolveSplineCells(5, endpoints, 4, std::span(projected).first(i), {});
+        for (size_t i = 0; i < wire.size(); ++i)
+            truncation &= !readSplineCells(std::span(wire).first(i), cage, used, implicit);
         CHECK(truncation, "Every truncated prefix refuses admission");
         for (u8 flag : {u8{0},u8{2}}) {
-            auto invalid = projected;
+            auto invalid = wire;
             invalid.back() = flag;
-            CHECK(!resolveSplineCells(5, endpoints, 4, invalid, {}) && !readSplineCells(invalid, cage, used),
-                  "Disconnected and non-boolean references fail in both routes");
+            CHECK(!readSplineCells(invalid, cage, used, implicit), "Disconnected and non-boolean references fail");
         }
-        auto doubled = wire;
         constexpr u32 duplicate[] = {0,0};
-        CHECK(!resolveSplineCells(5, endpoints, 4, doubled, duplicate), "Projection ordinals cannot alias");
+        CHECK(!readSplineCells(wire, cage, used, duplicate), "Projection ordinals cannot alias");
     }
 
     // 2. Evaluate the exact authored settings admitted by the file codec.
@@ -4384,8 +4417,8 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                     split.interp = MorphInterp::Arc;
                     split.deltas = {{3,{2,1,4}},{5,{2,1,4}}};
                     const auto controls = morph_math::evaluateModel(polygon.buildMathModel(0));
-                    const auto* point = controls.find("3");
-                    CHECK(point && length(*point - Vec3d{42,1,4}) < 1e-8 && controls.size() == 5,
+                    const auto* splitPoint = controls.find("3");
+                    CHECK(splitPoint && length(*splitPoint - Vec3d{42,1,4}) < 1e-8 && controls.size() == 5,
                           "Polygon Morph applies the shared logical vertex delta once across split shading aliases");
                 }
 
@@ -6596,6 +6629,45 @@ static void testCadInteractiveSplinesAndGenerators(JobSystem& jobs) {
           "Sweep along a Helix succeeds");
     const f64 swpVol = cad::computeSignedMeshVolume(sweepMesh);
     CHECK(swpVol > 0.1, "Helix Sweep produces positive watertight volume");
+
+    // An unconfigured generator is intentionally empty. A failed evaluator
+    // has an error, and a later successful publication owns its removal.
+    {
+        SceneStore fixture;
+        std::vector<CanonicalMesh> geometry;
+        std::vector<u32> changed;
+        EntityCreateDesc row{};
+        row.kind = EntityKind::Sweep;
+        const auto sweep = fixture.createEntity(row);
+        fixture.setSweepParams(sweep, {}, false);
+        row = {};
+        row.kind = EntityKind::Spline;
+        row.parent = sweep;
+        row.splineData.cage = spline_edit::makeCircleSpline(0.15, 2);
+        fixture.createEntity(row);
+        auto run = [&](bool reject) {
+            fixture.evaluateHierarchy(jobs);
+            SceneStore::GpuSplinePatchFn callback;
+            if (reject) callback = [](RmfRibbonWork&, CanonicalMesh&) { return false; };
+            fixture.evaluateCadGenerators(geometry, changed, callback, {}, &jobs);
+        };
+        auto published = [&] { return fixture.meshIndices()[fixture.toDense(sweep)] < geometry.size(); };
+        run(false);
+        CHECK(!published() && !fixture.effectiveObjectError(sweep), "An incomplete Sweep is not an error");
+        row.splineData.cage = helixPath(0.7, 2.0, 1.5);
+        fixture.createEntity(row);
+        run(true);
+        CHECK(!published() && fixture.effectiveObjectError(sweep), "A failed Sweep cannot silently disappear");
+        fixture.setEnabled(sweep, false);
+        run(true);
+        CHECK(!fixture.effectiveObjectError(sweep), "A disabled Sweep has no live build error");
+        fixture.setEnabled(sweep, true);
+        run(true);
+        CHECK(fixture.effectiveObjectError(sweep), "A second failed publication reports the error again");
+        fixture.setSweepParams(sweep, {.parallelMovement = true}, false);
+        run(false);
+        CHECK(published() && !fixture.effectiveObjectError(sweep), "Repaired Sweep clears its previous error");
+    }
 
     // 4. Live SceneStore + CommandBus CAD evaluation + Make Editable + Undo
     SceneStore sc;
@@ -12625,7 +12697,8 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
         persp.setTargetAndAngles({0.0, 0.0, 0.0}, 0.0, 0.0, 3.0);
         const Vec4f pane{10.0f, 20.0f, 410.0f, 220.0f};
         editor::GizmoDrawList dl{};
-        app::appendProjectedBoundsFlashBox({-200.0, -200.0, -200.0}, {200.0, 200.0, 200.0}, persp, pane, 1.0f, 255u, dl);
+        const auto flashView = app::boundsFlashPane(persp, pane, 1.0f);
+        app::appendProjectedBoundsFlashBox({-200.0, -200.0, -200.0}, {200.0, 200.0, 200.0}, flashView, 255u, dl);
         CHECK(dl.lines.size() == 4u, "Surrounding AABB emits 4 viewport-bounded flash lines");
         bool allBounded = (dl.lines.size() == 4u);
         for (const auto& ln : dl.lines) {
@@ -12639,12 +12712,22 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
         CHECK(allBounded, "Surrounding AABB flash lines are #ffda00 and strictly within pane rect");
 
         dl.clear();
-        app::appendProjectedBoundsFlashBox({100.0, 100.0, 100.0}, {120.0, 120.0, 120.0}, persp, pane, 1.0f, 255u, dl);
+        app::appendProjectedBoundsFlashBox({100.0, 100.0, 100.0}, {120.0, 120.0, 120.0}, flashView, 255u, dl);
         CHECK(dl.lines.empty(), "Outside frustum AABB emits 0 flash lines");
 
         dl.clear();
-        app::appendProjectedBoundsFlashBox({-1.0, -1.0, 20.0}, {1.0, 1.0, 30.0}, persp, pane, 1.0f, 255u, dl);
+        app::appendProjectedBoundsFlashBox({-1.0, -1.0, 20.0}, {1.0, 1.0, 30.0}, flashView, 255u, dl);
         CHECK(dl.lines.empty(), "Behind-camera AABB emits 0 flash lines");
+
+        SceneStore store;
+        app::SceneAssets assets;
+        EntityCreateDesc group{};
+        group.kind = EntityKind::Group;
+        std::vector<EntityId> roots;
+        for (int i = 0; i < 129; ++i) roots.push_back(store.createEntity(group));
+        store.setSelectionWithPrimary(roots, roots.front());
+        app::appendSelectionBoundsFlashForPane(store, assets, persp, pane, 1.0f, 255u, dl);
+        CHECK(dl.lines.size() == 12u * roots.size(), "Every selected root keeps its own projected box");
     }
 #endif
 
@@ -14843,8 +14926,8 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                     "    slider = document.createElement('input'); slider.type = 'range';"
                     "    slider.onchange = async () => {"
                     "      await ctx.api.call('transform.setLiveBatch',{items:[{id:'" + gX + "',position:[0,0,0]}]});"
-                    "      await ctx.api.batch([{ name:'transform.apply',args:{ids:['" + gX + "'],position:[250,0,0]} }],{atomic:true});"
-                    "      await ctx.api.call('transform.setLiveBatch',{items:[{id:'" + gN + "',position:[250,125,60]}]});"
+                    "      await ctx.api.batch([{ name:'transform.apply',args:{ids:['" + gX + "'],position:[300,0,0]} }],{atomic:true});"
+                    "      await ctx.api.call('transform.setLiveBatch',{items:[{id:'" + gN + "',position:[300,125,60]}]});"
                     "    };"
                     "    root.append(h, slider);"
                     "  });"
@@ -14932,22 +15015,28 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                     }
                     CHECK(false, "Range changes must finish");
                 };
+                const auto rigPose = [&] {
+                    return std::array{sc.localFrames()[sc.toDense(idX)], sc.localFrames()[sc.toDense(idY)],
+                                      sc.localFrames()[sc.toDense(idN)]};
+                };
+                const auto initialPose = rigPose();
                 bool sawReset = false, sawBatch = false, settled = false;
                 checkRange(progId, "release", [&](bool held) {
                     const double x = sc.worldTransforms()[sc.toDense(idX)].translationVec().x;
                     const double z = sc.worldTransforms()[sc.toDense(idN)].translationVec().z;
                     sawReset |= held && std::abs(x) < 1e-9;
-                    sawBatch |= held && std::abs(x - 0.250) < 1e-9 && std::abs(z - 0.040) < 1e-9;
-                    settled = !held && std::abs(x - 0.250) < 1e-9 && std::abs(z - 0.060) < 1e-9;
+                    sawBatch |= held && std::abs(x - 0.300) < 1e-9 && std::abs(z - 0.040) < 1e-9;
+                    settled = !held && std::abs(x - 0.300) < 1e-9 && std::abs(z - 0.060) < 1e-9;
                 });
                 CHECK(sawReset && sawBatch && settled && sc.undoDepth() == undoBeforeWebView + 1,
                       "W5.1 release presents only the settled pose and adds one history item");
-                CHECK(bus.dispatch("edit.history", {{"action", std::string("undo")}}).ok &&
-                      std::abs(sc.localTransforms()[sc.toDense(idX)].translationVec().x) < 1e-9,
-                      "W5.1 one Undo returns to the drag origin");
+                const auto finalPose = rigPose();
+                CHECK(initialPose != finalPose && bus.dispatch("edit.history", {{"action", std::string("undo")}}).ok &&
+                      rigPose() == initialPose && sc.undoDepth() == undoBeforeWebView,
+                      "W5.1 one Undo restores the full pose before the temporary reset");
                 CHECK(bus.dispatch("edit.history", {{"action", std::string("redo")}}).ok &&
-                      std::abs(sc.localTransforms()[sc.toDense(idX)].translationVec().x - 0.250) < 1e-9,
-                      "W5.1 one Redo returns to the committed pose");
+                      rigPose() == finalPose && sc.undoDepth() == undoBeforeWebView + 1,
+                      "W5.1 one Redo returns to the committed pose and its follower");
 
                 // Clear scene (New) -> verify panel unmounts and empty instructions restore
                 sc.clear();
@@ -15138,14 +15227,19 @@ export function release() {
                           "W5.2 dedicated external windows receive their exact titles in real WebView2");
                     for (const auto [method, position] : {std::pair{"overlay", 0.04}, std::pair{"windowed", 0.08}}) {
                         const u32 depth = sc.undoDepth();
+                        const auto origin = sc.localFrames()[sc.toDense(target)];
                         bool reset = false, visible = false;
                         checkRange(p2Id, method, [&](bool held) {
                             const double x = sc.worldTransforms()[sc.toDense(target)].translationVec().x;
                             reset |= held && std::abs(x) < 1e-9;
                             visible |= !held && std::abs(x - position) < 1e-9;
                         });
-                        CHECK(reset && visible && sc.undoDepth() == depth,
-                              "W5.2 child windows hide temporary resets and preserve live-only history");
+                        const auto destination = sc.localFrames()[sc.toDense(target)];
+                        CHECK(reset && visible && origin != destination && sc.undoDepth() == depth + 1,
+                              "W5.2 child windows hide temporary resets and commit one live range");
+                        CHECK(sc.undo() && sc.undoDepth() == depth && sc.localFrames()[sc.toDense(target)] == origin &&
+                              sc.redo() && sc.localFrames()[sc.toDense(target)] == destination,
+                              "W5.2 child-window live-only sliders replay their actual endpoints");
                     }
                     const auto anchored = [](const V& surface, int x, int y) {
                         const auto* rect = surface.findKey("computedRect");
@@ -23030,6 +23124,26 @@ static void testU4lHistoryAndBatch() {
               "U4l uncapped 10000-element SelectionEdit round-trips without arbitrary cap");
     }
 
+    // On MSVC a vector of HistoryOps may copy its retained prefix during
+    // growth and release spare capacity in previously charged sub-vectors.
+    {
+        SceneStore store;
+        const auto mark = store.undoMark();
+        for (int i = 0; i < 16; ++i) {
+            HistoryPositionOp op{};
+            op.frozenGroupPivots.reserve(32);
+            HistoryEntry entry{};
+            entry.ops.emplace_back(std::move(op));
+            store.commitHistory(std::move(entry));
+            store.coalesceUndoEntriesSince(mark, "Scene Control");
+        }
+        const auto charged = store.historyBytes();
+        const auto budget = store.historyBudgetConfig();
+        store.configureHistoryBudget(budget);
+        CHECK(store.undoDepth() == 1 && store.historyBytes() == charged,
+              "Coalesced native bytes match a full recount after nested buffer relocation");
+    }
+
     // A non-atomic pose has a cage and a local frame. An independent
     // follower submits once after each pose under the same control gesture.
     {
@@ -23074,6 +23188,15 @@ static void testU4lHistoryAndBatch() {
             pose(i);
             if (i > 1) CHECK(store.undoDepth() == 1 && store.historyBranch(true).back().ops.size() == 5, "Partial follower keeps its exact inverses");
             follow(i);
+            if (i == 6) {
+                const auto before = store.undoMark();
+                CHECK(store.beginAtomicBatch(2), "Start an intermediate Scene Control sample");
+                local(driver, 100.);
+                local(follower, -100.);
+                CHECK(store.rollbackAtomicBatch() && matches(i) && store.undoDepth() == 1 &&
+                      store.undoMark().seq > before.seq,
+                      "Rolling a sample back restores the pose and never reuses a serial");
+            }
         }
         CHECK(store.undoDepth() == 1 && store.historyBranch(true).back().ops.size() == 3 &&
               store.undo() && matches(0) && store.redo() && matches(12),
@@ -27843,6 +27966,82 @@ static void testSharedPwaCore(JobSystem& jobs) {
               "Helix SPL1 import defaults omitted angle approximation to Web 10 deg");
     }
     {
+        using namespace fast_patch;
+        // The first CAD knot is 8.8 nanometres from a remote endpoint.
+        // The whole assembly is too wide for centering its AABB to help.
+        SplineCageData fine;
+        fine.approxAngle = 120.0;
+        fine.vertices = {{"a",{860,400,0}}, {"b",{860,400.12,0}}, {"c",{0,400.12,0}}, {"d",{0,400,0}}};
+        fine.segments = {{"ab",0,1,{.002,0,0},{0,-.04,0}}, {"bc",1,2}, {"cd",2,3}, {"da",3,0}};
+        fine.segments[0].approxAngle = 8.;
+        Vec3d origin{};
+        CHECK(controlOrigin(fine, origin, nullptr, 1.) && origin.x == 860 && origin.y == 400,
+              "A remote bend sets the precision frame on a wide surface");
+        FastPatchCageInput cage;
+        cage.readControls(fine, 1., false);
+        const u32 ends[]{0,1,1,2,2,3,3,0};
+        Vec4f verts[4], handles[8];
+        ControlBounds bounds{};
+        PatchControls controls{cage.vertices, ends, cage.edges, {}, {}, false};
+        bounds.origin = controlOrigin(cage);
+        CHECK(packControls(controls,verts,handles,&bounds) && verts[0].x == 0 && verts[0].y == 0 &&
+              bounds.origin.x == origin.x && bounds.origin.y == origin.y,
+              "The typed FastPatch plan uses the same origin as the desktop");
+        cage.vertices[0].x += .001;
+        CHECK(packControls(controls,verts,handles,&bounds) && bounds.origin.x == origin.x &&
+              std::abs(verts[0].x - .001f) < 1e-8f, "In-place control uploads reuse the resolved frame");
+        rescaleSplineCage(fine, .001);
+        std::swap(fine.segments[0].a,fine.segments[0].b);
+        std::swap(fine.segments[0].ha,fine.segments[0].hb);
+        CHECK(controlOrigin(fine, origin, nullptr, .001) && std::abs(origin.x - .86) < 1e-15 && origin.y == .4,
+              "Reversal and metre conversion preserve the precision frame");
+    }
+    {
+        // Shorter than the one millimetre radius. The tight first turn
+        // must not leave the entire second span in the profile plane.
+        SplineCageData path;
+        path.vertices = {{"v1", {}}, {"v2", {0, 0, .00025}}, {"v3", {.01, .01, .00025}}};
+        path.segments = {{"e1", 0, 1}, {"e2", 1, 2}};
+        std::array inputs{path, spline_edit::makeCircleSpline(.001, 2)};
+        const spline_generators::CageGenerator sweep{SplineShapeType::Sweep};
+        for (int swapped = 0; swapped < 2; ++swapped) {
+            SplineCageData cage;
+            const bool generated = spline_generators::buildGeneratorCageMeters(sweep, inputs, cage);
+            bool regular = generated && cage.vertices.size() == 12;
+            for (size_t i = 0; regular && i < 3; ++i) {
+                Vec3d center{};
+                const auto point = [&](size_t k) { return cage.vertices[swapped ? k*3+i : i*4+k].pos; };
+                for (size_t k = 0; k < 4; ++k) {
+                    const auto offset = point(k) - path.vertices[i].pos;
+                    regular &= std::abs(dot(offset, offset) - 1e-6) < 1e-16;
+                    center = center + offset;
+                }
+                regular &= dot(center, center) < 1e-24;
+                const Vec3d normal = cross(point(1)-point(0), point(2)-point(0));
+                if (i > 0) regular &= dot(normal, path.vertices[i].pos - path.vertices[i-1].pos) > 0;
+                if (i < 2) regular &= dot(normal, path.vertices[i+1].pos - path.vertices[i].pos) > 0;
+            }
+            CHECK(regular, "Tight tangent Sweep retains section radius, centers and forward normals in either order");
+            RmfRibbonPlan plan;
+            CHECK(generated && buildRmfRibbonPlan(cage, SplinePatchOptions{.coordScale = 1000.0}, plan) &&
+                  plan.triCount > 0 && plan.indices.size() == 3 * plan.triCount,
+                  "Desktop FastPatch compiles both caps and the bent Sweep rails");
+            std::swap(inputs[0], inputs[1]);
+        }
+        path.vertices[1].pos = {0, 0, .037};
+        path.vertices[2].pos = {.012, 0, .002};
+        inputs[0] = path;
+        SplineCageData cage;
+        auto sectionPoint = [&](size_t k) { return cage.vertices[4 + k].pos; };
+        CHECK(spline_generators::buildGeneratorCageMeters(sweep, inputs, cage) && cage.vertices.size() == 12 &&
+              std::abs(sectionPoint(0).z - .031) < 1e-12 && std::abs(sectionPoint(2).z - .043) < 1e-12,
+              "Sweep intersects the offsets at six radii when the rail accommodates the miter");
+        inputs[0].vertices[2].pos = {1e-11, 0, .001};
+        CHECK(spline_generators::buildGeneratorCageMeters(sweep, inputs, cage) && cage.vertices.size() == 12 &&
+              std::abs(dot(sectionPoint(0) - path.vertices[1].pos, sectionPoint(0) - path.vertices[1].pos) - 1e-6) < 1e-16,
+              "An almost reversed rail transports its profile without a singular miter");
+    }
+    {
         SplineCageData section, path;
         section.vertices = {{"v1", {}}, {"v2", {.002, 0, 0}}};
         section.segments = {{"e1", 0, 1}};
@@ -31954,6 +32153,26 @@ static void testPortableUngroup(JobSystem& jobs) {
               exact.min.y == brute.min.y && exact.max.y == brute.max.y &&
               exact.min.z == brute.min.z && exact.max.z == brute.max.z,
               "Axis permutation and reflection use the exact two-corner bound");
+        {
+            const PointBounds unit{{-1,-1,-1},{1,1,1}};
+            GeometryExtent input[] = {
+                {Mat4d::scale({-3,2,4}),unit,kInvalidU32,1},
+                {Mat4d::rotationZ(0.2),unit,kInvalidU32,1},
+                {Mat4d::translation({5,0,0}),unit,kInvalidU32,0}};
+            ExtentPlan p;
+            CHECK(planExtents({},input,ExtentMode::Objects,{},p) && p.count == 1 &&
+                  p.exact.min.x == -3 && p.exact.max.z == 4 && p.preview.max.x == 6,
+                  "Only stale or extending bounds request a vertex pass");
+            ExtentDispatch first{};
+            std::memcpy(&first,input,sizeof(first));
+            CHECK(first.index == 2 && first.matrix[12] == 5, "The pending row retains its source index");
+            GeometryExtent oblique[1];
+            oblique[0].box = unit;
+            oblique[0].frame.m[4] = 1e-13;
+            oblique[0].trusted = 1;
+            CHECK(planExtents({},oblique,ExtentMode::Objects,{},p) && p.count == 1 && p.exact.empty(),
+                  "A tiny shear is never an axis permutation");
+        }
         using Kind = InspectionKind;
         InspectionRow rows[6]{};
         rows[0].kind = rows[1].kind = rows[2].kind = Kind::Group;

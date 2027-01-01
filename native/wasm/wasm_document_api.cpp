@@ -1962,6 +1962,41 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_history_v1(
         appendPendingEvictions(out, doc);
         return storeBytesResult(std::move(out));
     }
+    case 26u: { // Release a settled range after its last continuation.
+        u64 gesture = 0;
+        if (!r.u64v(gesture) || !gesture || r.pos != r.len) {
+            setLastError("Scene Control: invalid release");
+            return 0u;
+        }
+        doc.scene.finishControlGesture(gesture);
+        auto out = makeHistoryHeader(true);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 24u: { // Begin a range sample without serializing the history status.
+        u64 gesture = 0;
+        u32 operation = 0;
+        if (!r.u64v(gesture) || !gesture || !r.u32v(operation) || r.pos != r.len) {
+            setLastError("Scene Control: malformed gesture");
+            return 0u;
+        }
+        const auto mark = doc.scene.undoMark();
+        const bool preview = doc.scene.beginControlSample(gesture, static_cast<editor::Operation>(operation));
+        auto out = makeHistoryHeader(true);
+        appendU64(out, mark.seq);
+        out.push_back(preview);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 25u: { // The host leases this same TransformBatch for replay.
+        if (len) { setLastError("Scene Control: unexpected preview payload"); return 0u; }
+        std::vector<u8> encoded;
+        doc.scene.endControlPreview(&encoded);
+        auto out = makeHistoryHeader(true);
+        appendBytes(out, encoded);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
     case 23u: { // Scene Control sample
         u64 gesture = 0, seq = 0;
         u32 count = 0;

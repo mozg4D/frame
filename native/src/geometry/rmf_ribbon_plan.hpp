@@ -80,10 +80,10 @@ struct RmfRibbonWork {
     RmfRibbonLayout layout;
     std::weak_ptr<const RmfRibbonLayout>* destination = nullptr;
 
-    bool prepare(const SplineCageData& cage, SplinePatchOptions options) {
+    bool prepare(const SplineCageData& cage, SplinePatchOptions options, std::string* error = nullptr) {
         options.coordScale = 1000.;
         destination = options.lodScale == 1.f ? options.outLayout : nullptr;
-        return buildRmfRibbonPlan(cage, options, plan, nullptr, destination ? &layout : nullptr);
+        return buildRmfRibbonPlan(cage, options, plan, error, destination ? &layout : nullptr);
     }
 };
 

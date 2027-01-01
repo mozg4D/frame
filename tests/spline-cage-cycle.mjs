@@ -4,12 +4,11 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {H} from './hash-codec-fixture.mjs';
 import {extractBetween} from './source-extract.mjs';
-import {loadActualBrowserFrameWasmCore,loadSplineCodec} from './wasm-browser-core.mjs';
+import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 import {connectNativeBridge, option, repoRoot} from './native-test-harness.mjs';
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const frameWasm=await loadActualBrowserFrameWasmCore();
-const codec=loadSplineCodec(html,frameWasm);
 const id='123456789abcdef0123456789abcdef0';
 const expected={
   version:2,next:73,approximation:{angle:13},vertices:{v1:[1.123456789012345,0,0],v2:[8,0,0]},
@@ -36,7 +35,7 @@ function aliasCage(sep='|'){
 }
 function vertexRecord(data) {
   // v3 used vertex indices. Replace only the v4 version and empty cell count.
-  const prefix=codec.encode({type:'spline',params:{},data:{...data,sourceCells:[]}}).slice(0,-4);
+  const prefix=frameWasm.encodeSplineShape({type:'spline',params:{},data:{...data,sourceCells:[]}}).slice(0,-4);
   const h=new DataView(prefix.buffer);
   assert.equal(h.getUint16(8,true),4);
   h.setUint16(8,3,true);
@@ -49,13 +48,13 @@ function vertexRecord(data) {
   return bytes;
 }
 function checkIndexedRims() {
-  const data=aliasCage(),put=d=>codec.encode({type:'spline',params:{},data:d});
+  const data=aliasCage(),put=d=>frameWasm.encodeSplineShape({type:'spline',params:{},data:d});
   const expected=data.sourceCells.map((c,i)=>({loops:[c.map((_,j)=>({edge:'s'+i+j,reversed:false}))]}));
   const bytes=put(data);
-  const get=b=>codec.decode(b.slice()).data.sourceCells;
+  const get=b=>frameWasm.decodeSplineShape(b.slice()).data.sourceCells;
   assert.deepEqual(get(bytes),expected);
   assert.deepEqual(get(vertexRecord(data)),expected);
-  assert.deepEqual(codec.decode(bytes).data.sourceCells,expected);
+  assert.deepEqual(frameWasm.decodeSplineShape(bytes).data.sourceCells,expected);
   const mixed=structuredClone(data);
   mixed.sourceCells[1]=expected[1];
   assert.deepEqual(put(mixed),bytes);
@@ -69,10 +68,10 @@ function checkIndexedRims() {
   assert.throws(()=>get(invalid),/boundary/);
   assert.throws(()=>get(bytes.slice(0,-1)),/boundary/);
   const long={...data,sourceCells:Array(4096).fill(data.sourceCells[0])};
-  const stats=()=>frameWasm.diagnostics().stats.splineBoundaryChecks;
+  const stats=()=>frameWasm.diagnostics().stats.splineShapeOps;
   const start=stats(),last=get(put(long)).at(-1);
   assert.deepEqual(last,expected[0]);
-  assert.equal(stats()-start,2,'One bounded pass per encode or decode, independent of cell count');
+  assert.equal(stats()-start,2,'One shared call per encode or decode, independent of cell count');
   checks+=10;
 }
 function cellCage() {
@@ -93,7 +92,7 @@ function cellCage() {
 }
 async function seed(data=expected,breakHole=false) {
   const {K,T,address}=H;
-  const bytes=data instanceof Uint8Array?data:codec.encode({type:'spline',params:{},data});
+  const bytes=data instanceof Uint8Array?data:frameWasm.encodeSplineShape({type:'spline',params:{},data});
   if(breakHole) {
     // Last field in this v4 shape is the orientation of the hole closing edge.
     assert.equal(bytes.at(-1),1);
@@ -111,7 +110,7 @@ async function seed(data=expected,breakHole=false) {
 async function decode(base64) {
   const blob=new Blob([Buffer.from(base64,'base64')]),index=await H.index(blob);
   const bytes=await H.read(blob,index.get(H.address(id,'spline')));
-  return codec.decode(bytes).data;
+  return frameWasm.decodeSplineShape(bytes).data;
 }
 const pair=process.argv.includes('--pair');
 const errors=[],zeroSigns=[];
@@ -176,7 +175,7 @@ function checkCellWire(core) {
   assert.equal(d.sourceCells.length,2);
   assert.notDeepEqual(d.sourceCells[0],input.sourceCells[0]);
   assert.deepEqual(d.sourceCells[1],input.sourceCells[1]);
-  const reparse=data=>codec.decode(codec.encode({type:'spline',params:{},data}).slice()).data;
+  const reparse=data=>frameWasm.decodeSplineShape(frameWasm.encodeSplineShape({type:'spline',params:{},data}).slice()).data;
   assert.deepEqual(reparse(d).sourceCells,d.sourceCells);
   const bad=structuredClone(d);
   const edge=bad.sourceCells[1].loops[0][2];
@@ -195,13 +194,16 @@ if(process.argv.includes('--wire')) {
   const ex=loader.exports,p=ex.frame_wasm_alloc(32);
   assert(p);
   try {
-    new Uint32Array(loader.memory.buffer,p,8).fill(0);
-    const call=(ptr,bytes,n,legacy,v)=>ex.frame_wasm_spline_boundaries(ptr,bytes,5,n,legacy,v);
-    for(const args of [[0,4,0,0,4],[p+1,4,0,0,4],[p,3,0,0,4],[p,32,0xffffffff,0,4],
-      [p,32,0,0xffffffff,4],[p,4,0,0,2],[loader.memory.buffer.byteLength-4,8,0,0,4]])
+    const record=frameWasm.encodeSplineShape({type:'spline',params:{}});
+    new Uint8Array(loader.memory.buffer,p,32).set(record);
+    const call=ex.frame_wasm_spline_shape_v1;
+    for(const args of [[1,0,8],[1,p,3],[1,p,7],[1,p,0xffffffff],[0,p,8],[2,p,8],[1,loader.memory.buffer.byteLength-4,8]])
       assert.equal(call(...args),0);
-    assert.equal(call(p,4,0,0,4),1);
-    checks+=8;
+    const handle=call(1,p,record.length);
+    assert.ok(handle);
+    try {assert.ok(ex.frame_wasm_bytes_len(handle));}
+    finally {ex.frame_wasm_bytes_free(handle);}
+    checks+=9;
   } finally {ex.frame_wasm_free(p);}
 }
 async function exercise(write,read=write) {

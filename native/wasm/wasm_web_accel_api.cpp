@@ -25,6 +25,8 @@
 #include "geometry/ui_tooltip.hpp"
 #include "geometry/ui_lcd.hpp"
 #include "geometry/spline_sampling.hpp"
+#include "editor/creation_edit.hpp"
+#include "io/hash_codec.hpp"
 #include "editor/stock_layout.hpp"
 #include "editor/command_bus.hpp"
 #include "editor/spline_ops_edit.hpp"
@@ -2106,7 +2108,8 @@ static uint32_t compilePatchPlan(const frame::fast_patch::FastPatchCageInput& ca
         frame::fast_patch::ControlBounds bounds{};
         std::span packed{slot->controls};
         const size_t v = cage.vertices.size();
-        if (!frame::fast_patch::packControls(in, packed.first(v), packed.subspan(v), &bounds, true)) {
+        bounds.origin = frame::fast_patch::controlOrigin(cage, !h.mode);
+        if (!frame::fast_patch::packControls(in, packed.first(v), packed.subspan(v), &bounds)) {
             setLastError("Invalid FastPatch controls");
             return 0u;
         }
@@ -2269,11 +2272,16 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_subdiv_key(const uint8_t* input
     const size_t pBytes = keyData.parameters.size() * sizeof(double);
     const size_t hBytes = keyData.patchHardEdges.size() * sizeof(uint32_t);
     const size_t pOffset = pBytes ? (eBytes + cBytes + 7u) & ~size_t{7u} : eBytes + cBytes;
-    std::vector<uint8_t> out(pOffset + pBytes + hBytes);
-    if (eBytes > 0u) std::memcpy(out.data(), keyData.edgeSubdivs.data(), eBytes);
-    if (cBytes > 0u) std::memcpy(out.data() + eBytes, keyData.cellCodes.data(), cBytes);
-    if (pBytes) std::memcpy(out.data() + pOffset, keyData.parameters.data(), pBytes);
-    if (hBytes) std::memcpy(out.data() + pOffset + pBytes, keyData.patchHardEdges.data(), hBytes);
+    // This complete snapshot already owns the exact per-edge angles.
+    const auto origin = frame::fast_patch::controlOrigin(cage);
+    static_assert(sizeof(origin) == 3 * sizeof(double));
+    std::vector<uint8_t> out(sizeof(origin) + pOffset + pBytes + hBytes);
+    std::memcpy(out.data(), &origin, sizeof(origin));
+    auto* rows = out.data() + sizeof(origin);
+    if (eBytes) std::memcpy(rows, keyData.edgeSubdivs.data(), eBytes);
+    if (cBytes) std::memcpy(rows + eBytes, keyData.cellCodes.data(), cBytes);
+    if (pBytes) std::memcpy(rows + pOffset, keyData.parameters.data(), pBytes);
+    if (hBytes) std::memcpy(rows + pOffset + pBytes, keyData.patchHardEdges.data(), hBytes);
     return storeBytesResult(std::move(out));
 }
 
@@ -2648,19 +2656,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_insert_v1(double* row, double param
     data[0] = edit.next;
     std::copy(edit.keys.begin(), edit.keys.end(), data + 6);
     return 1;
-}
-
-// One contiguous scratch block: compact [a,b] indices, vertex-rim ordinals
-// (only for projection), then the exact SPL1 cell section.
-FRAME_WASM_EXPORT uint32_t frame_wasm_spline_boundaries(uint32_t* rows, uint32_t bytes,
-        uint32_t vertices, uint32_t segments, uint32_t vertexCells, uint32_t version) {
-    const uint64_t words = uint64_t(segments) * 2 + vertexCells;
-    if (version < 3 || version > UINT16_MAX || words * 4 + 4 > bytes ||
-        !readableRange(rows, bytes, 1u, alignof(uint32_t))) return 0u;
-    const size_t start = static_cast<size_t>(words);
-    return frame::resolveSplineCells(vertices, {rows, size_t(segments)*2}, static_cast<uint16_t>(version),
-        {reinterpret_cast<uint8_t*>(rows+start), bytes - start*4},
-        {rows + size_t(segments)*2, vertexCells}) ? 1u : 0u;
 }
 
 // Hard and Equal need no strings, vertex positions or unselected handles.
@@ -3402,7 +3397,7 @@ bool readCage(WireBufReader& r, frame::SplineCageData& c, std::string_view* rawS
     const size_t startPos = r.pos;
     c = {};
     uint32_t ver = 4u, vCount = 0u, sCount = 0u, qCount = 0u, fhCount = 0u;
-    if (!r.u32v(ver) || !r.u32v(c.nextId) || !r.f64v(c.approxAngle) || !std::isfinite(c.approxAngle)) return false;
+    if (!r.u32v(ver) || ver > UINT16_MAX || !r.u32v(c.nextId) || !r.f64v(c.approxAngle) || !std::isfinite(c.approxAngle)) return false;
     c.version = static_cast<uint16_t>(ver);
     if (!r.u32v(vCount) || !r.canReadCount(vCount, 28u)) return false;
     c.vertices.reserve(vCount);
@@ -3417,7 +3412,7 @@ bool readCage(WireBufReader& r, frame::SplineCageData& c, std::string_view* rawS
     for (uint32_t i = 0; i < sCount; ++i) {
         frame::SplineSegment s{};
         uint8_t fl = 0u;
-        if (!r.str(s.id) || !r.u32v(s.a) || !r.u32v(s.b) || !r.u8v(fl)) return false;
+        if (!r.str(s.id) || !r.u32v(s.a) || !r.u32v(s.b) || !r.u8v(fl) || fl > 31) return false;
         if (s.a >= vCount || s.b >= vCount) return false;
         s.hasSoft = (fl & 1u) != 0u;
         s.soft = (fl & 2u) != 0u;
@@ -3440,7 +3435,7 @@ bool readCage(WireBufReader& r, frame::SplineCageData& c, std::string_view* rawS
         frame::SplineSequence q{};
         uint8_t closed = 0u;
         uint32_t first = 0xffffffffu, segLen = 0u;
-        if (!r.str(q.id) || !r.u8v(closed) || !r.u32v(first) || !r.u32v(segLen) ||
+        if (!r.str(q.id) || !r.u8v(closed) || closed > 1 || !r.u32v(first) || !r.u32v(segLen) ||
             !r.canReadCount(segLen, 4u)) return false;
         if (first != 0xffffffffu && first >= vCount) return false;
         q.closed = (closed != 0u);
@@ -4047,14 +4042,120 @@ void writeCageCells(WireBufWriter& w, const frame::SplineCageData& c, bool belt 
     }
 }
 
-bool readCageCells(WireBufReader& r, frame::SplineCageData& c) {
+bool readCageCells(WireBufReader& r, frame::SplineCageData& c, std::span<const uint32_t> vertexCells = {}) {
     uint8_t present = 0u;
     if (!r.u8v(present) || present > 1) return false;
     c.sourceCells.clear();
-    if (!present) return true;
+    if (!present) return vertexCells.empty();
     size_t used = 0;
-    if (!frame::readSplineCells({r.ptr + r.pos, r.len - r.pos}, c, used)) return false;
+    if (!frame::readSplineCells({r.ptr + r.pos, r.len - r.pos}, c, used, vertexCells)) return false;
     r.pos += used;
+    return true;
+}
+
+// The editor packet uses named shapes and the same typed cages as live tools.
+// Only encodeSplineBlob and decodeSplineBlob know the persisted record layout.
+bool readEditorShape(WireBufReader& r, frame::SplineAuthoringBlob& shape, std::string& error) {
+    using namespace frame;
+    std::string name;
+    u32 count;
+    if (!r.str(name) || !r.u32v(count) || !r.canReadCount(count, 5u)) return false;
+    u8 id = 0;
+    while (id < static_cast<u8>(SplineShapeType::Count) && name != splineShapeTypeName(static_cast<SplineShapeType>(id))) ++id;
+    if (id == static_cast<u8>(SplineShapeType::Count)) return false;
+    shape.type = static_cast<SplineShapeType>(id);
+    shape.params.resize(count);
+    for (auto& p : shape.params) {
+        u8 kind;
+        if (!r.str(p.key) || !r.u8v(kind)) return false;
+        if (kind == 0) {
+            if (!r.f64v(std::get<f64>(p.value))) return false;
+        } else if (kind <= 2) {
+            p.value = kind == 2;
+        } else if (kind != 3 || !r.str(p.value.emplace<std::string>())) return false;
+    }
+    if (count) {
+        using namespace editor::creation;
+        const auto defaults = creationDefaultsForType(parseCanonicalType(name));
+        // Without an explicit fast flag a positive Unite radius is a legacy percentage.
+        const bool keepFast = shape.type == SplineShapeType::Unite && shape.findNumberParam("smoothing").value_or(0) > 0;
+        std::erase_if(shape.params, [&](const SplineParamEntry& p) {
+            if (keepFast && p.key == "fast") return false;
+            for (const auto& d : defaults) {
+                if (d.key != p.key) continue;
+                using editor::fields::ValueKind;
+                if (const auto* n = std::get_if<f64>(&p.value)) return d.kind == ValueKind::Number && *n == d.numVal;
+                if (const auto* b = std::get_if<bool>(&p.value)) return d.kind == ValueKind::Boolean && *b == d.boolVal;
+                const auto text = shape.type == SplineShapeType::Render && d.key == "environment"
+                    ? hash::kOmittedCameraEnvironment : d.strVal;
+                return (d.kind == ValueKind::String || d.kind == ValueKind::Enum) && std::get<std::string>(p.value) == text;
+            }
+            return false;
+        });
+    }
+    if (r.pos == r.len) return true;
+    auto& cage = shape.data.emplace();
+    if (!readCage(r, cage) || !r.u32v(count) || !r.canReadCount(count, sizeof(u32))) return false;
+    std::vector<u32> vertexCells(count);
+    for (auto& i : vertexCells) if (!r.u32v(i)) return false;
+    if (!readCageCells(r, cage, vertexCells)) {
+        error = "Invalid authored surface boundary";
+        return false;
+    }
+    return r.pos == r.len;
+}
+
+bool writeEditorShape(WireBufWriter& w, frame::SplineAuthoringBlob& shape) {
+    using namespace frame;
+    using namespace editor::fields;
+    // Project older patch settings for editing before dropping unknown keys.
+    // Untouched HASH owners retain their original record bytes.
+    if (shape.type == SplineShapeType::SplinePatch && !shape.findNumberParam("subdivision") &&
+        shape.findNumberParam("fsubdivision")) {
+        SplinePatchMode mode = SplinePatchMode::Cad;
+        u32 subdivisions = 0;
+        bool autoLod = true;
+        if (!readSplinePatchSettings(shape, mode, subdivisions, autoLod)) return false;
+        if (subdivisions) {
+            std::erase_if(shape.params, [](const auto& p) { return p.key == "mode" || p.key == "subdivision"; });
+            shape.params.emplace_back("mode", std::string(mode == SplinePatchMode::Organic ? "organic" : "cad"));
+            shape.params.emplace_back("subdivision", static_cast<f64>(subdivisions));
+        }
+    }
+    const std::string_view name = splineShapeTypeName(shape.type);
+    w.str(name);
+    const size_t countAt = w.data.size();
+    w.u32v(0);
+    u32 count = 0;
+    for (const auto& p : shape.params) {
+        const auto* spec = findNativeParam(name, p.key);
+        // Reference fields belong to creation, not the writable fields list.
+        if (!spec && !(shape.type == SplineShapeType::SplinePatch && p.key == "angle approximation") &&
+            !(p.key == "object" && editor::creation::isCanonicalParamKey(editor::creation::parseCanonicalType(name), p.key))) continue;
+        const auto* number = std::get_if<f64>(&p.value);
+        const auto* str = std::get_if<std::string>(&p.value);
+        std::string_view text = str ? std::string_view(*str) : std::string_view{};
+        if (shape.type == SplineShapeType::Render) {
+            if (p.key == "renderer" && (text == "Cached GI" || text == "Interactive GI" || text == "Interactive PI"))
+                text = "Path tracer";
+            if ((p.key == "samples" || p.key == "fov") &&
+                (!number || validateNumericValue(spec->flags & kFieldHasMin, spec->minVal, spec->flags & kFieldHasMax,
+                    spec->maxVal, spec->flags & kFieldIsInteger, *number) != FieldStatus::Ok)) return false;
+        }
+        // Hardware labels have dynamic choices. Keep unknown strings for the catalogue warning.
+        if (spec && spec->kind == ValueKind::Enum && (!str || (!spec->staticChoices.empty() &&
+            std::ranges::find(spec->staticChoices, text) == spec->staticChoices.end()))) continue;
+        w.str(p.key);
+        if (number) { w.u8v(0); w.f64v(*number); }
+        else if (str) { w.u8v(3); w.str(text); }
+        else w.u8v(std::get<bool>(p.value) ? 2 : 1);
+        ++count;
+    }
+    std::memcpy(w.data.data() + countAt, &count, sizeof(count));
+    if (shape.data) {
+        writeCage(w, *shape.data);
+        writeCageCells(w, *shape.data);
+    }
     return true;
 }
 
@@ -4103,6 +4204,57 @@ std::unordered_map<uint32_t, OutlineSession> gSplineOutlines;
 uint32_t gNextSplineOutlineHandle = 1u;
 
 } // namespace
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_shape_v1(uint32_t decode, const uint8_t* input, uint32_t bytes) {
+    using namespace frame;
+    if (decode > 1 || !input || !readableRange(input, bytes)) {
+        setLastError("Invalid spline property buffer");
+        return 0;
+    }
+    SplineAuthoringBlob shape{};
+    std::string error;
+    WireBufWriter w;
+    if (decode) {
+        bool unsupported = false;
+        if (!decodeSplineBlob({input, bytes}, shape, &error, &unsupported)) {
+            setLastError(error.empty() ? "Invalid spline property" : std::move(error));
+            // An empty lease distinguishes an unknown format from a corrupt record.
+            return unsupported ? storeBytesResult({}) : 0;
+        }
+        w.data.reserve(bytes);
+        if (!writeEditorShape(w, shape)) {
+            setLastError(shape.type == SplineShapeType::Render ? "Invalid Camera parameter" : "Invalid patch subdivision");
+            return 0;
+        }
+    } else {
+        WireBufReader r{input, bytes};
+        if (!readEditorShape(r, shape, error)) {
+            setLastError(error.empty() ? "Invalid spline shape" : std::move(error));
+            return 0;
+        }
+        w.data.reserve(bytes);
+        if (!encodeSplineBlob(shape, w.data, &error)) {
+            setLastError(error.empty() ? "Invalid spline property" : std::move(error));
+            return 0;
+        }
+    }
+    return storeBytesResult(std::move(w.data));
+}
+
+// Target references are frequent in scene-wide saves. Use the editor's scratch
+// lease for the fixed-width ID and the result, without a separate handle.
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_target_v1(uint8_t* inOut, uint32_t capacity) {
+    using namespace frame;
+    constexpr size_t width = 32;
+    if (!inOut || capacity < width || !readableRange(inOut, capacity)) return 0;
+    // The synchronous call shares the same per-module lifetime as the editor scratch.
+    static SplineParamEntry ref{"object", std::string(width, '\0')};
+    static std::vector<u8> bytes;
+    std::memcpy(std::get<std::string>(ref.value).data(), inOut, width);
+    if (!encodeSplineBlob(SplineShapeType::Target, {&ref,1}, nullptr, 1., bytes) || bytes.size() > capacity) return 0;
+    std::memcpy(inOut, bytes.data(), bytes.size());
+    return static_cast<u32>(bytes.size());
+}
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_spline_line_cut(const uint8_t* inPtr, uint32_t inLen) {
     setLastError("");
@@ -5201,12 +5353,6 @@ bool readMeasuredPart(WireBufReader& r, frame::editor::MeasuredPart& out,
 }
 
 } // namespace
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_copies_v1(frame::clearance::ProjectionCopy* rows, uint32_t count) {
-    static_assert(sizeof(*rows) == 40);
-    return count && rows && readableRange(rows, count, sizeof(*rows), alignof(frame::clearance::ProjectionCopy)) &&
-           frame::clearance::selectProjectionCopies({rows, count});
-}
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_measure_v1(uint32_t handle, const uint8_t* data, uint32_t len) {
     setLastError("");

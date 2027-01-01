@@ -2740,8 +2740,10 @@ async function symmetricSweepChecks(page){
       const r=chain([[-3,-1,0],[2,-2,0],[4,1,0],[1,4,0],[-3,2,0]],true);
       const circle=frameWasm.splinePrimitive('circle',{diameter:4},true).data,loop=frameWasm.splinePrimitive('circle',{diameter:40},true).data;
       const build=(a,b,movement='tangent')=>frameWasm.generateSplineCage('sweep',[a,b],{movement}).data;
+      const tight=chain([[0,0,0],[0,0,.25],[10,10,.25]]);
+      const wire=frameWasm.splinePrimitive('circle',{diameter:2},true).data;
       const failures=[];
-      for(const [j,[u,v]] of [[a,b],[a,c],[b,spatial],[r,spatial],[circle,loop],[circle,b]].entries()){
+      for(const [j,[u,v]] of [[a,b],[a,c],[b,spatial],[r,spatial],[circle,loop],[circle,b],[tight,wire]].entries()){
         for(const mode of ['tangent','parallel']){
           const base=digest(build(u,v,mode));
           for(const [x,y] of [[v,u],[reverse(u),v],[u,reverse(v)],[reverse(v),reverse(u)]]){
@@ -2755,16 +2757,34 @@ async function symmetricSweepChecks(page){
       const error=Math.max(...Array.from({length:101},(_,i)=>{
         const [x,y]=K.cubicPoint(inside,i/100);return Math.abs(Math.hypot(x-10,y)-8);
       }));
-      return {r,spatial,failures,error,miter:has(corner,[2,8,0])&&has(corner,[10,8,0]),
+      const tube=frameWasm.generateSplineCage('sweep',[tight,wire],{movement:'tangent'},null,true);
+      const plan=frameWasm.compileFastPatchTopology(tube.data,tube.resolved,{mode:'cad',controls:true});
+      const stations=Object.values(tight.vertices),points=Object.values(tube.data.vertices);
+      const regular=points.length===12&&points.every((p,j)=>{
+        const center=stations[Math.floor(j/4)];
+        return Math.abs(Math.hypot(...p.map((x,k)=>x-center[k]))-1)<1e-9;
+      });
+      const transported=regular&&plan.closed&&has(build(tight,wire,'parallel'),[11,10,.25]);
+      const wide=build(chain([[0,0,0],[0,0,37],[12,0,2]]),wire);
+      const turn=build(chain([[0,0,0],[0,0,37],[1e-8,0,1]]),wire);
+      const miterFits=has(wide,[1,0,31])&&has(wide,[-1,0,43])&&Object.values(turn.vertices).slice(4,8)
+        .every(([x,y,z])=>Math.abs(Math.hypot(x,y,z-37)-1)<1e-8);
+      return {r,spatial,tight,wire,transported,miterFits,failures,error,miter:has(corner,[2,8,0])&&has(corner,[10,8,0]),
         parallel:has(build(a,b,'parallel'),[2,10,0])};
     });
     check('Swap and reverse reproduce the same cubic rails for open, spatial and closed inputs',!result.failures.length,result.failures);
     check('The inside outline meets both offsets at the miter',result.miter&&result.parallel);
+    check('Miter reach follows the available rail length through sharp and near-reversing bends',result.miterFits);
     check('A circular bend retains its offset along the cubic',result.error<.003,result.error);
     const make=async data=>{
       const o=await call('scene.create',{type:'spline'});
       await call('spline.replace',{id:o.hash,data});return o.hash;
     };
+    check('A turn tighter than the radius transports the round section without changing parallel movement',result.transported);
+    const cable=await call('scene.create',{type:'sweep',inputs:[await make(result.tight),await make(result.wire)]});
+    const mesh=await call('diagnostics.mesh',{id:cable.hash,geometry:true});
+    check('The tight Sweep publishes a finite capped GPU surface',!cable.buildError&&mesh.finite&&mesh.indicesValid&&
+      mesh.triangles>0&&mesh.signedVolume>0,{error:cable.buildError,triangles:mesh.triangles,volume:mesh.signedVolume});
     const first=await make(result.r),second=await make(result.spatial);
     const owner=await call('scene.create',{type:'sweep',inputs:[first,second]});
     const read=()=>page.evaluate(id=>{
@@ -2905,6 +2925,32 @@ async function incidentPatchChecks(page) {
     },fresh.hash);
     check('A 30 m cage at 10 km retains millimetre fractions on the GPU',
       far.count>2000&&far.origin[0]>9e6&&far.maxError<0.002,far);
+    const narrow=await page.evaluate(async()=>{
+      const call=(name,args={})=>frameAI.call(name,args);
+      await call('scene.new');
+      const K=FrameSpline.K(),data=K.createSplineData(),seq=K.addSplineSequence(data,true);
+      const ids=[[860,400,0],[860,400.12,0],[0,400.12,0],[0,400,0]].map(p=>K.addSplineVertex(data,p));
+      const curve=K.addSplineSegment(data,seq,ids[0],ids[1],[.002,0,0],[0,-.04,0]);
+      data.segments[curve].approximation={angle:8};
+      for(let i=1;i<4;i++)K.addSplineSegment(data,seq,ids[i],ids[(i+1)%4]);
+      const {hash:id}=await call('scene.create',{type:'spline_patch'});
+      const inspect=async()=>{
+        const m=await call('mesh.inspect',{id,topology:true});
+        const origin=frameEngine.scene.meshes.find(q=>q.hashId===id&&!q.replicaMatrix).localOrigin||[0,0,0];
+        return {count:m.triangleCount,zero:m.topology.degenerate.length,
+          sx:origin[0]+Math.max(...m.vertices.map(v=>v.position[0]))};
+      };
+      await call('spline.replace',{id,data});
+      const before=await inspect();
+      for(const id of ids.slice(0,2))data.vertices[id][0]+=.001;
+      await call('spline.replace',{id,data});
+      const moved=await inspect();
+      await call('edit.history',{action:'undo'});
+      return {before,moved,undo:await inspect()};
+    });
+    check('A tight bend on a wide cage keeps each angular knot distinct through edits and Undo',
+      Object.values(narrow).every(s=>s.count===13&&s.zero===0)&&
+      Math.abs(narrow.moved.sx-narrow.before.sx-.001)<1e-7&&narrow.undo.sx===narrow.before.sx,narrow);
     for(const count of [255,256,257]){
       const {before,cancel,commit,undo}=await page.evaluate(async count=>{
         const call=(n,a={})=>frameAI.call(n,a);

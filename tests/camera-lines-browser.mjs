@@ -1164,7 +1164,10 @@ export async function cameraPathTracerChecks(page){
 
     // 12. Sliced static refinement & sub-res->full-res transitions must NEVER flash wrong colors or display half-denoised frames!
     const prevViewport=page.viewportSize();
-    await page.setViewportSize({width:1920,height:1080});
+    // Small targets can finish in one dispatch. Exercise the strip path at
+    // 4K. Fast adapters also batch up to four samples in one presentation.
+    const stableSamples=24;
+    await page.setViewportSize({width:3840,height:2160});
     try{
       await call('scene.new');
       const blueCube=await call('scene.create',{type:'cube',name:'CenterBlue',params:{'size x':320,'size y':320,'size z':320}});
@@ -1187,7 +1190,7 @@ export async function cameraPathTracerChecks(page){
       await call('material.assign',{id:redCorner.hash,material:mRed.uid});
       await call('view.set',{index:0,single:true,mode:'object',shading:'solid-isoparms',focus:blueCube.hash});
       await call('scene.select',{ids:[]});
-      await call('scene.create',{type:'render',name:'CamStable',params:{renderer:'Path tracer',realtime:'on','realtime during navigation':true,samples:10}});
+      await call('scene.create',{type:'render',name:'CamStable',params:{renderer:'Path tracer',realtime:'on','realtime during navigation':true,samples:stableSamples}});
       await page.waitForFunction(()=>frameEngine.renderState().visible&&frameEngine.renderState().samples>=2,{},{timeout:25000});
       const sigCheck=await call('render.inspect');
       check('Camera signature encodes envMode cleanly without NaN',
@@ -1211,7 +1214,10 @@ export async function cameraPathTracerChecks(page){
               ctx.drawImage(canvas,0,0,c2.width,c2.height);
               const img=ctx.getImageData(0,0,c2.width,c2.height).data;
               let rS=0,gS=0,bS=0,n=0;
-              for(let y=38;y<=52;y++)for(let x=72;x<=88;x++){const idx=(y*c2.width+x)*4;rS+=img[idx];gS+=img[idx+1];bS+=img[idx+2];n++;}
+              // The cube moves right during the second drag. Sample inside
+              // its face, while maxDiff below still checks the whole image.
+              const center=window.__stabProbeX;
+              for(let y=42;y<=49;y++)for(let x=center-4;x<=center+4;x++){const idx=(y*c2.width+x)*4;rS+=img[idx];gS+=img[idx+1];bS+=img[idx+2];n++;}
               const snap=new Uint8Array(img.length);snap.set(img);
               let maxDiff=0;
               if(window.__stabPrev){
@@ -1239,29 +1245,34 @@ export async function cameraPathTracerChecks(page){
         return {total:frames.length,postMotion:postMotion.length,sliceCount:sliceFrames.length,maxSliceDiff,badColorCount:badColor.length,sampleMax:Math.max(0,...postMotion.map(f=>f.samples)),badColorSample:badColor.slice(0,3)};
       };
 
-      // 12a. Post-navigation stability through 4-pass -> 3-pass denoiser transition (samples 0..9)
+      // 12a. Post-navigation stability through 4-pass -> 3-pass denoiser transition and the full accumulation
       const sBox=await page.locator('#frame-engine-canvas').boundingBox();
-      await page.evaluate(()=>{window.__stabFrames=[];window.__stabPrev=null;window.__stabActive=true;});
-      await page.mouse.move(sBox.x+sBox.width*.72,sBox.y+sBox.height*.5);
+      await page.evaluate(()=>{window.__stabProbeX=80;window.__stabFrames=[];window.__stabPrev=null;window.__stabActive=true;});
+      // Orbit on the material probe. A press near the right edge can hit
+      // the floor, giving a different pivot and an occluded cube at 4K.
+      const anchorX=sBox.x+sBox.width*.5,anchorY=sBox.y+sBox.height*.5;
+      await page.mouse.move(anchorX,anchorY);
       await page.mouse.down({button:'left'});
-      await page.mouse.move(sBox.x+sBox.width*.64,sBox.y+sBox.height*.45,{steps:6});
+      await page.mouse.move(anchorX-133,anchorY-54,{steps:6});
       await page.mouse.up({button:'left'});
-      await page.waitForFunction(()=>frameEngine.renderState().samples>=9,{},{timeout:30000});
+      await page.waitForFunction(n=>frameEngine.renderState().samples>=n,stableSamples,{timeout:30000});
       const navStab=analyzeFrames(await page.evaluate(()=>{window.__stabActive=false;return window.__stabFrames;}));
+      timings.push({name:'Post-navigation presentations',...navStab});
       check('Post-navigation sliced refinement keeps displayed denoised frame pixel-identical without wrong-color flash',
         navStab.postMotion>=8&&navStab.maxSliceDiff===0&&navStab.badColorCount===0,navStab);
 
-      // 12b. Post-object-transform stability through 4-pass -> 3-pass denoiser transition (samples 0..9)
+      // 12b. Post-object-transform stability through 4-pass -> 3-pass denoiser transition and the full accumulation
       await call('scene.select',{ids:[blueCube.hash]});
       await page.waitForFunction(()=>!!document.querySelector('#frame-gizmo [data-part="move0"]'),{},{timeout:5000});
       const hBox=await page.locator('#frame-gizmo [data-part="move0"]').boundingBox();
-      await page.evaluate(()=>{window.__stabFrames=[];window.__stabPrev=null;window.__stabActive=true;});
+      await page.evaluate(()=>{window.__stabProbeX=90;window.__stabFrames=[];window.__stabPrev=null;window.__stabActive=true;});
       await page.mouse.move(hBox.x+hBox.width*.6,hBox.y+hBox.height*.5);
       await page.mouse.down({button:'left'});
       await page.mouse.move(hBox.x+hBox.width*.6+70,hBox.y+hBox.height*.5,{steps:6});
       await page.mouse.up({button:'left'});
-      await page.waitForFunction(()=>frameEngine.renderState().samples>=9,{},{timeout:30000});
+      await page.waitForFunction(n=>frameEngine.renderState().samples>=n,stableSamples,{timeout:30000});
       const xformStab=analyzeFrames(await page.evaluate(()=>{window.__stabActive=false;return window.__stabFrames;}));
+      timings.push({name:'Post-transform presentations',...xformStab});
       check('Post-transform sliced refinement keeps displayed denoised frame pixel-identical without wrong-color flash',
         xformStab.postMotion>=8&&xformStab.maxSliceDiff===0&&xformStab.badColorCount===0,xformStab);
 

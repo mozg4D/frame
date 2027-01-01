@@ -178,12 +178,16 @@ struct OrbitProjection {
     Vec3d centerMm{};
     f64 scale = 1.0;
 
-    bool project(Vec3d p, Vec2d& pixel) const noexcept {
+    f64 eyeZ = 3.2;
+
+    Vec3d coordinates(Vec3d p) const noexcept {
         p = basis.toView((p - centerMm) * scale);
-        const f64 depth = 3.2 - p.z - orbit.z;
-        pixel = viewPixel(p.x + orbit.x + panX, p.y + orbit.y + panY,
-                          ortho ? halfHeight : depth * halfHeight, width, height);
-        return ortho || depth > 0;
+        return {p.x + orbit.x + panX, p.y + orbit.y + panY, eyeZ - p.z - orbit.z};
+    }
+    bool project(Vec3d p, Vec2d& pixel) const noexcept {
+        p = coordinates(p);
+        pixel = viewPixel(p.x, p.y, ortho ? halfHeight : p.z * halfHeight, width, height);
+        return ortho || p.z > 0;
     }
 };
 

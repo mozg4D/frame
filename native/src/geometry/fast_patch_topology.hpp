@@ -296,6 +296,9 @@ bool triangulatePlanarLoops3D(const std::vector<std::vector<Vec3d>>& loopPositio
 
 // Return an offset in the same unit as the Float64 control bounds.
 bool controlOrigin(Vec3d lo, Vec3d hi, Vec3d& offset, f64 unitsPerMm = 1.0);
+bool controlOrigin(const SplineCageData& cage, Vec3d& offset, SplineCageData::Bounds* display,
+                   f64 unitsPerMm, bool cad = true);
+Vec3d controlOrigin(const FastPatchCageInput& cage, bool cad = true);
 
 // Both hosts process each control and cell once in authored order.
 // Only the WebGPU binding needs to expand the cells into dispatch ranges.

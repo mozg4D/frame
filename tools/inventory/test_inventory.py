@@ -157,7 +157,7 @@ class InventoryTests(unittest.TestCase):
         objects = {'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp', 'spline_line_cut.cpp',
                    'cage_resolver.cpp', 'spline_generators.cpp', 'surface_builder.cpp'}
         abi = {'frame_wasm_spline_' + name for name in
-               ('tangent_ends', 'set_soft', 'carry_handles', 'transform_v1', 'boundaries', 'delete_elements', 'set_sequence', 'insert_v1', 'line_cut', 'extrude_v1')}
+               ('tangent_ends', 'set_soft', 'carry_handles', 'transform_v1', 'shape_v1', 'delete_elements', 'set_sequence', 'insert_v1', 'line_cut', 'extrude_v1')}
         abi.update({'frame_wasm_spline_surface_kinds', 'frame_wasm_cage_resolve',
                     'frame_wasm_cage_translated_rings', 'frame_wasm_cage_ring_candidate'})
         reader = 'frame::(anonymous namespace)::readBoundaries'
@@ -209,7 +209,7 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'splineBoundary'):
             require_spline_links(pc - {'frame::validSplineBoundaries'}, web, objects, abi, abi, abi)
         with self.assertRaisesRegex(ValueError, 'splineBoundary'):
-            require_spline_links(pc, web, objects, abi, abi, abi - {'frame_wasm_spline_boundaries'})
+            require_spline_links(pc, web, objects, abi, abi, abi - {'frame_wasm_spline_shape_v1'})
         for native, browser in ((pc - {reader}, web), (pc, web - {reader})):
             with self.assertRaisesRegex(ValueError, 'splineBoundary'):
                 require_spline_links(native, browser, objects, abi, abi, abi)
@@ -573,7 +573,7 @@ class InventoryTests(unittest.TestCase):
         shared = {'frame::clearance::' + name for name in
                   ('nearestPrepared', 'triangleTriangleDistance', 'computeSweptClearance')}
         pc = shared | {'frame::clearance::groupParts', 'frame::clearance::normalizeDirection'}
-        abi = {'frame_wasm_clearance_parts_v1', 'frame_wasm_clearance_copies_v1',
+        abi = {'frame_wasm_clearance_parts_v1', 'frame_wasm_measure_geometry_v1',
                'frame_wasm_clearance_measure_v1', 'frame_wasm_clearance_plan_v1'}
         web = shared | {'frame::clearance::groupParts', 'frame::clearance::selectProjectionCopies',
                       'frame::clearance::projectControlBox', 'frame::clearance::planClearanceQuery'}
@@ -1435,7 +1435,7 @@ class InventoryTests(unittest.TestCase):
 
     def test_u12b_gizmo_gesture_link_proof(self):
         objs = {'gizmo_math.cpp', 'transform_gizmo.cpp'}
-        abis = ['frame_wasm_marquee_clip_6p_v1', 'frame_wasm_bounds_flash_clip_v1',
+        abis = ['frame_wasm_marquee_clip_6p_v1', 'frame_wasm_bounds_flash_batch_v1',
                 'frame_wasm_native_helper_v1', 'frame_wasm_gizmo_math_v1', 'frame_wasm_gesture_policy_v1']
         proof = require_gizmo_gesture_links(set(), set(), objs, set(abis), abis, set(abis))
         self.assertEqual(proof['wasmExports'], abis)

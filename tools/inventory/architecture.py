@@ -332,7 +332,7 @@ RETIRED = [
     ('U12b', 'native/src/editor/transform_gizmo.cpp', 'constexpr std::array<GizmoMeshSpec, 13> kFrameGizmo3D = {{', 'Duplicate Desktop-only 3D gizmo geometry table superseded by portable gizmo_math::canonical3DGizmoSpecs'),
     ('U12b', 'native/src/editor/transform_gizmo.cpp', 'const f64 gain = 0.005 / static_cast<f64>(std::max(startUiScale_, 0.5f));', 'Divergent Desktop pixel-gain uniform scale superseded by portable world-proportional gizmo_math::evalUniformScaleDelta (D11)'),
     ('U12b', 'native/src/app_frame/viewport_bounds.cpp', 'struct ClipPt { f64 x, y, z, w; };', 'Duplicate Desktop bounds flash 6-plane clipper superseded by portable gizmo_math::clipProjectedBoundsFlash'),
-    ('U12b', WEB, 'const planes=p=>[p[3]+p[0],p[3]-p[0],p[3]+p[1],p[3]-p[1],p[2]-clip[0],clip[1]-p[2]]', 'Duplicate JS bounds flash 6-plane clipper & Sutherland-Hodgman fallback superseded by frame_wasm_bounds_flash_clip_v1'),
+    ('U12b', WEB, 'const planes=p=>[p[3]+p[0],p[3]-p[0],p[3]+p[1],p[3]-p[1],p[2]-clip[0],clip[1]-p[2]]', 'Duplicate JS bounds flash 6-plane clipper & Sutherland-Hodgman fallback superseded by frame_wasm_bounds_flash_batch_v1'),
     ('U12b', WEB, 'const da = plane.reduce((s, v, i) => s + v * a[i], 0)', 'Duplicate JS 6-plane homogeneous marquee clipper superseded by frame_wasm_marquee_clip_6p_v1 (D19)'),
     ('U12b', WEB, 'const z = FM.unit(FM.point(m, [1, 0, 0], 0)), x = FM.unit(FM.point(m, [0, 0, 1], 0))', 'Duplicate JS native helper wireframe geometry superseded by frame_wasm_native_helper_v1'),
     ('U12a', WEB, 'function previewSurfaceCells(m){', 'Dead unreachable legacy CPU patch preview worker superseded by GPU Fast Patch'),

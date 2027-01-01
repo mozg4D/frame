@@ -1703,10 +1703,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             }
             for (size_t i = 0; i < nodeIds.size(); ++i) {
                 if (!(batchNodes[i].flags & kLiveUpdated)) continue;
-                const EntityId eid = nodeIds[i];
-                const u32 sl = scene.toDense(eid);
-                scene.setLocalTransform(eid, SceneFrame::fromMm(batchNodes[i].local));
-                scene.markLivePoseOverridden(scene.guids()[sl]);
+                scene.applyLivePose(nodeIds[i], SceneFrame::fromMm(batchNodes[i].local));
             }
             scene.evaluateHierarchy(jobs);
             if (!meshes && state->effects && !batchItems.empty()) {

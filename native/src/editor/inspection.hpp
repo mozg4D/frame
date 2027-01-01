@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <span>
 
+namespace frame::clearance { struct ProjectionCopy; }
+
 namespace frame::editor {
 
 // Accumulate in the caller's space. Occurrence frames already include
@@ -24,17 +26,20 @@ struct PointBounds {
     // A local box is exact under axis permutations, translations and scales.
     // Under rotation or shear it can only prove containment. Refine an
     // extending box with the actual vertices to preserve exact dimensions.
+    static bool valid(const auto& box) {
+        return box.min.x <= box.max.x && box.min.y <= box.max.y && box.min.z <= box.max.z;
+    }
+    bool addExactBox(const Mat4d& frame, const auto& box) {
+        for (int i = 0; i < 3; ++i)
+            if ((frame.m[i] != 0.) + (frame.m[i + 4] != 0.) + (frame.m[i + 8] != 0.) > 1) return false;
+        add(frame.transformPoint({box.min.x, box.min.y, box.min.z}));
+        add(frame.transformPoint({box.max.x, box.max.y, box.max.z}));
+        return true;
+    }
     void addGeometry(const Mat4d& frame, const Aabb3f& box, std::span<const Vec3f> points) {
         if (points.empty()) return addBox(frame, box);
-        if (box.min.x <= box.max.x && box.min.y <= box.max.y && box.min.z <= box.max.z) {
-            const auto single = [&](int row) {
-                return (frame.m[row] != 0.) + (frame.m[row + 4] != 0.) + (frame.m[row + 8] != 0.) <= 1;
-            };
-            if (single(0) && single(1) && single(2)) {
-                add(frame.transformPoint({box.min.x, box.min.y, box.min.z}));
-                add(frame.transformPoint({box.max.x, box.max.y, box.max.z}));
-                return;
-            }
+        if (valid(box)) {
+            if (addExactBox(frame, box)) return;
             if (!empty()) {
                 PointBounds hull;
                 hull.addBox(frame, box);
@@ -45,13 +50,35 @@ struct PointBounds {
         addPoints(frame, points);
     }
     void addBox(const Mat4d& frame, const auto& b) {
-        if (b.min.x > b.max.x || b.min.y > b.max.y || b.min.z > b.max.z) return;
+        if (!valid(b)) return;
         for (u32 i = 0; i < 8; ++i)
             add(frame.transformPoint({i & 1 ? b.max.x : b.min.x,
                                       i & 2 ? b.max.y : b.min.y,
                                       i & 4 ? b.max.z : b.min.z}));
     }
 };
+
+// Occurrences are already placed. A conservative or stale local box may
+// supply a preview, but only attained extrema may retire a vertex reduction.
+enum class ExtentMode : u32 { Objects, Components, Direction };
+struct GeometryExtent {
+    Mat4d frame;
+    PointBounds box;
+    u32 previous = kInvalidU32, trusted = 0;
+};
+struct ExtentPlan {
+    PointBounds exact, preview;
+    u32 count = 0;
+};
+struct ExtentDispatch {
+    std::array<f32, 16> matrix;
+    f64 shift;
+    u32 index, reserved;
+};
+// The packed dispatch list overwrites the consumed prefix of rows. The caller
+// provides one projection record per directional row, no extra allocation.
+bool planExtents(const Mat4d& basis, std::span<GeometryExtent> rows, ExtentMode mode,
+                 std::span<clearance::ProjectionCopy> copies, ExtentPlan& plan);
 
 // One transient row per object. Siblings stay in authoring order even when
 // only the returned branches are projected. All distances in mm.

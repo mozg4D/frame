@@ -67,40 +67,96 @@ const report={pass:true,native:false,sourceSHA256:createHash('sha256').update(ht
   })();
 }
 
-// Spline codec text cache
-  // Actual SLP1 codec: immutable UTF-8 caching must preserve every persisted byte.
-
+// Exercise the shipped adapter. The two digests below are from the original
+// records before the move to C++, independent of the reader under test.
 export async function splineCodecTextCacheChecks(){
- const frameWasm=await loadActualBrowserFrameWasmCore();
- const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),defs=extractBetween(html,'const approximation =','const generatorTypes ='),source=extractFunction(html,'createFrameSplineCodec'),loops=extractFunction(html,'frameCellLoops'),types=['spline','square','circle','polyhedron','text','helix','gear','pulley','spline_patch','extrude','sweep','lathe','boolean','cube','cylinder','tube','sphere','capsule','nut','washer','bolt','render','instance','cloner','symmetry','target'],checks=[],details=[];
- function codec(uncached=false){const counts={calls:0,bytes:0},native=new TextEncoder(),Encoder=class{encode(value){counts.calls++;const b=native.encode(value);counts.bytes+=b.length;return b;}};const code=uncached?replaceCode(source,"if(typeof s==='string'&&s.length<=65535){","if(false){"):source;const api=Function('types','TextEncoder','FrameParameters','globalThis','const boltLabels={DIN912:"DIN 912"};'+defs+';'+extractStatement(html,'const defaults = (type,')+loops+'\n'+code+';return createFrameSplineCodec(types);')(types,Encoder,{validate:()=>{}},{frameWasm});return {api,counts};}
- async function check(name,fn){await fn();checks.push({name,pass:true});}
- await check('Distinct complex cages preserve exact SLP1 bytes against the current uncached encoder',()=>{const a=codec(),b=codec(true);for(let i=0;i<128;i++){const shape={type:'spline',params:{'angle approximation':14},data:i%2?panelCage(i):beamCage(i)};assert.deepEqual(a.api.encode(shape),b.api.encode(shape));}details.push({nativeEncodes:a.counts.calls,uncachedNativeEncodes:b.counts.calls});assert(a.counts.calls<b.counts.calls/8);});
- await check('Large-cage ASCII writes and UTF-8 fallbacks preserve every byte',()=>{
-  const data=panelCage(1),fast=codec(),native=codec(true);
-  for(let i=0;i<4100;i++)data.vertices['extra:'+i]=[i,1,-1];
-  for(const id of ['a'.repeat(254)+'é','prefix:曲面🚜','broken:\ud800','x'.repeat(257)])data.vertices[id]=[4,5,6];
-  const shape={type:'spline',params:{},data};
-  assert.deepEqual(fast.api.encode(shape),native.api.encode(shape));
-  assert(fast.counts.calls<native.counts.calls/8);
- });
- await check('Unicode, BOM, empty text and surrogate replacement preserve TextEncoder semantics',()=>{
-   const a=codec(),b=codec(true);
-   for(const object of ['','\ufeff\u0424\u0440\u0435\u0439\u043c \ud83d\ude9c','\ud800x\udfff','c63:v180','ha','object']){
-     const input={type:'instance',params:{object}};
-     assert.deepEqual(a.api.encode(input),b.api.encode(input));
-   }
- });
- await check('Coordinate, parameter and ID edits stay live and returned packets never share writable text buffers',()=>{const f=codec(),shape={type:'spline',params:{'angle approximation':14},data:panelCage(3)},initial=f.api.encode(shape),saved=initial.slice();initial.fill(0);assert.deepEqual(f.api.encode(shape),saved);shape.data.vertices.v0[0]+=.125;assert.notDeepEqual(f.api.encode(shape),saved);shape.data.vertices.v0[0]-=.125;assert.deepEqual(f.api.encode(shape),saved);shape.params['angle approximation']=13;assert.notDeepEqual(f.api.encode(shape),saved);});
- await check('Unique ASCII identifiers need no string cache, and lengths fit the SLP1 UInt16 field',()=>{
-   const f=codec(),shape=object=>({type:'instance',params:{object}});
-   for(let i=0;i<18000;i++)f.api.encode(shape(i.toString(36)+':'+('x'.repeat(i%240))));
-   assert.equal(f.counts.calls,0);
-   assert.equal(f.api.decode(f.api.encode(shape('x'.repeat(65535))).slice()).params.object.length,65535);
-   for(const s of ['x'.repeat(65536),'\u00e9'.repeat(32768)])assert.throws(()=>f.api.encode(shape(s)),/Spline string is too long/);
- });
- await check('The committed engineering1k native authoring records re-encode byte-for-byte without fixture regeneration',async()=>{const blob=new Blob([await readFile(new URL('scenes/engineering-zoo-1000.hash',import.meta.url))]),index=await H.index(blob),ids=await H.read(blob,index.get(H.K.all)),f=codec();let count=0;for(const id of ids){const record=index.get(H.address(id,'spline'));if(!record)continue;const bytes=await H.read(blob,record),shape=f.api.decode(bytes);assert.deepEqual(f.api.encode(shape),bytes);count++;}assert(count>800);details.push({frozenAuthoringRecords:count,encodedTextBytes:f.counts.bytes});});
- return {pass:true,native:false,sourceSHA256:createHash('sha256').update(html).digest('hex'),checks,details};
+  const core=await loadActualBrowserFrameWasmCore(),{encodeSplineShape:encode,decodeSplineShape:decode}=core;
+  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],details=[];
+  async function check(name,fn){await fn();checks.push({name,pass:true});}
+  await check('Every SLP1 type has its stable wire ID and independent decode',()=>{
+    const types=['spline','square','circle','polyhedron','text','helix','gear','pulley','spline_patch',
+      'extrude','sweep','lathe','boolean','cube','cylinder','tube','sphere','capsule','nut','washer','bolt',
+      'render','instance','cloner','symmetry','target','unite'];
+    for(const [id,type] of types.entries()){
+      const bytes=Uint8Array.of(83,76,80,49,id,0,0,0);
+      assert.deepEqual(decode(bytes),{type,params:{}});
+      assert.deepEqual(encode({type,params:core.creationCatalog().byKey.get(type).hashDefaults}),bytes);
+    }
+    for(const bytes of [Uint8Array.of(0,1,2,3),Uint8Array.of(83,76,80,49,255)])
+      assert.throws(()=>decode(bytes),e=>e.frameUnsupportedSpline===true);
+    for(const bytes of [Uint8Array.of(83,76,80),Uint8Array.of(83,76,80,49),Uint8Array.of(83,76,80,49,0,0,0,1)])
+      assert.throws(()=>decode(bytes),e=>!e.frameUnsupportedSpline);
+  });
+  await check('Distinct complex cages preserve exact SLP1 bytes',()=>{
+    const hash=createHash('sha256');
+    for(let i=0;i<128;i++){
+      const shape={type:'spline',params:{'angle approximation':14},data:i%2?panelCage(i):beamCage(i)};
+      const bytes=encode(shape);
+      hash.update(bytes);
+      assert.deepEqual(encode(decode(bytes.slice())),bytes);
+    }
+    assert.equal(hash.digest('hex'),'a6d86a68901cf2f04ed970c4365dbed2fe1a1cc61ee482d39e001fa663e2a69a');
+  });
+  await check('Large cages mix ASCII and Unicode IDs without retaining a WASM view',()=>{
+    const data=panelCage(1);
+    for(let i=0;i<4100;i++)data.vertices['extra:'+i]=[i,1,-1];
+    for(const id of ['a'.repeat(254)+'é','prefix:曲面🚜','broken:\ud800','x'.repeat(257)])data.vertices[id]=[4,5,6];
+    const bytes=encode({type:'spline',params:{},data});
+    assert.equal(createHash('sha256').update(bytes).digest('hex'),'09b75ecddd2f0594588b8481704872795857f2ac62693cd78f67c34d1257856c');
+    const prefix=new Uint8Array(bytes.length+3);
+    prefix.set(bytes,3);
+    const shape=decode(prefix.subarray(3));
+    assert.ok(Object.hasOwn(shape.data.vertices,'broken:\ufffd'));
+    assert.deepEqual(encode(shape),bytes);
+  });
+  await check('Hardware retains unknown imported family and size labels, ignoring non-string labels',()=>{
+    for(const type of ['nut','washer','bolt'])for(const key of ['type','size']){
+      for(const label of ['DIN 7985','M3×17','未登録','']){
+        const bytes=encode({type,params:{[key]:label}}),record=decode(bytes.slice());
+        assert.equal(record.params[key]??core.creationCatalog().byKey.get(type).hashDefaults[key],label);
+        assert.deepEqual(encode(record),bytes);
+      }
+      for(const invalid of [true,10]){
+        const bytes=encode({type,params:{[key]:invalid}});
+        assert.ok(!Object.hasOwn(decode(bytes.slice()).params,key));
+      }
+    }
+  });
+  await check('Unicode, BOM and surrogate replacement preserve TextEncoder semantics',()=>{
+    const te=new TextEncoder();
+    for(const object of ['\ufeff\u0424\u0440\u0435\u0439\u043c \ud83d\ude9c','\ud800x\udfff','c63:v180','ha','object']){
+      const bytes=encode({type:'instance',params:{object}});
+      assert.deepEqual(bytes.subarray(18,-1),te.encode(object));
+    }
+  });
+  await check('Coordinate, parameter and ID edits stay live and returned records stay independent',()=>{
+    const shape={type:'spline',params:{'angle approximation':14},data:panelCage(3)},initial=encode(shape),saved=initial.slice();
+    initial.fill(0);assert.deepEqual(encode(shape),saved);
+    shape.data.vertices.v0[0]+=.125;assert.notDeepEqual(encode(shape),saved);
+    shape.data.vertices.v0[0]-=.125;assert.deepEqual(encode(shape),saved);
+    shape.params['angle approximation']=13;assert.notDeepEqual(encode(shape),saved);
+  });
+  await check('SLP1 string lengths use UTF-8 byte counts in a UInt16 field',()=>{
+    const shape=object=>({type:'instance',params:{object}});
+    for(let i=0;i<18000;i++)encode(shape(i.toString(36)+':'+('x'.repeat(i%240))));
+    assert.equal(decode(encode(shape('x'.repeat(65535))).slice()).params.object.length,65535);
+    for(const s of ['x'.repeat(65536),'\u00e9'.repeat(32768)])assert.throws(()=>encode(shape(s)),/Spline string is too long/);
+  });
+  await check('The committed engineering1k authoring records stream and re-encode byte-for-byte',async()=>{
+    const blob=new Blob([await readFile(new URL('scenes/engineering-zoo-1000.hash',import.meta.url))]);
+    const reader=H.reader(blob),index=await reader.index(),ids=await reader.read(index.get(H.K.all));
+    let count=0;
+    for(const id of ids){
+      const record=index.get(H.address(id,'spline'));
+      if(!record)continue;
+      const bytes=await reader.read(record);
+      assert.deepEqual(encode(decode(bytes)),bytes);
+      count++;
+    }
+    assert.equal(count,975);
+    details.push({frozenAuthoringRecords:count});
+  });
+  return {pass:true,native:true,sourceSHA256:createHash('sha256').update(html).digest('hex'),checks,details};
 }
 
 // Zoo metadata work
@@ -153,7 +209,7 @@ check('Displayed spline bounds reuse unchanged affine results and refresh after 
  const display={min:[0,0,0],max:[3,4,5]},e={splineDisplays:new Map([['s',display]]),world:[1,0,0,0,0,1,0,0,0,0,1,0,10,20,30,1],calls:0};e.objectWorld=()=>e.world;vm.createContext(e);vm.runInContext(boxSource,e);const native=e.transformedBox;e.transformedBox=(...args)=>{e.calls++;return native(...args);};vm.runInContext(take('    function splineBounds(','    function splineInFrame('),e);const first=e.splineBounds('s');for(let i=0;i<10000;i++)assert.equal(e.splineBounds('s'),first);assert.equal(e.calls,1);display.max[0]=7;assert.equal(e.splineBounds('s').max[0],17);e.world=[...e.world];e.world[12]=100;assert.equal(e.splineBounds('s').min[0],100);e.splineDisplays.set('s',{min:[-5,0,0],max:[0,1,2]});assert.equal(e.splineBounds('s').min[0],95);assert.equal(e.calls,4);e.splineDisplays.delete('s');assert.equal(e.splineBounds('s'),null);
 });
 check('Bulk bounds of10000 owners index mesh membership once without reading polygon geometry',()=>{
- let reads=0;const rows=Array.from({length:10000},(_,i)=>({hashId:'m'+i,splineGenerated:true,replicaMatrix:null,boundsMin:[i,-i,0],boundsMax:[i+1,0,2],get positions(){throw Error('No polygon readback');}})),e={flushReplicaPublication:()=>{},objectOccurrenceTransform:()=>null,scene:{meshes:new Proxy(rows,{get:(target,key,receiver)=>{if(typeof key==='string'&&/^\d+$/.test(key))reads++;return Reflect.get(target,key,receiver);}}),curveReplicas:[]},objectSelection:rows.map(m=>m.hashId),cloudBounds:()=>null,pluginBounds:()=>null,frameNodeByHash:()=>({type:'mesh'}),splineDisplays:new Map(),nativeValue:()=>new Uint8Array([1]),unionSelectionBounds:boxes=>{if(!boxes.length)return null;const min=[0,1,2].map(i=>Math.min(...boxes.map(b=>b.min[i]))),max=[0,1,2].map(i=>Math.max(...boxes.map(b=>b.max[i])));return {min,max,center:min.map((v,i)=>(v+max[i])/2)};}};vm.createContext(e);vm.runInContext(take('    function boundsOwnerIndex(','    function objectPivot('),e);assert.deepEqual(plain(e.objectBoundsUnion()),{min:[0,-9999,0],max:[10000,0,2],center:[5000,-4999.5,1]});assert.equal(reads,10000);assert.equal(e.objectBoundsUnion([]),null);
+ let reads=0;const rows=Array.from({length:10000},(_,i)=>({hashId:'m'+i,splineGenerated:true,replicaMatrix:null,boundsMin:[i,-i,0],boundsMax:[i+1,0,2],get positions(){throw Error('No polygon readback');}})),e={flushReplicaPublication:()=>{},objectOccurrenceTransform:()=>null,scene:{meshes:new Proxy(rows,{get:(target,key,receiver)=>{if(typeof key==='string'&&/^\d+$/.test(key))reads++;return Reflect.get(target,key,receiver);}}),curveReplicas:[]},objectSelection:rows.map(m=>m.hashId),cloudBounds:()=>null,pluginBounds:()=>null,frameNodeByHash:()=>({type:'mesh'}),splineDisplays:new Map(),nativeValue:()=>new Uint8Array([1]),unionSelectionBounds:boxes=>{if(!boxes.length)return null;const min=[0,1,2].map(i=>Math.min(...boxes.map(b=>b.min[i]))),max=[0,1,2].map(i=>Math.max(...boxes.map(b=>b.max[i])));return {min,max,center:min.map((v,i)=>(v+max[i])/2)};}};vm.createContext(e);vm.runInContext(take('let replicaPublicationPending=null,replicaPublicationOwners=null;', 'function cancelReplicaPublication(')+take('    function boundsOwnerIndex(','    function objectPivot('),e);assert.deepEqual(plain(e.objectBoundsUnion()),{min:[0,-9999,0],max:[10000,0,2],center:[5000,-4999.5,1]});assert.equal(reads,10000);assert.equal(e.objectBoundsUnion([]),null);
 });
 
 check('Canonical object notifications and structure restore index 10000 mesh rows once without repeated indexOf scans',()=>{
@@ -255,7 +311,7 @@ check('UI frame restoration reads the HASH owner list once without repopulating 
  assert.equal(count.writes,15000);
 });
 check('Transform dependency notifications share one synchronous hierarchy read across 10000 owners and observe later reparenting',()=>{
- let reads=0,requests=0;const rows=Array.from({length:10000},(_,i)=>({id:'n'+i,nativeHash:'h'+i,type:i<2000?'spline_patch':'spline',parent:i<2000?null:'n'+(i%2000)})),byId=new Map(rows.map(n=>[n.id,n])),e={nodes:new Proxy(rows,{get(target,key,receiver){if(typeof key==='string'&&/^\d+$/.test(key))reads++;return Reflect.get(target,key,receiver);}}),frameReadNodeIndex:null,frameLoadNodes:()=>null,window:{frameEngine:{splineOccurrenceFrame:()=>[],packLocalPivot:()=>[]}},states:new Map([['ready',{}]]),dirty:false,uniteAfterGesture:false,polygonGenerator:()=>false,isEditing:()=>false,request:()=>requests++,generators:new Set(['spline_patch']),liveVersions:new WeakMap(),frameValueKey:JSON.stringify,node:id=>byId.get(id),FrameViewWindows:{onWindow(name,callback){assert.equal(name,'frame-engine-transform');e.notify=callback;}}};vm.createContext(e);vm.runInContext(take('function frameReadHierarchy(','function frameLoadNodes(')+'\n'+extractStatement(html,'const children =')+'\nfunction generatorSources(n){return children(n.id).map(node=>({node,instances:[]}));}\n'+take('const poseSignatures=new WeakMap();','let splineRequestRevision=0, pendingShapes=null;')+'\n'+take('let lastPoseNotice=null;',"FrameViewWindows.onWindow('frame-engine-selection',()=>{if(edit"),e);e.notify({detail:{}});assert.equal(reads,20000);assert.equal(requests,1);assert(rows.slice(0,2000).every(n=>e.liveVersions.get(n)===1));assert.equal(e.frameReadNodeIndex,null);reads=0;e.notify({detail:{}});assert.equal(reads,20000);assert.equal(requests,1);assert(rows.slice(0,2000).every(n=>e.liveVersions.get(n)===1));rows[2000].parent='n1';e.notify({detail:{}});assert.equal(requests,2);assert.equal(e.liveVersions.get(rows[0]),2);assert.equal(e.liveVersions.get(rows[1]),2);assert(rows.slice(2,2000).every(n=>e.liveVersions.get(n)===1));assert.equal(e.frameReadNodeIndex,null);
+ let reads=0,requests=0;const rows=Array.from({length:10000},(_,i)=>({id:'n'+i,nativeHash:'h'+i,type:i<2000?'spline_patch':'spline',parent:i<2000?null:'n'+(i%2000)})),byId=new Map(rows.map(n=>[n.id,n])),e={nodes:new Proxy(rows,{get(target,key,receiver){if(typeof key==='string'&&/^\d+$/.test(key))reads++;return Reflect.get(target,key,receiver);}}),frameReadNodeIndex:null,frameLoadNodes:()=>null,window:{frameEngine:{splineOccurrenceFrames:(_target,links)=>links.map(()=>[]),packLocalPivot:()=>[]}},states:new Map([['ready',{}]]),dirty:false,uniteAfterGesture:false,polygonGenerator:()=>false,isEditing:()=>false,request:()=>requests++,generators:new Set(['spline_patch']),liveVersions:new WeakMap(),frameValueKey:JSON.stringify,node:id=>byId.get(id),FrameViewWindows:{onWindow(name,callback){assert.equal(name,'frame-engine-transform');e.notify=callback;}}};vm.createContext(e);vm.runInContext(take('function frameReadHierarchy(','function frameLoadNodes(')+'\n'+extractStatement(html,'const children =')+'\nfunction generatorSources(n){return children(n.id).map(node=>({node,instances:[]}));}\n'+take('const poseSignatures=new WeakMap();','let splineRequestRevision=0, pendingShapes=null;')+'\n'+take('let lastPoseNotice=null;',"FrameViewWindows.onWindow('frame-engine-selection',()=>{if(edit"),e);e.notify({detail:{}});assert.equal(reads,20000);assert.equal(requests,1);assert(rows.slice(0,2000).every(n=>e.liveVersions.get(n)===1));assert.equal(e.frameReadNodeIndex,null);reads=0;e.notify({detail:{}});assert.equal(reads,20000);assert.equal(requests,1);assert(rows.slice(0,2000).every(n=>e.liveVersions.get(n)===1));rows[2000].parent='n1';e.notify({detail:{}});assert.equal(requests,2);assert.equal(e.liveVersions.get(rows[0]),2);assert.equal(e.liveVersions.get(rows[1]),2);assert(rows.slice(2,2000).every(n=>e.liveVersions.get(n)===1));assert.equal(e.frameReadNodeIndex,null);
 });
 
 const report={pass:true,checks,indexSHA256:createHash('sha256').update(html).digest('hex')};await mkdir(new URL('./results/',import.meta.url),{recursive:true});await writeFile(new URL('./results/transform-metadata-work.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
@@ -895,7 +951,7 @@ export async function selectionHierarchyChecks(){
   check('Hover transitions on unselected controls are refreshed without stale highlights',()=>{selectionAPI.hover({hash:'d1',key:'v0'});selectionAPI.refresh(null,new Set());assert.deepEqual(writes.at(-1).values,[2,12,12]);writes.length=0;selectionAPI.refresh(null,new Set());assert.equal(writes.length,0);selectionAPI.hover(null);selectionAPI.refresh(null,new Set());assert.deepEqual(writes.at(-1).values,[0,12,12]);});
   check('Handle, control-array, GPU-buffer and cage replacement invalidate empty flag state',()=>{writes.length=0;const d=displays.get('d2');d.controlKeys=[...d.controlKeys,'v1'];d.pointFlags=new Uint32Array(4);d.flags={id:'replacement'};d.data=structuredClone(d.data);selectionAPI.hover({hash:'d2',key:'h:s:ha'});selectionAPI.refresh(null,new Set());assert.equal(writes.length,1);assert.deepEqual(writes[0].values,[0,14,12,0]);});
   const flags=Array.from({length:100},(_,i)=>({id:i})),meshes=Array.from({length:10000},(_,i)=>({hashId:'m'+i,connected:{flags:flags[i%100]}})),cleared=[];
-  const apply=Function('scene','renderer','nodeBounds','unionSelectionBounds',`let objectPickCycle=null,selectionSignature='',preserveSelectionTags=false,coreNumeric=null,selectionScope='objects',objectSelection=[],componentPivot=null,measurementCache=null,selectedMeshes=[],selectedMesh=null,selectionBox=null,coordinateCache=null,elementMode='object',selectedTag=null;const selectedTags=new Set(),selected=new Set(),nodes=[];const objectOccurrenceTransform=()=>null,flushReplicaPublication=()=>{},clearBoxSelection=()=>{},flashObjectBounds=()=>{};${take('    function boundsOwnerIndex(','    function nodeBounds(')}${take('    function applyObjectSelection(','    async function selectObjects(')};return applyObjectSelection;`)({meshes},{device:{createCommandEncoder:()=>({clearBuffer:buffer=>cleared.push(buffer),finish:()=>({})}),queue:{submit:()=>{},writeBuffer:()=>{}}}},()=>({min:[0,0,0],max:[1,1,1]}),()=>({min:[0,0,0],max:[1,1,1]}));
+  const apply=Function('scene','renderer','nodeBounds','unionSelectionBounds',`let objectPickCycle=null,selectionSignature='',preserveSelectionTags=false,coreNumeric=null,selectionScope='objects',objectSelection=[],componentPivot=null,measurementCache=null,selectedMeshes=[],selectedMesh=null,selectionBox=null,coordinateCache=null,elementMode='object',selectedTag=null;const selectedTags=new Set(),selected=new Set(),nodes=[];const objectOccurrenceTransform=()=>null,flushReplicaPublication=()=>{},clearBoxSelection=()=>{},flashObjectBounds=()=>{};${take('let replicaPublicationPending=null,replicaPublicationOwners=null;', 'function cancelReplicaPublication(')}${take('    function boundsOwnerIndex(','    function nodeBounds(')}${take('    function applyObjectSelection(','    async function selectObjects(')};return applyObjectSelection;`)({meshes},{device:{createCommandEncoder:()=>({clearBuffer:buffer=>cleared.push(buffer),finish:()=>({})}),queue:{submit:()=>{},writeBuffer:()=>{}}}},()=>({min:[0,0,0],max:[1,1,1]}),()=>({min:[0,0,0],max:[1,1,1]}));
   apply(meshes.map((_,i)=>i),{objectHashes:meshes.map(m=>m.hashId),flash:false});
   check('Shared occurrence selection masks clear once per GPU buffer across10000 selected meshes',()=>{assert.equal(cleared.length,100);assert.equal(new Set(cleared).size,100);});
   return {pass:true,checks,timings};
@@ -1297,6 +1353,15 @@ async function splineLiveAdmissionChecks(){
  check('The previous global editing transition is a behavioral negative control that readmits unrelated geometry',()=>{const f=fixture(html,{legacy:true}),old=f.baseline();f.editing(true);assert.notEqual(f.run(),old);assert.equal(f.counts.admissions,2);assert.equal(f.state().signature,null);});
  check('Changed parameters, inputs, pivots and enabled state cannot reuse a static surface',()=>{for(const mutate of [f=>f.n.params.offset++,f=>f.env.inputs[0].vertices.v0[0]=.25,f=>f.env.inputPivots[0][9]=.125,f=>f.n.enabled=false]){const f=fixture(html),old=f.baseline();f.editing(true);mutate(f);assert.notEqual(f.run(),old);assert.equal(f.counts.admissions,2);assert.equal(f.state().signature,null,'changed live publication keeps existing null-signature contract');assert.equal(f.state().liveVersion,0);}});
  check('Equal structural inputs are reusable even when their containers are replaced',()=>{const f=fixture(html),old=f.baseline();f.env.inputs=structuredClone(f.env.inputs);f.env.inputPivots=structuredClone(f.env.inputPivots);f.n.params={...f.n.params};f.editing(true);assert.equal(f.run(),old);assert.equal(f.counts.admissions,1);});
+ check('Cached spline feeds dependents the replayed owner after a graph replacement',()=>{
+  const f=fixture(html,{type:'spline'});f.baseline();
+  f.state().data=f.n.splineData;
+  f.env.n=structuredClone(f.n);
+  assert.equal(f.run(),f.env.n.splineData);
+  assert.equal(f.state().data,f.env.n.splineData);
+  assert.notEqual(f.state().data,f.n.splineData);
+  assert.equal(f.counts.admissions,1);
+ });
  check('History may replace every JS owner and cage while preserving unrelated native geometry',()=>{
   const f=fixture(html),original=f.baseline();
   f.env.n=structuredClone(f.n);f.env.inputs=structuredClone(f.env.inputs);
@@ -1594,6 +1659,92 @@ function fixture(count=3){
  return {env,api,owner,ancestor,spline,occurrences,display,data,scene,nodes,calls,states};
 }
 const check=(name,fn)=>{fn();checks.push({name,pass:true});};
+const FrameWasmCore=await loadActualBrowserFrameWasmCore();
+const boundsSource=extractBetween(html,'function nodeBounds(','function putFrame(');
+const readBounds=Function('env',`with(env){
+  ${extractStatement(html,'const FM=')}
+  ${extractStatement(html,'const resolve=ref=>frameNodeByReference(ref)||fail(')}
+  ${extractBetween(html,'function objectSelectionBounds(','function nodeBounds(')}
+  ${boundsSource}
+  ${extractBetween(html,'function describe(n, inspection = null)','function selectionInfo()')}
+  ${['unionSelectionBounds','localMeshBox','objectDescendants','frameHierarchyIndex','transformedBox','nativeInputHashes']
+      .map(name=>extractFunction(html,name)).join('\n')}
+  const frameHierarchyIndices=new WeakMap(),poseRecordCache=null,selected=new Set(),objectSelection=[];
+  const objectWorld=FM.I,objectLocal=FM.I,worldPerPixel=()=>1,objectOccurrenceTransform=()=>null;
+  const cloudBounds=()=>null,pluginBounds=()=>null,splineBounds=()=>null,pluginHelper=()=>null;
+  return {FM,nodeBounds,objectBoundsUnion,objectPivot,describe,inspectionIndex,inspectSceneObjects};
+}`);
+function boundsFixture(){
+ const f=fixture(1),{env,api,nodes}=f;
+ for(const n of nodes)n.tags=[];
+ Object.assign(env,{FrameWasmCore,boundsOwnerIndex:api.bounds,replicaPublicationIndex:api.index,nativeValue:()=>null,
+   poseObjects:()=>nodes.map(n=>({hash:n.nativeHash,parent:env.node(n.parent)?.nativeHash}))});
+ Object.assign(env.FrameSpline,{supported:new Set(['spline','extrude']),isEditable:()=>false,generatorSources:()=>[],
+   K:()=>({catalogue:()=>null,primitivePivot:()=>null})});
+ const a=readBounds(env);
+ Object.assign(f.scene.meshes[0],{splineGenerated:true,vertexCount:11,triangleCount:5,boundsMin:[1,2,3],boundsMax:[5,6,7],
+   localBoundsMin:[-7,3,6],localOrigin:[1,1,2]});
+ f.scene.curveReplicas[0].replicaMatrix=a.FM.translation([10,0,0]);
+ Object.assign(f.display,{min:[0,0,0],max:[1,1,1]});
+ return {...f,...a};
+}
+check('A suppressed source keeps its own bounds and pivot, without contributing to ancestor bounds or mesh replies',()=>{
+ const f=boundsFixture(),m=f.scene.meshes[0],index=f.inspectionIndex();
+ assert.equal(index.meshes,f.api.index().meshes);
+ assert.equal(index.curves,f.api.index().curves);
+ m.frameSourceHidden=true;
+ for(const count of [1,8,9,100]){
+   assert.deepEqual(f.objectBoundsUnion(Array(count).fill('G')),f.nodeBounds('G'));
+   assert.deepEqual(f.nodeBounds('G',index).min,[1,2,3]);
+ }
+ for(const r of [f.describe(f.ancestor),f.describe(f.ancestor,index)]){
+   assert.deepEqual(r.pivot.slice(9),[-6,4,8]);
+   assert.equal(r.mesh,null);
+ }
+ const group={id:'group',type:'group',nativeHash:'R',params:{},tags:[]};
+ f.nodes.push(group,{...group,id:'other',nativeHash:'M',parent:group.id,type:'mesh'});
+ f.scene.meshes.push({hashId:'M',boundsMin:[20,0,0],boundsMax:[25,1,2]});
+ f.ancestor.parent=group.id;
+ assert.deepEqual(f.inspectSceneObjects([group])[0].bounds.min,[20,0,0]);
+ assert.deepEqual(f.nodeBounds('R').min,[20,0,0]);
+ const owners=f.api.index();
+ m.frameSourceHidden=false;m.frameVisible=false;
+ assert.deepEqual(f.inspectSceneObjects([group])[0].bounds.min,[1,0,0]);
+ assert.equal(f.describe(f.ancestor,index).mesh.visible,false);
+ assert.equal(f.api.index(),owners);
+ assert.ok(!('children' in owners)&&!('branches' in owners));
+ f.ancestor.parent=null;
+ assert.deepEqual(f.inspectSceneObjects([group])[0].bounds.min,[20,0,0]);
+});
+check('Bounds drain staged replacements and read visibility from current rows, including retained pose scopes',()=>{
+ const f=boundsFixture(),before=f.api.index(),curve=f.scene.curveReplicas[0];
+ f.api.prepare(f.owner,f.occurrences);
+ f.env.onSync=()=>f.scene.curveReplicas[0]={...curve,replicaMatrix:f.FM.translation([25,4,1])};
+ assert.deepEqual(f.nodeBounds('I0').min,[25,4,1]);
+ assert.equal(f.calls.length,1);
+ assert.notEqual(f.api.index(),before);
+ const mesh={hashId:'I0',boundsMin:[2,-3,-1],boundsMax:[7,5,2],replicaMatrix:f.FM.I()};
+ f.scene.meshes.push(mesh);
+ const owners=f.api.bounds(),live=f.scene.curveReplicas[0];
+ assert.deepEqual(f.nodeBounds('I0',owners).max,[26,5,2]);
+ live.frameSourceHidden=true;
+ assert.deepEqual(f.nodeBounds('I0',owners).max,[7,5,2]);
+ mesh.frameSourceHidden=true;
+ assert.deepEqual(f.objectBoundsUnion(['I0'],{meshes:owners.meshes,curves:new Map()}).min,[-12,-12,-12]);
+ live.frameSourceHidden=false;
+ assert.deepEqual(f.nodeBounds('I0',owners).min,[25,4,1]);
+ assert.equal(f.api.index(),owners);
+});
+check('Single-owner descriptions flush before reading mesh metadata, geometry and the default pivot',()=>{
+ const f=boundsFixture();
+ f.api.prepare(f.owner,f.occurrences);
+ f.env.onSync=()=>f.scene.meshes[0]={...f.scene.meshes[0],vertexCount:17,boundsMin:[-5,-6,-7],localOrigin:[40,60,80]};
+ const reply=f.describe(f.ancestor);
+ assert.equal(f.calls.length,1);
+ assert.equal(reply.mesh.vertices,17);
+ assert.deepEqual(reply.bounds.min,[-5,-6,-7]);
+ assert.deepEqual(reply.pivot.slice(9),[33,63,86]);
+});
 check('Consumed curve requests coalesce once, preserve every owner and leave source geometry untouched',()=>{const f=fixture(211),mesh=f.scene.meshes[0];for(const n of f.occurrences)f.api.prepare(f.owner,[n]);assert.equal(f.calls.length,0);assert.equal(f.api.pending().owners.size,211);assert.equal(f.api.flush(),true);assert.equal(f.calls.length,1);assert.equal(f.calls[0].ids.length,211);assert.equal(f.scene.meshes[0],mesh);assert.equal(f.api.flush(),false);});
 check('Repeated requests are idempotent and direct explicit/full synchronization acknowledges them',()=>{const f=fixture();f.api.prepare(f.owner,f.occurrences);f.api.prepare(f.owner,f.occurrences);f.api.acknowledge(new Set(['i1']));f.api.flush();assert.deepEqual(f.calls[0].ids,['i0','i2']);f.api.prepare(f.owner,f.occurrences);f.api.acknowledge(null);assert.equal(f.api.flush(),false);});
 check('Direct planar operands and uncovered occurrences retain immediate synchronization',()=>{const f=fixture();for(const n of f.occurrences)n.parent='bool';f.api.prepare(f.owner,f.occurrences);assert.equal(f.calls.length,1);assert.equal(f.api.pending(),null);});

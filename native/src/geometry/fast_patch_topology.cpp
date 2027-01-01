@@ -80,6 +80,10 @@ inline f64 jsRoundPos(f64 x) {
     return roundTiesUp(x);
 }
 
+inline f64 cadAngle(f64 raw) {
+    return std::max(1.0, jsRoundPos(raw != 0.0 ? raw : 10.0));
+}
+
 inline u64 packUndirectedEdge(u32 a, u32 b) {
     const u32 lo = a < b ? a : b;
     const u32 hi = a < b ? b : a;
@@ -300,6 +304,75 @@ bool controlOrigin(Vec3d lo, Vec3d hi, Vec3d& offset, f64 unitsPerMm) {
     return true;
 }
 
+namespace {
+static f64 edgeAngle(const FastPatchCageInput& cage, const FastPatchEdgeInput& e) {
+    return e.hasApproxAngle && e.approxAngle != 0.0 ? e.approxAngle : cage.approxAngle;
+}
+
+// The size of a control hull alone does not predict the spacing of CAD
+// knots. At a cubic endpoint with handle h and opposite control vector q,
+// the curvature radius is 3|h|^3 / (2|h x q|). A turn through d radians
+// occupies about radius*d. Keep endpoints whose step can round away in
+// Float32 near the origin. This changes neither controls nor knot counts.
+struct ControlPrecision {
+    SplineCageData::Bounds dense;
+
+    void edge(Vec3d a, Vec3d b, Vec3d ha, Vec3d hb, f64 rawAngle) {
+        const Vec3d d = b - a;
+        const f64 angle = cadAngle(rawAngle) * (1.5 * kPiD / 180.);
+        const auto endpoint = [&](Vec3d p, Vec3d h, Vec3d q) {
+            const f64 h2 = dot(h, h);
+            if (!(h2 > 0.0)) return;
+            const Vec3d area = cross(h, q);
+            const f64 eps = std::numeric_limits<f32>::epsilon();
+            const f64 rounding = dot(area, area) * (eps * eps);
+            const f64 step = angle * angle * h2 * h2 * h2;
+            if (!(step > 0.0 && step <= rounding * dot(p, p))) return;
+            if (dense.valid()) dense.expand(p);
+            else dense = {p, p};
+        };
+        endpoint(a, ha, d + hb);
+        endpoint(b, hb, ha - d);
+    }
+
+    bool choose(const SplineCageData::Bounds& box, Vec3d& origin, f64 unitsPerMm) const {
+        if (!dense.valid()) return controlOrigin(box.min, box.max, origin, unitsPerMm);
+        origin = dense.min * 0.5 + dense.max * 0.5;
+        return origin.x != 0 || origin.y != 0 || origin.z != 0;
+    }
+};
+} // namespace
+
+bool controlOrigin(const SplineCageData& cage, Vec3d& offset, SplineCageData::Bounds* display,
+                   f64 unitsPerMm, bool cad) {
+    const auto box = cage.controlBounds(display);
+    if (!box.valid()) return false;
+    ControlPrecision precision;
+    if (cad) for (const auto& e : cage.segments) {
+        if (e.a >= cage.vertices.size() || e.b >= cage.vertices.size()) continue;
+        precision.edge(cage.vertices[e.a].pos, cage.vertices[e.b].pos, e.ha, e.hb,
+                       e.approxAngle && *e.approxAngle != 0.0 ? *e.approxAngle : cage.approxAngle);
+    }
+    return precision.choose(box, offset, unitsPerMm);
+}
+
+Vec3d controlOrigin(const FastPatchCageInput& cage, bool cad) {
+    if (cage.vertices.empty()) return {};
+    SplineCageData::Bounds box{cage.vertices.front(), cage.vertices.front()};
+    for (const auto& p : cage.vertices) box.expand(p);
+    ControlPrecision precision;
+    for (const auto& e : cage.edges) {
+        if (e.a >= cage.vertices.size() || e.b >= cage.vertices.size()) continue;
+        const auto a = cage.vertices[e.a], b = cage.vertices[e.b];
+        box.expand(a + e.ha);
+        box.expand(b + e.hb);
+        if (cad) precision.edge(a, b, e.ha, e.hb, edgeAngle(cage, e));
+    }
+    Vec3d origin{};
+    precision.choose(box, origin, 1.);
+    return origin;
+}
+
 bool packControls(const PatchControls& in, std::span<Vec4f> positions, std::span<Vec4f> edges,
                   ControlBounds* bounds, bool chooseOrigin) {
     const size_t nv = in.vertices.size(), ne = in.endpoints.size() / 2;
@@ -494,10 +567,6 @@ bool CadRefinement::separate(Chord a, Chord b, planar::Projection project) {
     return true;
 }
 
-static f64 edgeAngle(const FastPatchCageInput& cage, const FastPatchEdgeInput& e) {
-    return e.hasApproxAngle && e.approxAngle != 0.0 ? e.approxAngle : cage.approxAngle;
-}
-
 // Borrow the natural row until the next edge. A count-only request need
 // not materialize any parameters. Only a requested change of density
 // interpolates between the exact Float64 breaks.
@@ -524,7 +593,7 @@ static CadKnots cadKnots(spline_sampling::AdaptiveBatch& batch, Vec3d pa, Vec3d 
                          f64 rawAngle, u32 count) {
     CadKnots row;
     if (count != 1 && !spline_sampling::isStraightCubic(pa, pb, ha, hb)) {
-        const f64 angle = std::max(1.0, jsRoundPos(rawAngle != 0.0 ? rawAngle : 10.0));
+        const f64 angle = cadAngle(rawAngle);
         const Vec3d d = vsub(pb, pa);
         const Vec3d rel[4] = {{0.0, 0.0, 0.0}, ha, vadd(d, hb), d};
         row.breaks = batch.sample(rel, angle);

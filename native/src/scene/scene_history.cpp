@@ -6,7 +6,7 @@
 #include "io/hash_codec.hpp"
 
 #include <bit>
-
+#include <type_traits>
 #include <utility>
 
 namespace frame {
@@ -189,8 +189,13 @@ bool SceneStore::reserveHostArchiveBytes(u64 neededBytes, bool preserveRedo, u64
     return satAdd64(historyBytes(), neededBytes) <= historyBudget_.totalLimitBytes;
 }
 
+void SceneStore::finishControlGesture(u64 gesture) {
+    if (controlRedo_.gesture && (!gesture || controlRedo_.gesture == gesture)) dropRedoHistory();
+}
+
 bool SceneStore::dropRedoHistory() {
     if (history_.recording() || activeTransfer_.active) return false;
+    controlRedo_ = {};
     auto& redo = history_.branch(false);
     if (!redo.empty()) {
         for (const auto& e : redo) {
@@ -321,6 +326,9 @@ u32 SceneStore::keepRedoUiEntryCount() const noexcept {
 
 void SceneStore::clearHistory() {
     controlHistory_ = {};
+    controlRedo_ = {};
+    controlSampleGesture_ = 0;
+    controlPreview_.reset();
     if (history_.recording()) { history_.failed = true; return; }
     cancelTransfer();
     const bool hadEntries = !history_.branch(true).empty() || !history_.branch(false).empty();
@@ -333,7 +341,6 @@ void SceneStore::clearHistory() {
         adjustHistoryTextureLeases(entry, false);
     }
     history_.clear();
-    controlHistory_ = {};
     std::vector<HistoryTextureRef>{}.swap(historyTextureRefs_);
     std::unordered_map<u32, HistoryMeshSlotRefs>{}.swap(historyMeshRefs_);
     historyBytes_ = 0;
@@ -487,6 +494,33 @@ bool SceneStore::appendTransformBatch(HistoryEntry& history, const TransformDelt
     return true;
 }
 
+void SceneStore::applyLivePose(EntityId id, const SceneFrame& local) {
+    const auto slot = handles_.toDense(id);
+    const auto guid = guids_[slot];
+    if (controlPreview_) {
+        const auto& before = localTransforms_[slot];
+        if (before != local) controlPreview_->items.push_back({id, before, local});
+    } else if (guid.isValid()) {
+        livePoseOverridden_.insert(guid);
+    }
+    setLocalTransform(id, local);
+}
+
+void SceneStore::endControlPreview(std::vector<u8>* hostPayload) {
+    if (!controlPreview_) return;
+    auto preview = std::move(*controlPreview_);
+    controlPreview_.reset();
+    HistoryEntry entry{};
+    if (!appendTransformBatch(entry, preview, false)) return;
+    if (hostPayload) {
+        editor::transform::encodeTransformBatch(
+            std::get<editor::transform::TransformBatch>(entry.ops.front()), *hostPayload);
+    } else {
+        entry.label = "Scene Control";
+        commitHistory(std::move(entry));
+    }
+}
+
 void SceneStore::commitTransformDelta(TransformDeltaEntry&& entry) {
     if (entry.items.empty()) return;
     HistoryEntry h{};
@@ -523,7 +557,8 @@ void SceneStore::commitHistory(HistoryEntry&& entry) {
 void SceneStore::publishHistory(HistoryEntry&& entry) {
     historyBytes_   = satAdd64(historyBytes_, computeEntryBytes(entry));
     historyUiBytes_ = satAdd64(historyUiBytes_, entry.uiBytes());
-    history_.append(std::move(entry), [&](const auto& discarded) {
+    const bool hold = controlSampleGesture_ && !history_.recording() && history_.depth(false);
+    const auto seq = history_.append(std::move(entry), [&](const auto& discarded) {
         for (const auto& e : discarded) {
             const u64 eb = computeEntryBytes(e);
             const u64 eu = e.uiBytes();
@@ -534,7 +569,9 @@ void SceneStore::publishHistory(HistoryEntry&& entry) {
             adjustHistoryMeshLeases(e, false);
         }
         ++historyEvictionRevision_;
-    });
+    }, hold);
+    if (hold && !controlRedo_.gesture) controlRedo_ = {controlSampleGesture_, seq};
+    if (!history_.recording() && !hold) controlRedo_ = {};
     refreshHistoryTextureBytes();
     enforceHistoryBudget();
 }
@@ -580,10 +617,6 @@ bool sameControlSpline(const SplineNodeData& a, const SplineNodeData& b) {
         });
 }
 
-void finishTransform(LocalBatch& first, const LocalBatch& last) {
-    for (size_t i = 0; i < first.edits.size(); ++i) first.edits[i].afterLocal = last.edits[i].afterLocal;
-}
-
 // A wrapper containing selection, hierarchy or any other metadata cannot be
 // replaced by a plain history batch. Keep it intact in the ordered journal.
 std::vector<u8>* controlPayload(std::span<const u8> snapshot, hash::FrameValue& root) {
@@ -597,27 +630,57 @@ std::vector<u8>* controlPayload(std::span<const u8> snapshot, hash::FrameValue& 
 struct ControlFold {
     // Repeating the same channel twice in one period needs its intermediate
     // preconditions. A local frame and a spline on the same owner are independent.
-    std::unordered_set<Guid128, Guid128Hash> locals, shapes;
+    // A follower can enter or leave the moving set at any point in the
+    // drag. The first occurrence fixes slot order. Observe the chain of local
+    // preconditions before replacing either entry or evicting a host lease.
+    struct Slot { size_t group, index; };
+    static constexpr size_t added = SIZE_MAX;
+    std::unordered_map<Guid128, Slot, Guid128Hash> locals;
+    std::unordered_set<Guid128, Guid128Hash> shapes;
     bool changed = false;
     bool returnedLocal = false;
 
+    static bool equal(const SceneFrame& a, const SceneFrame& b) {
+        return a.metreAxes() == b.metreAxes() &&
+            std::memcmp(a.rawValues().data(), b.rawValues().data(), sizeof(editor::PackedFrame)) == 0;
+    }
+
     bool transforms(const LocalBatch& first, const LocalBatch& last) {
-        if (!last.frozenPivots.empty() || first.edits.empty() || first.edits.size() != last.edits.size()) return false;
-        const auto equal = [](const SceneFrame& a, const SceneFrame& b) {
-            return a.metreAxes() == b.metreAxes() &&
-                std::memcmp(a.rawValues().data(), b.rawValues().data(), sizeof(editor::PackedFrame)) == 0;
-        };
+        if (!last.frozenPivots.empty() || first.edits.empty() || last.edits.empty()) return false;
+        const size_t group = locals.size();
         for (size_t i = 0; i < first.edits.size(); ++i) {
             const auto& a = first.edits[i];
-            const auto& b = last.edits[i];
-            if (a.owner != b.owner || a.mask != editor::transform::Local || b.mask != a.mask ||
-                !equal(a.afterLocal, b.beforeLocal) || !locals.insert(a.owner).second) return false;
-            if (equal(a.beforeLocal, b.afterLocal)) returnedLocal = true;
-            else changed = true;
+            if (a.mask != editor::transform::Local || !locals.emplace(a.owner, Slot{group, i}).second)
+                return false;
         }
-        // An empty transform cannot carry a pivot freeze or share a mixed
-        // result. Keep those complete commands instead of losing a side effect.
-        return !returnedLocal || (!changed && first.frozenPivots.empty());
+        size_t count = first.edits.size();
+        for (const auto& b : last.edits) {
+            if (b.mask != editor::transform::Local) return false;
+            const auto [it, fresh] = locals.try_emplace(b.owner, Slot{group, added});
+            if (fresh) { ++count; continue; }
+            const Slot slot = it->second;
+            if (slot.group != group || slot.index == added) return false;
+            const auto& a = first.edits[slot.index];
+            if (!equal(a.afterLocal, b.beforeLocal)) return false;
+            if (equal(a.beforeLocal, b.afterLocal)) {
+                if (!first.frozenPivots.empty()) return false;
+                --count;
+            }
+        }
+        if (count) changed = true;
+        else returnedLocal = true;
+        // An empty batch may disappear with the whole gesture, never alone
+        // when there are other commands that rely on its position.
+        return !returnedLocal || !changed;
+    }
+
+    void finishTransform(LocalBatch& first, const LocalBatch& last) const {
+        for (const auto& b : last.edits) {
+            const size_t i = locals.find(b.owner)->second.index;
+            if (i == added) first.edits.push_back(b);
+            else first.edits[i].afterLocal = b.afterLocal;
+        }
+        std::erase_if(first.edits, [](const auto& e) { return equal(e.beforeLocal, e.afterLocal); });
     }
 
     bool spline(const HistoryOp& a, const HistoryOp& b) {
@@ -673,6 +736,7 @@ struct ControlFold {
 
 SceneStore::ControlSample SceneStore::recordControlSample(u64 gesture, UndoMark first,
                                                           std::vector<ControlLeasePair>* leases) {
+    controlSampleGesture_ = 0;
     auto& undo = history_.branch(true);
     if (!gesture || !first.seq || history_.recording() || activeTransfer_.active || historyReplay_ ||
         undo.empty() || undo.back().seq < first.seq) return ControlSample::Recorded;
@@ -754,6 +818,7 @@ SceneStore::ControlSample SceneStore::recordControlSample(u64 gesture, UndoMark 
     if (!fold.changed) {
         evictHostLeases(src);
         evictHostLeases(dst);
+        if (controlRedo_.gesture == gesture && controlRedo_.seq == dst.seq) controlRedo_ = {};
         undo.resize(n - 2);
         controlHistory_ = {};
         return ControlSample::Recorded;
@@ -767,7 +832,7 @@ SceneStore::ControlSample SceneStore::recordControlSample(u64 gesture, UndoMark 
             const auto& discarded = std::get<HistoryHostLeaseOp>(next(i));
             if (hostLeases_.evictLease) hostLeases_.evictLease(discarded.leaseId, discarded.kind);
         } else if (auto* x = std::get_if<LocalBatch>(&dst.ops[i])) {
-            finishTransform(*x, std::get<LocalBatch>(next(i)));
+            fold.finishTransform(*x, std::get<LocalBatch>(next(i)));
         } else {
             auto after = [](HistoryOp& op) -> SplineNodeData& {
                 return std::get<SplineChange>(std::get<HistoryEntityMetaOp>(op).payload).after;
@@ -792,9 +857,9 @@ void SceneStore::coalesceUndoEntriesSince(size_t startDepth, std::string label) 
     auto& undo = history_.branch(true);
     if (history_.recording() || startDepth >= undo.size() || undo.size() - startDepth < 2u) return;
     auto& dst = undo[startDepth];
-    // Moving an inverse keeps its heap payload and all lease charges. Only
-    // entry storage changes. Avoid rescanning or reallocating the entire
-    // retained gesture on every new event.
+    // Appending by move keeps each transferred payload. A reserve can
+    // instead copy the retained prefix if an alternative has a throwing
+    // move constructor, changing capacities of its nested allocations.
     const bool exact = historyBudget_.exactHostLeaseBytes;
     bool host = false;
     size_t ops = 0, textures = 0;
@@ -804,10 +869,15 @@ void SceneStore::coalesceUndoEntriesSince(size_t startDepth, std::string label) 
         textures += entry.textureLeases.size();
         host |= exact && entry.hasHostLease();
     }
+    const bool remeasure = !host && ops > dst.ops.capacity() &&
+                           !std::is_nothrow_move_constructible_v<HistoryOp>;
+    const auto charge = [remeasure](const HistoryEntry& e) {
+        return remeasure ? e.approxBytes() : e.storageBytes();
+    };
     u64 removed = 0;
     for (size_t i = startDepth; i < undo.size(); ++i) {
         const auto& entry = undo[i];
-        if (!host) removed += entry.storageBytes();
+        if (!host) removed += charge(entry);
         else if (!entry.hasHostLease()) removed += entry.approxBytes();
     }
     auto reserve = [](auto& rows, size_t count) {
@@ -825,7 +895,7 @@ void SceneStore::coalesceUndoEntriesSince(size_t startDepth, std::string label) 
         dst.textureLeases.insert(dst.textureLeases.end(), src.textureLeases.begin(), src.textureLeases.end());
     }
     undo.resize(startDepth + 1);
-    historyBytes_ = satAdd64(historyBytes_ - removed, host ? 0u : dst.storageBytes());
+    historyBytes_ = satAdd64(historyBytes_ - removed, host ? 0u : charge(dst));
     enforceHistoryBudget();
 }
 
@@ -2377,6 +2447,11 @@ TransferStepResult SceneStore::finishActiveRollback(bool restored) {
         adjustHistoryTextureLeases(entry, false);
         adjustHistoryMeshLeases(entry, false);
     }
+    // A rejected sample consumes serials without publishing an edit. Only a
+    // fully restored, immediately adjacent batch can continue the gesture.
+    if (!restored) controlHistory_ = {};
+    else if (!history_.pending().empty() && controlHistory_.next == history_.pending().front().seq)
+        controlHistory_.next = history_.mark();
     history_.close();
     batchSelection_ = {};
     activeTransfer_.reset();
@@ -2513,6 +2588,7 @@ TransferStepResult SceneStore::beginTransfer(bool isUndo) {
     if (historyReplay_ || activeTransfer_.active) {
         return {TransferStepResult::Kind::Conflict, {}, {}, isUndo, false, false, false, 0u, 0u, 0u, "History transfer busy"};
     }
+    finishControlGesture();
     const auto replay = history_.plan(isUndo);
     if (!replay.count) return {TransferStepResult::Kind::Empty, {}, {}, isUndo};
     auto& entry = history_.branch(isUndo).back();

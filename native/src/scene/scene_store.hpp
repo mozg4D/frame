@@ -1250,9 +1250,7 @@ public:
         auto it = cameraNavRevisions_.find(guid);
         return it != cameraNavRevisions_.end() && it->second > 0u;
     }
-    void markLivePoseOverridden(Guid128 guid) {
-        if (guid.isValid()) livePoseOverridden_.insert(guid);
-    }
+    void applyLivePose(EntityId id, const SceneFrame& local);
     bool isLivePoseOverridden(Guid128 guid) const {
         return livePoseOverridden_.contains(guid);
     }
@@ -1624,6 +1622,17 @@ public:
         std::span<const u8> first, last;
         std::vector<u8> combined;
     };
+    // A range owns its live previews. Outside the range the same command
+    // remains a history-free kinematic update.
+    void finishControlGesture(u64 gesture = 0);
+    bool beginControlSample(u64 gesture, editor::Operation op) {
+        if (controlRedo_.gesture && controlRedo_.gesture != gesture) finishControlGesture();
+        controlSampleGesture_ = gesture;
+        if (op != editor::Operation::TransformSetLiveBatch || history_.recording()) return false;
+        controlPreview_.emplace();
+        return true;
+    }
+    void endControlPreview(std::vector<u8>* hostPayload = nullptr);
     enum class ControlSample { Recorded, NeedLeases, Replaced };
     ControlSample recordControlSample(u64 gesture, UndoMark first, std::vector<ControlLeasePair>* leases = nullptr);
     bool inAtomicBatch() const noexcept { return history_.recording(); }
@@ -1638,7 +1647,7 @@ public:
     u64  historyReplayRevision() const { return historyReplayRevision_; }
     const std::string& lastHistoryReplayAction() const { return lastHistoryReplayAction_; }
     u32  undoDepth() const { return static_cast<u32>(history_.depth(true)); }
-    u32  redoDepth() const { return static_cast<u32>(history_.depth(false)); }
+    u32  redoDepth() const { return controlRedo_.gesture ? 0u : static_cast<u32>(history_.depth(false)); }
     u64  historyBytes() const {
         if (historyBudget_.exactHostLeaseBytes) {
             return historyBytes_ + hostReservedBytes_ + hostExternalBytes_ + historyTextureBytes_;
@@ -1649,7 +1658,7 @@ public:
                historyTextureBytes_ + historyTextureRefs_.capacity() * sizeof(HistoryTextureRef);
     }
     std::string lastUndoLabel() const { const auto* e = history_.head(true); return e ? e->label : std::string{}; }
-    std::string lastRedoLabel() const { const auto* e = history_.head(false); return e ? e->label : std::string{}; }
+    std::string lastRedoLabel() const { const auto* e = controlRedo_.gesture ? nullptr : history_.head(false); return e ? e->label : std::string{}; }
 
     // Accessors by dense index (SoA hot arrays)
     const std::vector<EntityId>&         entityIds() const { return entityIds_; }
@@ -2308,6 +2317,11 @@ private:
         u64 gesture{}, seq{}, replay{}, next{};
         size_t firstWidth{}, period{};
     } controlHistory_;
+    // Keep the charged branch inaccessible until a slider either commits
+    // its motion or returns exactly to its starting values.
+    struct { u64 gesture{}, seq{}; } controlRedo_;
+    u64 controlSampleGesture_ = 0;
+    std::optional<TransformDeltaEntry> controlPreview_;
     u64 historyReplayRevision_   = 0;
     std::string lastHistoryReplayAction_;
     bool historyReplay_ = false;

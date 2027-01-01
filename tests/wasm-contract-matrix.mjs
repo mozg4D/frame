@@ -9,7 +9,7 @@ import {loadFrameWasm, WasmBooleanOp} from '../native/wasm/frame_wasm_loader.mjs
 import {sceneCommandPlan,projectView} from './scene-command-plan.mjs';
 import {H, codecSource} from './hash-codec-fixture.mjs';
 import {printSuiteResult} from './test-policy.mjs';
-import {loadActualBrowserFrameWasmBridge, loadActualBrowserFrameWasmCore, measureParts, freshBrowserCore, loadSplineCodec, decodeWorkerGltf, decodeWorkerFile, validatedBooleanVolume} from './wasm-browser-core.mjs';
+import {loadActualBrowserFrameWasmBridge, loadActualBrowserFrameWasmCore, measureParts, freshBrowserCore, decodeWorkerGltf, decodeWorkerFile, validatedBooleanVolume} from './wasm-browser-core.mjs';
 import {embeddedCore} from '../tools/embedded-core.mjs';
 import {extractCommandCatalog} from './source-extract.mjs';
 
@@ -70,7 +70,6 @@ export async function wasmContractMatrix() {
 
   await check('DXF Bezier and explicit B-spline retain high degrees', async () => {
     const core = await loadActualBrowserFrameWasmCore(), degree = 64;
-    const codec = loadSplineCodec(await readFile(new URL('index.html', root), 'utf8'), core);
     for (const explicit of [false, true]) {
       const fields = ['0', 'SECTION', '2', 'ENTITIES', '0', 'SPLINE', '70', '0'];
       if (explicit) {
@@ -83,22 +82,22 @@ export async function wasmContractMatrix() {
       fields.push('0', 'ENDSEC', '0', 'EOF');
       const drawing = await decodeWorkerFile(core,'dxf',Buffer.from(fields.join('\n') + '\n'));
       assert.equal(drawing.importReport.curves, 1);
-      const shape = codec.decode(drawing.objects[1].spline), {vertices, segments} = shape.data;
+      const shape = core.decodeSplineShape(drawing.objects[1].spline), {vertices, segments} = shape.data;
       const cubic = Object.values(segments)[0];
       assert.equal(shape.params['angle approximation'], 5);
       assert.deepEqual(vertices[cubic.a], [0, 0, 0]);
       assert.deepEqual(vertices[cubic.b], [64, 0, -128]);
       assert.ok(Math.abs(cubic.ha[0] - degree / 3) < 1e-10);
-      equalBytes(codec.encode(shape), drawing.objects[1].spline, 'DXF canonical SPL1');
+      equalBytes(core.encodeSplineShape(shape), drawing.objects[1].spline, 'DXF canonical SPL1');
     }
     const svg = '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 C5 0 -5 0 0 0 Z"/></svg>';
     const drawing = await decodeWorkerFile(core, 'svg', Buffer.from(svg), null, 'Closed Ω.svg');
     assert.equal(drawing.objects[0].name, 'Closed Ω');
-    const bytes = drawing.objects.find(o => o.spline).spline, shape = codec.decode(bytes);
+    const bytes = drawing.objects.find(o => o.spline).spline, shape = core.decodeSplineShape(bytes);
     assert.equal(shape.data.sequences.length, 1);
     assert.ok(shape.data.sequences[0].closed);
     assert.equal(shape.data.sequences[0].segments.length, 4);
-    equalBytes(codec.encode(shape), bytes, 'SVG coincident-midpoint loop canonical SPL1');
+    equalBytes(core.encodeSplineShape(shape), bytes, 'SVG coincident-midpoint loop canonical SPL1');
   });
 
   await check('3MF streaming preserves hierarchy, masks, winding and alpha', async () => {
@@ -370,20 +369,55 @@ export async function wasmContractMatrix() {
     }
   });
 
-  await check('Projection copies retain translated extremes and distinct Float64 rows',()=>{
-    const call=api.exports.frame_wasm_clearance_copies_v1,p=api.exports.frame_wasm_alloc(280);
+  await check('Projection copies retain translated extremes and distinct Float64 rows',async()=>{
+    const core=await loadActualBrowserFrameWasmCore(),identity=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
+    const call=api.exports.frame_wasm_measure_geometry_v1,p=api.exports.frame_wasm_alloc(128+7*224);
     try{
-      const d=new Float64Array(api.memory.buffer,p,35),u=new Uint32Array(api.memory.buffer,p,70);
-      const x=1+Number.EPSILON,z=1e12;
+      const d=new Float64Array(api.memory.buffer,p,16+23*7),u=new Uint32Array(api.memory.buffer,p,32+46*7);
+      const x=1+Number.EPSILON,z=1e12,slots=[{},{}];
       const inputs=[[1,z,-1],[2,5,-1],[1,z+1,0],[2,5,1],[1,z-1,2],[x,z,4],[x,z,5]];
-      inputs.forEach(([a,t,prev],i)=>{d.set([a,0,0,t],5*i);u[10*i+8]=prev;});
-      for(const [ptr,n] of [[0,7],[p+1,1],[p,0],[p,0xffffffff],[api.memory.buffer.byteLength-32,1]])
-        assert.equal(call(ptr,n),0);
-      u[68]=6;const before=u.slice();
-      assert.equal(call(p,7),0);assert.deepEqual(u,before);
-      u[68]=5;assert.equal(call(p,7),1);
-      assert.deepEqual(inputs.map((_,i)=>u[10*i+9]),[0,1,1,0,1,1,0]);
+      d.set(identity);
+      const meshes=inputs.map(([a,t,prev],i)=>{
+        const f=identity.slice();f[0]=a;f[12]=t;
+        d.set(f,16+i*23);u[32+i*46+44]=prev;u[32+i*46+45]=0;
+        return {frameWorld:f,positions:slots[+(a===2)],vertexCount:10};
+      });
+      for(const [ptr,n,mode] of [[0,7,2],[p+1,1,2],[p,0,2],[p,0xffffffff,2],[p,1,3],[api.memory.buffer.byteLength-312,1,2]])
+        assert.equal(call(ptr,n,mode),0);
+      u[32+6*46+44]=6;const before=u.slice();
+      assert.equal(call(p,7,2),0);assert.deepEqual(u,before);
+      u[32+6*46+44]=5;assert.equal(call(p,7,2),1);
+      assert.equal(u[24],4);
+      assert.deepEqual(Array.from({length:4},(_,i)=>u[32+20*i+18]),[1,2,4,5]);
+      const result=core.measureGeometry(meshes,identity,false,true);
+      assert.deepEqual(Array.from(result.meshes,v=>meshes.indexOf(v)),[1,2,4,5]);
+      assert.deepEqual(Array.from(result.meshes,(_,i)=>result.values[i*10+8]),[5,z+1,z-1,z]);
+      assert.ok(result.meshes.every((_,i)=>result.values[10*i+6]===0));
     }finally{api.exports.frame_wasm_free(p);}
+  });
+
+  await check('Bounds prove containment, preserve tiny shear, and never cull dirty or selected vertices',async()=>{
+    const core=await loadActualBrowserFrameWasmCore(),identity=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
+    const make=(scale=1,shear=0,x=0)=>({positions:{},vertexCount:12,
+      frameWorld:[scale,0,0,0,shear,scale,0,0,0,0,scale,0,x,0,0,1],
+      localBoundsMin:[-1,-1,-1],localBoundsMax:[1,1,1]});
+    const rows=[make(3),make(1,.1),make(1,.3,4),{...make(1),frameConservative:true},
+      {...make(),fastPatch:{boundsDirty:true}},{...make(),replicaSource:{fastPatch:{boundsDirty:true}}}];
+    const plan=core.measureGeometry(rows,identity);
+    assert.deepEqual(Array.from(plan.exact.min),[-3,-3,-3]);
+    assert.deepEqual(Array.from(plan.exact.max),[3,3,3]);
+    assert.deepEqual(Array.from(plan.meshes,m=>rows.indexOf(m)),[2,3,4,5]);
+    assert.equal(plan.preview.max[0],5.3);
+    assert.equal(core.measureGeometry(rows,identity,true).meshes.length,rows.length);
+    const near=core.measureGeometry([make(1,1e-13)],identity);
+    assert.equal(near.exact,null);assert.equal(near.meshes.length,1);
+    const all=Array.from({length:1703},(_,i)=>make(1,.25,i===913?1e8:i));
+    const extreme=core.measureGeometry(all,identity,false,true);
+    assert.deepEqual(Array.from(extreme.meshes,m=>all.indexOf(m)),[0,913]);
+    const far=1e12+.25;
+    const two=core.measureGeometry([make(-2,0,far)],identity);
+    assert.equal(two.meshes.length,0);assert.equal(two.exact.min[0],far-2);assert.equal(two.exact.max[0],far+2);
+    assert.equal(new Float32Array(plan.packed.buffer)[12],4,'Further calls do not invalidate a queued GPU packet');
   });
 
   await check('Patch control rows reject invalid spans before writing and respect capacity',()=>{
@@ -533,11 +567,11 @@ export async function wasmContractMatrix() {
 
   await check('One HASH layout describes every header and owner sequence',async()=>{
     const core=await loadActualBrowserFrameWasmCore();
-    const call=api.exports.frame_wasm_hash_layout_v1,bytes=570+8+51,ptr=api.exports.frame_wasm_alloc(bytes+2);
+    const call=api.exports.frame_wasm_hash_layout_v1,bytes=570,ptr=api.exports.frame_wasm_alloc(bytes+2);
     try{
       const end=api.memory.buffer.byteLength,buf=new Uint8Array(api.memory.buffer,ptr,bytes+2);
       buf.fill(0xa5);
-      for(const [where,size] of [[0,bytes],[ptr,570],[ptr,bytes-1],[ptr,bytes+1],[end-bytes+1,bytes],[ptr,0xffffffff]])
+      for(const [where,size] of [[0,bytes],[ptr,bytes-1],[ptr,bytes+1],[end-bytes+1,bytes],[ptr,0xffffffff]])
         assert.equal(call(where,size),0);
       assert.ok(buf.every(x=>x===0xa5));
       assert.equal(call(ptr+1,bytes),bytes);
@@ -560,16 +594,30 @@ export async function wasmContractMatrix() {
     for(let mask=0;mask<64;mask++)checkFields(owners[mask],fields.filter((_,i)=>mask&(1<<i)));
   });
 
-  await check('Target HASH templates preserve object IDs and have independent byte storage',async()=>{
-    const {target}=(await loadActualBrowserFrameWasmCore()).hashLayout();
+  await check('Target IDs use the shared authoring encoder and have independent byte storage',async()=>{
+    const core=await loadActualBrowserFrameWasmCore();
+    const target=object=>core.encodeSplineShape({type:'target',params:{object}});
     const id='0123456789abcdef'.repeat(2);
     for(const [object,hex] of [['','534c503119000000'],[id,'534c503119010006006f626a656374012000'+Buffer.from(id).toString('hex')+'00']]){
       const blob=target(object);
       assert.equal(Buffer.from(blob).toString('hex'),hex);
+      assert.equal(core.decodeSplineShape(blob.slice()).params.object??'',object);
       blob.fill(0);
       assert.equal(Buffer.from(target(object)).toString('hex'),hex);
     }
-    for(const bad of [null,123,id.slice(1),id+'0','x'.repeat(32)])assert.equal(target(bad),null);
+    for(const object of [id.slice(1),id+'0','x'.repeat(32),'Ω'.repeat(32)])
+      assert.equal(core.decodeSplineShape(target(object).slice()).params.object,object);
+    const write=api.exports.frame_wasm_spline_target_v1,p=api.exports.frame_wasm_alloc(53);
+    try{
+      const b=new Uint8Array(api.memory.buffer,p,53);
+      b.fill(57);
+      for(const [ptr,size] of [[0,51],[p,0],[p,31],[p,50],[b.buffer.byteLength-32,51],[p,0xffffffff]])
+        assert.equal(write(ptr,size),0);
+      assert.ok(b.every(v=>v===57));
+      assert.equal(write(p+1,51),51);
+      assert.equal(b[0],57);assert.equal(b[52],57);
+      equalBytes(new Uint8Array(api.memory.buffer,p+1,51),target('9'.repeat(32)),'Bound Target');
+    }finally{api.exports.frame_wasm_free(p);}
   });
 
   await check('New restores the shared world perspective through a bounded output',async()=>{
@@ -1457,6 +1505,25 @@ export async function wasmContractMatrix() {
     const topology=api.exports.frame_wasm_mesh_topology_v1,end=api.memory.buffer.byteLength;
     for(const ptr of [0,end-4,end-1])assert.equal(topology(ptr,3,3,0,44,0),0);
     assert.equal(topology(4,0xffffffff,3,0,44,0),0);
+  });
+
+  await check('Relative extent keys compare every occurrence at a large origin',async()=>{
+    const core=await loadActualBrowserFrameWasmCore();
+    const frame=x=>[0,1,0,0,1,0,0,0,0,0,-2,0,x,-1e11,3,1],inverse=frame(45);
+    const list=Array.from({length:1001},(_,i)=>({frameWorld:frame(1e12+i*.125)})),owner=frame(1e12);
+    const a=core.measureRelative(inverse,[owner],list);
+    assert.equal(a.length,1002*12);
+    assert.equal(a[12*11+10],1.25);
+    for(const m of list)m.frameWorld[12]+=12.5;
+    owner[12]+=12.5;
+    assert.equal(core.measureRelative(inverse,[owner],list,a),a);
+    list[513].frameWorld[12]+=.125;
+    const b=core.measureRelative(inverse,[owner],list,a);
+    assert.notEqual(b,a);
+    assert.equal(b[514*12+10],514*.125);
+    const check=api.exports.frame_wasm_measure_relative_v1;
+    for(const args of [[0,1,0],[8,0,0],[8,0xffffffff,1],[8,1,2],[api.memory.buffer.byteLength-256,1,1]])
+      assert.equal(check(...args),0);
   });
 
   await check('Display bounds use full precision placements and shared point spans',async()=>{
@@ -4217,7 +4284,9 @@ export async function wasmContractMatrix() {
       assert.equal(parsed.status, 0);
       assert.equal(parsed.parser, ({'.glb':'gltf','.stp':'step'})[ext] ?? ext.slice(1));
     }
-    assert.equal(core.filePolicy('isModelExt', { filename: 'bad.exe' }).status, 5);
+    for(const filename of ['bad.exe','bad.exe?ok.hash','bad\0name.hash'])
+      assert.equal(core.filePolicy('isModelExt',{filename}).status,5);
+    assert.equal(core.filePolicy('isModelExt',{filename:'nested/'.repeat(1024)+'model.STP?x=1'}).parser,'step');
     const d1 = core.filePolicy('dependencyDigest', { pairs: [['b.hash', '2'], ['a.hash', '1']] }).digest;
     const d2 = core.filePolicy('dependencyDigest', { pairs: [['a.hash', '1'], ['b.hash', '2']] }).digest;
     assert.ok(d1 === d2 && d1.startsWith('dependencies:'));
@@ -5179,11 +5248,12 @@ export async function wasmContractMatrix() {
     assert.equal(light.points.length, 4);
     assert.equal(light.edges.length, 3);
     assert.ok(Math.abs(light.points[1][0] - 62) < 1e-9);
-    const flash = core.boundsFlashClip(
-      [[-0.4,-0.3,2,2],[0.4,-0.3,2,2],[-0.4,0.3,2,2],[0.4,0.3,2,2],
-       [-0.4,-0.3,3,3],[0.4,-0.3,3,3],[-0.4,0.3,3,3],[0.4,0.3,3,3]],
-      0.1, 10, 0, 0, 400, 200, 1, true);
+    const box = {min:[-.4,-.3,2],max:[.4,.3,3]};
+    const camera = [0,0,0,0,0,0,0,0,3.2,2,0,0,0,1,400,200,.1,10];
+    const flash = core.boundsFlash([box],camera);
     assert.equal((flash.match(/M/g) || []).length, 12);
+    assert.equal(core.boundsFlash(Array(321).fill(box),camera),flash.repeat(321));
+    assert.equal(core.boundsFlash([box],camera,[1,0,0,0,0,1,0,0,0,0,1,0,100,0,0,1]),'');
     return { u12bVerified: true };
   });
 

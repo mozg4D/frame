@@ -157,17 +157,9 @@ u64 computeComponentPivotSelectionSig(mesh_edit::EditMode editMode,
     return h;
 }
 
-// Exact index.html projectedBoundsFlash parity (lines 41030-41041):
-// Computes tight world AABB for a selected object root and emits 12 frustum-clipped #ffda00 wireframe edges.
-bool computeEntityTightWorldAabb(const SceneStore& scene,
-                                 const SceneAssets& assets,
-                                 EntityId rootId,
-                                 const ViewportCamera& cam,
-                                 u32 paneH,
-                                 Vec3d& outLo,
-                                 Vec3d& outHi) {
-    if (!rootId.isValid() || !scene.isAlive(rootId)) return false;
-    editor::PointBounds bounds;
+static editor::PointBounds selectionBounds(const SceneStore& scene, const SceneAssets& assets,
+                                            EntityId rootId, const ViewportCamera& cam,
+                                            u32 paneH, editor::PointBounds bounds) {
     auto expandEntitySlot = [&](u32 slot, const Mat4d& world) {
         const u32 mi = scene.meshIndices()[slot];
         if (mi < assets.canonical.size() && assets.canonical[mi].bounds.min.x <= assets.canonical[mi].bounds.max.x) {
@@ -193,160 +185,75 @@ bool computeEntityTightWorldAabb(const SceneStore& scene,
     const bool useSymOcc = symOcc.active && symOcc.sourceId == rootId;
 
     if (useSymOcc) {
+        bounds = {};
         expandEntitySlot(rootSlot, Mat4d::mulAffine(symOcc.sourceToOcc, scene.worldTransforms()[rootSlot]));
-    } else {
-        // Generator occurrences owned directly by rootId (Instance / Symmetry / Cloner)
-        if (scene.hasActiveGenerators()) {
-            const EntityKind rk = scene.kinds()[rootSlot];
-            if (rk == EntityKind::Instance || rk == EntityKind::Symmetry || rk == EntityKind::Cloner) {
-                for (const auto& occ : scene.lastEvaluatedOccurrences()) {
-                    if (occ.ownerId != rootId) continue;
-                    if (occ.meshIndex < assets.canonical.size() &&
-                        assets.canonical[occ.meshIndex].bounds.min.x <= assets.canonical[occ.meshIndex].bounds.max.x) {
-                        bounds.addBox(occ.world, assets.canonical[occ.meshIndex].bounds);
-                    }
-                }
-            }
-        }
-        if (bounds.empty()) {
-            expandEntitySlot(rootSlot, scene.worldTransforms()[rootSlot]);
-            const auto kids = scene.childrenOf(rootId);
-            if (!kids.empty()) {
-                for (EntityId descId : scene.subtreeOf(rootId)) {
-                    if (descId == rootId || !scene.isAlive(descId)) continue;
-                    const u32 ds = scene.toDense(descId);
-                    expandEntitySlot(ds, scene.worldTransforms()[ds]);
-                }
+    } else if (bounds.empty()) {
+        expandEntitySlot(rootSlot, scene.worldTransforms()[rootSlot]);
+        if (!scene.childrenOf(rootId).empty()) {
+            for (EntityId id : scene.subtreeOf(rootId)) {
+                if (id == rootId || !scene.isAlive(id)) continue;
+                const u32 slot = scene.toDense(id);
+                expandEntitySlot(slot, scene.worldTransforms()[slot]);
             }
         }
     }
-
     if (bounds.empty()) {
         const Vec3d p = scene.worldTransforms()[rootSlot].translationVec();
         const f64 r = std::max(1e-5, cam.worldPerPixelAt(p, std::max(paneH, 1u)) * 12.0);
         bounds.add({p.x - r, p.y - r, p.z - r});
         bounds.add({p.x + r, p.y + r, p.z + r});
     }
-    outLo = bounds.min;
-    outHi = bounds.max;
-    return !bounds.empty();
+    return bounds;
 }
 
-void appendProjectedBoundsFlashBox(Vec3d lo,
-                                   Vec3d hi,
-                                   const ViewportCamera& cam,
-                                   Vec4f paneRectPx,
-                                   f32 uiScale,
-                                   u8 alphaByte,
-                                   editor::GizmoDrawList& out) {
-    if (alphaByte == 0u) return;
-    const f64 paneW  = std::max<f64>(paneRectPx.z - paneRectPx.x, 1.0);
-    const f64 paneH  = std::max<f64>(paneRectPx.w - paneRectPx.y, 1.0);
-    const f64 aspect = paneW / paneH;
+editor::gizmo_math::BoundsFlashView boundsFlashPane(const ViewportCamera& cam, Vec4f rect, f32 uiScale) {
+    const auto axis = [](Vec3f p) { return Vec3d{p.x, p.y, p.z}; };
+    const editor::view::CameraBasis basis{axis(cam.right()), axis(cam.up()), axis(cam.forward())};
+    const auto w = std::max<f64>(rect.z - rect.x, 1.0), h = std::max<f64>(rect.w - rect.y, 1.0);
+    const f64 half = cam.isOrtho() ? cam.orthoHalfHeight() : std::tan(cam.fovYRad() * 0.5);
+    return {{basis, {}, 0, 0, half, w, h, cam.isOrtho(), cam.positionWorld(), 1, 0},
+            cam.nearPlane(), cam.farPlane(), {rect.x, rect.y}, std::max(1.0f, uiScale)};
+}
 
-    const Vec3d camPos = cam.positionWorld();
-    const Vec3f rF = cam.right();
-    const Vec3f uF = cam.up();
-    const Vec3f fF = cam.forward();
-    const Vec3d r{rF.x, rF.y, rF.z};
-    const Vec3d u{uF.x, uF.y, uF.z};
-    const Vec3d f{fF.x, fF.y, fF.z};
-
-    const bool ortho    = cam.isOrtho();
-    const f64  nearP    = static_cast<f64>(cam.nearPlane());
-    const f64  farP     = static_cast<f64>(cam.farPlane());
-    const f64  halfH    = cam.orthoHalfHeight();
-    const f64  halfW    = halfH * aspect;
-    const f64  tanHalfY = std::tan(static_cast<f64>(cam.fovYRad()) * 0.5);
-    const f64  invTanY  = 1.0 / std::max(tanHalfY, 1e-6);
-    const f64  invTanX  = invTanY / std::max(aspect, 1e-6);
-
-    std::array<editor::gizmo_math::BoundsClipCorner, 8> corners{};
-    for (u32 mask = 0u; mask < 8u; ++mask) {
-        const Vec3d wp{
-            (mask & 1u) ? hi.x : lo.x,
-            (mask & 2u) ? hi.y : lo.y,
-            (mask & 4u) ? hi.z : lo.z
-        };
-        const Vec3d rel = wp - camPos;
-        const f64 vx = dot(rel, r);
-        const f64 vy = dot(rel, u);
-        const f64 vz = dot(rel, f);
-        if (ortho) {
-            corners[mask] = {vx / halfW, vy / halfH, vz, 1.0};
-        } else {
-            corners[mask] = {vx * invTanX, vy * invTanY, vz, vz};
-        }
-    }
-
-    const u32 col   = packRgba8(0xFFu, 0xDAu, 0x00u, alphaByte); // Exact index.html #ffda00
-    const f32 thick = std::max(1.0f, 1.0f * uiScale);
-    std::vector<editor::gizmo_math::BoundsFlashSegment> segs;
-    editor::gizmo_math::clipProjectedBoundsFlash(
-        corners, nearP, farP, paneRectPx.x, paneRectPx.y, paneW, paneH, thick, true, segs);
-    for (const auto& s : segs) {
-        out.lines.push_back({{static_cast<f32>(s.p0.x), static_cast<f32>(s.p0.y)},
-                             {static_cast<f32>(s.p1.x), static_cast<f32>(s.p1.y)}, thick, col});
+void appendProjectedBoundsFlashBox(Vec3d lo, Vec3d hi, const editor::gizmo_math::BoundsFlashView& view,
+                                   u8 alpha, editor::GizmoDrawList& out) {
+    editor::gizmo_math::BoundsFlashEdges edges;
+    const auto n = editor::gizmo_math::clipProjectedBoundsFlash(view, lo, hi, edges);
+    const u32 color = packRgba8(0xFFu, 0xDAu, 0x00u, alpha);
+    for (u32 i = 0; i < n; ++i) {
+        const auto& [a, b] = edges[i];
+        out.lines.push_back({{static_cast<f32>(a.x), static_cast<f32>(a.y)},
+                             {static_cast<f32>(b.x), static_cast<f32>(b.y)}, view.insetPx, color});
     }
 }
 
-void appendSelectionBoundsFlashForPane(const SceneStore& scene,
-                                       const SceneAssets& assets,
-                                       const ViewportCamera& cam,
-                                       Vec4f paneRectPx,
-                                       f32 uiScale,
-                                       u8 alphaByte,
-                                       editor::GizmoDrawList& out) {
-    if (alphaByte == 0u || scene.selectedCount() == 0u) return;
-    const u32 paneH = static_cast<u32>(std::max(1.0f, paneRectPx.w - paneRectPx.y));
+void appendSelectionBoundsFlashForPane(const SceneStore& scene, const SceneAssets& assets,
+                                       const ViewportCamera& cam, Vec4f paneRectPx,
+                                       f32 uiScale, u8 alphaByte, editor::GizmoDrawList& out) {
+    if (!alphaByte || !scene.selectedCount()) return;
     const auto& roots = scene.selectedTransformRootsCached();
-    if (roots.empty()) return;
-    constexpr size_t kMaxIndividualBoxes = 64u;
-    if (roots.size() <= kMaxIndividualBoxes) {
-        for (EntityId rid : roots) {
-            Vec3d lo{}, hi{};
-            if (computeEntityTightWorldAabb(scene, assets, rid, cam, paneH, lo, hi)) {
-                appendProjectedBoundsFlashBox(lo, hi, cam, paneRectPx, uiScale, alphaByte, out);
-            }
+    const auto view = boundsFlashPane(cam, paneRectPx, uiScale);
+    // Scan published occurrences once, independent of the number of generators.
+    std::unordered_map<decltype(EntityId{}.raw), editor::PointBounds> generators;
+    if (scene.hasActiveGenerators()) {
+        for (auto id : roots) if (scene.isAlive(id)) {
+            const auto kind = scene.kinds()[scene.toDense(id)];
+            if (kind == EntityKind::Instance || kind == EntityKind::Symmetry || kind == EntityKind::Cloner)
+                generators.try_emplace(id.raw);
         }
-    } else {
-        // Cached union world AABB for large multi-selections (e.g. Ctrl+A on 500k scene):
-        // computed once per (selectionRevision, structureRevision, transformRevision) in O(N) using sphere bounds.
-        static u64   sUnionSelRev    = 0;
-        static u64   sUnionStructRev = 0;
-        static u64   sUnionTransRev  = 0;
-        static Vec3d sUnionLo{};
-        static Vec3d sUnionHi{};
-        static bool  sUnionValid     = false;
-
-        const u64 selRev    = scene.selectionRevision();
-        const u64 structRev = scene.structureRevision();
-        const u64 transRev  = scene.transformRevision();
-        if (!sUnionValid || sUnionSelRev != selRev || sUnionStructRev != structRev || sUnionTransRev != transRev) {
-            Vec3d uLo{1e30, 1e30, 1e30}, uHi{-1e30, -1e30, -1e30};
-            bool any = false;
-            const auto& worlds  = scene.worldTransforms();
-            const auto& spheres = scene.localSpheres();
-            for (EntityId rid : roots) {
-                const u32 slot = scene.toDense(rid);
-                if (slot >= worlds.size()) continue;
-                const u32 mi = scene.meshIndices()[slot];
-                const Mat4d w  = scene.placedEntityWorld(rid, worlds[slot]);
-                const auto&  ls = spheres[slot];
-                const Vec3d  wc = (mi != kInvalidU32) ? w.transformPoint({ls.x, ls.y, ls.z}) : w.translationVec();
-                const f64    r  = (mi != kInvalidU32) ? std::max(static_cast<f64>(ls.r) * w.maxAxisScale(), 1e-4) : 1e-4;
-                uLo.x = std::min(uLo.x, wc.x - r); uLo.y = std::min(uLo.y, wc.y - r); uLo.z = std::min(uLo.z, wc.z - r);
-                uHi.x = std::max(uHi.x, wc.x + r); uHi.y = std::max(uHi.y, wc.y + r); uHi.z = std::max(uHi.z, wc.z + r);
-                any = true;
-            }
-            sUnionSelRev    = selRev;
-            sUnionStructRev = structRev;
-            sUnionTransRev  = transRev;
-            sUnionLo        = uLo;
-            sUnionHi        = uHi;
-            sUnionValid     = any;
+        if (!generators.empty()) for (const auto& occ : scene.lastEvaluatedOccurrences()) {
+            if (occ.meshIndex >= assets.canonical.size()) continue;
+            auto it = generators.find(occ.ownerId.raw);
+            if (it == generators.end()) continue;
+            const auto& mesh = assets.canonical[occ.meshIndex];
+            if (editor::PointBounds::valid(mesh.bounds)) it->second.addBox(occ.world, mesh.bounds);
         }
-        if (sUnionValid) appendProjectedBoundsFlashBox(sUnionLo, sUnionHi, cam, paneRectPx, uiScale, alphaByte, out);
+    }
+    for (auto id : roots) if (scene.isAlive(id)) {
+        const auto it = generators.find(id.raw);
+        const auto box = selectionBounds(scene, assets, id, cam, static_cast<u32>(view.projection.height),
+            it == generators.end() ? editor::PointBounds{} : it->second);
+        if (!box.empty()) appendProjectedBoundsFlashBox(box.min, box.max, view, alphaByte, out);
     }
 }
 

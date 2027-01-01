@@ -19,7 +19,7 @@
 
 namespace frame {
 
-// Matches index.html FrameSpline `types` array order byte-for-byte.
+// IDs persisted in SLP1. Their order is independent of the creation catalog.
 enum class SplineShapeType : u8 {
     Spline      = 0,
     Square      = 1,
@@ -51,7 +51,7 @@ enum class SplineShapeType : u8 {
     Count       = 27
 };
 
-constexpr u32 kSplineBlobMagic    = 0x31504C53u; // "SLP1" little-endian (index.html createFrameSplineCodec)
+constexpr u32 kSplineBlobMagic    = 0x31504C53u; // "SLP1", little-endian
 
 const char* splineShapeTypeName(SplineShapeType type);
 
@@ -263,17 +263,16 @@ struct SplinePatchOptions {
     std::vector<u32>* outRefinedEdges = nullptr; // CAD only, empty for ordinary angular sampling.
 };
 
-// Byte-for-byte compatible with index.html createFrameSplineCodec (SPL1 magic 0x31504c53).
+// Shared SLP1 authoring format for HASH and both live hosts.
 bool validSplineBoundaries(const SplineCageData& cage);
-// The authoring bridge embeds the SPL1 v4 cell section before its next field.
-bool readSplineCells(std::span<const u8> bytes, SplineCageData& cage, size_t& used);
-// Validate the cell section against compact [a,b] segment indices. During
-// encoding only, vertexCells names single rims staged as vertex indices in
-// five-byte ref slots. Resolve those slots in place before publication.
-// A v3 scratch section instead returns (edge << 1) | reversed per vertex.
-bool resolveSplineCells(u32 vertexCount, std::span<const u32> endpoints, u16 version,
-                        std::span<u8> bytes, std::span<const u32> vertexCells);
-bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::string* outError = nullptr);
+// The authoring bridge embeds the SLP1 v4 cell section before its next field.
+// vertexCells lists any single rims supplied as vertex indices in five-byte slots.
+bool readSplineCells(std::span<const u8> bytes, SplineCageData& cage, size_t& used,
+                     std::span<const u32> vertexCells = {});
+// Unknown formats may be ignored by a host that keeps unrelated records.
+// Truncation or malformed data is always a failed load.
+bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::string* outError = nullptr,
+                      bool* unsupported = nullptr);
 bool encodeSplineBlob(SplineShapeType type, std::span<const SplineParamEntry> params,
                       const SplineCageData* cage, f64 scale, std::vector<u8>& outBytes, std::string* outError = nullptr);
 inline bool encodeSplineBlob(const SplineAuthoringBlob& blob, std::vector<u8>& bytes, std::string* error = nullptr) {

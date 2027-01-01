@@ -12,7 +12,7 @@ Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for acceptance criteria.
 
 [Timed reads](src/editor/frame_ai_animation.cpp) sample the same animation channels on both hosts. Check synchronous rollback and display publication with `animation-morph` and the paired command cases. [Spline edits](src/editor/spline_ops_edit.cpp) consume the topology and selection once. Exercise tangent, border, partial delete and repeated Undo with `spline-tangents` and `spline-surfaces`.
 
-[Clearance](src/editor/clearance_measurement.hpp) uses typed intervals, transformed copies and borrowed geometry. WebGPU supplies reductions or the requested surfaces. The core emits the reply directly to the desktop record or the browser FrameValue tape. Run `clearance-interchange` with both GPU hosts, including exclusions, reversed sweeps and return saves. HASH texture slots with authored identities survive interchange. Omit a generated neutral material only when it has no owner.
+[Clearance](src/editor/clearance_measurement.hpp) uses typed intervals, transformed copies and borrowed geometry. The core selects the participating copies and packs relative projections. WebGPU supplies reductions or the requested surfaces. The core emits the reply directly to the desktop record or the browser FrameValue tape. Run `clearance-interchange` with both GPU hosts, including exclusions, reversed sweeps and return saves. HASH texture slots with authored identities survive interchange. Omit a generated neutral material only when it has no owner.
 
 [ControlInsert](src/geometry/spline_authoring.cpp) subdivides the source cubic, assigns IDs and places reverse occurrences. Check the inserted vertex and the next edit after Undo in both applications. [Material layouts](cmake/material_layout.py) derive their field order from the same definitions as the native record. Exercise UV seams on shared points with both Morph and keyed point positions. Restore the original aliases on Undo and retain the authored rows across HASH.
 
@@ -20,7 +20,11 @@ Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for acceptance criteria.
 
 For an unrecognized hardware standard in an imported file, keep its authored value. `scene.inspect` reports the effective catalogue geometry in `hardwareWarning`. Check `creation/hardware-warning` after changing the resolver or the inspection record.
 
+[Spline patch records](src/geometry/spline_patch.cpp) use SLP1 for the shared cage, parameters and topology. Reuse the same codec in the browser and its workers. Verify exact anchors and handle directions on forward and reversed Sweep paths, including an offset profile whose rim touches the path. Run `wasm-web-accel`, `spline-surfaces-cpu` and the browser Sweep cases. Keep geometry in authored units until GPU packing.
+
 ## Navigation and surface visibility
+
+[Projected selection bounds](src/editor/gizmo_math.cpp) clip the corners and edges of every selected owner in the active camera frame. Both hosts supply their viewport and eye convention. Check rotated and rolled views, near crossings, disjoint owners, instanced geometry and selections spanning multiple upload pages. Exercise `viewport-gizmo-cpu` and the desktop viewport checks.
 
 [Cursor zoom and the UV view](src/core/pure_math.cpp) consume wheel motion, drag deltas and pinch distances in both editors. The window adapters supply pane dimensions, pointer positions and device units. Compare the anchor before and after a gesture with `camera-lines-cpu`, `viewLive` and `highresTexturesUv`. Check projection representability after computing the requested scale.
 
@@ -30,11 +34,11 @@ Run `twoSidedSurface` in the browser and `Phase4WorklistPaging`, `Meshletizer` a
 
 ## Scene Control and scene publication
 
-[pack_programs.py](cmake/pack_programs.py) extracts the same program and control mount code from the editor for WebView2. Register input handlers on each panel root, including separate window documents. A program may submit joint and cable changes in successive calls. Keep replies in order and publish the settled pose once. [SceneStore](src/scene/scene_history.cpp) folds compatible samples of an active gesture, retaining its initial and final values. Include live followers in an authored gesture. Live-only transforms stay outside history. Releasing a slider must never publish an intermediate reset.
+[pack_programs.py](cmake/pack_programs.py) extracts the same program and control mount code from the editor for WebView2. Register input handlers on each panel root, including separate window documents. A program may submit joint and cable changes in successive calls. Keep replies in order and publish the settled pose once. [SceneStore](src/scene/scene_history.cpp) folds compatible samples of an active gesture, retaining its initial and final values. Capture joint and follower transforms inside a range gesture, including a range that only sends live transforms. Direct calls to `transform.setLiveBatch` outside that gesture stay outside history. Releasing a slider must never publish an intermediate reset.
 
-[Profile dependencies](src/editor/replica_graph.cpp) drive both placement and shape changes. Repeat an input across direct, hidden and replicated profiles when testing invalidation. Keep CAD work out of unrelated branches. Fold joint, path and follower samples in one gesture. A reversal to the starting state preserves Redo.
+[Profile dependencies](src/editor/replica_graph.cpp) drive both placement and shape changes. Repeat an input across direct, hidden and replicated profiles when testing invalidation. Keep CAD work out of unrelated branches. Fold joint, path and follower samples in one gesture. For changing sets of live followers, match local edits by owner. Check that a round trip to the starting pose leaves no new Undo entry.
 
-Run `programs/control-gesture` on both hosts with short and long drags. Compare history bytes and replay the path vertices, tangents and followers. `Wave5SceneControlAndFirstClicks` checks the desktop panel, overlays and child windows. Run `scene-control-ai` in the browser as well.
+Run `programs/control-gesture` on both hosts with short and long drags. Reject a sample in the middle of a drag and check that a successful rollback preserves its place in the gesture. Compare history bytes and replay the path vertices, tangents and followers. `Wave5SceneControlAndFirstClicks` checks the desktop panel, overlays and child windows. Run `scene-control-ai` in the browser as well.
 
 Measure the time from a range input to the submitted scene transform and the corresponding image. Report presentation statistics separately from command replies. Verify every frame around release, including a second gesture on the same axis. Keep private documents and captures out of the repository.
 

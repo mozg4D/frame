@@ -22,39 +22,44 @@ function readErrors(id) {
   ];
 }
 
-async function checkShapeCodec(definitions, FrameParameters) {
-  const {fragment, html} = await import('./scene-data-runtime.mjs');
-  const {extractFunction} = await import('./source-extract.mjs');
-  const {codec, shape, restore} = new Function('definitions', 'FrameParameters',
-    fragment('const defaults = (type,') + '\n' + extractFunction(html, 'createFrameSplineCodec') +
+async function checkShapeCodec(definitions, FrameParameters, frameWasm) {
+  const {fragment} = await import('./scene-data-runtime.mjs');
+  const {shape, restore} = new Function('definitions', 'FrameParameters',
+    fragment('const defaults = (type,') +
     '\nconst supported = new Set(["unite"]), special = new Set(), bakedHashes = new Set();\n' +
     fragment('function shape(n){', 'const isEditing=') +
-    ';return {codec:createFrameSplineCodec(["unite","render"]), shape, restore};')(definitions, FrameParameters);
+    ';return {shape, restore};')(definitions, FrameParameters);
   for (const fast of [true, false]) for (const smoothing of [0, .03, next03, 8]) {
     const params = {resolution: 8, smoothing, optimize: 0, fast};
     const record = shape({type: 'unite', params});
     // Reopen fresh bytes. Reusing the output object hits the encoder's WeakMap.
-    const bytes = codec.encode(record);
-    const decoded = codec.decode(bytes.slice());
+    const bytes = frameWasm.encodeSplineShape(record);
+    const decoded = frameWasm.decodeSplineShape(bytes.slice());
     const reopened = {};
     restore(reopened, decoded);
     assert.equal(reopened.params.smoothing, smoothing);
     assert.equal(reopened.params.fast, fast);
     assert.equal(reopened.uniteLegacySmoothing, undefined);
-    assert.deepEqual(codec.encode(shape(reopened)), bytes);
+    assert.deepEqual(frameWasm.encodeSplineShape(shape(reopened)), bytes);
     if (fast && !smoothing) assert.ok(!Object.hasOwn(decoded.params, 'fast'));
   }
   // New cameras default to the scene environment. Omitted SPL1 fields mean off.
-  const camera = params => codec.encode({type: 'render', params}).slice();
+  const camera = params => frameWasm.encodeSplineShape({type: 'render', params}).slice();
   const omitted = camera({});
   assert.deepEqual(camera({environment: 'off'}), omitted);
   assert.notDeepEqual(camera({environment: 'default'}), omitted);
   for (const environment of ['off', 'default', 'image']) {
     const bytes = camera({environment}), reopened = {};
-    restore(reopened, codec.decode(bytes));
+    restore(reopened, frameWasm.decodeSplineShape(bytes));
     assert.equal(reopened.params.environment, environment);
     assert.deepEqual(camera(reopened.params), bytes);
   }
+  const patch = params => frameWasm.decodeSplineShape(frameWasm.encodeSplineShape({type:'spline_patch', params}).slice());
+  assert.deepEqual(patch({fsubdivision:7, 'fast surface':true, 'auto lod':false}).params,
+    {mode:'organic', subdivision:7, 'auto lod':false});
+  assert.deepEqual(patch({fsubdivision:7, subdivision:5}).params, {subdivision:5});
+  assert.deepEqual(patch({fsubdivision:0}).params, {});
+  assert.throws(() => patch({fsubdivision:-1}), /subdivision/);
   const legacy = {};
   restore(legacy, {type: 'unite', params: {resolution: 8, smoothing: 10}});
   assert.equal(legacy.uniteLegacySmoothing, 10);
@@ -81,7 +86,7 @@ async function cpuFields() {
   });
   rt.FrameAuthorData.installed();
   const fields = rt.FrameFields;
-  await checkShapeCodec(definitions, rt.FrameParameters);
+  await checkShapeCodec(definitions, rt.FrameParameters, frameWasm);
   for (const value of [next44, 44, 44.1, 0, 180]) {
     const before = fields.read(owner, angle);
     const [after] = fields.write([row(before, value)]);

@@ -16,10 +16,6 @@ const near=(actual,expected,tolerance=1e-9)=>assert.ok(Math.abs(actual-expected)
 const vectorNear=(a,b)=>a.forEach((v,k)=>near(v,b[k]));
 function section(html,start,end){return extractBetween(html,start,end);}
 function loadKernel(html){return Function('return ('+extractScript(html,'frame-spline-kernel')+')')()();}
-function shapeCodec(html){
- const definitions={spline:['Spline','',{'angle approximation':10}]},defaults=type=>({...definitions[type][2]});
- return Function('defaults','definitions',section(html,'function frameCellLoops(','// The cubic kernel')+';return createFrameSplineCodec(["spline"]);')(defaults,definitions);
-}
 function historyRuntime(html,data,initialKeys=null){
  // Execute the native transaction/snapshot/Undo/Redo functions. Only renderer,
  // materials, plugin hooks and unrelated authoring services are test doubles.
@@ -117,23 +113,23 @@ function covered(mesh,x,y){const p=mesh.positions??mesh.vertices;for(let i=0;i<m
 async function splinePlanarContractChecks({html=null,scope='all',legacyZero=false}={}){
  globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
  html??=await readFile(new URL('../index.html',import.meta.url),'utf8');
- const checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});},K=loadKernel(html),codec=shapeCodec(html),hash=Function(section(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();')+';return createFrameHashCodec();')();
+ const checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});},K=loadKernel(html),hash=Function(section(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();')+';return createFrameHashCodec();')();
  try{
   if(scope!=='planar'){
     check('SLP1 counts follow available bytes and preserve UInt16 parameter capacity',()=>{
       const params=Object.fromEntries(Array.from({length:300},(_,i)=>['param'+i,true]));
-      const bytes=codec.encode({type:'spline',params});
-      assert.equal(codec.decode(bytes.slice()).type,'spline');
+      const bytes=globalThis.frameWasm.encodeSplineShape({type:'spline',params});
+      assert.equal(globalThis.frameWasm.decodeSplineShape(bytes.slice()).type,'spline');
       const broken=bytes.slice();broken[5]=broken[6]=255;
-      assert.throws(()=>codec.decode(broken));
+      assert.throws(()=>globalThis.frameWasm.decodeSplineShape(broken));
     });
    const cases=[['zero',0,legacyZero?.5:1e-6],['negative zero',-0,legacyZero?.5:1e-6],['one',1,.999999],['negative',-2,1e-6],['above one',2,.999999],['small positive',1e-12,1e-6],['interior',.25,.25],['midpoint',.5,.5],['omitted',undefined,.5],['null',null,.5],['NaN',NaN,.5],['positive infinity',Infinity,.999999],['negative infinity',-Infinity,1e-6],['empty string','',.5],['zero string','0',.5],['one string','1',.999999],['numeric string','.25',.25],['invalid string','bad',.5],['false',false,.5],['object',{},.5]];
    for(const [label,input,expected]of cases){
     const {data,edge}=splitFixture(K),before=structuredClone(data),original=K.segmentPoints(data,edge),history=historyRuntime(html,data);let result;
     check(label+' split parameter and De Casteljau preservation',()=>{history.commit(()=>{result=K.splitSplineSegment(history.data(),edge,input);});assert.equal(result.t,expected);vectorNear(history.data().vertices[result.vertex],K.cubicPoint(original,expected));assert.equal(Object.keys(data.vertices).length,3);assert.equal(Object.keys(data.segments).length,2);for(const u of [0,.1,.4,.8,1]){vectorNear(K.cubicPoint(K.segmentPoints(data,result.left),u),K.cubicPoint(original,u*expected));vectorNear(K.cubicPoint(K.segmentPoints(data,result.right),u),K.cubicPoint(original,expected+u*(1-expected)));}assert.deepEqual([...history.stacks()],[1,0]);});
     const after=normalize(history.data());await history.undo();check(label+' native Undo restores exact authored cage',()=>{assert.deepEqual(normalize(history.data()),before);assert.deepEqual([...history.stacks()],[0,1]);});await history.redo();check(label+' native Redo restores exact split cage',()=>assert.deepEqual(normalize(history.data()),after));
-    check(label+' native HASH spline bytes roundtrip exactly',()=>{const bytes=codec.encode({type:'spline',params:{},data:history.data()}),decoded=codec.decode(bytes.slice());assert.deepEqual(normalize(decoded.data),after);assert.deepEqual(codec.encode(decoded),bytes);});
-    const recordId=hash.address('a'.repeat(32),'spline'),bytes=codec.encode({type:'spline',params:{},data:history.data()}),packed=await hash.pack({id:recordId,type:hash.T.bytes,value:bytes}),index=await hash.index(packed.blob),read=await hash.read(packed.blob,index.get(recordId));check(label+' native HASH record pack/index/read retains authored spline bytes',()=>{assert.deepEqual(read,bytes);assert.deepEqual(normalize(codec.decode(read).data),after);});
+    check(label+' native HASH spline bytes roundtrip exactly',()=>{const bytes=globalThis.frameWasm.encodeSplineShape({type:'spline',params:{},data:history.data()}),decoded=globalThis.frameWasm.decodeSplineShape(bytes.slice());assert.deepEqual(normalize(decoded.data),after);assert.deepEqual(globalThis.frameWasm.encodeSplineShape(decoded),bytes);});
+    const recordId=hash.address('a'.repeat(32),'spline'),bytes=globalThis.frameWasm.encodeSplineShape({type:'spline',params:{},data:history.data()}),packed=await hash.pack({id:recordId,type:hash.T.bytes,value:bytes}),index=await hash.index(packed.blob),read=await hash.read(packed.blob,index.get(recordId));check(label+' native HASH record pack/index/read retains authored spline bytes',()=>{assert.deepEqual(read,bytes);assert.deepEqual(normalize(globalThis.frameWasm.decodeSplineShape(read).data),after);});
    }
    for(const aggregate of [false,true]){
     const {data,edge}=splitFixture(K);
@@ -425,7 +421,7 @@ async function splinePlanarContractChecks({html=null,scope='all',legacyZero=fals
    for(const input of [Symbol('bad'),1n])check(typeof input+' rejects before mutation',()=>{const {data,edge}=splitFixture(K),before=JSON.stringify(data);assert.throws(()=>K.splitSplineSegment(data,edge,input));assert.equal(JSON.stringify(data),before);});
    check('Missing segment rejects before mutation',()=>{const {data}=splitFixture(K),before=JSON.stringify(data);assert.throws(()=>K.splitSplineSegment(data,'missing',0),/segment not found/);assert.equal(JSON.stringify(data),before);});
    for(const input of [0,1,.5])check('Straight split '+input+' retains zero handles and line geometry',()=>{const {data,edge}=splitFixture(K,false),r=K.splitSplineSegment(data,edge,input);assert.ok(Object.values(data.segments).every(s=>[...s.ha,...s.hb].every(x=>x===0)));assert.equal(data.vertices[r.vertex][1],0);assert.equal(data.vertices[r.vertex][2],0);});
-   check('Forward/reversed explicit cell boundaries retain new split edge order',()=>{for(const reversed of [false,true]){const data=profile(K,[[0,0,10]],'normal'),loop=Object.keys(data.segments).map(edge=>({edge,reversed:false}));if(reversed)loop.reverse().forEach(r=>r.reversed=true);data.sourceCells=[{loops:[loop]}];const edge=loop[0].edge,r=K.splitSplineSegment(data,edge,0),refs=data.sourceCells[0].loops[0];assert.deepEqual(refs.slice(0,2).map(r=>r.edge),reversed?[r.right,r.left]:[r.left,r.right]);const bytes=codec.encode({type:'spline',params:{},data});assert.deepEqual(codec.encode(codec.decode(bytes.slice())),bytes);}});
+   check('Forward/reversed explicit cell boundaries retain new split edge order',()=>{for(const reversed of [false,true]){const data=profile(K,[[0,0,10]],'normal'),loop=Object.keys(data.segments).map(edge=>({edge,reversed:false}));if(reversed)loop.reverse().forEach(r=>r.reversed=true);data.sourceCells=[{loops:[loop]}];const edge=loop[0].edge,r=K.splitSplineSegment(data,edge,0),refs=data.sourceCells[0].loops[0];assert.deepEqual(refs.slice(0,2).map(r=>r.edge),reversed?[r.right,r.left]:[r.left,r.right]);const bytes=globalThis.frameWasm.encodeSplineShape({type:'spline',params:{},data});assert.deepEqual(globalThis.frameWasm.encodeSplineShape(globalThis.frameWasm.decodeSplineShape(bytes.slice())),bytes);}});
    check('Ctrl picker preserves endpoint priority and refines interior points with the shared cubic solver',()=>{
     const {data,edge}=splitFixture(K,false);
     Object.values(data.vertices)[1][0]=100;
@@ -477,6 +473,109 @@ async function splinePlanarContractChecks({html=null,scope='all',legacyZero=fals
 export {splinePlanarContractChecks};
 
 // Spline display samples
+// A generated display already owns its GPU bindings. Verify that replacing
+// a CAD surface binds only the new rows to the incoming LOD. Stub device
+// submission and scene publication, retain the real display and core calls.
+function splinePublicationFixture(html,core){
+  const functions=[
+    'installFastPatch','displayPatchInfo','sampledDisplaySegments','createFrameSplineDisplayLookup',
+    'splineWireTable','prepareSplineLineFlags','markSplineSurface','bindPatchDisplay','bindPatchWire',
+    'splineHandleControl','sameSplineDisplayLayout','setSplineDisplay','writeSplineDisplay',
+    'writeSplineLineValues','previewSplineData','updateSplineRows','updateDisplayBounds'
+  ];
+  return Function('FrameWasmCore',keySource+extractBetween(html,'  const handleScale=','  const isEditable=n=>')+
+    functions.map(name=>extractFunction(html,name)).join('\n')+`
+    const owner={id:'surface',nativeHash:'surface',type:'sweep'},nodes=[owner],frameNodeByHash=()=>owner;
+    const FrameSpline={isEditing:()=>false,handleScale,surfaceCells:()=>null};
+    const records=[],renderer={device:{queue:{writeBuffer(){}}}},scene={gpu:renderer,meshes:[]};
+    const skip=()=>{},GPUBufferUsage={STORAGE:1,COPY_DST:2,UNIFORM:4,COPY_SRC:8};
+    const selectionQueue=null,editSerial=null,freezeAncestorPivots=skip,checkSession=skip,getRenderer=()=>renderer;
+    const ensureFastPatchPipelines=skip,ensureSplinePipelines=skip,fastPatchSourceAccuracy=skip,FAST_EDGE_STRIDE=1;
+    const makeGPUBuffer=(_gpu,d)=>({...d}),releaseGPU=skip,writeBufferChunked=skip;
+    const buildFastPatchLodGPU=(_gpu,plan)=>({buffers:[],edgeSubdivs:plan.edgeSubdivs});
+    const bindFastPatchLodToMesh=(_gpu,next)=>next.triangleCount=2,fastPatchSubdivKey=()=>'',initializeCreaseSettings=skip;
+    const dispatchFastPatchLod=skip,writeFastPatchBounds=skip,computeFastPatchNormals=()=>true,prepareSplineMaterials=skip;
+    const publishSplineMesh=(_gpu,_owner,_old,next)=>scene.meshes[0]=next;
+    const disposeMesh=skip,splineLoadBatch=false,splineRecordBatch={space:scene},deferHoverMaps=skip;
+    const splineDisplays=new Map(),splineSampleCache=new Map(),splineDisplayLookup=createFrameSplineDisplayLookup(splineDisplays);
+    const queueReplicaDisplaySource=skip;
+    let splineSampleBytes=0,splineSampleOldest=null,navigationScene=null,splineWireToken=0,sceneFrameDirty=false;
+    function applyFastPatchWireTable(_gpu,mesh,lod,display){
+      records.push({mesh,display,table:display.wireTable,data:display.data});
+      mesh.splineHighlightOffset=1;
+    }
+    return {records,scene,handleScale,display:()=>splineDisplays.get('surface'),
+      install:(data,prepared,displayPlan,current)=>installFastPatch(owner,data,{}, {prepared,displayPlan},current),
+      bind:(data,plan)=>setSplineDisplay('surface',data,true,undefined,null,null,null,plan)};
+  `)(core);
+}
+function splineGeneratorFixture(html,core,data){
+  const functions=[
+    'frameHierarchyIndex','profileSources','profileNode','generatorSources','sameProfileLinks',
+    'objectRelativeFrame','splineOccurrenceFrames','objectRelativeFrames','generatorGuard','generatorPose',
+    'shape','createCageVersions','evaluationShape','inputVersion','requireEvaluationScene','evaluateNode'
+  ];
+  return Function('core','data',keySource+`
+    return ()=>{
+      ${functions.map(name=>extractFunction(html,name)).join('\n')}
+      const nodes=[],frameHierarchyIndices=new WeakMap(),poseConstraints=new Set(),queries=[];
+      const frameNodeByHash=hash=>nodes.find(q=>q.nativeHash===hash),objectReference=frameNodeByHash;
+      const children=id=>nodes.filter(q=>q.parent===id),node=id=>nodes.find(q=>q.id===id);
+      const matrix=x=>Float64Array.of(1,0,0,0,0,1,0,0,0,0,1,0,x,0,0,1);
+      function add(id,type,parent,source){
+        const q={id,nativeHash:id,type,parent,enabled:true,params:source?{object:source}:{},
+          local:matrix(.125),pivot:matrix(.25),world:matrix(.75)};
+        if(type==='spline')q.splineData=structuredClone(data);
+        nodes.push(q);return q;
+      }
+      const top=add('top','group'),owner=add('owner','sweep','top'),direct=add('direct','spline','owner');
+      const source=add('source','spline','top'),nested=add('nested','instance','top','source');
+      const copy=add('copy','instance','owner','nested');
+      top.local[12]=2**50;copy.local[4]=.5;nested.local[8]=-.25;direct.local[0]=-1;
+      const transformParent=h=>frameNodeByHash(h).parent,objectLocal=h=>frameNodeByHash(h).local;
+      const objectPivot=h=>frameNodeByHash(h).pivot,objectWorld=h=>frameNodeByHash(h).world;
+      const FM={I:()=>matrix(0),relativeFrames:(rows,batch,...rest)=>{
+        queries.push(batch.length);return core.relativeFrames(rows,batch,...rest);
+      }};
+      const generators=new Set(['sweep']),supported=new Set(['sweep','spline']);
+      const special=new Set(['instance']),solids=new Set(),polygonGenerator=()=>false,isEditing=()=>false;
+      const states=new Map(),liveVersions=new WeakMap(),liveChanges=new WeakMap(),bakedHashes=new Set();
+      const directSurfaces=new WeakMap(),ringParameters=new WeakMap(),offsetDisplayBases=new WeakMap();
+      const cageVersions=createCageVersions(),profiles=new Map(),evaluationSpace={meshes:[]};
+      let publicationChanged=false,dirty=false,splineRequestRevision=0,events,published;
+      ${extractBetween(html,'      const sourceLinks=n=>','      function dependenciesFor(n)')}
+      async function evaluate(q){
+        if(q===source)await events.second?.();
+        return q.splineData;
+      }
+      async function generate(){
+        await events.worker?.();
+        const result={};directSurfaces.set(result,{report:{}});return result;
+      }
+      const engine={scene:evaluationSpace,splineOccurrenceFrames,splineOccurrenceInFrame:d=>d,
+        removeSpline(){},setSplineError(_hash,msg){throw Error(msg);},
+        async installSplineSurface(n,d,current){
+          if(!current())return false;
+          await events.upload?.();
+          if(!current(true))return false;
+          published=true;
+          return true;
+        },
+        setSplineDisplay:async(h,d,g,current)=>current()
+      };
+      return {nodes,top,owner,direct,source,nested,copy,queries,poseConstraints,
+        pose:()=>generatorPose(owner,engine),links:()=>generatorSources(owner),
+        batch:links=>splineOccurrenceFrames(owner.nativeHash,links),
+        single:row=>objectRelativeFrame(row.node.nativeHash,owner.nativeHash,row.instances),
+        async run(hooks={}){
+          dirty=published=false;events=hooks;queries.length=0;
+          const result=await evaluateNode(owner);
+          return {result,dirty,published,signature:states.get(owner.id)?.signature};
+        }
+      };
+    };
+  `)(core,data);
+}
 export async function splineDisplaySamplesCPUChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
@@ -608,6 +707,111 @@ const entries=Object.keys(data.segments);
   assert.deepEqual(read().map(p=>p.bezierT),[0,.5,1],'A late-linked cage follows the actual cap');
   lod.controlStamp=0;
   assert.equal(read(),free,'A stale plan cannot override current controls');
+}
+{
+  const fixture=splineGeneratorFixture(html,globalThis.frameWasm,data),test=fixture(),links=test.links();
+  assert.deepEqual(links.map(r=>r.instances.map(q=>q.id)),[[],['copy','nested']]);
+  for(const constrained of [false,true]){
+    if(constrained)test.poseConstraints.add(test.direct.nativeHash);
+    test.queries.length=0;
+    const frames=test.batch(links);
+    assert.deepEqual(test.queries,[2],'One core batch for a direct and a nested path');
+    assert.deepEqual(frames,links.map(test.single));
+  }
+  const pose=test.pose();
+  test.top.local[12]*=-1;
+  assert.equal(test.pose(),pose,'Shared ancestry remains outside the relative frame');
+  test.nested.pivot[12]+=.5;
+  assert.notEqual(test.pose(),pose,'The next read uses the current nested pivot');
+  const ok=await test.run();
+  assert.ok(ok.published&&!ok.dirty&&ok.signature);
+  assert.ok(test.queries.length&&test.queries.every(count=>count===2));
+  const unchanged=await test.run();
+  assert.equal(unchanged.result,ok.result);
+  assert.equal(unchanged.published,false);
+  const move=test=>Object.values(test.source.splineData.vertices)[0][0]=-0;
+  for(const [when,change] of [
+    ['second',t=>t.direct.splineData=structuredClone(t.direct.splineData)],
+    ['worker',move],['worker',t=>t.nested.pivot[12]+=.125],
+    ['worker',t=>t.nodes[t.nodes.indexOf(t.direct)]={...t.direct}],
+    ['worker',t=>t.copy.params.object='source'],['worker',t=>t.direct.parent=null],
+    ['upload',move],['upload',t=>t.direct.local[4]+=.01]
+  ]){
+    const t=fixture(),first=await t.run({[when]:()=>change(t)});
+    assert.ok(!first.result&&!first.published&&first.dirty&&!first.signature,'Rejected stale '+when+' output');
+    if(t.direct.parent===null)t.direct.parent='owner';
+    const retry=await t.run();
+    assert.ok(retry.published&&!retry.dirty&&retry.signature,'The fresh evaluation publishes after '+when);
+  }
+}
+{
+  const core=globalThis.frameWasm,test=splinePublicationFixture(html,core);
+  const resolved=K.buildSplineSurface.resolve(data);
+  const compile=d=>core.compileFastPatchTopology(d,resolved,{mode:'cad',controls:true,cacheParameters:true});
+  const edit=(d,i)=>{const moved=structuredClone(d);moved.segments[entries[0]].hb[0]+=i;return moved;};
+  const initial={};
+  assert.equal(await test.install(data,compile(data),initial),true);
+  assert.equal(test.records.length,0);
+  await test.bind(data,initial);
+  const original=test.display().data;
+  for(let i=1;i<=3;i++){
+    const moved=edit(data,i),plan={},prior=test.display(),before=test.records.length;
+    assert.equal(await test.install(moved,compile(moved),plan),true);
+    assert.equal(test.records.length,before+1,'Exactly one wire bind per new surface');
+    const display=plan.published,last=test.records.at(-1);
+    assert.equal(display,test.display());
+    assert.equal(last.mesh,test.scene.meshes[0]);
+    assert.equal(last.data,moved);
+    assert.equal(last.table,display.wireTable);
+    if(i>1)assert.equal(display,prior,'Matching controls retain the display allocation');
+    const sample=display.samples.get(entries[0]);
+    assert.deepEqual(sample,core.sampleSplineEdges(moved,[{id:entries[0],kind:1,count:0}])[0]);
+    await test.bind(moved,plan);
+    assert.equal(test.records.length,before+1,'Rebinding the current display is a no-op');
+  }
+  const previous=test.display(),mesh=test.scene.meshes[0],rejected=edit(data,10);
+  assert.equal(await test.install(rejected,compile(rejected),{},verify=>!verify),false);
+  assert.equal(test.display(),previous);
+  assert.equal(test.scene.meshes[0],mesh);
+  assert.equal(test.records.length,4);
+  assert.notEqual(test.display().data,original);
+}
+// Layout validation must also work when the author mutates one cage in
+// place. An isolated point has no segment to carry its dirty flag.
+{
+  const test=splinePublicationFixture(html,globalThis.frameWasm),d=structuredClone(data);
+  d.vertices.isolated=[2,3,4];d.freeHandles={isolated:{out:[1,2,3]}};
+  await test.bind(d);await test.bind(d);
+  let display=test.display();
+  const updated=async()=>{
+    const prior=display;
+    await test.bind(d);
+    display=test.display();
+    assert.notEqual(display,prior);
+  };
+  display.projected={segments:new Map(),controls:new Map([['isolated',{}],['free:isolated:out',{}]])};
+  d.vertices.isolated[0]=-17;
+  const samples=display.samples.get(entries[0]),version=display.wireVersion;
+  await test.bind(d);
+  assert.equal(test.display(),display);
+  assert.equal(display.samples.get(entries[0]),samples);
+  assert.equal(display.wireVersion,version);
+  assert.equal(display.projected.controls.size,0);
+  assert.equal(display.controlValues[display.vertexOffsets.get('isolated')],-17);
+  assert.equal(display.handleValues[display.freeOffsets.get('isolated:out')+3],Math.fround(-17+test.handleScale));
+  const edge=d.segments[entries[0]];
+  [edge.a,edge.b]=[edge.b,edge.a];
+  await updated();
+  edge.ha.fill(0);
+  await updated();
+  d.segments=Object.fromEntries(Object.entries(d.segments).reverse());
+  await updated();
+  d.vertices=Object.fromEntries(Object.entries(d.vertices).reverse());
+  await updated();
+  assert.equal(display.controlKeys[0],'isolated');
+  d.freeHandles.isolated.out[1]=9;
+  await updated();
+  assert.equal(display.handleValues[display.freeOffsets.get('isolated:out')+4],Math.fround(3+9*test.handleScale));
 }
 // A CAD edit uploads the exact knots already used by its live display.
 {

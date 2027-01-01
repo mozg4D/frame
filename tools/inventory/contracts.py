@@ -348,12 +348,13 @@ def public_rows(scan, sources, registry):
                'clearance::computeClosestPoints(', 'clearance::computeSweptClearance(', '"distanceMeters", closest.distance * 0.001') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_clearance_parts_v1(', 'clearance::groupParts(',
                'frame_wasm_clearance_plan_v1(', 'in.setMode(mode)', 'planClearanceQuery(in, *plan, &err)', '*clearancePlanSlot(handle) = std::move(plan)') +
-        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_clearance_copies_v1(',
-               'frame::clearance::selectProjectionCopies(', 'clearance::projectControlBox(', 'out.appendSurface(',
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_measure_geometry_v1(', 'planExtents(*basis,') +
+        locate(sources, 'editor/inspection.cpp', 'bool planExtents(', 'clearance::selectProjectionCopies(') +
+        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'clearance::projectControlBox(', 'out.appendSurface(',
                'frame_wasm_clearance_measure_v1(', 'frame::editor::measureGap(*plan, a, b,', 'frame::hash::FrameRecordTape(fields)') +
         locate(sources, WEB, 'measureClearance.parts(poseObjects()', 'ex.frame_wasm_clearance_parts_v1(',
                'measureClearance.plan({', 'ex.frame_wasm_clearance_plan_v1(',
-               'measureClearance.copies(list,', 'ex.frame_wasm_clearance_copies_v1(',
+               'FrameWasmCore.measureGeometry(second,', 'ex.frame_wasm_measure_geometry_v1(',
                'measureClearance(plan, parts, projectReadback)', 'ex.frame_wasm_clearance_measure_v1('),
         'Validate query modes and allowances, group part roots with full-LOD flags, retain extreme occurrences, project signed intervals and control boxes, and evaluate nearest and swept contact.', 'U4', 'shared')
     add('measure.gap', 'host surface collection',
@@ -1248,14 +1249,14 @@ def public_rows(scan, sources, registry):
     add('spline.delete', 'portable oriented boundary check',
         locate(sources, 'geometry/spline_patch.cpp', 'struct BoundaryPath {', 'bool readBoundaries(',
                'bool validSplineBoundaries(', 'if (!validSplineBoundaries(*cage))',
-               '!readBoundaries(br, cage.version,', 'return readBoundaries(br, version,') +
+               '!readBoundaries(br, cage.version,', '!readBoundaries(br, 4u, cage, vertexCells)') +
         locate(sources, 'editor/frame_ai_editing.cpp', 'if (!validSplineBoundaries(next.cage))') +
-        locate(sources, wire, 'frame::readSplineCells(', 'frame::resolveSplineCells(',
-               'frame_wasm_spline_boundaries(', 'Malformed SDL2 cells', 'Malformed SSQ1 cells') +
+        locate(sources, wire, 'frame::readSplineCells(', '!readCageCells(r, cage, vertexCells)',
+               'frame_wasm_spline_shape_v1(', 'Malformed SDL2 cells', 'Malformed SSQ1 cells') +
         locate(sources, WEB, 'ex.frame_wasm_spline_delete_elements,', 'ex.frame_wasm_spline_set_sequence(',
-               'globalThis.frameWasm.splineBoundaries(vertices.length,', 'globalThis.frameWasm.splineBoundaries(vids.length,',
-               'ex.frame_wasm_spline_boundaries('),
-        'Resolve vertex rims and check oriented outer boundaries and holes on SPL1 import and export, '
+               'globalThis.frameWasm.encodeSplineShape(shape)', 'globalThis.frameWasm.decodeSplineShape(bytes)',
+               'ex.frame_wasm_spline_shape_v1('),
+        'Resolve vertex rims and check oriented outer boundaries and holes on SLP1 import and export, '
         'WASM topology edits and native cage replacement.', 'U4', 'shared')
     for op in ('Spline surfaces', 'spline.inspect', 'spline.replace', 'spline.rebuild'):
         add(op, 'portable spline cage resolution',
@@ -1423,11 +1424,21 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'ex.frame_wasm_hash_layout_v1(', 'globalThis.frameWasm.hashLayout()', 'const columns=owners[mask]', 'FrameWasmCore.hashLayout().headers['),
         'Use one typed sequence per header and owner mask. Bind local payloads in that sequence and stream records in authored order.',
         'U2.3', 'shared')
+    for op in ('scene.open', 'scene.export'):
+        add(op, 'SLP1 authoring codec',
+            locate(sources, 'geometry/spline_patch.cpp', 'bool decodeSplineBlob(', 'bool encodeSplineBlob(') +
+            locate(sources, 'io/hash_codec.cpp', '!decodeSplineBlob(tmp, sb,', 'auto writeSplineBlob =') +
+            locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_spline_shape_v1(',
+                   '!decodeSplineBlob({input, bytes}, shape,', '!encodeSplineBlob(shape, w.data,') +
+            locate(sources, WEB, 'ex.frame_wasm_spline_shape_v1(', 'globalThis.frameWasm.encodeSplineShape(shape)',
+                   'globalThis.frameWasm.decodeSplineShape(bytes)'),
+            'Encode and decode typed SLP1 authoring records using the native codec for all 27 shape types.',
+            'U3', 'shared')
     add('scene.export', 'Target reference record',
-        locate(sources, 'geometry/spline_patch.cpp', 'bool encodeTargetBlob(') +
+        locate(sources, 'geometry/spline_patch.cpp', 'bool encodeTargetBlob(', 'return encodeSplineBlob(SplineShapeType::Target, {&ref,1},') +
         locate(sources, 'io/hash_codec.cpp', 'if (!encodeTargetBlob(target ?') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'if (!encodeTargetBlob({}, record)', 'if (!encodeTargetBlob({1, 0}, record)') +
-        locate(sources, WEB, 'function target(object){', 'globalThis.frameWasm.hashLayout().target('),
+        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_spline_target_v1(', '!encodeSplineBlob(SplineShapeType::Target,') +
+        locate(sources, WEB, 'function encodeTargetReference(object){', 'ex.frame_wasm_spline_target_v1('),
         'Emit the compact empty or single-reference SLP1 record before the common Target fields.',
         'U3', 'shared')
     add('scene.export', 'HASH display and rescale units',
@@ -1893,9 +1904,9 @@ def public_rows(scan, sources, registry):
         locate(sources, 'app_frame/viewport_bounds.cpp', 'gizmo_math::clipProjectedBoundsFlash(') +
         locate(sources, 'app_frame/viewport_picking.cpp', 'gizmo_math::clipSegmentTo6Planes(') +
         locate(sources, 'native/wasm/wasm_gizmo_gesture_api.cpp', 'frame_wasm_marquee_clip_6p_v1(',
-               'frame_wasm_bounds_flash_clip_v1(', 'frame_wasm_native_helper_v1(',
+               'frame_wasm_bounds_flash_batch_v1(', 'frame_wasm_native_helper_v1(',
                'frame_wasm_gizmo_math_v1(', 'frame_wasm_gesture_policy_v1(') +
-        locate(sources, WEB, 'ex.frame_wasm_marquee_clip_6p_v1(', 'ex.frame_wasm_bounds_flash_clip_v1(',
+        locate(sources, WEB, 'ex.frame_wasm_marquee_clip_6p_v1(', 'ex.frame_wasm_bounds_flash_batch_v1(',
                'ex.frame_wasm_native_helper_v1(', 'ex.frame_wasm_gizmo_math_v1(', 'ex.frame_wasm_gesture_policy_v1(',
                'FrameWasmCore.gizmoPress(', 'FrameWasmCore.gizmoCanonicalTables('),
         'Share canonical 3D/flat-ortho gizmo geometry, reflection signs, quant/snap steps, Skew/Scale/Rotate/Arrow deltas, 6-plane bounds flash/marquee clipping, helper wireframes and P/L/threshold/Alt-Skew gesture policy across Desktop and PWA.',

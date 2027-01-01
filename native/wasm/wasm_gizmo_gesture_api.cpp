@@ -91,42 +91,33 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_marquee_clip_6p_v1(uint32_t ioPtr) {
     return clipSegmentTo6Planes(a, b, planes) ? 1u : 0u;
 }
 
-// Zero-alloc in-place 8-corner homogeneous bounds flash clipper + surrounding-box fallback.
-// Input  [ioPtr + 0..319]   : 32 f64 corners[8][4] + 8 f64 [near, far, x0, y0, w, h, inset, allowSurrounding]
-// Output [ioPtr + 320..711] : u32 segCount (0..12) + u32 pad + segCount * 4 f64 [p0.x, p0.y, p1.x, p1.y]
-FRAME_WASM_EXPORT uint32_t frame_wasm_bounds_flash_clip_v1(uint32_t ioPtr) {
-    auto* base = reinterpret_cast<u8*>(static_cast<uintptr_t>(ioPtr));
-    if (!readableRange(base, 712u, 1u)) return 0u;
-    const auto* in = reinterpret_cast<const f64*>(base);
-    std::array<BoundsClipCorner, 8> corners{};
-    for (size_t i = 0; i < 8u; ++i) {
-        corners[i] = {in[i * 4u + 0u], in[i * 4u + 1u], in[i * 4u + 2u], in[i * 4u + 3u]};
+// One camera record, an optional local frame, and a contiguous array of
+// six-double boxes. Visible segments follow the input in authored order.
+FRAME_WASM_EXPORT uint32_t frame_wasm_bounds_flash_batch_v1(uint32_t ptr, uint32_t count, uint32_t framed) {
+    auto* in = reinterpret_cast<f64*>(static_cast<uintptr_t>(ptr));
+    const u32 head = framed ? 34u : 18u;
+    if (framed > 1 || !readableRange(in, head + 54ull * count, sizeof(f64), alignof(f64))) return UINT32_MAX;
+    if (!(in[0] >= 0 && in[0] <= 3 && in[0] == std::trunc(in[0])) ||
+        !(in[9] > 0 && in[13] > 0 && in[14] > 0 && in[15] > 0 && in[16] < in[17])) return UINT32_MAX;
+    const auto kind = static_cast<u8>(in[0]);
+    const BoundsFlashView camera{
+        {view::computeViewBasis(kind, in[1], in[2], in[3]), {in[6], in[7], in[8]}, in[4], in[5],
+         1.0 / in[9], in[14], in[15], kind != 0, {in[10], in[11], in[12]}, in[13]},
+        in[16], in[17]};
+    Mat4d frame{};
+    if (framed) std::memcpy(frame.m, in + 18, 16 * sizeof(f64));
+    const auto* box = in + head;
+    f64* output = in + head + 6u * count;
+    static_assert(sizeof(BoundsFlashSegment) == 4u * sizeof(f64));
+    BoundsFlashEdges edges;
+    u32 written = 0;
+    for (u32 i = 0; i < count; ++i, box += 6) {
+        const auto n = clipProjectedBoundsFlash(camera, {box[0], box[1], box[2]},
+            {box[3], box[4], box[5]}, edges, framed ? &frame : nullptr);
+        std::memcpy(output + 4u * written, edges.data(), n * sizeof(BoundsFlashSegment));
+        written += n;
     }
-    const f64 nearP  = in[32];
-    const f64 farP   = in[33];
-    const f64 rectX0 = in[34];
-    const f64 rectY0 = in[35];
-    const f64 rectW  = in[36];
-    const f64 rectH  = in[37];
-    const f32 inset  = static_cast<f32>(in[38]);
-    const bool allowSurr = (in[39] != 0.0);
-
-    std::vector<BoundsFlashSegment> segs;
-    segs.reserve(12u);
-    clipProjectedBoundsFlash(corners, nearP, farP, rectX0, rectY0, rectW, rectH, inset, allowSurr, segs);
-
-    const u32 count = static_cast<u32>(std::min<size_t>(segs.size(), 12u));
-    std::memcpy(base + 320u, &count, 4u);
-    const u32 pad = 0u;
-    std::memcpy(base + 324u, &pad, 4u);
-    auto* outD = reinterpret_cast<f64*>(base + 328u);
-    for (u32 i = 0; i < count; ++i) {
-        outD[i * 4u + 0u] = segs[i].p0.x;
-        outD[i * 4u + 1u] = segs[i].p0.y;
-        outD[i * 4u + 2u] = segs[i].p1.x;
-        outD[i * 4u + 3u] = segs[i].p1.y;
-    }
-    return count;
+    return written;
 }
 
 // Zero-alloc in-place native helper wireframe builder (Camera 44px / Target 7px / Light 62px).

@@ -2292,6 +2292,7 @@ struct SweepFrame {
     Vec3d b{};
     f64 station = 0.0;
     bool hasBend = false;
+    bool sharedTurn = false;
     Vec3d bend{};
     f64 stretch = 1.0;
     Mat3Cols columns{};
@@ -2299,6 +2300,7 @@ struct SweepFrame {
 
 struct SweepSpanInfo {
     bool line = false;
+    bool transported = false;
     std::array<Mat3Cols, 2> handles{};
 };
 
@@ -2332,6 +2334,7 @@ struct SweepAxis {
     SplineCageData data;
     std::vector<OrderedChain> chains;
     std::vector<Vec3d> controls;
+    f64 extent = 0.0;
     std::vector<u32> vertexOrder;
     std::unordered_map<u32, Vec3d> vertices;
     std::unordered_set<u32> ends;
@@ -2342,6 +2345,15 @@ struct SweepAxis {
     std::unordered_map<u32, Mat3Cols> frames;
     std::unordered_map<u32, SweepSpanInfo> spans;
     std::unordered_map<u32, std::unordered_map<u32, SplineCellEdgeRef>> copies;
+
+    // Once the geometric joint is known the field and the RMF residual
+    // check share these same relative control points.
+    void centerControls(Vec3d joint) {
+        for (auto& p : controls) {
+            p = p - joint;
+            extent = std::max(extent, len3(p));
+        }
+    }
 };
 
 bool initSweepAxis(SplineCageData src, SweepAxis& out, std::string* outError) {
@@ -2393,14 +2405,14 @@ bool initSweepAxis(SplineCageData src, SweepAxis& out, std::string* outError) {
     return true;
 }
 
-Vec3d sweepJoint(const SweepAxis& left, const SweepAxis& right) {
+std::pair<Vec3d, bool> sweepJoint(const SweepAxis& left, const SweepAxis& right) {
     std::vector<Vec3d> L, R;
     for (u32 id : left.vertexOrder) L.push_back(left.vertices.at(id));
     L.push_back(left.center);
     for (u32 id : right.vertexOrder) R.push_back(right.vertices.at(id));
     R.push_back(right.center);
     f64 distance = std::numeric_limits<f64>::infinity();
-    bool hasJoint = false;
+    bool hasJoint = false, centered = false;
     Vec3d joint{};
     for (const auto& p : L) {
         for (const auto& q : R) {
@@ -2411,11 +2423,12 @@ Vec3d sweepJoint(const SweepAxis& left, const SweepAxis& right) {
             if (order < 0.0 || comparePoint(mid, joint) < 0.0) {
                 joint = mid;
                 distance = d;
+                centered = comparePoint(p, left.center) == 0;
                 hasJoint = true;
             }
         }
     }
-    return joint;
+    return {joint, centered};
 }
 
 OrderedChain reverseChain(const OrderedChain& ch, bool keepFirst) {
@@ -2434,7 +2447,91 @@ OrderedChain reverseChain(const OrderedChain& ch, bool keepFirst) {
     return out;
 }
 
-SweepStrip buildSweepChain(const SweepAxis& axis, const OrderedChain& chain, Vec3d joint) {
+void distributeSweepTurns(std::vector<SweepFrame>& frames, f64 radius) {
+    const size_t n = frames.size();
+    bool crowded = false;
+    for (size_t i = 1; i < n; ++i) {
+        const auto& a = frames[i - 1];
+        const auto& b = frames[i];
+        const f64 stretch = std::max(a.stretch, b.stretch);
+        // A miter needs r*tan(angle/2) on either side. A rotation can
+        // move any profile control by at most r*|a.t-b.t| between rings.
+        const f64 travel2 = radius * radius * std::max(lenSq3(a.t - b.t), stretch * stretch - 1.0);
+        if (travel2 >= lenSq3(b.p - a.p)) {
+            crowded = true;
+            break;
+        }
+    }
+    if (!crowded) return;
+
+    struct Chord { Vec3d dir; f64 length; };
+    std::vector<Chord> chords;
+    chords.reserve(n - 1);
+    for (size_t i = 1; i < n; ++i) {
+        const Vec3d p = frames[i].p - frames[i - 1].p;
+        const f64 length = len3(p);
+        chords.push_back({length > 0 ? p * (1.0 / length) : Vec3d{}, length});
+    }
+    std::vector<std::pair<f64, size_t>> order;
+    order.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        auto& f = frames[i];
+        const auto& a = chords[i ? i - 1 : i];
+        const auto& b = chords[i + 1 < n ? i : i - 1];
+        const Vec3d sum = a.dir + b.dir;
+        const f64 width = lenSq3(sum);
+        order.emplace_back(width, i);
+        // Use the geometric bisector if a handle turns back or the
+        // miter would extend beyond its neighbouring station.
+        const f64 run = std::min(a.length, b.length);
+        if (width > 0 && (dot(a.dir, f.t) <= 0 || dot(b.dir, f.t) <= 0 ||
+            radius * radius * lenSq3(a.dir - b.dir) > run * run * width)) {
+            f.t = unit3(sum);
+            f.sharedTurn = true;
+            f.hasBend = false;
+        }
+    }
+    // Carry the tightest corner outwards. A rotation through x reaches
+    // r*sin(x) along the section normal. The span projected on the new
+    // normal is start*cos(x) + lateral*sin(x).
+    std::sort(order.begin(), order.end());
+    std::vector<bool> fixed(n);
+    auto carry = [&](size_t i, size_t k) {
+        if (fixed[k]) return false;
+        const auto& span = chords[std::min(i, k)];
+        const Vec3d a = frames[i].t, b = frames[k].t;
+        const Vec3d axis = cross(a, b);
+        const f64 sine = len3(axis);
+        const f64 start = dot(a, span.dir) * span.length;
+        const f64 end = dot(b, span.dir) * span.length;
+        if (start <= 0 || sine == 0) return false;
+        if (std::atan2(sine, dot(a, b)) * radius <= start && sine * radius <= end) return false;
+        const Vec3d pole = axis * (1.0 / sine);
+        const f64 lateral = dot(cross(pole, a), span.dir) * span.length;
+        const f64 turn = std::min(start / radius, std::atan2(start, radius - lateral));
+        Vec3d target = unit3(applyAxisAngle(a, pole, turn));
+        if (k > 0 && k + 1 < n) {
+            // Keep the section facing into the following span too.
+            const auto& next = chords[k < i ? k - 1 : k];
+            const f64 side = dot(next.dir, target);
+            if (side < 0) target = target - next.dir * (2.0 * side);
+        }
+        frames[k].t = target;
+        frames[i].hasBend = frames[k].hasBend = false;
+        frames[i].sharedTurn = frames[k].sharedTurn = true;
+        fixed[k] = true;
+        return true;
+    };
+    for (const auto& corner : order) {
+        const auto i = corner.second;
+        if (fixed[i]) continue;
+        fixed[i] = true;
+        for (size_t j = i; j > 0 && carry(j, j - 1); --j) {}
+        for (size_t j = i; j + 1 < n && carry(j, j + 1); ++j) {}
+    }
+}
+
+SweepStrip buildSweepChain(const SweepAxis& axis, const OrderedChain& chain, Vec3d joint, f64 radius) {
     auto cmpVert = [&](u32 s, u32 t) -> f64 {
         const Vec3d ps = axis.vertices.at(s);
         const Vec3d pt = axis.vertices.at(t);
@@ -2479,21 +2576,23 @@ SweepStrip buildSweepChain(const SweepAxis& axis, const OrderedChain& chain, Vec
         const Vec3d in = hasIn ? dirs[j ? (j - 1u) : (dirs.size() - 1u)][1] : Vec3d{};
         const Vec3d out = hasOut ? dirs[j < dirs.size() ? j : 0u][0] : Vec3d{};
         Vec3d t = (hasIn ? in : out) + (hasOut ? out : in);
-        if (lenSq3(t) < 1e-18) t = hasOut ? out : in;
-        t = unit3(t);
+        const f64 bisectorLength = len3(t);
+        t = bisectorLength > 0.0 ? t * (1.0 / bisectorLength) : (hasOut ? out : in);
         SweepFrame f;
         f.p = axis.vertices.at(order.vertices[j]);
         f.t = t;
         f.station = dist / total;
-        if (hasIn && hasOut && dot(in, out) < 1.0 - 1e-10) {
+        if (hasIn && hasOut && bisectorLength > 0.0 && dot(in, out) < 1.0 - 1e-10) {
             f.hasBend = true;
             f.bend = unit3(out - in);
-            f.stretch = std::min(4.0, 1.0 / std::max(1e-8, dot(t, in)));
+            // |in + out| = 2*cos(angle/2), stable even near a reversal.
+            f.stretch = 2.0 / bisectorLength;
         }
         if (j < strip.curves.size()) dist += controlPolyLen(strip.curves[j]);
         strip.frames.push_back(f);
     }
 
+    if (radius > 0.0 && !chain.closed) distributeSweepTurns(strip.frames, radius);
     Vec3d normal = axis.hasNormal ? axis.normal : Vec3d{0.0, 0.0, 1.0};
     if (std::abs(dot(normal, strip.frames[0].t)) > 0.9999) normal = {1.0, 0.0, 0.0};
     normal = unit3(normal - strip.frames[0].t * dot(normal, strip.frames[0].t));
@@ -2522,16 +2621,15 @@ SweepStrip buildSweepChain(const SweepAxis& axis, const OrderedChain& chain, Vec
     return strip;
 }
 
-SweepField buildSweepFields(const SweepAxis& axis, const SweepAxis& other, Vec3d joint, bool tangent) {
+SweepField buildSweepFields(const SweepAxis& axis, const SweepAxis& other, Vec3d joint,
+                            bool tangent, bool carrySection = false) {
     SweepField field;
-    std::vector<Vec3d> displaced;
-    displaced.reserve(other.controls.size());
-    for (const auto& p : other.controls) displaced.push_back(p - joint);
+    const f64 radius = carrySection ? other.extent : 0.0;
     f64 reach = 0.0;
     for (const auto& chain : axis.chains) {
-        SweepStrip strip = buildSweepChain(axis, chain, joint);
+        SweepStrip strip = buildSweepChain(axis, chain, joint, radius);
         for (auto& f : strip.frames) f.columns = strip.makeColumns(&f, {f.n, f.b, f.t});
-        if (tangent) {
+        if (tangent && !carrySection) {
             for (size_t j = 0; j < strip.edges.size(); ++j) {
                 const auto& f = strip.frames[j];
                 const auto& h = strip.frames[(j + 1u) % strip.frames.size()];
@@ -2541,11 +2639,11 @@ SweepField buildSweepFields(const SweepAxis& axis, const SweepAxis& other, Vec3d
                 const Vec3d d0 = h.columns[0] - f.columns[0];
                 const Vec3d d1 = h.columns[1] - f.columns[1];
                 const Vec3d d2 = h.columns[2] - f.columns[2];
-                const f64 turnRate = chain.closed ? (len3(h.t - f.t) / len) : 0.0;
-                for (const auto& p : displaced) {
+                if (chain.closed) reach = std::max(reach, len3(h.t - f.t) / len * other.extent);
+                for (const auto& p : other.controls) {
                     const Vec3d deltaRot = d0 * p.x + d1 * p.y + d2 * p.z;
                     if (chain.closed) {
-                        reach = std::max(reach, std::max(len3(deltaRot) / len, turnRate * len3(p)));
+                        reach = std::max(reach, len3(deltaRot) / len);
                     } else {
                         const f64 along = dot(deltaRot, dir) / (len * len);
                         const f64 perp = len3(deltaRot - dir * along) / len;
@@ -2556,7 +2654,8 @@ SweepField buildSweepFields(const SweepAxis& axis, const SweepAxis& other, Vec3d
         }
         field.strips.push_back(std::move(strip));
     }
-    field.strength = tangent ? std::max(0.0, std::min({1.0, 0.75 / std::max(0.75, reach), 2.0 - reach})) : 0.0;
+    field.strength = !tangent ? 0.0 : carrySection ? 1.0 :
+        std::max(0.0, std::min({1.0, 0.75 / std::max(0.75, reach), 2.0 - reach}));
     return field;
 }
 
@@ -2651,17 +2750,9 @@ RmfFit fitSweepRmf(const std::array<Vec3d, 4>& cp, const SweepFrame& start, cons
     return fit;
 }
 
-std::vector<u32> computeSweepOffsets(SweepAxis& axis, const SweepAxis& other, Vec3d joint) {
+std::vector<u32> computeSweepOffsets(SweepAxis& axis, const SweepAxis& other) {
     const f64 strength = axis.field.strength;
     std::vector<u32> split;
-    std::vector<Vec3d> offsets;
-    offsets.reserve(other.controls.size());
-    f64 extent = 0.0;
-    for (const auto& p : other.controls) {
-        const Vec3d d = p - joint;
-        offsets.push_back(d);
-        extent = std::max(extent, len3(d));
-    }
     const Vec3d basis[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
     for (const auto& strip : axis.field.strips) {
         const auto& first = strip.frames[strip.firstIndex];
@@ -2693,7 +2784,19 @@ std::vector<u32> computeSweepOffsets(SweepAxis& axis, const SweepAxis& other, Ve
             const bool isLine = len3(cross(cp[1] - cp[0], chord)) <= 1e-11 * chordL2 &&
                                 len3(cross(cp[2] - cp[0], chord)) <= 1e-11 * chordL2;
             std::array<Mat3Cols, 2> handles{};
-            if (strength == 0.0 || isLine) {
+            const bool transported = start.sharedTurn || finish.sharedTurn;
+            if (transported) {
+                // A rigid section rotates even on a straight span. Use
+                // the cubic circular arc controls for each frame column.
+                const Vec3d pole = cross(start.t, finish.t);
+                const f64 angle = std::atan2(len3(pole), dot(start.t, finish.t));
+                const Vec3d h = unit3(pole) * (4.0 / 3.0 * std::tan(angle / 4.0));
+                const auto control = [&](const SweepFrame& f, Vec3d k) {
+                    return makeField(strip.makeColumns(nullptr, {
+                        f.n + cross(k, f.n), f.b + cross(k, f.b), f.t + cross(k, f.t)}));
+                };
+                handles = {control(start, h), control(finish, -h)};
+            } else if (strength == 0.0 || isLine) {
                 handles[0] = axis.frames.at(e.from);
                 handles[1] = axis.frames.at(e.to);
             } else {
@@ -2709,13 +2812,13 @@ std::vector<u32> computeSweepOffsets(SweepAxis& axis, const SweepAxis& other, Ve
                 const RmfFit fit = fitSweepRmf(cp, start, finish, refine);
                 if (refine) {
                     std::vector<Vec3d> samples;
-                    samples.reserve(offsets.size());
-                    for (const auto& p : offsets) {
+                    samples.reserve(other.controls.size());
+                    for (const auto& p : other.controls) {
                         const Vec3d q = align.apply(p);
                         samples.push_back({dot(q, first.n), dot(q, first.b), dot(q, first.t)});
                     }
                     bool needsSplit = false;
-                    const f64 lim = 0.005 * extent + 1e-12;
+                    const f64 lim = 0.005 * other.extent + 1e-12;
                     for (const auto& m : fit.residuals) {
                         for (const auto& s : samples) {
                             const f64 err = hypot3(m[0] * s.x + m[3] * s.y + m[6] * s.z,
@@ -2732,7 +2835,7 @@ std::vector<u32> computeSweepOffsets(SweepAxis& axis, const SweepAxis& other, Ve
                 }
             }
             if (e.reversed) std::swap(handles[0], handles[1]);
-            axis.spans[e.id] = {isLine, handles};
+            axis.spans[e.id] = {isLine, transported, handles};
         }
     }
     return split;
@@ -2747,7 +2850,13 @@ bool buildSweepCage(const SplineCageData& left,
     outPlan = {};
     SweepAxis U, V;
     if (!initSweepAxis(left, U, outError) || !initSweepAxis(right, V, outError)) return false;
-    const Vec3d joint = sweepJoint(U, V);
+    // Resolve any closed field before deciding how its open partner moves.
+    const bool swap = V.ends.empty() && !U.ends.empty();
+    auto& first = swap ? V : U;
+    auto& second = swap ? U : V;
+    const auto [joint, centered] = sweepJoint(first, second);
+    U.centerControls(joint);
+    V.centerControls(joint);
     const bool tangent = !opts.parallelMovement;
     auto refine = [&](SweepAxis& axis, const std::vector<u32>& spans) {
         if (spans.empty()) return true;
@@ -2767,15 +2876,21 @@ bool buildSweepCage(const SplineCageData& left,
                 return false;
             }
         }
-        return initSweepAxis(std::move(next), axis, outError);
+        if (!initSweepAxis(std::move(next), axis, outError)) return false;
+        axis.centerControls(joint);
+        return true;
     };
     for (;;) {
-        U.field = buildSweepFields(U, V, joint, tangent);
-        V.field = buildSweepFields(V, U, joint, tangent);
+        first.field = buildSweepFields(first, second, joint, tangent);
+        // A rail through a planar section's center carries a rigid section.
+        // A joint on its rim instead anchors two offset fields at that point.
+        const bool carrier = centered && tangent && first.chains.size() == 1 && first.chains[0].closed &&
+            first.hasNormal && first.field.strength == 0.0 && second.chains.size() == 1 && !second.chains[0].closed;
+        second.field = buildSweepFields(second, first, joint, tangent, carrier);
         U.frames.clear(); U.spans.clear();
         V.frames.clear(); V.spans.clear();
-        const auto su = computeSweepOffsets(U, V, joint);
-        const auto sv = computeSweepOffsets(V, U, joint);
+        const auto su = computeSweepOffsets(U, V);
+        const auto sv = computeSweepOffsets(V, U);
         if (su.empty() && sv.empty()) break;
         if (!refine(U, su) || !refine(V, sv)) return false;
     }
@@ -2815,6 +2930,9 @@ bool buildSweepCage(const SplineCageData& left,
                 std::array<f64, 2> factors{1.0, 1.0};
                 std::array<f64, 2> scale{1.0, 1.0};
                 std::array<bool, 2> fallback{false, false};
+                const bool straight = info.line && !info.transported;
+                const bool fitHandles = !info.line && axis.field.strength != 0.0;
+                const Vec3d run = (axis.data.vertices[e.b].pos - axis.data.vertices[e.a].pos) * (1.0 / 3.0);
                 for (size_t ri = 0; ri < other.vertexOrder.size(); ++ri) {
                     const u32 id = other.vertexOrder[ri];
                     const Vec3d p = other.vertices.at(id);
@@ -2826,9 +2944,10 @@ bool buildSweepCage(const SplineCageData& left,
                     const f64 l2 = lenSq3(ab);
                     const Mat3Cols& otherF = other.frames.at(id);
                     std::array<Vec3d, 2> refs{e.ha + sweepApply(otherF, e.ha), e.hb + sweepApply(otherF, e.hb)};
+                    if (info.line && info.transported) refs = {run, -run};
                     std::array<Vec3d, 2> h{};
                     for (int k = 0; k < 2; ++k) {
-                        if (info.line) { h[k] = {}; continue; }
+                        if (straight) { h[k] = {}; continue; }
                         const Mat3Cols& base = axis.frames.at(k ? e.b : e.a);
                         const Mat3Cols delta{
                             info.handles[k][0] - base[0],
@@ -2837,7 +2956,7 @@ bool buildSweepCage(const SplineCageData& left,
                         };
                         const Vec3d fitted = refs[k] + sweepApply(delta, p - joint);
                         const f64 sign = k ? -1.0 : 1.0;
-                        if (l2 > 1e-18) {
+                        if (fitHandles && l2 > 1e-18) {
                             if (sign * dot(refs[k], ab) <= 0.0 && sign * dot(fitted, ab) < 0.0) fallback[k] = true;
                             scale[k] = std::min(scale[k], 0.45 * std::sqrt(l2 / std::max(1e-30, lenSq3(refs[k]))));
                         }
@@ -2847,7 +2966,7 @@ bool buildSweepCage(const SplineCageData& left,
                 }
                 for (auto& sm : samples) {
                     const f64 l2 = lenSq3(sm.ab);
-                    if (info.line || axis.field.strength == 0.0 || l2 < 1e-18) continue;
+                    if (!fitHandles || l2 < 1e-18) continue;
                     for (int k = 0; k < 2; ++k) {
                         const f64 sign = k ? -1.0 : 1.0;
                         const Vec3d ref = fallback[k] ? (sm.ab * (sign / 3.0)) : (sm.refs[k] * scale[k]);

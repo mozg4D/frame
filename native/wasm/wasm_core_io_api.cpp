@@ -222,11 +222,10 @@ constexpr auto kHashLayout = [] {
 } // namespace
 
 // Ten (16-byte wire key, type) descriptors followed by four possible
-// document headers, the 64 owner sequences and two Target records.
-// The browser binds a 32-byte object ID in the second one.
+// document headers and the 64 owner sequences.
 FRAME_WASM_EXPORT uint32_t frame_wasm_hash_layout_v1(uint8_t* out, uint32_t bytes) {
     constexpr auto& table = kHashLayout;
-    constexpr size_t size = table.keys.size() * 17 + table.rows.size() + 8 + 51;
+    constexpr size_t size = table.keys.size() * 17 + table.rows.size();
     if (!out || bytes != size || !readableRange(out, bytes)) return 0;
     for (size_t i = 0; i < table.keys.size(); ++i) {
         table.keys[i].toWireBytes(out);
@@ -234,14 +233,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_layout_v1(uint8_t* out, uint32_t byte
         out += 17;
     }
     std::memcpy(out, table.rows.data(), table.rows.size());
-    out += table.rows.size();
-    std::vector<u8> record;
-    record.reserve(51);
-    if (!encodeTargetBlob({}, record) || record.size() != 8) return 0;
-    std::memcpy(out, record.data(), record.size());
-    out += record.size();
-    if (!encodeTargetBlob({1, 0}, record) || record.size() != 51) return 0;
-    std::memcpy(out, record.data(), record.size());
     return bytes;
 }
 
@@ -1011,6 +1002,53 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_transform_v1(uint32_t mode, const u
         return okObj(hasOut, std::move(out));
     }
     return failObj("Unsupported author transform mode");
+}
+
+// A common translation cannot change an extent. Subtract the anchor before
+// multiplying to retain the relative displacement at a large world origin.
+FRAME_WASM_EXPORT u32 frame_wasm_measure_relative_v1(void* data, u32 count, u32 previous) {
+    using Packed = std::array<f64,12>;
+    const u64 bytes = sizeof(Mat4d) + u64(count) * (sizeof(Mat4d) + (previous ? sizeof(Packed) : 0));
+    if (!data || !count || previous > 1 || bytes > UINT32_MAX ||
+        !readableRange(data, size_t(bytes), 1, alignof(Mat4d))) return 0;
+    Mat4d basis = *static_cast<const Mat4d*>(data);
+    basis.m[12] = basis.m[13] = basis.m[14] = 0.;
+    auto* rows = static_cast<Mat4d*>(data)+1;
+    const Vec3d origin = rows[0].translationVec();
+    const auto* old = reinterpret_cast<const Packed*>(rows+count);
+    auto* out = reinterpret_cast<std::byte*>(rows);
+    bool same = previous;
+    for (u32 i = 0; i < count; ++i) {
+        auto m = rows[i];
+        m.m[12] -= origin.x;
+        m.m[13] -= origin.y;
+        m.m[14] -= origin.z;
+        const auto v = Mat4d::mulAffine(basis,m).packedAffine();
+        same = same && old[i] == v;
+        std::memcpy(out + i*sizeof(Packed), &v, sizeof(v));
+    }
+    return same ? 2 : 1;
+}
+
+// The first matrix is replaced by the exact and provisional bounds and
+// a count of compact 80-byte dispatch records. Vertex data stays on the GPU.
+FRAME_WASM_EXPORT u32 frame_wasm_measure_geometry_v1(void* data, u32 count, u32 scope) {
+    using namespace editor;
+    using Copy = clearance::ProjectionCopy;
+    static_assert(sizeof(GeometryExtent) == 184 && sizeof(Copy) == 40 && sizeof(ExtentDispatch) == 80 &&
+                  sizeof(ExtentPlan) <= sizeof(Mat4d) && offsetof(ExtentPlan, count) == 96);
+    if (!count || !data || scope > u32(ExtentMode::Direction)) return 0;
+    const auto mode = ExtentMode(scope);
+    const u32 projected = mode == ExtentMode::Direction ? count : 0;
+    const u64 bytes = sizeof(Mat4d) + u64(count) * sizeof(GeometryExtent) + u64(projected) * sizeof(Copy);
+    if (bytes > UINT32_MAX || !readableRange(data, size_t(bytes), 1, alignof(GeometryExtent))) return 0;
+    const auto* basis = static_cast<const Mat4d*>(data);
+    auto* rows = reinterpret_cast<GeometryExtent*>(static_cast<Mat4d*>(data) + 1);
+    auto* copies = reinterpret_cast<Copy*>(rows + count);
+    ExtentPlan plan;
+    if (!planExtents(*basis, {rows,count}, mode, {copies,projected}, plan)) return 0;
+    std::memcpy(data, &plan, sizeof(plan));
+    return 1;
 }
 
 // One span per occurrence, with offsets into a shared Float32 point table.

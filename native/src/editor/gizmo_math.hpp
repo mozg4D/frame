@@ -2,6 +2,7 @@
 
 #include "core/math.hpp"
 #include "core/types.hpp"
+#include "editor/view_state.hpp"
 
 #include <array>
 #include <cstdint>
@@ -376,33 +377,21 @@ struct ArrowNudgeResult {
 
 ArrowNudgeResult computeArrowKeyDelta(const ArrowNudgeInput& in) noexcept;
 
-// 6-plane homogeneous frustum bounds flash clipper + surrounding-box fallback (unifies viewport_bounds.cpp & index.html).
-struct BoundsClipCorner {
-    f64 x = 0.0;
-    f64 y = 0.0;
-    f64 z = 0.0;
-    f64 w = 1.0;
+struct BoundsFlashView {
+    view::OrbitProjection projection;
+    f64 nearP, farP;
+    Vec2d origin{};
+    f32 insetPx = 1.0f;
 };
-
 struct BoundsFlashSegment {
-    Vec2d p0{};
-    Vec2d p1{};
+    Vec2d p0{}, p1{};
 };
 
-// Clips 8 homogeneous clip-space corners against [-w,+w] x [-w,+w] x [nearP,farP].
-// Emits 2D pane-local or screen-space segments into outSegments (offset by rectX0/rectY0).
-// If no edge intersects and allowSurroundingFallback is true, tests 6-face Sutherland-Hodgman + det3 containment
-// and emits the 4 inset viewport-border segments when the box surrounds the frustum.
-void clipProjectedBoundsFlash(const std::array<BoundsClipCorner, 8>& corners,
-                              f64 nearP,
-                              f64 farP,
-                              f64 rectX0,
-                              f64 rectY0,
-                              f64 rectW,
-                              f64 rectH,
-                              f32 insetPx,
-                              bool allowSurroundingFallback,
-                              std::vector<BoundsFlashSegment>& outSegments);
+// A box has 12 edges. When it encloses the pane the four border
+// segments replace them. Local helper frames omit that border.
+using BoundsFlashEdges = std::array<BoundsFlashSegment, 12>;
+u32 clipProjectedBoundsFlash(const BoundsFlashView& view, Vec3d lo, Vec3d hi,
+                             BoundsFlashEdges& edges, const Mat4d* frame = nullptr) noexcept;
 
 // 6-plane homogeneous marquee segment clipper (D19: matches index.html::marqueeSegmentHit).
 // Each plane is (a, b, c, d) testing dot(plane, pt) >= 0 with pt = (x, y, z, 1).

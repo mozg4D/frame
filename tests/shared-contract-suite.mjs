@@ -430,6 +430,23 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       closeVector(single.colors[0],linear.colors[1],0),single);
   });
 
+  add('creation/instance-file','primitives',async()=>{
+    const part=await create('cube','Original');
+    const {hash}=await create('instance','Placed',{params:{object:part.hash}});
+    const before=await object(hash);
+    for(const file of ['part.txt','bad.txt?name=part.hash','bad\0name.hash']){
+      const createError=await rejected('scene.create',{type:'instance',params:{file}});
+      const updateError=await rejected('scene.update',{id:hash,name:'Must not change',params:{file}});
+      check('Invalid Instance sources fail at admission',createError.code==='INVALID_ARGUMENT'&&
+        updateError.code==='INVALID_ARGUMENT',{file,create:createError.code,update:updateError.code});
+    }
+    const after=await object(hash);
+    check('A failed file preflight leaves names and source bindings untouched',after.name===before.name&&
+      after.params.object===part.hash&&!after.params.file&&(await inspect()).objects.length===2,after);
+    await history('undo');
+    check('The first Undo still removes the placed Instance',(await inspect()).objects.length===1);
+  });
+
   add('creation/hardware-warning','primitives',async()=>{
     const type='DIN 7985',params={type,size:'M3',length:20};
     await rejected('scene.create',{type:'bolt',params});
@@ -792,6 +809,7 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       paths.push(inputs[1]);
       sweeps.push((await create('sweep','Cable',{inputs})).hash);
     }
+    const door=(await create('cube','Door')).hash;
     function activate(ctx){
       let range,queued;
       ctx.control.register(({document,root})=>{
@@ -805,12 +823,18 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
           const fire=type=>range.dispatchEvent(new range.ownerDocument.defaultView.Event(type,{bubbles:true}));
           fire('pointerdown');
           const out=[];
-          for(const {value,commands} of steps){
+          for(const {value,commands,live} of steps){
             range.value=String(value);
-            range.oninput=()=>{queued=ctx.call('api.batch',{atomic:true,commands});};
+            range.oninput=()=>{
+              queued=(async()=>{
+                const reply=commands?await ctx.call('api.batch',{atomic:true,commands}):null;
+                if(live)await ctx.call('transform.setLiveBatch',live);
+                return reply;
+              })();
+            };
             fire('input');
             const reply=await queued;
-            out.push([reply.completed,reply.failedIndex??null]);
+            out.push([reply?.completed??0,reply?.failedIndex??null]);
           }
           fire('pointerup');fire('change');
           return out;
@@ -880,6 +904,58 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     check('A continuous drag retains only its two endpoints',short>0&&many===short,{short,many});
     await history('undo');await checkPose(13,0,1);
     await history('redo');await checkPose(25,1,0);
+
+    const live=value=>({coordinates:'local',items:[{id:door,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,value,0,0,1]}]});
+    const checkDoor=async(x,u,r)=>{
+      const h=await history('status'),m=(await object(door)).worldMatrix;
+      check('Live poses follow the range across Undo and Redo',h.undoDepth===u&&h.redoDepth===r&&
+        closeNumber(m[12],x,1e-9),[m,h]);
+    };
+    const slide=xs=>invoke('drag',xs.map(value=>({value,live:live(value)})));
+    await history('clear');
+    await call('transform.setLiveBatch',live(2));await checkDoor(2,0,0);
+    await slide([3,4,5,6]);await checkDoor(6,1,0);
+    await slide([8,10]);await checkDoor(10,2,0);
+    await history('undo');await checkDoor(6,1,1);
+    await slide([8,11,6]);await checkDoor(6,1,1);
+    await history('redo');await checkDoor(10,2,0);
+    await history('undo');await checkDoor(6,1,1);
+    await history('undo');await checkDoor(2,0,2);
+    await history('redo');await checkDoor(6,1,1);
+    await history('redo');await checkDoor(10,2,0);
+    await slide([9,8,10]);await checkDoor(10,2,0);
+    const slideTogether=rows=>invoke('drag',rows.map(([value,joint,reverse])=>{
+      const items=value===null?[]:live(value).items;
+      if(joint!==null)items.push({...live(joint).items[0],id:owner});
+      if(reverse)items.reverse();
+      return {value:value??joint,live:{coordinates:'local',items}};
+    }));
+    const checkPair=async(d,j,u,r)=>{
+      await checkDoor(d,u,r);
+      const pose=(await object(owner)).worldMatrix;
+      check('Each follower preserves its first and last local frame',closeNumber(pose[12],j,1e-9),pose);
+    };
+    await history('clear');
+    await slideTogether([[13,26],[23,31]]);
+    const pairBytes=(await history('status')).historyBytes;
+    await history('undo');await checkPair(10,25,0,1);
+    await history('clear');
+    await slideTogether([[11,null],[12,null],[13,26],[14,27,true],[10,28],[null,30],[20,null],[23,31,true]]);
+    await checkPair(23,31,1,0);
+    const varyingBytes=(await history('status')).historyBytes;
+    check('A changing set of followers retains one pair of poses per owner',pairBytes>0&&varyingBytes===pairBytes,{pairBytes,varyingBytes});
+    await history('undo');await checkPair(10,25,0,1);
+    await history('redo');await checkPair(23,31,1,0);
+    await history('undo');await checkPair(10,25,0,1);
+    await slideTogether([[12,null],[13,26,true],[10,null],[null,25]]);
+    await checkPair(10,25,0,1);
+    await history('redo');await checkPair(23,31,1,0);
+    await history('undo');await checkPair(10,25,0,1);
+    await history('clear');
+    await invoke('drag',[26,27,28].map(value=>({...step(value),live:live(value+1)})));
+    await checkDoor(29,1,0);await checkPose(28,1,0);
+    await history('undo');await checkDoor(10,0,1);await checkPose(25,0,1);
+    await history('redo');await checkDoor(29,1,0);await checkPose(28,1,0);
   });
 
   add('mesh/winding/batch','mesh',async()=>{

@@ -311,20 +311,9 @@ u64 computeComponentPivotSelectionSig(mesh_edit::EditMode editMode,
                                       const spline_edit::SplineSelection& splineSel,
                                       EntityId compOwner,
                                       const mesh_edit::ComponentSelection& compSel);
-bool computeEntityTightWorldAabb(const SceneStore& scene,
-                                 const SceneAssets& assets,
-                                 EntityId rootId,
-                                 const ViewportCamera& cam,
-                                 u32 paneH,
-                                 Vec3d& outLo,
-                                 Vec3d& outHi);
-void appendProjectedBoundsFlashBox(Vec3d lo,
-                                   Vec3d hi,
-                                   const ViewportCamera& cam,
-                                   Vec4f paneRectPx,
-                                   f32 uiScale,
-                                   u8 alphaByte,
-                                   editor::GizmoDrawList& out);
+editor::gizmo_math::BoundsFlashView boundsFlashPane(const ViewportCamera& cam, Vec4f rect, f32 uiScale);
+void appendProjectedBoundsFlashBox(Vec3d lo, Vec3d hi, const editor::gizmo_math::BoundsFlashView& view,
+                                   u8 alpha, editor::GizmoDrawList& out);
 void appendSelectionBoundsFlashForPane(const SceneStore& scene,
                                        const SceneAssets& assets,
                                        const ViewportCamera& cam,

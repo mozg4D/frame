@@ -72,13 +72,13 @@ public:
     void forgetRedo() { Stack{}.swap(redo_); }
 
     template<class Release>
-    uint64_t append(Entry&& entry, Release release) {
+    uint64_t append(Entry&& entry, Release release, bool keepRedo = false) {
         if (entry.ops.empty()) return 0;
         reserved_ = 0;
         auto& stack = writable();
         if (!entry.seq) entry.seq = next_++;
         stack.push_back(std::move(entry));
-        if (!recording_ && !redo_.empty()) {
+        if (!recording_ && !keepRedo && !redo_.empty()) {
             release(redo_);
             forgetRedo();
         }

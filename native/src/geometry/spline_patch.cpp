@@ -1,6 +1,8 @@
 #include "geometry/spline_patch.hpp"
+#include "core/text_encoding.hpp"
 #include "geometry/cage_resolver.hpp"
 #include "geometry/fast_patch_topology.hpp"
+#include "geometry/frame_parametric.hpp"
 #include "geometry/rmf_ribbon_plan.hpp"
 #include "geometry/spline_sampling.hpp"
 #include "geometry/surface_builder.hpp"
@@ -66,7 +68,9 @@ struct ByteReader {
     bool readString(std::string& s) {
         u16 len = 0;
         if (!readU16(len) || !need(len)) return false;
-        s.assign(reinterpret_cast<const char*>(data + at), len);
+        const std::string_view value(reinterpret_cast<const char*>(data + at), len);
+        if (unicode::validUtf8Prefix(value) != value.size()) return false;
+        s.assign(value);
         at += len;
         return true;
     }
@@ -77,6 +81,7 @@ struct ByteReader {
 
 struct ByteWriter {
     std::vector<u8>& out;
+    std::string* error;
 
     void writeU8(u8 v) { out.push_back(v); }
     void writeU16(u16 v) {
@@ -95,7 +100,10 @@ struct ByteWriter {
         std::memcpy(out.data() + pos, &v, 8);
     }
     bool writeString(std::string_view s) {
-        if (s.size() > 65535u) return false;
+        if (s.size() > UINT16_MAX) {
+            if (error) *error = "Spline string is too long";
+            return false;
+        }
         writeU16(static_cast<u16>(s.size()));
         out.insert(out.end(), reinterpret_cast<const u8*>(s.data()),
                    reinterpret_cast<const u8*>(s.data()) + s.size());
@@ -438,26 +446,16 @@ struct BoundaryPath {
     bool closed(size_t count) const { return count >= 2 && last == first; }
 };
 
-struct BoundaryEdges {
-    std::span<const SplineSegment> segments;
-    std::span<const u32> endpoints;
-    size_t size() const { return segments.empty() ? endpoints.size() / 2 : segments.size(); }
-    std::pair<u32,u32> operator[](size_t i) const {
-        if (segments.empty()) return {endpoints[2*i], endpoints[2*i+1]};
-        return {segments[i].a, segments[i].b};
-    }
-};
-
-// One reader for persisted SPL1 cells, live authoring packets and the browser
-// codec. Browser validation streams references without materializing a cage.
-bool readBoundaries(ByteReader& br, u16 version, size_t vertexCount, BoundaryEdges edges,
-                    std::vector<SplineCell>* cells, std::span<const u32> vertexCells = {},
-                    u8* output = nullptr) {
+// Both SLP1 records and live authoring packets resolve against the same cage.
+bool readBoundaries(ByteReader& br, u16 version, SplineCageData& cage,
+                    std::span<const u32> vertexCells = {}) {
+    const auto& edges = cage.segments;
+    const size_t vertexCount = cage.vertices.size();
     const bool v3 = version == 3;
     u32 cellCount = 0;
     if (!br.readCount(cellCount, v3 ? 16u : 4u)) return false;
-    if (!vertexCells.empty() && (!output || v3 || vertexCells.size() > cellCount)) return false;
-    if (cells) cells->resize(cellCount);
+    if (!vertexCells.empty() && (v3 || vertexCells.size() > cellCount)) return false;
+    cage.sourceCells.resize(cellCount);
     const auto key = [](u32 a, u32 b) {
         return (static_cast<u64>(std::min(a, b)) << 32) | std::max(a, b);
     };
@@ -465,8 +463,7 @@ bool readBoundaries(ByteReader& br, u16 version, size_t vertexCount, BoundaryEdg
     if ((v3 && cellCount) || !vertexCells.empty()) {
         pairs.reserve(edges.size());
         for (u32 i = 0; i < edges.size(); ++i) {
-            const auto [a,b] = edges[i];
-            pairs[key(a,b)] = i; // Preserve the last parallel edge for v3.
+            pairs[key(edges[i].a,edges[i].b)] = i; // Preserve the last parallel edge for v3.
         }
     }
     std::unordered_set<u32> seen;
@@ -476,22 +473,21 @@ bool readBoundaries(ByteReader& br, u16 version, size_t vertexCount, BoundaryEdg
         u32 loops = 1;
         if (!v3 && !br.readCount(loops, 4u)) return false;
         if (!loops || (project && loops != 1)) return false;
-        if (cells) (*cells)[i].loops.resize(loops);
+        cage.sourceCells[i].loops.resize(loops);
         for (u32 j = 0; j < loops; ++j) {
             u32 count = 0;
             if (!br.readCount(count, v3 ? 4u : 5u)) return false;
-            auto* loop = cells ? &(*cells)[i].loops[j] : nullptr;
-            if (loop) loop->resize(count);
+            auto& loop = cage.sourceCells[i].loops[j];
+            loop.resize(count);
             BoundaryPath path;
             const auto accept = [&](u32 k, SplineCellEdgeRef ref) {
                 if (ref.edge >= edges.size()) return false;
-                const auto [a,b] = edges[ref.edge];
-                if (!path.append(a,b,ref.reversed,vertexCount)) return false;
-                if (loop) (*loop)[k] = ref;
+                const auto& edge = edges[ref.edge];
+                if (!path.append(edge.a,edge.b,ref.reversed,vertexCount)) return false;
+                loop[k] = ref;
                 return true;
             };
             if (v3 || project) {
-                const size_t start = br.at;
                 const auto vertex = [&](u32& v) {
                     u8 pad = 0;
                     return br.readU32(v) && v < vertexCount && (!project || (br.readU8(pad) && !pad));
@@ -507,19 +503,8 @@ bool readBoundaries(ByteReader& br, u16 version, size_t vertexCount, BoundaryEdg
                     const auto pair = pairs.find(key(a,b));
                     if (pair == pairs.end()) return false;
                     const u32 edge = pair->second;
-                    const bool reversed = edges[edge].first != a;
+                    const bool reversed = edges[edge].a != a;
                     if (!accept(k, {edge, reversed})) return false;
-                    if (v3 && output) {
-                        // Legacy indices occupy four bytes each. A compact slot
-                        // carries the resolved segment and its orientation back
-                        // in the same scratch space, never in persisted SPL1.
-                        const u32 packed = (edge << 1u) | static_cast<u32>(reversed);
-                        std::memcpy(output + start + size_t(k) * 4, &packed, sizeof(packed));
-                    } else if (project) {
-                        u8* p = output + start + size_t(k) * 5;
-                        std::memcpy(p, &edge, sizeof(edge));
-                        p[4] = static_cast<u8>(reversed);
-                    }
                     a = b;
                 }
             } else {
@@ -535,21 +520,12 @@ bool readBoundaries(ByteReader& br, u16 version, size_t vertexCount, BoundaryEdg
 }
 } // namespace
 
-bool readSplineCells(std::span<const u8> bytes, SplineCageData& cage, size_t& used) {
+bool readSplineCells(std::span<const u8> bytes, SplineCageData& cage, size_t& used,
+                     std::span<const u32> vertexCells) {
     ByteReader br{bytes.data(),bytes.size()};
-    if (!readBoundaries(br, 4u, cage.vertices.size(), {cage.segments,{}}, &cage.sourceCells))
-        return false;
+    if (!readBoundaries(br, 4u, cage, vertexCells)) return false;
     used = br.at;
     return true;
-}
-
-bool resolveSplineCells(u32 vertexCount, std::span<const u32> endpoints, u16 version,
-                        std::span<u8> bytes, std::span<const u32> vertexCells) {
-    if ((endpoints.size() & 1u) || version < 3 ||
-        (version == 3 && (!vertexCells.empty() || endpoints.size() > kInvalidU32))) return false;
-    ByteReader br{bytes.data(),bytes.size()};
-    return readBoundaries(br, version, vertexCount, {{},endpoints}, nullptr, vertexCells, bytes.data()) &&
-           br.at == br.size;
 }
 
 bool validSplineBoundaries(const SplineCageData& cage) {
@@ -568,19 +544,44 @@ bool validSplineBoundaries(const SplineCageData& cage) {
     return true;
 }
 
-bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::string* outError) {
+// Check ownership once. Export can rebuild incomplete procedural chains.
+// Imported IDs and order must describe the stored chain exactly.
+static bool claimSequence(const SplineCageData& cage, const SplineSequence& q, std::span<u8> owned) {
+    if (q.first != kInvalidU32 && q.first >= cage.vertices.size()) return false;
+    u32 prev = q.first;
+    size_t matched = 0;
+    for (u32 si : q.segments) {
+        if (si >= cage.segments.size() || owned[si]) break;
+        const auto& s = cage.segments[si];
+        if (s.a != prev || s.a >= cage.vertices.size() || s.sequence != q.id) break;
+        prev = s.b;
+        owned[si] = 1;
+        ++matched;
+    }
+    if (matched == q.segments.size() && (!q.closed || prev == q.first)) return true;
+    for (size_t k = 0; k < matched; ++k) owned[q.segments[k]] = 0;
+    return false;
+}
+
+bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::string* outError,
+                      bool* unsupported) {
+    if (unsupported) *unsupported = false;
     out = SplineAuthoringBlob{};
     ByteReader br{bytes.data(), bytes.size(), 0};
 
     u32 magic = 0;
     u8 typeRaw = 0;
     u16 paramCount = 0;
-    if (!br.readU32(magic) || magic != kSplineBlobMagic) {
-        if (outError) *outError = "Unsupported spline blob magic (expected SPL1)";
+    if (!br.readU32(magic)) return false;
+    if (magic != kSplineBlobMagic) {
+        if (unsupported) *unsupported = true;
+        if (outError) *outError = "Unsupported spline property";
         return false;
     }
-    if (!br.readU8(typeRaw) || typeRaw >= static_cast<u8>(SplineShapeType::Count)) {
-        if (outError) *outError = "Unknown spline shape type";
+    if (!br.readU8(typeRaw)) return false;
+    if (typeRaw >= static_cast<u8>(SplineShapeType::Count)) {
+        if (unsupported) *unsupported = true;
+        if (outError) *outError = "Unknown spline type";
         return false;
     }
     out.type = static_cast<SplineShapeType>(typeRaw);
@@ -591,6 +592,7 @@ bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::
     }
     out.params.reserve(paramCount);
     std::unordered_set<std::string_view> keys;
+    keys.reserve(paramCount);
     for (u16 i = 0; i < paramCount; ++i) {
         std::string key;
         u8 kind = 0;
@@ -602,7 +604,7 @@ bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::
         entry.key = std::move(key);
         if (kind == 0) {
             f64 num = 0.0;
-            if (!br.readF64(num) || !std::isfinite(num)) return false;
+            if (!br.readF64(num)) return false;
             entry.value = num;
         } else if (kind == 1) {
             std::string str;
@@ -629,7 +631,9 @@ bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::
         return false;
     }
     if (!hasData) {
-        if (br.at != bytes.size()) {
+        // Future primitive fields can follow the no-cage flag. Cages still
+        // require an exact end after the final handle or cell reference.
+        if (br.at != bytes.size() && !parametric::isParamSolidType(out.type) && !parametric::isParamSplineType(out.type)) {
             if (outError) *outError = "Trailing bytes in spline blob";
             return false;
         }
@@ -641,7 +645,7 @@ bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::
         if (outError) *outError = "Truncated spline cage header";
         return false;
     }
-    if (!std::isfinite(cage.approxAngle) || cage.approxAngle <= 0.0) {
+    if (cage.approxAngle <= 0.0) {
         if (outError) *outError = "Invalid spline approxAngle";
         return false;
     }
@@ -649,16 +653,14 @@ bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::
     u32 vertCount = 0;
     if (!br.readCount(vertCount, 26u)) return false;
     cage.vertices.resize(vertCount);
-    std::unordered_set<std::string> seenVertIds;
+    std::unordered_set<std::string_view> seenVertIds;
     seenVertIds.reserve(vertCount);
     for (u32 i = 0; i < vertCount; ++i) {
         if (!br.readString(cage.vertices[i].id) || !br.readVec3d(cage.vertices[i].pos)) {
             if (outError) *outError = "Truncated spline vertex";
             return false;
         }
-        const auto& vp = cage.vertices[i].pos;
-        if (cage.vertices[i].id.empty() || !seenVertIds.insert(cage.vertices[i].id).second ||
-            !std::isfinite(vp.x) || !std::isfinite(vp.y) || !std::isfinite(vp.z)) {
+        if (cage.vertices[i].id.empty() || !seenVertIds.insert(cage.vertices[i].id).second) {
             if (outError) *outError = "Invalid spline vertex";
             return false;
         }
@@ -667,7 +669,7 @@ bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::
     u32 segCount = 0;
     if (!br.readCount(segCount, 61u)) return false;
     cage.segments.resize(segCount);
-    std::unordered_set<std::string> seenSegIds;
+    std::unordered_set<std::string_view> seenSegIds;
     seenSegIds.reserve(segCount);
     for (u32 i = 0; i < segCount; ++i) {
         auto& s = cage.segments[i];
@@ -678,9 +680,7 @@ bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::
             return false;
         }
         if (s.id.empty() || !seenSegIds.insert(s.id).second ||
-            s.a >= vertCount || s.b >= vertCount || s.a == s.b || flags > 31u ||
-            !std::isfinite(s.ha.x) || !std::isfinite(s.ha.y) || !std::isfinite(s.ha.z) ||
-            !std::isfinite(s.hb.x) || !std::isfinite(s.hb.y) || !std::isfinite(s.hb.z)) {
+            s.a >= vertCount || s.b >= vertCount || s.a == s.b || flags > 31u) {
             if (outError) *outError = "Invalid spline segment";
             return false;
         }
@@ -690,7 +690,7 @@ bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::
         s.boundary    = (flags & 8u) != 0;
         if (flags & 16u) {
             f64 ang = 0.0;
-            if (!br.readF64(ang) || !std::isfinite(ang) || ang <= 0.0) {
+            if (!br.readF64(ang) || ang <= 0.0) {
                 if (outError) *outError = "Invalid spline segment approxAngle";
                 return false;
             }
@@ -701,8 +701,9 @@ bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::
     u32 seqCount = 0;
     if (!br.readCount(seqCount, 11u)) return false;
     cage.sequences.resize(seqCount);
-    std::unordered_set<std::string> seenSeqIds;
+    std::unordered_set<std::string_view> seenSeqIds;
     seenSeqIds.reserve(seqCount);
+    std::vector<u8> owned(segCount);
     for (u32 i = 0; i < seqCount; ++i) {
         auto& q = cage.sequences[i];
         u32 refCount = 0;
@@ -710,19 +711,28 @@ bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::
             if (outError) *outError = "Truncated spline sequence";
             return false;
         }
-        if (!q.id.empty() && !seenSeqIds.insert(q.id).second) {
+        if (!seenSeqIds.insert(q.id).second) {
             if (outError) *outError = "Duplicate spline sequence ID";
             return false;
         }
-        if (q.first != kInvalidU32 && q.first >= vertCount) return false;
         q.segments.resize(refCount);
         for (u32 j = 0; j < refCount; ++j) {
-            if (!br.readU32(q.segments[j]) || q.segments[j] >= segCount) return false;
+            if (!br.readU32(q.segments[j])) return false;
         }
+        if (!claimSequence(cage, q, owned)) {
+            if (outError) *outError = "Invalid spline sequence";
+            return false;
+        }
+    }
+    if (std::ranges::find(owned, 0) != owned.end()) {
+        if (outError) *outError = "Unowned spline segment";
+        return false;
     }
 
     u32 fhCount = 0;
     if (!br.readCount(fhCount, 52u)) return false;
+    if (fhCount > vertCount) return false;
+    if (fhCount > 1) owned.assign(vertCount, 0);
     cage.freeHandles.resize(fhCount);
     for (u32 i = 0; i < fhCount; ++i) {
         auto& fh = cage.freeHandles[i];
@@ -730,14 +740,13 @@ bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::
             if (outError) *outError = "Truncated spline free handle";
             return false;
         }
-        if (!std::isfinite(fh.in.x) || !std::isfinite(fh.in.y) || !std::isfinite(fh.in.z) ||
-            !std::isfinite(fh.out.x) || !std::isfinite(fh.out.y) || !std::isfinite(fh.out.z)) {
-            if (outError) *outError = "Non-finite spline free handle";
+        if (fhCount > 1 && owned[fh.vertex]++) {
+            if (outError) *outError = "Duplicate free handle";
             return false;
         }
     }
 
-    if (cage.version >= 3 && !readBoundaries(br, cage.version, vertCount, {cage.segments,{}}, &cage.sourceCells)) {
+    if (cage.version >= 3 && !readBoundaries(br, cage.version, cage)) {
         if (outError) *outError = "Invalid authored surface boundary";
         return false;
     }
@@ -752,19 +761,16 @@ bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::
 }
 
 bool encodeTargetBlob(Guid128 object, std::vector<u8>& outBytes) {
-    outBytes.clear();
     outBytes.reserve(object.isValid() ? 51 : 8);
-    ByteWriter bw{outBytes};
-    bw.writeHeader(SplineShapeType::Target, object.isValid() ? 1 : 0);
-    if (object.isValid() && (!bw.writeString("object") || !bw.writeStringValue(object.toHex()))) return false;
-    bw.writeU8(0);
-    return true;
+    if (!object.isValid()) return encodeSplineBlob(SplineShapeType::Target, {}, nullptr, 1., outBytes);
+    const SplineParamEntry ref{"object", object.toHex()};
+    return encodeSplineBlob(SplineShapeType::Target, {&ref,1}, nullptr, 1., outBytes);
 }
 
 bool encodeSplineBlob(SplineShapeType type, std::span<const SplineParamEntry> params,
                       const SplineCageData* cage, f64 scale, std::vector<u8>& outBytes, std::string* outError) {
     outBytes.clear();
-    ByteWriter bw{outBytes};
+    ByteWriter bw{outBytes, outError};
     if (params.size() > UINT16_MAX) {
         if (outError) *outError = "Too many spline parameters";
         return false;
@@ -828,21 +834,7 @@ bool encodeSplineBlob(SplineShapeType type, std::span<const SplineParamEntry> pa
         for (size_t i = 0; i < d.sequences.size(); ++i) {
             const auto& q = d.sequences[i];
             if (q.id.empty() || ids.contains(q.id)) continue;
-            if (q.first != kInvalidU32 && q.first >= d.vertices.size()) continue;
-            u32 prev = q.first;
-            size_t matched = 0;
-            for (u32 si : q.segments) {
-                if (si >= d.segments.size() || owned[si]) break;
-                const auto& s = d.segments[si];
-                if (s.a != prev || s.a >= d.vertices.size() || s.sequence != q.id) break;
-                prev = s.b;
-                owned[si] = 1;
-                ++matched;
-            }
-            if (matched != q.segments.size() || (q.closed && prev != q.first)) {
-                for (size_t k = 0; k < matched; ++k) owned[q.segments[k]] = 0;
-                continue;
-            }
+            if (!claimSequence(d, q, owned)) continue;
             ids.insert(q.id);
             if (accepted != i) writable().sequences[accepted] = q;
             ++accepted;
@@ -886,7 +878,7 @@ bool encodeSplineBlob(SplineShapeType type, std::span<const SplineParamEntry> pa
     };
     const u16 ver = (!d.sourceCells.empty() || d.version >= 3) ? 4u : (d.version ? d.version : 2u);
     bw.writeU16(ver);
-    bw.writeU32(d.nextId ? d.nextId : static_cast<u32>(d.vertices.size() + d.segments.size() + d.sequences.size() + 1u));
+    bw.writeU32(d.nextId);
     bw.writeF64(d.approxAngle);
 
     bw.writeU32(static_cast<u32>(d.vertices.size()));

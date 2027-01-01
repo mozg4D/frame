@@ -5,6 +5,7 @@
 #include "geometry/procedural_plants.hpp"
 #include "geometry/unite_kernel.hpp"
 #include "scene/lighting.hpp"
+#include "io/file_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -498,8 +499,8 @@ ParamStatus validateAndNormalizeParams(ObjectType type,
                     return out.status;
                 }
                 if (type == ObjectType::Instance && key == "file") {
-                    if (val.strVal.find('\0') != std::string::npos) {
-                        failParam(out, ParamStatus::InvalidString, "Invalid parameter file");
+                    if (!val.strVal.empty() && !io::policy::isSupportedModelExtension(val.strVal)) {
+                        failParam(out, ParamStatus::InvalidArgument, "Unsupported instance file");
                         return out.status;
                     }
                     hasExplicitInstFile = true;

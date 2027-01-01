@@ -1849,11 +1849,6 @@ async function main() {
         globalThis.frameWasm = core;
         try {
             const K = Function('return (' + extractScript(HTML, 'frame-spline-kernel') + ')')()();
-            const splTypes = ['spline','square','circle','polyhedron','text','helix','gear','pulley','spline_patch'];
-            const codec = Function('globalThis', 'defaults', 'definitions',
-                extractBetween('function frameCellLoops(', '// The cubic kernel') +
-                `;return createFrameSplineCodec(${JSON.stringify(splTypes)});`
-            )({frameWasm: core}, () => ({}), Object.fromEntries(splTypes.map(t => [t, [t, '', {}]])));
 
             // Measure both endpoints independently of edge order or winding.
             function meanOuterDiagonal(data, fills) {
@@ -2129,6 +2124,34 @@ async function main() {
                             'A changed layout cannot reuse prior ' + field);
                     }
                 }
+                {
+                    // The first 8.8 nm turn of this 860 mm part vanishes on narrowing to Float32.
+                    const strip = K.createSplineData({angle:120}), sequence = K.addSplineSequence(strip,true);
+                    const ids = [[860,400,0],[860,400.12,0],[0,400.12,0],[0,400,0]].map(p=>K.addSplineVertex(strip,p));
+                    const curve = K.addSplineSegment(strip,sequence,ids[0],ids[1],[.002,0,0],[0,-.04,0]);
+                    strip.segments[curve].approximation={angle:8};
+                    for(let i=1;i<ids.length;i++) K.addSplineSegment(strip,sequence,ids[i],ids[(i+1)%ids.length]);
+                    const cells=core.resolveCage(strip);
+                    for(const api of [core,loader]){
+                        const plan=api.compileFastPatchTopology(strip,cells,{mode:'cad',controls:true});
+                        assert.equal(plan.triangleCount,13);
+                        assert.deepEqual(Array.from(plan.bounds.origin),[860,400,0]);
+                        const fp={...plan,data:strip,localOrigin:plan.bounds.origin};
+                        const x=strip.vertices[ids[0]][0];
+                        strip.vertices[ids[0]][0]=x+.001;
+                        const held=api.packPatchControls(fp,null,null,null,true);
+                        assert.equal(held.origin,fp.localOrigin);
+                        assert.ok(Math.abs(fp.cageVerts[0]-.001)<1e-8);
+                        const key=api.fastPatchSubdivKey(strip,cells.fills,false,plan);
+                        const released=api.packPatchControls(fp,null,null,null,true,key.origin);
+                        assert.deepEqual(Array.from(released.origin),[x+.001,400,0]);
+                        assert.equal(fp.cageVerts[0],0);
+                        const cold=api.compileFastPatchTopology(strip,cells,{mode:'cad',controls:true});
+                        assertBitExact(fp.cageVerts,cold.cageVerts,'An angular bend has the same packed controls after a drag');
+                        assert.deepEqual(released,cold.bounds);
+                        strip.vertices[ids[0]][0]=x;
+                    }
+                }
                 const packedOrigin=(lo,hi)=>core.packPatchControls({mode:'cad',data:{vertices:[lo,hi]},
                     edgeEndpoints:new Uint32Array(),cageVertIds:[0,1],cageEdgeIds:[],cageVerts:new Float32Array(8),cageEdges:new Float32Array()}).origin;
                 assert.equal(packedOrigin([-1000, -4, -3], [29000, 4, 3]), null);
@@ -2263,7 +2286,7 @@ async function main() {
                     }
                 }
                 assert.ok(spl1Blob, 'Could not find SPL1 cage in unique-patches.hash');
-                const uData = codec.decode(spl1Blob).data;
+                const uData = core.decodeSplineShape(spl1Blob).data;
                 const uResolved = uData.sourceCells?.length ? { fills: uData.sourceCells } : K.buildSplineSurface.resolve(uData);
                 assert.equal(uResolved.fills.length, 2304, 'unique-patches.hash should contain 2,304 cells');
                 const bFpWasm = bench(() => core.compileFastPatchTopology(uData, uResolved, { mode: 'cad' }), 0, 1);
@@ -2668,11 +2691,6 @@ async function main() {
 
         // Real 2,304-cell unique-patches.hash cage without sourceCells
         {
-            const splTypes = ['spline','square','circle','polyhedron','text','helix','gear','pulley','spline_patch'];
-            const codec = Function('globalThis', 'defaults', 'definitions',
-                extractBetween('function frameCellLoops(', '// The cubic kernel') +
-                `;return createFrameSplineCodec(${JSON.stringify(splTypes)});`
-            )({frameWasm: core}, () => ({}), Object.fromEntries(splTypes.map(t => [t, [t, '', {}]])));
             const uniqueHashBytes = fs.readFileSync(path.join(ROOT, 'tests/scenes/unique-patches.hash'));
             const uReader = FrameHash.reader(new Blob([uniqueHashBytes]));
             const uIdx = await uReader.index();
@@ -2686,7 +2704,7 @@ async function main() {
                 }
             }
             assert.ok(spl1Blob, 'unique-patches.hash contains SPL1 cage');
-            const uData = codec.decode(spl1Blob).data;
+            const uData = core.decodeSplineShape(spl1Blob).data;
             delete uData.sourceCells;
             const bWasm = bench(() => core.resolveCage(uData), 0, 1);
             checkCage(bWasm.res, 'unique-patches.hash', 2304, 192, 'a75cef4614ab9d2b1664c5d9f04719d6dbdca811cb76dd343e14b7e605567f82');
@@ -2838,6 +2856,20 @@ async function main() {
             wasmMs += performance.now() - t1;
             const gotLoader = loader.generateSplineCage(type, inputs, params, axis, direct);
             const gotBrowser = browserCore.generateSplineCage(type, inputs, params, axis, direct);
+            if (label === 'sweep-tangent' || label === 'sweep-tangent-swap') {
+                // The helix meets the rim of this circle, away from its center.
+                // Both input orders must preserve the joint and the axis of this section.
+                const points = Object.values(gotCore.data.vertices);
+                const rim = Object.values(circ.vertices), rail = Object.values(helix.vertices);
+                const at = (i, j) => points[inputs[0] === circ ? j * rail.length + i : i * rim.length + j];
+                const distance = (a, b) => Math.hypot(...a.map((x, k) => x - b[k]));
+                const joint = rail.findIndex(p => rim.some(q => distance(p, q) < 1e-12));
+                assert.ok(joint >= 0);
+                const anchor = rim.findIndex(p => distance(p, rail[joint]) < 1e-12);
+                for (const [i, p] of rail.entries()) assert.ok(distance(at(i, anchor), p) < 1e-12);
+                const center = [0, 1, 2].map(k => rim.reduce((sum, _, j) => sum + at(joint, j)[k], 0) / rim.length);
+                assert.ok(Math.hypot(...center) < 1e-12, 'the rim joint must not rotate the section center off the axis');
+            }
             for (const [host, result] of [['core', gotCore], ['loader', gotLoader], ['browser', gotBrowser]]) {
                 assert.deepEqual(fingerprint(result), expected[label], `${label} ${host} geometry`);
                 assert.deepEqual(result.data, gotCore.data, `${label} ${host} topology and authored data`);
