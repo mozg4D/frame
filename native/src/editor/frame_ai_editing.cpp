@@ -6,6 +6,7 @@
 #include "geometry/spline_bevel.hpp"
 #include "geometry/spline_outline_cage.hpp"
 
+#include <cstring>
 #include <numeric>
 
 namespace frame::editor::ai_detail {

@@ -1,7 +1,7 @@
 {
   "stage": "current",
-  "revision": "e601eb6cfc2b61d48bdc6cb26343bcd3df5129c6",
-  "coreSourceId": "3cdefe3f082263665e2715ade6ecc234c30d09355700e7dfdac527e8d9501db0",
+  "revision": "4b74d02c174894388338e5fcf33a4ab653e59709",
+  "coreSourceId": "3ff01a48719a854e9cea7a1b883fec18ee27ac277863632ffe41e2659462069a",
   "device": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
   "browser": {
     "vendor": "nvidia",
@@ -26,8 +26,8 @@
       "polygonWorker/worker"
     ],
     "recoveries": 14,
-    "sourceSHA256": "fab6cb524e2628ef1f772cee4fde92246d4a9e3ae7f9e6ec2c58d4e5058046bb",
-    "sitesSHA256": "900ea3a883d6f1ecb9c93c6d9610d606ef0fca5c459800315c0b5fec9df476dc"
+    "sourceSHA256": "56c921b56038b1721c35d2a6431cd319e25b752c4b2bdbe62b11f171ec4a3813",
+    "sitesSHA256": "d1294fc331d9860a2d9da7991ff1f49eaab3a4add4aef099888a5da062323596"
   },
   "public": {
     "live": {
@@ -52,7 +52,7 @@
     }
   },
   "links": {
-    "nativeMap": "41dea07d39c0f5888632bf6bcec3a60920c6d805dc9f595669038f75a7d0dcc8",
+    "nativeMap": "bc4687745acf82be637488fa4cc8e418f787e5b4e1771ecf113eb5f620b7c569",
     "wasmMap": "96da42328bf02aadd802edb24b2b071aefd3fbee05e98de55fa6252fcaee1000",
     "hardwareSelection": {
       "symbol": "frame::parametric::chooseHardware",
@@ -1241,7 +1241,7 @@
       "wasmExport": "frame_wasm_edit_hierarchy_v1",
       "wasmStandalone": true
     },
-    "mappedPE": "ee8f992c7c3d964aba1b8e4e4206d239b930ed1fe3f48e6296e74e4ec5c4b92b",
+    "mappedPE": "4c8a674d46b7b115a6cba7e0bd5cc93d178d357ce155d50b6439dab0716affa3",
     "mappedText": "5f94adcff4d336d2b7925e07b0ecfaf2fe8046ca188f5e7f5194875990ddbd49",
     "shippedText": "5f94adcff4d336d2b7925e07b0ecfaf2fe8046ca188f5e7f5194875990ddbd49",
     "sameCode": true,
@@ -4422,7 +4422,7 @@
       "frameWasmCore": 529592,
       "desktopCpp": 2317296,
       "headers": 1849837,
-      "commonCpp": 7250151,
+      "commonCpp": 7250189,
       "wasmAdapterCpp": 879327
     }
   },
@@ -4464,17 +4464,17 @@
   "artifacts": {
     "index.html": {
       "bytes": 9334943,
-      "sha256": "ba4378a8f2da5fef508757dfa52ac5fac7558f66eb58e6a9274f3a0f9b2dd090"
+      "sha256": "aaa89ea48b7115236d980613de387c93f71652305bfc5668873c79e678215799"
     },
     "frame-sw.js": {
       "bytes": 5829,
-      "sha256": "50019fe610c459a549884d4cedaffcbd0b27a71ebf27cf4dc6b241eac26e904e"
+      "sha256": "1afbbd20e8bbe628bfd5f3a36bd3e2d13763fba1bcc8ada2d9e77edd75f413bd"
     },
     "Frame.exe": {
-      "bytes": 33584647,
-      "sha256": "ee8f992c7c3d964aba1b8e4e4206d239b930ed1fe3f48e6296e74e4ec5c4b92b"
+      "bytes": 33584672,
+      "sha256": "4c8a674d46b7b115a6cba7e0bd5cc93d178d357ce155d50b6439dab0716affa3"
     }
   },
-  "reportSHA256": "5dac38eb867e1c0e0e6d691bea9d1d412e6ddc58bfe48e382e3b5357b8ef7051",
+  "reportSHA256": "ffd2d977a52d84e5de970a70d641d9eaeedbfdea4d9c5bc6b6a9d95eb647c381",
   "problems": []
 }
