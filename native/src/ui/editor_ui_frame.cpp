@@ -3962,7 +3962,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     }
 
     // Scene Control opens directly as a standalone OS window (no inline modal / Pop button!)
-    showSceneControl_ = false;
 
     if (showHelp_) {
         // Modal backdrop matching HTML #helpDialog::backdrop (rgba(0,0,0,0.38)) so clicks outside close Help without passing through to viewport
@@ -7534,7 +7533,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
 
     // #filebar Open/Save hover menus with 180ms leave grace (exact index.html:20789-20804!)
     {
-        const bool busyUi = showDoc_ || showSceneControl_ || showHelp_ || treeResizing_ || curvesResizing_ ||
+        const bool busyUi = showDoc_ || showHelp_ || treeResizing_ || curvesResizing_ ||
                             !treePaintWrites_.empty() || browserDragging_ || browserMarqueeActive_ || assetDragging_ ||
                             scrubFieldId_ != kNumNone || enumScrubAct_ != 0u || hslBarDragging_ >= 0 ||
                             editFieldId_ != kNumNone || textEditMode_ != TextEditMode::None || menuDragReleaseArmed_;

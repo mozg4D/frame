@@ -1,6 +1,7 @@
 #include "geometry/fast_patch_topology.hpp"
 #include "core/rounding.hpp"
 #include "geometry/spline_sampling.hpp"
+#include "geometry/spline_authoring.hpp"
 #include "geometry/planar_triangulation.hpp"
 
 #include <algorithm>
@@ -381,6 +382,71 @@ void IncidentJobs::writeRanges(u32* out) const {
             *out++ = offset < cell.corners ? std::min(groupSize, cell.corners - offset) : 0u;
         }
     }
+}
+
+bool CadRefinement::separate(Chord a, Chord b, planar::Projection project) {
+    using spline_authoring::cubicSplitAt;
+    using Hull = std::array<Vec3d, 4>;
+    const Vec3d origin = a.controls[0];
+    for (Chord* arc : {&a, &b}) {
+        auto& p = arc->controls;
+        for (Vec3d& v : p) {
+            const auto q = project(v - origin);
+            v = {q.x, q.y, 0.};
+        }
+        if (arc->hi < 1.) p = cubicSplitAt(p, arc->hi).first;
+        if (arc->lo > 0.) p = cubicSplitAt(p, arc->lo / arc->hi).second;
+    }
+
+    // A supporting line through two controls can certify that the entire
+    // Bezier subarcs (and every chord joining samples on them) are disjoint.
+    const auto apart = [](const Hull& p, const Hull& q) {
+        for (size_t j = 1; j < 4; ++j) for (size_t i = 0; i < j; ++i) {
+            const auto side = [&](Vec3d v) {
+                return planar::turn({p[i].x, p[i].y}, {p[j].x, p[j].y}, {v.x, v.y});
+            };
+            const int sign = side(q[0]);
+            if (sign && side(q[1]) == sign && side(q[2]) == sign && side(q[3]) == sign &&
+                std::ranges::none_of(p, [&](Vec3d v) { return side(v) == sign; })) return true;
+        }
+        return false;
+    };
+    const auto width = [](const Hull& p) {
+        const Vec3d d = p[3] - p[0];
+        const f64 length = std::hypot(d.x, d.y);
+        if (!(length > 0.)) return 0.;
+        const auto offset = [&](Vec3d v) { return std::abs(cross(d, v - p[0]).z) / length; };
+        return std::max(offset(p[1]), offset(p[2]));
+    };
+
+    // Bisect the wider arc only where the hulls still overlap. Genuine
+    // intersections never earn a separation certificate. Do not publish
+    // indistinguishable GPU parameters or exceed the mesh index domain.
+    std::vector<std::pair<Chord, Chord>> work{{a, b}};
+    u32 na = a.count, nb = b.count;
+    while (!work.empty()) {
+        auto [x, y] = work.back();
+        work.pop_back();
+        if (apart(x.controls, y.controls) || apart(y.controls, x.controls)) continue;
+        const f64 dx = width(x.controls), dy = width(y.controls);
+        if (!(std::max(dx, dy) > 0.)) return false;
+        if (dy > dx) std::swap(x, y);
+        const f64 mid = (x.lo + x.hi) * .5;
+        if (!(f32(x.lo) < f32(mid) && f32(mid) < f32(x.hi)) || x.count > UINT32_MAX / 2) return false;
+        x.count *= 2;
+        auto& count = x.edge == a.edge ? na : nb;
+        count = std::max(count, x.count);
+        const auto [left, right] = cubicSplitAt(x.controls, .5);
+        work.emplace_back(Chord{left, x.edge, x.count, x.lo, mid}, y);
+        work.emplace_back(Chord{right, x.edge, x.count, mid, x.hi}, y);
+    }
+    if (na == a.count && nb == b.count) return false;
+    const size_t size = size_t(std::max(a.edge, b.edge)) + 1;
+    if (counts.size() < size) counts.resize(size);
+    if (na > a.count) counts[a.edge] = std::max(counts[a.edge], na);
+    if (nb > b.count) counts[b.edge] = std::max(counts[b.edge], nb);
+    pending = true;
+    return true;
 }
 
 static f64 edgeAngle(const FastPatchCageInput& cage, const FastPatchEdgeInput& e) {
@@ -952,11 +1018,6 @@ Vec2d pentMVC(f64 x, f64 y, const std::vector<Vec2d>& corners) {
     return {u, v};
 }
 
-struct PlanarCapLoopData {
-    std::vector<Vec3d> positions;
-    std::vector<u32> verts;
-};
-
 struct PlanarCapResult {
     std::vector<u32> indices;
     // Per vertex in unique loop vertices -> global vertex id.
@@ -999,13 +1060,54 @@ bool isClassifySurfaceCellFlat(const FastPatchCageInput& cage, const FastPatchCe
     return true;
 }
 
+// The sweep validates the authored Float64 rings. An interior diagonal may
+// pass exactly through another vertex once the GPU stores positions as
+// Float32. Rotate that diagonal only when both representations agree on
+// winding. The boundary, sample IDs and triangle count are unchanged.
+void stabilizeCapDiagonals(std::span<const Vec2d> p, std::span<u32> t) {
+    const auto stored = [&](u32 i) {
+        return Vec2d{static_cast<f32>(p[i].x), static_cast<f32>(p[i].y)};
+    };
+    const auto positive = [&](u32 a, u32 b, u32 c) {
+        return planar::turn(stored(a), stored(b), stored(c)) > 0;
+    };
+    const auto key = [](u32 a, u32 b) { return (u64(a) << 32) | b; };
+    std::optional<FlatMapU64ToU64<>> sides;
+    const auto index = [&](size_t i) {
+        for (size_t k = 0; k < 3; ++k)
+            sides->insert(key(t[i+k], t[i+(k+1)%3]), i+(k+2)%3, true);
+    };
+    for (size_t i = 0; i < t.size(); i += 3) {
+        if (positive(t[i], t[i+1], t[i+2])) continue;
+        if (!sides) {
+            sides.emplace(t.size());
+            for (size_t j = 0; j < t.size(); j += 3) index(j);
+        }
+        for (size_t k = 0; k < 3; ++k) {
+            const u32 a = t[i+k], b = t[i+(k+1)%3], c = t[i+(k+2)%3];
+            u64 opposite;
+            if (!sides->find(key(b, a), &opposite)) continue;
+            const u32 d = t[opposite];
+            if (!positive(a,d,c) || !positive(d,b,c) ||
+                planar::turn(p[a],p[d],p[c]) <= 0 || planar::turn(p[d],p[b],p[c]) <= 0) continue;
+            const size_t j = static_cast<size_t>(opposite / 3 * 3);
+            t[i] = a; t[i+1] = d; t[i+2] = c;
+            t[j] = d; t[j+1] = b; t[j+2] = c;
+            index(i);
+            index(j);
+            break;
+        }
+    }
+}
+
 bool triangulatePlanarLoopsCore(const std::vector<std::vector<Vec3d>>& loopPositions,
                                 const std::vector<std::vector<u32>>& loopVerts,
                                 std::vector<u32>& outFlatVerts,
                                 std::vector<Vec3d>* outFlatPos,
                                 std::vector<u32>& outLocalIndices,
                                 std::string* outError,
-                                PlanarTriangulationStats* outStats = nullptr) {
+                                PlanarTriangulationStats* outStats = nullptr,
+                                CapContact* contact = nullptr) {
     outFlatVerts.clear();
     if (outFlatPos) outFlatPos->clear();
     outLocalIndices.clear();
@@ -1045,7 +1147,9 @@ bool triangulatePlanarLoopsCore(const std::vector<std::vector<Vec3d>>& loopPosit
     // Euler's relation excludes additional islands. The first oriented edge
     // distinguishes this outer ring from a hole enclosing the wrong side.
     auto& t = outLocalIndices;
-    bool valid = planar::triangulate(points, ends, t);
+    if (outStats) contact = &outStats->contact;
+    if (contact) contact->projection = *project;
+    bool valid = planar::triangulate(points, ends, t, nullptr, contact ? &contact->chords : nullptr);
     if (valid && ends.size() > 1) {
         valid = false;
         if (t.size() / 3 == total - 2 + 2 * (ends.size() - 1)) {
@@ -1063,6 +1167,7 @@ bool triangulatePlanarLoopsCore(const std::vector<std::vector<Vec3d>>& loopPosit
         if (outError) *outError = "SurfaceBuilder: invalid or intersecting planar contours";
         return false;
     }
+    stabilizeCapDiagonals(points, t);
     if (outStats) {
         u32 start = 0;
         for (u32 end : ends) {
@@ -1082,40 +1187,6 @@ bool triangulatePlanarLoopsCore(const std::vector<std::vector<Vec3d>>& loopPosit
         outFlatPos->reserve(total);
         for (const auto& ring : loopPositions)
             outFlatPos->insert(outFlatPos->end(), ring.begin(), ring.end());
-    }
-    return true;
-}
-
-bool buildPlanarCapTriangulation(const std::vector<PlanarCapLoopData>& loops,
-                                 const FastPatchCageInput& cage,
-                                 const FastPatchCellInput& fill,
-                                 PlanarCapResult& out,
-                                 bool& outTryCurvedFallback) {
-    out = {};
-    outTryCurvedFallback = false;
-    if (loops.empty() || loops[0].positions.size() < 3) {
-        outTryCurvedFallback = (loops.size() == 1 && !fill.loops.empty() && fill.loops[0].size() >= 2 && fill.loops[0].size() <= 5);
-        return false;
-    }
-
-    if (loops.size() == 1 && loops[0].verts.size() == 4 && isClassifySurfaceCellFlat(cage, fill)) {
-        out.verts = loops[0].verts;
-        out.positions = loops[0].positions;
-        out.indices = {0u, 1u, 2u, 0u, 2u, 3u};
-        return true;
-    }
-
-    std::vector<std::vector<Vec3d>> loopPositions;
-    std::vector<std::vector<u32>> loopVerts;
-    loopPositions.reserve(loops.size());
-    loopVerts.reserve(loops.size());
-    for (const auto& lp : loops) {
-        loopPositions.push_back(lp.positions);
-        loopVerts.push_back(lp.verts);
-    }
-    if (!triangulatePlanarLoopsCore(loopPositions, loopVerts, out.verts, &out.positions, out.indices, nullptr)) {
-        outTryCurvedFallback = (loops.size() == 1 && !fill.loops.empty() && fill.loops[0].size() >= 2 && fill.loops[0].size() <= 5);
-        return false;
     }
     return true;
 }
@@ -1782,10 +1853,11 @@ bool triangulatePlanarLoops3D(const std::vector<std::vector<Vec3d>>& loopPositio
     return true;
 }
 
-bool compileFastPatchTopology(const FastPatchCageInput& cage,
-                              const FastPatchCompileOptions& options,
-                              FastPatchTopologyResult& out,
-                              std::string* outError) {
+static bool compileTopology(const FastPatchCageInput& cage,
+                            const FastPatchCompileOptions& options,
+                            FastPatchTopologyResult& out,
+                            std::string* outError,
+                            CadRefinement& refinement) {
     out = {};
     const size_t Vcage = cage.vertices.size();
     const size_t Ecage = cage.edges.size();
@@ -1898,11 +1970,17 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
         edgeEndpoints[i * 2 + 1] = cage.edges[i].b;
         std::span<const f64> interior;
         u32 n = effOrgSubdiv;
-        if (hasReuseParams && !dirtyEdges.contains(static_cast<u32>(i))) {
+        const u32 divisions = refinement.count(static_cast<u32>(i));
+        if (hasReuseParams && !divisions && !dirtyEdges.contains(static_cast<u32>(i))) {
             n = reuse->oldEdgeSubdivs[i];
             if (n > 1u) interior = std::span{reuse->oldParameters}.subspan(reuse->oldEdgeVertOffset[i] - Vcage, n - 1);
         } else if (angular) {
-            const auto knots = cadEdgeKnots(cage, static_cast<u32>(i), 0u, scratch);
+            if (divisions && !patch_lod::planFits(0, 0, parameters.size() + u64(divisions) - 1 + Ecage,
+                    Fcage, Ecage, Vcage, options.hasPatchUv, limits, options.computeWirePack)) {
+                if (outError) *outError = "FastPatch boundary exceeds index or memory capacity";
+                return false;
+            }
+            const auto knots = cadEdgeKnots(cage, static_cast<u32>(i), divisions, scratch);
             n = static_cast<u32>(knots.size() - 1);
             interior = knots.subspan(1, n - 1);
         }
@@ -3064,7 +3142,8 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
         bool flip = false;
     };
     std::vector<DeferredCap> deferredFlatCaps;
-    if (angular && options.captureSubdivKey) out.cellCodes.resize(Fcage);
+    out.refinedBoundary = !refinement.counts.empty();
+    if (angular && (options.captureSubdivKey || out.refinedBoundary)) out.cellCodes.resize(Fcage);
     for (size_t fi = 0; fi < Fcage; ++fi) {
         const auto& fill = cage.fills[fi];
         const auto& loop = fill.loops[0];
@@ -3098,44 +3177,47 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
         const bool flip = cap.flip;
         const auto& fill = cage.fills[fi];
 
-        std::vector<PlanarCapLoopData> loopsData;
-        loopsData.reserve(fill.loops.size());
-        bool degenerate = false;
-        for (const auto& loop : fill.loops) {
-            PlanarCapLoopData ld;
-            for (const auto& r : loop) {
-                const u32 eid = r.edge;
-                const u32 n = edgeSubdivs[eid];
-                const auto& samps = sampleEdgeArc(eid);
-                for (u32 k = 0; k <= n; ++k) {
-                    if (!ld.positions.empty() && k == 0u) continue;
-                    const u32 sIdx = r.reversed ? (n - k) : k;
-                    const u32 v = edgeVert(eid, r.reversed, k);
-                    ld.positions.push_back(samps[sIdx].position);
-                    ld.verts.push_back(v);
+        std::vector<std::vector<Vec3d>> ringPositions(fill.loops.size());
+        std::vector<std::vector<u32>> ringIds(fill.loops.size());
+        for (size_t i = 0; i < fill.loops.size(); ++i) {
+            auto& positions = ringPositions[i];
+            auto& ids = ringIds[i];
+            size_t count = 0;
+            for (const auto& r : fill.loops[i]) count += edgeSubdivs[r.edge];
+            positions.reserve(count + 1);
+            ids.reserve(count + 1);
+            for (const auto& r : fill.loops[i]) {
+                const u32 eid = r.edge, n = edgeSubdivs[eid];
+                const auto& samples = sampleEdgeArc(eid);
+                for (u32 k = positions.empty() ? 0 : 1; k <= n; ++k) {
+                    positions.push_back(samples[r.reversed ? n - k : k].position);
+                    ids.push_back(edgeVert(eid, r.reversed, k));
                 }
             }
-            if (ld.positions.size() > 1 && vlen(vsub(ld.positions.front(), ld.positions.back())) < 1e-8) {
-                ld.positions.pop_back();
-                ld.verts.pop_back();
+            if (ids.size() > 1 && ids.front() == ids.back()) {
+                positions.pop_back();
+                ids.pop_back();
             }
-            if (ld.positions.size() < 3) {
-                degenerate = true;
-                break;
-            }
-            loopsData.push_back(std::move(ld));
         }
 
         PlanarCapResult built;
-        bool tryCurvedFallback = false;
-        if (degenerate) {
-            tryCurvedFallback = (fill.loops.size() == 1 && fill.loops[0].size() >= 2 && fill.loops[0].size() <= 5);
+        CapContact contact;
+        if (ringIds.size() == 1 && ringIds[0].size() == 4 && isClassifySurfaceCellFlat(cage, fill)) {
+            built.verts = std::move(ringIds[0]);
+            built.positions = std::move(ringPositions[0]);
+            built.indices = {0, 1, 2, 0, 2, 3};
         } else {
-            buildPlanarCapTriangulation(loopsData, cage, fill, built, tryCurvedFallback);
+            triangulatePlanarLoopsCore(ringPositions, ringIds, built.verts, &built.positions,
+                                       built.indices, nullptr, nullptr, &contact);
         }
-
+        const bool crossing = angular && contact.chords.first != kInvalidU32 && cellIsPlanar(cage, fill);
+        if (crossing) {
+            const auto controls = [&](u32 edge, auto& p) { segmentPointsRaw(cage, edge, p.data()); };
+            if (refinement.request(contact, fill.loops, sampleEdgeArc, controls)) continue;
+        }
+        if (refinement.pending) continue;
         if (built.indices.empty()) {
-            if (tryCurvedFallback && fill.loops.size() == 1 && fill.loops[0].size() >= 2 && fill.loops[0].size() <= 5) {
+            if (!crossing && fill.loops.size() == 1 && fill.loops[0].size() >= 2 && fill.loops[0].size() <= 5) {
                 if (!emitCurvedCell(fi, fill, flip, nullptr)) return false;
                 continue;
             }
@@ -3281,6 +3363,7 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
         cellRanges[fi * 2 + 1] = nextVert - firstVert;
     }
 
+    if (refinement.pending) return false;
     const u32 vertexCount = nextVert;
     const u32 triangleCount = static_cast<u32>(indicesList.size() / 3);
     const u32 aliasCount = static_cast<u32>(aliasTasksList.size() / 4);
@@ -3409,6 +3492,20 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
         return false;
     }
     return true;
+}
+
+bool compileFastPatchTopology(const FastPatchCageInput& cage,
+                              const FastPatchCompileOptions& options,
+                              FastPatchTopologyResult& out,
+                              std::string* outError) {
+    // A cap can introduce new knots after an adjacent wall was emitted.
+    // Rebuild its shared edge table before publishing any vertex offsets.
+    CadRefinement refinement;
+    do {
+        refinement.pending = false;
+        if (compileTopology(cage, options, out, outError, refinement)) return true;
+    } while (refinement.pending);
+    return false;
 }
 
 } // namespace frame::fast_patch

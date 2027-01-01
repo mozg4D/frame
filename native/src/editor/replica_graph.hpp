@@ -88,8 +88,8 @@ struct DirtyNode {
 struct DirtyClosureRequest {
     std::span<const u32> changedTransformSlots;
     std::span<const u32> changedVisibilitySlots;
-    // Optional visibility output per authoring slot: subtree (1), strict ancestor (2), dirty replica (4).
-    std::span<u8> visibilityScope{};
+    // Optional output per authoring slot: subtree (1), strict visibility ancestor (2), dirty replica (4).
+    std::span<u8> scope{};
 };
 
 struct PickResolution {

@@ -5,7 +5,7 @@ import {profile as splineProfile} from './spline-profile.mjs';
 import assert from 'node:assert/strict';
 import {FramePolygonKernel as jsPolygonKernel} from './reference/polygon.mjs';
 import {H as FrameHash} from './hash-codec-fixture.mjs';
-import {extractScript} from './source-extract.mjs';
+import {extractFunction, extractScript} from './source-extract.mjs';
 import * as jsUv from './reference/uv.mjs';
 import {buildReferenceSplinePrimitive} from './reference/spline_primitives.mjs';
 import * as ptHelpers from './reference/path_tracer.mjs';
@@ -568,13 +568,15 @@ async function main() {
         const radius = 55.0;
         const mat = [1.5, 0.2, 0, 0,  -0.1, 0.8, 0.3, 0,  0, -0.2, 1.2, 0,  10, 20, 30, 1];
 
-        const bSoftJs = bench(() => refs.jsPolygonKernel({ op: 'soft', vertices: grid.positions, indices: grid.indices, seeds, radius, matrix: mat }).weights);
-        const bSoftWasm = bench(() => core.softSelectionWeights(grid.positions, grid.indices, seeds, radius, mat));
-        assertCloseArray(bSoftWasm.res, bSoftJs.res, 1e-6, 'Soft Selection weights (matrix)');
-        const wNoMat = core.softSelectionWeights(grid.positions, grid.indices, seeds, radius, null);
-        const jNoMat = refs.jsPolygonKernel({ op: 'soft', vertices: grid.positions, indices: grid.indices, seeds, radius }).weights;
+        const soft = { op: 'soft', vertices: grid.positions, indices: grid.indices, seeds, radius, matrix: mat };
+        const bSoftJs = bench(() => refs.jsPolygonKernel(soft).weights);
+        const bSoftWasm = bench(() => core.polygonKernel(soft).weights);
+        const identity = { ...soft, matrix: null };
+        const wNoMat = core.polygonKernel(identity).weights;
+        const jNoMat = refs.jsPolygonKernel(identity).weights;
         assertCloseArray(wNoMat, jNoMat, 1e-6, 'Soft Selection weights (identity)');
-        assert.throws(() => core.softSelectionWeights(grid.positions, grid.indices, seeds, -1, null), /positive radius/);
+        assertCloseArray(bSoftWasm.res, bSoftJs.res, 1e-6, 'Soft Selection weights (matrix) retained after next call');
+        for (const radius of [-1, Infinity]) assert.throws(() => core.polygonKernel({ ...soft, radius }), /positive radius/);
         results.push({ name: 'Soft Selection Dijkstra (20k tris)', jsMs: bSoftJs.ms, wasmMs: bSoftWasm.ms });
 
         // Mesh Delete (vertex / edge / polygon / unchanged) with UVs
@@ -583,8 +585,9 @@ async function main() {
         for (let i = 0; i < uv.length; i++) uv[i] = (i % 97) / 97;
 
         const remFaces = Array.from({ length: 3000 }, (_, i) => i * 5);
-        const bDelJs = bench(() => refs.jsPolygonKernel({ op: 'delete', mode: 'polygon', vertices: grid.positions, indices: grid.indices, uv, removeFaces: remFaces }));
-        const bDelWasm = bench(() => core.meshDelete(grid.positions, grid.indices, uv, 'polygon', remFaces));
+        const remove = { op: 'delete', mode: 'polygon', vertices: grid.positions, indices: grid.indices, uv, removeFaces: remFaces };
+        const bDelJs = bench(() => refs.jsPolygonKernel(remove));
+        const bDelWasm = bench(() => core.polygonKernel(remove));
         assert.equal(bDelWasm.res.vertexCount, bDelJs.res.vertexCount);
         assert.equal(bDelWasm.res.triangleCount, bDelJs.res.triangleCount);
         assertBitExact(bDelWasm.res.vertices, bDelJs.res.vertices, 'MeshDelete polygon vertices');
@@ -594,20 +597,19 @@ async function main() {
         results.push({ name: 'Mesh Delete Compact (20k tris)', jsMs: bDelJs.ms, wasmMs: bDelWasm.ms });
 
         // Vertex mode + Edge mode + Unchanged no-op
-        const remVerts = [0, 1, 5050, 5051, 9999];
-        const dvJs = refs.jsPolygonKernel({ op: 'delete', mode: 'vertex', vertices: grid.positions, indices: grid.indices, uv, removeVertices: remVerts });
-        const dvWasm = core.meshDelete(grid.positions, grid.indices, uv, 'vertex', remVerts);
-        assertBitExact(dvWasm.indices, dvJs.indices, 'MeshDelete vertex indices');
-        assertBitExact(dvWasm.sourceFaces, dvJs.sourceFaces, 'MeshDelete vertex sourceFaces');
-
-        const remEdgeStrs = ['0:1', '5050:5051', '5050:5151'];
-        const remEdgeFlat = Uint32Array.from([0, 1, 5050, 5051, 5050, 5151]);
-        const deJs = refs.jsPolygonKernel({ op: 'delete', mode: 'edge', vertices: grid.positions, indices: grid.indices, uv, removeEdges: remEdgeStrs });
-        const deWasm = core.meshDelete(grid.positions, grid.indices, uv, 'edge', remEdgeFlat);
-        assertBitExact(deWasm.indices, deJs.indices, 'MeshDelete edge indices');
-        assertBitExact(deWasm.sourceFaces, deJs.sourceFaces, 'MeshDelete edge sourceFaces');
-
-        const dNoop = core.meshDelete(grid.positions, grid.indices, uv, 'polygon', []);
+        for (const selection of [
+            { mode: 'vertex', removeVertices: [0, 1, 5050, 5051, 9999] },
+            { mode: 'edge', removeEdges: ['0:1', '5050:5051', '5050:5151'] }
+        ]) {
+            const request = { op: 'delete', vertices: grid.positions, indices: grid.indices, uv, ...selection };
+            const expected = refs.jsPolygonKernel(request), actual = core.polygonKernel(request);
+            for (const field of ['vertices', 'indices', 'uv', 'sourceFaces'])
+                assertBitExact(actual[field], expected[field], 'MeshDelete ' + selection.mode + ' ' + field);
+        }
+        const dNoop = core.polygonKernel({ ...remove, removeFaces: [] });
+        assert.strictEqual(dNoop.vertices, grid.positions);
+        assert.strictEqual(dNoop.indices, grid.indices);
+        assert.strictEqual(dNoop.uv, uv);
         assert.equal(dNoop.triangleCount, triCount);
         assert.equal(dNoop.vertexCount, grid.positions.length / 3);
 
@@ -1646,10 +1648,9 @@ async function main() {
             }
             return out;
         };
-        // All 72 curve/angle combinations from the embedded pre-change WASM
-        // sha256-UkypuhVQf0KL4RucocVh9MAGxQxyLN19JbIwgluS+qg= matched the
-        // original JS within tolerance. Preserve knot times (1e-11), flags,
-        // counts and chord turns (1e-5 degrees) for every one of those rows.
+        // Check knot times (1e-11), flags, counts and chord turns (1e-5 degrees).
+        // A short handle used to create a row of knots at t = 2^-22 when
+        // integration stopped before resolving the first turn.
         const wasmStart = performance.now();
         const knots = [], turns = [];
         for (const c of breakCurves) {
@@ -1667,14 +1668,20 @@ async function main() {
                     assert.ok(!k || b.t > cr[k-1].t, c.name);
                     knots.push(Math.round(b.t*1e11), +!!b.stationary, +!!b.precisionLimited);
                 }
+                if (c.name === 'near-stat-spike' && angle === 90) {
+                    assert.equal(cr.length, 5);
+                    const points = core.splinePoints([rel], cr.map(b => b.t));
+                    assert.ok(points.every((p, i) => !i || p[0] > points[i-1][0]));
+                    assert.ok(chordTurnDegs(rel, cr).every(turn => turn > 0 && turn <= angle));
+                }
                 for (const turn of chordTurnDegs(rel, cr)) {
                     assert.ok(turn >= 0 && turn <= 180, c.name);
                     turns.push(Math.round(turn*1e5));
                 }
             }
         }
-        assert.equal(splineDigest(knots), 'oztczZOL3n+SapZJMvC+1tTUzslzbkOcwevTbXzqU8o=', 'CAD knot times and flags');
-        assert.equal(splineDigest(turns), 'eFgjUh82+QQw5n70yf5C9CpOlAA7m13DiW/882c5a/w=', 'CAD chord turns');
+        assert.equal(splineDigest(knots), 'S5s0RbFI/JT40wVhlD7XhLDSu8/RejQTboo/Ot1AhzA=', 'CAD knot times and flags');
+        assert.equal(splineDigest(turns), 'lGcDivu6V1V/FVgmTvSMwlPV9L4Yk+Ux+YGwxSRgOxQ=', 'CAD chord turns');
         // Bit-exact scale invariance across 16 orders of magnitude (tiny-1e-10 == unit == large-1e6)
         const unitArcCp = [[0,0,0],[0,1,0],[1,1,0],[1,0,0]];
         const tinyArcCp = breakCurves.find(c => c.name === 'tiny-1e-10').cp;
@@ -1886,7 +1893,7 @@ async function main() {
                 'pent-uv-byKey': [334,553,334,'8rIG7z4/f7dEm7S0jXQJMl3RDKiYPsrf0FhrJjuSLs4='],
                 'quad-ring-empty': [50,78,50,'MtpYve7SeOlznjcsoQHI/R2NLPQahibQekQZsOOFYiU='],
                 'quad-ring-one': [50,78,50,'Wn//yzfAsuZGzdcG6EOSvycfWe+Lb/92q9I5pSo7B9s='],
-                'cold': [160,278,170,'laFcjQOiAqoP7e3vv3AQ78z2HlBat5Uacd4pfFzgHdI='],
+                'cold': [160,278,170,'B9YhY+/3hIABYVARxWMrOumDFzMxUdRC31vcgkX8Sjk='],
                 'unique': [98462,195847,126061,'p7gDWe3W2N+1AP1ljvWQVhn0far8woeX6oh4HBP3OvY='],
             };
             function checkPlan(plan, name, data, average, key = '') {
@@ -2097,15 +2104,19 @@ async function main() {
                 // Organic and planar ring row. The reference module's SHA-256
                 // is /crS8azT8nfscXOZQMiWL98vVdQmRguFPhZU6v8PWqc=.
                 const samples = a => a.flatMap(s => [s.t, s.bezierT, ...s.position]);
-                for (const edge of coldGot.edgeMap.keys()) {
-                    const expected = core.fastPatchEdge(d2, edge, 0, 1);
-                    assert.deepEqual(core.fastPatchEdge(d2, edge, 0, 1, coldGot), expected, 'Cold CAD samples reuse exact plan knots');
-                    assert.deepEqual(core.fastPatchEdge(d2, edge, 0, 1, {...coldGot, parameters:null}), expected, 'Uncached CAD still samples adaptively');
-                }
+                const displayRows = Function('FrameWasmCore',extractFunction(HTML,'frameSplineDisplayCount')+
+                    extractFunction(HTML,'sampledDisplaySegments')+';return sampledDisplaySegments;')(core);
+                const keys = [...coldGot.edgeMap.keys()];
+                const adaptive = core.sampleSplineEdges(d2,keys.map(id=>({id,kind:1,count:0})));
+                const replay = (plan,edgeSubdivs=null) => displayRows(d2,keys,{mode:'cad',plan,edgeSubdivs,edgeMap:plan.edgeMap}).map(r=>r.samples);
+                assert.deepEqual(replay(coldGot), adaptive, 'Cold CAD samples reuse exact plan knots');
+                assert.deepEqual(replay({...coldGot,parameters:null}), adaptive, 'Uncached CAD still samples adaptively');
                 const ring = structuredClone(d2);
                 for (const p of Object.values(ring.vertices)) p[0] += 1e7;
                 const cp = K.segmentPoints(ring,e0), ts = [0, 2 ** -20, .2, .791, .999, 1];
-                const ringRows = core.fastPatchEdge(ring,e0,ts.length-1,4,Float64Array.of(.4,1,...ts.slice(1)),2);
+                const [,ringRows] = core.sampleSplineEdges(ring,[
+                    {id:e0,kind:4,count:2,offset:0}, {id:e0,kind:4,count:ts.length-1,offset:2}
+                ],Float64Array.of(.4,1,...ts.slice(1)));
                 assert.deepEqual(ringRows.map(row => row.t), ts);
                 assert.deepEqual(ringRows[0].position, cp[0]);
                 assert.deepEqual(ringRows.at(-1).position, cp[3]);
@@ -2114,7 +2125,8 @@ async function main() {
                 for (const invalid of [0, 1, NaN]) {
                     const parameters = coldGot.parameters.slice();
                     parameters[0] = invalid;
-                    assert.throws(() => core.fastPatchEdge(d2, e0, 0, 1, {...coldGot, parameters}), /Invalid patch edge/);
+                    assert.throws(() => replay({...coldGot, parameters}), /Invalid patch edge/);
+                    assert.throws(() => replay({...coldGot, parameters},coldGot.edgeSubdivs), /Invalid patch edge/);
                 }
                 // CAD and Organic positions and times are rounded to 1e-9.
                 const cad = {
@@ -2131,13 +2143,13 @@ async function main() {
                     256: 'SXKJug2vqam/lEk7hPjYbLSbC8kpusrt7r0dNZ81JmM='
                 };
                 for (const count of [0, 1, 4, 23, 256]) {
-                    const held = core.fastPatchEdge(d2, e0, count, 1);
+                    const [held] = core.sampleSplineEdges(d2, [{id:e0,count,kind:1}]);
                     const out = new Float64Array(held.length-2);
                     core.fastPatchKnots({data:d2,cageEdgeIds:[e0]}, {edgeSubdivs:[held.length-1]}, null, 0, 1, out);
                     assert.deepEqual([...out], held.slice(1,-1).map(row => row.t));
                     assert.equal(splineDigest(samples(held).map(x => Math.round(x*1e9))), cad[count], 'Held CAD cage line');
                     if (!count) continue;
-                    const rows = core.fastPatchEdge(d2, e0, count, 2);
+                    const [rows] = core.sampleSplineEdges(d2, [{id:e0,count,kind:2}]);
                     assert.equal(rows.length, count + 1);
                     assert.equal(splineDigest(samples(rows).map(x => Math.round(x*1e9))), organic[count], 'Organic cage line');
                 }
@@ -4110,8 +4122,8 @@ async function main() {
             core.buildTLAS(Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(1, 2), Float32Array.of(1, 2), Float32Array.of(1, 2), 2);
             core.decodeRGBE(rgbe);
             core.packEnvF16Cdf(hdr.data, 64, 32);
-            core.softSelectionWeights(box.positions, box.indices, [0], 15, null);
-            core.meshDelete(box.positions, box.indices, null, 'polygon', [0]);
+            core.polygonKernel({ op: 'soft', vertices: box.positions, indices: box.indices, seeds: [0], radius: 15 });
+            core.polygonKernel({ op: 'delete', mode: 'polygon', vertices: box.positions, indices: box.indices, removeFaces: [0] });
             surface.sample(0, 64, 7);
             core.compileFastPatchTopology(memFpData, memFpResolved, {mode:'organic', subdiv:3});
             const u = core.uvUnwrapMesh(box.positions, box.indices, 'atlas', 'y', 0.01, 1, null);

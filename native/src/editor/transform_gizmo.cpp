@@ -157,8 +157,8 @@ bool TransformGizmo::intersectRayPlane(Vec3d rayOrigin, Vec3d rayDir, Vec3d plan
 std::array<f64, 3> TransformGizmo::computeReflectionSigns(Vec3d pivotWorld, const Mat4d& basis, const ViewportCamera& cam) const {
     const bool mode3D = !cam.isOrtho() || coordSpace_ == CoordSpace::Object;
     const Vec3f cf = cam.forward();
-    return gizmo_math::computeReflectionSigns(
-        mode3D, cam.isOrtho(), cam.positionWorld(), Vec3d{cf.x, cf.y, cf.z}, pivotWorld, basis);
+    const Vec3d toEye = cam.isOrtho() ? -Vec3d{cf.x, cf.y, cf.z} : cam.positionWorld() - pivotWorld;
+    return gizmo_math::computeReflectionSigns(mode3D, toEye, basis);
 }
 
 bool TransformGizmo::computeFrame(const SceneStore& scene, Vec3d& outPivotWorld, Mat4d& outBasis) const {
@@ -688,7 +688,8 @@ void TransformGizmo::initDragRayAnchor(const ViewportCamera& cam,
     lastStretchActive_   = false;
     lastStretchUniform_  = false;
     lastStretchFactor_   = 1.0;
-    dragSkew_            = altSkew && !dragPivotEdit_ && gizmo_math::isAxisScalePart(part);
+    dragSkew_            = gesture::routeGizmoPress(gizmo_math::isAxisScalePart(part), altSkew, dragPivotEdit_) ==
+                            gesture::GizmoPress::Skew;
 
     if (!preserveLastOp && !dragSkew_) {
         if (isRotatePart(part)) lastGizmoOp_ = GizmoOp::Rotate;

@@ -5,12 +5,55 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <limits>
 #include <numeric>
 
 namespace frame::editor::ai_detail {
 
 namespace {
+// The web session already owns transforms, enabled Target bindings, order,
+// explicit pivots and the clock. Ask the host only for the live PSR key
+// intervals and the implicit geometry pivots needed by orientation.
+std::vector<u8> timedBindings(const SceneStore& scene, HostEffectContext::TimedRead& read) {
+    const auto& graph = read.graph;
+    std::vector<u8> rows(graph.nodes.size() * 17u);
+    for (const auto& node : graph.nodes)
+        if (node.targetSlot < graph.nodes.size()) rows[node.targetSlot * 17u + 16u] = 1u;
+    for (u32 i = 0; i < graph.nodes.size(); ++i) {
+        const auto dense = scene.toDense(graph.owners[i]);
+        auto* row = rows.data() + i * 17u;
+        scene.guids()[dense].toWireBytes(row);
+        row[16] = (row[16] || (graph.nodes[i].flags & anim_edit::kGraphNodeCamera)) &&
+                  !scene.hasExplicitPivot(dense);
+        if (row[16]) read.pivots.push_back(i);
+    }
+    return rows;
+}
+
+bool bindTimedChannels(HostEffectContext::TimedRead& read, anim_edit::TimedGraphRequest& req,
+                       std::span<const u8> bytes, std::vector<anim::AxisKey>& keys) {
+    struct Header { f64 endFrame; u32 morph, tracks; } h{};
+    static_assert(sizeof(Header) == 16);
+    if (bytes.size() < sizeof(h)) return false;
+    std::memcpy(&h, bytes.data(), sizeof(h));
+    bytes = bytes.subspan(sizeof(h));
+    if (!std::isfinite(h.endFrame) || h.endFrame < 0 || h.morph > 1) return false;
+    req.endFrame = h.endFrame;
+    req.morphEditActive = h.morph != 0;
+    for (const auto slot : read.pivots) {
+        PackedFrame pivot;
+        if (bytes.size() < sizeof(pivot)) return false;
+        std::memcpy(pivot.data(), bytes.data(), sizeof(pivot));
+        bytes = bytes.subspan(sizeof(pivot));
+        auto& matrix = read.graph.nodes[slot].pivotMm;
+        matrix = Mat4d::unpackAffine(pivot.data());
+        if (!matrix.finite()) return false;
+    }
+    return anim_edit::readTimedTracks(bytes, h.tracks, static_cast<u32>(read.graph.nodes.size()),
+                                      read.graph.tracks, keys);
+}
+
 struct UvCell {
     std::string key;
     std::vector<u32> vertices;
@@ -597,35 +640,58 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
 
     bus.registerCommand(Operation::AnimationSampleTransforms,
         [&scene, meshes, state, readDouble](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
-            if (scene.hasActiveMorphEditSession()) {
-                return {false, "Physical transforms require the normal animation timeline", {}, "BUSY"};
-            }
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             const auto& tl = scene.animation().timeline();
-            const f64 tSec = readDouble(args, "timeSec", 0.0), frame = tSec * tl.fps;
-            if (!std::isfinite(frame) || tSec < 0 || frame > tl.endFrame + 1e-9)
-                return {false, "Physical sample time lies outside the native timeline", {}, "INVALID_ARGUMENT"};
-            using Samples = std::vector<SceneStore::TimedTransform>;
-            const auto samples = std::make_shared<const Samples>(scene.sampleWorldTransforms(ids, frame));
-            if (samples->empty())
-                return {false, "Expected distinct existing owners with finite transforms", {}, "INVALID_ARGUMENT"};
-            auto result = CommandResult::fields({{"timeSec", tSec}, {"frame", frame}, {"fps", tl.fps},
-                {"objects", reply::array()}, {"items", reply::array()}}, ids[0]);
-            result.value->view("objects", samples->size(), [samples](size_t i, auto& row) {
-                const auto& [id, world] = (*samples)[i];
-                row = reply::record({{"id", id.toHex()}, {"world", reply::matrix(world.millimetres(), 4)}});
+            anim_edit::TimedGraphRequest req{};
+            req.timeSecOrFrame = readDouble(args, "timeSec", 0.0);
+            req.fps = tl.fps;
+            req.endFrame = tl.endFrame;
+            auto* host = meshes ? nullptr : state->effects;
+            const auto slot = host ? host->nextRequestSlot() : 0u;
+            auto* replyData = host ? host->replyFor(slot) : nullptr;
+            if (replyData && !replyData->ok) return finishHostReply(*replyData);
+            if (host && !replyData) host->timedGraph = std::make_unique<HostEffectContext::TimedRead>();
+            if (host && !host->timedGraph) return {false, "Missing timed graph", {}, "STALE_FRAME"};
+            SceneStore::TimedGraph local;
+            auto& graph = host ? host->timedGraph->graph : local;
+            std::vector<anim::AxisKey> keys;
+            if (!replyData) {
+                if (!scene.bindTimedGraph(ids, graph, !host))
+                    return {false, "Expected distinct existing owners with finite transforms", {}, "INVALID_ARGUMENT"};
+                if (host) {
+                    const f64 frame = req.frameFromSeconds();
+                    host->queueRequest(slot, hash::FrameValue::makeNumber(std::isfinite(frame) ? frame : 0.0),
+                                       timedBindings(scene, *host->timedGraph));
+                    return CommandResult::suspendForHostEffects();
+                }
+                req.morphEditActive = scene.hasActiveMorphEditSession();
+            } else if (!bindTimedChannels(*host->timedGraph, req, replyData->blob, keys)) {
+                return {false, "Invalid timed channel read", {}, "INVALID_ARGUMENT"};
+            }
+            anim_edit::TimedGraphResult out;
+            std::string error;
+            const auto status = graph.evaluate(req, out, &error);
+            if (status != anim_edit::Status::Ok) return {false, error, {}, anim_edit::statusErrorCode(status)};
+            struct Samples { std::vector<Guid128> ids; std::vector<Mat4d> worlds; };
+            auto samples = std::make_shared<Samples>();
+            samples->worlds = std::move(out.worldsMm);
+            samples->ids.reserve(ids.size());
+            for (const auto id : ids) samples->ids.push_back(scene.guids()[scene.toDense(id)]);
+            auto result = CommandResult::fields({{"timeSec", req.timeSecOrFrame}, {"frame", out.evaluatedFrame},
+                {"fps", req.fps}, {"objects", reply::array()}}, host ? EntityId::invalid() : ids.front());
+            if (!host) reply::field(result.value->root, "items", reply::array());
+            result.value->view("objects", ids.size(), [samples](size_t i, auto& row) {
+                row = reply::record({{"id", samples->ids[i].toHex()}, {"world", reply::matrix(samples->worlds[i], 4)}});
             });
-            // Retain the desktop wire view (metre position, millimetre matrix)
-            // over the very same immutable sample, including in atomic batches.
-            result.value->view("items", samples->size(), [samples](size_t i, auto& row) {
-                const auto& [id, world] = (*samples)[i];
-                const auto wm = world.millimetres();
-                row = reply::record({{"id", id.toHex()}, {"pos", reply::xyz(wm.translationVec() * .001)},
-                    {"matrix", reply::matrix(wm, 4)}});
-            });
+            // Desktop also exposes the legacy metre position and mm matrix.
+            // Both lazy views retain their ordered sample across later batch edits.
+            if (!host) {
+                result.value->view("items", ids.size(), [samples](size_t i, auto& row) {
+                    const auto& wm = samples->worlds[i];
+                    row = reply::record({{"id", samples->ids[i].toHex()}, {"pos", reply::xyz(wm.translationVec() * .001)},
+                        {"matrix", reply::matrix(wm, 4)}});
+                });
+            }
             return result;
         });
 

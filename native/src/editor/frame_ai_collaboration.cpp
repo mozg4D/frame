@@ -1491,7 +1491,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     };
     auto hostPrograms = [state]() -> const HostProgramRuntime* {
         const auto* rt = state->viewport.programs.get();
-        return (rt && rt->isAvailable && rt->isAvailable()) ? rt : nullptr;
+        return rt && rt->isStarted ? rt : nullptr;
     };
     auto suspendProgram = [&scene, state](const CommandArgs& args) -> CommandResult {
         return suspendHostCommand(*state, scene, args);
@@ -1561,7 +1561,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 } else if (act == "close") {
                     if (rt->closeDefaultWindow) rt->closeDefaultWindow();
                 }
-                if (!rt->isStarted || !rt->isStarted()) {
+                if (!rt->isStarted()) {
                     return CommandResult::fields({{"available", true},
                         {"open", rt->isWindowVisible && rt->isWindowVisible()},
                         {"panels", rt->mountedPanelCount ? rt->mountedPanelCount() : 0u},
@@ -1612,7 +1612,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 }
                 return CommandResult::fields({{"fullscreen", rt->isFullscreen && rt->isFullscreen()}});
             }
-            if (!rt->isStarted || !rt->isStarted()) {
+            if (!rt->isStarted()) {
                 if (act == "list") {
                     return CommandResult::fields({{"fullscreen", rt->isFullscreen && rt->isFullscreen()}, {"surfaces", reply::array()}});
                 }
@@ -1644,7 +1644,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 }
                 return {false, "UNAVAILABLE: Managed Scene Control requires an attached JavaScript/Worker runtime; persisted source remains inert"};
             }
-            const bool started = rt->isStarted && rt->isStarted();
+            const bool started = rt->isStarted();
             if (op == "status" && !started && !hasAnyProgram()) {
                 return rt->idleStatus ? rt->idleStatus() : CommandResult::fields({{"available", true}, {"runtime", "webview2"},
                     {"ready", false}, {"open", false}, {"panels", 0}, {"instances", reply::array()}, {"contexts", reply::array()}});

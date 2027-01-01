@@ -3958,13 +3958,21 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                   s9.redoDepth() == 1u,
                   "C43-02 non-Undo SceneControl visible/enabled preserves pending Redo");
 
-            // C43-03: light f32 finite clamp, bogus morph reject, reflection preservation, deep formula application
+            // Light representability, reflected frames, malformed formulas and small scales
             EntityCreateDesc l9d{}; l9d.name = "Lgt9"; l9d.kind = EntityKind::Light;
             const EntityId l9 = s9.createEntity(l9d);
             SceneControlProgram p9{}; p9.id = "p9"; p9.enabled = true;
             p9.formulas.push_back({"Lgt9", "light.intensity", "10^50"});
             p9.formulas.push_back({"Lgt9", "light.radius", "10^50"});
-            s9.evaluateSceneControlProgram(p9);
+            CHECK(!s9.evaluateSceneControlProgram(p9), "Unrepresentable light data rejects without truncating");
+            const double intensity = 1e14 + 0.375;
+            CHECK(s9.applySceneControlProperty("Lgt9", "light.intensity", intensity, false) &&
+                  s9.lightParams(l9)->intensity == intensity &&
+                  s9.applySceneControlProperty("Lgt9", "light.radius", 0.0, false) && s9.lightParams(l9)->radius == 0.,
+                  "Control values keep authored precision and zero angular size");
+            CHECK(s9.applySceneControlProperty("Lgt9", "scl.z", 1e-7, false) &&
+                  std::abs(s9.localFrames()[s9.toDense(l9)].millimetres().m[10] - 1e-7) < 1e-20,
+                  "Small positive scales retain their length");
             MorphTag mt9{}; mt9.uid = s9.allocateFreshGuid().toHex(); mt9.capturePolygonRest(m9[0]);
             CanonicalMesh pose9 = m9[0]; pose9.positions[0].x += 0.1f;
             mt9.addPoseFromPolygon(pose9, "P0", MorphInterp::Linear);
@@ -7054,8 +7062,23 @@ static void testCadUvToolsAndAnimationHashRoundTrip(JobSystem& jobs) {
         s5d.animation().setKey(bg, AnimChannelKind::PosX, 60.0, 1000.0, InterpMode::Linear);
         s5d.setLocalTransform(box5d, SceneFrame::fromMm(Mat4d::translation({250.0, 0.0, 0.0})));
         const u64 revBefore = s5d.transformRevision();
-        CHECK(b5d.dispatch("animation.sampleTransforms", {{"ids", std::vector<EntityId>{box5d}}, {"timeSec", 0.5}}).ok,
-              "Slice5D animation.sampleTransforms succeeds");
+        const auto timed = b5d.dispatch("animation.sampleTransforms", {{"ids", std::vector<EntityId>{box5d}}, {"timeSec", 0.5}});
+        CHECK(timed.ok && timed.value, "Slice5D animation.sampleTransforms succeeds");
+        if (timed.value) {
+            const auto data = timed.value->take();
+            const auto* objects = data.findKey("objects");
+            const auto* items = data.findKey("items");
+            const auto* world = objects && objects->arrayVal.size() == 1 ? objects->arrayVal[0].findKey("world") : nullptr;
+            const auto* legacy = items && items->arrayVal.size() == 1 ? &items->arrayVal[0] : nullptr;
+            const auto* matrix = legacy ? legacy->findKey("matrix") : nullptr;
+            const auto* pos = legacy ? legacy->findKey("pos") : nullptr;
+            CHECK(data.getNumber("frame") == 30 && world && world->arrayVal.size() == 16 && matrix &&
+                  matrix->arrayVal.size() == 16 && pos && pos->arrayVal.size() == 3 &&
+                  objects->arrayVal[0].getString("id") == bg.toHex() && legacy->getString("id") == bg.toHex() &&
+                  world->arrayVal[12].asNumber() == 500 && matrix->arrayVal[12].asNumber() == 500 &&
+                  pos->arrayVal[0].asNumber() == .5,
+                  "Slice5D one timed sample retains modern and desktop legacy matrix and position units");
+        }
         CHECK(s5d.transformRevision() == revBefore &&
               std::abs(s5d.localFrames()[s5d.toDense(box5d)].millimetres().translationVec().x - 250.0) < 1e-6,
               "Slice5D animation.sampleTransforms does not clobber manual transform or revision");
@@ -9757,7 +9780,7 @@ static void testStage310FullCoreParity(JobSystem& jobs) {
         prog.source = "slider moveX -5 5 1.5 BoxA pos.x Move X\ntoggle visA 1 BoxA visible Show A\n";
         CHECK(sc.programs().set(prog) && sc.programs().get("demo")->widgets.size() == 2,
               "Declarative frame.scene-control source parses into 2 live widgets");
-        CHECK(sc.applySceneControlWidget(sc.programs().get("demo")->widgets[0]), "SceneControl widget mutates BoxA pos.x");
+        CHECK(sc.evaluateSceneControlProgram(*sc.programs().get("demo")) > 0, "SceneControl widget mutates BoxA pos.x");
         CHECK(std::abs(sc.localTransforms()[sc.toDense(boxId)].m[12] - 1.5) < 1e-6, "SceneControl widget moved BoxA.x to 1.5");
 
         auto& ct = sc.ensureCurvatureTag(boxId);
@@ -10930,48 +10953,6 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
         CHECK(scene.materials()[browser.activeMaterialIndex()].mapAssets[kMapRough] == kInvalidU32 &&
               scene.undoDepth() == depth + 1 && scene.undo() && scene.materials()[first].mapAssets[kMapRough] == mapB,
               "A fresh press and release removes the replacement once and Undo restores it");
-    }
-    {
-        SceneStore scene;
-        editor::CommandBus bus;
-        editor::registerCoreSceneCommands(bus, scene);
-        ui::UiContext tree;
-        ui::EditorUi browser;
-        gpu::WindowInputState input;
-        constexpr u32 w = 400, h = 280;
-        for (const auto count : {40u, 1u}) {
-            SceneControlProgram program{};
-            program.title = program.id = "Controls" + std::to_string(count);
-            program.enabled = true;
-            for (u32 n = 0; n < count; ++n) {
-                auto& widget = program.widgets.emplace_back();
-                widget.id = widget.label = "Toggle" + std::to_string(n);
-                widget.kind = "toggle";
-            }
-            scene.programs().set(program);
-        }
-        const auto tick = [&] {
-            uiRenderer.beginFrame(w, h, 1.0f);
-            browser.renderStandaloneToolWindow(ui::StandaloneToolKind::SceneControl, uiRenderer, tree,
-                                                input, w, h, 1.0f, scene, bus, materials,
-                                                renderer.lastCullStats(), dx12.profiler(), "TestGPU", {});
-            input.beginFrame();
-        };
-        const auto toggled = [&](size_t program) { return scene.programs().all()[program].widgets.back().boolVal; };
-        input.mouseInside = true;
-        input.mouseX = w - 26.0f;
-        input.wheelDelta = -50;
-        for (input.mouseY = 8; input.mouseY < h; input.mouseY += 3) {
-            tick();
-            if (tree.hoveredAction().index == 39u) break;
-        }
-        CHECK(input.mouseY < h && tree.hoveredAction().index == 39u, "Scene Control scrolls past 32 widgets");
-        input.pressLeft(input.mouseX, input.mouseY); tick();
-        CHECK(!toggled(0) && !toggled(1), "Scrolling widget waits for release");
-        input.releaseLeft(input.mouseX, input.mouseY, true, false); tick();
-        CHECK(toggled(0) && !toggled(1) && scene.undoDepth() == 1,
-              "Only the targeted program consumes a widget click");
-        CHECK(scene.undo() && !toggled(0) && scene.redo() && toggled(0), "Widget release replays once");
     }
 
     // G21-01. Drive the actual Browser gesture without an OS window. Undo
@@ -14604,7 +14585,8 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
     // -------------------------------------------------------------------------
     {
         ui::SceneControlHost host;
-        CHECK(host.isCompiledWithWebView2(), "W5.1 Frame native built with official WebView2 SDK");
+        const auto idle = host.idleStatus();
+        CHECK(idle.ok && idle.value && idle.value->root.getBool("available"), "W5.1 Scene Control is available before opening a window");
 
         // Zero startup overhead: empty scene does NOT start WebView2
         SceneStore sc;
@@ -14630,7 +14612,7 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
             // Only this in-memory test document contains a DOM inspector. Its export uses ordinary jobs.
             using V = hash::FrameValue;
             const std::string probeId(32, 'e'), sourceId(32, 'd');
-            {
+            const auto installProbe = [&](const char* module) {
                 AuthorEnvelope envelope;
                 if (const auto* root = sc.authorData().find(hash::K::zero)) envelope = *root;
                 CHECK(!envelope.records.contains(probeId) && !envelope.records.contains(sourceId),
@@ -14640,8 +14622,7 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                 source.kind = "source";
                 source.name = "Test observer source";
                 source.format = "javascript";
-                source.payload = "export function snapshot(){return {h1:document.querySelector('h1')?.textContent||'',"
-                                 "buttons:document.querySelectorAll('[data-crystal]').length};}";
+                source.payload = module;
                 source.ordinal = envelope.ordinalForWrite(sourceId);
                 envelope.records.emplace(sourceId, std::move(source));
                 AuthorRecord program;
@@ -14656,13 +14637,15 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                       "W5.1 Encode inspector fixture");
                 envelope.records.emplace(probeId, std::move(program));
                 sc.authorData().restoreEnvelope(hash::K::zero, std::move(envelope));
-            }
+            };
+            installProbe("export function snapshot(){return {h1:document.querySelector('h1')?.textContent||'',"
+                                 "buttons:document.querySelectorAll('[data-crystal]').length};}");
             const auto request = [&](std::string_view operation, const editor::CommandArgs& args) -> V {
                 auto out = host.requestCommand(operation, args, bus, sc, 4000u, nullptr);
                 return out.ok && out.value ? std::move(out.value->root) : V{};
             };
-            const auto snapshot = [&](const std::string& id) -> V {
-                const auto ticket = request("invoke", {{"owner",std::string("scene")},{"id",id},{"method",std::string("snapshot")}});
+            const auto snapshot = [&](const std::string& id, const std::string& method = "snapshot") -> V {
+                const auto ticket = request("invoke", {{"owner",std::string("scene")},{"id",id},{"method",method}});
                 const auto job = ticket.getString("jobId");
                 const auto until = Clock::nowMs() + 4000.0;
                 while (!job.empty() && Clock::nowMs() < until) {
@@ -14848,6 +14831,73 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                 }
                 CHECK(host.mountedPanelCount() == 0u,
                       "W5.1 New scene clears mounted WebView2 Scene Control panels cleanly");
+
+                // Use the same WebView2 window as the application for native HASH widgets.
+                {
+                    for (const auto count : {40u, 1u}) {
+                        SceneControlProgram program{};
+                        program.title = program.id = "Controls" + std::to_string(count);
+                        for (u32 n = 0; n < count; ++n) {
+                            auto& widget = program.widgets.emplace_back();
+                            widget.id = widget.label = "Toggle" + std::to_string(n);
+                            widget.kind = "toggle";
+                        }
+                        sc.programs().set(std::move(program));
+                    }
+                    installProbe(R"JS(
+function controls() { return document.querySelectorAll('#frame-control-decl .decl-prog button'); }
+export function snapshot() {
+  const buttons = controls(), button = buttons[39];
+  if (!button) return {};
+  button.scrollIntoView({block:'center'});
+  const r = button.getBoundingClientRect();
+  return {count:buttons.length, visible:r.top >= 0 && r.bottom <= innerHeight && r.height > 0,
+          label:button.previousElementSibling.textContent, state:button.textContent};
+}
+export function press() {
+  controls()[39].dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,buttons:1}));
+  return controls()[39].textContent;
+}
+export function release() {
+  const button = controls()[39];
+  button.dispatchEvent(new PointerEvent('pointerup',{bubbles:true}));
+  button.click();
+  return button.textContent;
+}
+)JS");
+                    const auto syncWidgets = [&] {
+                        host.syncDocument(sc, editor::scene_control::programPlans(sc), sc.documentGeneration(), true);
+                    };
+                    const auto waitForWidgets = [&](const char* state) {
+                        const auto deadline = Clock::nowMs() + 5000.0;
+                        do {
+                            const auto result = snapshot(probeId);
+                            if (result.getNumber("count") == 41 && result.getBool("visible") &&
+                                result.getString("label") == "Toggle39" && result.getString("state") == state) return true;
+                            host.pump(bus, sc);
+                            Sleep(5);
+                        } while (Clock::nowMs() < deadline);
+                        return false;
+                    };
+                    const auto toggled = [&](size_t i) { return sc.programs().all()[i].widgets.back().boolVal; };
+                    const auto depth = sc.undoDepth();
+                    syncWidgets();
+                    CHECK(waitForWidgets("OFF"), "W5.1 Scene Control scrolls past 32 widgets");
+                    CHECK(snapshot(probeId, "press").strVal == "OFF" && !toggled(0) && !toggled(1) &&
+                          sc.undoDepth() == depth, "W5.1 Scrolling widget waits for release");
+                    CHECK(snapshot(probeId, "release").strVal == "ON", "W5.1 WebView receives the release");
+                    host.pump(bus, sc);
+                    CHECK(toggled(0) && !toggled(1) && sc.undoDepth() == depth + 1,
+                          "W5.1 Only one program consumes each click");
+                    CHECK(sc.undo() && !toggled(0), "W5.1 Widget undo restores the program");
+                    syncWidgets();
+                    CHECK(waitForWidgets("OFF"), "W5.1 Undo restores the control");
+                    CHECK(sc.redo() && toggled(0) && !toggled(1), "W5.1 Targeted widget replays once");
+                    syncWidgets();
+                    CHECK(waitForWidgets("ON"), "W5.1 Redo updates the control");
+                    sc.clear();
+                    syncWidgets();
+                }
 
                 // -------------------------------------------------------------
                 // 5. Unified Multi-Overlay & Multi-Window Scene Control Surfaces
@@ -17445,12 +17495,27 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
             const Vec3d pt45{std::cos(3.14159265358979323846 * 0.25), std::sin(3.14159265358979323846 * 0.25), 0.0};
             Vec2f px45{};
             projFn(pt45, px45);
-            const auto hitSeg = spline_edit::pickSplineControl(circ, emptySel, Mat4d::identity(), projFn, px45.x, px45.y, 12.0f, 0x4u);
+            spline_edit::SplineSampleCache cache;
+            cache.sync(circ, 1);
+            const spline_edit::SplineDisplay display{circ, cache};
+            const auto first = display.segment(0);
+            const auto hitSeg = spline_edit::pickSplineControl(display, emptySel, Mat4d::identity(), projFn, px45.x, px45.y, 12.0f, 0x4u);
             CHECK(hitSeg.kind == spline_edit::SplinePickKind::Segment && std::abs(hitSeg.segmentT - 0.5) < 1e-6,
                   "W6.3 OP-09.02 projected cubic refinement returns the midpoint at 45 degrees");
-            std::vector<Vec3d> dense;
-            spline_edit::sampleSegment(circ, 0u, 4096u, dense);
-            CHECK(dense.size() == 4097u && length(dense[2048] - pt45) < 1e-12,
+            CHECK(first.size() > 2 && first.data() == display.segment(0).data(),
+                  "Unchanged hover and pick share the display samples");
+            const size_t expectedSize = first.size();
+            const auto keep = circ.segments[0];
+            circ.segments[0].ha = circ.segments[0].hb = {};
+            CHECK(display.segment(0).size() == 2,
+                  "Changed controls invalidate a curved row before the next scene revision");
+            circ.segments[0] = keep;
+            const spline_edit::SplineDisplay organic{circ, cache, {{}, 6}};
+            CHECK(organic.segment(0).size() == 7 && display.segment(0).size() == expectedSize,
+                  "Organic and CAD counts cannot alias after a mode change");
+            const u32 counts[] = {4096};
+            const auto dense = spline_edit::SplineDisplay{circ, cache, {counts, 0}}.segment(0);
+            CHECK(dense.size() == 4097u && length(dense[2048].position - pt45) < 1e-12,
                   "Cubic tessellation honors the requested resolution beyond 64 samples");
 
             const u32 splitV = spline_edit::subdivideSegmentAt(circ, hitSeg.index, hitSeg.segmentT);
@@ -17459,7 +17524,9 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
                   "W6.3 OP-09.02 de Casteljau split inserts exact on-circle vertex");
 
             // Vertex-only mask rejects segment click when away from vertices
-            const auto hitVertOnly = spline_edit::pickSplineControl(circ, emptySel, Mat4d::identity(), projFn,
+            cache.sync(circ, 2);
+            CHECK(cache.curves.empty(), "A split invalidates old segment slots");
+            const auto hitVertOnly = spline_edit::pickSplineControl(display, emptySel, Mat4d::identity(), projFn,
                                                                     static_cast<f32>(400.0 + 200.0 * std::cos(0.3)),
                                                                     static_cast<f32>(400.0 - 200.0 * std::sin(0.3)),
                                                                     8.0f, 0x2u);
@@ -18431,8 +18498,7 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
             uiRenderer.beginSubPass(640u, 480u, 1.0f);
             ui::UiContext uvFrame;
             editorUi.renderStandaloneToolWindow(ui::StandaloneToolKind::UvEditor, uiRenderer, uvFrame, idle, 640u, 480u, 1.0f,
-                                                scUi, busUi, materials, renderer.lastCullStats(), dx12.profiler(), "TestGPU",
-                                                st, msUi, nullptr);
+                                                scUi, materials, st, msUi);
             CHECK(true, "OP-11.07 Inspection-only UV Viewer renders cleanly");
 
             dx12.waitIdle();
@@ -19085,8 +19151,7 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
                 uiRenderer.beginFrame(640u, 480u, 1.0f);
                 ui::UiContext uvFrame;
                 editorUi.renderStandaloneToolWindow(ui::StandaloneToolKind::UvEditor, uiRenderer, uvFrame, idle, 640u, 480u, 1.0f,
-                                                    scUi, busUi, matSys, visBuf.lastCullStats(), dx12.profiler(), "TestGPU",
-                                                    st, msUi, nullptr);
+                                                    scUi, matSys, st, msUi);
                 u32 textQuads = 0u, lineQuads = 0u;
                 for (size_t qi = uiRenderer.passStart(); qi < uiRenderer.quads().size(); ++qi) {
                     const u32 kind = uiRenderer.quads()[qi].kindAndTex & 0xFu;
@@ -19109,8 +19174,7 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
                 scUi.selectSingle(spId);
                 uiRenderer.beginFrame(640u, 480u, 1.0f);
                 editorUi.renderStandaloneToolWindow(ui::StandaloneToolKind::UvEditor, uiRenderer, uvFrame, idle, 640u, 480u, 1.0f,
-                                                    scUi, busUi, matSys, visBuf.lastCullStats(), dx12.profiler(), "TestGPU",
-                                                    st, msUi, nullptr);
+                                                    scUi, matSys, st, msUi);
                 u32 spTextQuads = 0u, spLineQuads = 0u;
                 for (size_t qi = uiRenderer.passStart(); qi < uiRenderer.quads().size(); ++qi) {
                     const u32 kind = uiRenderer.quads()[qi].kindAndTex & 0xFu;
@@ -20274,8 +20338,7 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
             uiRenderer.beginFrame(640u, 480u, 1.0f);
             ui::UiContext docFrame;
             editorUi.renderStandaloneToolWindow(ui::StandaloneToolKind::Doc, uiRenderer, docFrame, idle, 640u, 480u, 1.0f,
-                                                scUi, busUi, matSys, visBuf.lastCullStats(), dx12.profiler(), "TestGPU",
-                                                st, msUi, nullptr);
+                                                scUi, matSys, st, msUi);
             CHECK(uiRenderer.quads().size() > 10u && docFrame.hoveredAction() == 0u,
                   "OP-17.01 Standalone Doc window renders pure borderless text field without chrome");
 
@@ -21165,7 +21228,85 @@ static std::string planarStepFixture() {
         "ENDSEC;\nEND-ISO-10303-21;\n";
 }
 
+// R45. A cap over a mounting bore can leave a watertight mesh of the same volume.
+static void testPartitionedHinge() {
+    SplineCageData cage;
+    const auto link = [&](u32 a, u32 b, Vec3d ha = {}, Vec3d hb = {}) {
+        const auto i = static_cast<u32>(cage.segments.size());
+        const auto id = std::to_string(i);
+        cage.segments.push_back({"e" + id, a, b, ha, hb, "q" + id});
+        cage.sequences.push_back({"q" + id, false, a, {i}});
+    };
+    const auto wall = [&](std::span<const Vec3d> rim, Vec3d span, bool round) {
+        const auto base = static_cast<u32>(cage.vertices.size()), n = static_cast<u32>(rim.size());
+        for (auto d : {Vec3d{}, span}) for (auto p : rim)
+            cage.vertices.push_back({"v" + std::to_string(cage.vertices.size()), p + d});
+        const auto handle = [&](u32 i) {
+            return round ? (rim[(i + 1) % n] - rim[(i + n - 1) % n]) * (2. / 3. * (std::sqrt(2.) - 1.)) : Vec3d{};
+        };
+        for (u32 i = 0; i < n; ++i) {
+            for (u32 k : {base, base + n}) link(k + i, k + (i + 1) % n, handle(i), handle(i + 1) * -1.);
+            // The flange chords join existing points. Do not split the sidewalls.
+            if (round || rim[i].z != 12.) link(base + i, base + n + i);
+        }
+    };
+    constexpr Vec3d rim[] = {
+        {-10,-29.3,0}, {-10,29.3,0}, {-10,29.3,12}, {-10,29.3,28}, {-10,15.1,28}, {-10,15.1,12},
+        {-10,15.1,7}, {-10,-15.4,7}, {-10,-15.4,12}, {-10,-15.4,28}, {-10,-29.3,28}, {-10,-29.3,12}
+    };
+    wall(rim, {17.5,0,0}, false);
+    const auto bore = [&](Vec3d center, Vec3d radius, Vec3d span) {
+        const Vec3d z{0,0,3.8};
+        const Vec3d ring[]{center + radius, center + z, center - radius, center - z};
+        wall(ring, span, true);
+    };
+    for (auto [lo, hi] : {Vec2d{-29.3,-15.4}, Vec2d{15.1,29.3}}) {
+        bore({-10,(lo + hi) * .5,6}, {0,3.8,0}, {17.5,0,0});
+        bore({-1.25,lo,20}, {3.8,0,0}, {0,hi - lo,0});
+    }
+
+    f64 volume = 0.;
+    for (bool split : {false, true}) {
+        if (split) for (u32 k : {0u,12u}) { link(k + 2, k + 5); link(k + 8, k + 11); }
+        cage_resolver::ResolveResult cells;
+        CHECK(cage_resolver::resolveCage(cage, {}, cells) &&
+              cells.status == cage_resolver::ResolveStatus::ClosedCandidate &&
+              cells.diagnostics.components == 1 && cells.diagnostics.genus == 4 &&
+              cells.diagnostics.eulerCharacteristic == -6 && cells.diagnostics.planarHoles == 8,
+              "One closed fork has four through bores and eight open rims");
+        CanonicalMesh mesh;
+        CHECK(evaluateSplinePatch(cage, {}, mesh), "The fork evaluates as a CAD Patch");
+        const auto topology = geometry::inspectTopology(mesh.positions, mesh.indices, 44., std::nullopt, true);
+        CHECK(!topology.boundaries && !topology.nonmanifolds && !topology.orientationWarnings &&
+              topology.degenerate.empty() && static_cast<i64>(topology.uniqueVertices) - topology.edges +
+              static_cast<i64>(mesh.indices.size() / 3) == -6,
+              "The tessellated fork is a closed manifold of genus four");
+        const auto hit = [&](Vec3d origin, Vec3d dir) {
+            const auto point = [&](size_t i) {
+                const auto p = mesh.positions[mesh.indices[i]];
+                return Vec3d{p.x,p.y,p.z};
+            };
+            for (size_t i = 0; i < mesh.indices.size(); i += 3) {
+                const auto a = point(i), e = point(i + 1) - a, f = point(i + 2) - a;
+                const auto p = cross(dir, f), q = cross(origin - a, e);
+                const auto det = dot(e, p);
+                if (det == 0.) continue;
+                const auto u = dot(origin - a, p) / det, v = dot(dir, q) / det;
+                if (u >= 0 && v >= 0 && u + v <= 1 && dot(f, q) / det >= 0) return true;
+            }
+            return false;
+        };
+        CHECK(!hit({-20,-22.35,6},{1,0,0}) && !hit({-20,22.2,6},{1,0,0}) &&
+              !hit({-1.25,0,20},{0,-1,0}) && !hit({-1.25,0,20},{0,1,0}) &&
+              hit({-20,0,4},{1,0,0}), "Both mounting and pin axes are clear while the bridge is solid");
+        if (!split) volume = topology.signedVolume;
+        CHECK(volume > 0. && std::abs(topology.signedVolume - volume) < 1e-10 * volume,
+              "The four chords preserve the signed volume");
+    }
+}
+
 static void testCadPartitionPivot() {
+    testPartitionedHinge();
     SplineCageData cage;
     const auto link = [&](u32 a, u32 b) {
         const auto i = static_cast<u32>(cage.segments.size());
@@ -23157,14 +23298,6 @@ static void testU4mComponentSelection() {
         gi.polygonToolActive = true;
         CHECK(!evaluateGizmoEligibility(gi).visible, "U4m polygon tool hides gizmo");
 
-        PointerPriorityInput pi{};
-        pi.mode = Mode::Vertex; pi.hitGizmoScaleArm = true; pi.hitSplineHandle = true;
-        CHECK(resolvePointerPriority(pi) == PointerAction::GizmoExplicitScale,
-              "U4m explicit scale arm beats spline handle");
-        pi.hitGizmoScaleArm = false;
-        CHECK(resolvePointerPriority(pi) == PointerAction::SplineControlDrag,
-              "U4m spline handle beats center gizmo");
-
         ClickStackQuery cq{};
         cq.x = 100.0; cq.y = 100.0; cq.prevX = 106.0; cq.prevY = 105.0; // dist^2 = 61 <= 64
         cq.hasPrev = cq.cameraSame = cq.sceneSame = cq.selectionSame = cq.objectMode = cq.isReplaceOp = true;
@@ -23749,6 +23882,9 @@ static void testU4nReplicaGraph(JobSystem& jobs) {
         CHECK(computeDirtyReplicaClosure(nodes, DirtyClosureRequest{ch0, {}}, dirty) &&
               dirty.size() == kInsts + 1u && dirty[0] == 2u,
               "U4n dirty closure propagates transform of source to 10,000 Instances + Object Cloner linearly");
+        CHECK(computeDirtyReplicaClosure(nodes, DirtyClosureRequest{ch0, {}, scope}, dirty) &&
+              scope[0] == 1u && scope[1] == 1u && scope[2] == 4u && scope.back() == 4u,
+              "U4n transform scope separates moved source rows from dependent owners");
         // Visibility-only toggle on direct Instance source root does NOT dirty Instances, ONLY Object Cloner!
         CHECK(computeDirtyReplicaClosure(nodes, DirtyClosureRequest{{}, ch0, scope}, dirty) &&
               dirty.size() == 1u && dirty[0] == 2u,
@@ -25306,7 +25442,6 @@ static void testU9aDocPluginControlAndFields() {
         auto rt = std::make_shared<editor::HostProgramRuntime>();
         int fullCalls = 0;
         bool isFull = false;
-        rt->isAvailable = []() { return true; };
         rt->isPlayerInline = []() { return false; };
         rt->isStarted = []() { return false; };
         rt->isWindowVisible = []() { return false; };
@@ -25997,9 +26132,9 @@ static void testSharedPwaCore(JobSystem& jobs) {
         // D1 & D2: Canonical 3D + 2D CURVE_GIZMO tables & reflection signs
         CHECK(canonical3DGizmoSpecs().size() == 13u, "U12b canonical 3D gizmo has 13 handle specs");
         CHECK(canonicalCurveGizmo2DSpecs().size() == 7u, "U12b canonical CURVE_GIZMO 2D has 7 handle specs");
-        const auto flatSigns = computeReflectionSigns(false, true, {0.0, 10.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, 0.0, 0.0}, Mat4d::identity());
+        const auto flatSigns = computeReflectionSigns(false, {0.0, -10.0, 0.0}, Mat4d::identity());
         CHECK(flatSigns[0] == 1.0 && flatSigns[1] == 1.0 && flatSigns[2] == 1.0, "U12b D2 flat ortho signs are [1,1,1]");
-        const auto pSigns = computeReflectionSigns(true, false, {-1.0, 0.0, 2.0}, {0.0, 0.0, -1.0}, {0.0, 0.0, 0.0}, Mat4d::identity());
+        const auto pSigns = computeReflectionSigns(true, {-1.0, 0.0, 2.0}, Mat4d::identity());
         CHECK(pSigns[0] == -1.0 && pSigns[1] == 1.0 && pSigns[2] == 1.0, "U12b D2 3D reflection uses >= 0 threshold without -0.05 hysteresis");
 
         // D1: Flat 2D Ortho gizmo builds 7 flat shapes in Top+World (no 3D Z-move or Y-move)
@@ -26019,13 +26154,12 @@ static void testSharedPwaCore(JobSystem& jobs) {
         CHECK(topDl.tris.size() == 26u, "U12b D1 Top+World flat 2D ortho gizmo emits exact 26 CURVE_GIZMO triangles");
 
         // D6 & D10: Alt + explicit axis ScaleX -> GizmoSkew with 0.1 quant & preserved lastGizmoOp
-        PointerPriorityExInput pEx{};
-        pEx.base.isAltDown    = true;
-        pEx.hitGizmoScaleAxis = true;
-        pEx.pivotEdit         = false;
-        CHECK(resolvePointerPriorityEx(pEx) == comp_sel::PointerAction::GizmoSkew, "U12b D6 Alt+ScaleX routes to GizmoSkew");
-        pEx.hitGizmoScaleAxis = false;
-        CHECK(resolvePointerPriorityEx(pEx) == comp_sel::PointerAction::Marquee, "U12b D6 Alt+ScaleUniform/empty routes to Marquee");
+        CHECK(routeGizmoPress(true, false, false) == GizmoPress::Scale, "Scale arms beat spline controls");
+        CHECK(routeGizmoPress(false, false, false) == GizmoPress::CheckControls, "Check spline controls before the body");
+        CHECK(routeGizmoPress(true, true, false) == GizmoPress::Skew, "Alt+ScaleX invokes skew");
+        CHECK(routeGizmoPress(false, true, false) == GizmoPress::Marquee, "Alt+ScaleUniform starts marquee");
+        CHECK(routeGizmoPress(true, true, true) == GizmoPress::Marquee, "Pivot mode suppresses skew");
+        CHECK(routeGizmoPress(true, true, false, true) == GizmoPress::Marquee, "Marquee tool overrides skew");
         gz.setLastGizmoOp(GizmoOp::Move);
         gz.setQuantizeEnabled(true);
         ViewportCamera pCam(ViewKind::Perspective);
@@ -26039,15 +26173,15 @@ static void testSharedPwaCore(JobSystem& jobs) {
               "U12b D10 Skew applies 0.1-quantized shear matrix");
         gz.cancelDrag(sG);
 
-        // D13: DragThresholdGate 2px plain mouse spline vs 6px other
+        // D13: 2px plain mouse spline vs 6px other
         DragThresholdInput dtSpline{};
         dtSpline.scope = comp_sel::Scope::Components; dtSpline.isSpline = true; dtSpline.device = PointerDevice::Mouse;
         CHECK(computeDragThresholdPx(dtSpline) == 2.0f, "U12b D13 plain mouse spline drag threshold is 2 CSS px");
         dtSpline.ctrl = true;
         CHECK(computeDragThresholdPx(dtSpline) == 6.0f, "U12b D13 Ctrl spline drag threshold is 6 CSS px");
-        DragThresholdGate gate{};
-        gate.arm(100.0f, 100.0f, dtSpline);
-        CHECK(!gate.update(104.0f, 100.0f) && gate.update(106.5f, 100.0f), "U12b D13 DragThresholdGate enforces 6px gate");
+        dtSpline.ctrl = false;
+        dtSpline.device = PointerDevice::Touch;
+        CHECK(computeDragThresholdPx(dtSpline) == 6.0f, "Touch uses the normal threshold");
 
         // D15: PivotKeyState onFocusLost restores pivotEdit cleanly
         bool pivEd = false;
@@ -26830,6 +26964,22 @@ static void testSharedPwaCore(JobSystem& jobs) {
         const Vec3d qArc[4] = {{1,0,0}, {1,kArc,0}, {kArc,1,0}, {0,1,0}};
         const f64 arcTurn = spline_sampling::splineTurnIntegral(qArc, 0.0, 1.0, 1e-9);
         CHECK(std::abs(arcTurn - kPiD * 0.5) < 1e-3, "Quarter-circle cubic turn integral approximates pi/2");
+        for (const f64 handle : {1e-7, 1e-9, 1e-12}) {
+            Vec3d edge[4] = {{}, {handle,0,0}, {1,1,0}, {1,2,0}};
+            for (int side = 0; side < 2; ++side) {
+                const f64 turn = spline_sampling::splineTurnIntegral(edge, 0., 1., 1e-9);
+                CHECK(std::abs(turn - kPiD * .5) < 1e-9,
+                      "A short handle keeps the quarter turn at either end of the curve");
+                std::reverse(std::begin(edge), std::end(edge));
+            }
+        }
+        const Vec3d steep[4] = {{}, {1e-7,0,0}, {5,10,0}, {10,0,0}};
+        std::vector<spline_sampling::AdaptiveBreak> split;
+        CHECK(spline_sampling::adaptiveCubicBreaks(steep, 90., split) && split.size() == 5 &&
+              split.front().t == 0. && split.back().t == 1. &&
+              std::adjacent_find(split.begin(), split.end(), [](const auto& a, const auto& b) {
+                  return !(a.t < b.t);
+              }) == split.end(), "An isolated endpoint turn creates distinct knot parameters");
 
         std::vector<spline_sampling::SampledCubicPoint> sampled;
         const bool sampledOk = spline_sampling::sampleCubicSegment(
@@ -26933,6 +27083,47 @@ static void testSharedPwaCore(JobSystem& jobs) {
         // Shared C++23 FastPatch topology compiler & hard-edge unit tests
         using namespace fast_patch;
         std::string fpErr;
+        {
+            // A quadratic arch has y=.75 at x=0. Its angular chord y=0 cuts
+            // the tip of the notch, while the Bezier curve clears it.
+            SplineCageData arch;
+            arch.approxAngle = 45.;
+            const Vec3d rim[] = {{-6,0,0}, {6,0,0}, {6,-4,0}, {1,-4,0}, {0,.3,0}, {-1,-4,0}, {-6,-4,0}};
+            constexpr u32 n = std::size(rim);
+            for (u32 layer : {0u, n}) for (u32 i = 0; i < n; ++i) {
+                arch.vertices.push_back({"v" + std::to_string(layer+i), rim[i] + Vec3d{0,0,layer ? 3. : 0.}});
+                auto& s = arch.segments.emplace_back("s" + std::to_string(layer+i), layer+i, layer+(i+1)%n);
+                if (!i) { s.ha = {4,1,0}; s.hb = {-4,1,0}; }
+            }
+            for (u32 i = 0; i < n; ++i)
+                arch.segments.emplace_back("r" + std::to_string(i), i, i+n);
+            surface_builder::BuiltSplineSurface full;
+            CHECK(surface_builder::buildSplineSurfaceFull(arch, 45, nullptr, nullptr, full, &fpErr) &&
+                  full.boundarySamples == 2*(n+1) && !full.meshValidation.boundaryEdges &&
+                  !full.meshValidation.nonManifoldEdges, "CPU caps and walls share the two new edge samples");
+            CanonicalMesh mesh;
+            std::vector<u32> counts;
+            SplinePatchOptions options;
+            options.outRefinedEdges = &counts;
+            CHECK(evaluateSplinePatch(arch, options, mesh, &fpErr) && mesh.indices.size() == 3*28,
+                  "CAD refines just the crossing arch on each cap");
+            spline_edit::SplineSampleCache cache;
+            cache.sync(arch, 1);
+            const spline_edit::SplineDisplay display{arch, cache, {counts, 0}};
+            const auto row = display.segment(0);
+            CHECK(row.size() == 3 && row[1].bezierT == .5 && row[1].position.y == .75 &&
+                  display.segment(n).size() == 3 && display.segment(1).size() == 2,
+                  "Native cage display samples both cap edges at the compiled knots");
+            const auto t = geometry::inspectTopology(mesh.positions, mesh.indices, 44., std::nullopt, true);
+            CHECK(t.uniqueVertices == 2*(n+1) && !t.boundaries && !t.nonmanifolds &&
+                  !t.orientationWarnings && t.degenerate.empty(), "CAD refinement leaves a closed oriented prism");
+            for (f64 tip : {.75, 1.5}) {
+                arch.vertices[4].pos.y = arch.vertices[n+4].pos.y = tip;
+                CHECK(!evaluateSplinePatch(arch, {}, mesh, &fpErr) &&
+                      !surface_builder::buildSplineSurfaceFull(arch, 45, nullptr, nullptr, full, &fpErr),
+                      "An actual contact or crossing with the arch remains invalid");
+            }
+        }
         // 1. Planar CAD digon -> flat cap (sides==6), non-planar curved CAD digon -> ruled (sides==2)
         {
             FastPatchCageInput dig;
@@ -28673,6 +28864,21 @@ static void testSharedPwaCore(JobSystem& jobs) {
             CHECK(!planar::triangulate(touching, {}, triangles), "A repeated boundary contact is invalid");
             const std::array<Vec2d,3> needle{{{0,0},{1,1},{2,std::nextafter(2.,3.)}}};
             CHECK(planar::triangulate(needle, {}, triangles), "An ulp of positive area is not collinear");
+
+            // Corner 0 is a valid Float64 sample. The stored cap would put it
+            // on the 3-1 diagonal. Both windings must keep this boundary knot.
+            std::vector<Vec3d> ridge{{1,std::nextafter(1.,2.),0},{0,1,0},{1,0,0},{2,1,0}};
+            for (int winding : {1,-1}) {
+                if (winding < 0) std::reverse(ridge.begin()+1, ridge.end());
+                bool sound = fast_patch::triangulatePlanarLoops3D({ridge}, {{0,1,2,3}}, triangles, nullptr)
+                          && triangles.size() == 6;
+                const auto stored = [&](u32 i) { return Vec2d{f32(ridge[i].x), f32(ridge[i].y)}; };
+                for (size_t j = 0; j < triangles.size(); j += 3) {
+                    const auto a = triangles[j], b = triangles[j+1], c = triangles[j+2];
+                    sound &= planar::turn(stored(a), stored(b), stored(c)) == winding;
+                }
+                CHECK(sound, "The cap uses two oriented triangles at storage precision");
+            }
         }
 
         // 2. SurfacePatch (2/3/4/5-sided), SurfaceBuilder::buildSurfaceCell & buildSplineSurfaceFull
@@ -28800,6 +29006,25 @@ static void testSharedPwaCore(JobSystem& jobs) {
             spline_primitives::ProfileParams pp{}; pp.w = 40.0; pp.h = 40.0;
             SplineCageData sq{};
             spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Square, pp, sq);
+            SplineCageData seam;
+            seam.vertices = {{"a", {}}, {"b", {2, 0, 0}}, {"c", {-9e-11, 0, 0}}, {"d", {9e-11, 0, 0}}};
+            seam.segments = {{"ab", 0, 1}, {"bc", 1, 2}, {"cd", 2, 3}, {"da", 3, 0}};
+            seam.sequences = {{"ring", true, 0, {0, 1, 2, 3}}};
+            std::string error;
+            const auto report = spline_authoring::validateSpline(seam);
+            CHECK(!report.ok && !spline_authoring::validateSplineEdit(seam, &error) &&
+                  error == report.errors.front() && error == "sequence ring duplicates its first approximation point",
+                  "An endpoint run can hide a second copy of the closed seam");
+            seam.sequences.front().closed = false;
+            CHECK(spline_authoring::validateSplineEdit(seam, &error) && spline_authoring::validateSpline(seam).ok,
+                  "An open path may return to its origin");
+            seam.sequences.front().closed = true;
+            seam.vertices[2].pos.x = -2e-10;
+            CHECK(spline_authoring::validateSplineEdit(seam, &error) && spline_authoring::validateSpline(seam).ok,
+                  "Distinct samples before a collapsed closing run stay valid");
+            seam.vertices[2].id = "a";
+            CHECK(!spline_authoring::validateSplineEdit(seam, &error) && error == "duplicate vertex id a",
+                  "Indexed edits validate authored IDs before publication");
             const auto valOk = spline_authoring::validateSpline(sq);
             CHECK(valOk.ok && valOk.errors.empty() && valOk.vertices == 4u && valOk.segments == 4u,
                   "spline_authoring::validateSpline accepts valid square");

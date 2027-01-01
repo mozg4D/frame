@@ -177,20 +177,6 @@ u64 physicsHeapBytes(const SplinePhysicsTag& physics) {
     return bytes;
 }
 
-u64 sceneProgramHeapBytes(const SceneControlProgram& program) {
-    u64 bytes = stringHeapBytes(program.id) + stringHeapBytes(program.title) + stringHeapBytes(program.source) +
-                vectorHeapBytes(program.widgets) + vectorHeapBytes(program.formulas);
-    for (const auto& widget : program.widgets) {
-        bytes += stringHeapBytes(widget.id) + stringHeapBytes(widget.label) + stringHeapBytes(widget.kind) +
-                 stringHeapBytes(widget.targetEntity) + stringHeapBytes(widget.propertyPath) +
-                 stringHeapBytes(widget.command) + stringHeapBytes(widget.formula);
-    }
-    for (const auto& formula : program.formulas) {
-        bytes += stringHeapBytes(formula.targetEntity) + stringHeapBytes(formula.propertyPath) + stringHeapBytes(formula.expression);
-    }
-    return bytes;
-}
-
 bool guidLess(Guid128 lhs, Guid128 rhs) {
     return lhs.hi != rhs.hi ? lhs.hi < rhs.hi : lhs.lo < rhs.lo;
 }

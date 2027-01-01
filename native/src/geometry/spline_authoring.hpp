@@ -254,6 +254,8 @@ struct SplineValidationResult {
 
 SplineValidationResult validateSplineRaw(const RawValidationCage& raw);
 SplineValidationResult validateSpline(const SplineCageData& cage);
+// Generated cages own fresh IDs. Edits must also verify authored identifiers.
+bool validateSplineEdit(const SplineCageData& cage, std::string* error, bool generated = false);
 
 struct SplineCopyExtrudeArgs {
     bool                 extrude               = false;

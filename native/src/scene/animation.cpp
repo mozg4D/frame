@@ -1524,79 +1524,54 @@ struct MotionPath {
 
 } // namespace
 
-std::vector<SceneStore::TimedTransform> SceneStore::sampleWorldTransforms(
-        std::span<const EntityId> owners, f64 frame) const {
-    return queryWorldTransforms(owners, frame);
-}
-
-std::vector<SceneStore::TimedTransform> SceneStore::queryWorldTransforms(
-        std::span<const EntityId> owners, std::optional<f64> frame) const {
-    if (owners.empty() || owners.size() > count() || (frame && !std::isfinite(*frame))) return {};
+bool SceneStore::bindTimedGraph(std::span<const EntityId> owners, TimedGraph& out, bool nativeTracks) const {
     TargetGraph graph;
     graph.requested = owners;
-    if (!readTargetGraph(graph, true)) return {};
-
-    std::vector<editor::anim_edit::TimedGraphNode> nodes(graph.rows.size());
+    if (owners.empty() || owners.size() > count() || !readTargetGraph(graph, true)) return false;
+    out = {};
+    out.owners = std::move(graph.owners);
+    out.requested = std::move(graph.requestedRows);
+    out.nodes.resize(graph.rows.size());
     std::unordered_map<Guid128, u32, Guid128Hash> guidToNode;
-    guidToNode.reserve(graph.rows.size() * 2u + 1u);
+    if (nativeTracks) guidToNode.reserve(graph.rows.size());
     for (u32 i = 0; i < graph.rows.size(); ++i) {
-        const u32 s = handles_.toDense(graph.owners[i]);
-        auto& nd = nodes[i];
+        const u32 s = handles_.toDense(out.owners[i]);
+        auto& nd = out.nodes[i];
         nd.parent = graph.rows[i].parent;
         nd.targetSlot = graph.rows[i].object;
-        nd.flags = (kinds_[s] == EntityKind::Camera) ? editor::anim_edit::kGraphNodeCamera : 0u;
+        nd.flags = kinds_[s] == EntityKind::Camera ? editor::anim_edit::kGraphNodeCamera : 0u;
         nd.localMm = localTransforms_[s].millimetres();
         nd.pivotMm = localPivots_[s].millimetres();
-        guidToNode.emplace(guids_[s], i);
+        if (nativeTracks) guidToNode.emplace(guids_[s], i);
     }
-
-    std::vector<std::vector<anim::AxisKey>> axisStorage;
-    std::vector<editor::anim_edit::TimedGraphAxisTrack> trackRefs;
-    if (frame.has_value()) {
-        const auto& tracks = animation_.tracks();
-        axisStorage.reserve(tracks.size());
-        trackRefs.reserve(tracks.size());
-        for (const auto& tr : tracks) {
-            if (tr.channel > AnimChannelKind::SclZ || tr.keys.empty()) continue;
-            const auto it = guidToNode.find(tr.targetGuid);
-            if (it == guidToNode.end()) continue;
-            axisStorage.push_back(AnimationSystem::toAxisKeys(tr.keys));
-            editor::anim_edit::TimedGraphAxisTrack ref{};
-            ref.nodeSlot = it->second;
-            ref.psrAxis = static_cast<u8>(tr.channel);
-            ref.kind = anim::TrackKind::Number;
-            trackRefs.push_back(ref);
-        }
-        for (size_t i = 0; i < trackRefs.size(); ++i) {
-            trackRefs[i].keys = axisStorage[i];
-        }
+    if (!nativeTracks) return true;
+    for (const auto& tr : animation_.tracks()) {
+        if (tr.channel > AnimChannelKind::SclZ || tr.keys.empty()) continue;
+        const auto it = guidToNode.find(tr.targetGuid);
+        if (it == guidToNode.end()) continue;
+        const auto& keys = out.nativeKeys.emplace_back(AnimationSystem::toAxisKeys(tr.keys));
+        out.tracks.push_back({it->second, static_cast<u8>(tr.channel), anim::TrackKind::Number, keys});
     }
+    return true;
+}
 
-    editor::anim_edit::TimedGraphRequest req{};
-    req.mode = editor::anim_edit::TimedGraphMode::SampleTransforms;
-    req.morphEditActive = false;
-    req.fps = 1.0;
-    req.timeSecOrFrame = frame.value_or(0.0);
-    req.startFrame = 0.0;
-    req.endFrame = std::max(animation_.timeline().endFrame, req.timeSecOrFrame);
-    req.nodes = nodes;
-    req.requestedSlots = graph.requestedRows;
-    req.tracks = trackRefs;
+editor::anim_edit::Status SceneStore::TimedGraph::evaluate(editor::anim_edit::TimedGraphRequest request,
+                                                          editor::anim_edit::TimedGraphResult& result,
+                                                          std::string* error) const {
+    request.nodes = nodes;
+    request.requestedSlots = requested;
+    request.tracks = tracks;
+    return editor::anim_edit::evaluateTimedGraph(request, result, error);
+}
 
-    editor::anim_edit::TimedGraphResult out{};
-    if (editor::anim_edit::evaluateTimedGraph(req, out) != editor::anim_edit::Status::Ok ||
-        out.worldsMm.size() != owners.size()) {
-        return {};
-    }
-
-    std::vector<TimedTransform> samples;
-    samples.reserve(owners.size());
-    for (size_t i = 0; i < owners.size(); ++i) {
-        const u32 s = handles_.toDense(owners[i]);
-        const SceneFrame world = SceneFrame::fromMm(out.worldsMm[i]);
-        if (!world.finite()) return {};
-        samples.push_back({guids_[s], world});
-    }
+std::vector<SceneFrame> SceneStore::queryWorldTransforms(std::span<const EntityId> owners) const {
+    TimedGraph graph;
+    editor::anim_edit::TimedGraphResult result;
+    if (!bindTimedGraph(owners, graph, false) ||
+        graph.evaluate({}, result) != editor::anim_edit::Status::Ok) return {};
+    std::vector<SceneFrame> samples;
+    samples.reserve(result.worldsMm.size());
+    for (const auto& world : result.worldsMm) samples.push_back(SceneFrame::fromMm(world));
     return samples;
 }
 
@@ -1610,44 +1585,11 @@ bool SceneStore::sampleTimedTrajectory(EntityId owner,
         if (outError) *outError = "Entity not alive";
         return false;
     }
-    TargetGraph graph;
-    EntityId reqList[1]{owner};
-    graph.requested = reqList;
-    if (!readTargetGraph(graph, true) || graph.requestedRows.size() != 1u) {
+    TimedGraph graph;
+    if (!bindTimedGraph({&owner, 1}, graph, true)) {
         if (outError) *outError = "Transform dependency cycle";
         return false;
     }
-    std::vector<editor::anim_edit::TimedGraphNode> nodes(graph.rows.size());
-    std::unordered_map<Guid128, u32, Guid128Hash> guidToNode;
-    guidToNode.reserve(graph.rows.size() * 2u + 1u);
-    for (u32 i = 0; i < graph.rows.size(); ++i) {
-        const u32 s = handles_.toDense(graph.owners[i]);
-        auto& nd = nodes[i];
-        nd.parent = graph.rows[i].parent;
-        nd.targetSlot = graph.rows[i].object;
-        nd.flags = (kinds_[s] == EntityKind::Camera) ? editor::anim_edit::kGraphNodeCamera : 0u;
-        nd.localMm = localTransforms_[s].millimetres();
-        nd.pivotMm = localPivots_[s].millimetres();
-        guidToNode.emplace(guids_[s], i);
-    }
-    const auto& tracks = animation_.tracks();
-    std::vector<std::vector<anim::AxisKey>> axisStorage;
-    std::vector<editor::anim_edit::TimedGraphAxisTrack> trackRefs;
-    axisStorage.reserve(tracks.size());
-    trackRefs.reserve(tracks.size());
-    for (const auto& tr : tracks) {
-        if (tr.channel > AnimChannelKind::SclZ || tr.keys.empty()) continue;
-        const auto it = guidToNode.find(tr.targetGuid);
-        if (it == guidToNode.end()) continue;
-        axisStorage.push_back(AnimationSystem::toAxisKeys(tr.keys));
-        editor::anim_edit::TimedGraphAxisTrack ref{};
-        ref.nodeSlot = it->second;
-        ref.psrAxis = static_cast<u8>(tr.channel);
-        ref.kind = anim::TrackKind::Number;
-        trackRefs.push_back(ref);
-    }
-    for (size_t i = 0; i < trackRefs.size(); ++i) trackRefs[i].keys = axisStorage[i];
-
     editor::anim_edit::TimedGraphRequest req{};
     req.mode = editor::anim_edit::TimedGraphMode::Trajectory;
     req.morphEditActive = hasActiveMorphEditSession();
@@ -1657,10 +1599,7 @@ bool SceneStore::sampleTimedTrajectory(EntityId owner,
     req.startFrame = animation_.timeline().startFrame;
     req.endFrame = animation_.timeline().endFrame;
     req.sampleCount = sampleCount;
-    req.nodes = nodes;
-    req.requestedSlots = graph.requestedRows;
-    req.tracks = trackRefs;
-    return editor::anim_edit::evaluateTimedGraph(req, out, outError) == editor::anim_edit::Status::Ok;
+    return graph.evaluate(req, out, outError) == editor::anim_edit::Status::Ok;
 }
 
 Mat4d AnimationSystem::evaluateEntityWorldMm(const SceneStore& scene, EntityId id, f64 frame) const {

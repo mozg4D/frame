@@ -152,9 +152,11 @@ struct CameraBasis {
     Vec3d eye(f64 panX, f64 panY, Vec3d orbit, f64 nearDepth = 0) const noexcept {
         return fromView({-panX - orbit.x, -panY - orbit.y, 3.2 - orbit.z - nearDepth});
     }
-    Vec3d focusMm(f64 panX, f64 panY, Vec3d orbit, Vec3d center, f64 scale) const noexcept {
-        const auto p = fromView({-panX - orbit.x, -panY - orbit.y, -orbit.z});
+    static Vec3d worldMm(Vec3d p, Vec3d center, f64 scale) noexcept {
         return center + Vec3d{p.x / scale, p.y / scale, p.z / scale};
+    }
+    Vec3d focusMm(f64 panX, f64 panY, Vec3d orbit, Vec3d center, f64 scale) const noexcept {
+        return worldMm(fromView({-panX - orbit.x, -panY - orbit.y, -orbit.z}), center, scale);
     }
     void rebase(Vec3d oldCenter, Vec3d newCenter, f64 scale, Vec3d& pivot, Vec3d& orbit) const noexcept {
         const auto delta = (newCenter - oldCenter) * scale;
@@ -162,8 +164,7 @@ struct CameraBasis {
         orbit = orbit + toView(delta);
     }
     Vec3d positionMm(f64 panX, f64 panY, Vec3d orbit, Vec3d center, f64 scale) const noexcept {
-        const auto p = eye(panX, panY, orbit);
-        return center + Vec3d{p.x / scale, p.y / scale, p.z / scale};
+        return worldMm(eye(panX, panY, orbit), center, scale);
     }
 };
 enum class CameraAngles : u8 { View, Scene };

@@ -1645,9 +1645,9 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 }
                 return {false, "Mesh diagnostics unavailable without GPU host", {}, "UNAVAILABLE"};
             }
-            const auto* mesh = inspectionMesh(scene, *meshes, eid);
-            if (!mesh) return {false, "Object has no mesh", {}, "UNSUPPORTED"};
-            const CanonicalMesh& cm = *mesh;
+            const u32 mi = inspectionMeshIndex(scene, meshes, eid);
+            if (mi >= meshes->size()) return {false, "Object has no mesh", {}, "UNSUPPORTED"};
+            const CanonicalMesh& cm = (*meshes)[mi];
             bool hasRequestedCorners = false;
             std::vector<u32> requestedCorners;
             if (const ValueArgument cStr{args, "corners"}; cStr && !cStr.emptyText()) {
@@ -1910,28 +1910,27 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Mesh not available"};
             const u32 sl = scene.toDense(id);
-            const u32 mi = scene.meshIndices()[sl];
-            const bool wantGeom = CommandBus::getArg<bool>(args, "geometry") ? *CommandBus::getArg<bool>(args, "geometry") : false;
+            if (!meshes && state->effects) return suspendHostCommand(*state, scene, args);
+            Mat4d placement;
+            const u32 mi = inspectionMeshIndex(scene, meshes, id, &placement);
+            if (mi == kInvalidU32) return {false, "Object has no mesh", {}, "UNSUPPORTED"};
+            const auto* geometry = CommandBus::getArg<bool>(args, "geometry");
+            const bool wantGeom = geometry && *geometry;
+            const auto summary = [&](u32 vc, u32 tc, const Aabb3f& local) {
+                PointBounds bounds;
+                bounds.addBox(placement, local);
+                if (!vc || bounds.empty()) return CommandResult{false, "Object has no mesh", {}, "UNSUPPORTED"};
+                return CommandResult::fields({{"id", scene.guids()[sl].toHex()},
+                    {"vertices", vc}, {"vertexCount", vc}, {"triangles", tc}, {"triangleCount", tc},
+                    {"bounds", reply::record({{"min", reply::xyz(bounds.min * 1000.0)},
+                                               {"max", reply::xyz(bounds.max * 1000.0)}})}}, id);
+            };
             if (!meshes) {
-                if (state->effects) {
-                    return suspendHostCommand(*state, scene, args);
-                }
                 HostMeshMeta meta{};
-                if (!scene.resolveMeshMeta(mi, meta)) return {false, "Entity has no polygon mesh"};
-                if (!wantGeom && !args.contains("cells")) {
-                    const Vec3d originMm = scene.meshLocalOrigin(mi) * 1000.0;
-                    const auto world = [originMm](Vec3f v) {
-                        return reply::xyz(Vec3d{v.x, v.y, v.z} * 1000.0 + originMm);
-                    };
-                    return CommandResult::fields({{"id", scene.guids()[sl].toHex()},
-                        {"vertices", meta.vertexCount}, {"vertexCount", meta.vertexCount},
-                        {"triangles", meta.triCount}, {"triangleCount", meta.triCount},
-                        {"bounds", reply::record({{"min", world(meta.localBounds.min)}, {"max", world(meta.localBounds.max)}})}}, id);
-                }
-                return {false, "Mesh not available"};
+                if (!scene.resolveMeshMeta(mi, meta)) return {false, "Object has no mesh", {}, "UNSUPPORTED"};
+                if (wantGeom || args.contains("cells")) return {false, "Mesh not available"};
+                return summary(meta.vertexCount, meta.triCount, meta.localBounds);
             }
-            if (!scene.ensureFullPatchMeshes(*meshes, id)) return {false, "Cannot resolve full patch detail"};
-            if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
             const CanonicalMesh& cm = (*meshes)[mi];
             const u32 tc = static_cast<u32>(cm.indices.size() / 3u);
             std::vector<f32> posMm;
@@ -1942,14 +1941,9 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 ? extractCanonicalLogicalMesh(cm, posMm, logIdx, allFinite, indicesValid)
                 : countCanonicalLogicalVertices(cm);
 
-            const Vec3d originMm = cm.localOrigin * 1000.0;
-            const auto world = [originMm](Vec3f v) {
-                return reply::xyz(Vec3d{v.x, v.y, v.z} * 1000.0 + originMm);
-            };
-            auto result = CommandResult::fields({{"id", scene.guids()[sl].toHex()},
-                {"vertices", vc}, {"vertexCount", vc}, {"triangles", tc}, {"triangleCount", tc},
-                {"bounds", reply::record({{"min", world(cm.bounds.min)}, {"max", world(cm.bounds.max)}})}}, id);
-            if (wantGeom) {
+            auto result = summary(vc, tc, cm.bounds);
+            if (wantGeom && result.ok) {
+                const Vec3d originMm = cm.localOrigin * 1000.0;
                 const Vec3d* volOrig = CommandBus::getArg<Vec3d>(args, "volumeOrigin");
                 diag::MeshDiagReport mrep{};
                 std::string merr;

@@ -331,6 +331,12 @@ struct TimedGraphAxisTrack {
     std::span<const anim::AxisKey> keys;
 };
 
+bool validAxisKeys(std::span<const anim::AxisKey> keys) noexcept;
+// ANTG track records are shared by synchronous graph queries and suspended
+// session reads. The returned spans borrow keyStorage for the evaluation.
+bool readTimedTracks(std::span<const u8> bytes, u32 count, u32 nodeCount,
+                     std::vector<TimedGraphAxisTrack>& tracks, std::vector<anim::AxisKey>& keyStorage);
+
 struct TimedGraphRequest {
     TimedGraphMode                        mode            = TimedGraphMode::SampleTransforms;
     bool                                  morphEditActive = false;
@@ -344,6 +350,8 @@ struct TimedGraphRequest {
     std::span<const TimedGraphNode>       nodes;
     std::span<const u32>                  requestedSlots; // mode 0: target entities; mode 1: [ownerSlot]
     std::span<const TimedGraphAxisTrack>  tracks;
+
+    f64 frameFromSeconds() const noexcept;
 };
 
 struct TrajectoryKeySample {

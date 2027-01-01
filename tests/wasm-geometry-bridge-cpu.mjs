@@ -114,6 +114,7 @@ async function allocatorProbe() {
       frame_wasm_spline_samples_v1(p,rows,kind,out,capacity) {
         const n=ex.frame_wasm_spline_samples_v1(p,rows,kind,out,capacity);
         if(kind===0&&state.knotBatches){state.knotBatches.push(rows);ex.memory.grow(1);}
+        if(kind&&state.sampleBatches){state.sampleBatches.push(rows);ex.memory.grow(1);}
         return n;
       },
       frame_wasm_clearance_closest: capture(ex.frame_wasm_clearance_closest),
@@ -466,10 +467,15 @@ export async function wasmGeometryBridgeCPU() {
     assert.equal(values[n],-1);
     assert.ok(fresh.knotBatches.some(rows=>rows>1));
     assert.equal(fresh.knotBatches.reduce((a,b)=>a+b,0),edgeSubdivs.filter(n=>n>1).length);
+    fresh.sampleBatches=[];
+    const requests=fp.cageEdgeIds.map((id,i)=>({id,count:edgeSubdivs[i],kind:1}));
+    const sampled=fresh.core.sampleSplineEdges(sphere.data,requests);
+    assert.ok(fresh.sampleBatches.some(n=>n>1));
+    assert.equal(fresh.sampleBatches.reduce((a,b)=>a+b,0),requests.length);
     let k=0;
     for(let i=0;i<edgeSubdivs.length;i++){
-      const count=edgeSubdivs[i],id=fp.cageEdgeIds[i];
-      const row=core.fastPatchEdge(sphere.data,id,count,1);
+      const count=edgeSubdivs[i],row=sampled[i];
+      assert.equal(row.length,count+1);
       for(let j=1;j<count;j++)assert.equal(values[k++],row[j].t);
     }
     assert.equal(k,n);

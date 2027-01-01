@@ -284,16 +284,11 @@ void EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
                                           u32 viewH,
                                           f32 uiScale,
                                           SceneStore& scene,
-                                          editor::CommandBus& bus,
                                           render::MaterialSystem& matSys,
-                                          const render::CullStats& cullStats,
-                                          const gpu::GpuProfiler& profiler,
-                                          const std::string& adapterName,
                                           const EditorUiState& state,
                                           std::span<CanonicalMesh> meshes,
                                           const mesh_edit::ComponentSelection* compSel) {
     const f32 sc = std::max(uiScale, 0.5f);
-    (void)cullStats; (void)profiler; (void)adapterName; (void)state;
     const f32 W  = static_cast<f32>(std::max(viewW, 1u));
     const f32 H  = static_cast<f32>(std::max(viewH, 1u));
     const Vec4f fullRect{0.0f, 0.0f, W, H};
@@ -317,27 +312,8 @@ void EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
     root.dir       = FlexDir::Column;
     root.widthDip  = W / sc;
     root.heightDip = H / sc;
-    const bool fullBleed = (kind == StandaloneToolKind::UvEditor || kind == StandaloneToolKind::Doc);
-    root.padX      = fullBleed ? 0.0f : 12.0f;
-    root.padY      = fullBleed ? 0.0f : 10.0f;
-    root.gap       = fullBleed ? 0.0f : 6.0f;
-    constexpr f32 controlHeight = 20.0f;
-    size_t firstRow = 0, endRow = 0;
-    if (kind == StandaloneToolKind::SceneControl) {
-        root.bgColor = packRgba8(0x20, 0x20, 0x20, 255);
-        root.clipChildren = true;
-        size_t count = 0;
-        for (const auto& prog : scene.programs().all())
-            if (prog.enabled && !prog.widgets.empty()) count += prog.widgets.size() + 1;
-        const f64 pitch = controlHeight + root.gap;
-        const f64 height = std::max(0.f, root.heightDip - 2 * root.padY);
-        const f64 maximum = std::max(0.0, count * pitch - root.gap - height);
-        controlScrollDip_ = std::clamp(controlScrollDip_ - input.wheelDelta * pitch * 3, 0.0, maximum);
-        firstRow = static_cast<size_t>(std::floor(controlScrollDip_ / pitch));
-        endRow = static_cast<size_t>(std::ceil((controlScrollDip_ + height) / pitch));
-        root.scrollOffsetYDip = static_cast<f32>(controlScrollDip_ - firstRow * pitch);
-    }
-    else if (kind == StandaloneToolKind::Doc)     root.bgColor = packRgba8(0x1B, 0x1B, 0x1B, 255);
+    root.padX = root.padY = root.gap = 0.0f;
+    if (kind == StandaloneToolKind::Doc) root.bgColor = packRgba8(0x1B, 0x1B, 0x1B, 255);
     uiTree.beginBox(root);
 
     u32 uvCanvasNode = 0;
@@ -379,58 +355,10 @@ void EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
                          FontKind::Mono, 14.0f, palette::kTextEdit);
         }
         uiTree.endBox();
-    } else if (kind == StandaloneToolKind::UvEditor) {
+    } else {
         BoxStyle cv{}; cv.flexGrow = 1.0f; cv.bgColor = packRgba8(0x19, 0x1B, 0x1F, 255); cv.interactive = true;
         uvCanvasNode = uiTree.beginBox(cv);
         uiTree.endBox();
-    } else if (kind == StandaloneToolKind::SceneControl) {
-        size_t row = 0, index = 0;
-        BoxStyle wr{};
-        wr.dir = FlexDir::Row;
-        wr.align = Align::Center;
-        wr.justify = Justify::SpaceBetween;
-        wr.heightDip = controlHeight;
-        wr.flexShrink = 0;
-        for (const auto& prog : scene.programs().all()) {
-            if (row >= endRow) break;
-            if (!prog.enabled || prog.widgets.empty()) continue;
-            if (row >= firstRow) {
-                uiTree.beginBox(wr);
-                uiTree.addText(truncStr(prog.title, 40), FontKind::Mono, 14.0f, palette::kTabTopLine);
-                uiTree.endBox();
-            }
-            ++row;
-            const auto first = firstRow > row ? firstRow - row : 0;
-            const auto end = std::min(endRow - row, prog.widgets.size());
-            for (auto j = first; j < end; ++j) {
-                const auto& w = prog.widgets[j];
-                const u32 wIdx = static_cast<u32>(index + j);
-                uiTree.beginBox(wr);
-                uiTree.addText(truncStr(w.label, 22), FontKind::Mono, 14.0f, palette::kTextEdit);
-                if (w.kind == "slider") {
-                    BoxStyle sg{}; sg.dir = FlexDir::Row; sg.align = Align::Center; sg.gap = 3.0f; uiTree.beginBox(sg);
-                    uiTree.addButton("-", {kActWidgetDecrease, wIdx}, false, 14.0f, 4, 1.0f);
-                    uiTree.addText(fmtCompact(w.value, 2), FontKind::Mono, 14.0f, palette::kAxisY);
-                    uiTree.addButton("+", {kActWidgetIncrease, wIdx}, false, 14.0f, 4, 1.0f);
-                    uiTree.endBox();
-                } else if (w.kind == "toggle") {
-                    uiTree.addButton(w.boolVal ? "ON" : "OFF", {kActWidgetActivate, wIdx}, w.boolVal, 14.0f, 5, 1.5f);
-                } else {
-                    uiTree.addButton("Run", {kActWidgetActivate, wIdx}, false, 14.0f, 5, 1.5f);
-                }
-                uiTree.endBox();
-            }
-            index += prog.widgets.size();
-            row += prog.widgets.size();
-        }
-        if (!row) {
-            const size_t cols = static_cast<size_t>(std::max(28, static_cast<int>((W / sc - 24.0f) / 8.2f)));
-            for (const auto& ln : wrapWords(
-                     "Scene Control runs AI-written code that can extend any part of Frame: add interfaces, tools, custom objects and behavior. Tell your AI assistant what you want and ask it to use Scene Control.",
-                     cols)) {
-                uiTree.addText(ln, FontKind::Mono, 14.0f, palette::kTextDim);
-            }
-        }
     }
 
     uiTree.endBox();
@@ -576,45 +504,15 @@ void EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
         desiredStandaloneCursor_ = uvPanning_ ? gpu::CursorKind::SizeAll : gpu::CursorKind::Hand;
     }
 
-    if (actClicked == kActWidgetDecrease || actClicked == kActWidgetActivate || actClicked == kActWidgetIncrease) {
-        size_t index = click.index;
-        const auto& programs = scene.programs().all();
-        for (size_t i = 0; i < programs.size(); ++i) {
-            const auto& prog = programs[i];
-            if (!prog.enabled) continue;
-            if (index >= prog.widgets.size()) {
-                index -= prog.widgets.size();
-                continue;
-            }
-            const auto& w = prog.widgets[index];
-            if (w.kind == "slider" || w.kind == "toggle") {
-                f64 value = w.value;
-                if (w.kind == "slider") {
-                    if (!(w.minVal <= w.maxVal)) break;
-                    const f64 step = w.step > 0 ? w.step : (w.maxVal - w.minVal) * 0.05;
-                    const f64 mult = input.shiftDown ? 5.0 : (input.ctrlDown ? 0.2 : 1.0);
-                    value = std::clamp(w.value + (actClicked == kActWidgetDecrease ? -step : step) * mult, w.minVal, w.maxVal);
-                    if (value == w.value) break;
-                }
-                const SceneControlProgram before = prog;
-                auto& edit = scene.programs().allMut()[i];
-                if (w.kind == "slider") edit.widgets[index].value = value;
-                else edit.widgets[index].boolVal = !w.boolVal;
-                scene.evaluateSceneControlProgramWithUndo(edit, "Scene Control Widget", &before);
-            } else if (!w.command.empty() && bus.hasCommand(w.command)) {
-                bus.dispatch(w.command);
-            }
-            break;
-        }
-    } else if (actClicked == kActDocBodyClick) {
+    if (actClicked == kActDocBodyClick) {
         editingDoc_ = true;
         docCaret_   = scene.documentation().text().size();
         scene.documentation().sealUndoBarrier();
     }
 
-    if (kind != StandaloneToolKind::UvEditor) {
+    if (kind == StandaloneToolKind::Doc) {
         const u32 hovAct = uiTree.hoveredAction().id;
-        if (kind == StandaloneToolKind::Doc && editingDoc_) {
+        if (editingDoc_) {
             desiredStandaloneCursor_ = gpu::CursorKind::IBeam;
         } else if (hovAct != 0u) {
             desiredStandaloneCursor_ = gpu::CursorKind::Hand;

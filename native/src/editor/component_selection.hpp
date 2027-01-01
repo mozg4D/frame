@@ -168,35 +168,6 @@ struct GizmoEligibility {
     u8   resolvedViewDragOp = 0; // 0=Move, 1=Rotate, 2=Scale
 };
 
-enum class PointerAction : u8 {
-    None                           = 0,
-    ToolIntercept                  = 1,
-    Marquee                        = 2,
-    GizmoExplicitScale             = 3,
-    SplineControlDrag              = 4,
-    PolyVertexSelectedDrag         = 5,
-    GizmoCenterOrBody              = 6,
-    SceneHelperSelect              = 7,
-    ViewportNavigateOrClickOnRelease = 8,
-    GizmoSkew                      = 9,
-};
-
-struct PointerPriorityInput {
-    bool isAltDown             = false;
-    bool isCtrlOrMeta          = false;
-    bool isShift               = false;
-    bool toolActive            = false;
-    bool isOrthoView           = false;
-    Mode mode                  = Mode::Object;
-    bool hitGizmoScaleArm      = false;
-    bool hitGizmoOther         = false;
-    bool hitSceneHelper        = false;
-    bool hitSplineHandle       = false;
-    bool hitSplineVertex       = false;
-    bool hitSplineSelected     = false;
-    bool hitPolyVertexSelected = false;
-};
-
 struct ClickStackQuery {
     f64  x               = 0.0;
     f64  y               = 0.0;
@@ -303,7 +274,6 @@ void convertSplineSegmentsToVertices(std::span<const u32> selectedSegs,
                                      std::vector<u32>& outVerts);
 
 GizmoEligibility    evaluateGizmoEligibility(const GizmoEligibilityInput& in) noexcept;
-PointerAction       resolvePointerPriority(const PointerPriorityInput& in) noexcept;
 bool                shouldAdvanceClickStack(const ClickStackQuery& q) noexcept;
 ComponentMissAction resolveComponentMiss(Mode mode,
                                          SetOp op,

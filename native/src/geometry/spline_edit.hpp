@@ -3,6 +3,9 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "geometry/spline_authoring.hpp"
+#include "geometry/fast_patch_topology.hpp"
+
+#include <unordered_map>
 
 #include <functional>
 #include <span>
@@ -81,7 +84,33 @@ SplineCageData makeSplineWithHole(f64 outerRadius = 1.2, f64 innerRadius = 0.55,
 
 Vec3d evalCubic(Vec3d p0, Vec3d h0Rel, Vec3d h1Rel, Vec3d p1, f64 t);
 
-void sampleSegment(const SplineCageData& cage, u32 segIdx, u32 subdiv, std::vector<Vec3d>& outPts);
+// Retain authored curve samples only. Straight CAD spans borrow their
+// endpoints without one heap allocation per line.
+struct SplineSampleCache {
+    struct Curve {
+        u32 a, b, count;
+        f64 angle;
+        Vec3d ha, hb;
+        std::vector<fast_patch::EdgeArcSample> points;
+    };
+    std::unordered_map<u32, Curve> curves;
+    std::array<fast_patch::EdgeArcSample, 2> line{};
+    std::vector<u8> membership;
+    u64 revision = 0;
+    size_t vertexCount = 0, edgeCount = 0;
+    void sync(const SplineCageData& cage, u64 currentRevision);
+};
+
+struct SplineDisplay {
+    const SplineCageData& cage;
+    SplineSampleCache& cache;
+    SplineDisplayPlan plan{};
+    mutable std::optional<ExpansionBudget> allocation{};
+
+    // The row is borrowed until the next call for this owner.
+    std::span<const fast_patch::EdgeArcSample> segment(u32 edge) const;
+    std::span<const u8> cellEdges() const;
+};
 
 Aabb3f           computeCageAabb(const SplineCageData& cage);
 BoundingSphere4f computeCageSphere(const SplineCageData& cage);
@@ -94,7 +123,7 @@ using ProjectWorldFn = std::function<bool(Vec3d worldPos, Vec2f& outScreenPx)>;
 
 // Priority matches Frame contract: explicit Bezier handles of selected vertices > vertices > cubic curve segments.
 // pickMask: bit0 = Handles (1), bit1 = Vertices (2), bit2 = Segments (4); default 7 = all.
-SplinePickHit pickSplineControl(const SplineCageData& cage,
+SplinePickHit pickSplineControl(const SplineDisplay& display,
                                 const SplineSelection& currentSel,
                                 const Mat4d& ownerWorld,
                                 const ProjectWorldFn& projectWorld,

@@ -98,6 +98,8 @@ struct GizmoDrawList {
 namespace gizmo_math {
 
 inline constexpr f32 kGizmoArmDip      = 75.0f;
+inline constexpr f64 kGizmoFlatExtent  = 3.35;
+inline constexpr f64 kGizmo3DExtent    = 10.0;
 inline constexpr f32 kIdleAlphaNormal  = 0.40f;
 inline constexpr f32 kIdleAlphaPlane   = 0.50f;
 inline constexpr f32 kIdleAlphaRot     = 0.45f;
@@ -119,6 +121,18 @@ struct CurveGizmoPartSpec {
     const char* name;      // "S", "X", "Y", "SX", "SY", "XY", "RZ"
     const f64*  xyPairs;   // 2 * pointCount doubles (triangles: pointCount % 3 == 0)
     u32         pointCount;
+};
+
+struct FlatGizmoSpec {
+    const CurveGizmoPartSpec& curve;
+    const GizmoMeshSpec&       mesh;
+
+    Vec3d point(GizmoFlatPlane plane, u32 i) const noexcept {
+        const f64 u = curve.xyPairs[i * 2u], v = curve.xyPairs[i * 2u + 1u];
+        if (plane == GizmoFlatPlane::XY) return {u, v, 0.0};
+        if (plane == GizmoFlatPlane::XZ) return {u, 0.0, -v};
+        return {0.0, v, -u};
+    }
 };
 
 struct ProjectedGizmoShape {
@@ -172,20 +186,13 @@ inline u32 packHexRgb(u32 hex, f32 alpha) noexcept {
 
 std::span<const GizmoMeshSpec> canonical3DGizmoSpecs() noexcept;
 std::span<const CurveGizmoPartSpec> canonicalCurveGizmo2DSpecs() noexcept;
+std::span<const FlatGizmoSpec> canonicalFlatGizmoSpecs(GizmoFlatPlane plane) noexcept;
 
 bool pointInTriangle2D(Vec2f p, Vec2f a, Vec2f b, Vec2f c) noexcept;
 GizmoPart hitTestShapes2D(std::span<const ProjectedGizmoShape> shapes, f32 mouseX, f32 mouseY) noexcept;
 
-// Canonical reflection signs (D2):
-// mode3D = !isOrtho || isObjectSpace.
-// In 3D mode: dot(eye - pivot, axis) >= 0 ? +1 : -1 (in Ortho+Object, eyeDir = -camForward).
-// In flat 2D ortho mode (!mode3D): always {+1, +1, +1}.
-std::array<f64, 3> computeReflectionSigns(bool mode3D,
-                                          bool isOrtho,
-                                          Vec3d camEye,
-                                          Vec3d camForward,
-                                          Vec3d pivot,
-                                          const Mat4d& basis) noexcept;
+// A flat gizmo never reflects. A 3D gizmo faces the supplied camera direction.
+std::array<f64, 3> computeReflectionSigns(bool mode3D, Vec3d toEye, const Mat4d& basis) noexcept;
 
 // Unit-homogeneous projection callback adapter for building 3D OR flat 2D ortho gizmo shapes (D1).
 struct GizmoProjectCallback {

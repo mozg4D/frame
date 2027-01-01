@@ -12,12 +12,10 @@
 #include <shlwapi.h>
 #include <system_error>
 
-#if defined(FRAME_HAS_WEBVIEW2) && FRAME_HAS_WEBVIEW2
 #include <WebView2.h>
 #include <wrl/client.h>
 #include <wrl/event.h>
 #include <oleauto.h>
-#endif
 
 #include <algorithm>
 #include <charconv>
@@ -63,7 +61,6 @@ std::string wideToUtf8(std::wstring_view w) {
 using hash::FrameValue;
 using unicode::jsonEscape;
 
-#if defined(FRAME_HAS_WEBVIEW2) && FRAME_HAS_WEBVIEW2
 
 constexpr wchar_t kControlShellUrl[] = L"https://frame-control.local/index.html";
 constexpr wchar_t kSurfaceHostName[] = L"frameSurfaces";
@@ -264,47 +261,7 @@ label{display:inline-flex;align-items:center;gap:6px}
 
 const post = msg => window.chrome?.webview?.postMessage(JSON.stringify(msg));
 const pendingNative = new Map();
-// A control can reset its preview, await a transaction, then correct followers.
-// Mark calls from the release event and its reply microtasks only. Independent
-// timers must not keep the scene waiting for an ever-growing request queue.
-const turn = new MessageChannel();
-let change = null, turnId = 0, reqSerial = 0;
-function finishChange() {
-  if (change?.deferred) post({ type: 'controlSettled' });
-  change = null;
-}
-function beginReplyTurn() {
-  change.issuing = true;
-  turn.port2.postMessage(++turnId);
-}
-turn.port1.onmessage = ({data}) => {
-  if (!change || data !== turnId) return;
-  change.issuing = false;
-  if (!change.waiting.size) finishChange();
-};
-function observeRange(root) {
-  function begin(event) {
-    if (event.target?.type !== 'range') return;
-    finishChange();
-    change = {root, waiting: new Set(pendingNative.keys()), deferred: false};
-    beginReplyTurn();
-  }
-  function input(event) { if (event.target?.type === 'range') finishChange(); }
-  root.addEventListener('change', begin, true);
-  root.addEventListener('input', input, true);
-  return () => {
-    root.removeEventListener('change', begin, true);
-    root.removeEventListener('input', input, true);
-    if (change?.root === root) finishChange();
-  };
-}
-function postCommand(message) {
-  if (change?.issuing) {
-    change.waiting.add(message.id);
-    message.deferFrame = change.deferred = true;
-  }
-  post(message);
-}
+let reqSerial=0;
 
 function unwrapCallResponse(raw) {
   let obj = raw;
@@ -334,19 +291,19 @@ function unwrapCallResponse(raw) {
   return obj.guid ? { ...obj, hash: obj.guid } : obj;
 }
 
-function nativeCall(tool, args = {}) {
+function nativeCall(tool, args = {}, guard, controlGesture, deferFrame) {
   const id = 'ai_' + (++reqSerial);
   return new Promise((resolve, reject) => {
     pendingNative.set(id, { resolve, reject, kind: 'call' });
-    postCommand({ type: 'aiCall', id, tool, args: args ?? {} });
+    post({ type: 'aiCall', id, tool, args: args ?? {}, controlGesture, deferFrame });
   });
 }
 
-function nativeBatch(calls, { stopOnError = true, atomic = false } = {}) {
+function nativeBatch(calls, { stopOnError = true, atomic = false } = {}, controlGesture, deferFrame) {
   const id = 'ai_' + (++reqSerial);
   return new Promise((resolve, reject) => {
     pendingNative.set(id, { resolve, reject, kind: 'batch' });
-    postCommand({ type: 'aiBatch', id, calls: calls || [], stopOnError: !!stopOnError, atomic: !!atomic });
+    post({ type: 'aiBatch', id, calls: calls || [], stopOnError: !!stopOnError, atomic: !!atomic, controlGesture, deferFrame });
   });
 }
 
@@ -379,8 +336,8 @@ const FrameSceneControl = (() => {
   const layoutKeys = ['anchor','x','y','right','bottom','width','height','minWidth','minHeight','maxWidth','maxHeight'];
   const {entries,makeDefaultConfig,validateOpts,computeOverlayRect,surfaceSnapshot,register,list,
    autoEntries,defaultMounted,mountDefaultInto,clearMounted,releaseSlot,syncSlotNav,invokeMount,
-   effectiveDefaultOverlay,resolvedModeOf,allowsNavigation,report}=createControlSurfaces({
-    readDefaultMode:()=>defaultMode, isInline:()=>hostMetrics.playerInline, observeRange,
+   effectiveDefaultOverlay,resolvedModeOf,allowsNavigation,report,observeRange}=createControlSurfaces({
+    readDefaultMode:()=>defaultMode, isInline:()=>hostMetrics.playerInline, onControlSettled:()=>post({type:'controlSettled'}),
     validateSurface(opts,isPatch) {
       const entries = host.validate(isPatch,...Object.entries(opts).flat());
       if (typeof entries === 'string') throw TypeError(entries);
@@ -429,6 +386,12 @@ R"FRAME_SC_1B(
     return surfaceSnapshot(entry, rMode, isOpen, rect);
   }
 
+  const controlInput={};
+  observeRange(declEl,controlInput);
+  function sendWidget(message){
+    const send=controlGesture=>post({...message,type:'declWidget',controlGesture});
+    if(controlInput.issue)controlInput.issue(send);else send();
+  }
   function renderDeclarative() {
     declEl.innerHTML = '';
     const autos = autoEntries();
@@ -457,14 +420,14 @@ R"FRAME_SC_1B(
           inp.type = 'range';
           inp.min = String(w.min ?? 0);
           inp.max = String(w.max ?? 1);
-          inp.step = String(w.step > 1e-6 ? w.step : Math.max(0.01, ((w.max ?? 1) - (w.min ?? 0)) * 0.01));
+          inp.step = w.step > 0 ? String(w.step) : 'any';
           inp.value = String(w.value ?? 0);
           const val = document.createElement('span');
           val.className = 'decl-val';
-          val.textContent = Number(inp.value).toFixed(2);
+          val.textContent = inp.value;
           inp.oninput = () => {
-            val.textContent = Number(inp.value).toFixed(2);
-            post({ type: 'declWidget', programId: prog.id, widgetId: w.id, kind: 'slider', value: Number(inp.value) });
+            val.textContent = inp.value;
+            sendWidget({ programId: prog.id, widgetId: w.id, kind: 'slider', value: Number(inp.value) });
           };
           row.append(inp, val);
         } else if (w.kind === 'toggle') {
@@ -474,13 +437,13 @@ R"FRAME_SC_1B(
           btn.onclick = () => {
             state = !state;
             btn.textContent = state ? 'ON' : 'OFF';
-            post({ type: 'declWidget', programId: prog.id, widgetId: w.id, kind: 'toggle', boolVal: state });
+            sendWidget({ programId: prog.id, widgetId: w.id, kind: 'toggle', boolVal: state });
           };
           row.append(btn);
         } else {
           const btn = document.createElement('button');
           btn.textContent = 'Run';
-          btn.onclick = () => post({ type: 'declWidget', programId: prog.id, widgetId: w.id, kind: 'button', command: w.command || '' });
+          btn.onclick = () => sendWidget({ programId: prog.id, widgetId: w.id, kind: 'button', command: w.command || '' });
           row.append(btn);
         }
         box.append(row);
@@ -904,7 +867,6 @@ window.chrome?.webview?.addEventListener('message', ev => {
     const p = pendingNative.get(msg.id);
     if (!p) return;
     pendingNative.delete(msg.id);
-    if (change?.waiting.delete(msg.id)) beginReplyTurn();
     try {
       if (p.kind === 'listTools') p.resolve(msg.result?.tools || msg.result || []);
       else if (p.kind === 'batch') p.resolve(msg.result);
@@ -924,7 +886,7 @@ window.chrome?.webview?.addEventListener('message', ev => {
       playing: !!msg.playing
     };
     plans.invalidate({ document: docChanged });
-    if (docChanged) { finishChange(); FrameSceneControl.reset(); }
+    if (docChanged) FrameSceneControl.reset();
     FrameSceneControl.setDeclarative(msg.declarativePrograms || []);
     runtime.reconcile();
     publishStatus();
@@ -1332,7 +1294,6 @@ LRESULT CALLBACK sceneControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
     }
 }
 
-#endif // FRAME_HAS_WEBVIEW2
 
 } // namespace
 
@@ -1345,14 +1306,6 @@ SceneControlHost::~SceneControlHost() {
     CloseHandle(workReady_);
 }
 
-bool SceneControlHost::isCompiledWithWebView2() const {
-#if defined(FRAME_HAS_WEBVIEW2) && FRAME_HAS_WEBVIEW2
-    return true;
-#else
-    return false;
-#endif
-}
-
 std::string SceneControlHost::lastError() const {
     std::lock_guard<std::mutex> lk(stateMutex_);
     return lastError_;
@@ -1361,7 +1314,7 @@ std::string SceneControlHost::lastError() const {
 editor::CommandResult SceneControlHost::idleStatus() const {
     using namespace editor::reply;
     auto value = object(7);
-    field(value, "available", isCompiledWithWebView2());
+    field(value, "available", !hasInitError());
     field(value, "runtime", "webview2");
     field(value, "ready", shellReady_.load());
     field(value, "open", windowVisible_.load());
@@ -1372,14 +1325,12 @@ editor::CommandResult SceneControlHost::idleStatus() const {
 }
 
 bool SceneControlHost::open(HWND ownerHwnd) {
-    if (!isCompiledWithWebView2()) return false;
     if (!ensureThreadStarted(ownerHwnd, true)) return false;
     enqueueShowCommand(true, true);
     return true;
 }
 
 bool SceneControlHost::ensureBackgroundRuntime(HWND ownerHwnd) {
-    if (!isCompiledWithWebView2()) return false;
     return ensureThreadStarted(ownerHwnd, false);
 }
 
@@ -1469,7 +1420,6 @@ void SceneControlHost::shutdown() {
 }
 
 bool SceneControlHost::ensureThreadStarted(HWND ownerHwnd, bool showInitially) {
-#if defined(FRAME_HAS_WEBVIEW2) && FRAME_HAS_WEBVIEW2
     bool expected = false;
     if (threadStarted_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         stopRequested_.store(false, std::memory_order_release);
@@ -1479,12 +1429,7 @@ bool SceneControlHost::ensureThreadStarted(HWND ownerHwnd, bool showInitially) {
             staThreadMain(ownerHwnd, showInitially);
         });
     }
-    return true;
-#else
-    (void)ownerHwnd;
-    (void)showInitially;
-    return false;
-#endif
+    return !hasInitError();
 }
 
 void SceneControlHost::enqueueToWeb(std::string jsonUtf8) {
@@ -1505,7 +1450,6 @@ void SceneControlHost::enqueueShowCommand(bool show, bool focus) {
 }
 
 void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
-#if defined(FRAME_HAS_WEBVIEW2) && FRAME_HAS_WEBVIEW2
     const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const bool didCoInit = SUCCEEDED(coHr);
 
@@ -2321,16 +2265,11 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
     ownerHwnd_.store(nullptr, std::memory_order_release);
     windowVisible_.store(false, std::memory_order_release);
     if (didCoInit) CoUninitialize();
-#else
-    (void)ownerHwnd;
-    (void)showInitially;
-#endif
 }
 
 void SceneControlHost::syncDocument(const SceneStore& scene, const hash::FrameValue& programs,
                                     u64 documentToken,
                                     bool documentChanged) {
-    if (!isCompiledWithWebView2()) return;
 
     // WebView2 consumes the resolved plan. Unrelated author data and
     // unreferenced module text stay in the document.
@@ -2338,6 +2277,7 @@ void SceneControlHost::syncDocument(const SceneStore& scene, const hash::FrameVa
     if (!editor::author::appendFrameValueJson(programs, catalog, true)) return;
 
     std::ostringstream oss;
+    oss.precision(std::numeric_limits<double>::max_digits10);
     oss << "{\"type\":\"syncDocument\",\"token\":" << jsonEscape("doc-" + std::to_string(documentToken))
         << ",\"documentChanged\":" << (documentChanged ? "true" : "false")
         << ",\"frame\":" << scene.animation().timeline().currentFrame
@@ -2394,7 +2334,7 @@ void SceneControlHost::notifySceneEvent(const SceneStore& scene,
                                         const std::string& reason,
                                         const std::string& historyAction,
                                         const std::vector<std::string>& changedHashes) {
-    if (!isCompiledWithWebView2() || !shellReady_.load(std::memory_order_acquire)) return;
+    if (!shellReady_.load(std::memory_order_acquire)) return;
 
     const u64 rev = ++eventRevision_;
     const u32 bit = type == "history" ? 1u : type == "frame" ? 2u : 4u;
@@ -2452,7 +2392,7 @@ bool SceneControlHost::runBeforeSave(editor::CommandBus& bus,
                                      const std::string& format,
                                      u32 timeoutMs,
                                      const std::function<void(const std::string& toolName)>& onToolExecuted) {
-    if (!isCompiledWithWebView2() || !isStarted() || !shellReady_.load(std::memory_order_acquire)) return true;
+    if (!isStarted() || !shellReady_.load(std::memory_order_acquire)) return true;
     std::ostringstream args;
     args << "{\"format\":" << jsonEscape(format.empty() ? "hash" : format)
          << ",\"frame\":" << scene.animation().timeline().currentFrame
@@ -2500,36 +2440,45 @@ bool SceneControlHost::pump(editor::CommandBus& bus,
                          ",\"fullscreen\":" + (fsState ? "true" : "false") + "}");
             continue;
         }
+        const auto mark = scene.undoMark();
+        const auto record = [&] {
+            const double gesture = j.getNumber("controlGesture");
+            if (gesture > 0 && gesture < 0x1p64 && gesture == std::floor(gesture))
+                scene.recordControlSample(static_cast<u64>(gesture), mark);
+        };
         if (req.kind == "declWidget") {
-            {
-                const auto* pid = j.findKey("programId");
-                const auto* wid = j.findKey("widgetId");
-                if (pid && wid && pid->kind == FrameValue::Kind::String && wid->kind == FrameValue::Kind::String) {
-                    if (SceneControlProgram* prog = scene.programs().get(pid->strVal)) {
-                        const SceneControlProgram before = *prog;
-                        for (auto& w : prog->widgets) {
-                            if (w.id != wid->strVal) continue;
-                            if (w.kind == "slider" && j.findKey("value") && j.findKey("value")->kind == FrameValue::Kind::Double) {
-                                w.value = std::clamp(j.findKey("value")->dblVal, w.minVal, w.maxVal);
-                                scene.evaluateSceneControlProgramWithUndo(*prog, "Scene Control Widget", &before);
-                                mutated = true;
-                            } else if (w.kind == "toggle" && j.findKey("boolVal") && j.findKey("boolVal")->kind == FrameValue::Kind::Bool) {
-                                w.boolVal = j.findKey("boolVal")->boolVal;
-                                scene.evaluateSceneControlProgramWithUndo(*prog, "Scene Control Widget", &before);
-                                mutated = true;
-                            } else if (w.kind == "button" && !w.command.empty() && bus.hasCommand(w.command)) {
-                                bus.dispatch(w.command);
-                                mutated = true;
-                            }
-                            break;
-                        }
-                    }
+            const auto* pid = j.findKey("programId");
+            const auto* wid = j.findKey("widgetId");
+            if (!pid || !wid || !pid->isString() || !wid->isString()) continue;
+            auto* prog = scene.programs().get(pid->strVal);
+            if (!prog || !prog->enabled) continue;
+            for (auto& w : prog->widgets) {
+                if (w.id != wid->strVal) continue;
+                const auto* v = j.findKey(w.kind == "toggle" ? "boolVal" : "value");
+                double old;
+                if (w.kind == "slider" && v && v->isNumber() && w.minVal <= w.maxVal) {
+                    old = w.value;
+                    w.value = std::clamp(v->asNumber(old), w.minVal, w.maxVal);
+                    if (old == w.value) break;
+                } else if (w.kind == "toggle" && v && v->isBool()) {
+                    if (w.boolVal == v->boolVal) break;
+                    old = w.boolVal ? 1. : 0.;
+                    w.boolVal = v->boolVal;
+                } else {
+                    if (w.kind == "button" && !w.command.empty() && bus.hasCommand(w.command))
+                        mutated |= bus.dispatch(w.command).ok;
+                    break;
                 }
+                scene.evaluateSceneControlProgramWithUndo(*prog, "Scene Control", &w, old);
+                record();
+                mutated = true;
+                break;
             }
             continue;
         }
 
         const std::string respJson = editor::executeFrameAiRequest(req.payload, req.isolated, bus, scene);
+        record();
         if (req.kind == "aiBatch" || (req.kind == "aiCall" && !editor::isReadOnlyToolName(req.tool))) {
             deferScene_ |= j.getBool("deferFrame");
             mutated = true;

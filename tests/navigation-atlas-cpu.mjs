@@ -11,7 +11,7 @@ export async function navigationAtlasCPU() {
   const code = ['navigationAtlas', 'retireNavigationAtlas', 'syncFastPatchLodScene']
     .map(name => extractFunction(html, name)).join('\n');
   const checks = [];
-  function fixture() {
+  function fixture(count = 516) {
     const made = [], copied = [], released = [], writes = [];
     const usage = {COPY_SRC: 1, COPY_DST: 2, STORAGE: 4};
     let serial = 0;
@@ -56,7 +56,7 @@ export async function navigationAtlasCPU() {
       vertexCount: n + 2, triangleCount: n, count: 3 * n, edgeCounts: [n + 2]
     });
     const full = tier(36), small = tier(3), common = tier(4);
-    const meshes = Array.from({length: 516}, (_, i) => ({
+    const meshes = Array.from({length: count}, (_, i) => ({
       ...((i === 7 || i === 213) ? full : i < 128 ? tier(5) : common),
       version: 1, wireDisplayVersion: 2, posed: !!(i % 2),
       materialBindings: {base: i, grouped: i === 45, uv: i === 10 ? {} : null},
@@ -181,6 +181,45 @@ export async function navigationAtlasCPU() {
     assert.notEqual(large.heap, first.heap);
     f.check(large);
     checks.push({name: 'Changing a repeated part reuses capacities, preserves face IDs and grows on demand', pass:true});
+  }
+  {
+    const f = fixture(1600), scene = f.env.scene;
+    scene.topologyRevision = 1;
+    const first = f.bind(), allocated = f.made.length, initial = f.copied.length;
+    f.check(first);
+    f.copied.length = f.writes.length = 0;
+    const affected = new Set();
+    for (const i of [7, 10, 45, 213]) {
+      const m = f.meshes[i];
+      m.positions.words[0] += i;
+      m.frameWords[12] += i;
+      m.posed = !m.posed;
+      m.version++;
+      for (const b of [m.positions, m.normals, m.renderIndices, m.splineWireEdges, m.lines]) affected.add(b);
+    }
+    const moved = f.bind();
+    f.check(moved, first);
+    assert.notEqual(moved, first, 'Edited rows cannot keep stale command bundles');
+    assert.equal(moved.heap, first.heap);
+    assert.equal(moved.group, first.group);
+    assert.equal(f.made.length, allocated);
+    assert.equal(f.copied.length, affected.size);
+    assert.deepEqual(new Set(f.copied.map(([src]) => src)), affected);
+    assert.deepEqual(f.writes, [[first.draws, first.table.byteLength]]);
+    const refreshed = f.copied.length;
+    f.copied.length = f.writes.length = 0;
+    f.meshes[50].mappingWords = f.meshes[51].mappingWords.slice();
+    f.meshes[100].materialBindings.base++;
+    f.meshes[10].materialBindings.uv = null;
+    f.meshes[45].materialBindings.grouped = false;
+    const changed = f.bind();
+    f.check(changed, moved);
+    assert.equal(changed.heap, first.heap);
+    assert.equal(f.copied.length, 0, 'Material-only changes keep geometry intact');
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.bind(), changed);
+    assert.equal(f.writes.length, 1, 'An unchanged frame performs no upload');
+    checks.push({name: 'Four edits in a 1600-row scene retain unchanged geometry, masks and UV routing', pass:true, initial, refreshed});
   }
   for (const interrupted of [false, true]) {
     const f = fixture(), first = f.bind();

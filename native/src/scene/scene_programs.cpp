@@ -155,10 +155,9 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
     }
     if (p == "physics.gravityY") {
         if (auto* pt = self.physicsTag(target)) {
-            const f64 nextGy = std::clamp(v, -100.0, 100.0);
-            if (pt->gravity.y == nextGy) return true;
+            if (pt->gravity.y == v) return true;
             const SplinePhysicsTag before = *pt;
-            pt->gravity.y = nextGy;
+            pt->gravity.y = v;
             if (log) log->tagOps.push_back({tGuid, false, {}, {}, before, *pt});
             return true;
         }
@@ -206,17 +205,10 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
         const auto before = self.localFrames()[sl];
         Mat4d mm = before.millimetres();
         const int col = (p == "scl.x") ? 0 : (p == "scl.y" ? 4 : 8);
-        const f64 targetLen = std::max(v, 1e-4);
-        const Vec3d c{mm.m[col], mm.m[col + 1], mm.m[col + 2]};
-        const f64 curLen = length(c);
-        if (curLen > 1e-12 && std::isfinite(curLen)) {
-            const f64 ratio = targetLen / curLen;
-            mm.m[col] *= ratio; mm.m[col + 1] *= ratio; mm.m[col + 2] *= ratio;
-        } else {
-            mm.m[col] = (p == "scl.x") ? targetLen : 0.0;
-            mm.m[col + 1] = (p == "scl.y") ? targetLen : 0.0;
-            mm.m[col + 2] = (p == "scl.z") ? targetLen : 0.0;
-        }
+        if (!(v > 0.0)) return false;
+        const f64 len = std::hypot(mm.m[col], mm.m[col + 1], mm.m[col + 2]);
+        if (!(len > 0.0) || !std::isfinite(len)) return false;
+        for (int i = col; i < col + 3; ++i) mm.m[i] = (mm.m[i] / len) * v;
         const auto after = before.withComponents(mm, 0, true);
         if (!after.finite()) return false;
         self.setLocalTransform(target, after);
@@ -299,8 +291,9 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
         if (const auto* lp = self.lightParams(target)) {
             const LightParams before = *lp;
             LightParams n = before;
-            if (p == "light.intensity") n.intensity = static_cast<f32>(std::clamp(v, 0.0, 1e12));
-            else n.radius = static_cast<f32>(std::clamp(v, 0.01, 1e9));
+            if (v < 0.0 || v > (p == "light.intensity" ? maxLightIntensity : LightParams::maxRadius(n.kind))) return false;
+            if (p == "light.intensity") n.intensity = v;
+            else n.radius = v;
             if (n.intensity == before.intensity && n.radius == before.radius) return true;
             self.setLightParams(target, n, false);
             if (log) {
@@ -341,11 +334,6 @@ bool SceneStore::applySceneControlProperty(const std::string& targetNameOrGuid, 
     return applySceneControlPropertyImpl(*this, targetNameOrGuid, p, v, boolVal, nullptr);
 }
 
-bool SceneStore::applySceneControlWidget(const SceneControlWidget& w) {
-    const f64 v = (w.kind == "toggle") ? (w.boolVal ? 1.0 : 0.0) : w.value;
-    return applySceneControlProperty(w.targetEntity, w.propertyPath, v, w.boolVal);
-}
-
 static u32 evaluateSceneControlProgramImpl(SceneStore& self, const SceneControlProgram& prog, ProgramChangeLog* log) {
     if (!prog.enabled) return 0u;
     FormulaVariables vars;
@@ -383,7 +371,7 @@ u32 SceneStore::evaluateSceneControlProgram(const SceneControlProgram& prog) {
 
 u32 SceneStore::evaluateSceneControlProgramWithUndo(const SceneControlProgram& prog,
                                                     const std::string& label,
-                                                    const SceneControlProgram* beforeProgSnapshot) {
+                                                    const SceneControlWidget* widget, f64 previousValue) {
     if (!prog.enabled) return 0u;
     ProgramChangeLog log{};
     const u32 applied = evaluateSceneControlProgramImpl(*this, prog, &log);
@@ -546,25 +534,19 @@ u32 SceneStore::evaluateSceneControlProgramWithUndo(const SceneControlProgram& p
         hist.ops.push_back(std::move(top));
     }
 
-    if (beforeProgSnapshot && !prog.id.empty()) {
-        bool widgetChanged = (beforeProgSnapshot->widgets.size() != prog.widgets.size());
-        for (size_t i = 0; !widgetChanged && i < prog.widgets.size(); ++i) {
-            if (beforeProgSnapshot->widgets[i].value != prog.widgets[i].value ||
-                beforeProgSnapshot->widgets[i].boolVal != prog.widgets[i].boolVal) {
-                widgetChanged = true;
-            }
-        }
-        if (widgetChanged) {
-            HistoryCustomOp pop{};
-            SceneControlProgram beforeP = *beforeProgSnapshot;
-            SceneControlProgram afterP  = prog;
-            pop.approxBytes = sceneProgramHeapBytes(beforeP) + sceneProgramHeapBytes(afterP);
-            auto undoFn = [beforeP = std::move(beforeP)](SceneStore& self) { self.programs_.set(beforeP); };
-            auto redoFn = [afterP = std::move(afterP)](SceneStore& self) { self.programs_.set(afterP); };
-            pop.approxBytes += sizeof(undoFn) + sizeof(redoFn) + 64u;
-            pop.sceneUndoFn = std::move(undoFn);
-            pop.sceneRedoFn = std::move(redoFn);
-            hist.ops.push_back(std::move(pop));
+    if (widget && !prog.id.empty()) {
+        const f64 value = widget->kind == "toggle" ? (widget->boolVal ? 1. : 0.) : widget->value;
+        if (previousValue != value) {
+            HistoryCustomOp op{};
+            auto replay = [&](f64 state) {
+                return [owner = prog.id, id = widget->id, state](SceneStore& self) {
+                    self.programs_.replayWidget(owner, id, state);
+                };
+            };
+            op.approxBytes = 2u * (sizeof(replay(value)) + stringHeapBytes(prog.id) + stringHeapBytes(widget->id)) + 64u;
+            op.sceneUndoFn = replay(previousValue);
+            op.sceneRedoFn = replay(value);
+            hist.ops.emplace_back(std::move(op));
         }
     }
 

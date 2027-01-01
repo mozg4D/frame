@@ -529,7 +529,7 @@ private:
 };
 
 // =============================================================================
-// Declarative Scene Control Program Runtime (`frame.scene-control`, 100% WASM-clean!)
+// Native HASH controls
 // =============================================================================
 
 struct SceneControlWidget {
@@ -678,13 +678,6 @@ public:
         }
     }
 
-    static std::vector<SceneControlWidget> parseDeclarativeSource(const std::string& source) {
-        std::vector<SceneControlWidget> w;
-        std::vector<SceneControlFormula> f;
-        parseDeclarativeSource(source, w, f);
-        return w;
-    }
-
     bool set(SceneControlProgram prog) {
         if (prog.id.empty()) return false;
         if (prog.title.empty()) prog.title = prog.id;
@@ -718,19 +711,18 @@ public:
         return nullptr;
     }
 
-    bool remove(const std::string& id) {
-        for (auto it = programs_.begin(); it != programs_.end(); ++it) {
-            if (it->id == id) {
-                programs_.erase(it);
-                ++revision_;
-                return true;
-            }
+    void replayWidget(const std::string& program, const std::string& id, f64 value) {
+        if (auto* p = get(program)) for (auto& w : p->widgets) {
+            if (w.id != id) continue;
+            if (w.kind == "toggle") w.boolVal = value != 0.0;
+            else w.value = value;
+            ++p->revision;
+            ++revision_;
+            return;
         }
-        return false;
     }
 
     const std::vector<SceneControlProgram>& all() const { return programs_; }
-    std::vector<SceneControlProgram>&       allMut() { ++revision_; return programs_; }
     u64                                     revision() const { return revision_; }
 
 private:

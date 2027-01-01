@@ -592,6 +592,28 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     });
   }
 
+  function programProbe(target){
+    const wait=async(read,ready)=>{
+      const end=performance.now()+5000;
+      let result;
+      do{
+        result=await read();
+        if(ready(result))return result;
+        await new Promise(resolve=>setTimeout(resolve,10));
+      }while(performance.now()<end);
+      throw Error('Program event timeout '+stringify(result));
+    };
+    const status=()=>call('programs.status',target);
+    const running=()=>wait(status,v=>v?.state==='running');
+    const invoke=async (method,...args)=>{
+      const {jobId}=await call('programs.invoke',{...target,method,args});
+      const job=await wait(()=>call('programs.job',{jobId}),v=>!['queued','running'].includes(v.state));
+      check('program export completed',job.state==='completed',job);
+      return job.result;
+    };
+    return {status,running,invoke};
+  }
+
   if(managedPrograms)for(const context of ['main','worker:events'])add('programs/events/'+context,'programs',async()=>{
     const owner=(await create('cube','Controller')).hash,source='1'.repeat(32),id='2'.repeat(32);
     const target={owner,id}, before=await call('authorData.get',{owner});
@@ -612,24 +634,7 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       {id,revision:0,name:'Event program',kind:'opaque',refs:[{kind:'record',owner,id:source}],
         payload:{format:'frame.scene-control',version:1,data:{source:0,context,start:'ready'}}}
     ]});
-    const wait=async(read,ready)=>{
-      const end=performance.now()+5000;
-      let result;
-      do{
-        result=await read();
-        if(ready(result))return result;
-        await new Promise(resolve=>setTimeout(resolve,10));
-      }while(performance.now()<end);
-      throw Error('Program event timeout '+stringify(result));
-    };
-    const status=()=>call('programs.status',target);
-    const running=()=>wait(status,v=>v?.state==='running');
-    const invoke=async method=>{
-      const {jobId}=await call('programs.invoke',{...target,method,args:[]});
-      const job=await wait(()=>call('programs.job',{jobId}),v=>!['queued','running'].includes(v.state));
-      check('program export completed',job.state==='completed',job);
-      return job.result;
-    };
+    const {status,running,invoke}=programProbe(target);
     const events=()=>invoke('events');
     const first=await running();
     if(context==='main'){
@@ -663,6 +668,109 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     check('reopen starts a fresh activation',!restored.saves&&!restored.history.length,restored);
   });
 
+  if(managedPrograms)add('programs/control-gesture','programs',async()=>{
+    const owner=(await create('cube','Joint')).hash,source='a'.repeat(32),id='b'.repeat(32),paths=[],sweeps=[];
+    const path=n=>chain([[0,0,0],[0,10,0],[n,10,0]]);
+    for(let i=0;i<2;i++){
+      const inputs=[];
+      for(const data of [chain([[0,0,0],[2,0,0]]),path(10+i)]){
+        const {hash}=await create('spline','Profile or path');
+        await call('spline.replace',{id:hash,data});
+        inputs.push(hash);
+      }
+      paths.push(inputs[1]);
+      sweeps.push((await create('sweep','Cable',{inputs})).hash);
+    }
+    function activate(ctx){
+      let range,queued;
+      ctx.control.register(({document,root})=>{
+        range=document.createElement('input');
+        range.type='range';
+        root.append(range);
+      },{mode:'overlay',id:'slider',width:180,height:64});
+      return {exports:{
+        ready:()=>!!range,
+        async drag(steps){
+          const fire=type=>range.dispatchEvent(new range.ownerDocument.defaultView.Event(type,{bubbles:true}));
+          fire('pointerdown');
+          const out=[];
+          for(const {value,commands} of steps){
+            range.value=String(value);
+            range.oninput=()=>{queued=ctx.call('api.batch',{atomic:true,commands});};
+            fire('input');
+            const reply=await queued;
+            out.push([reply.completed,reply.failedIndex??null]);
+          }
+          fire('pointerup');fire('change');
+          return out;
+        }
+      }};
+    }
+    const before=await call('authorData.get',{owner});
+    await call('authorData.replace',{owner,expected:{epoch:before.epoch,revision:before.data.revision},records:[
+      {id:source,revision:0,name:'Cable controller',kind:'source',refs:[],payload:{language:'javascript',text:'export '+activate}},
+      {id,revision:0,name:'Axis',kind:'opaque',refs:[{kind:'record',owner,id:source}],
+        payload:{format:'frame.scene-control',version:1,data:{source:0,context:'main',start:'ready'}}}
+    ]});
+    const {running,invoke}=programProbe({owner,id});
+    await running();
+    const deadline=performance.now()+6000;
+    while(!await invoke('ready')) {
+      if(performance.now()>deadline)throw Error('Control range did not mount');
+      await new Promise(r=>setTimeout(r,25));
+    }
+    await history('clear');
+    const step=value=>({value,commands:[
+      {name:'transform.apply',args:{ids:[owner],coordinates:'world',position:[value,0,0]}},
+      ...paths.map((id,i)=>{
+        const data=path(10+i+value);
+        data.segments.s6.hb=[-value/5,0,0];
+        return {name:'spline.replace',args:{id,data}};
+      })
+    ]});
+    const checkPose=async(value,undo,redo)=>{
+      const h=await history('status');
+      check('Each slider drag is one history entry',h.undoDepth===undo&&h.redoDepth===redo,h);
+      const joint=await object(owner);
+      check('The joint replays with the cables',closeNumber(joint.worldMatrix[12],value,1e-7),joint.worldMatrix);
+      for(const [i,id] of paths.entries()){
+        const {data}=await call('spline.inspect',{id});
+        const sweep=await object(sweeps[i]);
+        check('Cage, handle and evaluated Sweep agree',closeNumber(data.vertices.v4[0],10+i+value,1e-6)&&
+          closeNumber(data.segments.s6.hb[0],-value/5,1e-6)&&sweep.mesh?.triangles>0&&!sweep.buildError&&
+          closeNumber(sweep.bounds.max[0],10+i+value,1e-4),[data,sweep.bounds]);
+      }
+    };
+    const first=await invoke('drag',[2,4,6,8].map(step));
+    check('Every live edit completes',first.length===4&&first.every(([n])=>n===3),first);
+    await checkPose(8,1,0);
+    await invoke('drag',[11,13].map(step));
+    await checkPose(13,2,0);
+    for(const [action,v,u,r] of [['undo',8,1,1],['undo',0,0,2],['redo',8,1,1],['redo',13,2,0]]){
+      await history(action);
+      await checkPose(v,u,r);
+    }
+    const broken=step(23);
+    broken.commands[2].args.data.segments.s6.a='missing';
+    const rejected=await invoke('drag',[step(20),broken,step(24)]);
+    check('Atomic failure within a drag does not leave partial paths',rejected[1][1]===2,rejected);
+    await checkPose(24,3,0);
+    await history('undo');await checkPose(13,2,1);
+
+    await history('clear');
+    await invoke('drag',[step(14),step(25)]);
+    await checkPose(25,1,0);
+    const short=(await history('status')).historyBytes;
+    await history('undo');await checkPose(13,0,1);
+    await history('clear');
+    await invoke('drag',Array.from({length:12},(_,i)=>step(14+i)));
+    await checkPose(25,1,0);
+    const many=(await history('status')).historyBytes;
+    check('A continuous drag retains only its two endpoints',short>0&&many===short,{short,many});
+    await history('undo');await checkPose(13,0,1);
+    await history('redo');await checkPose(25,1,0);
+  });
+
   add('mesh/winding/batch','mesh',async()=>{
     const vertices=[12,0,0, 0,10,0, 0,0,10],id=await mesh({vertices,indices:[1,2,0]},'Reference');
     await call('api.batch',{commands:[
@@ -686,6 +794,21 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       check('iteration '+i+' preserves closed manifold incidence',boundary(info)===0&&nonmanifold(info)===0,info);
       await history('undo');check('iteration '+i+' creation Undo removes owner',!await object(id));
       await history('redo');check('iteration '+i+' Redo restores real geometry',triangles(await call('mesh.inspect',{id,topology:true}))===4);
+    }
+  });
+
+  add('replicas/instance-inspection-coincident','replicas',async()=>{
+    const source=await mesh({vertices:[0,0,0,10,0,0,0,10,0,0,0,0,12,0,1,0,12,1],indices:[0,1,2,3,4,5]},'Separate islands');
+    const copy=await create('instance','Coincident rows',{params:{object:source}});
+    for(const id of [source,copy.hash]){
+      const info=await object(id), rows=await call('mesh.inspect',{id,vertices:[0,3],faces:[0,1]});
+      check('Authored coincident rows keep both vertex IDs on the source and its copy',
+        info.mesh?.vertices===6&&rows.vertexCount===6&&closeVector(rows.vertices[0].position,rows.vertices[1].position)&&
+        rows.faces[0].vertices[0]===0&&rows.faces[1].vertices[0]===3,{mesh:info.mesh,rows});
+    }
+    for(const geometry of [false,true]){
+      const data=await call('diagnostics.mesh',{id:source,geometry});
+      check('Summary and full readback use the same six authored vertices',data.vertices===6,data);
     }
   });
 
@@ -2894,6 +3017,50 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     check('uv.renderTemplate accepts portable CSS colors and returns PNG payload',
       tpl.width===128&&tpl.height===128&&(typeof tpl.pngBase64==='string'||typeof tpl.dataUrl==='string'||typeof tpl.bytes==='number'),tpl);
     await rejected('uv.renderTemplate',{id:cube.hash,width:128,height:128,background:'definitely-not-a-css-color'});
+  });
+
+  add('replicas/instance-inspection-empty-first','replicas',async()=>{
+    const source=await create('group','Source');
+    const body=await mesh(TETRA,'Body');
+    await call('scene.update',{id:body,parent:source.hash});
+    const tip=await mesh({vertices:[30,0,0,40,0,0,30,10,0],indices:[0,1,2]},'Tip');
+    await call('scene.update',{id:tip,parent:source.hash});
+    const {hash:id}=await create('instance','Placed copy',{params:{object:source.hash}});
+    await call('transform.apply',{ids:[id],position:[0,0,200]});
+    const row=()=>object(id);
+    const full=async()=>closeVector((await row()).bounds?.max,[40,10,210]);
+    check('Bounds include every placed leaf',await full());
+    await call('mesh.edit',{id:tip,op:'delete',mode:'polygon',faces:[0],useSelection:false});
+    const empty=await call('mesh.inspect',{id:tip});
+    check('The editable empty owner retains zero rows',empty.vertexCount===0&&empty.triangleCount===0,empty);
+    for(const geometry of [false,true])await rejected('diagnostics.mesh',{id:tip,geometry});
+    const inspectCopy=async()=>{
+      const info=await row();
+      check('Placed bounds and world pose are in millimetres',closeVector(info.bounds?.min,[0,0,200])&&
+        closeVector(info.bounds?.max,[10,10,210])&&closeVector(info.worldMatrix.slice(12,15),[0,0,200]),info);
+      const copy=await call('mesh.inspect',{id,vertices:[3],faces:[0]});
+      check('The visible source supplies IDs and local positions',copy.id===id&&copy.vertexCount===4&&copy.triangleCount===4&&
+        info.mesh?.vertices===copy.vertexCount&&info.mesh?.triangles===copy.triangleCount&&
+        closeVector(copy.vertices[0].position,[0,0,10])&&closeVector(copy.faces[0].vertices,[0,2,1]),copy);
+    };
+    await inspectCopy();
+    const original=await call('diagnostics.mesh',{id:body,geometry:true});
+    for(const geometry of [false,true]){
+      const placed=await call('diagnostics.mesh',{id,geometry});
+      check('Diagnostics use the selected leaf in world space',placed.vertices===4&&placed.triangles===4&&
+        closeVector(placed.bounds.min,[0,0,200])&&closeVector(placed.bounds.max,[10,10,210]),placed);
+      if(geometry)check('The placement keeps source-local geometry and volume',
+        placed.positionsSHA256===original.positionsSHA256&&placed.indicesSHA256===original.indicesSHA256&&
+        closeNumber(placed.signedVolume,original.signedVolume),placed);
+    }
+    const gap=await call('measure.gap',{from:source.hash,to:id,direction:[0,0,1],mode:'all'});
+    check('Projection and closest points agree on the translated instance',closeVector(
+      [gap.from.min,gap.from.max,gap.to.min,gap.to.max,gap.gap,gap.closest.distance],[0,10,200,210,190,190]),gap);
+    await inspectCopy();
+    await history('undo');
+    check('Undo restores the second extent',await full());
+    await history('redo');
+    await inspectCopy();
   });
 
   add('replicas/u4n-unified-evaluation-consumption-and-diagnostics','replicas',async()=>{

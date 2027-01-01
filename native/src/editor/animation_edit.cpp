@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <unordered_set>
 
@@ -1038,6 +1039,46 @@ Status planCurvesView(CurvesViewState& state,
     return changed ? Status::Ok : Status::NoOp;
 }
 
+bool validAxisKeys(std::span<const anim::AxisKey> keys) noexcept {
+    double prev = -std::numeric_limits<double>::infinity();
+    for (const auto& k : keys) {
+        if (!std::isfinite(k.frame) || k.mode > 2u) return false;
+        if (!(k.frame > prev)) return false;
+        prev = k.frame;
+    }
+    return true;
+}
+
+bool readTimedTracks(std::span<const u8> bytes, u32 count, u32 nodeCount,
+                     std::vector<TimedGraphAxisTrack>& tracks, std::vector<anim::AxisKey>& keyStorage) {
+    struct Header { u32 node; u8 axis, kind; u16 pad; u32 keys, reserved; };
+    static_assert(sizeof(Header) == 16);
+    if (count > bytes.size() / sizeof(Header)) return false;
+    const auto keyBytes = bytes.size() - count * sizeof(Header);
+    if (keyBytes % sizeof(anim::AxisKey)) return false;
+    tracks.resize(count);
+    keyStorage.resize(keyBytes / sizeof(anim::AxisKey));
+    auto remaining = std::span(keyStorage);
+    for (auto& track : tracks) {
+        Header header{};
+        std::memcpy(&header, bytes.data(), sizeof(header));
+        bytes = bytes.subspan(sizeof(header));
+        if (header.node >= nodeCount || header.axis >= 9 || header.kind > 2 ||
+            header.keys > remaining.size()) return false;
+        auto keys = remaining.first(header.keys);
+        if (!keys.empty()) std::memcpy(keys.data(), bytes.data(), keys.size_bytes());
+        if (!validAxisKeys(keys)) return false;
+        track = {header.node, header.axis, static_cast<anim::TrackKind>(header.kind), keys};
+        remaining = remaining.subspan(keys.size());
+        bytes = bytes.subspan(keys.size_bytes());
+    }
+    return bytes.empty();
+}
+
+f64 TimedGraphRequest::frameFromSeconds() const noexcept {
+    return timeSecOrFrame * ((std::isfinite(fps) && fps > 0.0) ? fps : 60.0);
+}
+
 Status evaluateTimedGraph(const TimedGraphRequest& req,
                           TimedGraphResult& out,
                           std::string* outError) {
@@ -1146,8 +1187,7 @@ Status evaluateTimedGraph(const TimedGraphRequest& req,
             if (outError) *outError = "Physical transforms require the normal animation timeline";
             return Status::Busy;
         }
-        const f64 fps = (std::isfinite(req.fps) && req.fps > 0.0) ? req.fps : 60.0;
-        const f64 frame = req.timeSecOrFrame * fps;
+        const f64 frame = req.frameFromSeconds();
         if (!std::isfinite(req.timeSecOrFrame) || req.timeSecOrFrame < 0.0 ||
             !std::isfinite(frame) || frame > req.endFrame + 1e-9) {
             if (outError) *outError = "Physical sample time lies outside the native timeline";

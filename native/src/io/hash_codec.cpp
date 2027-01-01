@@ -1199,60 +1199,58 @@ bool saveHashFile(const std::filesystem::path& path,
 
 namespace {
 
+// Native control data can live in global.programs or in an authored record.
+// Module descriptors have numeric source references and are bound by the ESM runtime.
+void readControlProgram(SceneStore& scene, const FrameValue& data, std::string id, std::string_view name = {}) {
+    if (id.empty()) return;
+    SceneControlProgram prog;
+    prog.id = std::move(id);
+    prog.title = data.getString("title", name);
+    prog.enabled = data.getBool("enabled", true);
+    prog.source = data.getString("source");
+    if (const auto* widgets = data.findKey("widgets"); widgets && widgets->kind == FrameValue::Kind::Array) {
+        prog.widgets.reserve(widgets->arrayVal.size());
+        for (const auto& row : widgets->arrayVal) {
+            if (row.kind != FrameValue::Kind::Object) continue;
+            auto& w = prog.widgets.emplace_back();
+            w.id = row.getString("id");
+            w.label = row.getString("label");
+            w.kind = row.getString("kind", "slider");
+            w.minVal = row.getNumber("min");
+            w.maxVal = row.getNumber("max", 100);
+            w.step = row.getNumber("step", 1);
+            w.value = row.getNumber("value");
+            w.boolVal = row.getBool("boolVal");
+            w.targetEntity = row.getString("target");
+            w.propertyPath = row.getString("property");
+            w.command = row.getString("command");
+            w.formula = row.getString("formula");
+        }
+    }
+    if (const auto* formulas = data.findKey("formulas"); formulas && formulas->kind == FrameValue::Kind::Array) {
+        for (const auto& row : formulas->arrayVal) {
+            SceneControlFormula f{row.getString("target"), row.getString("property"), row.getString("expression")};
+            if (!f.targetEntity.empty() || !f.propertyPath.empty() || !f.expression.empty())
+                prog.formulas.push_back(std::move(f));
+        }
+    }
+    scene.programs().set(std::move(prog));
+}
+
 void importAuthorDataEnvelope(const FrameValue& value, Guid128 owner, SceneStore& scene) {
     auto env = editor::author::authorEnvelopeFromValue(value);
     if (!env.records.empty() || !env.retired.empty() || env.revision)
         scene.authorData().restoreEnvelope(owner, std::move(env));
 
-    // Only native declarative programs store source text in this field.
-    // The Web format stores a reference index and remains inert here.
     const auto* records = value.findKey("records");
     if (!records) return;
     for (const auto& record : records->arrayVal) {
         const auto* payload = record.findKey("payload");
-        const auto* format = payload->findKey("format");
+        const auto* format = payload ? payload->findKey("format") : nullptr;
         if (!format || format->strVal != "frame.scene-control") continue;
         const auto* d = payload->findKey("data");
-        const auto* source = d ? d->findKey("source") : nullptr;
-        if (!source || source->kind != FrameValue::Kind::String) continue;
-        SceneControlProgram prog{};
-        prog.id = record.findKey("id")->strVal;
-        prog.title = record.findKey("name")->strVal;
-        if (prog.title.empty()) prog.title = prog.id;
-        if (const FrameValue* tv = d->findKey("title"); tv && tv->kind == FrameValue::Kind::String) prog.title = tv->strVal;
-        prog.source = source->strVal;
-        if (const FrameValue* ev = d->findKey("enabled"); ev && ev->kind == FrameValue::Kind::Bool) prog.enabled = ev->boolVal;
-        if (const FrameValue* wArr = d->findKey("widgets"); wArr && wArr->kind == FrameValue::Kind::Array) {
-            for (const auto& wv : wArr->arrayVal) {
-                if (wv.kind != FrameValue::Kind::Object) continue;
-                SceneControlWidget w{};
-                if (const FrameValue* v = wv.findKey("id"); v && v->kind == FrameValue::Kind::String) w.id = v->strVal;
-                if (const FrameValue* v = wv.findKey("label"); v && v->kind == FrameValue::Kind::String) w.label = v->strVal;
-                if (const FrameValue* v = wv.findKey("kind"); v && v->kind == FrameValue::Kind::String) w.kind = v->strVal;
-                if (const FrameValue* v = wv.findKey("min")) {
-                    const f64 n = v->asNumber(0.0);
-                    w.minVal = std::isfinite(n) ? n : 0.0;
-                }
-                if (const FrameValue* v = wv.findKey("max")) {
-                    const f64 n = v->asNumber(100.0);
-                    w.maxVal = std::isfinite(n) ? n : 100.0;
-                }
-                if (const FrameValue* v = wv.findKey("step")) {
-                    const f64 n = v->asNumber(1.0);
-                    w.step = (std::isfinite(n) && n > 0.0) ? n : 1.0;
-                }
-                if (const FrameValue* v = wv.findKey("value")) {
-                    const f64 n = v->asNumber(0.0);
-                    w.value = std::isfinite(n) ? n : 0.0;
-                }
-                if (const FrameValue* v = wv.findKey("boolVal"); v && v->kind == FrameValue::Kind::Bool) w.boolVal = v->boolVal;
-                if (const FrameValue* v = wv.findKey("target"); v && v->kind == FrameValue::Kind::String) w.targetEntity = v->strVal;
-                if (const FrameValue* v = wv.findKey("property"); v && v->kind == FrameValue::Kind::String) w.propertyPath = v->strVal;
-                if (const FrameValue* v = wv.findKey("command"); v && v->kind == FrameValue::Kind::String) w.command = v->strVal;
-                prog.widgets.push_back(std::move(w));
-            }
-        }
-        scene.programs().set(std::move(prog));
+        if (const auto* source = d ? d->findKey("source") : nullptr; source && source->isString())
+            readControlProgram(scene, *d, record.getString("id"), record.getString("name"));
     }
 }
 
@@ -3297,50 +3295,9 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 if (!fe.name.empty()) scene.fields().write(owner, std::move(fe));
             }
         }
-        if (const FrameValue* pArr = doc.globalParameters->findKey("programs"); pArr && pArr->kind == FrameValue::Kind::Array) {
-            for (const auto& pv : pArr->arrayVal) {
-                if (pv.kind != FrameValue::Kind::Object) continue;
-                SceneControlProgram prog{};
-                if (const FrameValue* v = pv.findKey("id"); v && v->kind == FrameValue::Kind::String) prog.id = v->strVal;
-                if (const FrameValue* v = pv.findKey("title"); v && v->kind == FrameValue::Kind::String) prog.title = v->strVal;
-                if (const FrameValue* v = pv.findKey("source"); v && v->kind == FrameValue::Kind::String) prog.source = v->strVal;
-                if (const FrameValue* v = pv.findKey("enabled"); v && v->kind == FrameValue::Kind::Bool) prog.enabled = v->boolVal;
-                if (const FrameValue* wArr = pv.findKey("widgets"); wArr && wArr->kind == FrameValue::Kind::Array) {
-                    for (const auto& wv : wArr->arrayVal) {
-                        if (wv.kind != FrameValue::Kind::Object) continue;
-                        SceneControlWidget w{};
-                        if (const FrameValue* v = wv.findKey("id"); v && v->kind == FrameValue::Kind::String) w.id = v->strVal;
-                        if (const FrameValue* v = wv.findKey("label"); v && v->kind == FrameValue::Kind::String) w.label = v->strVal;
-                        if (const FrameValue* v = wv.findKey("kind"); v && v->kind == FrameValue::Kind::String) w.kind = v->strVal;
-                        if (const FrameValue* v = wv.findKey("min")) w.minVal = v->asNumber(0.0);
-                        if (const FrameValue* v = wv.findKey("max")) w.maxVal = v->asNumber(100.0);
-                        if (const FrameValue* v = wv.findKey("step")) w.step = v->asNumber(1.0);
-                        if (const FrameValue* v = wv.findKey("value")) w.value = v->asNumber(0.0);
-                        if (const FrameValue* v = wv.findKey("boolVal"); v && v->kind == FrameValue::Kind::Bool) w.boolVal = v->boolVal;
-                        if (const FrameValue* v = wv.findKey("target"); v && v->kind == FrameValue::Kind::String) w.targetEntity = v->strVal;
-                        if (const FrameValue* v = wv.findKey("property"); v && v->kind == FrameValue::Kind::String) w.propertyPath = v->strVal;
-                        if (const FrameValue* v = wv.findKey("command"); v && v->kind == FrameValue::Kind::String) w.command = v->strVal;
-                        if (const FrameValue* v = wv.findKey("formula"); v && v->kind == FrameValue::Kind::String) w.formula = v->strVal;
-                        prog.widgets.push_back(std::move(w));
-                    }
-                }
-                if (const FrameValue* fArr = pv.findKey("formulas"); fArr && fArr->kind == FrameValue::Kind::Array) {
-                    for (const auto& fv : fArr->arrayVal) {
-                        if (fv.kind != FrameValue::Kind::Object) continue;
-                        SceneControlFormula sf{};
-                        if (const FrameValue* v = fv.findKey("target"); v && v->kind == FrameValue::Kind::String) sf.targetEntity = v->strVal;
-                        if (const FrameValue* v = fv.findKey("property"); v && v->kind == FrameValue::Kind::String) sf.propertyPath = v->strVal;
-                        if (const FrameValue* v = fv.findKey("expression"); v && v->kind == FrameValue::Kind::String) sf.expression = v->strVal;
-                        if (!sf.targetEntity.empty() || !sf.propertyPath.empty() || !sf.expression.empty()) {
-                            prog.formulas.push_back(std::move(sf));
-                        }
-                    }
-                }
-                if (!prog.id.empty()) scene.programs().set(std::move(prog));
-            }
-        }
-        // Canonical web global.materials material animation tracks (index.html:47513, 62289).
-        // Supports BOTH canonical 3-tuples ["mat:<hex>", path, trackObj] AND legacy 2-tuples ["<hex>", [[path, trackObj], ...]].
+        if (const auto* programs = doc.globalParameters->findKey("programs"); programs && programs->kind == FrameValue::Kind::Array)
+            for (const auto& p : programs->arrayVal) readControlProgram(scene, p, p.getString("id"));
+
         if (const FrameValue* matAnims = doc.globalParameters->findKey("materials"); matAnims && matAnims->kind == FrameValue::Kind::Array) {
             auto importMatTrack = [&](Guid128 mg, const std::string& pStr, const FrameValue& trackObj) {
                 if (trackObj.kind != FrameValue::Kind::Object) return;

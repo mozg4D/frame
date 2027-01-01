@@ -387,7 +387,7 @@ export async function wasmContractMatrix() {
   await check('Patch control rows reject invalid spans before writing and respect capacity',()=>{
     const {frame_wasm_fast_patch_jobs_v1:jobs,frame_wasm_fast_patch_controls_v1:pack,
       frame_wasm_spline_samples_v1:edge}=api.exports;
-    const raw=api.exports.frame_wasm_alloc(384);
+    const raw=api.exports.frame_wasm_alloc(576);
     try{
       const p=((raw+7)&~7)>>>0,end=api.memory.buffer.byteLength;
       const words=new Uint32Array(api.memory.buffer,p,64);
@@ -449,6 +449,26 @@ export async function wasmContractMatrix() {
       result.fill(-123);
       assert.equal(edge(p,2,0,p+224,4),4);
       assert.deepEqual(Array.from(result),[.5,.25,.5,.75,-123]);
+      // Two replay rows with different lengths. Validation covers the second
+      // row before expanding the first, and exact capacity leaves the tail alone.
+      const packetRows=new Float64Array(api.memory.buffer,p+224,43);
+      for(const mode of [3,4]){
+        packetRows.fill(-123);
+        packetRows.set([0,.25,1],2);
+        packetRows.set([0,.1,.2,.9,1],17);
+        const short=packetRows.slice();
+        assert.equal(edge(p,2,mode,p+224,41),8);
+        assert.deepEqual(packetRows,short);
+        packetRows[19]=.05;
+        const invalid=packetRows.slice();
+        assert.equal(edge(p,2,mode,p+224,42),0);
+        assert.deepEqual(packetRows,invalid);
+        packetRows[19]=.2;
+        assert.equal(edge(p,2,mode,p+224,42),8);
+        assert.deepEqual([...packetRows.slice(0,2)],[3,5]);
+        assert.deepEqual(Array.from({length:8},(_,i)=>packetRows[2+5*i]),[0,.25,1,0,.1,.2,.9,1]);
+        assert.equal(packetRows[42],-123);
+      }
       // Two vertices and one CAD segment. The packet stops before the sentinel.
       words.fill(0); words[60]=0xabcdef01;
       const packet=new Float64Array(api.memory.buffer,p,21);
@@ -2662,37 +2682,40 @@ export async function wasmContractMatrix() {
     const core = await loadActualBrowserFrameWasmCore();
     core.solo.clear();
     assert.equal(core.solo.active(), false);
-    assert.equal(core.solo.rootCount(), 0);
+    assert.equal(core.solo.clear(), false);
     // Empty enable returns EmptySelection (2) without activating Solo.
     assert.equal(core.solo.set(true, []), 2);
     assert.equal(core.solo.active(), false);
     const gA = '0000000000000000000000000000000a', gB = '0000000000000000000000000000000b',
       gC = '0000000000000000000000000000000c', gD = '0000000000000000000000000000000d';
-    assert.equal(core.solo.set(true, [gB, gA, gB]), 0);
+    assert.equal(core.solo.set(true, [gB, gA.toUpperCase(), gB, null, 'z'.repeat(32)]), 0);
     assert.equal(core.solo.active(), true);
-    assert.equal(core.solo.rootCount(), 2);
     assert.equal(core.solo.set(true, [gA, gB]), 1); // Unchanged
     // Empty enable while already active returns EmptySelection without mutating active Solo!
     assert.equal(core.solo.set(true, []), 2);
     assert.equal(core.solo.active(), true);
-    assert.equal(core.solo.rootCount(), 2);
 
     // Dynamic Solo visibility: child gD under solo root gA inherits Solo; peer gC hidden.
     const visNodes = [
       { id: 0, parent: null, nativeHash: gA },
       { id: 1, parent: 0, nativeHash: gD },
-      { id: 2, parent: null, nativeHash: gC }
+      { id: 2, parent: null, nativeHash: gC },
+      { id: 3, parent: null, nativeHash: gB },
+      { id: 4, parent: null, nativeHash: '?'.repeat(32) }
     ];
     const visLookup = id => (id == null ? null : id);
     const visFlags = core.visibility(visNodes, visLookup, () => 3, true);
     assert.equal((visFlags[0] & 24) === 24, true);
     assert.equal((visFlags[1] & 24) === 24, true);
     assert.equal((visFlags[2] & 24) === 24, false);
+    assert.equal((visFlags[3] & 24) === 24, true);
+    assert.equal((visFlags[4] & 24) === 24, false);
 
     // C-26 prune retains gA while gB survives; exits when 0 live.
-    assert.equal(core.solo.prune([gB, gC]), false);
+    assert.equal(core.solo.prune([gC, gB]), false);
     assert.equal(core.solo.active(), true);
-    assert.equal(core.solo.rootCount(), 2);
+    assert.deepEqual(core.visibility(visNodes, visLookup, () => 3, true), visFlags, 'Retain both roots on Undo');
+    assert.equal(core.solo.prune([gA, gC]), false);
     assert.equal(core.solo.prune([gC]), true);
     assert.equal(core.solo.active(), false);
 
@@ -2703,6 +2726,8 @@ export async function wasmContractMatrix() {
     assert.equal(api.exports.frame_wasm_solo_v1(99, 0, 0) >>> 0, 0xffffffff);
     assert.equal(api.exports.frame_wasm_solo_v1(0, 0, 1) >>> 0, 0xffffffff);
     assert.equal(api.exports.frame_wasm_solo_v1(1, 0, 1) >>> 0, 0xffffffff);
+    assert.equal(api.exports.frame_wasm_solo_v1(4, 0, 1) >>> 0, 0xffffffff);
+    assert.equal(api.exports.frame_wasm_solo_v1(4, 8, 0) >>> 0, 0xffffffff);
     assert.equal(api.exports.frame_wasm_solo_visibility_v1(0, 0, 1, 0), 0);
     assert.equal(api.exports.frame_wasm_solo_visibility_v1(8, 0, 1, 2), 0);
     assert.equal(api.exports.frame_wasm_plan_delete_v1(0, 24), 0);
@@ -2729,7 +2754,11 @@ export async function wasmContractMatrix() {
     assert.equal(plan.afterPrimary, 3);
     assert.equal(plan.selectionChanged, true);
     assert.equal(plan.soloExited, true);
-    core.solo.clear();
+    assert.equal(core.solo.clear(), true);
+    assert.equal(core.solo.set(false), 1);
+    assert.equal(core.solo.toggle([gA]), true);
+    assert.equal(core.solo.prune([]), true);
+    assert.equal(core.solo.active(), false);
   });
 
   await check('U4i portable creation catalog, parameter validation, placement and create-input WASM ABI', async () => {
@@ -2996,7 +3025,7 @@ export async function wasmContractMatrix() {
     const loop = core.splineLoop(spData, 'seg:0');
     assert.deepEqual(loop.edges, ['seg:0', 'seg:1']);
     assert.deepEqual(loop.vertices, ['v0', 'v:c', 'v2']);
-    // 4. viewportSelPolicy (gizmoEligibility, pointerPriority, clickStackAndMiss, validateSelectionRect)
+    // 4. viewportSelPolicy (gizmoEligibility, gizmoPress, clickStackAndMiss, validateSelectionRect)
     const gHard = core.gizmoEligibility({ mode: 'vertex', scope: 'components', hasBounds: true, boundsDegenerate: true, isSpline: true, selectedControlCount: 1, loneSplineHasTangents: false, lastGizmoOp: 2 });
     assert.equal(gHard.visible, true);
     assert.equal(gHard.singleControl, true);
@@ -3006,7 +3035,8 @@ export async function wasmContractMatrix() {
     assert.equal(gTan.singleControl, false);
     assert.equal(gTan.allowScale, true);
     assert.equal(gTan.resolvedViewDragOp, 2);
-    assert.equal(core.pointerPriority({ mode: 'vertex', hitGizmoScaleArm: true, hitSplineHandle: true }), 3);
+    assert.equal(core.gizmoPress('scale0', false, false), 'scale');
+    assert.equal(core.gizmoPress('move01', false, false), 'controls');
     assert.equal(core.clickStackAndMiss({ x: 100, y: 100, prevX: 106, prevY: 105, hasPrev: true, cameraSame: true, sceneSame: true, selectionSame: true, objectMode: true, isReplaceOp: true }).advanceClickStack, true);
     assert.equal(core.clickStackAndMiss({ x: 100, y: 100, prevX: 110, prevY: 105, hasPrev: true, cameraSame: true, sceneSame: true, selectionSame: true, objectMode: true, isReplaceOp: true }).advanceClickStack, false);
     assert.equal(core.validateSelectionRect(10, 20, 100, 200, 0, 0, 500, 500), 0);
@@ -3309,7 +3339,7 @@ export async function wasmContractMatrix() {
     // 3. Production visibility transport, source independence and nested Cloner families.
     const fan = [{id:0,type:'group'},{id:1,type:'mesh',parent:0}];
     for (let id=2;id<5002;id++) fan.push({id,type:'instance',params:{object:0}});
-    const affected = (rows,ids) => core.replicaDirtyOwners(rows,ids.map(id=>rows[id]),id=>id,id=>rows[id]);
+    const affected = (rows,ids,transforms=false) => core.replicaDirtyOwners(rows,ids.map(id=>rows[id]),id=>id,id=>rows[id],transforms);
     const groupScope=affected(fan,[0]), leafScope=affected(fan,[1]);
     assert.deepEqual(Array.from(groupScope.slice(0,2)), [1,1]);
     assert.equal(groupScope.slice(2).every(v=>v===0),true);
@@ -3324,6 +3354,12 @@ export async function wasmContractMatrix() {
     assert.deepEqual(Array.from(affected(tree,[2])), [6,2,1,0,4,4]);
     assert.deepEqual(Array.from(affected(tree,[1,2])), [6,3,1,0,4,4]);
     assert.deepEqual(Array.from(affected(tree,[3])), [2,0,0,1,0,0]);
+    const movedFan=affected(fan,[0],true);
+    assert.deepEqual(Array.from(movedFan.slice(0,2)),[1,1]);
+    assert.equal(movedFan.slice(2).every(v=>v===4),true);
+    assert.deepEqual(Array.from(affected(tree,[1],true)),[4,1,1,0,4,4]);
+    tree.push({id:6,type:'symmetry'},{id:7,type:'instance',params:{object:0},parent:6});
+    assert.deepEqual(Array.from(affected(tree,[2],true)),[4,0,1,0,4,4,4,4]);
 
     // 4. Production Symmetry expansion and a 250,500-placement Grid tail.
     const gridParams = { type:'matrix', 'spacing x':3, 'spacing y':0, 'spacing z':4 };
@@ -4363,6 +4399,51 @@ export async function wasmContractMatrix() {
     assert.equal(begin({ids:[guid],size:[0,-1,3]}).code, 'INVALID_ARGUMENT');
   });
 
+  await check('Timed commands borrow live PSR intervals and return one ordered graph result', async () => {
+    const core = await freshBrowserCore(), h = core.editorSession(), values = H.values;
+    const parent = 'd1'.repeat(16), child = 'e2'.repeat(16);
+    const local = [1,0,0,0,1,0,0,0,1,7,2,3], ids = [child,parent];
+    const sync = core.editorSessionHost(h,10,{sectionMask:4|32,animation:{fps:60,endFrame:120},
+      entities:[{guid:parent,name:'Parent'},{guid:child,parentGuid:parent,name:'Child',local}]},values);
+    assert.ok(sync.ok);
+    const frames = Array.from({length:4096},(_,i)=>i);
+    const full = frames.map(frame=>({frame,value:Math.sin(frame*.1)*900,mode:'soft',auto:true}));
+    const track = {keys:new Map(full.map(k=>[k.frame,{v:[k.value,0,0],interp:k.mode,auto:[true]}]))};
+    const query = (frame,{morph=false,end=4095,damage}={})=>{
+      const step = core.editorSessionExec(h,0,{name:'animation.sampleTransforms',args:{ids,timeSec:frame/60}},values);
+      assert.equal(step.status,1,step.message);
+      assert.equal(step.requests.length,1);
+      const [read] = step.requests;
+      assert.equal(read.params,frame);
+      assert.equal(read.blob.length,34);
+      assert.equal(H.hex(read.blob.subarray(0,16)),child);
+      assert.equal(H.hex(read.blob.subarray(17,33)),parent);
+      assert.equal(read.blob[16] | read.blob[33],0);
+      const blob = core.timedChannelBytes(read.params,end,morph,[{nodeSlot:1,psrAxis:0,track,frames}],[]);
+      assert.ok(blob.length <= 32+4*64);
+      return core.editorSessionExec(h,1,{execId:step.execId,replies:[{
+        kind:read.kind,slot:read.slot,ok:true,blob:damage?damage(blob):blob
+      }]},values);
+    };
+    for(const frame of [0,127.5,4095]){
+      const reply = query(frame);
+      assert.ok(reply.ok,reply.message);
+      assert.deepEqual(Object.keys(reply.data),['timeSec','frame','fps','objects']);
+      assert.equal(reply.data.frame,frame);
+      assert.deepEqual(reply.data.objects.map(row=>row.id),ids);
+      const fullGraph = core.animTimedGraph({mode:'sampleTransforms',timeSecOrFrame:frame/60,endFrame:4095,
+        requestedSlots:[0],nodes:[{}],tracks:[{nodeSlot:0,psrAxis:0,keys:full}]});
+      assert.equal(fullGraph.status,0);
+      const x = fullGraph.worlds[0][12];
+      assert.deepEqual(reply.data.objects.map(row=>row.world.slice(12,15)),[[x+7,2,3],[x,0,0]]);
+    }
+    assert.equal(query(0,{morph:true}).code,'BUSY');
+    assert.equal(query(127.5,{end:120}).code,'INVALID_ARGUMENT');
+    assert.equal(query(0,{damage:b=>b.subarray(0,b.length-1)}).code,'INVALID_ARGUMENT');
+    assert.equal(query(0,{damage:b=>{b[16]=2;return b;}}).code,'INVALID_ARGUMENT');
+    assert.ok(query(0).ok);
+  });
+
   await check('Suspended commands keep their own pending host requests, tickets and dirty slots', async () => {
     const core = await freshBrowserCore(), h = core.editorSession(), values = H.values;
     const begin = (name, args = {}) => core.editorSessionExec(h, 0, {name, args}, values);
@@ -4670,10 +4751,33 @@ export async function wasmContractMatrix() {
     assert.equal(tables.three.length, 13);
     assert.equal(Object.keys(tables.curve).length, 7);
     assert.equal(tables.curve.RZ.length, 33);
+    assert.strictEqual(core.gizmoCanonicalTables(), tables, 'Decode static gizmo geometry once per instance');
+    assert.deepEqual(tables.views.map(v => v.length), [13, 7, 7, 7]);
+    assert.deepEqual([tables.armDip, tables.extent, tables.flatExtent], [75, 10, 3.35]);
+    // The 00692c0c0c4e PWA published its handles in this order, including the YZ axis swap.
+    const handles = createHash('sha256');
+    for (const view of tables.views) {
+      for (const p of view) handles.update(p.handle).update(Uint32Array.of(p.hex))
+        .update(p.positions).update(Uint8Array.from(p.indices));
+    }
+    for (const [name, points] of Object.entries(tables.curve))
+      handles.update(name).update(Float64Array.from(points.flat()));
+    assert.equal(handles.digest('hex'), '915a5c2f51268d4099766fd1a8bb7c73b2e1d7a2f9c454a32834414802813889');
 
-    // D2 reflection signs
-    assert.deepEqual(core.gizmoReflectionSigns(false, true, [0, 10, 0], [0, -1, 0], [0, 0, 0], [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), [1, 1, 1]);
-    assert.deepEqual(core.gizmoReflectionSigns(true, false, [-1, 0, 2], [0, 0, -1], [0, 0, 0], [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), [-1, 1, 1]);
+    // D2 signs use the same normalized ray as picks, even in Object-space ortho.
+    for (const kind of [0, 1, 2, 3]) for (const scale of [0.0007, 1, 200]) {
+      const record = [kind, .3, -.7, -.1, .25, -.125, .5, .75, .625, 1.1, 327.5, 241.5, 853, 492, -.1, 20];
+      const center = [128000.5, -333000.75, 456000.625];
+      const eye = core.viewCameraMath(6, record).slice(0, 3).map((v, i) => v / scale + center[i]);
+      const basis = [[0, -1, 0], [.8, 0, -.6], [.6, 0, .8]];
+      for (const offset of [[0, 0, 0], [-2, 1, 5], [3, -4, 1]]) {
+        const pivot = eye.map((x, i) => x + offset[i]);
+        const expected = basis.map(a => a.reduce((s, x, i) => s + x * (eye[i] - pivot[i]), 0) >= 0 ? 1 : -1);
+        assert.deepEqual(core.viewCameraMath(13, [...record, ...center, scale, ...pivot, ...basis.flat()]), expected);
+      }
+    }
+    assert.throws(() => core.viewCameraMath(13, Array(31).fill(0)), /Invalid camera record/);
+    assert.throws(() => core.viewCameraMath(13, Array(32).fill(0)), /Invalid camera normalization/);
 
     // Quant / Snap / Radial rotate steps
     assert.equal(core.gizmoStep(3, 100, 1), 10);
@@ -4697,9 +4801,12 @@ export async function wasmContractMatrix() {
     assert.equal(core.gestureDragThreshold(1, true, false, true, false, 0, 1), 6);
     assert.equal(core.gestureDragThreshold(0, false, false, false, false, 0, 1), 6);
 
-    // D6 Alt+ScaleX -> GizmoSkew (9) vs Alt+ScaleUniform -> Marquee (2)
-    assert.equal(core.gesturePointerPriorityEx({ isAltDown: true, hitGizmoScaleAxis: true, pivotEdit: false }), 9);
-    assert.equal(core.gesturePointerPriorityEx({ isAltDown: true, hitGizmoScaleAxis: false, pivotEdit: false }), 2);
+    for (const part of ['scale0', 'scale1', 'scale2']) {
+      assert.equal(core.gizmoPress(part, true, false), 'skew');
+      assert.equal(core.gizmoPress(part, true, true), 'marquee');
+    }
+    assert.equal(core.gizmoPress('scale', true, false), 'marquee');
+    assert.equal(api.exports.frame_wasm_viewport_sel_policy_v1(1, 8, 0) >>> 0, 0xffffffff);
 
     // D15 PivotKey focusLost rollback
     const p1 = core.gesturePivotKey(0, false, false, null, 1.0);

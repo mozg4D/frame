@@ -320,27 +320,35 @@ void addOwnerBox(InspectionRow& row, const SceneStore& scene, const std::vector<
 
 bool describesBranch(EntityKind kind) { return inspectionBranch(inspectionKind(kind)); }
 
-// An owner can have several placed leaves. The browser uses their union for
-// bounds and the first authored mesh for mesh.inspect and the mesh descriptor.
+// An editable owner can survive deletion of its last face. Only published
+// leaves participate in the instance descriptor, bounds and mesh queries.
+bool visitInspectionMeshes(const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
+                           EntityId owner, std::vector<EvaluatedOccurrence>& scratch, auto&& visit) {
+    scratch.clear();
+    if (!scene.collectGeneratorOccurrencesFor(owner, scratch, true)) return false;
+    for (const auto& occ : scratch) {
+        if (meshes) {
+            if (occ.meshIndex >= meshes->size() || (*meshes)[occ.meshIndex].positions.empty()) continue;
+            if (!visit(occ, (*meshes)[occ.meshIndex].bounds)) break;
+        } else {
+            HostMeshMeta meta{};
+            if (!scene.resolveMeshMeta(occ.meshIndex, meta) || !meta.vertexCount) continue;
+            if (!visit(occ, meta.localBounds)) break;
+        }
+    }
+    return true;
+}
+
 struct OccurrenceInspection {
     InspectionRow box;
     u32 first = kInvalidU32;
     void read(const SceneStore& scene, const std::vector<CanonicalMesh>* meshes, EntityId owner,
               std::vector<EvaluatedOccurrence>& scratch) {
-        scratch.clear();
-        if (!scene.collectGeneratorOccurrencesFor(owner, scratch, true)) return;
-        for (const auto& occ : scratch) {
-            if (meshes) {
-                if (occ.meshIndex >= meshes->size() || (*meshes)[occ.meshIndex].positions.empty()) continue;
-                if (first == kInvalidU32) first = occ.meshIndex;
-                addLocalBox(box, (*meshes)[occ.meshIndex].bounds, occ.world);
-            } else {
-                HostMeshMeta meta{};
-                if (!scene.resolveMeshMeta(occ.meshIndex, meta) || meta.vertexCount == 0u) continue;
-                if (first == kInvalidU32) first = occ.meshIndex;
-                addLocalBox(box, meta.localBounds, occ.world);
-            }
-        }
+        if (!visitInspectionMeshes(scene, meshes, owner, scratch, [&](const auto& occ, const auto& bounds) {
+            if (first == kInvalidU32) first = occ.meshIndex;
+            addLocalBox(box, bounds, occ.world);
+            return true;
+        })) return;
         if (scene.kinds()[scene.toDense(owner)] == EntityKind::Instance) {
             const auto previous = box;
             if (!scene.visitProfileCages(EntityId::invalid(), owner, [&](const SplineCageData& cage, const Mat4d& world) {
@@ -1108,6 +1116,43 @@ FrameValue entityValue(const SceneStore& scene, const std::vector<CanonicalMesh>
 }
 
 namespace ai_detail {
+
+u32 inspectionMeshIndex(SceneStore& scene, std::vector<CanonicalMesh>* meshes,
+                        EntityId owner, Mat4d* placement) {
+    if (!scene.isAlive(owner)) return kInvalidU32;
+    const bool instance = occurrenceOwner(scene.kinds()[scene.toDense(owner)]);
+    EntityId source = owner;
+    Vec3d origin{};
+    if (instance) {
+        std::vector<EvaluatedOccurrence> scratch;
+        source = EntityId::invalid();
+        if (!visitInspectionMeshes(scene, meshes, owner, scratch, [&](const auto& occ, const auto&) {
+            source = occ.sourceId;
+            if (placement) {
+                *placement = occ.world;
+                origin = scene.entityMeshLocalOrigin(source);
+            }
+            return false;
+        }) || !scene.isAlive(source)) return kInvalidU32;
+    }
+    // Publication can replace a leased mesh slot. Read the final index and
+    // account only for a change in the already placed source origin.
+    if (meshes && !scene.ensureFullPatchMeshes(*meshes, source)) return kInvalidU32;
+    const auto slot = scene.toDense(source);
+    const auto mi = scene.meshIndices()[slot];
+    if (mi == kInvalidU32 || (meshes && mi >= meshes->size())) return kInvalidU32;
+    if (placement) {
+        if (instance) {
+            const auto delta = scene.entityMeshLocalOrigin(source) - origin;
+            if (delta.x || delta.y || delta.z)
+                *placement = Mat4d::mulAffine(*placement, Mat4d::translation(delta));
+        } else {
+            const auto& world = scene.worldTransforms()[slot];
+            *placement = meshes ? (*meshes)[mi].placedFrame(world) : scene.meshPlacedFrame(mi, world);
+        }
+    }
+    return mi;
+}
 
 void registerCoreAppAndCatalogue(CommandBus& bus, SceneStore& scene,
                                  const std::shared_ptr<FrameAiSessionState>& state) {

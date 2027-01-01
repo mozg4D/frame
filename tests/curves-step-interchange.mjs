@@ -235,6 +235,22 @@ async function parentPath(api,label) {
   const transforms=await api.call('animation.sampleTransforms',{ids:[ids[0],ids[31],id],timeSec:0.1});
   const matrices=transforms.objects.map(x=>x.world);
   assert.deepEqual(matrices.map(m=>m[12]),[9,40,104],label);
+  const requested=[id,ids[0],ids[31]];
+  const commands=[0,3.25,6].map(frame=>({name:'animation.sampleTransforms',args:{ids:requested,timeSec:frame/60}}));
+  const batch=await api.call('api.batch',{atomic:true,commands});
+  assert.equal(batch.ok,true,label);
+  for(const [i,{args}] of commands.entries()){
+    const reply=batch.results[i].result;
+    assert.deepEqual(reply,await api.call('animation.sampleTransforms',args),label);
+    assert.equal(reply.frame,args.timeSec*60,label);
+    assert.deepEqual(reply.objects.map(row=>row.id),requested,label);
+    assert.equal(Object.hasOwn(reply,'items'),label!=='PWA',label);
+    for(const [j,{world,id}] of reply.objects.entries()){
+      assert.equal(Array.isArray(world),true,label);
+      assert.ok(Math.abs(world[12]-[104,9,40][j]*reply.frame/6)<1e-9,label);
+      if(label!=='PWA')assert.deepEqual(reply.items[j],{id,matrix:world,pos:world.slice(12,15).map(x=>x*.001)},label);
+    }
+  }
   console.log('PASS',label,'motion and timed transforms through 96 animated ancestors including owner');
 }
 

@@ -20,11 +20,15 @@ Run `twoSidedSurface` in the browser and `Phase4WorklistPaging`, `Meshletizer` a
 
 ## Scene Control and scene publication
 
-[pack_programs.py](cmake/pack_programs.py) extracts the same program and control mount code from the editor for WebView2. Register input handlers on each panel root, including separate window documents. A program may restore a live preview, commit a batch and adjust dependent objects in successive calls. Keep those replies ordered. Publish the settled scene once. Live-only transforms remain outside history. `Wave5SceneControlAndFirstClicks` checks the panel, overlays, child windows and Undo/Redo on a private desktop. Run the CPU and hardware browser tests in `scene-control-ai` as well.
+[pack_programs.py](cmake/pack_programs.py) extracts the same program and control mount code from the editor for WebView2. Register input handlers on each panel root, including separate window documents. A program may submit joint and cable changes in successive calls. Keep replies in order and publish the settled pose once. [SceneStore](src/scene/scene_history.cpp) folds compatible samples of an active gesture, retaining its initial and final values. Include live followers in an authored gesture. Live-only transforms stay outside history. Releasing a slider must never publish an intermediate reset.
+
+Run `programs/control-gesture` on both hosts with short and long drags. Compare history bytes and replay the path vertices, tangents and followers. `Wave5SceneControlAndFirstClicks` checks the desktop panel, overlays and child windows. Run `scene-control-ai` in the browser as well.
 
 Measure the time from a range input to the submitted scene transform and the corresponding image. Report presentation statistics separately from command replies. Verify every frame around release, including a second gesture on the same axis. Keep private documents and captures out of the repository.
 
 The desktop prepares independent spline profiles and mesh packs in parallel, then publishes in scene order. `Phase4WorklistPaging` compares changed resident slots against a complete upload after repeated buffer growth. Preserve the existing resource until the last referencing GPU fence completes.
+
+The shared [sampler](src/geometry/spline_sampling.cpp) supplies CAD knot positions to both hosts. Test short handles in both directions. A valid cap diagonal in authoring precision can collapse on the GPU. Verify winding and nonzero area after Float32 conversion as well as in Float64. Check patch visibility, selection and material masks after changing a shared input or reopening a scene.
 
 ## Windows idle and pointer checks
 

@@ -185,7 +185,6 @@ struct FittedPlane {
 FittedPlane fitPlaneNe(std::span<const Vec3d> points);
 Vec3d profileNormal(const SplineCageData& cage);
 void stripStraightHandles(SplineCageData& cage);
-bool validateSplineCage(const SplineCageData& cage, std::string* outError = nullptr);
 SplineCageData mergeSplineCages(std::span<const SplineCageData> parts);
 // Consume source cell plans after any per-owner keys have been captured.
 SplineCageData mergePatchSources(std::span<SplineCageData> sources);

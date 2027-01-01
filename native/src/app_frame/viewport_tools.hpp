@@ -62,6 +62,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace frame::app {
@@ -75,7 +76,12 @@ struct SceneAssets {
     std::vector<u8>               slotAlive;
     std::vector<u32>              freeSlots; // Sorted descending so back() pops lowest free index
 
+    mutable std::unordered_map<u32, spline_edit::SplineSampleCache> splineRows;
+    mutable u64 splineStructure = 0;
+    spline_edit::SplineDisplay splineDisplay(const SceneStore& scene, EntityId id, const SplineNodeData& source) const;
+
     void clear() {
+        splineRows.clear();
         canonical.clear();
         meshlets.clear();
         spheres.clear();
@@ -378,6 +384,7 @@ void buildComponentOverlay(const SceneStore& scene,
                            const MeshComponentHover* hover = nullptr,
                            std::span<const mesh_edit::EdgeKey> toolHighlightEdges = {});
 void collectMarqueeVisibleSplines(const SceneStore& scene,
+                                  const SceneAssets& assets,
                                   const ViewportCamera& cam,
                                   u32 viewW,
                                   u32 viewH,
@@ -387,6 +394,7 @@ void collectMarqueeVisibleSplines(const SceneStore& scene,
                                   f32 ry1,
                                   std::vector<EntityId>& ioHits);
 void collectWorldSplineLines(const SceneStore& scene,
+                             const SceneAssets& assets,
                              Vec3d gpuOrigin,
                              render::ShadingMode mode,
                              EntityId splineSelOwner,

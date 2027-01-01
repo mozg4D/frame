@@ -2,10 +2,6 @@
 
 #include "core/types.hpp"
 #include "editor/component_selection.hpp"
-#include "editor/gizmo_math.hpp"
-
-#include <cmath>
-#include <cstdint>
 
 namespace frame::editor::gesture {
 
@@ -50,75 +46,9 @@ struct DragThresholdInput {
 
 f32 computeDragThresholdPx(const DragThresholdInput& in) noexcept;
 
-struct DragThresholdGate {
-    bool armed       = false;
-    bool crossed     = false;
-    f32  startX      = 0.0f;
-    f32  startY      = 0.0f;
-    f32  thresholdPx = 6.0f;
-
-    void arm(f32 x, f32 y, const DragThresholdInput& in) noexcept;
-    bool update(f32 x, f32 y) noexcept;
-    void reset() noexcept { armed = false; crossed = false; }
-};
-
-// Unified click-stack repeat-click state machine (D17: 8 CSS px radius, identical invalidation keys).
-struct ClickStackState {
-    bool hasLast    = false;
-    f64  lastX      = 0.0;
-    f64  lastY      = 0.0;
-    u64  viewKey    = 0;
-    u64  cameraKey  = 0;
-    u64  sceneKey   = 0;
-    u64  selectKey  = 0;
-    u32  cycleIndex = 0;
-
-    void reset() noexcept {
-        hasLast    = false;
-        cycleIndex = 0;
-    }
-
-    // Evaluates whether a repeat click continues the existing stack (returning next cycle index)
-    // or starts a fresh stack at index 0.
-    u32 advanceOrReset(f64 xCss,
-                       f64 yCss,
-                       bool objectMode,
-                       bool isReplaceOp,
-                       bool linesOnly,
-                       bool allowCycle,
-                       u64 curViewKey,
-                       u64 curCameraKey,
-                       u64 curSceneKey,
-                       u64 curSelectKey,
-                       bool& outAdvanced) noexcept;
-};
-
-// Unified Alt+Left Marquee session state machine.
-struct MarqueeState {
-    bool active        = false;
-    bool addLatched    = false;
-    bool toggleLatched = false;
-    f32  startX        = 0.0f;
-    f32  startY        = 0.0f;
-    f32  curX          = 0.0f;
-    f32  curY          = 0.0f;
-
-    void begin(f32 x, f32 y, bool shiftDown, bool ctrlDown) noexcept;
-    void update(f32 x, f32 y) noexcept { if (active) { curX = x; curY = y; } }
-    void cancel() noexcept { active = false; }
-    comp_sel::SetOp latchedOp() const noexcept;
-    bool isTapFallback(f32 uiScale = 1.0f) const noexcept;
-    Vec4f normalizedRect() const noexcept;
-};
-
-// Unified pointer priority resolver (D5/D6/D7):
-// Extends comp_sel::resolvePointerPriority with Alt + explicit axis ScaleX/Y/Z -> GizmoSkew when !pivotEdit.
-struct PointerPriorityExInput {
-    comp_sel::PointerPriorityInput base{};
-    bool                           hitGizmoScaleAxis = false;
-    bool                           pivotEdit         = false;
-};
-
-comp_sel::PointerAction resolvePointerPriorityEx(const PointerPriorityExInput& in) noexcept;
+// Resolve before the host pays for a spline hit test. Explicit scale arms
+// own the press, while the body allows an active control to take priority.
+enum class GizmoPress : u8 { CheckControls, Marquee, Scale, Skew };
+GizmoPress routeGizmoPress(bool axisScale, bool alt, bool pivotEdit, bool marqueeTool = false) noexcept;
 
 } // namespace frame::editor::gesture

@@ -160,7 +160,6 @@ enum class EditorHostEvent : u32 {
 enum class StandaloneToolKind : u8 {
     Doc          = 0,
     UvEditor     = 1,
-    SceneControl = 2,
 };
 
 struct ViewportPaneOverlay {
@@ -320,11 +319,7 @@ public:
                                     u32 viewH,
                                     f32 uiScale,
                                     SceneStore& scene,
-                                    editor::CommandBus& bus,
                                     render::MaterialSystem& matSys,
-                                    const render::CullStats& cullStats,
-                                    const gpu::GpuProfiler& profiler,
-                                    const std::string& adapterName,
                                     const EditorUiState& state,
                                     std::span<CanonicalMesh> meshes = {},
                                     const mesh_edit::ComponentSelection* compSel = nullptr);
@@ -427,7 +422,7 @@ public:
                treeResizing_ || curvesResizing_ || curvesDragKind_ != 0 || !treePaintWrites_.empty() ||
                timelineDragging_ || panelPanning_ || browserPanning_ ||
                browserDragging_ || browserMatTagDragging_ || browserMarqueeActive_ || matMarqueeActive_ || assetDragging_ || menuOpen_ ||
-               showSceneControl_ || showHelp_ || showDoc_;
+               showHelp_ || showDoc_;
     }
 
     enum class SelectionArea : u8 {
@@ -454,7 +449,6 @@ public:
         if (!open) editingDoc_ = false;
         else       editingDoc_ = true;
     }
-    void toggleSceneControl() { showSceneControl_ = !showSceneControl_; }
     void toggleHelp()         { showHelp_ = !showHelp_; if (showHelp_) closeContextMenu(); }
     void setActiveTab(PanelTab t) { activeTab_ = t; }
     PanelTab activeTab() const { return activeTab_; }
@@ -476,7 +470,6 @@ public:
 
     bool isDocVisible() const      { return showDoc_; }
     bool isHelpVisible() const     { return showHelp_; }
-    bool isSceneControlVisible() const { return showSceneControl_; }
     bool isMenuOpen() const        { return menuOpen_; }
     const std::string& menuOwner() const { return menuOwner_; }
     void openDropFilesMenu(f32 xPx, f32 yPx);
@@ -785,7 +778,6 @@ private:
     std::unordered_map<u32, f32> tagOffsets_;
     f32 browserPanStartPx_ = 0.0f;
     f64 browserPanStartScroll_ = 0.0;
-    f64 controlScrollDip_ = 0.0;
     f32 lastPanelMaxScrollDip_ = 0.0f;
     f32 lastMatListMaxScrollDip_ = 0.0f;
     f32 lastTexGridMaxScrollDip_ = 0.0f;
@@ -940,7 +932,6 @@ private:
     size_t docCaret_          = 0;
     i32    docScrollLine_     = 0;
     Vec4f  lastDocBodyRect_{};
-    bool   showSceneControl_  = false;
     bool   showHelp_          = false;
 
     // Popup Context Menu (#menu)

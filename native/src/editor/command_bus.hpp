@@ -179,7 +179,6 @@ private:
 class PluginHost;
 
 struct HostProgramRuntime {
-    std::function<bool()> isAvailable;
     std::function<bool()> isPlayerInline;
     std::function<bool()> isStarted;
     std::function<bool()> isWindowVisible;

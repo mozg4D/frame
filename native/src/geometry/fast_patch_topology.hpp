@@ -3,6 +3,7 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "geometry/patch_lod.hpp"
+#include "geometry/planar_triangulation.hpp"
 
 #include <array>
 #include <bit>
@@ -156,6 +157,7 @@ struct FastPatchTopologyResult {
     f64 avgPatchSize = 10.0;
     u32 knotCount = 0u;
     bool hasIncidence = false;
+    bool refinedBoundary = false;
 
     u32 baseEdgeCount = 0u;
     // One pair per edge, with virtual edges following authored ones.
@@ -226,7 +228,52 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
                               FastPatchTopologyResult& outResult,
                               std::string* outError = nullptr);
 
+struct CapContact {
+    planar::Crossing chords;
+    planar::Projection projection{};
+};
+
+// An edge has one subdivision count across all incident cells and hosts.
+// Locate a rejected chord only on demand, in the flattened sweep order.
+struct CadRefinement {
+    struct Chord {
+        std::array<Vec3d, 4> controls;
+        u32 edge, count;
+        f64 lo, hi;
+    };
+    std::vector<u32> counts;
+    bool pending = false;
+
+    u32 count(u32 edge) const { return edge < counts.size() ? counts[edge] : 0; }
+    bool separate(Chord a, Chord b, planar::Projection projection);
+
+    template<class Loops, class Samples, class Control>
+    bool request(const CapContact& hit, const Loops& loops, Samples samples, Control control) {
+        const auto find = [&](u32 index, Chord& c) {
+            for (const auto& ring : loops) for (const auto& ref : ring) {
+                const auto& row = samples(ref.edge);
+                if (row.size() < 2) return false;
+                const u32 n = static_cast<u32>(row.size() - 1);
+                if (index < n) {
+                    const u32 i = ref.reversed ? n - 1 - index : index;
+                    c.edge = ref.edge;
+                    c.count = n;
+                    c.lo = row[i].t;
+                    c.hi = row[i + 1].t;
+                    control(c.edge, c.controls);
+                    return c.lo < c.hi;
+                }
+                index -= n;
+            }
+            return false;
+        };
+        Chord a, b;
+        return find(hit.chords.first, a) && find(hit.chords.second, b) && separate(a, b, hit.projection);
+    }
+};
+
 struct PlanarTriangulationStats {
+    CapContact contact;
     u32 preservedCollinearSamples = 0u;
     u32 boundaryChordSplits = 0u;
 };

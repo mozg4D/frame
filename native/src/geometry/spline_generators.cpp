@@ -82,8 +82,6 @@ inline Vec3d unit3(Vec3d v) {
 }
 inline Vec3d mix3(Vec3d a, Vec3d b, f64 t) { return a + (b - a) * t; }
 inline bool finite3(Vec3d v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
-inline bool same3(Vec3d a, Vec3d b, f64 tol = 1e-10) { return dist3(a, b) <= tol; }
-
 inline f64 clampAngleDeg(f64 raw) {
     const f64 v = std::isfinite(raw) && raw != 0.0 ? raw : 10.0;
     const f64 r = std::floor(v + 0.5);
@@ -611,7 +609,7 @@ std::vector<OrderedChain> extractGraphChains(const SplineCageData& c) {
 }
 
 // =============================================================================
-// ConstructedSurface (index.html:5221-5599)
+// Constructed surfaces
 // =============================================================================
 
 using LoopRefList = std::vector<SplineCellEdgeRef>;
@@ -625,13 +623,20 @@ struct PendingFace {
     Vec3d planeNormal{};
 };
 
-LoopRefList reverseLoopRefs(const LoopRefList& loop) {
-    LoopRefList out(loop.size());
-    for (size_t i = 0; i < loop.size(); ++i) {
-        const auto& r = loop[loop.size() - 1u - i];
-        out[i] = {r.edge, !r.reversed};
-    }
-    return out;
+void reverseWinding(std::span<SplineCellEdgeRef> loop) {
+    std::reverse(loop.begin(), loop.end());
+    for (auto& ref : loop) ref.reversed = !ref.reversed;
+}
+
+LoopRefList reverseLoopRefs(LoopRefList loop) {
+    reverseWinding(loop);
+    return loop;
+}
+
+int normalSign(Vec3d normal) {
+    for (const f64 v : {normal.x, normal.y, normal.z})
+        if (std::abs(v) > 1e-12) return v < 0.0 ? -1 : 1;
+    return 0;
 }
 
 Vec3d loopAreaNormal(const SplineCageData& c, const LoopRefList& loop) {
@@ -663,18 +668,14 @@ bool orientCapLoops(const SplineCageData& c, std::vector<LoopRefList> loops, boo
         return true;
     }
     const Vec3d n = loopAreaNormal(c, loops[0]);
-    const f64 nc[3] = {n.x, n.y, n.z};
-    int axis = -1;
-    for (int i = 0; i < 3; ++i) {
-        if (std::abs(nc[i]) > 1e-12) { axis = i; break; }
-    }
-    if (axis < 0) return false;
-    const bool flip = nc[axis] < 0.0;
-    if (flip) loops[0] = reverseLoopRefs(loops[0]);
+    const int sign = normalSign(n);
+    if (!sign) return false;
+    const bool flip = sign < 0;
+    if (flip) reverseWinding(loops[0]);
     const Vec3d outer = flip ? -n : n;
     for (size_t i = 1; i < loops.size(); ++i) {
         if (dot(loopAreaNormal(c, loops[i]), outer) > 0.0) {
-            loops[i] = reverseLoopRefs(loops[i]);
+            reverseWinding(loops[i]);
         }
     }
     out.loops = std::move(loops);
@@ -697,15 +698,13 @@ bool buildMappedCaps(const SplineCageData& data,
         loops.reserve(f.loops.size());
         for (const auto& loop : f.loops) {
             LoopRefList mappedLoop;
+            mappedLoop.reserve(loop.size());
             for (const auto& ref : loop) {
                 if (ref.edge >= edgeMap.size() || !edgeMap[ref.edge].has_value()) return false;
                 const auto& m = *edgeMap[ref.edge];
-                if (ref.reversed) {
-                    const auto rev = reverseLoopRefs(m);
-                    mappedLoop.insert(mappedLoop.end(), rev.begin(), rev.end());
-                } else {
-                    mappedLoop.insert(mappedLoop.end(), m.begin(), m.end());
-                }
+                const auto first = mappedLoop.size();
+                mappedLoop.insert(mappedLoop.end(), m.begin(), m.end());
+                if (ref.reversed) reverseWinding(std::span(mappedLoop).subspan(first));
             }
             loops.push_back(std::move(mappedLoop));
         }
@@ -748,122 +747,112 @@ bool buildRingCaps(const SplineCageData& data,
     return true;
 }
 
-std::string sortedEdgeKey(std::vector<u32> ids) {
-    std::sort(ids.begin(), ids.end());
-    std::string k;
-    for (size_t i = 0; i < ids.size(); ++i) {
-        if (i) k.push_back('|');
-        k += std::to_string(ids[i]);
+// On a valid surface each edge can have at most two incident faces. A
+// repeated face must therefore be the first owner of every one of the new
+// face's distinct edges. Equal cardinality proves equality without sorting.
+struct FaceMatch {
+    u32 owner = kInvalidU32;
+    size_t count = 0;
+
+    void add(u32 previous) noexcept {
+        if (count == 0) owner = previous;
+        else if (owner != previous) owner = kInvalidU32;
+        ++count;
     }
-    return k;
-}
+
+    bool duplicate(const std::vector<PendingFace>& faces) const noexcept {
+        if (owner == kInvalidU32) return false;
+        size_t edges = 0;
+        for (const auto& loop : faces[owner].loops) edges += loop.size();
+        return edges == count;
+    }
+};
 
 bool buildBoundaryCaps(const SplineCageData& data,
                        const std::vector<PendingFace>& faces,
                        std::vector<PendingFace>& outFaces) {
     outFaces.clear();
-    std::unordered_map<u32, u32> used;
-    std::unordered_set<std::string> existing;
-    for (const auto& f : faces) {
-        std::vector<u32> ids;
-        for (const auto& loop : f.loops) {
+    struct Edge {
+        u32 owner = kInvalidU32;
+        u32 cap = kInvalidU32;
+        bool shared = false;
+    };
+    std::vector<Edge> edges(data.segments.size());
+    for (u32 i = 0; i < faces.size(); ++i) {
+        for (const auto& loop : faces[i].loops) {
             for (const auto& ref : loop) {
-                ++used[ref.edge];
-                ids.push_back(ref.edge);
+                if (ref.edge >= edges.size()) return false;
+                auto& e = edges[ref.edge];
+                e.shared = e.owner != kInvalidU32;
+                e.owner = i;
             }
         }
-        existing.insert(sortedEdgeKey(std::move(ids)));
     }
+
+    // Both arrays follow source order. The index of each boundary segment
+    // is also its index in the projected cage.
     std::vector<u32> singleEdges;
-    for (const auto& [edge, count] : used) {
-        if (count == 1u) singleEdges.push_back(edge);
+    std::vector<u32> vertices(data.vertices.size(), kInvalidU32);
+    for (u32 i = 0; i < edges.size(); ++i) {
+        if (edges[i].shared || edges[i].owner == kInvalidU32) continue;
+        singleEdges.push_back(i);
+        vertices[data.segments[i].a] = vertices[data.segments[i].b] = 0;
     }
     if (singleEdges.empty()) return true;
-    std::sort(singleEdges.begin(), singleEdges.end());
-
-    // Build subgraph preserving original ordering.
-    std::unordered_set<u32> selected(singleEdges.begin(), singleEdges.end());
-    std::unordered_map<u32, u32> vertRemap;
-    std::vector<u32> subToOrigEdge;
     SplineCageData sub = makeEmptyCage(data.approxAngle);
-    for (u32 eIdx = 0; eIdx < static_cast<u32>(data.segments.size()); ++eIdx) {
-        if (!selected.count(eIdx)) continue;
-        const auto& e = data.segments[eIdx];
-        for (u32 ov : {e.a, e.b}) {
-            if (!vertRemap.count(ov)) {
-                const u32 nv = static_cast<u32>(sub.vertices.size());
-                vertRemap[ov] = nv;
-                sub.vertices.push_back(data.vertices[ov]);
-            }
-        }
+    for (u32 i = 0; i < vertices.size(); ++i) {
+        if (vertices[i] == kInvalidU32) continue;
+        vertices[i] = static_cast<u32>(sub.vertices.size());
+        sub.vertices.push_back(data.vertices[i]);
     }
-    // JS preserves original Object.entries(data.vertices) order for sub.vertices.
-    sub.vertices.clear();
-    vertRemap.clear();
-    for (u32 vIdx = 0; vIdx < static_cast<u32>(data.vertices.size()); ++vIdx) {
-        bool needed = false;
-        for (u32 eIdx : singleEdges) {
-            if (data.segments[eIdx].a == vIdx || data.segments[eIdx].b == vIdx) { needed = true; break; }
-        }
-        if (needed) {
-            vertRemap[vIdx] = static_cast<u32>(sub.vertices.size());
-            sub.vertices.push_back(data.vertices[vIdx]);
-        }
-    }
-    for (u32 eIdx : singleEdges) {
-        SplineSegment ns = data.segments[eIdx];
-        ns.a = vertRemap[ns.a];
-        ns.b = vertRemap[ns.b];
-        ns.sequence.clear();
-        sub.segments.push_back(std::move(ns));
-        subToOrigEdge.push_back(eIdx);
+    sub.segments.reserve(singleEdges.size());
+    for (u32 edge : singleEdges) {
+        auto& segment = sub.segments.emplace_back(data.segments[edge]);
+        segment.a = vertices[segment.a];
+        segment.b = vertices[segment.b];
+        segment.sequence.clear();
     }
 
     cage_resolver::ResolveResult plan;
     if (!resolveSourceCaps(sub, plan)) return false;
-
-    for (const auto& f : plan.fills) {
-        std::vector<u32> edgeIds;
-        std::unordered_set<u32> edgeIdSet;
-        std::unordered_set<u32> boundaryVerts;
-        std::vector<LoopRefList> mappedLoops;
-        for (const auto& loop : f.loops) {
-            LoopRefList ml;
-            for (const auto& ref : loop) {
-                const u32 oe = subToOrigEdge[ref.edge];
-                edgeIds.push_back(oe);
-                edgeIdSet.insert(oe);
-                boundaryVerts.insert(data.segments[oe].a);
-                boundaryVerts.insert(data.segments[oe].b);
-                ml.push_back({oe, ref.reversed});
+    // The vertex remap is dead. Reuse it for membership of the current cap.
+    std::fill(vertices.begin(), vertices.end(), kInvalidU32);
+    for (u32 i = 0; i < plan.fills.size(); ++i) {
+        auto& f = plan.fills[i];
+        FaceMatch match;
+        for (auto& loop : f.loops) {
+            for (auto& ref : loop) {
+                ref.edge = singleEdges[ref.edge];
+                auto& edge = edges[ref.edge];
+                match.add(edge.cap == i ? kInvalidU32 : edge.owner);
+                edge.cap = i;
+                const auto& segment = data.segments[ref.edge];
+                vertices[segment.a] = vertices[segment.b] = i;
             }
-            mappedLoops.push_back(std::move(ml));
         }
-        if (existing.count(sortedEdgeKey(edgeIds))) continue;
+        if (match.duplicate(faces)) continue;
         bool chordFound = false;
-        for (u32 eIdx = 0; eIdx < static_cast<u32>(data.segments.size()); ++eIdx) {
-            if (edgeIdSet.count(eIdx)) continue;
-            const auto& e = data.segments[eIdx];
-            if (boundaryVerts.count(e.a) && boundaryVerts.count(e.b)) {
+        for (u32 e = 0; e < edges.size(); ++e) {
+            if (edges[e].cap == i) continue;
+            const auto& segment = data.segments[e];
+            if (vertices[segment.a] == i && vertices[segment.b] == i) {
                 chordFound = true;
                 break;
             }
         }
         if (chordFound) continue;
         PendingFace face;
-        if (orientCapLoops(data, std::move(mappedLoops), f.planar, face)) {
-            outFaces.push_back(std::move(face));
-        }
+        if (orientCapLoops(data, std::move(f.loops), f.planar, face)) outFaces.push_back(std::move(face));
     }
     return true;
 }
 
 bool finishConstructedSurface(const SplineCageData& data,
-                              const std::vector<PendingFace>& input,
+                              std::vector<PendingFace>& input,
                               const char* family,
                               GeneratedCellPlan& outPlan) {
     outPlan = {};
-    if (data.vertices.empty()) return false;
+    if (data.vertices.empty() || input.empty()) return false;
     Vec3d lo{std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
     Vec3d hi{-lo.x, -lo.y, -lo.z};
     for (const auto& v : data.vertices) {
@@ -873,281 +862,248 @@ bool finishConstructedSurface(const SplineCageData& data,
     const f64 span = std::max({hi.x - lo.x, hi.y - lo.y, hi.z - lo.z});
     const f64 planarTolerance = 1e-7 * (span != 0.0 ? span : 1.0);
 
-    std::vector<GeneratedFace> faces;
-    std::vector<bool> hasCachedNormal;
-    std::vector<Vec3d> cachedNormal;
-    std::unordered_set<std::string> unique;
-    std::vector<std::vector<std::pair<u32, u8>>> incidence(data.segments.size());
+    // An edge stores its two incident faces and one next link per face.
+    // The first use carries its direction until the second establishes parity.
+    struct Link {
+        u32 owner[2] = {kInvalidU32, kInvalidU32};
+        u32 next[2]{};
+        u8 parity = 0;
+        bool cut = false;
+    };
+    struct State {
+        u32 head = kInvalidU32;
+        u32 region = kInvalidU32;
+        i8 flip = -1;
+        bool keep = true;
+    };
+    std::vector<Link> links(data.segments.size());
+    std::vector<State> state(input.size());
+    std::vector<Vec3d> controls;
+    auto startVertex = [&](const SplineCellEdgeRef& ref) {
+        const auto& edge = data.segments[ref.edge];
+        return ref.reversed ? edge.b : edge.a;
+    };
+    auto firstCorner = [&](LoopRefList& loop) {
+        return std::min_element(loop.begin(), loop.end(), [&](const auto& a, const auto& b) {
+            return startVertex(a) < startVertex(b);
+        });
+    };
 
-    for (const auto& src : input) {
-        std::vector<LoopRefList> loops;
-        loops.reserve(src.loops.size());
-        for (const auto& l : src.loops) {
-            LoopRefList fl;
-            for (const auto& r : l) {
-                if (r.edge < data.segments.size()) fl.push_back(r);
-            }
-            if (fl.size() < 2u) return false;
-            loops.push_back(std::move(fl));
-        }
-        if (loops.empty()) return false;
-        std::unordered_set<u32> used;
-        std::vector<u32> usedVec;
-        for (const auto& loop : loops) {
-            for (size_t j = 0; j < loop.size(); ++j) {
-                const auto& ref = loop[j];
-                const auto& edge = data.segments[ref.edge];
-                const auto& next = loop[(j + 1u) % loop.size()];
-                const auto& following = data.segments[next.edge];
-                if (used.count(ref.edge)) return false;
-                const u32 endV = ref.reversed ? edge.a : edge.b;
-                const u32 startNext = next.reversed ? following.b : following.a;
-                if (endV != startNext) return false;
-                used.insert(ref.edge);
-                usedVec.push_back(ref.edge);
-            }
-        }
-        const std::string key = sortedEdgeKey(std::move(usedVec));
-        if (unique.count(key)) return false;
-        unique.insert(key);
-
-        bool planar = false;
-        if (src.hasPlanar) {
-            planar = src.planar;
-        } else {
-            std::vector<Vec3d> pts;
-            for (const auto& loop : loops) {
-                for (const auto& ref : loop) {
-                    const auto cp = segmentCp(data, ref.edge);
-                    pts.insert(pts.end(), cp.begin(), cp.end());
-                }
-            }
-            const FittedPlane pl = fitPlaneNe(pts);
-            planar = pl.maxError <= planarTolerance && pts.size() >= 3u && pl.tolerance > 0.0;
-        }
-        if (!planar && (loops.size() != 1u || loops[0].size() > 5u)) return false;
-        if (!planar) {
-            for (auto& loop : loops) {
-                size_t at = 0;
-                for (size_t j = 1; j < loop.size(); ++j) {
-                    const auto& e = data.segments[loop[j].edge];
-                    const auto& f = data.segments[loop[at].edge];
-                    const u32 vj = loop[j].reversed ? e.b : e.a;
-                    const u32 va = loop[at].reversed ? f.b : f.a;
-                    if (vj < va) at = j;
-                }
-                if (at) std::rotate(loop.begin(), loop.begin() + static_cast<ptrdiff_t>(at), loop.end());
-            }
-        }
-        const u32 faceIdx = static_cast<u32>(faces.size());
-        GeneratedFace face;
-        face.id = std::to_string(faceIdx);
-        face.planar = planar;
-        face.sides = static_cast<u32>(loops[0].size());
-        face.loops = std::move(loops);
-        face.surfaceKind = planar ? SurfaceKindTag::Planar
-                         : (face.sides == 4u ? SurfaceKindTag::Quad : SurfaceKindTag::General);
-        face.generated = true;
-        face.gridKind = src.gridKind;
-        hasCachedNormal.push_back(src.hasPlaneNormal);
-        cachedNormal.push_back(src.planeNormal);
-        for (const auto& loop : face.loops) {
+    // All callers hand over their temporary construction loops. Filter and
+    // orient them in place, then move just the selected loops into the plan.
+    for (u32 i = 0; i < input.size(); ++i) {
+        auto& face = input[i];
+        if (face.loops.empty()) return false;
+        FaceMatch match;
+        controls.clear();
+        for (auto& loop : face.loops) {
+            std::erase_if(loop, [&](const auto& r) { return r.edge >= links.size(); });
+            if (loop.size() < 2u) return false;
+            if (!face.hasPlanar) controls.reserve(loop.size() * 4u);
+            u32 end = startVertex(loop.front());
             for (const auto& ref : loop) {
-                incidence[ref.edge].push_back({faceIdx, static_cast<u8>(ref.reversed ? 1 : 0)});
-            }
-        }
-        faces.push_back(std::move(face));
-    }
-    if (faces.empty()) return false;
-    for (const auto& list : incidence) {
-        if (list.size() > 2u) return false;
-    }
-
-    std::vector<std::vector<std::pair<u32, u8>>> adj(faces.size());
-    for (const auto& list : incidence) {
-        if (list.size() == 2u) {
-            const auto& a = list[0];
-            const auto& b = list[1];
-            const u8 parity = a.second == b.second ? 1u : 0u;
-            adj[a.first].push_back({b.first, parity});
-            adj[b.first].push_back({a.first, parity});
-        }
-    }
-    std::vector<i8> flips(faces.size(), -1);
-    std::vector<std::vector<u32>> components;
-    for (u32 i = 0; i < static_cast<u32>(faces.size()); ++i) {
-        if (flips[i] >= 0) continue;
-        std::vector<u32> comp;
-        std::vector<u32> stack{i};
-        flips[i] = 0;
-        while (!stack.empty()) {
-            const u32 f = stack.back();
-            stack.pop_back();
-            comp.push_back(f);
-            for (const auto& [next, parity] : adj[f]) {
-                const i8 wanted = static_cast<i8>(flips[f] ^ parity);
-                if (flips[next] < 0) {
-                    flips[next] = wanted;
-                    stack.push_back(next);
-                } else if (flips[next] != wanted) {
-                    return false;
+                auto& link = links[ref.edge];
+                if (link.owner[0] == i || link.owner[1] != kInvalidU32 || end != startVertex(ref)) return false;
+                const auto& edge = data.segments[ref.edge];
+                end = ref.reversed ? edge.a : edge.b;
+                match.add(link.owner[0]);
+                if (link.owner[0] == kInvalidU32) {
+                    link.owner[0] = i;
+                    link.parity = ref.reversed;
+                } else {
+                    link.owner[1] = i;
+                    link.parity = link.parity == static_cast<u8>(ref.reversed);
+                    link.cut = edge.boundary;
+                }
+                if (!face.hasPlanar) {
+                    const auto cp = segmentCp(data, ref.edge);
+                    controls.insert(controls.end(), cp.begin(), cp.end());
                 }
             }
+            if (end != startVertex(loop.front())) return false;
         }
-        components.push_back(std::move(comp));
+        if (match.duplicate(input)) return false;
+        if (!face.hasPlanar) {
+            const auto plane = fitPlaneNe(controls);
+            face.planar = plane.maxError <= planarTolerance && plane.tolerance > 0.0;
+        }
+        if (!face.planar) {
+            auto& loop = face.loops.front();
+            if (face.loops.size() != 1u || loop.size() > 5u) return false;
+            std::rotate(loop.begin(), firstCorner(loop), loop.end());
+        }
     }
 
-    auto witness = [&](const GeneratedFace& face) -> std::array<u32, 3> {
-        bool has = false;
-        std::array<u32, 3> best{};
+    // Prepend in descending edge order. The resulting ascending traversal
+    // preserves which face wins when two orientation witnesses compare equal.
+    bool sourceClosed = true;
+    for (size_t e = links.size(); e-- > 0;) {
+        auto& link = links[e];
+        if (link.owner[1] == kInvalidU32) {
+            sourceClosed = false;
+            continue;
+        }
+        for (u32 side : {0u, 1u}) {
+            auto& head = state[link.owner[side]].head;
+            link.next[side] = head;
+            head = static_cast<u32>(e);
+        }
+    }
+    auto neighbors = [&](u32 face, auto visit) {
+        for (u32 e = state[face].head; e != kInvalidU32;) {
+            const auto& link = links[e];
+            const u32 side = link.owner[0] == face ? 0u : 1u;
+            if (!visit(link.owner[side ^ 1u], link)) return false;
+            e = link.next[side];
+        }
+        return true;
+    };
+    auto witness = [&](const PendingFace& face) {
+        std::array<u32, 3> best{kInvalidU32, kInvalidU32, kInvalidU32};
         for (const auto& loop : face.loops) {
-            const size_t n = loop.size();
-            for (size_t i = 0; i < n; ++i) {
-                const auto& ref = loop[i];
-                const auto& edge = data.segments[ref.edge];
-                const u32 vert = ref.reversed ? edge.b : edge.a;
-                const u32 a = ref.edge;
-                const u32 b = loop[(i + n - 1u) % n].edge;
-                const std::array<u32, 3> score{vert, std::min(a, b), std::max(a, b)};
-                if (!has || score < best) { best = score; has = true; }
+            u32 prev = loop.back().edge;
+            for (const auto& ref : loop) {
+                const auto [a, b] = std::minmax(prev, ref.edge);
+                best = std::min(best, std::array<u32, 3>{startVertex(ref), a, b});
+                prev = ref.edge;
             }
         }
         return best;
     };
 
-    for (const auto& comp : components) {
-        std::vector<u32> planarPool;
-        for (u32 i : comp) if (faces[i].planar) planarPool.push_back(i);
-        const auto& pool = planarPool.empty() ? comp : planarPool;
-        u32 seed = pool[0];
-        auto best = witness(faces[seed]);
-        for (u32 i : pool) {
-            const auto score = witness(faces[i]);
-            if (score < best) { seed = i; best = score; }
+    std::vector<u32> component, stack;
+    component.reserve(input.size());
+    stack.reserve(input.size());
+    size_t survivors = input.size();
+    for (u32 first = 0; first < input.size(); ++first) {
+        if (state[first].flip >= 0) continue;
+        component.clear();
+        stack.push_back(first);
+        state[first].flip = 0;
+        bool planar = false, hasCut = false;
+        while (!stack.empty()) {
+            const u32 face = stack.back();
+            stack.pop_back();
+            component.push_back(face);
+            planar |= input[face].planar;
+            if (!neighbors(face, [&](u32 next, const Link& link) {
+                hasCut |= link.cut;
+                const i8 wanted = static_cast<i8>(state[face].flip ^ link.parity);
+                if (state[next].flip >= 0) return state[next].flip == wanted;
+                state[next].flip = wanted;
+                stack.push_back(next);
+                return true;
+            })) return false;
         }
-        const LoopRefList loop = flips[seed] ? reverseLoopRefs(faces[seed].loops[0]) : faces[seed].loops[0];
-        bool flip = false;
-        if (faces[seed].planar) {
-            const Vec3d n = hasCachedNormal[seed]
-                ? (flips[seed] ? -cachedNormal[seed] : cachedNormal[seed])
+
+        u32 seed = kInvalidU32;
+        std::array<u32, 3> best{};
+        for (const u32 i : component) {
+            if (planar && !input[i].planar) continue;
+            const auto score = witness(input[i]);
+            if (seed == kInvalidU32 || score < best) { seed = i; best = score; }
+        }
+        auto& face = input[seed];
+        auto& loop = face.loops.front();
+        const bool reversed = state[seed].flip != 0;
+        // Use the exact oriented control order for area integration, including
+        // its choice of origin. The component parity is applied only at output.
+        const bool orientLoop = reversed && !(face.planar && face.hasPlaneNormal);
+        if (orientLoop) reverseWinding(loop);
+        bool flip;
+        if (face.planar) {
+            const Vec3d n = face.hasPlaneNormal
+                ? (reversed ? -face.planeNormal : face.planeNormal)
                 : loopAreaNormal(data, loop);
-            const f64 nc[3] = {n.x, n.y, n.z};
-            int axis = -1;
-            for (int k = 0; k < 3; ++k) if (std::abs(nc[k]) > 1e-12) { axis = k; break; }
-            if (axis < 0) return false;
-            flip = nc[axis] < 0.0;
+            const int sign = normalSign(n);
+            if (!sign) return false;
+            flip = sign < 0;
         } else {
-            size_t at = 0;
-            for (size_t i = 1; i < loop.size(); ++i) {
-                const auto& a = data.segments[loop[i].edge];
-                const auto& b = data.segments[loop[at].edge];
-                const u32 vi = loop[i].reversed ? a.b : a.a;
-                const u32 va = loop[at].reversed ? b.b : b.a;
-                if (vi < va) at = i;
-            }
-            flip = loop[at].edge > loop[(at + loop.size() - 1u) % loop.size()].edge;
+            const auto at = firstCorner(loop);
+            flip = at->edge > (at == loop.begin() ? loop.back() : *(at - 1)).edge;
         }
-        if (flip) {
-            for (u32 i : comp) flips[i] ^= 1;
-        }
-    }
+        if (orientLoop) reverseWinding(loop);
+        if (flip) for (u32 i : component) state[i].flip ^= 1;
+        if (!hasCut) continue;
 
-    for (size_t i = 0; i < faces.size(); ++i) {
-        if (flips[i]) {
-            for (auto& l : faces[i].loops) l = reverseLoopRefs(l);
-        }
-    }
-
-    std::vector<u8> keep(faces.size(), 1);
-    for (const auto& comp : components) {
-        std::unordered_set<u32> pending(comp.begin(), comp.end());
-        std::vector<std::vector<u32>> regions;
-        while (!pending.empty()) {
-            const u32 start = *pending.begin();
-            pending.erase(start);
-            std::vector<u32> region;
-            std::vector<u32> stack{start};
+        // Only shared boundary edges can disconnect a component. Keep the
+        // unique largest region, or none when the largest regions tie.
+        u32 winner = kInvalidU32;
+        size_t largest = 0;
+        for (const u32 start : component) {
+            if (state[start].region != kInvalidU32) continue;
+            stack.push_back(start);
+            state[start].region = start;
+            size_t count = 0;
             while (!stack.empty()) {
-                const u32 i = stack.back();
+                const u32 current = stack.back();
                 stack.pop_back();
-                region.push_back(i);
-                for (const auto& loop : faces[i].loops) {
-                    for (const auto& ref : loop) {
-                        if (data.segments[ref.edge].boundary) continue;
-                        for (const auto& [j, _] : incidence[ref.edge]) {
-                            if (pending.erase(j)) stack.push_back(j);
-                        }
+                ++count;
+                neighbors(current, [&](u32 next, const Link& link) {
+                    if (!link.cut && state[next].region == kInvalidU32) {
+                        state[next].region = start;
+                        stack.push_back(next);
                     }
-                }
+                    return true;
+                });
             }
-            regions.push_back(std::move(region));
+            if (count > largest) { largest = count; winner = start; }
+            else if (count == largest) winner = kInvalidU32;
         }
-        if (regions.size() > 1u) {
-            std::sort(regions.begin(), regions.end(), [](const auto& a, const auto& b) {
-                return a.size() > b.size();
-            });
-            for (u32 i : comp) keep[i] = 0;
-            if (regions[0].size() > regions[1].size()) {
-                for (u32 i : regions[0]) keep[i] = 1;
-            }
+        for (const u32 i : component) {
+            state[i].keep = state[i].region == winner;
+            if (!state[i].keep) --survivors;
         }
     }
+    if (!survivors) return false;
 
-    std::vector<GeneratedFace> fills;
-    for (size_t i = 0; i < faces.size(); ++i) {
-        if (keep[i]) fills.push_back(std::move(faces[i]));
-    }
-    if (fills.empty()) return false;
-
-    for (auto& f : fills) {
-        GeneratedQuadDescriptor q;
-        if (classifySurfaceCell(data, f.loops, f.planar, q)) {
-            f.hasQuad = true;
-            f.quad = q;
-            f.surfaceKind = q.mode == 0 ? SurfaceKindTag::Translation : SurfaceKindTag::Ruled;
+    constexpr std::array kindNames{"general", "planar", "quad", "translation", "ruled"};
+    std::array<u32, kindNames.size()> kindCounts{};
+    outPlan.fills.reserve(survivors);
+    for (u32 i = 0; i < input.size(); ++i) {
+        if (!state[i].keep) continue;
+        auto& face = outPlan.fills.emplace_back();
+        face.id = std::to_string(i);
+        face.planar = input[i].planar;
+        face.loops = std::move(input[i].loops);
+        if (state[i].flip) for (auto& loop : face.loops) reverseWinding(loop);
+        face.sides = static_cast<u32>(face.loops.front().size());
+        face.generated = true;
+        face.gridKind = input[i].gridKind;
+        face.hasQuad = classifySurfaceCell(data, face.loops, face.planar, face.quad);
+        if (face.hasQuad) {
+            face.surfaceKind = face.quad.mode == 0 ? SurfaceKindTag::Translation : SurfaceKindTag::Ruled;
+        } else if (face.planar) {
+            face.surfaceKind = SurfaceKindTag::Planar;
+        } else if (face.sides == 4u) {
+            face.surfaceKind = SurfaceKindTag::Quad;
         }
+        ++kindCounts[static_cast<size_t>(face.surfaceKind)];
     }
-
-    std::vector<u32> counts(data.segments.size(), 0);
-    for (const auto& f : fills) {
-        for (const auto& loop : f.loops) {
-            for (const auto& ref : loop) ++counts[ref.edge];
-        }
+    for (u32 id = 0; id < links.size(); ++id) {
+        const auto& link = links[id];
+        const auto kept = [&](u32 i) { return i != kInvalidU32 && state[i].keep; };
+        const int count = kept(link.owner[0]) + kept(link.owner[1]);
+        if (link.cut && count == 2) outPlan.unresolvedBoundary.push_back(id);
+        if (count == 1) outPlan.boundaryEdges.push_back(id);
+        else if (count == 0) outPlan.unusedEdges.push_back(id);
     }
-    bool sourceClosed = true;
-    for (u32 id = 0; id < static_cast<u32>(data.segments.size()); ++id) {
-        if (incidence[id].size() != 2u) sourceClosed = false;
-        if (data.segments[id].boundary && counts[id] == 2u) outPlan.unresolvedBoundary.push_back(id);
-        if (counts[id] == 1u) outPlan.boundaryEdges.push_back(id);
-        else if (counts[id] == 0u) outPlan.unusedEdges.push_back(id);
-    }
-    const bool hasDiscarded = fills.size() != faces.size();
+    const bool hasDiscarded = survivors != input.size();
     outPlan.present = true;
     outPlan.sourceClosed = sourceClosed;
     outPlan.status = (sourceClosed && !hasDiscarded && outPlan.unresolvedBoundary.empty())
         ? "closed-candidate" : "surface-open";
     outPlan.generatedFamily = family;
-    outPlan.generatedCells = static_cast<u32>(fills.size());
+    outPlan.generatedCells = static_cast<u32>(outPlan.fills.size());
     outPlan.hasForcedSelection = true;
     outPlan.forcedSelection = true;
     outPlan.planarRule = "even-odd";
     outPlan.hasGeometricIntersectionCheck = true;
     outPlan.geometricIntersectionCheck = false;
 
-    std::unordered_map<std::string, u32> kindCounts;
-    auto kindName = [](SurfaceKindTag k) -> const char* {
-        switch (k) {
-            case SurfaceKindTag::Planar: return "planar";
-            case SurfaceKindTag::Quad: return "quad";
-            case SurfaceKindTag::Translation: return "translation";
-            case SurfaceKindTag::Ruled: return "ruled";
-            default: return "general";
-        }
-    };
-    for (const auto& f : fills) ++kindCounts[kindName(f.surfaceKind)];
-    for (const auto& kv : kindCounts) outPlan.knownSurfaceKinds.push_back(kv);
+    for (size_t i = 0; i < kindCounts.size(); ++i)
+        if (kindCounts[i]) outPlan.knownSurfaceKinds.emplace_back(kindNames[i], kindCounts[i]);
     std::sort(outPlan.knownSurfaceKinds.begin(), outPlan.knownSurfaceKinds.end());
-    outPlan.fills = std::move(fills);
     return true;
 }
 
@@ -1375,7 +1331,7 @@ bool composeExtrudeContourCage(const SplineCageData& profile,
         copies.push_back(std::move(rec));
     }
 
-    if (!validateSplineCage(outData, outError)) return false;
+    if (!spline_authoring::validateSplineEdit(outData, outError, true)) return false;
     stripStraightHandles(outData);
     finishExtrusionSurface(profile, outData, copies, opts.startCap, opts.endCap, outPlan);
     return true;
@@ -2033,13 +1989,6 @@ bool buildExtrudeFilletCage(const SplineCageData& profile,
 // Direct planar extrusion
 // =============================================================================
 
-std::vector<spline_sampling::SampledCubicPoint> sampleSeg(const SplineCageData& c, u32 segIdx) {
-    const auto& s = c.segments[segIdx];
-    std::vector<spline_sampling::SampledCubicPoint> pts;
-    spline_sampling::sampleCubicSegment(c.vertices[s.a].pos, c.vertices[s.b].pos, s.ha, s.hb, segApproxAngle(c, segIdx), pts);
-    return pts;
-}
-
 bool buildExtrusionCageDirect(const SplineCageData& profile,
                               Vec3d delta,
                               const ExtrudeGenOptions& opts,
@@ -2249,7 +2198,7 @@ bool buildLatheCage(const SplineCageData& input,
         std::remove_if(outData.sequences.begin(), outData.sequences.end(),
                        [](const SplineSequence& q) { return q.segments.empty(); }),
         outData.sequences.end());
-    if (!validateSplineCage(outData, outError)) return false;
+    if (!spline_authoring::validateSplineEdit(outData, outError, true)) return false;
     if (opts.hasAxis) transformWholeCage(outData, opts.axis);
     stripStraightHandles(outData);
 
@@ -2395,15 +2344,17 @@ struct SweepAxis {
     std::unordered_map<u32, std::unordered_map<u32, SplineCellEdgeRef>> copies;
 };
 
-bool initSweepAxis(const SplineCageData& src, SweepAxis& out, std::string* outError) {
+bool initSweepAxis(SplineCageData src, SweepAxis& out, std::string* outError) {
     out = {};
-    out.data = src;
-    for (const auto& chain : extractGraphChains(out.data)) {
-        if (chain.closed && chain.edges.size() == 2u) {
-            for (const auto& e : chain.edges) if (!splitConstructionSpan(out.data, e.id, 0.5, outError)) return false;
-        }
-    }
+    out.data = std::move(src);
     out.chains = extractGraphChains(out.data);
+    bool changed = false;
+    for (const auto& chain : out.chains) {
+        if (!chain.closed || chain.edges.size() != 2u) continue;
+        for (const auto& e : chain.edges) if (!splitConstructionSpan(out.data, e.id, 0.5, outError)) return false;
+        changed = true;
+    }
+    if (changed) out.chains = extractGraphChains(out.data);
     if (out.chains.empty()) {
         if (outError) *outError = "Sweep needs two splines with segments";
         return false;
@@ -2746,9 +2697,15 @@ std::vector<u32> computeSweepOffsets(SweepAxis& axis, const SweepAxis& other, Ve
                 handles[0] = axis.frames.at(e.from);
                 handles[1] = axis.frames.at(e.to);
             } else {
-                const Vec3d rawCp[4] = {cp[0], cp[1], cp[2], cp[3]};
-                const f64 turn = spline_sampling::splineTurnIntegral(rawCp, 0.0, 1.0, 1e-5);
-                const bool refine = turn > (kPiD * 0.5 + 1e-5);
+                // The control polygon bounds the total turn of its Bézier curve.
+                // With both corners below 45 degrees the residual test cannot fire.
+                const auto gentle = [](Vec3d a, Vec3d b) {
+                    const f64 d = dot(a, b);
+                    return d > 0 && 2 * d * d > lenSq3(a) * lenSq3(b);
+                };
+                const Vec3d middle = cp[2] - cp[1];
+                const bool refine = !(gentle(cp[1] - cp[0], middle) && gentle(middle, cp[3] - cp[2])) &&
+                    spline_sampling::splineTurnIntegral(cp.data(), 0.0, 1.0, 1e-5) > kPiD * 0.5 + 1e-5;
                 const RmfFit fit = fitSweepRmf(cp, start, finish, refine);
                 if (refine) {
                     std::vector<Vec3d> samples;
@@ -2792,24 +2749,35 @@ bool buildSweepCage(const SplineCageData& left,
     if (!initSweepAxis(left, U, outError) || !initSweepAxis(right, V, outError)) return false;
     const Vec3d joint = sweepJoint(U, V);
     const bool tangent = !opts.parallelMovement;
-    for (int pass = 0; pass <= 8; ++pass) {
+    auto refine = [&](SweepAxis& axis, const std::vector<u32>& spans) {
+        if (spans.empty()) return true;
+        SplineCageData next = std::move(axis.data);
+        for (u32 id : spans) {
+            const auto original = segmentCp(next, id);
+            const auto tail = static_cast<u32>(next.segments.size());
+            if (!splitConstructionSpan(next, id, 0.5, outError)) return false;
+            const auto unchanged = [&](u32 e) {
+                const auto half = segmentCp(next, e);
+                return std::equal(half.begin(), half.end(), original.begin(), [](Vec3d a, Vec3d b) {
+                    return a.x == b.x && a.y == b.y && a.z == b.z;
+                });
+            };
+            if (unchanged(id) || unchanged(tail)) {
+                if (outError) *outError = "Sweep cannot resolve the bend at coordinate precision";
+                return false;
+            }
+        }
+        return initSweepAxis(std::move(next), axis, outError);
+    };
+    for (;;) {
         U.field = buildSweepFields(U, V, joint, tangent);
         V.field = buildSweepFields(V, U, joint, tangent);
         U.frames.clear(); U.spans.clear();
         V.frames.clear(); V.spans.clear();
         const auto su = computeSweepOffsets(U, V, joint);
         const auto sv = computeSweepOffsets(V, U, joint);
-        if ((su.empty() && sv.empty()) || pass == 8) break;
-        if (!su.empty()) {
-            SplineCageData next = U.data;
-            for (u32 id : su) if (!splitConstructionSpan(next, id, 0.5, outError)) return false;
-            if (!initSweepAxis(next, U, outError)) return false;
-        }
-        if (!sv.empty()) {
-            SplineCageData next = V.data;
-            for (u32 id : sv) if (!splitConstructionSpan(next, id, 0.5, outError)) return false;
-            if (!initSweepAxis(next, V, outError)) return false;
-        }
+        if (su.empty() && sv.empty()) break;
+        if (!refine(U, su) || !refine(V, sv)) return false;
     }
 
     const f64 la = (std::isfinite(left.approxAngle) && left.approxAngle > 0.0) ? left.approxAngle : 10.0;
@@ -2961,7 +2929,7 @@ bool buildSweepCage(const SplineCageData& left,
         return true;
     };
 
-    if (!validateSplineCage(outData, outError)) return false;
+    if (!spline_authoring::validateSplineEdit(outData, outError, true)) return false;
     stripStraightHandles(outData);
     if (appendCaps(U, V) && appendCaps(V, U) && finishConstructedSurface(outData, faces, "sweep", outPlan)) {
         outPlan.hasSweepRows = true;
@@ -3133,66 +3101,6 @@ void stripStraightHandles(SplineCageData& cage) {
             seg.soft = false;
         }
     }
-}
-
-bool validateSplineCage(const SplineCageData& cage, std::string* outError) {
-    auto fail = [&](const std::string& msg) {
-        if (outError) *outError = msg;
-        return false;
-    };
-    const u32 nv = static_cast<u32>(cage.vertices.size());
-    const u32 ns = static_cast<u32>(cage.segments.size());
-    std::vector<u8> used(nv, 0);
-    for (u32 i = 0; i < nv; ++i) {
-        if (!finite3(cage.vertices[i].pos)) return fail("vertex " + cage.vertices[i].id + " is not finite");
-    }
-    for (const auto& fh : cage.freeHandles) {
-        if (fh.vertex >= nv) return fail("free handles reference missing vertex");
-        if (!finite3(fh.in) || !finite3(fh.out)) return fail("vertex has invalid free handles");
-    }
-    for (u32 i = 0; i < ns; ++i) {
-        const auto& s = cage.segments[i];
-        if (s.a >= nv || s.b >= nv) return fail("segment " + s.id + " has missing endpoint");
-        if (s.a == s.b) return fail("segment " + s.id + " is a self loop");
-        if (!finite3(s.ha) || !finite3(s.hb)) return fail("segment " + s.id + " has invalid handles");
-        used[s.a] = 1;
-        used[s.b] = 1;
-    }
-    for (u32 i = 0; i < nv; ++i) {
-        if (!used[i]) return fail("vertex " + cage.vertices[i].id + " is orphaned");
-    }
-    for (const auto& q : cage.sequences) {
-        if (q.segments.empty()) continue;
-        for (u32 sid : q.segments) {
-            if (sid >= ns) return fail("sequence " + q.id + " references missing segment");
-        }
-        for (size_t i = 1; i < q.segments.size(); ++i) {
-            if (cage.segments[q.segments[i - 1u]].b != cage.segments[q.segments[i]].a) {
-                return fail("sequence " + q.id + " is discontinuous at " + std::to_string(i));
-            }
-        }
-        const auto& firstSeg = cage.segments[q.segments.front()];
-        const auto& lastSeg = cage.segments[q.segments.back()];
-        if (q.first != firstSeg.a) return fail("sequence " + q.id + " has invalid first point");
-        if (q.closed && lastSeg.b != firstSeg.a) return fail("sequence " + q.id + " is not geometrically closed");
-
-        std::vector<Vec3d> approxPts;
-        for (size_t ti = 0; ti < q.segments.size(); ++ti) {
-            const auto pts = sampleSeg(cage, q.segments[ti]);
-            for (size_t pi = (ti ? 1u : 0u); pi < pts.size(); ++pi) {
-                const Vec3d p = pts[pi].position;
-                if (!approxPts.empty() && same3(approxPts.back(), p, 1e-10)) approxPts.back() = p;
-                else approxPts.push_back(p);
-            }
-        }
-        if (q.closed && approxPts.size() > 1u && same3(approxPts.front(), approxPts.back(), 1e-10)) {
-            approxPts.pop_back();
-        }
-        if (q.closed && approxPts.size() > 1u && same3(approxPts.front(), approxPts.back(), 1e-10)) {
-            return fail("sequence " + q.id + " duplicates its first approximation point");
-        }
-    }
-    return true;
 }
 
 void CageConnection::append(SplineCageData& dst, const SplineCageData& src, const Mat4d& relative) {

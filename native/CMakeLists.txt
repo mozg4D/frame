@@ -206,16 +206,12 @@ target_link_libraries(frame_ui PUBLIC
     frame_editor
     d2d1.lib
 )
-if(EXISTS "${FRAME_WEBVIEW2_DIR}/build/native/include/WebView2.h" AND EXISTS "${FRAME_WEBVIEW2_DIR}/build/native/x64/WebView2LoaderStatic.lib")
-    target_include_directories(frame_ui PRIVATE "${FRAME_WEBVIEW2_DIR}/build/native/include")
-    target_link_libraries(frame_ui PUBLIC
-        "${FRAME_WEBVIEW2_DIR}/build/native/x64/WebView2LoaderStatic.lib"
-        version.lib
-        shlwapi.lib
-        advapi32.lib
-    )
-    target_compile_definitions(frame_ui PUBLIC FRAME_HAS_WEBVIEW2=1)
+set(WEBVIEW_SDK "${FRAME_WEBVIEW2_DIR}/build/native")
+if(NOT EXISTS "${WEBVIEW_SDK}/include/WebView2.h" OR NOT EXISTS "${WEBVIEW_SDK}/x64/WebView2LoaderStatic.lib")
+    message(FATAL_ERROR "The desktop Scene Control host requires the WebView2 SDK in ${FRAME_WEBVIEW2_DIR}")
 endif()
+target_include_directories(frame_ui PRIVATE "${WEBVIEW_SDK}/include")
+target_link_libraries(frame_ui PUBLIC "${WEBVIEW_SDK}/x64/WebView2LoaderStatic.lib" version.lib shlwapi.lib advapi32.lib)
 
 # =============================================================================
 # Slang -> DXIL & WGSL Shader Compilation Target (SYNC-003)

@@ -1793,7 +1793,7 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
         std::vector<EdgeVisit> seen(G.edges.size());
         std::vector<DirKey> dirs;
         std::vector<std::vector<u32>> padj(G.adj.size());
-        std::vector<u32> visited(G.adj.size(), kInvalidU32), pdeg(G.adj.size()), vComp(G.adj.size());
+        std::vector<u32> visited(G.adj.size(), kInvalidU32), pdeg(G.adj.size());
         std::vector<u32> stack, vertices, planeEdges;
         u32 planarRegions = 0, planarHoles = 0;
         for (auto& pl : planes) {
@@ -1879,35 +1879,15 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
                     if (--pdeg[w] == 1u) stack.push_back(w);
                 }
             }
-            for (u32 v : vertices) {
+            for (u32 v : vertices)
                 std::erase_if(padj[v], [&](u32 he) { return seen[he >> 1u].pruned; });
-                vComp[v] = kInvalidU32;
-            }
-            std::sort(vertices.begin(), vertices.end());
-            std::vector<u8> compSimple;
-            for (u32 v : vertices) {
-                if (padj[v].empty() || vComp[v] != kInvalidU32) continue;
-                const auto component = static_cast<u32>(compSimple.size());
-                compSimple.push_back(1u);
-                vComp[v] = component;
-                stack.push_back(v);
-                while (!stack.empty()) {
-                    const u32 cur = stack.back(); stack.pop_back();
-                    if (padj[cur].size() != 2u) compSimple.back() = 0u;
-                    for (u32 he : padj[cur]) {
-                        const u32 w = G.to(he);
-                        if (vComp[w] == kInvalidU32) { vComp[w] = component; stack.push_back(w); }
-                    }
-                }
-            }
-            if (compSimple.empty()) continue;
 
             std::sort(planeEdges.begin(), planeEdges.end());
             struct Region {
                 std::vector<u32> loop;
                 std::vector<Vec2d> poly;
                 f64 area = 0.0;
-                u32 component = 0;
+                bool canBeHole;
             };
             std::vector<Region> regions;
             for (u32 eid : planeEdges) {
@@ -1915,7 +1895,7 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
                 for (u32 startHe : {2u * eid, 2u * eid + 1u}) {
                     if (seen[eid].used[startHe & 1u]) continue;
                     std::vector<u32> loop;
-                    bool unique = true;
+                    bool unique = true, canBeHole = true;
                     u32 cur = startHe;
                     while (!seen[cur >> 1u].used[cur & 1u]) {
                         auto& edge = seen[cur >> 1u];
@@ -1924,6 +1904,7 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
                         edge.used[cur & 1u] = true;
                         loop.push_back(cur);
                         const auto& hes = padj[G.to(cur)];
+                        canBeHole &= hes.size() == 2u;
                         const u32 opp = cur ^ 1u;
                         auto it = std::find(hes.begin(), hes.end(), opp);
                         if (it == hes.end()) { cur = kInvalidU32; break; }
@@ -1935,20 +1916,23 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
                     for (u32 he : loop) appendSamples(pl, he, poly);
                     const f64 area = polySignedArea2D(poly);
                     if (area > G.eps * G.eps) {
-                        regions.push_back({std::move(loop), std::move(poly), area, vComp[G.from(startHe)]});
+                        regions.push_back({std::move(loop), std::move(poly), area, canBeHole});
                     }
                 }
             }
 
-            // A chord splits a component into bounded faces. Each face can
-            // contain a bore, but adjacent faces sharing a chord cannot act
-            // as independent holes in some other surrounding contour.
+            // After pruning, a closed walk of degree-two vertices is an
+            // isolated ring. A chord disqualifies its faces as holes, but
+            // each bounded face can still contain independent rings.
             std::vector<NestItem> items;
             items.reserve(regions.size());
-            for (const auto& r : regions)
-                items.push_back({&r.poly, r.area, r.component, -1, compSimple[r.component] != 0});
+            bool hasRing = false;
+            for (const auto& r : regions) {
+                hasRing |= r.canBeHole;
+                items.push_back({&r.poly, r.area, static_cast<u32>(items.size()), -1, r.canBeHole});
+            }
             std::vector<std::vector<size_t>> regionChildren;
-            if (compSimple.size() > 1) nestPlanarRegions(items, regionChildren, G.eps);
+            if (hasRing && items.size() > 1) nestPlanarRegions(items, regionChildren, G.eps);
             else regionChildren.resize(items.size());
             for (size_t ri = 0; ri < regions.size(); ++ri) {
                 u32 depth = 0;

@@ -77,7 +77,8 @@ bool commandKeys(const FrameValue& value, std::initializer_list<std::string_view
 
 std::string toLowerCopy(std::string_view s);
 
-const CanonicalMesh* inspectionMesh(SceneStore& scene, std::vector<CanonicalMesh>& meshes, EntityId owner);
+u32 inspectionMeshIndex(SceneStore& scene, std::vector<CanonicalMesh>* meshes,
+                        EntityId owner, Mat4d* placement = nullptr);
 u32 countCanonicalLogicalVertices(const CanonicalMesh& cm);
 u32 extractCanonicalLogicalMesh(const CanonicalMesh& cm,
                                 std::vector<f32>& outPosMm,

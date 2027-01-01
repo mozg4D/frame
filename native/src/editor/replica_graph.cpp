@@ -220,8 +220,8 @@ bool computeDirtyReplicaClosure(std::span<const DirtyNode> nodes,
     outDirtyReplicaOwners.clear();
     const u32 n = static_cast<u32>(nodes.size());
     const bool visibilityOnly = req.changedTransformSlots.empty();
-    const auto scope = req.visibilityScope;
-    if (!scope.empty() && (!visibilityOnly || scope.size() != n)) return false;
+    const auto scope = req.scope;
+    if (!scope.empty() && scope.size() != n) return false;
     if (n == 0u) return true;
 
     // Build compact CSR child adjacency (O(N)) without SceneNode overhead.
@@ -274,7 +274,7 @@ bool computeDirtyReplicaClosure(std::span<const DirtyNode> nodes,
     seedDown(req.changedTransformSlots, 1u);
     seedDown(req.changedVisibilitySlots, 4u);
     if (!scope.empty()) {
-        // Capture authored visibility changes before references propagate to generators.
+        // Capture authored changes before references propagate to generators.
         std::fill(scope.begin(), scope.end(), u8{0});
         for (const u32 s : directSeeds) scope[s] = 1u;
         for (const u32 s : req.changedVisibilitySlots) {

@@ -278,10 +278,11 @@ const entries=Object.keys(data.segments);
   const scene={meshes:[]},edge=entries[0],fp={mode:'cad',controlStamp:1,fullLod:1,
     edgeMap:new Map([[edge,0]]),lods:new Map([[1,{edgeSubdivs:[2]}]])};
   let editing=false;
-  const {info,sample,key,cache}=Function('scene','FrameSpline','FrameWasmCore',
-    keySource+extractFunction(html,'displayPatchInfo')+extractFunction(html,'sampledDisplaySegment')+
-    "const frameNodeByHash=nativeHash=>({nativeHash,type:'spline_patch'}),splineSampleCache=new Map();let splineSampleBytes=0,splineSampleOldest=null;return {info:displayPatchInfo,sample:sampledDisplaySegment,key:frameSplineSegmentKey,cache:splineSampleCache};")
+  const {info,batch,key,cache}=Function('scene','FrameSpline','FrameWasmCore',
+    keySource+extractFunction(html,'displayPatchInfo')+extractFunction(html,'sampledDisplaySegments')+
+    "const frameNodeByHash=nativeHash=>({nativeHash,type:'spline_patch'}),splineSampleCache=new Map();let splineSampleBytes=0,splineSampleOldest=null;return {info:displayPatchInfo,batch:sampledDisplaySegments,key:frameSplineSegmentKey,cache:splineSampleCache};")
     (scene,{isEditing:()=>editing,patchConfig:()=>({mode:'cad'})},globalThis.frameWasm);
+  const sample=(d,id,k,p)=>batch(d,[id],p,new Map([[id,k]]))[0].samples;
   const get=()=>{const p=info('patch');return sample(data,edge,key(data,data.segments[edge],p),p);};
   const before=get(),plan={edgeMap:fp.edgeMap};
   scene.meshes.push({hashId:'patch',fastPatch:fp});
@@ -298,15 +299,64 @@ const entries=Object.keys(data.segments);
   assert.equal(info('patch',true,warm).plan,warm);
   assert.equal(info('patch',true,{...warm,edgeMap:new Map(fp.edgeMap)}).plan,null);
   assert.equal(get(),before);
+  // Changes to controls and held counts produce distinct samples. Displays
+  // own their Maps and can retain immutable rows after shared-cache eviction.
+  const direct=(d,id,p)=>key(d,d.segments[id],p);
+  const active=info('patch'),keys=new Map(entries.map(id=>[id,direct(data,id,active)]));
+  const mixed=batch(data,entries,active,keys);
+  assert.equal(mixed[0].samples,before);
+  assert.deepEqual(mixed.map(row=>row.id),entries);
+  const display={ranges:new Map(),samples:new Map(mixed.map(row=>[row.id,row.samples])),edgeKeys:keys};
+  const authored=batch(data,entries,null,null,null,{...display,edgeKeys:new Map()});
+  assert.deepEqual(authored.map(row=>row.samples),entries.map(id=>K.sampleSplineSegment(data,id)));
+  assert.notEqual(authored[0].key,keys.get(edge));
   // Keep the test light while simulating a run of large cache entries.
   const fake=Array.from({length:100},(_,i)=>({i,length:512*1024}));
   for(const token of fake)sample(data,edge,token,info('patch'));
   assert.deepEqual([...cache.keys()],fake.slice(-7),'Eviction keeps the newest rows across repeated turnover');
+  const unchanged=batch(data,entries,active,null,null,display);
+  for(const row of unchanged)assert.equal(row.samples,display.samples.get(row.id));
+  const moved=structuredClone(data);
+  moved.segments[edge].hb[1]+=.125;
+  const updated=batch(moved,[edge],active,null,null,display)[0];
+  assert.notEqual(updated.samples,before);
+  assert.equal(display.samples.get(edge),before);
+  assert.deepEqual(updated.samples,globalThis.frameWasm.sampleSplineEdges(moved,[{id:edge,count:0,kind:1}])[0]);
+  const twin=structuredClone(moved);
+  twin.segments.copy={...twin.segments[edge],id:'copy'};
+  twin.segments.copy.ha[1]+=1;
+  const pair=batch(twin,[edge,'copy'],active,null,null,display);
+  assert.equal(pair[0].samples,pair[1].samples,'Identical controls in one packet share an immutable result');
+  // An angular chord cuts this triangular hole. The arch itself clears it.
+  const d=K.createSplineData({angle:45});
+  const ring=vertices=>{
+    const q=K.addSplineSequence(d,true),ids=vertices.map(p=>K.addSplineVertex(d,p));
+    ids.forEach((v,i)=>K.addSplineSegment(d,q,v,ids[(i+1)%ids.length],[0,0,0],[0,0,0]));
+    return d.sequences.at(-1).segments.map(edge=>({edge,reversed:false}));
+  };
+  const rim=ring([[-6,0,0],[6,0,0],[6,-4,0],[-6,-4,0]]);
+  const hole=ring([[0,.3,0],[-.25,-1,0],[.25,-1,0]]),id=rim[0].edge,e=d.segments[id];
+  e.ha=[4,1,0];e.hb=[-4,1,0];
+  const read=()=>{const p=info('patch');return sample(d,id,key(d,e,p),p);};
+  scene.meshes.length=0;
+  const free=read();
+  assert.equal(free.length,2);
+  const compiled=frameWasm.compileFastPatchTopology(d,{fills:[{planar:true,loops:[rim,hole]}]},{mode:'cad',cacheParameters:true});
+  assert.ok(compiled.refinedBoundary);
+  assert.equal(compiled.triangleCount,8);
+  assert.deepEqual([...compiled.parameters],[.5]);
+  const {aliasTasks:tasks,aliasCount,edgeMap,edgeSubdivs}=compiled;
+  assert.equal(new Float32Array(tasks.buffer,tasks.byteOffset)[tasks[aliasCount*4]],.5,'GPU table retains the new knot');
+  const lod={edgeSubdivs,controlStamp:1};
+  scene.meshes.push({hashId:'patch',fastPatch:{mode:'cad',refinedBoundary:true,controlStamp:1,edgeMap,fullLod:2,lods:new Map([[2,lod]])}});
+  assert.deepEqual(read().map(p=>p.bezierT),[0,.5,1],'A late-linked cage follows the actual cap');
+  lod.controlStamp=0;
+  assert.equal(read(),free,'A stale plan cannot override current controls');
 }
 // A CAD edit uploads the exact knots already used by its live display.
 {
   const core=globalThis.frameWasm,id=entries[0],count=11;
-  const display=core.fastPatchEdge(data,id,count,1),calls=[],writes=[];
+  const [display]=core.sampleSplineEdges(data,[{id,count,kind:1}]),calls=[],writes=[];
   const refresh=Function('FrameWasmCore',extractFunction(html,'cadRefreshKnots')+';return cadRefreshKnots;')({
     fastPatchKnots(...args){calls.push(args.slice(3,5));return core.fastPatchKnots(...args);}
   });
@@ -325,7 +375,8 @@ const entries=Object.keys(data.segments);
   const controls={...fp,cageEdgeIds:entries};
   const counts=[5,3,4,9],offsets=[4,8,10,13],start=8*16+4*8;
   const table={...lod,edgeSubdivs:counts,edgeVertOffset:offsets,knotCount:17,parameters:new Float64Array(17).fill(-1)};
-  const values=entries.map((id,i)=>core.fastPatchEdge(data,id,counts[i],1));
+  const requests=entries.map((id,i)=>({id,count:counts[i],kind:1}));
+  const values=core.sampleSplineEdges(data,requests);
   const interior=values=>values.slice(1,-1).map(p=>p.t),single=values=>Array.from(Float32Array.from(values));
   const joined=values.slice(0,2).flatMap(interior),tail=interior(values[3]);
   const sparse=Uint32Array.of(0,1,3);
@@ -343,7 +394,7 @@ const entries=Object.keys(data.segments);
     packed.cageEdges.set(e.ha=e.ha.map(Math.fround),8*i);
     packed.cageEdges.set(e.hb=e.hb.map(Math.fround),8*i+4);
   });
-  const expected=entries.flatMap((id,i)=>interior(core.fastPatchEdge(flat,id,counts[i],1)));
+  const expected=core.sampleSplineEdges(flat,requests).flatMap(interior);
   for(const parameters of [null,new Float64Array(17)]){
     calls.length=writes.length=0;
     refresh(gpu,packed,{...table,parameters},null);

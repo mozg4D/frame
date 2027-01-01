@@ -14,6 +14,7 @@
 #include "editor/copy_edit.hpp"
 #include "editor/convert_edit.hpp"
 #include "editor/component_selection.hpp"
+#include "editor/gesture_session.hpp"
 #include "editor/material_edit.hpp"
 #include "editor/uv_edit.hpp"
 #include "editor/replica_graph.hpp"
@@ -1361,48 +1362,28 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_parts_v1(clearance::PartRow* row
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_solo_v1(u32 action, const uint8_t* data, u32 count) {
-    auto unpackGuids = [&](std::vector<Guid128>& out) -> bool {
-        if (count == 0u) return data == nullptr;
-        if (!data || count > UINT32_MAX / 16u || !readableRange(data, count, 16u)) {
-            return false;
-        }
-        out.resize(count);
-        for (u32 i = 0; i < count; ++i) {
-            out[i] = Guid128::fromWireBytes(data + static_cast<size_t>(i) * 16u);
-        }
-        return true;
+    const auto validInput = [&] {
+        return count ? count <= UINT32_MAX / 16u && readableRange(data, count, 16u) : !data;
     };
+    const auto guidAt = [&](size_t i) { return Guid128::fromWireBytes(data + i * 16u); };
     switch (action) {
     case 0u: // Status
         return (count == 0u && data == nullptr) ? (documentSolo.active() ? 1u : 0u) : kInvalidU32;
-    case 1u: { // Enable
+    case 1u: // Enable
+    case 3u: { // Toggle
+        if (!validInput()) return kInvalidU32;
         std::vector<Guid128> guids;
-        if (!unpackGuids(guids)) return kInvalidU32;
-        return static_cast<u32>(documentSolo.set(true, guids));
+        guids.reserve(count);
+        for (u32 i = 0; i < count; ++i) guids.push_back(guidAt(i));
+        return action == 1u ? static_cast<u32>(documentSolo.set(true, guids)) : u32(documentSolo.toggle(guids));
     }
     case 2u: // Disable
         return (count == 0u && data == nullptr) ? static_cast<u32>(documentSolo.set(false, {})) : kInvalidU32;
-    case 3u: { // Toggle
-        std::vector<Guid128> guids;
-        if (!unpackGuids(guids)) return kInvalidU32;
-        return documentSolo.toggle(guids) ? 1u : 0u;
-    }
-    case 4u: { // Prune against live GUIDs (C-26)
-        std::vector<Guid128> live;
-        if (!unpackGuids(live)) return kInvalidU32;
-        auto guidLess = [](const Guid128& a, const Guid128& b) noexcept {
-            return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo);
-        };
-        std::sort(live.begin(), live.end(), guidLess);
-        const bool exited = documentSolo.prune([&](Guid128 g) {
-            return std::binary_search(live.begin(), live.end(), g, guidLess);
-        });
-        return exited ? 1u : 0u;
-    }
+    case 4u: // C-26. The roots are sorted, so no copy or sort of the live scene is needed.
+        if (!validInput()) return kInvalidU32;
+        return documentSolo.prune(count, [&](size_t i) { return documentSolo.hasRoot(guidAt(i)); });
     case 5u: // Clear
         return (count == 0u && data == nullptr) ? (documentSolo.clear() ? 1u : 0u) : kInvalidU32;
-    case 6u: // RootCount
-        return (count == 0u && data == nullptr) ? static_cast<u32>(documentSolo.rootCount()) : kInvalidU32;
     default:
         return kInvalidU32;
     }
@@ -3008,27 +2989,12 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_viewport_sel_policy_v1(u32 queryKind, cons
     }
 
     if (queryKind == 1u) {
-        // Pointer priority (8 bytes)
-        if (bytes != 8u) { setLastError("Invalid pointer priority packet"); return kInvalidU32; }
-        u32 modeRaw = 0, fl = 0;
-        std::memcpy(&modeRaw, data + 0u, 4u);
-        std::memcpy(&fl, data + 4u, 4u);
-        if (modeRaw > 3u) { setLastError("Invalid pointer priority mode"); return kInvalidU32; }
-        PointerPriorityInput in{};
-        in.mode                  = static_cast<Mode>(modeRaw);
-        in.isAltDown             = (fl & (1u << 0u)) != 0u;
-        in.isCtrlOrMeta          = (fl & (1u << 1u)) != 0u;
-        in.isShift               = (fl & (1u << 2u)) != 0u;
-        in.toolActive            = (fl & (1u << 3u)) != 0u;
-        in.isOrthoView           = (fl & (1u << 4u)) != 0u;
-        in.hitGizmoScaleArm      = (fl & (1u << 5u)) != 0u;
-        in.hitGizmoOther         = (fl & (1u << 6u)) != 0u;
-        in.hitSceneHelper        = (fl & (1u << 7u)) != 0u;
-        in.hitSplineHandle       = (fl & (1u << 8u)) != 0u;
-        in.hitSplineVertex       = (fl & (1u << 9u)) != 0u;
-        in.hitSplineSelected     = (fl & (1u << 10u)) != 0u;
-        in.hitPolyVertexSelected = (fl & (1u << 11u)) != 0u;
-        return static_cast<u32>(resolvePointerPriority(in));
+        if (bytes != 1u || (*data & ~7u)) {
+            setLastError("Invalid gizmo press flags");
+            return kInvalidU32;
+        }
+        return static_cast<u32>(editor::gesture::routeGizmoPress(
+            (*data & 1u) != 0, (*data & 2u) != 0, (*data & 4u) != 0));
     }
 
     if (queryKind == 2u) {
@@ -4049,15 +4015,18 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_cofactor_v1(
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_replica_dirty_v1(
-    frame::editor::replica::DirtyNode* rows, uint32_t count, uint32_t changedCount) {
+    frame::editor::replica::DirtyNode* rows, uint32_t count, uint32_t changedCount, uint32_t transforms) {
     using namespace frame::editor::replica;
     static_assert(sizeof(DirtyNode) == 12 && offsetof(DirtyNode, kind) == 8);
-    if (!count || !readableRange(rows, uint64_t(count) * (sizeof(DirtyNode) + 1u) +
+    if (transforms > 1u || !count || !readableRange(rows, uint64_t(count) * (sizeof(DirtyNode) + 1u) +
                                          uint64_t(changedCount) * sizeof(u32), 1, alignof(DirtyNode))) return 0;
     auto* changed = reinterpret_cast<u32*>(rows + count);
     auto* scope = reinterpret_cast<u8*>(changed + changedCount);
+    DirtyClosureRequest request{};
+    (transforms ? request.changedTransformSlots : request.changedVisibilitySlots) = {changed, changedCount};
+    request.scope = {scope, count};
     std::vector<u32> dirty;
-    return computeDirtyReplicaClosure({rows, count}, {{}, {changed, changedCount}, {scope, count}}, dirty);
+    return computeDirtyReplicaClosure({rows, count}, request, dirty);
 }
 
 // One aligned record: [base meshes/curves/faces, count, grid, spacing, radius,

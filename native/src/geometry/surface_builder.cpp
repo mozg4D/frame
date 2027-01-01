@@ -2578,6 +2578,19 @@ bool buildSplineCell(const SplineCageData& cage,
     std::vector<std::vector<u32>> lpIds(fill.loops.size());
     std::unordered_map<std::string, u32> bMap;
     std::vector<spline_sampling::AdaptiveBreak> knotScratch;
+    const auto sampledKnots = [&](u32 edge, const std::array<Vec3d, 4>& cp) -> std::span<const spline_sampling::AdaptiveBreak> {
+        const auto& seg = cage.segments[edge];
+        const f64 angle = seg.approxAngle && std::isfinite(*seg.approxAngle) && *seg.approxAngle > 0.0
+            ? std::min(180., *seg.approxAngle) : static_cast<f64>(defaultAngle);
+        const u32 divisions = options.refinement ? options.refinement->count(edge) : 0;
+        if (!divisions) return spline_sampling::segmentKnots(cp.data(), seg.ha, seg.hb, angle, knotScratch);
+        if (u64(divisions) + 1 > ExpansionBudget::available() / (sizeof(EdgeSamplePoint) + sizeof(f64))) return {};
+        std::vector<f64> scratch;
+        const auto row = fast_patch::cadEdgeKnots(cp[0], cp[3], seg.ha, seg.hb, angle, divisions, scratch);
+        knotScratch.resize(row.size());
+        for (size_t k = 0; k < row.size(); ++k) knotScratch[k] = {row[k], 0};
+        return knotScratch;
+    };
     size_t totalBoundary = 0u;
     for (size_t li = 0; li < fill.loops.size(); ++li) {
         auto& positions = lpPos[li];
@@ -2595,11 +2608,7 @@ bool buildSplineCell(const SplineCageData& cage,
                 if (it != options.edgeSamples->end() && it->second.size() >= 2u) authored = &it->second;
             }
             std::span<const spline_sampling::AdaptiveBreak> knots;
-            if (!authored) {
-                const f64 angle = seg.approxAngle && std::isfinite(*seg.approxAngle) && *seg.approxAngle > 0.0
-                    ? std::min(180., *seg.approxAngle) : static_cast<f64>(defaultAngle);
-                knots = spline_sampling::segmentKnots(cp.data(), seg.ha, seg.hb, angle, knotScratch);
-            }
+            if (!authored) knots = sampledKnots(ref.edge, cp);
             const size_t count = authored ? authored->size() : knots.size();
             if (count > UINT32_MAX || count < 2) {
                 if (outError) *outError = "Surface Builder: invalid sample count for " + seg.id;
@@ -2699,7 +2708,17 @@ bool buildSplineCell(const SplineCageData& cage,
             out.report.boundaryChordSplits = pStats.boundaryChordSplits;
             return true;
         }
-        if (!needSides) {
+        const auto& hit = pStats.contact;
+        if (options.refinement && hit.chords.first != kInvalidU32) {
+            const auto control = [&](u32 edge, auto& p) { segmentControlPoints(cage, edge, p); };
+            const auto row = [&](u32 edge) {
+                std::array<Vec3d, 4> cp;
+                control(edge, cp);
+                return sampledKnots(edge, cp);
+            };
+            if (options.refinement->request(hit, fill.loops, row, control)) return false;
+        }
+        if (!needSides || (options.refinement && fill.planar && hit.chords.first != kInvalidU32)) {
             if (outError) *outError = planarErr.empty() ? "SurfaceBuilder: invalid or intersecting planar contours" : planarErr;
             return false;
         }
@@ -2880,12 +2899,27 @@ bool buildSplineSurfaceFull(const SplineCageData& cage,
     BuildSplineCellOptions cellOpts{};
     cellOpts.angle = effAngle;
     cellOpts.edgeSamples = edgeSamples;
+    fast_patch::CadRefinement refinement;
+    if (!edgeSamples) cellOpts.refinement = &refinement;
 
     u32 totalLoops = 0u;
-    for (const auto& fill : cells.fills) {
+    for (size_t nextCell = 0; nextCell < cells.fills.size();) {
+        const auto& fill = cells.fills[nextCell++];
         totalLoops += static_cast<u32>(fill.loops.size());
         BuiltSplineCell cell;
-        if (!buildSplineCell(cage, fill, cellOpts, cell, outError)) return false;
+        if (!buildSplineCell(cage, fill, cellOpts, cell, outError)) {
+            if (!refinement.pending) return false;
+            // Old boundary keys include sample slots. Regenerate both users
+            // of each refined edge before welding the surface.
+            refinement.pending = false;
+            pos64.clear();
+            idx.clear();
+            globalKeyMap.clear();
+            out.fillReports.clear();
+            totalLoops = 0;
+            nextCell = 0;
+            continue;
+        }
         const u32 localV = static_cast<u32>(cell.positions.size() / 3u);
         std::vector<u32> remap(localV, 0u);
         std::vector<const std::string*> keyByLocal(localV, nullptr);

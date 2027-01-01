@@ -133,6 +133,7 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                         RmfRibbonPlan& outPlan,
                         std::string* outError, RmfRibbonLayout* retain) {
     outPlan = RmfRibbonPlan{};
+    if (options.outRefinedEdges) options.outRefinedEdges->clear();
     fast_patch::FastPatchCageInput input;
     fast_patch::FastPatchTopologyResult result;
     if (!compileRibbonTopology(cage, options, input, result, true, outError)) return false;
@@ -211,6 +212,8 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
     outPlan.patchHardEdges = geometry::remapHardEdges(result.patchHardEdges, result.indices, result.renderIndices);
     outPlan.triEdgeFlags = std::move(result.triEdgeFlags);
     outPlan.indices = std::move(result.renderIndices);
+    if (result.refinedBoundary && options.outRefinedEdges)
+        *options.outRefinedEdges = keepSource ? retain->edgeSubdivs : std::move(result.edgeSubdivs);
     return true;
 }
 

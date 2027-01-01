@@ -6,6 +6,7 @@
 #include "editor/scene_creation.hpp"
 #include "editor/selection_tools.hpp"
 #include "editor/component_selection.hpp"
+#include "editor/gesture_session.hpp"
 #include "geometry/cage_resolver.hpp"
 #include "geometry/spline_font.hpp"
 #include "editor/author_contract.hpp"
@@ -2468,7 +2469,7 @@ int main(int argc, char** argv) {
                             return useCam.projectWorldToScreen(wp, pw, ph, outPx);
                         };
                         const u8 mask = (editMode == mesh_edit::EditMode::Edge) ? 0x5u : 0x7u;
-                        const auto hit = spline_edit::pickSplineControl(cage, splineSel, sw, projFn, lx, ly, 12.0f * useDpi, mask);
+                        const auto hit = spline_edit::pickSplineControl(assets.splineDisplay(scene, sid, *sd), splineSel, sw, projFn, lx, ly, 12.0f * useDpi, mask);
                         if (hit.kind == spline_edit::SplinePickKind::Vertex && hit.index < cage.vertices.size()) {
                             q.push_back(hit.index);
                         } else if (hit.kind == spline_edit::SplinePickKind::Segment && hit.index < cage.segments.size()) {
@@ -4017,7 +4018,6 @@ int main(int argc, char** argv) {
     ui::SceneControlHost sceneControlHost;
     f32 scEffUiScale = mainWin.dpiScale();
     auto syncSceneControlViewportMetrics = [&]() {
-        if (!sceneControlHost.isCompiledWithWebView2()) return;
         ui::HostViewportMetrics m{};
         mainWin.clientScreenOrigin(m.clientScreenX, m.clientScreenY);
         const u32 mw = mainWin.width();
@@ -4106,7 +4106,7 @@ int main(int argc, char** argv) {
         // Resolve once. A suspended descriptor or missing source cannot
         // start WebView2, and the VM receives the very same checked plan.
         if (sceneControlHost.isStarted() ||
-            (!benchmarkMode && !isHeadlessAiMode && sceneControlHost.isCompiledWithWebView2())) {
+            (!benchmarkMode && !isHeadlessAiMode)) {
             const auto catalog = editor::scene_control::programPlans(scene);
             if (!sceneControlHost.isStarted() && catalog.getBool("ready")) {
                 syncSceneControlViewportMetrics();
@@ -4162,9 +4162,6 @@ int main(int argc, char** argv) {
     };
 
     auto isToolWindowOpen = [&](ui::StandaloneToolKind kind) -> bool {
-        if (kind == ui::StandaloneToolKind::SceneControl && sceneControlHost.isCompiledWithWebView2()) {
-            return sceneControlHost.isWindowVisible();
-        }
         if (isHeadlessAiMode && kind == ui::StandaloneToolKind::UvEditor) return headlessUvWindowOpen;
         for (const auto& tw : detachedToolWindows) {
             if (tw.kind == kind && tw.win && tw.win->isOpen()) return true;
@@ -4172,16 +4169,6 @@ int main(int argc, char** argv) {
         return false;
     };
     auto openOrFocusToolWindow = [&](ui::StandaloneToolKind kind) -> bool {
-        if (kind == ui::StandaloneToolKind::SceneControl && sceneControlHost.isCompiledWithWebView2()) {
-            syncSceneControlViewportMetrics();
-            const bool starting = !sceneControlHost.isStarted();
-            const bool ok = sceneControlHost.open(mainWin.hwnd());
-            if (ok) {
-                syncSceneControlIfNeeded(starting);
-                statusBanner = "Opened Scene Control window";
-            }
-            return ok;
-        }
         if (isHeadlessAiMode && kind == ui::StandaloneToolKind::UvEditor) {
             headlessUvWindowOpen = true;
             return true;
@@ -4212,13 +4199,9 @@ int main(int argc, char** argv) {
                 return true;
             }
         }
-        const std::wstring title =
-            (kind == ui::StandaloneToolKind::Doc)          ? L"Scene Documentation \u00B7 Frame"
-          : (kind == ui::StandaloneToolKind::UvEditor)     ? computeUvWindowTitle()
-          : L"Scene Control | Frame";
-        const u32 twW = (kind == ui::StandaloneToolKind::SceneControl) ? 400u
-                      : (kind == ui::StandaloneToolKind::UvEditor)     ? 640u
-                                                                       : 580u;
+        const std::wstring title = kind == ui::StandaloneToolKind::Doc
+            ? L"Scene Documentation \u00B7 Frame" : computeUvWindowTitle();
+        const u32 twW = kind == ui::StandaloneToolKind::UvEditor ? 640u : 580u;
         const u32 twH = kind == ui::StandaloneToolKind::UvEditor ? 560u : 480u;
         DetachedToolWindow tw{};
         tw.kind = kind;
@@ -4228,16 +4211,12 @@ int main(int argc, char** argv) {
             detachedToolWindows.push_back(std::move(tw));
             if (kind == ui::StandaloneToolKind::Doc) editorUi.setStandaloneDocOpen(true);
             statusBanner = (kind == ui::StandaloneToolKind::UvEditor) ? "Opened UV Editor window"
-                         : (kind == ui::StandaloneToolKind::Doc ? "Opened Scene Documentation window" : "Opened detached tool window");
+                         : "Opened Scene Documentation window";
             return true;
         }
         return false;
     };
     auto closeToolWindow = [&](ui::StandaloneToolKind kind) {
-        if (kind == ui::StandaloneToolKind::SceneControl && sceneControlHost.isCompiledWithWebView2()) {
-            sceneControlHost.closeWindow();
-            return;
-        }
         if (isHeadlessAiMode && kind == ui::StandaloneToolKind::UvEditor) {
             headlessUvWindowOpen = false;
             return;
@@ -4256,38 +4235,38 @@ int main(int argc, char** argv) {
             ++ti;
         }
     };
-    // Host override for canonical Scene Control managed runtime commands (On-Demand WebView2 Option B)
-    if (sceneControlHost.isCompiledWithWebView2()) {
-        auto ensureLiveWebView2 = [&]() {
-            syncSceneControlViewportMetrics();
-            const bool starting = !sceneControlHost.isStarted();
-            if (starting && !sceneControlHost.ensureBackgroundRuntime(isHeadlessAiMode ? nullptr : mainWin.hwnd()))
-                return false;
-            syncSceneControlIfNeeded(starting);
-            return true;
-        };
-        hostProgramRuntime->isAvailable = [&]() { return sceneControlHost.isCompiledWithWebView2(); };
-        hostProgramRuntime->isPlayerInline = [&]() { return exePlayerMode; };
-        hostProgramRuntime->isStarted = [&]() { return sceneControlHost.isStarted(); };
-        hostProgramRuntime->isWindowVisible = [&]() { return sceneControlHost.isWindowVisible(); };
-        hostProgramRuntime->mountedPanelCount = [&]() { return sceneControlHost.mountedPanelCount(); };
-        hostProgramRuntime->isFullscreen = [&]() { return mainWin.isFullscreen(); };
-        hostProgramRuntime->setFullscreen = [&](bool enabled) {
-            mainWin.setFullscreen(enabled);
-            syncSceneControlViewportMetrics();
-        };
-        hostProgramRuntime->openDefaultWindow = [&]() {
-            return openOrFocusToolWindow(ui::StandaloneToolKind::SceneControl);
-        };
-        hostProgramRuntime->closeDefaultWindow = [&]() {
-            closeToolWindow(ui::StandaloneToolKind::SceneControl);
-        };
-        hostProgramRuntime->ensureLiveRuntime = ensureLiveWebView2;
-        hostProgramRuntime->idleStatus = [&]() { return sceneControlHost.idleStatus(); };
-        hostProgramRuntime->requestCommand = [&](std::string_view op, const editor::CommandArgs& args, u32 timeoutMs) {
-            return sceneControlHost.requestCommand(op, args, cmdBus, scene, timeoutMs, onScToolExecuted);
-        };
-    }
+    hostProgramRuntime->ensureLiveRuntime = [&]() {
+        syncSceneControlViewportMetrics();
+        const bool starting = !sceneControlHost.isStarted();
+        if (starting && !sceneControlHost.ensureBackgroundRuntime(isHeadlessAiMode ? nullptr : mainWin.hwnd()))
+            return false;
+        syncSceneControlIfNeeded(starting);
+        return true;
+    };
+    hostProgramRuntime->isPlayerInline = [&]() { return exePlayerMode; };
+    hostProgramRuntime->isStarted = [&]() { return sceneControlHost.isStarted(); };
+    hostProgramRuntime->isWindowVisible = [&]() { return sceneControlHost.isWindowVisible(); };
+    hostProgramRuntime->mountedPanelCount = [&]() { return sceneControlHost.mountedPanelCount(); };
+    hostProgramRuntime->isFullscreen = [&]() { return mainWin.isFullscreen(); };
+    hostProgramRuntime->setFullscreen = [&](bool enabled) {
+        mainWin.setFullscreen(enabled);
+        syncSceneControlViewportMetrics();
+    };
+    hostProgramRuntime->openDefaultWindow = [&]() {
+        syncSceneControlViewportMetrics();
+        const bool starting = !sceneControlHost.isStarted();
+        if (!sceneControlHost.open(mainWin.hwnd())) return false;
+        syncSceneControlIfNeeded(starting);
+        statusBanner = "Opened Scene Control window";
+        return true;
+    };
+    hostProgramRuntime->closeDefaultWindow = [&]() {
+        sceneControlHost.closeWindow();
+    };
+    hostProgramRuntime->idleStatus = [&]() { return sceneControlHost.idleStatus(); };
+    hostProgramRuntime->requestCommand = [&](std::string_view op, const editor::CommandArgs& args, u32 timeoutMs) {
+        return sceneControlHost.requestCommand(op, args, cmdBus, scene, timeoutMs, onScToolExecuted);
+    };
 
     // Host adapter for canonical uv.window (retires final shadowed desktop override -> shadowed: 0)
     hostUvWindowRuntime->openOrFocus = [&]() -> bool {
@@ -4952,7 +4931,7 @@ int main(int argc, char** argv) {
     editorUi.setActiveTab(initialTab);
     if (initialCurves)  editorUi.toggleTimeline();
     if (initialUv)      openOrFocusToolWindow(ui::StandaloneToolKind::UvEditor);
-    if (initialControl) openOrFocusToolWindow(ui::StandaloneToolKind::SceneControl);
+    if (initialControl) hostProgramRuntime->openDefaultWindow();
     syncSceneControlIfNeeded(false);
     if (initialDoc)     openOrFocusToolWindow(ui::StandaloneToolKind::Doc);
     if (initialHelp)    editorUi.toggleHelp();
@@ -5634,8 +5613,6 @@ int main(int argc, char** argv) {
                     for (auto& dwin : detachedWindows) dwin.marqueeDragging = false;
                 } else if (editorUi.isHelpVisible()) {
                     editorUi.toggleHelp();
-                } else if (editorUi.isSceneControlVisible()) {
-                    editorUi.toggleSceneControl();
                 } else if (editorUi.isDocVisible()) {
                     editorUi.toggleDoc();
                 } else if (scene.animation().timeline().playing) {
@@ -5859,7 +5836,7 @@ int main(int argc, char** argv) {
         if (sceneControlHost.isStarted()) {
             syncSceneControlViewportMetrics();
             redraw |= sceneControlHost.pump(cmdBus, scene, onScToolExecuted);
-            redraw |= uiState.sceneControlWindowOpen != isToolWindowOpen(ui::StandaloneToolKind::SceneControl);
+            redraw |= uiState.sceneControlWindowOpen != sceneControlHost.isWindowVisible();
         }
         const bool settlingControl = sceneControlHost.settlingControl();
         if (!settlingControl) {
@@ -6170,7 +6147,7 @@ int main(int argc, char** argv) {
                 in.mouseY >= vpRectNow.y && in.mouseY <= vpRectNow.w &&
                 !editorUi.isHoveringBrowserOrCurves(in.mouseX, in.mouseY) &&
                 !editorUi.isHoveringMaterials(in.mouseX, in.mouseY) &&
-                !editorUi.isHelpVisible() && !editorUi.isSceneControlVisible() && !editorUi.isDocVisible();
+                !editorUi.isHelpVisible() && !editorUi.isDocVisible();
             handleViewportShortcut(in, panes[activePaneIdx].cam,
                                    static_cast<u32>(std::max(1.0f, vpRectNow.w - vpRectNow.y)),
                                    quadView, true, mainVpHovered);
@@ -6183,7 +6160,7 @@ int main(int argc, char** argv) {
         uiState.effUiScale          = mainWin.dpiScale() * userUiScale;
         uiState.hasDetached         = !detachedWindows.empty();
         uiState.uvWindowOpen           = isToolWindowOpen(ui::StandaloneToolKind::UvEditor);
-        uiState.sceneControlWindowOpen = isToolWindowOpen(ui::StandaloneToolKind::SceneControl);
+        uiState.sceneControlWindowOpen = sceneControlHost.isWindowVisible();
         uiState.docWindowOpen          = isToolWindowOpen(ui::StandaloneToolKind::Doc);
         if (uvProjectionMode) {
             if (!uvProjectionTarget.isValid() || !scene.isAlive(uvProjectionTarget) ||
@@ -7718,17 +7695,15 @@ int main(int argc, char** argv) {
             break;
         }
         case ui::EditorHostEvent::DetachDoc:
-        case ui::EditorHostEvent::DetachUvViewer:
-        case ui::EditorHostEvent::DetachSceneControl: {
-            const ui::StandaloneToolKind kind =
-                (hostEv == ui::EditorHostEvent::DetachDoc)          ? ui::StandaloneToolKind::Doc
-              : (hostEv == ui::EditorHostEvent::DetachUvViewer)     ? ui::StandaloneToolKind::UvEditor
-              : ui::StandaloneToolKind::SceneControl;
-            if (kind == ui::StandaloneToolKind::Doc && editorUi.isDocVisible()) editorUi.toggleDoc();
-            if (kind == ui::StandaloneToolKind::SceneControl && editorUi.isSceneControlVisible()) editorUi.toggleSceneControl();
-            openOrFocusToolWindow(kind);
+            if (editorUi.isDocVisible()) editorUi.toggleDoc();
+            openOrFocusToolWindow(ui::StandaloneToolKind::Doc);
             break;
-        }
+        case ui::EditorHostEvent::DetachUvViewer:
+            openOrFocusToolWindow(ui::StandaloneToolKind::UvEditor);
+            break;
+        case ui::EditorHostEvent::DetachSceneControl:
+            hostProgramRuntime->openDefaultWindow();
+            break;
         case ui::EditorHostEvent::DropOpenFiles: {
             const auto files = std::move(pendingDroppedFiles);
             pendingDroppedFiles.clear();
@@ -8539,7 +8514,7 @@ int main(int argc, char** argv) {
                             const u32 x1 = static_cast<u32>(std::clamp(rx1, 0.0f, static_cast<f32>(pickTargets.width - 1)));
                             const u32 y1 = static_cast<u32>(std::clamp(ry1, 0.0f, static_cast<f32>(pickTargets.height - 1)));
                             auto hits = renderer.marqueeSelectSync(pickTargets, x0, y0, x1, y1, renderer.uploadedInstanceCount());
-                            collectMarqueeVisibleSplines(scene, activeCam, pw, ph, rx0, ry0, rx1, ry1, hits);
+                            collectMarqueeVisibleSplines(scene, assets, activeCam, pw, ph, rx0, ry0, rx1, ry1, hits);
                             // Include edge-on planar meshes whose projected centers fall inside the marquee
                             // (Lights/Cameras/Targets and empty Groups stay excluded matching PWA viewport-gizmo contract)
                             {
@@ -8706,7 +8681,7 @@ int main(int argc, char** argv) {
                                 if (const SplineNodeData* sd = scene.splineData(activeSplineId)) {
                                     const Mat4d& sw = scene.worldTransforms()[scene.toDense(activeSplineId)];
                                     auto projFn = [&](Vec3d wp, Vec2f& outPx) { return hCam.projectWorldToScreen(wp, hpw, hph, outPx); };
-                                    const auto hit = spline_edit::pickSplineControl(sd->cage, splineSel, sw, projFn, hlx, hly, 11.0f * uiState.effUiScale);
+                                    const auto hit = spline_edit::pickSplineControl(assets.splineDisplay(scene, activeSplineId, *sd), splineSel, sw, projFn, hlx, hly, 11.0f * uiState.effUiScale);
                                     if (hit.kind != spline_edit::SplinePickKind::None) {
                                         splineCtrlHover.valid         = true;
                                         splineCtrlHover.owner         = activeSplineId;
@@ -8751,7 +8726,7 @@ int main(int argc, char** argv) {
                             if (const auto* sd = scene.splineData(activeSplineId)) {
                                 const Mat4d& sw = scene.worldTransforms()[scene.toDense(activeSplineId)];
                                 auto projFn = [&](Vec3d wp, Vec2f& outPx) { return activeCam.projectWorldToScreen(wp, pw, ph, outPx); };
-                                const auto hit = spline_edit::pickSplineControl(sd->cage, splineSel, sw, projFn, lx, ly, 12.0f * uiState.effUiScale);
+                                const auto hit = spline_edit::pickSplineControl(assets.splineDisplay(scene, activeSplineId, *sd), splineSel, sw, projFn, lx, ly, 12.0f * uiState.effUiScale);
                                 if (hit.kind == spline_edit::SplinePickKind::Vertex) {
                                     if (splineDrawEntity == activeSplineId && splineDrawLastVert != kInvalidU32 &&
                                         splineDrawLastVert != hit.index && splineDrawLastVert < sd->cage.vertices.size()) {
@@ -8978,27 +8953,23 @@ int main(int argc, char** argv) {
                         }
                     } else if (splineLineCutActive || meshCloseHoleActive || meshLoopSelectActive) {
                         captured = false; // Handled on clean click release below (drag still orbits!)
-                    } else if ((uiState.marqueeMode || in.altDown) &&
-                               !(in.altDown && !uiState.marqueeMode && !gizmo.pivotEdit() &&
-                                 editor::gizmo_math::isAxisScalePart(gizmo.hoveredPart()))) {
-                        // Frame contract: Alt+Left-Drag = Marquee (D6: Alt+ScaleX/Y/Z enters Skew instead!)
+                    } else if (const auto route = editor::gesture::routeGizmoPress(
+                                   editor::gizmo_math::isAxisScalePart(gizmo.hoveredPart()),
+                                   in.altDown, gizmo.pivotEdit(), uiState.marqueeMode);
+                               route == editor::gesture::GizmoPress::Marquee) {
                         marqueeDragging      = true;
                         marqueeAddLatched    = in.shiftDown;
                         marqueeToggleLatched = in.ctrlDown;
                         marqueeRectPx        = {in.mouseX, in.mouseY, in.mouseX, in.mouseY};
                         captured             = true;
                     } else {
-                        // W3.4: Explicit gizmo scale arms beat nearby controls; otherwise active spline handles (any view)
-                        // and orthographic spline vertices permit direct first-press dragging (HTML FrameSpline parity!)
                         const auto gPartNow = gizmo.hoveredPart();
-                        const bool isExplicitScaleHit =
-                            (gPartNow == editor::GizmoPart::ScaleX || gPartNow == editor::GizmoPart::ScaleY ||
-                             gPartNow == editor::GizmoPart::ScaleZ);
-                        if (activeSplineId.isValid() && editMode != mesh_edit::EditMode::Object && !isExplicitScaleHit) {
+                        if (activeSplineId.isValid() && editMode != mesh_edit::EditMode::Object &&
+                            route == editor::gesture::GizmoPress::CheckControls) {
                             if (const SplineNodeData* sd = scene.splineData(activeSplineId)) {
                                 const Mat4d& sw = scene.worldTransforms()[scene.toDense(activeSplineId)];
                                 auto projFn = [&](Vec3d wp, Vec2f& outPx) { return activeCam.projectWorldToScreen(wp, pw, ph, outPx); };
-                                const auto spHit = spline_edit::pickSplineControl(sd->cage, splineSel, sw, projFn, lx, ly, 11.0f * uiState.effUiScale);
+                                const auto spHit = spline_edit::pickSplineControl(assets.splineDisplay(scene, activeSplineId, *sd), splineSel, sw, projFn, lx, ly, 11.0f * uiState.effUiScale);
                                 const bool hitHandle = (spHit.kind == spline_edit::SplinePickKind::Handle);
                                 const auto hasSpVert = [&](u32 vi) {
                                     return std::find(splineSel.vertices.begin(), splineSel.vertices.end(), vi) != splineSel.vertices.end();
@@ -9096,7 +9067,7 @@ int main(int argc, char** argv) {
                                      scene.selectedCount() == 1u && scene.selectedEntity() == activeCameraEntity) &&
                                    gizmo.beginDrag(scene, activeCam, pw, ph, uiState.effUiScale, lx, ly,
                                                    in.ctrlDown && !in.altDown, assets.canonical,
-                                                   editor::GizmoPart::None, in.altDown)) {
+                                                   editor::GizmoPart::None, route == editor::gesture::GizmoPress::Skew)) {
                             gizmoOwnerWindowId = 0u;
                             captured = true;
                         } else if (!captured && editMode == mesh_edit::EditMode::Object && scene.animation().hasTracks()) {
@@ -9410,7 +9381,7 @@ int main(int argc, char** argv) {
                                 const Mat4d& sw = scene.worldTransforms()[scene.toDense(activeSplineId)];
                                 auto projFn = [&](Vec3d wp, Vec2f& outPx) { return activeCam.projectWorldToScreen(wp, pw, ph, outPx); };
                                 const u8 mask = (editMode == mesh_edit::EditMode::Edge) ? 0x5u : 0x7u;
-                                const auto hit = spline_edit::pickSplineControl(sd->cage, splineSel, sw, projFn, lx, ly, 12.0f * uiState.effUiScale, mask);
+                                const auto hit = spline_edit::pickSplineControl(assets.splineDisplay(scene, activeSplineId, *sd), splineSel, sw, projFn, lx, ly, 12.0f * uiState.effUiScale, mask);
                                 if (hit.kind == spline_edit::SplinePickKind::Vertex ||
                                     hit.kind == spline_edit::SplinePickKind::Segment ||
                                     hit.kind == spline_edit::SplinePickKind::Handle) {
@@ -9575,7 +9546,7 @@ int main(int argc, char** argv) {
                                                       ? (in.ctrlDown ? 0x7u : 0x3u)
                                                       : (editMode == mesh_edit::EditMode::Edge ? 0x5u : 0x0u);
                                 auto hit = (spMask != 0u)
-                                    ? spline_edit::pickSplineControl(sd->cage, splineSel, sw, projFn, lx, ly, 11.0f * uiState.effUiScale, spMask)
+                                    ? spline_edit::pickSplineControl(assets.splineDisplay(scene, activeSplineId, *sd), splineSel, sw, projFn, lx, ly, 11.0f * uiState.effUiScale, spMask)
                                     : spline_edit::SplinePickHit{};
                                 const EntityId patchSurf = resolveSplinePatchSurfaceOwner(activeSplineId);
                                 const EntityId frontObj  = (hasPickWorld && pk.hitValid != 0u)
@@ -10310,7 +10281,7 @@ int main(int argc, char** argv) {
                                 const u32 y1 = static_cast<u32>(std::clamp(ry1, 0.0f, static_cast<f32>(pickTargets.height - 1)));
                                 selIds = renderer.marqueeSelectSync(pickTargets, x0, y0, x1, y1, renderer.uploadedInstanceCount());
                             }
-                            collectMarqueeVisibleSplines(scene, dCam, paneW, paneH, rx0, ry0, rx1, ry1, selIds);
+                            collectMarqueeVisibleSplines(scene, assets, dCam, paneW, paneH, rx0, ry0, rx1, ry1, selIds);
                             {
                                 std::unordered_set<u64> seenH;
                                 seenH.reserve(selIds.size() + 32u);
@@ -10403,7 +10374,9 @@ int main(int argc, char** argv) {
                         dw.orbitAccumDx = 0.0;
                         dw.orbitAccumDy = 0.0;
                     }
-                } else if (din.altDown && !(!gizmo.pivotEdit() && editor::gizmo_math::isAxisScalePart(gizmo.hoveredPart()))) {
+                } else if (const auto route = editor::gesture::routeGizmoPress(
+                               editor::gizmo_math::isAxisScalePart(gizmo.hoveredPart()), din.altDown, gizmo.pivotEdit());
+                           route == editor::gesture::GizmoPress::Marquee) {
                     dw.marqueeDragging      = true;
                     dw.marqueeAddLatched    = din.shiftDown;
                     dw.marqueeToggleLatched = din.ctrlDown;
@@ -10424,7 +10397,7 @@ int main(int argc, char** argv) {
                 } else if (!dHasCompTarget &&
                            gizmo.beginDrag(scene, dCam, paneW, paneH, dUiScale, dlx, dly,
                                            din.ctrlDown && !din.altDown, assets.canonical,
-                                           editor::GizmoPart::None, din.altDown)) {
+                                           editor::GizmoPart::None, route == editor::gesture::GizmoPress::Skew)) {
                     gizmoOwnerWindowId = dw.viewIds.root;
                     dCaptured = true;
                 } else {
@@ -10498,7 +10471,7 @@ int main(int argc, char** argv) {
                                 if (const SplineNodeData* sd = scene.splineData(dActiveSplineId)) {
                                     const Mat4d& sw = scene.worldTransforms()[scene.toDense(dActiveSplineId)];
                                     auto projFn = [&](Vec3d wp, Vec2f& outPx) { return hCam.projectWorldToScreen(wp, hovered.width, hovered.height, outPx); };
-                                    const auto hit = spline_edit::pickSplineControl(sd->cage, splineSel, sw, projFn, hLx, hLy, 11.0f * dUiScale);
+                                    const auto hit = spline_edit::pickSplineControl(assets.splineDisplay(scene, dActiveSplineId, *sd), splineSel, sw, projFn, hLx, hLy, 11.0f * dUiScale);
                                     if (hit.kind != spline_edit::SplinePickKind::None) {
                                         dw.splineHover.valid         = true;
                                         dw.splineHover.owner         = dActiveSplineId;
@@ -10643,7 +10616,7 @@ int main(int argc, char** argv) {
                             const Mat4d& sw = scene.worldTransforms()[scene.toDense(dActiveSplineId)];
                             auto projFn = [&](Vec3d wp, Vec2f& outPx) { return dCam.projectWorldToScreen(wp, paneW, paneH, outPx); };
                             const u8 mask = (editMode == mesh_edit::EditMode::Edge) ? 0x5u : 0x7u;
-                            const auto hit = spline_edit::pickSplineControl(sd->cage, splineSel, sw, projFn, dlx, dly, 12.0f * dUiScale, mask);
+                            const auto hit = spline_edit::pickSplineControl(assets.splineDisplay(scene, dActiveSplineId, *sd), splineSel, sw, projFn, dlx, dly, 12.0f * dUiScale, mask);
                             if (hit.kind != spline_edit::SplinePickKind::None) {
                                 const u32 seedV = (hit.kind == spline_edit::SplinePickKind::Vertex)
                                                       ? hit.index
@@ -10688,7 +10661,7 @@ int main(int argc, char** argv) {
                                                    ? (din.ctrlDown ? 0x7u : 0x3u)
                                                    : (editMode == mesh_edit::EditMode::Edge ? 0x5u : 0x0u);
                             auto hit = (dSpMask != 0u)
-                                ? spline_edit::pickSplineControl(sd->cage, splineSel, sw, projFn, dlx, dly, 11.0f * dUiScale, dSpMask)
+                                ? spline_edit::pickSplineControl(assets.splineDisplay(scene, dActiveSplineId, *sd), splineSel, sw, projFn, dlx, dly, 11.0f * dUiScale, dSpMask)
                                 : spline_edit::SplinePickHit{};
                             render::PickResultCpu dSpPk{};
                             bool dSpWf = false;
@@ -11437,7 +11410,7 @@ int main(int argc, char** argv) {
                 if (kv.first == m) return kv.second;
             }
             std::vector<render::WorldLineVertex> buf;
-            collectWorldSplineLines(scene, curGpuOrig, m, frameSplineOwner, splineSel, buf);
+            collectWorldSplineLines(scene, assets, curGpuOrig, m, frameSplineOwner, splineSel, buf);
             worldLinesCache.byMode.emplace_back(m, std::move(buf));
             return worldLinesCache.byMode.back().second;
         };
@@ -11739,8 +11712,7 @@ int main(int argc, char** argv) {
             uiRenderer.beginSubPass(twW, twH, twScale);
             editorUi.renderStandaloneToolWindow(
                 tw.kind, uiRenderer, *tw.uiTree, tw.win->input(), twW, twH, twScale,
-                scene, cmdBus, materials, renderer.lastCullStats(), dx12.profiler(),
-                dx12.caps().adapterName, uiState, assets.canonical, &compSel);
+                scene, materials, uiState, assets.canonical, &compSel);
             tw.win->setCursor(editorUi.desiredStandaloneCursor());
             if (!tw.paint.needsPaint(uiRenderer, overlayOnly)) continue;
             beginOverlay();

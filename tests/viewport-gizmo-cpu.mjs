@@ -325,7 +325,10 @@ export async function selectionBoundsFlashChecks(){
  test('Negative control catches the old unbounded perspective divide',()=>{const old=p=>[(p[0]/p[2]/2+1)*200,(1-p[1]/p[2])*100],a=old([1,1,.00001]);assert.ok(a[0]>1000000);bounded(run(box([1,1,-1],[2,2,.00001])));});
  test('Shipped feedback consumes native per-view clipping and the shared bounds index',()=>{
   const flashHit=findCode(html,'performance.now()<boundsFlashUntil');assert.ok(flashHit);
-  const binding=extractBetween(html,'const clip=clippingPlanes();','svg.append(path);',flashHit.start);
+  const draw=extractFunction(html,'drawGizmo');
+  const clipRead=extractBetween(draw,'const clip=clippingPlanes();','let signs=mode3D');
+  assert.ok(draw.indexOf(clipRead)<findCode(draw,'performance.now()<boundsFlashUntil').start);
+  const binding=clipRead+extractBetween(html,'const boundsIndex=objectSelection.length>8?boundsOwnerIndex():null;','svg.append(path);',flashHit.start);
   assert.ok(hasCode(binding,'objectSelectionBounds(h,boundsIndex)'));
   e.objectOccurrenceTransform=()=>null;vm.runInContext(extractFunction(html,'objectSelectionBounds'),e);
   const project=e.projectedBoundsFlash;try{for(const count of [2,10]){const clip=[.125,9],index={},calls=[],projections=[],attributes=[],selection=Array.from({length:count},(_,i)=>'owner'+i),visible=box([-.2,-.1,2],[.2,.1,3]);let indexReads=0;Object.assign(e,{rect,objectSelection:selection,clippingPlanes:()=>clip,boundsOwnerIndex:()=>{indexReads++;return index;},nodeBounds:(hash,shared)=>{calls.push([hash,shared]);return visible;},path:{setAttribute:(name,value)=>attributes.push([name,value])},projectedBoundsFlash:(bounds,viewport,range)=>{projections.push([bounds,viewport,range]);return project(bounds,viewport,range);}});vm.runInContext('(()=>{'+binding+'})()',e);assert.equal(indexReads,count>8?1:0);assert.deepEqual(calls.map(c=>c[0]),selection);assert.ok(calls.every(c=>c[1]===(count>8?index:null)));assert.equal(projections.length,count);assert.ok(projections.every(([bounds,viewport,range])=>bounds===visible&&viewport===rect&&range===clip));assert.deepEqual(attributes,[['d',selection.map(()=>project(visible,rect,clip)).join('')]]);}}finally{e.projectedBoundsFlash=project;}
@@ -433,9 +436,61 @@ export async function viewportConnectedRoutingChecks(){
   return {env,calls,main,detached,host,canvas,gizmo,path,row,menu,other,views,element,dispatch};
  }
  const test=(name,fn)=>{try{fn();checks.push({name,pass:true});}catch(e){checks.push({name,pass:false,error:e.stack});}};
- const specs=vm.runInNewContext(extractBetween(html,'const frameGizmoSpecs={','function singleSelectedControl()')+';frameGizmoSpecs'),part=vm.runInNewContext('('+extractFunction(html,'gizmoPart')+')');
+ test('Gizmo capture keeps scale arms above direct controls and forwards every other Alt press',()=>{
+  let capture,forwarded,hits;
+  const svg={classList:{add(){}},dataset:{},setAttribute(){},addEventListener(kind,fn,cap){if(kind==='pointerdown'&&cap===true)capture=fn;}};
+  const scope={FrameWasmCore:globalThis.frameWasm,document:{createElementNS:()=>svg},svgNS:'svg',frameViewNames:['Persp'],
+    frameViewKind:()=>0,gizmoViews:new Map(),handles:{append(){}},bindViewGizmo(){},selectionScope:'components',
+    elementMode:'vertex',selectionBox:null,polygonClickGesture:null,pivotEditing:false,activateFrameView:()=>true,
+    PointerEvent:class{},canvas:{dispatchEvent(){forwarded++;}},hitSpline(){hits++;return true;}};
+  vm.runInNewContext(extractFunction(html,'createViewGizmo')+';createViewGizmo(0);',scope);
+  function press(part,altKey=false,button=0){
+    forwarded=hits=0;
+    capture({target:{closest:()=>({dataset:{part}})},button,buttons:1,altKey,preventDefault(){},stopImmediatePropagation(){}});
+    return [forwarded,hits];
+  }
+  assert.deepEqual(press('scale0'),[0,0]);
+  assert.deepEqual(press('move01'),[1,1]);
+  assert.deepEqual(press('scale'),[0,0]);
+  assert.deepEqual(press('scale1',true),[0,0]);
+  assert.deepEqual(press('scale',true),[1,0]);
+  assert.deepEqual(press('move01',true),[1,0]);
+  assert.deepEqual(press('scale1',false,1),[1,0]);
+  scope.pivotEditing=true;
+  assert.deepEqual(press('scale1',true),[1,0]);
+ });
+ test('A crossed gizmo drag threshold stays latched after returning to the start',()=>{
+  const code=extractBetween(html,'function applyGizmoEvent(g,event){',"if (g.ctrl && g.scope === 'objects' && !g.editPivot && !g.copyPromise)")+'}';
+  for(const [ctrl,edge] of [[false,2],[true,6]]){
+    const g={scope:'spline',ctrl,startX:100,startY:100};
+    let preempts=0,checks=0;
+    const apply=new Function('gizmoSession','FrameWasmCore','pathTracerPreemptForInput',code+';return applyGizmoEvent;')(
+      g,{gestureDragThreshold(...args){checks++;return globalThis.frameWasm.gestureDragThreshold(...args);}},()=>preempts++);
+    const move=dx=>apply(g,{clientX:100+dx,clientY:100,pointerType:'mouse'});
+    move(edge-0.25);assert.ok(!g.moved);move(edge);assert.equal(g.moved,true);
+    move(0);assert.equal(g.moved,true);assert.equal(preempts,1);assert.equal(checks,2);
+  }
+ });
+ test('Curves waits for the shared core before painting',()=>{
+  const paint=extractFunction(html,'framePaintCurves');
+  const c={open:true,canvas:{get clientWidth(){throw Error('canvas touched');}}};
+  const draw=new Function('frameCurves','globalThis',paint+';framePaintCurves();');
+  draw(c,{});
+  draw(c,{frameWasm:{isReady:()=>false}});
+  assert.throws(()=>draw(c,globalThis),/canvas touched/);
+  assert.ok(hasCode(html,'const coreReady=FrameWasmCore.ready.then(()=>{frameDrawCurves();'));
+ });
+ test('Curves paints and picks all handle triangles in shared XY order',()=>{
+  const pivot={f:0,v:0,angle:0},c={drag:{displayPivot:pivot},xy:()=>[0,0],gizmoHits:[]};
+  const colors=[],ctx={beginPath(){},moveTo(){},lineTo(){},closePath(){},fill(){colors.push(this.fillStyle);}};
+  new Function('frameCurves','frameGizmoOpacity','$','ctx',extractFunction(html,'frameCurvesGizmoScreenBasis')+
+    extractFunction(html,'frameCurvesPaintGizmo')+';frameCurvesPaintGizmo(ctx);')(c,{normal:.4},()=>({classList:{contains:()=>false}}),ctx);
+  assert.deepEqual(colors,['#ffffff','#ff1111','#00aa00','#ffaaaa','#aaffaa','#ccaa00','#1122ff']);
+  assert.deepEqual(c.gizmoHits.map(h=>[h.part,h.triangles.length]),[['S',2],['X',2],['Y',2],['SX',2],['SY',2],['XY',5],['RZ',11]]);
+ });
+ const specs=globalThis.frameWasm.gizmoCanonicalTables().views[2],part=vm.runInNewContext('('+extractFunction(html,'gizmoPart')+')');
  for(const storage of ['auto','texture'])for(const mode of ['polygon','vertex','edge'])test(storage+' '+mode+' XY/world has filled move01 and no plain move',()=>{
-  const parts=Array.from(specs.XY,row=>part(row[2]));assert.ok(parts.includes('move01'));assert.ok(!parts.includes('move'));
+  const parts=Array.from(specs,row=>part(row.handle));assert.ok(parts.includes('move01'));assert.ok(!parts.includes('move'));
   assert.ok(hasCode(html,"if(differs&&(!frameViewKind(i)||coordinateMode==='object'))"));
   assert.equal(vm.runInNewContext("differs&&(!frameViewKind(i)||coordinateMode==='object')",{differs:true,frameViewKind:()=>2,i:2,coordinateMode:'world'}),false);
   assert.ok(hasCode(html,"path.setAttribute('fill','#'+color.toString"));
@@ -511,17 +566,25 @@ function makeFixture(source,{views=[0,1,2],active=1,kinds={},states={},pivotEdit
   const handles=new Element('div',stats);handles.append(new Element('button',stats),new Element('button',stats));
   Object.defineProperty(handles,'hidden',{get:()=>configuration.hidden});
   const FM={add:(a,b)=>a.map((v,i)=>v+b[i]),sub:(a,b)=>a.map((v,i)=>v-b[i]),scale:(a,k)=>a.map(v=>v*k),dot:(a,b)=>a.reduce((sum,v,i)=>sum+v*b[i],0),unit:a=>{const length=Math.hypot(...a);return a.map(v=>v/length);}};
-  Object.assign(env,{cameraConfig:()=>null,selectedRoots:()=>env.objectSelection,FramePlugins:{drawOverlays(){stats.overlays++;},dispatch(name){assert.equal(name,'selection');const state=selection(cameraId);return state.kind==='plugin'?{singleControl:state.single,count:state.single?1:2}:null;}},selectionFrame:()=>configuration.frame?new Float64Array([1,0,0,0,0,1,0,0,0,0,1,0,1,2,0,1]):null,handles,polygonTools:{get mode(){return configuration.mode;}},viewIndex:active,canvas:canvases.get(active),gizmoBasis:()=>[[1,0,0],[0,1,0],[0,0,1]],gizmoViews:new Map(),gizmoViewStates:new Map(),lastGizmoState:null,gizmoSignature:'',gizmoSvg:null,frameViewSections:new Map(views.map(i=>[i,{}])),frameViewCanvases:canvases,framePlaceOverlay:svg=>svg,createViewGizmo(i){if(env.gizmoViews.has(i))return null;const svg=new Element('svg',stats);env.gizmoViews.set(i,svg);return svg;},frameViewVisible:i=>!configuration.invisible.has(i),viewStates:Object.fromEntries(views.map(i=>[i,[i,0,0]])),defaultCamera:i=>[i,0,0],captureCamera:()=>[cameraId,0,0],restoreCamera:camera=>{cameraId=camera[0];},rotatePoint:p=>[p[0]+cameraId*.15*p[2],p[1]+cameraId*.07*p[0],p[2]],scene:{scale:1,center:[0,0,0]},orbitOffset:[0,0,0],panX:0,panY:0,frameViewKind:i=>kinds[i]||0,zoom:1,cameraFocal:()=>1,worldPerPixel:()=>configuration.invalidUnit.has(env.viewIndex)?0:.02,cameraRay:()=>({origin:[10+cameraId,9,8]}),FM,objectSelection:['mesh-fixture'],perspectiveFov:45,cameraRoll:0,pivotEditing,coordinateMode:'world',boundsFlash:flash?3:0,boundsFlashUntil:flash?100:0,uvEditing:false,quantize:false,snapping:false,gizmoSession:rotateFeedback?{kind:'rotate',event:{clientX:77,clientY:88}}:null,auxiliaryState:()=>selection(cameraId).kind==='motion'?{frame:[cameraId,1,2]}:null,selectionScope:flash?'objects':'components',elementMode:'vertex',splineComponentHash:()=>cameraId,splineDisplays:{get(id){const control=controls.get(id),state=selection(id);control.data.segments.s0.a=state.kind==='tangent'?'v':'other';control.incident.set('v',state.kind==='tangent'?['s0']:[]);control.data.segments.s0.ha=state.kind==='tangent'?[1,0,0]:[0,0,0];control.data.freeHandles.v=state.kind==='free-handle'?{left:[1,0,0]}:{};return control;}},motionState:()=>selection(cameraId).kind==='motion'?{items:Array(selection(cameraId).count).fill({})}:null,svgNS:'fixture-svg',document:{createElementNS:(namespace,tag)=>{assert.equal(namespace,'fixture-svg');return new Element(tag,stats);}},performance:{now:()=>10},drawAuxiliaryShape(svg){const group=new Element('g',stats);group.dataset.auxiliaryView=String(env.viewIndex);svg.append(group);},drawGizmoFeedback(svg){const group=new Element('g',stats);group.dataset.feedbackView=String(env.viewIndex);svg.append(group);},nodeBounds:()=>({min:[-1,-1,-1],max:[1,1,1]})});
+  Object.assign(env,{cameraConfig:()=>null,selectedRoots:()=>env.objectSelection,FramePlugins:{drawOverlays(){stats.overlays++;},dispatch(name){assert.equal(name,'selection');const state=selection(cameraId);return state.kind==='plugin'?{singleControl:state.single,count:state.single?1:2}:null;}},selectionFrame:()=>configuration.frame?new Float64Array([1,0,0,0,0,1,0,0,0,0,1,0,1,2,0,1]):null,handles,polygonTools:{get mode(){return configuration.mode;}},viewIndex:active,canvas:canvases.get(active),gizmoBasis:()=>[[1,0,0],[0,1,0],[0,0,1]],gizmoViews:new Map(),gizmoViewStates:new Map(),lastGizmoState:null,gizmoSignature:'',gizmoSvg:null,frameViewSections:new Map(views.map(i=>[i,{}])),frameViewCanvases:canvases,framePlaceOverlay:svg=>svg,createViewGizmo(i){if(env.gizmoViews.has(i))return null;const svg=new Element('svg',stats);env.gizmoViews.set(i,svg);return svg;},frameViewVisible:i=>!configuration.invisible.has(i),viewStates:Object.fromEntries(views.map(i=>[i,[i,0,0]])),defaultCamera:i=>[i,0,0],captureCamera:()=>[cameraId,0,0],restoreCamera:camera=>{cameraId=camera[0];},rotatePoint:p=>[p[0]+cameraId*.15*p[2],p[1]+cameraId*.07*p[0],p[2]],scene:{scale:1,center:[0,0,0]},orbitOffset:[0,0,0],panX:0,panY:0,frameViewKind:i=>kinds[i]||0,zoom:1,cameraFocal:()=>1,worldPerPixel:()=>configuration.invalidUnit.has(env.viewIndex)?0:.02,yaw:.35,pitch:-.2,FM,objectSelection:['mesh-fixture'],perspectiveFov:45,cameraRoll:0,pivotEditing,coordinateMode:'world',boundsFlash:flash?3:0,boundsFlashUntil:flash?100:0,uvEditing:false,quantize:false,snapping:false,gizmoSession:rotateFeedback?{kind:'rotate',event:{clientX:77,clientY:88}}:null,auxiliaryState:()=>selection(cameraId).kind==='motion'?{frame:[cameraId,1,2]}:null,selectionScope:flash?'objects':'components',elementMode:'vertex',splineComponentHash:()=>cameraId,splineDisplays:{get(id){const control=controls.get(id),state=selection(id);control.data.segments.s0.a=state.kind==='tangent'?'v':'other';control.incident.set('v',state.kind==='tangent'?['s0']:[]);control.data.segments.s0.ha=state.kind==='tangent'?[1,0,0]:[0,0,0];control.data.freeHandles.v=state.kind==='free-handle'?{left:[1,0,0]}:{};return control;}},motionState:()=>selection(cameraId).kind==='motion'?{items:Array(selection(cameraId).count).fill({})}:null,svgNS:'fixture-svg',document:{createElementNS:(namespace,tag)=>{assert.equal(namespace,'fixture-svg');return new Element(tag,stats);}},performance:{now:()=>10},drawAuxiliaryShape(svg){const group=new Element('g',stats);group.dataset.auxiliaryView=String(env.viewIndex);svg.append(group);},drawGizmoFeedback(svg){const group=new Element('g',stats);group.dataset.feedbackView=String(env.viewIndex);svg.append(group);},nodeBounds:()=>({min:[-1,-1,-1],max:[1,1,1]})});
   Object.defineProperty(env,'selectionBox',{get(){const wide=selection(cameraId).kind==='wide-box';return {min:[0,0,0],max:wide?[1,0,0]:[0,0,0]};}});
   env.inverseView=()=>[1,1,1];
   const opacity=extractValue(source,'const frameGizmoOpacity=');assert.ok(opacity,'Shared native gizmo opacity');
   env.frameGizmoOpacity=new Function('return ('+opacity+');')();
   env.clippingPlanes=()=>[.001,1000];env.objectOccurrenceTransform=()=>null;if(hasCode(source,'function objectSelectionBounds('))env.objectSelectionBounds=compile(extractFunction(source,'objectSelectionBounds'),env);
   if(hasCode(source,'function projectedBoundsFlash('))env.projectedBoundsFlash=compile(extractFunction(source,'projectedBoundsFlash'),env);
-  env.frameGizmoSpecs=new Function(extractBetween(source,'const frameGizmoSpecs=','function singleSelectedControl(')+';return frameGizmoSpecs;')();
-  const geometryNames=[...new Set(Object.values(env.frameGizmoSpecs).flat().map(item=>item[0]).concat('gSR'))];
-  env.frameGizmoGeometry=Object.fromEntries(geometryNames.map((name,i)=>{const x=(i%5)*1.8,y=Math.floor(i/5)*1.8;return [name,{positions:new Float32Array([x,y,0,x+1.2,y,0,x,y+1.2,0]),indices:[0,1,2]}];}));
-  for(const name of ['gizmoPart','framePointInTriangle','gizmoHit','hideGizmo'])env[name]=compile(extractFunction(source,name),env);
+  env.screenRotationSector=new Function('return ('+extractValue(source,'const screenRotationSector=')+');')();
+  // The historical function addresses the same production triangles by name.
+  env.frameGizmoSpecs={};env.frameGizmoGeometry={gSR:env.screenRotationSector};
+  const tables=globalThis.frameWasm.gizmoCanonicalTables();
+  for(const [view,kind] of ['three','XZ','XY','YZ'].entries()){
+    env.frameGizmoSpecs[kind]=tables.views[view].map(geo=>{
+      const key=kind+'_'+geo.handle;
+      env.frameGizmoGeometry[key]=geo;
+      return [key,geo.hex,geo.handle];
+    });
+  }
+  for(const name of ['cameraRayInput','cameraRay','gizmoPart','framePointInTriangle','gizmoHit','hideGizmo'])env[name]=compile(extractFunction(source,name),env);
   const resolver=compile(extractFunction(source,'singleSelectedControl'),env);
   env.FrameWasmCore=globalThis.frameWasm;
   env.singleSelectedControl=()=>{stats.queryCalls++;const value=resolver();stats.queryEvents.push({view:env.viewIndex,camera:cameraId,value});return value;};
@@ -552,6 +615,15 @@ function gizmoRegressionChecks(originalSource,currentSource){
 
   const large=pair('large actual spline resolver scan bounded once per visible view',{views:[0,1,2],active:1,largeSegments:8192,states:{0:{kind:'spline'},1:{kind:'spline'},2:{kind:'spline'}}});compare('large actual spline resolver scan bounded once per visible view',large.original,large.proposal,{maxQueries:3});assert.equal(large.original.stats.segmentKeys,48*8192);assert.equal(large.proposal.stats.segmentKeys,0,'the incident index avoids enumerating unrelated segments');
   const quad=pair('quad views retain tangent/free-handle/wide-box semantics',{views:[0,1,2,3],active:2,kinds:{1:1,2:2,3:3},states:{0:{kind:'spline'},1:{kind:'tangent'},2:{kind:'free-handle'},3:{kind:'wide-box'}}});compare('quad views retain tangent/free-handle/wide-box semantics',quad.original,quad.proposal,{maxQueries:4});assert.ok(quad.proposal.env.gizmoViewStates.get(1).shapes.some(shape=>shape.part.startsWith('rotate')));assert.ok(quad.proposal.env.gizmoViewStates.get(2).shapes.some(shape=>shape.part.startsWith('scale')));
+  for(const item of [quad.original,quad.proposal]){item.resetQueries();item.env.coordinateMode='object';}
+  compare('orthographic object handles use the camera ray',quad.original,quad.proposal);
+  for(const item of [quad.original,quad.proposal]){
+    item.resetQueries();
+    item.env.gizmoSession={kind:'move',signsPerView:new Map([[1,[-1,1,-1]]])};
+    item.env.panX+=5;
+  }
+  compare('active gesture freezes only its own view',quad.original,quad.proposal);
+  assert.deepEqual(quad.proposal.env.gizmoViewStates.get(1).signs,[-1,1,-1]);
   const pivot=pair('pivot editing retains rotation and hides scale',{views:[0,1],active:0,pivotEditing:true,rotateFeedback:true,states:{0:{kind:'plugin',single:true},1:{kind:'motion',count:1}}});compare('pivot editing retains rotation and hides scale',pivot.original,pivot.proposal,{maxQueries:2});for(const state of pivot.proposal.env.gizmoViewStates.values()){assert.ok(state.shapes.every(shape=>!shape.part.startsWith('scale')));assert.ok(state.shapes.some(shape=>shape.part.startsWith('rotate')));}
   const flash=pair('object bounds flash SVG survives unchanged rendering',{views:[0],active:0,flash:true,states:{0:{kind:'plugin',single:false}}});compare('object bounds flash SVG survives unchanged rendering',flash.original,flash.proposal,{maxQueries:1,flashRoundoff:true});assert.ok(flash.proposal.env.gizmoViews.get(0).querySelector('.frame-bounds-flash'));
   const displaced=flash.proposal.snapshot(),findFlash=v=>v&&typeof v==='object'?(v.classes?.includes('frame-bounds-flash')?v:Object.values(v).map(findFlash).find(Boolean)):null,shifted=findFlash(displaced);shifted.attrs.d=shifted.attrs.d.replace(/-?\d+(?:\.\d+)?/,v=>String(Number(v)+1e-6));assert.throws(()=>assertSnapshot(displaced,flash.original.snapshot(),'displaced flash',true),/flash geometric equality/);results.push({name:'negative control rejects genuine flash displacement despite roundoff tolerance',pass:true});
@@ -568,7 +640,7 @@ function gizmoRegressionChecks(originalSource,currentSource){
   const wrongCamera=replaceCode(without,'viewIndex=i;restoreCamera','viewIndex=i;const singleControl=singleSelectedControl();restoreCamera');
   const reference=makeFixture(originalSource,mixed);reference.draw();
   for(const [name,mutant]of [['outside visible-view loop',wrongWhole],['before per-view restoreCamera',wrongCamera]]){assert.notEqual(mutant,without);const bad=makeFixture(currentSource,mixed);bad.draw=compile(mutant,bad.env);bad.draw();assert.notDeepEqual(bad.snapshot(),reference.snapshot(),name+' must change semantic output');results.push({name:'negative control catches hoist '+name,pass:true,queries:bad.stats.queryCalls});}
-  return {pass:true,diagnosticOnly:true,sourceFunctionsExecuted:['drawGizmo','singleSelectedControl','gizmoPart','gizmoHit','framePointInTriangle','hideGizmo','frameGizmoSpecs'],comparisons:'Exact normalized SVG DOM, parts/handles/points/triangles/signatures, cache state and restored camera/view/canvas; fully visible flash path permits only 1e-10px arithmetic roundoff',checks:results,largeWork:{segmentCountPerQuery:8192,originalKeysVisited:large.original.stats.segmentKeys,proposalKeysVisited:large.proposal.stats.segmentKeys,queryReduction:16},browserLaunches:0,GPUlaunches:0,networkRequests:0,OSProcessAPIs:0,repositoryEdits:0};
+  return {pass:true,diagnosticOnly:true,sourceFunctionsExecuted:['drawGizmo','singleSelectedControl','gizmoPart','gizmoHit','framePointInTriangle','hideGizmo','gizmoCanonicalTables'],comparisons:'Exact normalized SVG DOM, parts/handles/points/triangles/signatures, cache state and restored camera/view/canvas; fully visible flash path permits only 1e-10px arithmetic roundoff',checks:results,largeWork:{segmentCountPerQuery:8192,originalKeysVisited:large.original.stats.segmentKeys,proposalKeysVisited:large.proposal.stats.segmentKeys,queryReduction:16},browserLaunches:0,GPUlaunches:0,networkRequests:0,OSProcessAPIs:0,repositoryEdits:0};
 }
   return {gizmoRegressionChecks};
 })(extractFunction);

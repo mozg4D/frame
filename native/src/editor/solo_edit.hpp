@@ -40,15 +40,19 @@ public:
     // recorded root GUIDs (including deleted ones) so Undo restores deleted
     // soloed objects visible inside active Solo. Exit Solo only when 0 survive.
     // Returns true iff Solo transitioned from active to inactive.
+    // Scan whichever side can stream its keys and stop at the first live root.
+    template<class Matches>
+    bool prune(size_t candidateCount, Matches&& matches) {
+        if (!active_) return false;
+        for (size_t i = 0; i < candidateCount; ++i) {
+            if (matches(i)) return false;
+        }
+        return clear();
+    }
+
     template<class IsLive>
     bool prune(IsLive&& isLive) {
-        if (!active_) return false;
-        for (const Guid128& g : roots_) {
-            if (isLive(g)) return false;
-        }
-        active_ = false;
-        roots_.clear();
-        return true;
+        return prune(roots_.size(), [&](size_t i) { return isLive(roots_[i]); });
     }
 
     // Dynamic single-slot Solo membership (walks ancestors with cycle bound).

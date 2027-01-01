@@ -395,10 +395,6 @@ CellLoop cellLoopPath(const CellLoop& loop, size_t from, size_t to) {
     return result;
 }
 
-std::vector<SplineCell> resolveFallbackCells(const SplineCageData& cage) {
-    return cage_resolver::resolveCageCells(cage);
-}
-
 } // namespace
 
 const char* splineShapeTypeName(SplineShapeType type) {
@@ -941,7 +937,7 @@ bool encodeSplineBlob(SplineShapeType type, std::span<const SplineParamEntry> pa
 }
 
 std::vector<SplineCell> resolveSplineCells(const SplineCageData& cage) {
-    return !cage.sourceCells.empty() ? cage.sourceCells : resolveFallbackCells(cage);
+    return !cage.sourceCells.empty() ? cage.sourceCells : cage_resolver::resolveCageCells(cage);
 }
 
 namespace {

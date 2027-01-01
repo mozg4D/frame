@@ -82,40 +82,41 @@ constexpr std::array<CurveGizmoPartSpec, 7> kCurveGizmo2D = {{
     {"RZ", kCurveRZ, 33},
 }};
 
-struct FlatMapping {
-    u8        curveIdx;
-    GizmoPart part;
-    u32       hexRgb;
-};
+// Bind drawing order and the Curves profile to a single color and part definition.
+consteval FlatGizmoSpec flat(u8 curve, GizmoPart part) {
+    const auto mesh = std::find_if(kFrameGizmo3D.begin(), kFrameGizmo3D.end(),
+                                   [part](const auto& entry) { return entry.part == part; });
+    return {kCurveGizmo2D[curve], *mesh};
+}
 
-constexpr std::array<FlatMapping, 7> kFlatXZ = {{
-    {0, GizmoPart::ScaleUniform, 0xFFFFFFu},
-    {1, GizmoPart::MoveX,        0xFF1111u},
-    {2, GizmoPart::MoveZ,        0x0011FFu},
-    {3, GizmoPart::ScaleX,       0xFFAAAAu},
-    {4, GizmoPart::ScaleZ,       0xAAAAFFu},
-    {5, GizmoPart::PlaneXZ,      0x881188u},
-    {6, GizmoPart::RotateY,      0x11AA11u},
+constexpr std::array<FlatGizmoSpec, 7> kFlatXZ = {{
+    flat(0, GizmoPart::ScaleUniform),
+    flat(1, GizmoPart::MoveX),
+    flat(2, GizmoPart::MoveZ),
+    flat(3, GizmoPart::ScaleX),
+    flat(4, GizmoPart::ScaleZ),
+    flat(5, GizmoPart::PlaneXZ),
+    flat(6, GizmoPart::RotateY),
 }};
 
-constexpr std::array<FlatMapping, 7> kFlatXY = {{
-    {0, GizmoPart::ScaleUniform, 0xFFFFFFu},
-    {1, GizmoPart::MoveX,        0xFF1111u},
-    {2, GizmoPart::MoveY,        0x00AA00u},
-    {3, GizmoPart::ScaleX,       0xFFAAAAu},
-    {4, GizmoPart::ScaleY,       0xAAFFAAu},
-    {5, GizmoPart::PlaneXY,      0xCCAA00u},
-    {6, GizmoPart::RotateZ,      0x1122FFu},
+constexpr std::array<FlatGizmoSpec, 7> kFlatXY = {{
+    flat(0, GizmoPart::ScaleUniform),
+    flat(1, GizmoPart::MoveX),
+    flat(2, GizmoPart::MoveY),
+    flat(3, GizmoPart::ScaleX),
+    flat(4, GizmoPart::ScaleY),
+    flat(5, GizmoPart::PlaneXY),
+    flat(6, GizmoPart::RotateZ),
 }};
 
-constexpr std::array<FlatMapping, 7> kFlatYZ = {{
-    {0, GizmoPart::ScaleUniform, 0xFFFFFFu},
-    {2, GizmoPart::MoveY,        0x00AA00u},
-    {1, GizmoPart::MoveZ,        0x0011FFu},
-    {4, GizmoPart::ScaleY,       0xAAFFAAu},
-    {3, GizmoPart::ScaleZ,       0xAAAAFFu},
-    {5, GizmoPart::PlaneYZ,      0x00AA88u},
-    {6, GizmoPart::RotateX,      0xFF1111u},
+constexpr std::array<FlatGizmoSpec, 7> kFlatYZ = {{
+    flat(0, GizmoPart::ScaleUniform),
+    flat(2, GizmoPart::MoveY),
+    flat(1, GizmoPart::MoveZ),
+    flat(4, GizmoPart::ScaleY),
+    flat(3, GizmoPart::ScaleZ),
+    flat(5, GizmoPart::PlaneYZ),
+    flat(6, GizmoPart::RotateX),
 }};
 
 Mat4d makeStretchAboutOrigin(Vec3d axis, f64 factor) noexcept {
@@ -143,6 +144,15 @@ std::span<const CurveGizmoPartSpec> canonicalCurveGizmo2DSpecs() noexcept {
     return kCurveGizmo2D;
 }
 
+std::span<const FlatGizmoSpec> canonicalFlatGizmoSpecs(GizmoFlatPlane plane) noexcept {
+    switch (plane) {
+    case GizmoFlatPlane::XZ: return kFlatXZ;
+    case GizmoFlatPlane::XY: return kFlatXY;
+    case GizmoFlatPlane::YZ: return kFlatYZ;
+    default: return {};
+    }
+}
+
 bool pointInTriangle2D(Vec2f p, Vec2f a, Vec2f b, Vec2f c) noexcept {
     auto sgn = [](Vec2f p1, Vec2f p2, Vec2f p3) noexcept -> f32 {
         return (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y);
@@ -167,15 +177,9 @@ GizmoPart hitTestShapes2D(std::span<const ProjectedGizmoShape> shapes, f32 mouse
     return GizmoPart::None;
 }
 
-std::array<f64, 3> computeReflectionSigns(bool mode3D,
-                                          bool isOrtho,
-                                          Vec3d camEye,
-                                          Vec3d camForward,
-                                          Vec3d pivot,
-                                          const Mat4d& basis) noexcept {
+std::array<f64, 3> computeReflectionSigns(bool mode3D, Vec3d toEye, const Mat4d& basis) noexcept {
     std::array<f64, 3> signs{1.0, 1.0, 1.0};
     if (!mode3D) return signs;
-    const Vec3d toEye = isOrtho ? (-camForward) : (camEye - pivot);
     for (int i = 0; i < 3; ++i) {
         signs[static_cast<size_t>(i)] = (dot(toEye, basisAxis(basis, i)) >= 0.0) ? 1.0 : -1.0;
     }
@@ -204,29 +208,21 @@ void buildProjectedGizmoShapes(Vec3d pivot,
     const f64 armWorld = static_cast<f64>(kGizmoArmDip * uiScale) * worldPerPixelAtPivot;
 
     if (!mode3D) {
-        const f64 flatScale = armWorld / 3.35;
-        const auto& mapTable = (flatPlane == GizmoFlatPlane::XZ) ? kFlatXZ
-                             : (flatPlane == GizmoFlatPlane::XY) ? kFlatXY
-                                                                 : kFlatYZ;
-        for (const auto& entry : mapTable) {
-            if (!allowScale && isScalePart(entry.part)) continue;
-            if (!allowRotate && isRotatePart(entry.part)) continue;
-            const auto& spec = kCurveGizmo2D[entry.curveIdx];
+        const f64 flatScale = armWorld / kGizmoFlatExtent;
+        for (const auto& entry : canonicalFlatGizmoSpecs(flatPlane)) {
+            if (!allowScale && isScalePart(entry.mesh.part)) continue;
+            if (!allowRotate && isRotatePart(entry.mesh.part)) continue;
+            const auto& spec = entry.curve;
             ProjectedGizmoShape shape{};
-            shape.part      = entry.part;
-            shape.hexRgb    = entry.hexRgb;
-            shape.idleAlpha = kIdleAlphaNormal;
+            shape.part      = entry.mesh.part;
+            shape.hexRgb    = entry.mesh.hexRgb;
+            shape.idleAlpha = entry.mesh.idleAlpha;
             shape.tris.reserve(spec.pointCount / 3u);
             for (u32 i = 0; i + 2u < spec.pointCount; i += 3u) {
                 Vec2f pts[3]{};
                 bool ok = true;
                 for (u32 k = 0; k < 3u; ++k) {
-                    const f64 u = spec.xyPairs[(i + k) * 2u + 0u];
-                    const f64 v = spec.xyPairs[(i + k) * 2u + 1u];
-                    Vec3d local{};
-                    if (flatPlane == GizmoFlatPlane::XY)      local = {u, v, 0.0};
-                    else if (flatPlane == GizmoFlatPlane::XZ) local = {u, 0.0, -v};
-                    else                                      local = {0.0, v, -u};
+                    const Vec3d local = entry.point(flatPlane, i + k);
                     if (!projector.project(pivot + local * flatScale, pts[k])) {
                         ok = false;
                         break;
@@ -244,7 +240,7 @@ void buildProjectedGizmoShapes(Vec3d pivot,
         return;
     }
 
-    const f64 unitWorld = armWorld / 10.0;
+    const f64 unitWorld = armWorld / kGizmo3DExtent;
     const Vec3d ax0 = basisAxis(basis, 0) * (signs[0] * unitWorld);
     const Vec3d ax1 = basisAxis(basis, 1) * (signs[1] * unitWorld);
     const Vec3d ax2 = basisAxis(basis, 2) * (signs[2] * unitWorld);

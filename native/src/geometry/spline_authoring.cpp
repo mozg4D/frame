@@ -13,6 +13,7 @@
 #include <queue>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1736,181 +1737,206 @@ SplineTopologyResult resolveSplineTopology(const SplineCageData& cage) {
     return res;
 }
 
-SplineValidationResult validateSplineRaw(const RawValidationCage& raw) {
-    SplineValidationResult res;
-    std::unordered_map<std::string, size_t> vMap;
-    vMap.reserve(raw.vertices.size());
-    for (size_t i = 0; i < raw.vertices.size(); ++i) {
-        if (!vMap.emplace(raw.vertices[i].id, i).second) {
-            res.errors.push_back("duplicate vertex id " + raw.vertices[i].id);
-        }
-        if (!raw.vertices[i].validFinite || !isFinitePt(raw.vertices[i].pos)) {
-            res.errors.push_back("vertex " + raw.vertices[i].id + " is not finite");
-        }
-    }
-    for (const auto& fh : raw.freeHandles) {
-        if (!vMap.contains(fh.vertexId)) {
-            res.errors.push_back("free handles reference missing vertex " + fh.vertexId);
-        }
-        if (!fh.valid) {
-            res.errors.push_back("vertex " + fh.vertexId + " has invalid free handles");
-        }
-    }
-    std::unordered_map<std::string, size_t> sMap;
-    sMap.reserve(raw.segments.size());
-    std::unordered_set<std::string> usedVerts;
-    for (size_t i = 0; i < raw.segments.size(); ++i) {
-        const auto& s = raw.segments[i];
-        if (!sMap.emplace(s.id, i).second) {
-            res.errors.push_back("duplicate segment id " + s.id);
-        }
-        if (!vMap.contains(s.a) || !vMap.contains(s.b)) {
-            res.errors.push_back("segment " + s.id + " has missing endpoint");
-        }
-        if (s.a == s.b) {
-            res.errors.push_back("segment " + s.id + " is a self loop");
-        }
-        if (!s.validHandles || !isFinitePt(s.ha) || !isFinitePt(s.hb)) {
-            res.errors.push_back("segment " + s.id + " has invalid handles");
-        }
-        usedVerts.insert(s.a);
-        usedVerts.insert(s.b);
-    }
-    for (const auto& v : raw.vertices) {
-        if (!usedVerts.contains(v.id)) {
-            res.errors.push_back("vertex " + v.id + " is orphaned");
-        }
-    }
+namespace {
+using ValidationIndex = std::unordered_map<std::string_view, size_t>;
+constexpr size_t noRow = size_t(-1);
 
-    std::unordered_set<std::string> seenSeqIds;
-    seenSeqIds.reserve(raw.sequences.size());
-    for (const auto& seq : raw.sequences) {
-        if (!seenSeqIds.insert(seq.id).second) {
-            res.errors.push_back("duplicate sequence id " + seq.id);
+// Only the wire representation has string references. An indexed cage
+// already names the exact row, including when two point positions coincide.
+size_t validationRow(const ValidationIndex& ids, const std::string& id, size_t) {
+    auto it = ids.find(id);
+    return it == ids.end() ? noRow : it->second;
+}
+size_t validationRow(const ValidationIndex&, u32 row, size_t count) {
+    return row < count ? row : noRow;
+}
+
+constexpr f64 knotTolerance = 1e-10;
+bool sameKnot(Vec3d a, Vec3d b) { return vdist(a, b) <= knotTolerance; }
+
+// Consecutive coincident samples coalesce to the last point of their run.
+// Only the first run, the last run and its predecessor can affect the seam.
+// Visit them from the two ends without tessellating the interior of a path.
+template<class Sample>
+bool duplicateSeam(size_t count, f64 closureTolerance, Sample sample) {
+    std::vector<spline_sampling::SampledCubicPoint> points;
+    std::optional<Vec3d> first, last;
+    std::pair<size_t, size_t> firstEnd{};
+    for (size_t i = 0; i < count; ++i) {
+        sample(i, points);
+        size_t k = i ? 1 : 0;
+        for (; k < points.size(); ++k) {
+            if (first && !sameKnot(*first, points[k].position)) break;
+            first = points[k].position;
+            firstEnd = {i, k};
         }
-        if (seq.segments.empty()) {
-            res.warnings.push_back("sequence " + seq.id + " is empty");
+        if (k < points.size()) break;
+    }
+    for (size_t i = count; i-- > firstEnd.first;) {
+        sample(i, points);
+        for (size_t k = points.size(); k > (i ? 1u : 0u);) {
+            const Vec3d p = points[--k].position;
+            if (std::pair{i, k} == firstEnd || !first) return false;
+            if (!last) {
+                if (vdist(*first, p) > closureTolerance) return false;
+            } else if (!sameKnot(p, *last)) return sameKnot(p, *first);
+            last = p;
+        }
+    }
+    return false;
+}
+
+template<class Cage>
+SplineValidationResult checkSpline(const Cage& cage, bool report, bool generated) {
+    constexpr bool raw = std::is_same_v<Cage, RawValidationCage>;
+    SplineValidationResult res;
+    ValidationIndex vertices, edges;
+    const size_t nv = cage.vertices.size(), ns = cage.segments.size();
+    if (!generated) {
+        vertices.reserve(nv);
+        edges.reserve(ns);
+    }
+    auto vertex = [&](const auto& id) { return validationRow(vertices, id, nv); };
+    auto edge = [&](const auto& id) { return validationRow(edges, id, ns); };
+    const auto finiteVertex = [](const auto& v) {
+        if constexpr (raw) if (!v.validFinite) return false;
+        return isFinitePt(v.pos);
+    };
+    const auto finiteHandles = [](const auto& s) {
+        if constexpr (raw) if (!s.validHandles) return false;
+        return isFinitePt(s.ha) && isFinitePt(s.hb);
+    };
+    for (size_t i = 0; i < nv; ++i) {
+        const auto& v = cage.vertices[i];
+        if (!generated && !vertices.emplace(v.id, i).second)
+            res.errors.push_back("duplicate vertex id " + v.id);
+        if (!finiteVertex(v)) res.errors.push_back("vertex " + v.id + " is not finite");
+    }
+    for (const auto& h : cage.freeHandles) {
+        const auto row = [&] {
+            if constexpr (raw) return vertex(h.vertexId);
+            else return vertex(h.vertex);
+        }();
+        const auto name = [&]() -> std::string {
+            if constexpr (raw) return h.vertexId;
+            else return row == noRow ? "<missing>" : cage.vertices[row].id;
+        };
+        const bool valid = [&] {
+            if constexpr (raw) return h.valid;
+            else return isFinitePt(h.in) && isFinitePt(h.out);
+        }();
+        if (row == noRow) res.errors.push_back("free handles reference missing vertex " + name());
+        if (!valid) res.errors.push_back("vertex " + name() + " has invalid free handles");
+    }
+    std::vector<u8> used(nv);
+    for (size_t i = 0; i < ns; ++i) {
+        const auto& s = cage.segments[i];
+        if (!generated && !edges.emplace(s.id, i).second)
+            res.errors.push_back("duplicate segment id " + s.id);
+        const auto a = vertex(s.a), b = vertex(s.b);
+        if (a == noRow || b == noRow) res.errors.push_back("segment " + s.id + " has missing endpoint");
+        if (s.a == s.b) res.errors.push_back("segment " + s.id + " is a self loop");
+        if (!finiteHandles(s)) res.errors.push_back("segment " + s.id + " has invalid handles");
+        if (a != noRow) used[a] = 1;
+        if (b != noRow) used[b] = 1;
+    }
+    for (size_t i = 0; i < nv; ++i) {
+        const auto& v = cage.vertices[i];
+        if (!used[generated ? i : vertices.at(v.id)]) res.errors.push_back("vertex " + v.id + " is orphaned");
+    }
+    std::unordered_set<std::string_view> seqIds;
+    if (!generated) seqIds.reserve(cage.sequences.size());
+    for (const auto& q : cage.sequences) {
+        if (!generated && !seqIds.emplace(q.id).second) res.errors.push_back("duplicate sequence id " + q.id);
+        if (q.segments.empty()) {
+            if (report) res.warnings.push_back("sequence " + q.id + " is empty");
             continue;
         }
-        for (const auto& sid : seq.segments) {
-            if (!sMap.contains(sid)) {
-                res.errors.push_back("sequence " + seq.id + " references " + sid);
-            }
+        for (const auto& id : q.segments) if (edge(id) == noRow) {
+            if constexpr (raw) res.errors.push_back("sequence " + q.id + " references " + id);
+            else res.errors.push_back("sequence " + q.id + " references <missing>");
         }
-        for (size_t n = 1; n < seq.segments.size(); ++n) {
-            auto itPrev = sMap.find(seq.segments[n - 1u]);
-            auto itCur = sMap.find(seq.segments[n]);
-            if (itPrev != sMap.end() && itCur != sMap.end() &&
-                raw.segments[itPrev->second].b != raw.segments[itCur->second].a) {
-                res.errors.push_back("sequence " + seq.id + " is discontinuous at " + std::to_string(n));
-            }
+        const auto first = edge(q.segments.front());
+        auto prev = first;
+        for (size_t j = 1; j < q.segments.size(); ++j) {
+            const auto at = edge(q.segments[j]);
+            if (prev != noRow && at != noRow && cage.segments[prev].b != cage.segments[at].a)
+                res.errors.push_back("sequence " + q.id + " is discontinuous at " + std::to_string(j));
+            prev = at;
         }
-        auto itFirst = sMap.find(seq.segments.front());
-        auto itLast = sMap.find(seq.segments.back());
-        if (itFirst != sMap.end() && (!seq.hasFirst || seq.first != raw.segments[itFirst->second].a)) {
-            res.errors.push_back("sequence " + seq.id + " has invalid first point");
-        }
-        if (seq.closed && itFirst != sMap.end() && itLast != sMap.end() &&
-            raw.segments[itLast->second].b != raw.segments[itFirst->second].a) {
-            res.errors.push_back("sequence " + seq.id + " is not geometrically closed");
-        }
+        if (first == noRow) continue;
+        const auto& a = cage.segments[first].a;
+        bool badFirst = q.first != a;
+        if constexpr (raw) badFirst |= !q.hasFirst;
+        if (badFirst) res.errors.push_back("sequence " + q.id + " has invalid first point");
+        if (q.closed && prev != noRow && cage.segments[prev].b != a)
+            res.errors.push_back("sequence " + q.id + " is not geometrically closed");
     }
-
-    // Approximate each sequence (exact port of `$`) and check duplicate approximation points
-    u32 totalApproxPts = 0u;
-    const f64 defaultAng = std::max(1.0, std::floor((std::isfinite(raw.approxAngle) && raw.approxAngle > 0.0 ? raw.approxAngle : 10.0) + 0.5));
-    for (const auto& seq : raw.sequences) {
-        std::vector<Vec3d> pts;
-        for (size_t si = 0; si < seq.segments.size(); ++si) {
-            auto itS = sMap.find(seq.segments[si]);
-            if (itS == sMap.end()) continue;
-            const auto& seg = raw.segments[itS->second];
-            auto itA = vMap.find(seg.a);
-            auto itB = vMap.find(seg.b);
-            if (itA == vMap.end() || itB == vMap.end()) continue;
-            const Vec3d& pa = raw.vertices[itA->second].pos;
-            const Vec3d& pb = raw.vertices[itB->second].pos;
-            if (!raw.vertices[itA->second].validFinite || !raw.vertices[itB->second].validFinite ||
-                !seg.validHandles || !isFinitePt(pa) || !isFinitePt(pb) || !isFinitePt(seg.ha) || !isFinitePt(seg.hb)) {
-                continue;
-            }
-            const f64 ang = (seg.hasApproxAngle && std::isfinite(seg.approxAngle) && seg.approxAngle > 0.0)
-                                ? std::max(1.0, std::floor(seg.approxAngle + 0.5))
-                                : defaultAng;
-            std::vector<spline_sampling::SampledCubicPoint> sampled;
-            spline_sampling::sampleCubicSegment(pa, pb, seg.ha, seg.hb, ang, sampled);
-            for (size_t k = (si > 0u ? 1u : 0u); k < sampled.size(); ++k) {
-                const Vec3d& pos = sampled[k].position;
-                if (!pts.empty() && vdist(pts.back(), pos) <= 1e-10) {
-                    pts.back() = pos;
-                } else {
-                    pts.push_back(pos);
+    if (!report && !res.errors.empty()) return res;
+    const auto angle = cage.approxAngle > 0.0 && std::isfinite(cage.approxAngle) ? cage.approxAngle : 10.0;
+    std::vector<spline_sampling::SampledCubicPoint> sampled;
+    std::vector<Vec3d> points;
+    for (const auto& q : cage.sequences) {
+        if (!report && !q.closed) continue;
+        auto sample = [&](size_t i, auto& out) {
+            out.clear();
+            const auto e = edge(q.segments[i]);
+            if (e == noRow) return;
+            const auto& s = cage.segments[e];
+            const auto a = vertex(s.a), b = vertex(s.b);
+            if (a == noRow || b == noRow || !finiteHandles(s) ||
+                !finiteVertex(cage.vertices[a]) || !finiteVertex(cage.vertices[b])) return;
+            f64 degrees;
+            if constexpr (raw) degrees = s.hasApproxAngle ? s.approxAngle : angle;
+            else degrees = s.approxAngle.value_or(angle);
+            if (generated) {
+                degrees = std::clamp(spline_sampling::normalizeAngleDeg(degrees), 1., 180.);
+            } else if (!std::isfinite(degrees) || degrees <= 0.) degrees = angle;
+            spline_sampling::sampleCubicSegment(cage.vertices[a].pos, cage.vertices[b].pos, s.ha, s.hb, degrees, out);
+        };
+        bool duplicate;
+        if (report) {
+            points.clear();
+            for (size_t i = 0; i < q.segments.size(); ++i) {
+                sample(i, sampled);
+                for (size_t k = i ? 1 : 0; k < sampled.size(); ++k) {
+                    const Vec3d p = sampled[k].position;
+                    if (!points.empty() && sameKnot(points.back(), p)) points.back() = p;
+                    else points.push_back(p);
                 }
             }
-        }
-        if (seq.closed && pts.size() > 1u && vdist(pts.front(), pts.back()) <= 1e-7) {
-            pts.pop_back();
-        }
-        for (size_t i = 1; i < pts.size(); ++i) {
-            if (vdist(pts[i - 1u], pts[i]) <= 1e-10) {
-                res.warnings.push_back("sequence " + seq.id + " has duplicate approximation points");
+            if (q.closed && points.size() > 1 && vdist(points.front(), points.back()) <= 1e-7) points.pop_back();
+            for (size_t i = 1; i < points.size(); ++i) {
+                if (sameKnot(points[i - 1], points[i]))
+                    res.warnings.push_back("sequence " + q.id + " has duplicate approximation points");
             }
+            duplicate = q.closed && points.size() > 1 && sameKnot(points.front(), points.back());
+            res.approximationPoints += static_cast<u32>(points.size());
+        } else {
+            duplicate = duplicateSeam(q.segments.size(), generated ? knotTolerance : 1e-7, sample);
         }
-        if (seq.closed && pts.size() > 1u && vdist(pts.front(), pts.back()) <= 1e-10) {
-            res.errors.push_back("sequence " + seq.id + " duplicates its first approximation point");
-        }
-        totalApproxPts += static_cast<u32>(pts.size());
+        if (duplicate) res.errors.push_back("sequence " + q.id + " duplicates its first approximation point");
     }
-
     res.ok = res.errors.empty();
-    res.vertices = static_cast<u32>(raw.vertices.size());
-    res.segments = static_cast<u32>(raw.segments.size());
-    res.sequences = static_cast<u32>(raw.sequences.size());
-    res.approximationPoints = totalApproxPts;
+    res.vertices = static_cast<u32>(nv);
+    res.segments = static_cast<u32>(ns);
+    res.sequences = static_cast<u32>(cage.sequences.size());
     return res;
+}
+} // namespace
+
+SplineValidationResult validateSplineRaw(const RawValidationCage& raw) {
+    return checkSpline(raw, true, false);
 }
 
 SplineValidationResult validateSpline(const SplineCageData& cage) {
-    RawValidationCage raw;
-    raw.approxAngle = cage.approxAngle;
-    raw.vertices.reserve(cage.vertices.size());
-    for (const auto& v : cage.vertices) {
-        raw.vertices.push_back({v.id, isFinitePt(v.pos), v.pos});
-    }
-    raw.freeHandles.reserve(cage.freeHandles.size());
-    for (const auto& fh : cage.freeHandles) {
-        if (fh.vertex < cage.vertices.size()) {
-            raw.freeHandles.push_back({cage.vertices[fh.vertex].id, isFinitePt(fh.in) && isFinitePt(fh.out)});
-        } else {
-            raw.freeHandles.push_back({"<missing>", false});
-        }
-    }
-    raw.segments.reserve(cage.segments.size());
-    for (const auto& s : cage.segments) {
-        RawValidationSegment rs;
-        rs.id = s.id;
-        rs.a = s.a < cage.vertices.size() ? cage.vertices[s.a].id : "<missing>";
-        rs.b = s.b < cage.vertices.size() ? cage.vertices[s.b].id : "<missing>";
-        rs.validHandles = isFinitePt(s.ha) && isFinitePt(s.hb);
-        rs.ha = s.ha;
-        rs.hb = s.hb;
-        rs.soft = s.soft;
-        if (s.approxAngle.has_value()) { rs.hasApproxAngle = true; rs.approxAngle = *s.approxAngle; }
-        raw.segments.push_back(std::move(rs));
-    }
-    raw.sequences.reserve(cage.sequences.size());
-    for (const auto& q : cage.sequences) {
-        RawValidationSequence rq;
-        rq.id = q.id;
-        rq.closed = q.closed;
-        if (q.first < cage.vertices.size()) { rq.hasFirst = true; rq.first = cage.vertices[q.first].id; }
-        rq.segments.reserve(q.segments.size());
-        for (u32 si : q.segments) {
-            rq.segments.push_back(si < cage.segments.size() ? cage.segments[si].id : "<missing>");
-        }
-        raw.sequences.push_back(std::move(rq));
-    }
-    return validateSplineRaw(raw);
+    return checkSpline(cage, true, false);
+}
+
+bool validateSplineEdit(const SplineCageData& cage, std::string* error, bool generated) {
+    const auto checked = checkSpline(cage, false, generated);
+    if (!checked.ok && error) *error = checked.errors.front();
+    return checked.ok;
 }
 
 u32 applySplineCopyOrExtrude(SplineCageData& cage,

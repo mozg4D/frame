@@ -529,16 +529,6 @@ void writePhysicsConfigMm(U6aWriter& w, const frame::editor::physics_edit::Physi
     }
 }
 
-inline bool validAxisKeys(std::span<const frame::anim::AxisKey> keys) noexcept {
-    double prev = -std::numeric_limits<double>::infinity();
-    for (const auto& k : keys) {
-        if (!std::isfinite(k.frame) || k.mode > 2u) return false;
-        if (!(k.frame > prev)) return false;
-        prev = k.frame;
-    }
-    return true;
-}
-
 } // namespace
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_anim_timeline_v1(uint32_t op,
@@ -814,29 +804,12 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_anim_timed_graph_v1(const uint8_t* ptr, ui
         uint32_t pad = 0u;
         if (!r.u32v(pad)) { frame::wasm_abi::setLastError("Truncated ANTG reqSlot pad"); return 0u; }
     }
-    if (!r.canCount(trackCount, 16u)) { frame::wasm_abi::setLastError("Truncated ANTG tracks"); return 0u; }
-    std::vector<std::vector<frame::anim::AxisKey>> trackKeyStorage(trackCount);
-    std::vector<TimedGraphAxisTrack> tracks(trackCount);
-    for (uint32_t i = 0u; i < trackCount; ++i) {
-        uint32_t ns = 0u, kc = 0u, pad2 = 0u;
-        uint8_t ch = 0u, tk = 0u, p0 = 0u, p1 = 0u;
-        if (!r.u32v(ns) || !r.u8v(ch) || !r.u8v(tk) || !r.u8v(p0) || !r.u8v(p1) ||
-            !r.u32v(kc) || !r.u32v(pad2) || !r.canCount(kc, sizeof(frame::anim::AxisKey))) {
-            frame::wasm_abi::setLastError("Truncated ANTG track keys");
-            return 0u;
-        }
-        trackKeyStorage[i].resize(kc);
-        if (kc && !r.bytes(trackKeyStorage[i].data(), kc * sizeof(frame::anim::AxisKey))) { frame::wasm_abi::setLastError("Truncated ANTG track key bytes"); return 0u; }
-        if (!validAxisKeys(trackKeyStorage[i])) {
-            frame::wasm_abi::setLastError("Unsorted or invalid ANTG AxisKeys");
-            return 0u;
-        }
-        tracks[i].nodeSlot = ns;
-        tracks[i].psrAxis  = ch;
-        tracks[i].kind     = (tk <= 2u) ? static_cast<frame::anim::TrackKind>(tk) : frame::anim::TrackKind::Number;
-        tracks[i].keys     = trackKeyStorage[i];
+    std::vector<frame::anim::AxisKey> trackKeyStorage;
+    std::vector<TimedGraphAxisTrack> tracks;
+    if (!readTimedTracks({r.p + r.pos, r.len - r.pos}, trackCount, nodeCount, tracks, trackKeyStorage)) {
+        frame::wasm_abi::setLastError("Invalid ANTG tracks");
+        return 0u;
     }
-    if (r.pos != r.len) { frame::wasm_abi::setLastError("Trailing ANTG bytes"); return 0u; }
 
     TimedGraphRequest req{};
     req.mode            = static_cast<TimedGraphMode>(mode);

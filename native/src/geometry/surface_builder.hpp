@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+namespace frame::fast_patch { struct CadRefinement; }
 namespace frame::surface_recognition { struct SurfaceCheck; }
 
 namespace frame::surface_builder {
@@ -201,6 +202,7 @@ struct BuildSplineCellOptions {
     i32 angle = 10;
     // Optional pre-sampled edges keyed by segment index in cage.segments.
     const std::unordered_map<u32, std::vector<EdgeSamplePoint>>* edgeSamples = nullptr;
+    fast_patch::CadRefinement* refinement = nullptr;
 };
 
 struct SplineCellReport {

@@ -944,13 +944,7 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'const res = globalThis.frameWasm.splineExtrude(base,') +
         locate(sources, edit, 'u32 duplicateSplineSelection(', 'std::vector<u32> extrudeSplineSegments('),
         'Attach the mutated cage to host state and commit through the host journal.', 'U4')
-    for op, native_call, web_call, residual in (
-            ('animation.seek', 'scene.animation().evaluateIntoScene(scene, clock.currentFrame);',
-             'function frameEvaluateAnimation(', 'host timeline mutation and evaluation order'),
-            ('animation.trajectory', 'scene.sampleTimedTrajectory(',
-             'function motionInfo(', 'host motion path assembly and key selection'),
-            ('animation.sampleTransforms', 'scene.sampleWorldTransforms(ids, frame)',
-             'function pluginSampleTransforms(', 'host timed graph bindings and legacy desktop reply')):
+    for op in ('animation.seek', 'animation.trajectory', 'animation.sampleTransforms'):
         add(op, 'portable animation segment sampling',
             locate(sources, 'scene/animation_eval.cpp', 'f64 evalCubicSegment(', 'const f64 v = evalCubicSegment(',
                    'void limitHandles(', 'f64 solveBezierTime(', 'f64 evalCubicScalar(') +
@@ -959,10 +953,25 @@ def public_rows(scan, sources, registry):
             locate(sources, WEB, 'function frameSampleRaw(', 'globalThis.frameWasm.animSampleTrackAxis(',
                    'ex.frame_wasm_anim_sample_batch(paKeysPtr,cnt'),
             'Sample Step, hard and cubic intervals with relative handle times and proportional clamping.', 'U6', 'shared')
+    for op, native_call, web_call, residual in (
+            ('animation.seek', 'scene.animation().evaluateIntoScene(scene, clock.currentFrame);',
+             'function frameEvaluateAnimation(', 'host timeline mutation and evaluation order'),
+            ('animation.trajectory', 'scene.sampleTimedTrajectory(',
+             'function motionInfo(', 'host motion path assembly and key selection')):
         add(op, residual,
             locate(sources, 'editor/frame_ai_animation.cpp', handlers[op], native_call) +
             locate(sources, WEB, f'"{op}":[', web_call),
             'Check live and sampled transforms, selection of key frames and host result schemas.', 'U6')
+    add('animation.sampleTransforms', 'portable timed command binding and reply',
+        locate(sources, 'editor/frame_ai_animation.cpp', handlers['animation.sampleTransforms'],
+               'scene.bindTimedGraph(ids, graph, !host)', 'graph.evaluate(req, out, &error)',
+               'result.value->view("objects", ids.size()', 'result.value->view("items", ids.size()') +
+        locate(sources, 'scene/animation.cpp', 'SceneStore::bindTimedGraph(', 'SceneStore::TimedGraph::evaluate(') +
+        locate(sources, 'editor/animation_edit.cpp', 'bool readTimedTracks(', 'Status evaluateTimedGraph(') +
+        locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'if (!readTimedTracks(') +
+        locate(sources, WEB, '"animation.sampleTransforms":[', "'animation.sampleTransforms': readTimedChannels",
+               'FrameWasmCore.timedChannelBytes('),
+        'Resolve requests, parents, Target order and sampling once in the shared command. Project desktop items from the same ordered world matrices.', 'U6', 'shared')
     add('animation.seek', 'portable timeline seek and Morph Edit isolation',
         locate(sources, 'editor/animation_edit.cpp', 'Status planSeek(') +
         locate(sources, 'editor/frame_ai_animation.cpp', 'anim_edit::planSeek(') +
@@ -1215,7 +1224,8 @@ def public_rows(scan, sources, registry):
         add(op, 'portable spline cage resolution',
             locate(sources, 'geometry/cage_resolver.cpp', 'bool resolveCage(', 'bool searchShell(',
                    'if (!translatedRingCandidate(cage.sequences.size()))', 'if (!resolveCage(cage, {}, res, nullptr))') +
-            locate(sources, 'geometry/spline_patch.cpp', 'return cage_resolver::resolveCageCells(cage)') +
+            locate(sources, 'geometry/spline_patch.cpp', 'std::vector<SplineCell> resolveSplineCells(const SplineCageData& cage)',
+                   'cage.sourceCells : cage_resolver::resolveCageCells(cage)') +
             locate(sources, wire, 'frame_wasm_cage_resolve(', 'frame_wasm_cage_ring_candidate(',
                    'frame::cage_resolver::resolveCage(cage, opts, res, &err)') +
             locate(sources, WEB, 'requireSplineWasm().resolveCage(data,previous)',
@@ -1247,8 +1257,8 @@ def public_rows(scan, sources, registry):
         locate(sources, ribbon, 'bool RmfRibbonDrag::update(', 'fast_patch::cadEdgeSamples(', 'fast_patch::organicEdgeSamples(') +
         locate(sources, wire, 'frame_wasm_spline_samples_v1(', 'cadEdgeKnots(pts[0]', 'curve.sample(knots[i]', 'organicEdgeSamples(pts[0]') +
         locate(sources, WEB, 'ex.frame_wasm_spline_samples_v1(', 'FrameWasmCore.fastPatchKnots(fp,lod,edges,first,j,out)',
-               'FrameWasmCore.fastPatchEdge(data,id,frameSplineDisplayCount(patchInfo,id)',
-               'FrameWasmCore.fastPatchEdge(data,id,end-at+1,4,parameters,at)'),
+               'FrameWasmCore.sampleSplineEdges(data,work,parameters||plan?.parameters)',
+               'function sampledDisplaySegments(', 'const start=row.range?row.range.line/6:at,end=parameters.indexOf(1,start)'),
         'Share compiled CAD and planar Extrude knots on first display, reuse live CAD rows for GPU updates and evaluate Organic boundaries.', 'U3', 'shared')
     add('Spline control drag', 'portable patch control origin',
         locate(sources, patch_file, 'bool controlOrigin(', 'bool packControls(') +
@@ -1666,7 +1676,7 @@ def public_rows(scan, sources, registry):
         locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_target_orient(', 'frame::orientTargetWorldFrame(') +
         locate(sources, WEB, 'function orientWorldFrame(', 'globalThis.frameWasm.orientTargetWorldFrame(', 'ex.frame_wasm_target_orient('))
     add('animation.sampleTransforms', 'Evaluated camera horizon', orientation +
-        locate(sources, 'scene/animation.cpp', 'SceneStore::sampleWorldTransforms(', 'editor::anim_edit::evaluateTimedGraph(') +
+        locate(sources, 'scene/animation.cpp', 'SceneStore::bindTimedGraph(', 'editor::anim_edit::evaluateTimedGraph(') +
         locate(sources, WEB, 'FrameWasmCore.animTimedGraph(', 'sampledLocal(id,frame)'),
         'Apply active Target orientation and camera leveling to timed transforms without seeking the timeline.',
         'U6', 'shared')
@@ -1830,7 +1840,9 @@ def public_rows(scan, sources, registry):
     add('transform.set', 'portable Gizmo geometry, reflection, quant/snap, Skew/Scale/Rotate/Arrow delta, bounds flash, helpers and gesture policy',
         locate(sources, 'editor/gizmo_math.cpp', 'buildProjectedGizmoShapes(', 'evalSkewDelta(', 'evalUniformScaleDelta(',
                'clipProjectedBoundsFlash(', 'clipSegmentTo6Planes(', 'buildNativeHelperWireframe(') +
-        locate(sources, 'editor/gesture_session.cpp', 'PivotKeyState::onFocusLost(', 'computeDragThresholdPx(', 'resolvePointerPriorityEx(') +
+        locate(sources, 'editor/gesture_session.cpp', 'PivotKeyState::onFocusLost(', 'computeDragThresholdPx(', 'routeGizmoPress(') +
+        locate(sources, APP, 'editor::gesture::routeGizmoPress(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::gesture::routeGizmoPress(') +
         locate(sources, 'editor/transform_gizmo.cpp', 'gizmo_math::buildProjectedGizmoShapes(', 'gizmo_math::evalSkewDelta(',
                'gizmo_math::evalUniformScaleDelta(', 'pivotKey_.onFocusLost(') +
         locate(sources, 'app_frame/viewport_bounds.cpp', 'gizmo_math::clipProjectedBoundsFlash(') +
@@ -1839,7 +1851,8 @@ def public_rows(scan, sources, registry):
                'frame_wasm_bounds_flash_clip_v1(', 'frame_wasm_native_helper_v1(',
                'frame_wasm_gizmo_math_v1(', 'frame_wasm_gesture_policy_v1(') +
         locate(sources, WEB, 'ex.frame_wasm_marquee_clip_6p_v1(', 'ex.frame_wasm_bounds_flash_clip_v1(',
-               'ex.frame_wasm_native_helper_v1(', 'ex.frame_wasm_gizmo_math_v1(', 'ex.frame_wasm_gesture_policy_v1('),
+               'ex.frame_wasm_native_helper_v1(', 'ex.frame_wasm_gizmo_math_v1(', 'ex.frame_wasm_gesture_policy_v1(',
+               'FrameWasmCore.gizmoPress(', 'FrameWasmCore.gizmoCanonicalTables('),
         'Share canonical 3D/flat-ortho gizmo geometry, reflection signs, quant/snap steps, Skew/Scale/Rotate/Arrow deltas, 6-plane bounds flash/marquee clipping, helper wireframes and P/L/threshold/Alt-Skew gesture policy across Desktop and PWA.',
         'U12b', 'shared')
     for name, instance_read in instance_reads.items():

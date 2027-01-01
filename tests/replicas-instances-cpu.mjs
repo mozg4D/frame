@@ -220,7 +220,7 @@ export async function clonerCopyRollbackCPUChecks() {
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     const html=readFileSync(process.argv.slice(2).find(a=>!a.startsWith('--'))||'index.html','utf8');
-const scope=['retainBorrowed','meshRenderGroups','connectedSeedGroup','ensureReplicaFlags','setFaceBase','syncReplicas'].map(name=>extractFunction(html,name)).join('\n')+'\n'+extractBetween(html,'const frameReplicaArrayMax=','function surfacePlacements(');
+const scope=['retainBorrowed','meshRenderGroups','connectedSeedGroup','ensureReplicaFlags','setFaceBase','replicaFrameTable','syncReplicas'].map(name=>extractFunction(html,name)).join('\n')+'\n'+extractBetween(html,'const frameReplicaArrayMax=','function surfacePlacements(');
 const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
 const harness=new Function('env','FrameWasmCore',`
  const {scene,nodes,track,FM}=env, noop=()=>{},pipeline={getBindGroupLayout:noop},
@@ -233,7 +233,7 @@ const harness=new Function('env','FrameWasmCore',`
   window={FrameSpline},FramePlugins={owner:()=>null},polygonGenerator=()=>false,
   frameSoloContains=()=>true,acknowledgeReplicaPublication=noop,
   byId=new Map(nodes.map(n=>[n.id,n])),node=id=>byId.get(id),
-  objectWorld=FM.I,objectRelativeFrame=FM.I,objectPivot=FM.I,meshLocalMatrix=m=>m?.localOrigin?[1,0,0,0,0,1,0,0,0,0,1,0,...m.localOrigin,1]:null,
+  objectWorld=FM.I,objectRelativeFrames=requests=>requests.map(FM.I),objectPivot=FM.I,meshLocalMatrix=m=>m?.localOrigin?[1,0,0,0,0,1,0,0,0,0,1,0,...m.localOrigin,1]:null,
   classifiedSurfaceWire=()=>false,replicaResources=()=>[],syncPoseWorld=()=>false,deferHoverMaps=noop,draw=noop,
   allocateDrawBinding=(r,m)=>meshAllocator(r,m)('triangle ID base'),
   meshAllocator=(r,m)=>(label)=>{

@@ -1993,9 +1993,9 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 }
                 return {false, "Mesh not available"};
             }
-            const auto* mesh = inspectionMesh(scene, *meshes, id);
-            if (!mesh) return {false, "Object has no mesh", {}, "UNSUPPORTED"};
-            const auto& cm = *mesh;
+            const u32 mi = inspectionMeshIndex(scene, meshes, id);
+            if (mi >= meshes->size()) return {false, "Object has no mesh", {}, "UNSUPPORTED"};
+            const auto& cm = (*meshes)[mi];
             const auto* overrideAngle = CommandBus::getArg<f64>(args, "angle");
             const auto* topology = CommandBus::getArg<bool>(args, "topology");
             const bool detail = topology && *topology;
@@ -3545,8 +3545,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     next.cage.nextId = static_cast<u32>(n);
                 } else next.cage.nextId = syncSplineNextId(next.cage);
                 // Match the Web kernel's validation units before committing the scene in metres.
-                const auto validation = spline_authoring::validateSpline(next.cage);
-                if (!validation.ok) return {false, validation.errors.front()};
+                std::string problem;
+                if (!spline_authoring::validateSplineEdit(next.cage, &problem)) return {false, std::move(problem)};
                 rescaleSplineCage(next.cage, 0.001);
                 scene.setSplineData(id, next, true);
                 return replaced("Replaced structured spline cage (" + std::to_string(next.cage.vertices.size()) + " pts)");

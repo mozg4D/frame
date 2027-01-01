@@ -1126,7 +1126,7 @@ constexpr CommandSpec definitions[] = {
      R"help(Start the shared 60 fps timeline and await each simulation frame.)help", &noArguments},
     {Operation::AnimationPause, "animation.pause", NoEntities | NeedsTimeline, ResultType::Handler,
      R"help(Pause the shared timeline after its current simulation frame.)help", &noArguments},
-    {Operation::AnimationSampleTransforms, "animation.sampleTransforms", ReadOnly | Atomic, ResultType::Handler,
+    {Operation::AnimationSampleTransforms, "animation.sampleTransforms", ReadOnly | Atomic | NeedsTimeline, ResultType::Handler,
      R"help(Sample native affine world matrices at physical seconds, including parent, Target and camera transforms, without seeking the timeline.)help", &animationSampleTransformsInput},
     {Operation::AnimationInspect, "animation.inspect", ReadOnly | Atomic, ResultType::Handler,
      R"help(Read authored animation channels from the same timeline/curve editor.)help", &animationTarget},

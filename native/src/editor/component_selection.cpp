@@ -827,25 +827,6 @@ GizmoEligibility evaluateGizmoEligibility(const GizmoEligibilityInput& in) noexc
     return out;
 }
 
-PointerAction resolvePointerPriority(const PointerPriorityInput& in) noexcept {
-    if (in.toolActive) return PointerAction::ToolIntercept;
-    if (in.isAltDown)  return PointerAction::Marquee;
-    // Scale extensions > active spline controls & lone poly vertex > center gizmo > scene helpers
-    if (in.hitGizmoScaleArm) return PointerAction::GizmoExplicitScale;
-    if (in.mode != Mode::Object) {
-        if (in.hitSplineHandle) return PointerAction::SplineControlDrag;
-        if (in.hitSplineVertex && (in.isOrthoView || in.hitSplineSelected)) {
-            return PointerAction::SplineControlDrag;
-        }
-        if (in.mode == Mode::Vertex && in.hitPolyVertexSelected) {
-            return PointerAction::PolyVertexSelectedDrag;
-        }
-    }
-    if (in.hitGizmoOther)  return PointerAction::GizmoCenterOrBody;
-    if (in.hitSceneHelper) return PointerAction::SceneHelperSelect;
-    return PointerAction::ViewportNavigateOrClickOnRelease;
-}
-
 bool shouldAdvanceClickStack(const ClickStackQuery& q) noexcept {
     if (!q.hasPrev || !q.objectMode || !q.isReplaceOp || q.linesOnly) return false;
     if (!q.cameraSame || !q.sceneSame || !q.selectionSame) return false;

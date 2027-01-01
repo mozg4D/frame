@@ -73,7 +73,6 @@ u64 authorEnvelopeHeapBytes(const AuthorEnvelope& env);
 
 u64 physicsHeapBytes(const SplinePhysicsTag& physics);
 
-u64 sceneProgramHeapBytes(const SceneControlProgram& program);
 
 bool guidLess(Guid128 lhs, Guid128 rhs);
 

@@ -7,6 +7,7 @@
 #include "geometry/surface_recognition.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <unordered_map>
 #include <unordered_set>
@@ -264,20 +265,69 @@ Vec3d evalCubic(Vec3d p0, Vec3d h0Rel, Vec3d h1Rel, Vec3d p1, f64 t) {
     return spline_sampling::cubicPoint(cp, t);
 }
 
-void sampleSegment(const SplineCageData& cage, u32 segIdx, u32 subdiv, std::vector<Vec3d>& outPts) {
-    if (segIdx >= cage.segments.size()) return;
-    const auto& seg = cage.segments[segIdx];
-    if (seg.a >= cage.vertices.size() || seg.b >= cage.vertices.size()) return;
-    const Vec3d p0 = cage.vertices[seg.a].pos;
-    const Vec3d p1 = cage.vertices[seg.b].pos;
-    const bool straight = spline_sampling::isStraightCubic(p0, p1, seg.ha, seg.hb);
-    const u32 steps = straight ? 1u : std::max(subdiv, 1u);
-    const u64 size = static_cast<u64>(outPts.size()) + steps + 1u;
-    if (size > outPts.capacity() && !ExpansionBudget{}.reserve(outPts, size)) return;
-    for (u64 i = 0; i <= steps; ++i) {
-        const f64 t = static_cast<f64>(i) / static_cast<f64>(steps);
-        outPts.push_back(evalCubic(p0, seg.ha, seg.hb, p1, t));
+void SplineSampleCache::sync(const SplineCageData& cage, u64 currentRevision) {
+    if (vertexCount != cage.vertices.size() || edgeCount != cage.segments.size()) {
+        curves.clear();
+        membership.clear();
+        vertexCount = cage.vertices.size();
+        edgeCount = cage.segments.size();
     }
+    if (revision != currentRevision) {
+        membership.clear();
+        revision = currentRevision;
+    }
+}
+
+std::span<const fast_patch::EdgeArcSample> SplineDisplay::segment(u32 edge) const {
+    if (edge >= cage.segments.size()) return {};
+    const auto& s = cage.segments[edge];
+    if (s.a >= cage.vertices.size() || s.b >= cage.vertices.size()) return {};
+    const Vec3d a = cage.vertices[s.a].pos, b = cage.vertices[s.b].pos;
+    const auto& [refined, organic] = plan;
+    const u32 n = organic ? organic : (edge < refined.size() ? refined[edge] : 0u);
+    if (n <= 1 && (n == 1 || spline_sampling::isStraightCubic(a, b, s.ha, s.hb))) {
+        if (!cache.curves.empty()) cache.curves.erase(edge);
+        cache.line = {{{0., 0., a}, {1., 1., b}}};
+        return cache.line;
+    }
+    const f64 angle = organic ? 0. : spline_sampling::segmentAngle(cage, s);
+    auto& row = cache.curves[edge];
+    auto& pts = row.points;
+    const auto same = [](Vec3d x, Vec3d y) {
+        using Bits = std::array<u64, 3>;
+        return std::bit_cast<Bits>(x) == std::bit_cast<Bits>(y);
+    };
+    // A drag can change controls before the next scene revision. Validate
+    // each requested row directly and retain the untouched spans.
+    if (!pts.empty() && row.count == n && row.angle == angle && row.a == s.a && row.b == s.b &&
+        same(row.ha, s.ha) && same(row.hb, s.hb) && same(pts.front().position, a) && same(pts.back().position, b))
+        return pts;
+    if (n && u64(n) + 1 > pts.capacity()) {
+        if (n == UINT32_MAX) return {};
+        if (!allocation) allocation.emplace();
+        if (!allocation->reserve(pts, u64(n) + 1)) return {};
+    }
+    if (organic) fast_patch::organicEdgeSamples(a, b, s.ha, s.hb, n, pts);
+    else fast_patch::cadEdgeSamples(a, b, s.ha, s.hb, angle, n, pts);
+    row.a = s.a;
+    row.b = s.b;
+    row.ha = s.ha;
+    row.hb = s.hb;
+    row.count = n;
+    row.angle = angle;
+    return pts;
+}
+
+std::span<const u8> SplineDisplay::cellEdges() const {
+    if (cache.membership.size() == cage.segments.size()) return cache.membership;
+    cache.membership.assign(cage.segments.size(), 0u);
+    const auto mark = [&](const auto& cells) {
+        for (const auto& cell : cells) for (const auto& ring : cell.loops)
+            for (const auto& ref : ring) if (ref.edge < cache.membership.size()) cache.membership[ref.edge] = 1;
+    };
+    if (cage.sourceCells.empty()) mark(resolveSplineCells(cage));
+    else mark(cage.sourceCells);
+    return cache.membership;
 }
 
 Aabb3f computeCageAabb(const SplineCageData& cage) {
@@ -304,7 +354,7 @@ bool vertexHasTangents(const SplineCageData& cage, u32 vertIdx) {
     return false;
 }
 
-SplinePickHit pickSplineControl(const SplineCageData& cage,
+SplinePickHit pickSplineControl(const SplineDisplay& display,
                                 const SplineSelection& currentSel,
                                 const Mat4d& ownerWorld,
                                 const ProjectWorldFn& projectWorld,
@@ -312,6 +362,7 @@ SplinePickHit pickSplineControl(const SplineCageData& cage,
                                 f32 mouseY,
                                 f32 hitRadiusPx,
                                 u8 pickMask) {
+    const auto& cage = display.cage;
     SplinePickHit best{};
     const Vec2f mouse{mouseX, mouseY};
     const f32 maxD2 = hitRadiusPx * hitRadiusPx;
@@ -382,23 +433,21 @@ SplinePickHit pickSplineControl(const SplineCageData& cage,
         const Vec2d cursor{mouseX, mouseY};
         f64 bestSegD2 = maxD2;
         f64 lo = 0., hi = 1.;
-        std::vector<Vec3d> pts;
         for (u32 si = 0; si < cage.segments.size(); ++si) {
-            pts.clear();
-            sampleSegment(cage, si, 24u, pts);
+            const auto pts = display.segment(si);
             if (pts.size() < 2) continue;
             const size_t spans = pts.size() - 1;
             Vec2f a{}, b{};
-            bool visible = projectWorld(ownerWorld.transformPoint(pts.front()), a);
+            bool visible = projectWorld(ownerWorld.transformPoint(pts.front().position), a);
             for (size_t k = 0; k < spans; ++k) {
-                const bool next = projectWorld(ownerWorld.transformPoint(pts[k + 1]), b);
+                const bool next = projectWorld(ownerWorld.transformPoint(pts[k + 1].position), b);
                 if (visible && next) {
                     const f64 d2 = spline_sampling::chordDistanceSquared(cursor, {a.x, a.y}, {b.x, b.y});
                     if (d2 < bestSegD2) {
                         bestSegD2 = d2;
                         best.index = si;
-                        lo = k ? static_cast<f64>(k - 1) / spans : 0.;
-                        hi = static_cast<f64>(std::min(spans, k + 2)) / spans;
+                        lo = k ? pts[k - 1].bezierT : 0.;
+                        hi = pts[std::min(spans, k + 2)].bezierT;
                     }
                 }
                 a = b;

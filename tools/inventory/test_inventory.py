@@ -446,6 +446,11 @@ class InventoryTests(unittest.TestCase):
         abi = {'frame_wasm_fast_patch_levels_v1'}
         args = [pc, set(), objects, abi, abi, abi]
         self.assertFalse(require_patch_links(*args)['desktopStandalone'])
+        inner = 'frame::fast_patch::compileTopology'
+        folded = (pc - {'frame::fast_patch::compileFastPatchTopology'}) | {inner}
+        self.assertEqual(require_patch_links(folded, *args[1:])['computePlan'], inner)
+        with self.assertRaises(ValueError):
+            require_patch_links(folded, set(), objects - {'fast_patch_topology.cpp'}, abi, abi, abi)
         for i, names in enumerate(args):
             for name in names:
                 with self.assertRaises(ValueError):

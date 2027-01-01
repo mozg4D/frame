@@ -75,7 +75,7 @@ struct alignas(8) WasmFastPatchPlanHeader {
     uint32_t subdiv;
     uint32_t rawSubdiv;
     uint32_t maxEdgeSubdiv;
-    uint32_t flags;                   // bit0=closed, bit1=hasIncidence, bit2=hasUv, bit3=hasParams, bit4=shifted
+    uint32_t flags;                   // bit0=closed, bit1=hasIncidence, bit2=hasUv, bit3=hasParams, bit4=shifted, bit5=refinedBoundary
     uint32_t vertexCount;
     uint32_t boundaryVertCount;
     uint32_t triangleCount;

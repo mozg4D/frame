@@ -108,6 +108,7 @@ DECISIONS = {
     'portable keyframe planning, de Casteljau insert and PSR composition': 'animEdit',
     'portable spatial tangent editing': 'animEdit',
     'portable timed graph evaluation': 'animEdit',
+    'portable timed command binding and reply': 'animEdit',
     'portable Curves axis normalization and view planning': 'animEdit',
     'portable Morph validation, planning and pose track sync': 'morphEdit',
     'portable Morph skeleton track planning': 'morphEdit',
@@ -167,7 +168,6 @@ PARTIAL = {
     'Spline surfaces': 'host patch scheduling and material publication',
     'animation.seek': 'host timeline mutation and evaluation order',
     'animation.trajectory': 'host motion path assembly and key selection',
-    'animation.sampleTransforms': 'host timed graph bindings and legacy desktop reply',
     'render.start': 'host environment selection and texture publication',
     'render.export': 'host environment selection and texture publication',
     'measure.gap': 'host surface collection',
@@ -373,6 +373,8 @@ RETIRED = [
     ('U7a', WEB, "for (let i = 0; i < parts.length; i += 2048)", 'JS-only 2048-line HASH index version digest loop superseded by hash::plan::computeIndexVersion'),
     ('U7a', WEB, "const changes = fields.filter(field => changed.delete(FrameHash.address(owner,field)));", 'JS-only HASH file index diff loop superseded by hash::plan::diffFileIndexes'),
     ('U7a', WEB, "for (const p of path.replaceAll('\\\\', '/').split('/')) {", 'JS-only FileSources relative path normalizer superseded by io::policy::normalizeContainedRelativePath'),
+    ('U6a', WEB, 'runAnimSampleTransforms', 'JS command routing through the synchronous plug-in API'),
+    ('U6a', 'native/src/scene/animation.cpp', 'SceneStore::sampleWorldTransforms(', 'Desktop-only transform sampling adapter'),
     ('U6a', WEB, 'function frameFreezeAxis(t,axis){const fs=frameSortedFrames', 'JS-only Bezier axis handle freeze loop superseded by anim_edit::freezeAxisHandles'),
     ('U6a', WEB, 'const p=frameSegmentControl(t,fs,i,axis),u=frameBezierTime', 'JS-only de Casteljau curve key insertion superseded by anim_edit::insertKeyDeCasteljau'),
     ('U6a', WEB, 'const R=FM.rigid(m),U=FM.mul(FM.transpose3', 'JS-only shear-preserving PSR animation composer superseded by anim_edit::applyPsrToLocalMm'),
@@ -791,6 +793,9 @@ def architecture(rows, links, sources, index):
             raise ValueError('Missing host decision for ' + operation)
     separate = {}
     adapters = {
+        'The browser binds live PSR intervals and implicit pivots. Synchronous plug-in queries can precede session sync':
+            locate(sources, WEB, 'function readTimedChannels(', 'function pluginSampleTransforms(', 'FrameWasmCore.animTimedGraph(')
+            + locate(sources, 'editor/frame_ai_animation.cpp', 'bool bindTimedChannels('),
         'FrameValue marshals live JS values to/from the C++23 FrameValue WASM codec':
             locate(sources, WEB, 'function createValues(){', 'function marshal(input,replacer,command){', 'new constructors[kind]') +
             locate(sources, 'core/frame_value.cpp', 'bool buildFrameValueFromStream(', 'bool flattenFrameValueToTape('),

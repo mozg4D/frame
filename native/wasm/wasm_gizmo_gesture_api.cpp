@@ -36,15 +36,10 @@ struct BinReader {
         return ok;
     }
     bool u8v(u8& out) noexcept { if (!has(1u)) return false; out = data[pos++]; return true; }
-    bool u32v(u32& out) noexcept { if (!has(4u)) return false; std::memcpy(&out, data + pos, 4u); pos += 4u; return true; }
     bool i32v(i32& out) noexcept { if (!has(4u)) return false; std::memcpy(&out, data + pos, 4u); pos += 4u; return true; }
     bool f32v(f32& out) noexcept { if (!has(4u)) return false; std::memcpy(&out, data + pos, 4u); pos += 4u; return true; }
     bool f64v(f64& out) noexcept { if (!has(8u)) return false; std::memcpy(&out, data + pos, 8u); pos += 8u; return true; }
     bool vec3(Vec3d& out) noexcept { return f64v(out.x) && f64v(out.y) && f64v(out.z); }
-    bool mat4(Mat4d& out) noexcept {
-        for (int i = 0; i < 16; ++i) if (!f64v(out.m[i])) return false;
-        return true;
-    }
 };
 
 struct BinWriter {
@@ -204,6 +199,24 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_gizmo_math_v1(uint32_t ptr, uint32_t len) 
             w.u32v(cp.pointCount);
             for (u32 i = 0; i < cp.pointCount * 2u; ++i) w.f64v(cp.xyPairs[i]);
         }
+        // Append the exact flat geometry once. ViewKind ordinal 0 is the 3D table above.
+        for (const auto plane : {GizmoFlatPlane::XZ, GizmoFlatPlane::XY, GizmoFlatPlane::YZ}) {
+            const auto specs = canonicalFlatGizmoSpecs(plane);
+            w.u32v(static_cast<u32>(specs.size()));
+            for (const auto& spec : specs) {
+                w.u8v(static_cast<u8>(spec.mesh.part));
+                w.u32v(spec.curve.pointCount);
+                for (u32 i = 0; i < spec.curve.pointCount; ++i) {
+                    const auto p = spec.point(plane, i);
+                    w.f32v(static_cast<f32>(p.x));
+                    w.f32v(static_cast<f32>(p.y));
+                    w.f32v(static_cast<f32>(p.z));
+                }
+            }
+        }
+        w.f64v(kGizmoArmDip);
+        w.f64v(kGizmo3DExtent);
+        w.f64v(kGizmoFlatExtent);
         return storeBytesResult(std::move(w.buf));
     }
     case 1u: { // Quant / Snap / Radial rotate step
@@ -219,18 +232,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_gizmo_math_v1(uint32_t ptr, uint32_t len) 
         else if (sub == 2u) outVal = computePerspQuantStep(a, b, c);
         else if (sub == 3u) outVal = computeRadialRotateStepDeg(static_cast<f32>(a), static_cast<f32>(b));
         w.f64v(outVal);
-        return storeBytesResult(std::move(w.buf));
-    }
-    case 2u: { // Reflection signs
-        u8 mode3D = 0u, isOrtho = 0u;
-        Vec3d eye{}, fwd{}, pivot{};
-        Mat4d basis{};
-        if (!r.u8v(mode3D) || !r.u8v(isOrtho) || !r.vec3(eye) || !r.vec3(fwd) || !r.vec3(pivot) || !r.mat4(basis)) {
-            setLastError("frame_wasm_gizmo_math_v1: truncated op 2");
-            return 0u;
-        }
-        const auto s = computeReflectionSigns(mode3D != 0u, isOrtho != 0u, eye, fwd, pivot, basis);
-        w.f64v(s[0]); w.f64v(s[1]); w.f64v(s[2]);
         return storeBytesResult(std::move(w.buf));
     }
     case 3u: { // Skew delta (D10)
@@ -384,29 +385,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_gesture_policy_v1(uint32_t ptr, uint32_t l
                      : ((dev == 2u) ? gesture::PointerDevice::Pen : gesture::PointerDevice::Mouse);
         in.uiScale   = uiScale;
         w.f32v(gesture::computeDragThresholdPx(in));
-        return storeBytesResult(std::move(w.buf));
-    }
-    case 2u: { // resolvePointerPriorityEx (D6: Alt+ScaleX/Y/Z -> GizmoSkew)
-        u8 modeU = 0u, flagsLo = 0u, flagsHi = 0u;
-        if (!r.u8v(modeU) || !r.u8v(flagsLo) || !r.u8v(flagsHi)) {
-            setLastError("frame_wasm_gesture_policy_v1: truncated op 2");
-            return 0u;
-        }
-        gesture::PointerPriorityExInput in{};
-        in.base.mode                  = static_cast<comp_sel::Mode>(modeU);
-        in.base.toolActive            = (flagsLo & 0x01u) != 0u;
-        in.base.isAltDown             = (flagsLo & 0x02u) != 0u;
-        in.base.isOrthoView           = (flagsLo & 0x04u) != 0u;
-        in.base.hitGizmoScaleArm      = (flagsLo & 0x08u) != 0u;
-        in.base.hitSplineHandle       = (flagsLo & 0x10u) != 0u;
-        in.base.hitSplineVertex       = (flagsLo & 0x20u) != 0u;
-        in.base.hitSplineSelected     = (flagsLo & 0x40u) != 0u;
-        in.base.hitPolyVertexSelected = (flagsLo & 0x80u) != 0u;
-        in.base.hitGizmoOther         = (flagsHi & 0x01u) != 0u;
-        in.base.hitSceneHelper        = (flagsHi & 0x02u) != 0u;
-        in.hitGizmoScaleAxis          = (flagsHi & 0x04u) != 0u;
-        in.pivotEdit                  = (flagsHi & 0x08u) != 0u;
-        w.u8v(static_cast<u8>(gesture::resolvePointerPriorityEx(in)));
         return storeBytesResult(std::move(w.buf));
     }
     default:

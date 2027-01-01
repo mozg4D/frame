@@ -1941,8 +1941,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_jobs_v1(uint32_t* p, uint32_t w
 
 // P0, P3, both relative handles, angle and fixed subdivision count.
 // A live CAD update batches rows and emits only their interior parameters.
-// Other requests sample one display edge (CAD/Organic), replay supplied knots
-// (CAD/planar Extrude), or return an authoring span with break flags.
+// Display and authoring packets return five doubles per point. For multiple
+// edges the packet starts with a point count per edge. Supplied knots occupy
+// the start of each edge's own output span. A short packet returns the total
+// required point count. Its contents must be discarded before retrying.
 struct WasmSplineSampleRow {
     frame::Vec3d points[4];
     double angle, count;
@@ -1958,7 +1960,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_samples_v1(const WasmSplineSampleRo
                                                         uint32_t kind, double* output, uint32_t capacity) {
     using namespace frame::fast_patch;
     static_assert(sizeof(EdgeArcSample) == 5 * sizeof(double) && sizeof(WasmSplineSampleRow) == 14 * sizeof(double));
-    if (!rows || kind > 5 || (kind && rows != 1) ||
+    if (!rows || kind > 5 ||
         !readableRange(controls, rows, sizeof(*controls), alignof(double)) ||
         !readableRange(output, capacity, sizeof(double), alignof(double))) return 0;
     const uint64_t input = reinterpret_cast<uintptr_t>(controls), out = reinterpret_cast<uintptr_t>(output);
@@ -1977,50 +1979,71 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_samples_v1(const WasmSplineSampleRo
         }
         return written;
     }
-    if (!controls->valid()) return 0;
-    const auto count = static_cast<uint32_t>(controls->count);
-    const auto& pts = controls->points;
-    const auto angle = controls->angle;
     constexpr uint32_t stride = 5;
-    if (kind == 5 ? count != 0 : kind >= 2 && count == 0) return 0;
-    if (count && count >= capacity / stride) return count == UINT32_MAX ? 0 : count + 1;
-    if (kind == 5) {
-        std::vector<frame::spline_sampling::SampledCubicPoint> samples;
-        if (!frame::spline_sampling::sampleCubicSegment(pts[0], pts[1], pts[2], pts[3], angle, samples)) return 0;
-        if (samples.size() <= capacity / stride) {
-            for (const auto& s : samples) {
-                *output++ = s.t;
-                *output++ = s.flags;
-                *output++ = s.position.x;
-                *output++ = s.position.y;
-                *output++ = s.position.z;
+    const uint32_t prefix = rows > 1 ? rows : 0;
+    const uint32_t room = capacity >= prefix ? (capacity - prefix) / stride : 0;
+    const bool replay = kind == 3 || kind == 4;
+    uint64_t fixed = 0;
+    for (uint32_t r = 0; r < rows; ++r) {
+        const auto& row = controls[r];
+        if (!row.valid() || (kind == 5 ? row.count != 0 : kind >= 2 && row.count == 0)) return 0;
+        if (row.count) fixed += static_cast<uint64_t>(row.count) + 1;
+    }
+    if (fixed > UINT32_MAX) return 0;
+    if (replay) {
+        if (fixed > room) return static_cast<uint32_t>(fixed);
+        const double* t = output + prefix;
+        for (uint32_t r = 0; r < rows; ++r) {
+            const auto n = static_cast<uint32_t>(controls[r].count);
+            if (t[0] != 0.0 || t[n] != 1.0) return 0;
+            for (uint32_t i = 1; i <= n; ++i) if (!(t[i] > t[i - 1])) return 0;
+            t += stride * (n + 1);
+        }
+    }
+    std::vector<frame::spline_sampling::SampledCubicPoint> authored;
+    std::vector<EdgeArcSample> organic;
+    uint32_t total = 0;
+    for (uint32_t r = 0; r < rows; ++r) {
+        const auto& row = controls[r];
+        const auto count = static_cast<uint32_t>(row.count);
+        const auto& pts = row.points;
+        std::span<const double> knots;
+        size_t n = static_cast<size_t>(count) + 1;
+        if (kind == 5) {
+            if (!frame::spline_sampling::sampleCubicSegment(pts[0], pts[1], pts[2], pts[3], row.angle, authored)) return 0;
+            n = authored.size();
+        } else if (kind == 1 && (!count || static_cast<uint64_t>(total) + n <= room)) {
+            knots = cadEdgeKnots(pts[0], pts[1], pts[2], pts[3], row.angle, count, scratch);
+            n = knots.size();
+        }
+        if (n > UINT32_MAX - total) return 0;
+        if (total + n <= room) {
+            if (prefix) output[r] = static_cast<double>(n);
+            double* dst = output + prefix + stride * total;
+            if (kind == 5) {
+                for (const auto& s : authored) {
+                    *dst++ = s.t;
+                    *dst++ = s.flags;
+                    *dst++ = s.position.x;
+                    *dst++ = s.position.y;
+                    *dst++ = s.position.z;
+                }
+            } else if (kind == 2) {
+                organicEdgeSamples(pts[0], pts[1], pts[2], pts[3], count, organic);
+                std::memcpy(dst, organic.data(), n * sizeof(EdgeArcSample));
+            } else {
+                if (replay) knots = {dst, n};
+                // A replay expands in place, so consume its knots in reverse.
+                const CadEdgeSampler curve{pts[0], pts[1], pts[2], pts[3]};
+                for (size_t i = n; i--;) {
+                    const auto sample = curve.sample(knots[i], kind == 4);
+                    std::memcpy(dst + stride * i, &sample, sizeof(sample));
+                }
             }
         }
-        return static_cast<uint32_t>(samples.size());
+        total += static_cast<uint32_t>(n);
     }
-    if (kind == 2) {
-        std::vector<EdgeArcSample> samples;
-        organicEdgeSamples(pts[0], pts[1], pts[2], pts[3], count, samples);
-        std::memcpy(output, samples.data(), samples.size() * sizeof(EdgeArcSample));
-        return static_cast<uint32_t>(samples.size());
-    }
-    std::span<const double> knots;
-    if (kind >= 3) {
-        if (output[0] != 0.0 || output[count] != 1.0) return 0;
-        for (uint32_t i = 1; i <= count; ++i) if (!(output[i] > output[i - 1])) return 0;
-        knots = {output, count + 1};
-    } else {
-        knots = cadEdgeKnots(pts[0], pts[1], pts[2], pts[3], angle, count, scratch);
-    }
-    if (knots.size() <= capacity / stride) {
-        // Expand backwards: the uploaded knots can occupy the start of output.
-        const CadEdgeSampler curve{pts[0], pts[1], pts[2], pts[3]};
-        for (size_t i = knots.size(); i--;) {
-            const auto row = curve.sample(knots[i], kind == 4);
-            std::memcpy(output + stride * i, &row, sizeof(row));
-        }
-    }
-    return static_cast<uint32_t>(knots.size());
+    return total;
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_compile(const uint8_t* inputPtr, uint32_t inputLen,
@@ -2054,7 +2077,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_compile(const uint8_t* inputPtr
     h.flags = (res.closed ? 1u : 0u) |
               (res.hasIncidence ? 2u : 0u) |
               (!res.uv.empty() ? 4u : 0u) |
-              (!res.parameters.empty() ? 8u : 0u);
+              (!res.parameters.empty() ? 8u : 0u) |
+              (res.refinedBoundary ? 32u : 0u);
     h.vertexCount = res.vertexCount;
     h.boundaryVertCount = res.boundaryVertCount;
     h.triangleCount = res.triangleCount;

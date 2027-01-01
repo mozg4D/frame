@@ -1938,6 +1938,31 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_history_v1(
         appendPendingEvictions(out, doc);
         return storeBytesResult(std::move(out));
     }
+    case 23u: { // Scene Control sample
+        u64 gesture = 0, seq = 0;
+        u32 count = 0;
+        if (!r.u64v(gesture) || !r.u64v(seq) || !r.u32v(count) || count > (r.len - r.pos) / 24) {
+            setLastError("Scene Control: malformed sample");
+            return 0u;
+        }
+        std::vector<SceneStore::ControlLeasePair> pairs(count);
+        for (auto& pair : pairs) {
+            if (!r.u64v(pair.retained) || !r.u64v(pair.next) || !r.bytes(pair.first) || !r.bytes(pair.last)) {
+                setLastError("Scene Control: truncated history records");
+                return 0u;
+            }
+        }
+        if (r.pos != r.len) {
+            setLastError("Scene Control: unexpected sample data");
+            return 0u;
+        }
+        const bool folded = doc.scene.recordControlSample(gesture, {seq}, pairs);
+        auto out = makeHistoryHeader(true);
+        appendU32(out, folded ? count : 0);
+        if (folded) for (const auto& pair : pairs) appendBytes(out, pair.combined);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
     case 22u: { // PeekBranchLeases
         u8 branchKind = 1u; // 1=undo, 0=redo, 2=pending
         if (!r.u8v(branchKind) || branchKind > 2u || r.pos != r.len) {

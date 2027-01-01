@@ -2,6 +2,7 @@
 #include "editor/author_contract.hpp"
 #include "editor/command_service.hpp"
 #include "editor/selection.hpp"
+#include "editor/history_edit.hpp"
 
 #include <utility>
 
@@ -316,6 +317,7 @@ u32 SceneStore::keepRedoUiEntryCount() const noexcept {
 }
 
 void SceneStore::clearHistory() {
+    controlHistory_ = {};
     if (history_.recording()) { history_.failed = true; return; }
     cancelTransfer();
     const bool hadEntries = !history_.branch(true).empty() || !history_.branch(false).empty();
@@ -533,54 +535,151 @@ void SceneStore::publishHistory(HistoryEntry&& entry) {
     enforceHistoryBudget();
 }
 
-void SceneStore::coalesceUndoEntriesSince(UndoMark mark, std::string label) {
-    const size_t startIdx = history_.since(mark.seq);
-    if (history_.depth(true) <= startIdx + 1u) return;
-    coalesceUndoEntriesSince(static_cast<u32>(startIdx), std::move(label));
+// Repeated changes of the same joints and cages need only the two end states.
+// Check the entire ordered set before moving any after-state. Extra actions
+// (e.g. a Morph update) retain their ordinary ordered inverses.
+static bool follows(const editor::transform::TransformBatch& first, const editor::transform::TransformBatch& last) {
+    if (!last.frozenPivots.empty() || first.edits.size() != last.edits.size()) return false;
+    for (size_t i = 0; i < first.edits.size(); ++i) {
+        const auto& a = first.edits[i];
+        const auto& b = last.edits[i];
+        if (a.owner != b.owner || a.mask != editor::transform::Local || b.mask != a.mask ||
+            a.afterLocal != b.beforeLocal) return false;
+    }
+    return true;
 }
 
-void SceneStore::coalesceUndoEntriesSince(u32 startDepth, std::string label) {
-    if (history_.recording() || history_.branch(true).size() <= static_cast<size_t>(startDepth) + 1u) return;
-    HistoryEntry combined{};
-    combined.label = std::move(label);
-    combined.seq   = history_.branch(true)[startDepth].seq;
-    std::vector<HistoryEntry> absorbed;
-    absorbed.reserve(history_.branch(true).size() - startDepth);
-    u64 absorbedBytes = 0u;
-    u64 absorbedUi    = 0u;
-    for (size_t i = startDepth; i < history_.branch(true).size(); ++i) {
-        auto& e = history_.branch(true)[i];
-        absorbedBytes = satAdd64(absorbedBytes, computeEntryBytes(e));
-        absorbedUi    = satAdd64(absorbedUi, e.uiBytes());
-        combined.hasAuthor |= e.hasAuthor;
-        for (auto& op : e.ops) combined.ops.push_back(std::move(op));
-        absorbed.push_back(std::move(e));
-    }
-    history_.branch(true).resize(startDepth);
+static void finishTransform(editor::transform::TransformBatch& first, const editor::transform::TransformBatch& last) {
+    for (size_t i = 0; i < first.edits.size(); ++i) first.edits[i].afterLocal = last.edits[i].afterLocal;
+}
 
-    // Acquire combined texture leases BEFORE releasing absorbed entries' leases (C-19),
-    // otherwise history-only textures whose refcount temporarily hits 0 get wiped immediately!
-    const bool hasCombined = !combined.ops.empty();
-    if (hasCombined) {
-        prepareHistoryTextureLeases(combined);
-        adjustHistoryTextureLeases(combined, true);
+// FHB1 and the transform codec keep absolute before/after values. A lease
+// may be replaced only if it is fully covered by the ordered endpoint pair.
+static bool joinControlLease(HostLeaseKind kind, SceneStore::ControlLeasePair& pair) {
+    using namespace editor::history;
+    if (kind == HostLeaseKind::TransformMeta) {
+        editor::transform::TransformBatch a, b;
+        if (!decodeTransformBatch(pair.first, a) || !decodeTransformBatch(pair.last, b) || !follows(a, b)) return false;
+        finishTransform(a, b);
+        return encodeTransformBatch(a, pair.combined) && pair.first.size() == pair.combined.size();
     }
-    historyBytes_   = historyBytes_ > absorbedBytes ? historyBytes_ - absorbedBytes : 0u;
-    historyUiBytes_ = historyUiBytes_ > absorbedUi ? historyUiBytes_ - absorbedUi : 0u;
-    for (const auto& old : absorbed) {
-        adjustHistoryTextureLeases(old, false);
+    HistoryBatch a, b;
+    if (kind != HostLeaseKind::UiSnapshot || !decodeHistoryBatch(pair.first, a) ||
+        !decodeHistoryBatch(pair.last, b) || a.records.size() != b.records.size()) return false;
+    for (size_t j = 0; j < a.records.size(); ++j) {
+        auto* x = std::get_if<ParamDeltaEdit>(&a.records[j]);
+        auto* y = std::get_if<ParamDeltaEdit>(&b.records[j]);
+        if (!x || !y || x->flags != (kParamHasParamsFv | kParamHasSplineBlob) || x->flags != y->flags ||
+            x->owner != y->owner || x->beforeType != x->afterType || y->beforeType != y->afterType ||
+            x->afterType != y->beforeType || x->afterParamsFv != y->beforeParamsFv ||
+            x->afterSplineBlob != y->beforeSplineBlob) return false;
+        x->afterParamsFv = std::move(y->afterParamsFv);
+        x->afterSplineBlob = std::move(y->afterSplineBlob);
     }
-    refreshHistoryTextureBytes();
-    if (!hasCombined) return;
+    return encodeHistoryBatch(a, pair.combined);
+}
 
-    if ((historyBudget_.totalLimitBytes < UINT64_MAX && computeEntryBytes(combined) > historyBudget_.totalLimitBytes) ||
-        (historyBudget_.uiLimitBytes < UINT64_MAX && combined.uiBytes() > historyBudget_.uiLimitBytes)) {
-        evictHostLeases(combined);
-        adjustHistoryTextureLeases(combined, false);
-        clearHistory();
-        return;
+static bool canFoldControlSample(const HistoryEntry& first, const HistoryEntry& last,
+                                 std::span<SceneStore::ControlLeasePair> leases) {
+    using editor::transform::TransformBatch;
+    if (first.ops.size() != last.ops.size() || first.hasAuthor || last.hasAuthor ||
+        !first.textureLeases.empty() || !last.textureLeases.empty()) return false;
+    if (!leases.empty() && leases.size() != first.ops.size()) return false;
+    for (size_t i = 0; i < first.ops.size(); ++i) {
+        const auto& a = first.ops[i];
+        const auto& b = last.ops[i];
+        if (!leases.empty()) {
+            const auto* l = std::get_if<HistoryHostLeaseOp>(&a);
+            const auto* r = std::get_if<HistoryHostLeaseOp>(&b);
+            auto& pair = leases[i];
+            if (!l || !r || l->kind != r->kind || l->leaseId != pair.retained || r->leaseId != pair.next ||
+                l->flags != kLeaseHasAsyncApply || r->flags != l->flags || pair.first.size() > l->approxBytes ||
+                pair.last.size() > r->approxBytes || !joinControlLease(l->kind, pair)) return false;
+        } else if (auto* x = std::get_if<TransformBatch>(&a)) {
+            const auto* y = std::get_if<TransformBatch>(&b);
+            if (!y || !follows(*x, *y)) return false;
+        } else {
+            const auto* l = std::get_if<HistoryEntityMetaOp>(&a);
+            const auto* r = std::get_if<HistoryEntityMetaOp>(&b);
+            if (!l || !r || l->field != EntityMetaField::SplineData || r->field != l->field ||
+                l->entityGuid != r->entityGuid ||
+                !std::holds_alternative<MetaBeforeAfter<SplineNodeData>>(l->payload) ||
+                !std::holds_alternative<MetaBeforeAfter<SplineNodeData>>(r->payload)) return false;
+        }
     }
-    publishHistory(std::move(combined));
+    return true;
+}
+
+bool SceneStore::recordControlSample(u64 gesture, UndoMark first, std::span<ControlLeasePair> leases) {
+    bool folded = false;
+    auto& undo = history_.branch(true);
+    if (!gesture || history_.recording() || undo.empty() || undo.back().seq != first.seq) return false;
+    const auto n = undo.size();
+    if (n >= 2 && controlHistory_.gesture == gesture && controlHistory_.replay == historyReplayRevision_ &&
+        controlHistory_.seq == undo[n - 2].seq) {
+        auto& dst = undo[n - 2];
+        auto& src = undo.back();
+        if (canFoldControlSample(dst, src, leases)) {
+            folded = true;
+            const u64 oldBytes = computeEntryBytes(dst) + computeEntryBytes(src);
+            const u64 oldUi = dst.uiBytes() + src.uiBytes();
+            for (size_t i = 0; i < dst.ops.size(); ++i) {
+                using editor::transform::TransformBatch;
+                if (!leases.empty()) {
+                    auto& lease = std::get<HistoryHostLeaseOp>(dst.ops[i]);
+                    const auto& pair = leases[i];
+                    lease.approxBytes = lease.approxBytes - pair.first.size() + pair.combined.size();
+                    if (lease.kind == HostLeaseKind::UiSnapshot) lease.uiBytes = lease.approxBytes;
+                } else if (auto* x = std::get_if<TransformBatch>(&dst.ops[i])) {
+                    finishTransform(*x, std::get<TransformBatch>(src.ops[i]));
+                } else {
+                    auto after = [](HistoryOp& op) -> SplineNodeData& {
+                        return std::get<MetaBeforeAfter<SplineNodeData>>(std::get<HistoryEntityMetaOp>(op).payload).after;
+                    };
+                    after(dst.ops[i]) = std::move(after(src.ops[i]));
+                }
+            }
+            if (!leases.empty()) evictHostLeases(src);
+            undo.pop_back();
+            historyBytes_ = satAdd64(historyBytes_ - oldBytes, computeEntryBytes(dst));
+            historyUiBytes_ = satAdd64(historyUiBytes_ - oldUi, dst.uiBytes());
+        } else {
+            coalesceUndoEntriesSince(n - 2, "Scene Control");
+        }
+    }
+    if (undo.empty()) { controlHistory_ = {}; return false; }
+    controlHistory_ = {gesture, undo.back().seq, historyReplayRevision_};
+    return folded;
+}
+
+void SceneStore::coalesceUndoEntriesSince(UndoMark mark, std::string label) {
+    coalesceUndoEntriesSince(history_.since(mark.seq), std::move(label));
+}
+
+void SceneStore::coalesceUndoEntriesSince(size_t startDepth, std::string label) {
+    auto& undo = history_.branch(true);
+    if (history_.recording() || startDepth >= undo.size() || undo.size() - startDepth < 2u) return;
+    auto& dst = undo[startDepth];
+    u64 bytes = computeEntryBytes(dst);
+    size_t ops = dst.ops.size(), textures = dst.textureLeases.size();
+    for (size_t i = startDepth + 1; i < undo.size(); ++i) {
+        bytes = satAdd64(bytes, computeEntryBytes(undo[i]));
+        ops += undo[i].ops.size();
+        textures += undo[i].textureLeases.size();
+    }
+    // Transfer all leases, with their existing reference counts, exactly as for an atomic batch.
+    dst.ops.reserve(ops);
+    dst.textureLeases.reserve(textures);
+    dst.label = std::move(label);
+    for (size_t i = startDepth + 1; i < undo.size(); ++i) {
+        auto& src = undo[i];
+        dst.hasAuthor |= src.hasAuthor;
+        dst.ops.insert(dst.ops.end(), std::make_move_iterator(src.ops.begin()), std::make_move_iterator(src.ops.end()));
+        dst.textureLeases.insert(dst.textureLeases.end(), src.textureLeases.begin(), src.textureLeases.end());
+    }
+    undo.resize(startDepth + 1);
+    historyBytes_ = satAdd64(historyBytes_ - bytes, computeEntryBytes(dst));
+    enforceHistoryBudget();
 }
 
 bool SceneStore::beginAtomicBatch(size_t calls, u64 byteLimit) {

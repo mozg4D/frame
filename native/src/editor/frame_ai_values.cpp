@@ -435,19 +435,8 @@ ScreenPickResult pickSceneAtScreenPx(SceneStore& scene,
     return out;
 }
 
-const CanonicalMesh* inspectionMesh(SceneStore& scene, std::vector<CanonicalMesh>& meshes, EntityId owner) {
-    if (!scene.isAlive(owner)) return nullptr;
-    if (occurrenceOwner(scene.kinds()[scene.toDense(owner)])) {
-        std::vector<EvaluatedOccurrence> occurrences;
-        if (!scene.collectGeneratorOccurrencesFor(owner, occurrences, true) || occurrences.empty()) return nullptr;
-        owner = occurrences.front().sourceId;
-    }
-    if (!scene.isAlive(owner) || !scene.ensureFullPatchMeshes(meshes, owner)) return nullptr;
-    const u32 mi = scene.meshIndices()[scene.toDense(owner)];
-    return mi < meshes.size() ? &meshes[mi] : nullptr;
-}
-
 u32 countCanonicalLogicalVertices(const CanonicalMesh& cm) {
+    if (cm.hasSourceRows()) return static_cast<u32>(cm.sourceRows.count);
     const auto rows = geometry::positionRows(cm.positions);
     u32 count = 0;
     for (u32 i = 0; i < rows.size(); ++i) count += rows[i] == i;
@@ -463,18 +452,20 @@ u32 extractCanonicalLogicalMesh(const CanonicalMesh& cm,
     outIndices.clear();
     outAllFinite    = true;
     outIndicesValid = true;
-    const size_t n = cm.positions.size();
+    const bool authored = cm.hasSourceRows();
+    const size_t n = authored ? cm.sourceRows.count : cm.positions.size();
     if (n == 0u) return 0u;
 
-    auto vertToLogical = geometry::positionRows(cm.positions);
+    auto vertToLogical = authored ? std::vector<u32>{} : geometry::positionRows(cm.positions);
     outPosMm.reserve(n * 3u);
     u32 logicalCount = 0u;
     for (u32 i = 0; i < n; ++i) {
-        if (vertToLogical[i] != i) {
+        if (!authored && vertToLogical[i] != i) {
             vertToLogical[i] = vertToLogical[vertToLogical[i]];
             continue;
         }
-        vertToLogical[i] = logicalCount++;
+        if (!authored) vertToLogical[i] = logicalCount;
+        ++logicalCount;
         const Vec3f& p = cm.positions[i];
         outAllFinite &= std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
         outPosMm.push_back(p.x * 1000.0f);
@@ -485,11 +476,11 @@ u32 extractCanonicalLogicalMesh(const CanonicalMesh& cm,
     outIndices.resize(cm.indices.size(), 0u);
     for (size_t k = 0; k < cm.indices.size(); ++k) {
         const u32 vi = cm.indices[k];
-        if (vi >= n) {
+        if (vi >= cm.positions.size()) {
             outIndicesValid = false;
             outIndices[k] = vi;
         } else {
-            outIndices[k] = vertToLogical[vi];
+            outIndices[k] = authored ? cm.sourceRows.source(vi) : vertToLogical[vi];
         }
     }
     return logicalCount;

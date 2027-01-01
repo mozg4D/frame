@@ -153,7 +153,14 @@ struct Builder {
         return true;
     }
 
-    bool sweep() {
+    bool sweep(Crossing* crossing) {
+        const auto reject = [&](Edge a, Edge b) {
+            if (crossing) {
+                const auto start = [&](Edge e) { return links[e.from].next == e.to ? e.from : e.to; };
+                *crossing = {start(a), start(b)};
+            }
+            return false;
+        };
         const auto p = order.points;
         std::vector<u32> events(p.size());
         std::iota(events.begin(), events.end(), 0u);
@@ -190,8 +197,10 @@ struct Builder {
                 high = active.erase(high);
             }
             auto low = high == active.begin() ? active.end() : std::prev(high);
-            if (low != active.end() && order.side(low->first, v) <= 0) return false;
-            if (high != active.end() && order.side(high->first, v) >= 0) return false;
+            if (low != active.end() && order.side(low->first, v) <= 0)
+                return reject(low->first, {v, links[v].next});
+            if (high != active.end() && order.side(high->first, v) >= 0)
+                return reject(high->first, {v, links[v].next});
             const bool aboveLow = low != active.end() && low->second.lower;
             if (aboveLow) advance(low, false);
             if (high != active.end() && !high->second.lower) advance(high, false);
@@ -199,7 +208,7 @@ struct Builder {
             // Check every newly adjacent pair up to its earlier endpoint.
             if (count == 0) {
                 if (low != active.end() && high != active.end() && !order.separated(low->first, high->first))
-                    return false;
+                    return reject(low->first, high->first);
                 continue;
             }
             if (count == 2) {
@@ -207,8 +216,8 @@ struct Builder {
                 if (!direction) return false;
                 if (direction < 0) std::swap(next[0], next[1]);
             }
-            if (low != active.end() && !order.separated(low->first, next[0])) return false;
-            if (high != active.end() && !order.separated(next[count - 1], high->first)) return false;
+            if (low != active.end() && !order.separated(low->first, next[0])) return reject(low->first, next[0]);
+            if (high != active.end() && !order.separated(next[count - 1], high->first)) return reject(next[count - 1], high->first);
             active.emplace_hint(high, next[0], Chain{!aboveLow, {}});
             if (count == 2) active.emplace_hint(high, next[1], Chain{aboveLow, {}});
         }
@@ -218,7 +227,8 @@ struct Builder {
 } // namespace
 
 bool triangulate(std::span<const Vec2d> points, std::span<const u32> ends,
-                 std::vector<u32>& indices, std::vector<u8>* boundary) {
+                 std::vector<u32>& indices, std::vector<u8>* boundary, Crossing* crossing) {
+    if (crossing) *crossing = {};
     indices.clear();
     if (boundary) boundary->clear();
     if (points.size() < 3 || points.size() > UINT32_MAX || points.size() - 2 > indices.max_size() / 3)
@@ -239,7 +249,7 @@ bool triangulate(std::span<const Vec2d> points, std::span<const u32> ends,
             builder.links[i] = {i == start ? end - 1 : i - 1, i + 1 == end ? start : i + 1};
         start = end;
     }
-    if ((ends.size() == 1 && boundary && builder.fan()) || builder.sweep()) return true;
+    if ((ends.size() == 1 && boundary && builder.fan()) || builder.sweep(crossing)) return true;
     indices.clear();
     if (boundary) boundary->clear();
     return false;

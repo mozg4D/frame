@@ -281,7 +281,10 @@ def require_orient_links(pc, web, objects, functions, exports, refs):
 def require_patch_links(pc, web, objects, functions, exports, refs):
     """Inline tier selection must reach both live camera consumers and the full compute plan."""
     caller = 'frame::SceneStore::updateSplinePatchAutoLodViews'
-    plan = 'frame::fast_patch::compileFastPatchTopology'
+    # LTO can fold the refinement loop into buildRmfRibbonPlan. Require the
+    # actual linked topology compiler, including its owning translation unit.
+    plan = ('frame::fast_patch::compileTopology' if 'frame::fast_patch::compileTopology' in pc
+            else 'frame::fast_patch::compileFastPatchTopology')
     decision = 'frame::patch_lod::select'
     abi = 'frame_wasm_fast_patch_levels_v1'
     if ({'scene_evaluation.cpp', 'rmf_ribbon_plan.cpp', 'fast_patch_topology.cpp'} - objects

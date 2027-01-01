@@ -2,6 +2,7 @@
 #include "core/expansion_budget.hpp"
 #include "scene/viewport_camera.hpp"
 
+#include "editor/gizmo_math.hpp"
 #include "editor/render_diagnostics.hpp"
 #include "editor/view_state.hpp"
 
@@ -133,7 +134,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_view_camera_math_v1(uint32_t op,
     setLastError({});
     // In-place Float64 records. The first field in every operation is the
     // canonical view kind. The ABI never accepts a partially written record.
-    static constexpr uint32_t sizes[]{12, 15, 19, 7, 7, 13, 16, 17, 12, 48, 61, 17, 13};
+    static constexpr uint32_t sizes[]{12, 15, 19, 7, 7, 13, 16, 17, 12, 48, 61, 17, 13, 32};
     if (op >= std::size(sizes) || count != sizes[op] ||
         !buf || !readableRange(buf, count, sizeof(double), alignof(double))) {
         setLastError("Invalid view_camera_math record");
@@ -256,10 +257,25 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_view_camera_math_v1(uint32_t op,
             return 1u;
         }
         const f64 halfHeight = 1.0 / buf[9];
-        if (op == 6u) {
+        if (op == 6u || op == 13u) {
             const f64 nearPlane = buf[14], farPlane = buf[15];
             const auto ray = screenRay({buf[10], buf[11]}, {buf[12], buf[13]}, k != 0u, halfHeight,
                 b.eye(panX, panY, orbit, k ? nearPlane : 0.0), b.right, b.up, b.forward);
+            if (op == 13u) {
+                // The viewport uses the pick ray's origin, including its orthographic near offset.
+                // Ray record + center(3), scale, pivot(3), three basis columns(9).
+                const auto scale = buf[19];
+                if (!(scale > 0) || !std::isfinite(scale)) {
+                    setLastError("Invalid camera normalization");
+                    return 0u;
+                }
+                Mat4d basis{};
+                for (int i = 0; i < 3; ++i) std::copy_n(buf + 23 + i * 3, 3, basis.m + i * 4);
+                const Vec3d toEye = CameraBasis::worldMm(ray.origin, vec(16), scale) - vec(20);
+                const auto signs = editor::gizmo_math::computeReflectionSigns(true, toEye, basis);
+                std::copy(signs.begin(), signs.end(), buf);
+                return 1u;
+            }
             store(0, ray.origin);
             store(3, ray.direction);
             buf[6] = k ? 0.0 : nearPlane;

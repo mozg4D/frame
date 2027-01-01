@@ -234,6 +234,7 @@ struct ResolvedSplineSummary {
     std::weak_ptr<const RmfRibbonLayout> layout;
     SplineCageData::Bounds controls{}; // Display handles in the authored local frame.
     u32 requestedLod = activeLod; // The displayed tier changes only after successful evaluation.
+    std::vector<u32> refinedEdges;
     f32 lodScale() const { return requestedLod ? static_cast<f32>(requestedLod) / static_cast<f32>(lod.full) : 1.0f; }
 };
 
@@ -1188,11 +1189,10 @@ public:
     const std::vector<f64>& savedHashCamera() const { return savedHashCamera_; }
     void setSavedHashCamera(std::vector<f64> camera) { savedHashCamera_ = std::move(camera); }
     bool applySceneControlProperty(const std::string& targetNameOrGuid, const std::string& propertyPath, f64 value, bool boolVal);
-    bool applySceneControlWidget(const SceneControlWidget& w);
     u32  evaluateSceneControlProgram(const SceneControlProgram& prog);
     u32  evaluateSceneControlProgramWithUndo(const SceneControlProgram& prog,
                                              const std::string& label = "Run Program",
-                                             const SceneControlProgram* beforeProgSnapshot = nullptr);
+                                             const SceneControlWidget* widget = nullptr, f64 previousValue = 0.0);
 
     // Keyframed Timeline & Animation System
     AnimationSystem&       animation() { return animation_; }
@@ -1296,6 +1296,7 @@ public:
     void publishCad(std::vector<CanonicalMesh>& meshes, JobSystem* jobs = nullptr,
                     const cad::QuadPatchGpuSolveFn& quadPatchGpuFn = {});
     SplinePatchOptions splinePatchOptions(EntityId id) const;
+    SplineDisplayPlan splineDisplayPlan(EntityId id, const SplineNodeData& source) const;
     using AutoLodView = patch_lod::View;
     bool updateSplinePatchAutoLod(Vec3d cameraWorldPos, f64 fovYRad, f64 viewportHeightPx, bool isOrtho = false, f64 orthoHeight = 1.0);
     bool updateSplinePatchAutoLodViews(std::span<const AutoLodView> views, bool componentEdit = false);
@@ -1330,8 +1331,20 @@ public:
                              const Mat4d& worldToBasis, const Mat4d* symmetry, Vec3d& outMin, Vec3d& outMax,
                              f64* restMax = nullptr, f64* worldSpan = nullptr) const;
     bool                  isAncestorOf(EntityId candidateAncestor, EntityId node) const;
-    struct TimedTransform { Guid128 id; SceneFrame world; };
-    std::vector<TimedTransform> sampleWorldTransforms(std::span<const EntityId> owners, f64 frame) const;
+    // One ordered binding for native queries and suspended web reads. Local
+    // frames, parent links, Target precedence and request order stay in C++.
+    struct TimedGraph {
+        std::vector<EntityId> owners;
+        std::vector<u32> requested;
+        std::vector<editor::anim_edit::TimedGraphNode> nodes;
+        std::vector<editor::anim_edit::TimedGraphAxisTrack> tracks;
+        std::vector<std::vector<anim::AxisKey>> nativeKeys;
+
+        editor::anim_edit::Status evaluate(editor::anim_edit::TimedGraphRequest request,
+                                           editor::anim_edit::TimedGraphResult& result,
+                                           std::string* error = nullptr) const;
+    };
+    bool bindTimedGraph(std::span<const EntityId> owners, TimedGraph& graph, bool nativeTracks) const;
     bool sampleTimedTrajectory(EntityId owner,
                                std::optional<f64> queryFrame,
                                u32 sampleCount,
@@ -1601,7 +1614,13 @@ public:
     void finishAttributes(std::vector<AttributeEdit>& edits, const char* label = nullptr);
     void commitHistory(HistoryEntry&& entry);
     void coalesceUndoEntriesSince(UndoMark mark, std::string label);
-    void coalesceUndoEntriesSince(u32 startDepth, std::string label);
+    void coalesceUndoEntriesSince(size_t startDepth, std::string label);
+    struct ControlLeasePair {
+        u64 retained = 0, next = 0;
+        std::span<const u8> first, last;
+        std::vector<u8> combined;
+    };
+    bool recordControlSample(u64 gesture, UndoMark first, std::span<ControlLeasePair> leases = {});
     bool inAtomicBatch() const noexcept { return history_.recording(); }
     bool beginAtomicBatch(size_t calls, u64 byteLimit = UINT64_MAX);
     bool atomicBatchFailed() const { return history_.failed; }
@@ -2140,7 +2159,7 @@ private:
                            std::optional<EntityId> replacement = std::nullopt,
                            const EntityCreateDesc* pending = nullptr) const;
     struct HierarchyFrames;
-    std::vector<TimedTransform> queryWorldTransforms(std::span<const EntityId> owners, std::optional<f64> frame) const;
+    std::vector<SceneFrame> queryWorldTransforms(std::span<const EntityId> owners) const;
     bool projectHierarchy(editor::HierarchyOp op, std::span<const EntityId> ids, u32 destination,
                           std::vector<editor::HierarchyRow>& rows, std::vector<u32>& slots,
                           std::vector<editor::HierarchyWrite>& writes) const;
@@ -2279,6 +2298,7 @@ private:
     u64 historyTextureBytes_ = 0;
     HistorySelection batchSelection_;
     u64 historyEvictionRevision_ = 1;
+    struct { u64 gesture{}, seq{}, replay{}; } controlHistory_;
     u64 historyReplayRevision_   = 0;
     std::string lastHistoryReplayAction_;
     bool historyReplay_ = false;

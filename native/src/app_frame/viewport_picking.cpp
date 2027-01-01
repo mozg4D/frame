@@ -538,7 +538,25 @@ void buildComponentOverlay(const SceneStore& scene,
     }
 }
 
+spline_edit::SplineDisplay SceneAssets::splineDisplay(const SceneStore& scene, EntityId id,
+                                                     const SplineNodeData& source) const {
+    if (splineStructure != scene.structureRevision()) {
+        for (auto it = splineRows.begin(); it != splineRows.end();) {
+            if (!scene.isAlive(EntityId{it->first})) it = splineRows.erase(it);
+            else {
+                it->second.membership.clear();
+                ++it;
+            }
+        }
+        splineStructure = scene.structureRevision();
+    }
+    auto& cache = splineRows[id.raw];
+    cache.sync(source.cage, scene.cadGeneratorRevision());
+    return {source.cage, cache, scene.splineDisplayPlan(id, source)};
+}
+
 void collectMarqueeVisibleSplines(const SceneStore& scene,
+                                  const SceneAssets& assets,
                                   const ViewportCamera& cam,
                                   u32 viewW,
                                   u32 viewH,
@@ -607,15 +625,13 @@ void collectMarqueeVisibleSplines(const SceneStore& scene,
             }
         }
         if (!hitSpline) {
-            constexpr int kSteps = 12;
-            for (const auto& seg : sd->cage.segments) {
-                if (seg.a >= sd->cage.vertices.size() || seg.b >= sd->cage.vertices.size()) continue;
-                const Vec3d& pa = sd->cage.vertices[seg.a].pos;
-                const Vec3d& pb = sd->cage.vertices[seg.b].pos;
-                std::array<f64, 4> prev = toView4(w.transformPoint(pa));
-                for (int s = 1; s <= kSteps; ++s) {
-                    const f64 t = static_cast<f64>(s) / static_cast<f64>(kSteps);
-                    const std::array<f64, 4> cur = toView4(w.transformPoint(spline_edit::evalCubic(pa, seg.ha, seg.hb, pb, t)));
+            const auto display = assets.splineDisplay(scene, ids[i], *sd);
+            for (u32 edge = 0; edge < sd->cage.segments.size(); ++edge) {
+                const auto row = display.segment(edge);
+                if (row.empty()) continue;
+                auto prev = toView4(w.transformPoint(row[0].position));
+                for (size_t sample = 1; sample < row.size(); ++sample) {
+                    const auto cur = toView4(w.transformPoint(row[sample].position));
                     if (editor::gizmo_math::clipSegmentTo6Planes(prev, cur, planes)) {
                         hitSpline = true;
                         break;
@@ -633,6 +649,7 @@ void collectMarqueeVisibleSplines(const SceneStore& scene,
 // selected spline segments, dangling SplinePatch spans, and unselected wire/iso cages
 // so EVERY spline renders with exact Reverse-Z hardware depth occlusion against polygons!
 void collectWorldSplineLines(const SceneStore& scene,
+                             const SceneAssets& assets,
                              Vec3d gpuOrigin,
                              render::ShadingMode mode,
                              EntityId splineSelOwner,
@@ -640,7 +657,6 @@ void collectWorldSplineLines(const SceneStore& scene,
                              std::vector<render::WorldLineVertex>& outLines) {
     outLines.clear();
     if (mode == render::ShadingMode::Off) return;
-    std::vector<Vec3d> pts;
     for (u32 slot : scene.splineSlots()) {
         const EntityKind ek = scene.kinds()[slot];
         if (!scene.isSlotVisibleEffective(slot)) continue;
@@ -657,31 +673,13 @@ void collectWorldSplineLines(const SceneStore& scene,
             continue;
         }
 
-        // Identify segments belonging to at least one emitted surface cell vs dangling/loose spans!
-        std::vector<u8> inCell;
-        if (isPatch) {
-            inCell.assign(sd->cage.segments.size(), 0u);
-            std::vector<SplineCell> fallbackCells;
-            const std::vector<SplineCell>& cells = !sd->cage.sourceCells.empty()
-                                                       ? sd->cage.sourceCells
-                                                       : (fallbackCells = resolveSplineCells(sd->cage));
-            for (const auto& cell : cells) {
-                for (const auto& lp : cell.loops) {
-                    for (const auto& er : lp) {
-                        if (er.edge < inCell.size()) inCell[er.edge] = 1u;
-                    }
-                }
-            }
-        }
-
+        const auto display = assets.splineDisplay(scene, eid, *sd);
+        const auto inCell = isPatch ? display.cellEdges() : std::span<const u8>{};
         const Mat4d& world    = scene.worldTransforms()[slot];
         // Exact index.html splineCageColor = [0.18095, 0.3542, 0.4158, 1] (#2e5a6a) and selected #65ed86
         const u32 curveCol    = packRgba8(46, 90, 106, 255);
         const u32 selSegCol   = packRgba8(101, 237, 134, 255); // Exact HTML #65ed86
-        const u32 danglingCol = packRgba8(46, 90, 106, 255);
-        const u32 cageCol     = packRgba8(46, 90, 106, 255);
         const u32 segCount    = static_cast<u32>(sd->cage.segments.size());
-        const u32 sampleSteps = (segCount > 1000u) ? 6u : (segCount > 250u ? 10u : 14u);
 
         for (u32 si = 0; si < segCount; ++si) {
             const bool segSel = isActiveOwner &&
@@ -694,12 +692,11 @@ void collectWorldSplineLines(const SceneStore& scene,
                     continue;
                 }
             }
-            pts.clear();
-            spline_edit::sampleSegment(sd->cage, si, sampleSteps, pts);
-            const u32 col = segSel ? selSegCol : (isPatch ? (inCell[si] == 0u ? danglingCol : cageCol) : curveCol);
+            const auto pts = display.segment(si);
+            const u32 col = segSel ? selSegCol : curveCol;
             for (size_t k = 0; k + 1 < pts.size(); ++k) {
-                const Vec3d w0 = world.transformPoint(pts[k]) - gpuOrigin;
-                const Vec3d w1 = world.transformPoint(pts[k + 1]) - gpuOrigin;
+                const Vec3d w0 = world.transformPoint(pts[k].position) - gpuOrigin;
+                const Vec3d w1 = world.transformPoint(pts[k + 1].position) - gpuOrigin;
                 outLines.push_back({{static_cast<f32>(w0.x), static_cast<f32>(w0.y), static_cast<f32>(w0.z)}, col});
                 outLines.push_back({{static_cast<f32>(w1.x), static_cast<f32>(w1.y), static_cast<f32>(w1.z)}, col});
             }
@@ -795,11 +792,10 @@ void appendSplineAndMotionOverlays(const SceneStore& scene,
             const bool isHoverOwner = (spHover && spHover->valid && spHover->owner == eid);
             if (isHoverOwner && spHover->kind == spline_edit::SplinePickKind::Segment &&
                 spHover->index < sd->cage.segments.size()) {
-                std::vector<Vec3d> sPts;
-                spline_edit::sampleSegment(sd->cage, spHover->index, 18u, sPts);
+                const auto sPts = assets.splineDisplay(scene, eid, *sd).segment(spHover->index);
                 for (size_t k = 0; k + 1 < sPts.size(); ++k) {
                     Vec2f p0{}, p1{};
-                    if (projW(sPts[k], p0) && projW(sPts[k + 1], p1)) {
+                    if (projW(sPts[k].position, p0) && projW(sPts[k + 1].position, p1)) {
                         out.lines.push_back({p0, p1, 2.4f * uiScale, hovSeg});
                     }
                 }

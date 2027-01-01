@@ -32,7 +32,6 @@ void EditorUi::resetForNewScene() {
     browserPanning_      = false;
     browserPanTags_      = EntityId::invalid();
     tagOffsets_.clear();
-    controlScrollDip_    = 0.0;
     lastPanelMaxScrollDip_ = 0.0f;
     lastMatListMaxScrollDip_ = 0.0f;
     lastTexGridMaxScrollDip_ = 0.0f;
@@ -214,7 +213,7 @@ bool EditorUi::handleShelfShortcut(SceneStore& scene, const gpu::WindowInputStat
     const auto command = editor::material::shelfShortcut(input.keyPressed, input.keyPressedCtrl && !input.keyPressedAlt,
                                                         active, hover);
     if (command == editor::material::ShelfCommand::None) return false;
-    if (!hasActiveInteraction() && !menuOpen_ && !showHelp_ && !showSceneControl_ && !showDoc_)
+    if (!hasActiveInteraction() && !menuOpen_ && !showHelp_ && !showDoc_)
         executeShelfCommand(scene, command);
     return true;
 }

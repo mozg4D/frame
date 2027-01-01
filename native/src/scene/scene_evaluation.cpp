@@ -295,6 +295,26 @@ bool SceneStore::organicPatchFits(u32 subdiv, EntityId id, bool uv, std::span<co
     return patch_lod::organicFits(subdiv, cells, edges, vertices, uv, patch_lod::resources(), false);
 }
 
+SplineDisplayPlan SceneStore::splineDisplayPlan(EntityId id, const SplineNodeData& source) const {
+    if (!isAlive(id) || lastCadEvalGenRev_ != cadGeneratorRevision_ || lastCadEvalStructRev_ != cadStructureRevision_)
+        return {};
+    EntityId owner = id;
+    if (kinds_[toDense(id)] == EntityKind::Spline && !source.isSurfacePatch) {
+        owner = parentOf(id);
+        if (!owner.isValid() || kinds_[toDense(owner)] != EntityKind::SplinePatch) return {};
+    }
+    const auto* summary = resolvedSplineSummary(owner);
+    const u32 slot = toDense(owner);
+    if (!summary || !summary->cells || !(flags_[slot] & kEntityEnabled) || meshIndices_[slot] == kInvalidU32 ||
+        summary->vertices != source.cage.vertices.size() || summary->segments != source.cage.segments.size()) return {};
+    if (!summary->refinedEdges.empty() && summary->refinedEdges.size() == summary->segments)
+        return {summary->refinedEdges, 0};
+    const auto options = splinePatchOptions(owner);
+    if (options.mode == SplinePatchMode::Organic)
+        return {{}, summary->activeLod ? summary->activeLod : patch_lod::organic(options.subdiv, 1.)};
+    return {};
+}
+
 SplinePatchOptions SceneStore::splinePatchOptions(EntityId id) const {
     SplinePatchOptions opts{};
     if (const auto* sp = splinePatchParams(id)) {
@@ -840,6 +860,8 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             it->second.lod = {};
             it->second.controls = {};
             it->second.activeLod = it->second.requestedLod = 0;
+            it->second.refinedEdges.clear();
+            it->second.layout.reset();
         }
         const u32 slot = handles_.toDense(id);
         if (slot == kInvalidU32 || meshIndices_[slot] == kInvalidU32) return;
@@ -916,6 +938,8 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         if (opts.autoLod && !detail) opts.outLodProfile = &lod;
         std::weak_ptr<const RmfRibbonLayout> layout;
         if (!detail && evaluate) opts.outLayout = &layout;
+        std::vector<u32> refinedEdges;
+        if (opts.mode == SplinePatchMode::Cad) opts.outRefinedEdges = &refinedEdges;
         if (k == EntityKind::Spline) {
             const SplineNodeData* sd = splineData(id);
             if (sd && sd->isSurfacePatch && !sd->cage.vertices.empty()) {
@@ -924,7 +948,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     resolvedSplineSummaries_[id.raw] = {
                         static_cast<u32>(sd->cage.vertices.size()),
                         static_cast<u32>(sd->cage.segments.size()),
-                        countDistinctCells(cm, sd->cage), detail, lod, std::move(layout), controls
+                        countDistinctCells(cm, sd->cage), detail, lod, std::move(layout), controls, detail, std::move(refinedEdges)
                     };
                     cm.name = names_[i];
                     const u32 prevMi = meshIndices_[i];
@@ -962,7 +986,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     resolvedSplineSummaries_[id.raw] = {
                         static_cast<u32>(evalCage.vertices.size()),
                         static_cast<u32>(evalCage.segments.size()),
-                        countDistinctCells(result, evalCage), detail, lod, std::move(layout), controls
+                        countDistinctCells(result, evalCage), detail, lod, std::move(layout), controls, detail, std::move(refinedEdges)
                     };
                     result.name = names_[i];
                     result.hasAuthoredUv = (opts.patchUV != nullptr);

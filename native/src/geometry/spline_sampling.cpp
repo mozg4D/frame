@@ -74,7 +74,13 @@ struct TurnRate {
         const f64 y = w0 * a.y + w1 * b.y + w2 * c.y;
         const f64 z = w0 * a.z + w1 * b.z + w2 * c.z;
         const f64 speed2 = x * x + y * y + z * z;
-        if (speed2 < 1e-22) return 0.0;
+        // A tiny endpoint handle has a direction. Only discard a zero
+        // velocity or one lost to cancellation of the Bernstein terms.
+        if (speed2 <= 9.0 * DBL_EPSILON) {
+            const f64 scale = w0 * hypot3(a) + w1 * hypot3(b) + w2 * hypot3(c);
+            const f64 noise = 8.0 * DBL_EPSILON * scale;
+            if (speed2 <= noise * noise) return 0.0;
+        }
         const f64 dx = 6.0 * (u * d.x + t * e.x);
         const f64 dy = 6.0 * (u * d.y + t * e.y);
         const f64 dz = 6.0 * (u * d.z + t * e.z);
@@ -82,21 +88,17 @@ struct TurnRate {
     }
 };
 
-struct TurnInterval {
-    f64 b = 0.0;
-    f64 theta = 0.0;
-};
-
 struct TurnTableEntry {
     f64 t = 0.0;
     f64 theta = 0.0;
+    f64 slope = 0.0;
 };
 
 f64 turnIntegralVisit(const TurnRate& rate,
                       f64 a, f64 b,
                       f64 left, f64 middle, f64 right,
-                      f64 whole, f64 eps, i32 depth,
-                      std::vector<TurnInterval>* intervals) {
+                      f64 whole, f64 eps,
+                      std::vector<TurnTableEntry>* table) {
     const f64 m = (a + b) * 0.5;
     const f64 ml = rate((a + m) * 0.5);
     const f64 mr = rate((m + b) * 0.5);
@@ -104,26 +106,27 @@ f64 turnIntegralVisit(const TurnRate& rate,
     const f64 last = (b - m) * (middle + 4.0 * mr + right) / 6.0;
     const f64 sum = first + last;
     if (!std::isfinite(sum) || !std::isfinite(whole)) {
-        if (intervals) intervals->push_back({b, 0.0});
+        if (table) table->push_back({b, table->back().theta, right});
         return 0.0;
     }
-    if (depth >= 22 || std::abs(sum - whole) <= 15.0 * eps) {
+    // A narrow turn near a stationary control can be much smaller than a
+    // fixed parameter step. Integrate it until the angular error is resolved
+    // or the interval cannot be bisected in Float64.
+    if (std::abs(sum - whole) <= std::max(15.0 * eps, DBL_EPSILON) || !(a < m && m < b)) {
         const f64 theta = std::max(0.0, sum + (sum - whole) / 15.0);
-        if (intervals) intervals->push_back({b, theta});
+        if (table) table->push_back({b, table->back().theta + theta, right});
         return theta;
     }
-    const f64 t0 = turnIntegralVisit(rate, a, m, left, ml, middle, first, eps * 0.5, depth + 1, intervals);
-    const f64 t1 = turnIntegralVisit(rate, m, b, middle, mr, right, last, eps * 0.5, depth + 1, intervals);
+    const f64 t0 = turnIntegralVisit(rate, a, m, left, ml, middle, first, eps * 0.5, table);
+    const f64 t1 = turnIntegralVisit(rate, m, b, middle, mr, right, last, eps * 0.5, table);
     return t0 + t1;
 }
 
-f64 turnIntegralRate(const TurnRate& rate, f64 lo, f64 hi, f64 tolerance,
-                     std::vector<TurnInterval>* intervals = nullptr) {
-    const f64 left = rate(lo);
+f64 turnIntegralRate(const TurnRate& rate, f64 lo, f64 hi, f64 left, f64 right, f64 tolerance,
+                     std::vector<TurnTableEntry>* table = nullptr) {
     const f64 middle = rate((lo + hi) * 0.5);
-    const f64 right = rate(hi);
     const f64 whole = (hi - lo) * (left + 4.0 * middle + right) / 6.0;
-    return turnIntegralVisit(rate, lo, hi, left, middle, right, whole, tolerance, 0, intervals);
+    return turnIntegralVisit(rate, lo, hi, left, middle, right, whole, tolerance, table);
 }
 
 f64 splineTurnParameter(const TurnRate& rate,
@@ -144,16 +147,17 @@ f64 splineTurnParameter(const TurnRate& rate,
     f64 lo = start.t;
     f64 hi = end.t;
     f64 t = lo + (hi - lo) * (target - start.theta) / (end.theta - start.theta);
-    for (i32 iter = 0; iter < 24; ++iter) {
-        const f64 error = start.theta + turnIntegralRate(rate, start.t, t, 1e-10) - target;
+    // Reuse both endpoint evaluations across the quadrature and its Newton step.
+    for (;;) {
+        const f64 slope = rate(t);
+        const f64 error = start.theta + turnIntegralRate(rate, start.t, t, start.slope, slope, 1e-10) - target;
         if (std::abs(error) < 1e-10) return t;
         if (error > 0.0) hi = t;
         else lo = t;
-        const f64 slope = rate(t);
         const f64 next = slope > 1e-12 ? t - error / slope : kNaN;
-        t = (std::isfinite(next) && next > lo && next < hi) ? next : (lo + hi) * 0.5;
+        t = next > lo && next < hi ? next : (lo + hi) * 0.5;
+        if (!(lo < t && t < hi)) return t;
     }
-    return t;
 }
 
 struct ChordFit {
@@ -183,17 +187,18 @@ Vec3d cubicUnitTangent(const Vec3d cp[4], f64 t) {
 
 ChordFit balanceChordTurns(const Vec3d cp[4], const std::vector<f64>& seed, f64 limit) {
     const size_t n = seed.size() - 1;
-    ChordFit out{};
-    out.ts = seed;
-    if (n <= 1) {
-        out.error = 0.0;
-        out.excess = 0.0;
-        return out;
-    }
+    // All callers have at least two chords. Keep each solver row together.
+    struct Row {
+        Vec3d tangent;
+        f64 lo, diag, hi, scale, D, L, B, rhs, ones;
+    };
+    struct Chord {
+        Vec3d dir;
+        f64 phi, len;
+    };
     const size_t m = n + 1;
-    std::vector<f64> lo(m, 0.0), diag(m, 0.0), hi(m, 0.0), phi(m, 0.0), scale(m, 0.0);
-    std::vector<f64> D(m, 0.0), L(m, 0.0), B(m, 0.0), rhs(m, 0.0), ones(m, 0.0), len(m, 0.0);
-    std::vector<Vec3d> p(m), tangent(m), dir(m);
+    std::vector<Row> rows(m);
+    std::vector<Chord> current(m), proposed(m);
     const Vec3d start = cubicUnitTangent(cp, 0.0);
     const Vec3d end = cubicUnitTangent(cp, 1.0);
     const f64 startLen = hypot3(start);
@@ -203,16 +208,16 @@ ChordFit balanceChordTurns(const Vec3d cp[4], const std::vector<f64>& seed, f64 
         return vh > 0.0 ? std::acos(std::max(-1.0, std::min(1.0, dot(v, d) / vh))) : 0.0;
     };
 
-    auto measure = [&](const std::vector<f64>& ts, std::vector<f64>& phiOut,
-                       std::vector<f64>& lenOut, std::vector<Vec3d>& dirOut) -> ChordFit {
+    auto measure = [&](const std::vector<f64>& ts, std::vector<Chord>& chords) -> ChordFit {
         ChordFit fit{};
         f64 sum = 0.0;
         f64 mn = kInf;
         f64 mx = 0.0;
-        for (size_t i = 0; i <= n; ++i) {
-            p[i] = cubicPoint(cp, ts[i]);
-            if (i == 0) continue;
-            const Vec3d v = p[i] - p[i - 1];
+        Vec3d previous = cp[0];
+        for (size_t i = 1; i <= n; ++i) {
+            const Vec3d point = i == n ? cp[3] : cubicPoint(cp, ts[i]);
+            const Vec3d v = point - previous;
+            previous = point;
             const f64 d = hypot3(v);
             if (!(d > 0.0)) {
                 fit.error = kInf;
@@ -220,11 +225,11 @@ ChordFit balanceChordTurns(const Vec3d cp[4], const std::vector<f64>& seed, f64 
                 fit.excess = kInf;
                 return fit;
             }
-            lenOut[i] = d;
-            dirOut[i] = {v.x / d, v.y / d, v.z / d};
+            chords[i].len = d;
+            chords[i].dir = {v.x / d, v.y / d, v.z / d};
             if (i == 1) continue;
-            const Vec3d& a = dirOut[i - 1];
-            const Vec3d& b = dirOut[i];
+            const Vec3d& a = chords[i - 1].dir;
+            const Vec3d& b = chords[i].dir;
             const f64 angle = std::atan2(
                 std::hypot(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x),
                 dot(a, b)
@@ -232,16 +237,16 @@ ChordFit balanceChordTurns(const Vec3d cp[4], const std::vector<f64>& seed, f64 
             sum += angle;
             mn = std::min(mn, angle);
             mx = std::max(mx, angle);
-            phiOut[i - 1] = angle;
+            chords[i - 1].phi = angle;
         }
         const f64 mean = std::min(limit, sum / static_cast<f64>(n - 1));
         f64 cost = 0.0;
         for (size_t i = 1; i < n; ++i) {
-            const f64 diff = phiOut[i] - mean;
+            const f64 diff = chords[i].phi - mean;
             cost += diff * diff;
         }
-        const f64 first = boundaryAngle(start, startLen, dirOut[1]);
-        const f64 last = boundaryAngle(end, endLen, dirOut[n]);
+        const f64 first = boundaryAngle(start, startLen, chords[1].dir);
+        const f64 last = boundaryAngle(end, endLen, chords[n].dir);
         const f64 head = std::max(0.0, first - 0.5 * limit);
         const f64 tail = std::max(0.0, last - 0.5 * limit);
         fit.mean = mean;
@@ -255,87 +260,83 @@ ChordFit balanceChordTurns(const Vec3d cp[4], const std::vector<f64>& seed, f64 
         return fit;
     };
 
-    std::vector<f64> trialTs(m), trialPhi(m, 0.0), trialLen(m, 0.0);
-    std::vector<Vec3d> trialDir(m);
-    std::vector<f64> ts = seed;
-    ChordFit fit = measure(ts, phi, len, dir);
+    std::vector<f64> ts = seed, trialTs(m);
+    ChordFit fit = measure(ts, current);
     f64 damping = fit.error > 0.05 * limit ? 0.02 : 1e-5;
 
     for (i32 iter = 0; iter < 12 && fit.error > 1e-8 && std::isfinite(fit.error); ++iter) {
         for (size_t i = 1; i < n; ++i) {
-            tangent[i] = cubicDerivative(cp, ts[i]);
-            scale[i] = std::min(ts[i] - ts[i - 1], ts[i + 1] - ts[i]);
+            rows[i].tangent = cubicDerivative(cp, ts[i]);
+            rows[i].scale = std::min(ts[i] - ts[i - 1], ts[i + 1] - ts[i]);
         }
         for (size_t i = 1; i < n; ++i) {
-            const Vec3d& a = dir[i];
-            const Vec3d& b = dir[i + 1];
+            const Vec3d& a = current[i].dir;
+            const Vec3d& b = current[i + 1].dir;
             const f64 cs = dot(a, b);
-            const f64 sn = std::max(1e-12, std::sin(phi[i]));
-            auto left = [&](const Vec3d& v) { return (dot(b, v) - cs * dot(a, v)) / (sn * len[i]); };
-            auto right = [&](const Vec3d& v) { return (cs * dot(b, v) - dot(a, v)) / (sn * len[i + 1]); };
-            lo[i] = (i == 1) ? 0.0 : left(tangent[i - 1]) * scale[i - 1];
-            hi[i] = (i == n - 1) ? 0.0 : right(tangent[i + 1]) * scale[i + 1];
-            diag[i] = -(left(tangent[i]) + right(tangent[i])) * scale[i];
+            const f64 sn = std::max(1e-12, std::sin(current[i].phi));
+            auto left = [&](const Vec3d& v) { return (dot(b, v) - cs * dot(a, v)) / (sn * current[i].len); };
+            auto right = [&](const Vec3d& v) { return (cs * dot(b, v) - dot(a, v)) / (sn * current[i + 1].len); };
+            rows[i].lo = (i == 1) ? 0.0 : left(rows[i - 1].tangent) * rows[i - 1].scale;
+            rows[i].hi = (i == n - 1) ? 0.0 : right(rows[i + 1].tangent) * rows[i + 1].scale;
+            rows[i].diag = -(left(rows[i].tangent) + right(rows[i].tangent)) * rows[i].scale;
         }
         f64 delta = 0.0;
         f64 weight = static_cast<f64>(n - 1);
         for (size_t i = 1; i < n; ++i) {
-            const f64 a = hi[i - 1];
-            const f64 b = diag[i];
-            const f64 c = lo[i + 1];
+            const f64 a = rows[i - 1].hi;
+            const f64 b = rows[i].diag;
+            const f64 c = rows[i + 1].lo;
             f64 d = a * a + b * b + c * c + damping * limit * limit;
-            f64 r = a * (fit.mean - phi[i - 1]) + b * (fit.mean - phi[i]) + c * (fit.mean - phi[i + 1]);
+            f64 r = a * (fit.mean - current[i - 1].phi) + b * (fit.mean - current[i].phi) + c * (fit.mean - current[i + 1].phi);
             f64 h = a + b + c;
             if (i == 1 && fit.head > 0.0) {
-                const Vec3d& pt = tangent[i];
-                const Vec3d& v = dir[1];
-                const f64 s = scale[i] / (len[1] * std::max(1e-12, std::sin(fit.first)));
+                const Vec3d& pt = rows[i].tangent;
+                const Vec3d& v = current[1].dir;
+                const f64 s = rows[i].scale / (current[1].len * std::max(1e-12, std::sin(fit.first)));
                 const f64 g = s * (std::cos(fit.first) * dot(v, pt) - dot(start, pt) / startLen);
                 d += g * g;
                 r -= g * fit.head;
             }
             if (i == n - 1 && fit.tail > 0.0) {
-                const Vec3d& pt = tangent[i];
-                const Vec3d& v = dir[n];
-                const f64 s = scale[i] / (len[n] * std::max(1e-12, std::sin(fit.last)));
+                const Vec3d& pt = rows[i].tangent;
+                const Vec3d& v = current[n].dir;
+                const f64 s = rows[i].scale / (current[n].len * std::max(1e-12, std::sin(fit.last)));
                 const f64 g = s * (dot(end, pt) / endLen - std::cos(fit.last) * dot(v, pt));
                 d += g * g;
                 r -= g * fit.tail;
             }
-            f64 l = a * diag[i - 1] + b * lo[i];
+            f64 l = a * rows[i - 1].diag + b * rows[i].lo;
             if (i > 2) {
-                const f64 z = hi[i - 1] * lo[i - 1];
-                B[i] = z / D[i - 2];
-                d -= B[i] * z;
-                l -= L[i - 1] * z;
-                r -= B[i] * rhs[i - 2];
-                h -= B[i] * ones[i - 2];
+                const f64 z = rows[i - 1].hi * rows[i - 1].lo;
+                rows[i].B = z / rows[i - 2].D;
+                d -= rows[i].B * z;
+                l -= rows[i - 1].L * z;
+                r -= rows[i].B * rows[i - 2].rhs;
+                h -= rows[i].B * rows[i - 2].ones;
             }
-            L[i] = (i > 1) ? l / D[i - 1] : 0.0;
-            D[i] = d - L[i] * l;
-            rhs[i] = r - L[i] * rhs[i - 1];
-            ones[i] = h - L[i] * ones[i - 1];
-            delta += (ones[i] * rhs[i] / D[i]) + phi[i] - fit.mean;
-            weight -= ones[i] * ones[i] / D[i];
+            rows[i].L = (i > 1) ? l / rows[i - 1].D : 0.0;
+            rows[i].D = d - rows[i].L * l;
+            rows[i].rhs = r - rows[i].L * rows[i - 1].rhs;
+            rows[i].ones = h - rows[i].L * rows[i - 1].ones;
+            delta += (rows[i].ones * rows[i].rhs / rows[i].D) + current[i].phi - fit.mean;
+            weight -= rows[i].ones * rows[i].ones / rows[i].D;
         }
         const f64 shift = std::min(limit - fit.mean, delta / std::max(1e-12, weight));
         f64 step = 1.0;
         for (size_t i = n - 1; i > 0; --i) {
-            const f64 tailTerm = (i + 2 < n) ? B[i + 2] * rhs[i + 2] : 0.0;
-            rhs[i] = (rhs[i] + shift * ones[i]) / D[i] - L[i + 1] * rhs[i + 1] - tailTerm;
-            if (std::abs(rhs[i]) > 0.45) step = std::min(step, 0.45 / std::abs(rhs[i]));
+            const f64 tailTerm = (i + 2 < n) ? rows[i + 2].B * rows[i + 2].rhs : 0.0;
+            rows[i].rhs = (rows[i].rhs + shift * rows[i].ones) / rows[i].D - rows[i + 1].L * rows[i + 1].rhs - tailTerm;
+            if (std::abs(rows[i].rhs) > 0.45) step = std::min(step, 0.45 / std::abs(rows[i].rhs));
         }
         bool accepted = false;
         for (i32 j = 0; j < 6; ++j, step *= 0.5) {
             trialTs[0] = ts[0];
             trialTs[n] = ts[n];
-            for (size_t i = 1; i < n; ++i) trialTs[i] = ts[i] + step * rhs[i] * scale[i];
-            const ChordFit trial = measure(trialTs, trialPhi, trialLen, trialDir);
+            for (size_t i = 1; i < n; ++i) trialTs[i] = ts[i] + step * rows[i].rhs * rows[i].scale;
+            const ChordFit trial = measure(trialTs, proposed);
             if (trial.cost < fit.cost) {
                 ts.swap(trialTs);
-                phi.swap(trialPhi);
-                len.swap(trialLen);
-                dir.swap(trialDir);
+                current.swap(proposed);
                 fit = trial;
                 accepted = true;
                 damping = std::max(1e-10, damping * 0.25);
@@ -524,7 +525,7 @@ f64 normalizeAngleDeg(f64 angleDeg) {
 
 f64 splineTurnIntegral(const Vec3d cp[4], f64 lo, f64 hi, f64 tolerance) {
     const TurnRate rate(cp);
-    return turnIntegralRate(rate, lo, hi, tolerance);
+    return turnIntegralRate(rate, lo, hi, rate(lo), rate(hi), tolerance);
 }
 
 namespace {
@@ -669,30 +670,14 @@ static void fitCubicBreaks(const Vec3d rel[4], f64 angle, std::vector<AdaptiveBr
 
     const TurnRate rate(rel);
 
-    std::vector<f64> stops;
-    stops.reserve(stationary.size() + 2);
-    stops.push_back(0.0);
-    for (f64 st : stationary) stops.push_back(st);
-    stops.push_back(1.0);
-    std::sort(stops.begin(), stops.end());
-
-    std::vector<TurnInterval> intervals;
-    for (size_t k = 1; k < stops.size(); ++k) {
-        const f64 a0 = stops[k - 1];
-        const f64 b0 = stops[k];
-        if (b0 - a0 > 1e-12) {
-            turnIntegralRate(rate, a0, b0, 1e-9, &intervals);
-        }
-    }
-
-    std::vector<TurnTableEntry> table;
-    table.reserve(intervals.size() + 1);
-    f64 total = 0.0;
-    table.push_back({0.0, 0.0});
-    for (const auto& iv : intervals) {
-        total += iv.theta;
-        table.push_back({iv.b, total});
-    }
+    std::vector<TurnTableEntry> table{{0., 0., rate(0.)}};
+    const auto append = [&](f64 end) {
+        const auto start = table.back();
+        if (end > start.t) turnIntegralRate(rate, start.t, end, start.slope, rate(end), 1e-9, &table);
+    };
+    for (f64 stop : stationary) append(stop);
+    append(1.);
+    const f64 total = table.back().theta;
 
     if (hasNear && total > 2.0 * kPiD + 1e-6) {
         outBreaks = std::move(nearBreaks);

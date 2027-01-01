@@ -84,7 +84,6 @@ public:
     // Registers main-thread fullscreen query/toggle callback used when JS calls ctx.control.fullscreen().
     void setFullscreenHandler(std::function<bool(std::optional<bool>)> handler);
 
-    bool isCompiledWithWebView2() const;
     bool isStarted() const { return threadStarted_.load(std::memory_order_acquire); }
     bool isRuntimeReady() const { return shellReady_.load(std::memory_order_acquire); }
     bool settlingControl() const { return deferScene_ && isRuntimeReady(); }

@@ -245,6 +245,11 @@ bool readSplinePatchSettings(const SplineAuthoringBlob& blob, SplinePatchMode& m
 
 struct RmfRibbonLayout;
 
+struct SplineDisplayPlan {
+    std::span<const u32> refined{};
+    u32 organic = 0;
+};
+
 struct SplinePatchOptions {
     SplinePatchMode     mode        = SplinePatchMode::Cad;
     u32                 subdiv      = 6;      // Full Organic resolution before display LOD
@@ -255,6 +260,7 @@ struct SplinePatchOptions {
     f64                 coordScale  = 1.0;
     std::weak_ptr<const RmfRibbonLayout>* outLayout = nullptr;
     patch_lod::Profile* outLodProfile = nullptr; // Optional synchronous full-plan output in mm.
+    std::vector<u32>* outRefinedEdges = nullptr; // CAD only, empty for ordinary angular sampling.
 };
 
 // Byte-for-byte compatible with index.html createFrameSplineCodec (SPL1 magic 0x31504c53).

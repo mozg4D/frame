@@ -241,6 +241,11 @@ class HostEffectContext {
 public:
     // Owned by the suspended diagnostics request. There is no geometry mirror.
     std::unique_ptr<replica::ReplicaDiagReport> replicaReport;
+    struct TimedRead {
+        SceneStore::TimedGraph graph;
+        std::vector<u32> pivots;
+    };
+    std::unique_ptr<TimedRead> timedGraph;
 
     // Both single and batched writes read the live row only after resolving
     // previous steps. This request has no scene, history or observer effects.
@@ -324,6 +329,7 @@ public:
         postEffects_.shrink_to_fit();
         replies_.clear();
         replicaReport.reset();
+        timedGraph.reset();
     }
 
     // Clears per-step request/reply state between batch steps while keeping accumulated postEffects_.
@@ -332,6 +338,7 @@ public:
         pendingRequests_.clear();
         replies_.clear();
         replicaReport.reset();
+        timedGraph.reset();
     }
 
     void clearPostEffects() {

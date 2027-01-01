@@ -53,12 +53,18 @@ std::optional<Projection> projection(size_t n, PointAt point) {
     return p;
 }
 
+// Starts of the two directed boundary chords that failed a sweep test.
+struct Crossing {
+    u32 first = kInvalidU32, second = kInvalidU32;
+};
+
 // Disjoint simple rings, in any order or winding. Ends are exclusive offsets
 // into points. An empty span of ends denotes one ring. Fill uses even-odd
 // parity. Output triangles are CCW and index the original samples, including
 // collinear ones. Bits 0, 1, 2 mark contour edges opposite corners 0, 1, 2.
 // Crossing or touching contours are invalid and leave no partial result.
 bool triangulate(std::span<const Vec2d> points, std::span<const u32> ends,
-                 std::vector<u32>& indices, std::vector<u8>* boundary = nullptr);
+                 std::vector<u32>& indices, std::vector<u8>* boundary = nullptr,
+                 Crossing* crossing = nullptr);
 
 } // namespace frame::planar

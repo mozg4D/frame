@@ -577,7 +577,7 @@ struct SceneStore::HierarchyFrames {
     const SceneStore& scene;
     std::unordered_map<u32, u32> aimed;
     std::vector<EntityId> pending;
-    std::vector<TimedTransform> samples;
+    std::vector<SceneFrame> samples;
 
     explicit HierarchyFrames(const SceneStore& source) : scene(source) {
         for (const auto& [raw, params] : scene.targetParams_) {
@@ -604,12 +604,12 @@ struct SceneStore::HierarchyFrames {
     }
 
     bool resolve() {
-        if (pending.size() != samples.size()) samples = scene.queryWorldTransforms(pending, std::nullopt);
+        if (pending.size() != samples.size()) samples = scene.queryWorldTransforms(pending);
         return samples.size() == pending.size();
     }
 
     const SceneFrame& world(u32 slot) const {
-        return samples.empty() ? scene.worldTransforms_[slot] : samples[aimed.at(slot)].world;
+        return samples.empty() ? scene.worldTransforms_[slot] : samples[aimed.at(slot)];
     }
 
     bool read(std::span<const u32> slots, const editor::HierarchyWrite& first,

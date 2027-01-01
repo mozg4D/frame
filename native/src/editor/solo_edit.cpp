@@ -67,39 +67,33 @@ bool SoloState::isSlotInSolo(u32 slot, std::span<const u32> parentSlots,
     return false;
 }
 
-bool projectSoloVisibility(const SoloState& solo,
-                           std::span<const Guid128> guids,
-                           std::span<editor::VisibilityRow> rows) noexcept {
+static bool projectSoloRows(const SoloState& solo, std::span<editor::VisibilityRow> rows,
+                            auto guidAt) noexcept {
     using V = editor::VisibilityRow;
-    if (!guids.empty()) {
-        if (guids.size() != rows.size()) return false;
-        if (!solo.active()) {
-            for (auto& row : rows) row.flags |= V::Solo;
-        } else {
-            for (size_t i = 0; i < rows.size(); ++i) {
-                if (solo.hasRoot(guids[i])) rows[i].flags |= V::Solo;
-                else rows[i].flags &= ~V::Solo;
-            }
+    if (!solo.active()) {
+        for (auto& row : rows) row.flags |= V::Solo;
+    } else {
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (solo.hasRoot(guidAt(i))) rows[i].flags |= V::Solo;
+            else rows[i].flags &= ~V::Solo;
         }
     }
     return editor::projectVisibility(rows);
 }
 
+bool projectSoloVisibility(const SoloState& solo,
+                           std::span<const Guid128> guids,
+                           std::span<editor::VisibilityRow> rows) noexcept {
+    if (guids.empty()) return editor::projectVisibility(rows);
+    if (guids.size() != rows.size()) return false;
+    return projectSoloRows(solo, rows, [&](size_t i) { return guids[i]; });
+}
+
 bool projectSoloVisibilityBytes(const SoloState& solo,
                                 const u8* wireGuids,
                                 std::span<editor::VisibilityRow> rows) noexcept {
-    using V = editor::VisibilityRow;
-    if (!solo.active()) {
-        for (auto& row : rows) row.flags |= V::Solo;
-    } else {
-        if (!wireGuids && !rows.empty()) return false;
-        for (size_t i = 0; i < rows.size(); ++i) {
-            const Guid128 g = Guid128::fromWireBytes(wireGuids + i * 16u);
-            if (solo.hasRoot(g)) rows[i].flags |= V::Solo;
-            else rows[i].flags &= ~V::Solo;
-        }
-    }
-    return editor::projectVisibility(rows);
+    if (solo.active() && !wireGuids && !rows.empty()) return false;
+    return projectSoloRows(solo, rows, [&](size_t i) { return Guid128::fromWireBytes(wireGuids + i * 16u); });
 }
 
 } // namespace frame::editor::solo
