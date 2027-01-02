@@ -274,10 +274,10 @@ export async function webSyncContractChecks(options = {}) {
       const f32Prefix = String(Math.fround(Number(coeff))).slice(0, 8);
       assert.ok(html.includes(f32Prefix), 'index.html AgX WGSL missing f32 coeff ' + f32Prefix);
     }
-    // Verify zero drift between native/shaders/shared/*.slang and all 18 synced WGSL blocks in index.html
+    // Verify zero drift between native/shaders/shared/*.slang and all 19 synced WGSL blocks in index.html
     const slangSync = syncSlangWgsl({write: false});
     assert.equal(slangSync.ok, true, 'Slang -> WGSL sync drifted: ' + JSON.stringify(slangSync));
-    assert.equal(slangSync.blockCount, 18, 'Expected all 18 Slang -> WGSL synced blocks in index.html');
+    assert.equal(slangSync.blockCount, 19, 'Expected all 19 Slang -> WGSL synced blocks in index.html');
     assert.ok(!existsSync(join(root, 'native/cmake/pack_patch.py')), 'Legacy pack_patch.py regex generator must stay removed');
     for (const uniteFile of ['frame_unite_raster.slang', 'frame_unite_filter.slang', 'frame_unite_restore.slang', 'frame_unite_qef.slang', 'frame_unite_relax.slang']) {
       assert.ok(existsSync(join(root, 'native/shaders/shared', uniteFile)), 'Missing shared Unite Slang shader ' + uniteFile);

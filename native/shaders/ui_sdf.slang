@@ -77,97 +77,8 @@ inline float sdTriangle(float2 p, float2 p0, float2 p1, float2 p2) {
     return -sqrt(d.x) * (d.y >= 0.0f ? 1.0f : -1.0f);
 }
 
-// Matches index.html renderBaseMatToCanvas studio sphere preview!
-inline float3 sampleHtmlStudioEnv(float2 uv, float blurNorm) {
-    float v = saturate(uv.y);
-    float3 envRamp;
-    if (v < 0.35f) {
-        envRamp = lerp(float3(0.667f, 0.667f, 0.667f), float3(0.400f, 0.400f, 0.400f), v / 0.35f);
-    } else if (v < 0.65f) {
-        envRamp = lerp(float3(0.400f, 0.400f, 0.400f), float3(0.165f, 0.165f, 0.165f), (v - 0.35f) / 0.30f);
-    } else {
-        envRamp = lerp(float3(0.165f, 0.165f, 0.165f), float3(0.039f, 0.039f, 0.039f), (v - 0.65f) / 0.35f);
-    }
-    float spotRad = 0.34375f + blurNorm;
-    float d = length(uv - float2(0.28125f, 0.1875f));
-    float spotA = saturate(1.0f - d / max(spotRad, 1e-4f)) * 0.85f * (0.34375f / max(spotRad, 1e-4f));
-    return envRamp + float3(1.0f, 1.0f, 0.961f) * spotA;
-}
-
-inline float4 shadeMaterialSphere(float2 uv, UiQuad q) {
-    float2 p = uv * 2.0f - 1.0f;
-    float r2 = dot(p, p);
-    float distPx = (sqrt(max(r2, 0.0f)) - 1.0f) * 0.5f * min(q.rectPx.z - q.rectPx.x, q.rectPx.w - q.rectPx.y);
-    float cov = saturate(0.5f - distPx);
-    if (cov <= 0.001f) return float4(0, 0, 0, 0);
-
-    float hDeg = q.uvRect.x;
-    float sPct = q.uvRect.y;
-    float lPct = q.uvRect.z;
-    float opac = saturate(q.uvRect.w * 0.01f);
-
-    float rough = saturate(float(q.pad0 & 0xFFu) / 255.0f);
-    float metal = saturate(float((q.pad0 >> 8u) & 0xFFu) / 255.0f);
-    float emm   = float((q.pad0 >> 16u) & 0xFFu) / 255.0f;
-    float sss   = saturate(float((q.pad0 >> 24u) & 0xFFu) / 255.0f);
-    float ior   = max(1.0f, asfloat(q.pad1));
-
-    float3 base = frameHslToSrgb(hDeg, sPct, lPct);
-    float reflection = pow((ior - 1.0f) / (ior + 1.0f), 2.0f);
-    float blurNorm = pow(rough, 1.5f) * (20.0f / 53.0f);
-    float bodyAlpha = saturate(1.0f - opac);
-
-    float3 envCol = sampleHtmlStudioEnv(uv, blurNorm);
-    float att = 1.0f - metal * (1.0f - rough * 0.3f);
-    float3 layerCol = sqrt(max(base * 0.5f, 0.0f)) * att;
-    layerCol += envCol * (2.5f * reflection + metal);
-    layerCol *= 1.0f + metal * (base - 1.0f);
-    if (q.pad2 != kInvalidVisId) {
-        Texture2D<float4> albedoTex = ResourceDescriptorHeap[q.pad2];
-        float4 ts = albedoTex.Sample(gSampLinearClamp, uv);
-        layerCol *= ts.rgb;
-    }
-    if (emm > 0.0f) {
-        layerCol += base * emm;
-    }
-    if (sss > 0.0f) {
-        float rimT = saturate(length(p));
-        layerCol += base * ((1.0f - metal) * 0.42f * sss * rimT);
-    }
-
-    bool darkBg = ((q.kindAndTex & 0x100u) != 0u);
-    float3 outCol = darkBg ? float3(0.149f, 0.149f, 0.149f) : float3(0.0f, 0.0f, 0.0f);
-    float  outA   = darkBg ? 1.0f : 0.0f;
-    outCol = outCol * (1.0f - bodyAlpha) + saturate(layerCol) * bodyAlpha;
-    outA   = outA + bodyAlpha * (1.0f - outA);
-
-    if (opac > 0.0f && (reflection > 0.0f || metal > 0.0f)) {
-        float glassReflect = opac * (metal + (1.0f - metal) * min(1.5f, reflection / 0.04f));
-        float envA = min(1.0f, opac * 0.85f);
-        outCol += envCol * (1.8f * reflection + metal * 0.8f) * envA;
-        outA = saturate(outA + envA * 0.35f);
-
-        float radDist = length(p);
-        float rimA = min(0.85f, glassReflect * (0.55f - 0.30f * rough));
-        float fMid = smoothstep(0.4f, 1.0f, radDist);
-        float3 rimCol = lerp(0.7f + 0.3f * base, float3(1.0f, 1.0f, 1.0f), fMid);
-        float  rimW   = lerp(0.25f, 1.0f, fMid) * rimA * fMid;
-        outCol += rimCol * rimW;
-        outA = saturate(outA + rimW);
-    }
-
-    float specAlpha = (reflection > 0.0f || metal > 0.0f) ? 1.0f : bodyAlpha;
-    if (specAlpha > 0.0f) {
-        float specRad = (2.0f + 1000.0f * pow(rough, 5.0f)) / 53.0f;
-        float hl = (1.0f - pow(rough, 0.2f)) * (metal + (1.0f - metal) * reflection / 0.04f);
-        float dSpec = length(uv - float2(0.396f, 0.377f));
-        float specW = saturate(1.0f - dSpec / max(specRad, 1e-4f));
-        outCol += float3(hl, hl, hl) * (specW * specAlpha);
-        outA = saturate(outA + hl * specW * specAlpha * (darkBg ? 0.0f : 0.5f));
-    }
-
-    return float4(saturate(outCol), saturate(outA) * cov);
-}
+// Analytic HSL gradient, checkerboard, studio env and 3D PBR material sphere helpers
+// live in shared/frame_ui_math.slang (shared by DX12 SM 6.6 and WebGPU WGSL).
 
 struct UiPixel {
     float4 source : SV_Target0;
@@ -219,8 +130,16 @@ UiPixel psUiQuad(UiVertOut pin) {
         return uiPixel(ts.rgb*fill.rgb,fill.a*orderedMask(mask,ts.a),ts.a*fill.a);
     }
     if (kind==7u) {
-        float4 sp=shadeMaterialSphere(pin.uv,q);
-        return uiPixel(sp.rgb,edgeMask(sp.a,-ddx_fine(sp.a)),sp.a);
+        bool darkBg = ((q.kindAndTex & 0x100u) != 0u);
+        bool hasAlbedo = (q.pad2 != kInvalidVisId);
+        float3 albedoRgb = float3(1.0f, 1.0f, 1.0f);
+        if (hasAlbedo) {
+            Texture2D<float4> albedoTex = ResourceDescriptorHeap[q.pad2];
+            albedoRgb = albedoTex.Sample(gSampLinearClamp, pin.uv).rgb;
+        }
+        float4 sp = frameUiMaterialSphere(pin.uv, q.rectPx.zw - q.rectPx.xy, q.uvRect,
+                                          q.pad0, asfloat(q.pad1), darkBg, hasAlbedo, albedoRgb);
+        return uiPixel(sp.rgb, edgeMask(sp.a, -ddx_fine(sp.a)), sp.a);
     }
 
     float2 center=(q.rectPx.xy+q.rectPx.zw)*.5f;
@@ -235,17 +154,9 @@ UiPixel psUiQuad(UiVertOut pin) {
         Texture2D<float4> tex=ResourceDescriptorHeap[NonUniformResourceIndex(q.kindAndTex>>8u)];
         col=tex.Sample(gSampLinearClamp,pin.uv)*fill;
     } else if(kind==6u) {
-        float t=pin.uv.x;
-        float h=q.uvRect.x,s=q.uvRect.y,l=q.uvRect.z;
-        int axis=int(q.uvRect.w+.5f);
-        if(axis==0) h+=(t-.5f)*60;
-        else if(axis==1) s=clamp(s+(t-.5f)*100,0.f,100.f);
-        else l=clamp(l+(t-.5f)*100,0.f,100.f);
-        col=float4(frameHslToSrgb(h,s,l),fill.a);
+        col=frameUiHslGrad(pin.uv.x,q.uvRect.x,q.uvRect.y,q.uvRect.z,int(q.uvRect.w+.5f),fill.a);
     } else if(kind==8u) {
-        float cell=max(q.borderWidthPx,4.f);
-        int2 idx=int2(floor((pin.pxPos-q.rectPx.xy)/cell));
-        if (((idx.x+idx.y)&1)!=0) col=unpackRgba8(q.borderRgba8);
+        col=frameUiChecker(pin.pxPos-q.rectPx.xy,q.borderWidthPx,fill,unpackRgba8(q.borderRgba8));
     }
     float4 border=unpackRgba8(q.borderRgba8);
     float width=kind==8u?0:q.borderWidthPx;

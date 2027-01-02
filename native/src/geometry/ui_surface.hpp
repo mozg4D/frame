@@ -10,13 +10,17 @@ namespace frame::ui {
 // Records borrow one UTF-8 pool per submission. Coordinates are logical pixels
 // on input. All rounded clip and raster edges are in physical pixels on output.
 struct Widget {
-    enum Kind : u32 { Box, Label, Icon, BrowserRow, Tag, Field, Button, Menu, Clip, Property, TagRange };
+    enum Kind : u32 {
+        Box, Label, Icon, BrowserRow, Tag, Field, Button, Menu, Clip, Property, TagRange,
+        HslGrad, MatSphere, Checker
+    };
     u32 kind, flags, color, accent;
     f32 x, y, width, height;
     u32 offset, length, arg0, arg1;
     f32 shift, pan, extra, size;
 };
 static_assert(sizeof(Widget)==64);
+static_assert(Widget::HslGrad==11 && Widget::MatSphere==12 && Widget::Checker==13);
 
 struct Surface {
     GlyphAtlas atlas;
@@ -147,7 +151,15 @@ struct Surface {
         box(r,bounds,palette::kBgDark);
         switch(w.flags&7) {
             case 0:
-                label(value,r,bounds,color,size);
+                if (w.flags&512) {
+                    const bool disabled=(w.flags&256)!=0;
+                    const u32 bg=disabled?0u:(pressed?palette::kBgActiveBtn:(w.accent?w.accent:(hover?0xff353535u:0xff242424u)));
+                    const u32 border=disabled?0xff292929u:(pressed?palette::kBorderActive:0xff454545u);
+                    box(r,bounds,bg,4,border,1);
+                    label(value,r,bounds,color,size,true);
+                } else {
+                    label(value,r,bounds,color,size,(w.flags&1024)!=0);
+                }
                 break;
             case 1: {
                 const auto look=choiceAppearance(pressed,hover||focus);
@@ -157,8 +169,12 @@ struct Surface {
             }
             case 2:
                 box(r,bounds,hover?palette::kMenuHover:0xff111111,4);
-                label(value,{r.x,r.y,r.z-px(14),r.w},bounds,color,size,false,px(4));
-                label("↕",{r.z-px(14),r.y,r.z,r.w},bounds,palette::kTextDim,size,true);
+                if (w.flags&256) {
+                    label(value,r,bounds,color,size,false,px(4));
+                } else {
+                    label(value,{r.x,r.y,r.z-px(14),r.w},bounds,color,size,false,px(4));
+                    label("↕",{r.z-px(14),r.y,r.z,r.w},bounds,palette::kTextDim,size,true);
+                }
                 break;
             case 3:
                 if (focus) {
@@ -171,6 +187,43 @@ struct Surface {
                     label(value,r,bounds,color,size,false,r.z-r.x-width-px(3));
                 }
                 break;
+            case 4: {
+                const u32 sub=(w.flags>>8)&3u;
+                if (sub==0) {
+                    if (w.flags&1024) {
+                        label(value,r,bounds,color,size,false,px(w.shift));
+                    } else {
+                        const auto width=atlas.measureUtf8(value,FontKind::Mono,size).x;
+                        label(value,r,bounds,color,size,false,r.z-r.x-width-px(3));
+                    }
+                } else if (sub==1) {
+                    box(r,bounds,hover?palette::kMenuHover:0xff141414u,4,pressed?palette::kMatCardSel:0xff383838u,1);
+                    if (w.flags&1024) label(value,r,bounds,color,size,true);
+                    else label(value,{r.x,r.y,std::max(r.x,r.z-px(4)),r.w},bounds,color,size,false,px(4));
+                } else if (sub==2) {
+                    box(r,bounds,0xff151515u,3,0xff333333u,1);
+                    const f32 frac=std::isfinite(w.shift)?std::clamp(w.shift,0.f,1.f):0.f;
+                    const f32 inset=(r.z-r.x>px(3) && r.w-r.y>px(3))?px(1):0.f;
+                    const f32 fillW=std::round(frac*std::max(0.f,(r.z-r.x)-inset*2.f));
+                    if (fillW>0.f) {
+                        box({r.x+inset,r.y+inset,r.x+inset+fillW,r.w-inset},crop(r,bounds),
+                            w.accent?w.accent:palette::kMatCardSel,2);
+                    }
+                    if (!value.empty()) label(value,r,bounds,color,size,true);
+                } else {
+                    if (focus) {
+                        box(r,bounds,0xff111111u,4,palette::kMatCardSel,1);
+                        w.flags=2;
+                        w.color=0xffffffffu;
+                        w.accent=0;
+                        field(w,r,value,size);
+                    } else {
+                        box(r,bounds,0xff111111u,4,hover?0xff454545u:0xff282828u,1);
+                        label(value,{r.x,r.y,std::max(r.x,r.z-px(3)),r.w},bounds,color,size,false,px(3));
+                    }
+                }
+                break;
+            }
         }
     }
     void paint(std::span<Widget> widgets,std::string_view pool,f32 width,f32 height,f32 dpr) {
@@ -211,6 +264,44 @@ struct Surface {
                     break;
                 }
                 case Widget::Field: field(w,r,text,px(14));break;
+                case Widget::HslGrad: {
+                    GpuUiQuad q{};
+                    q.rectPx=r;
+                    q.clipRectPx=bounds;
+                    q.uvRect={w.shift,w.pan,w.extra,w.size};
+                    q.colorRgba8=w.color?w.color:0xffffffffu;
+                    q.borderRgba8=w.accent;
+                    q.radiusPx=px(f32(w.arg0));
+                    q.borderWidthPx=px(f32(w.arg1));
+                    q.kindAndTex=6u;
+                    quads.push_back(q);
+                    break;
+                }
+                case Widget::MatSphere: {
+                    GpuUiQuad q{};
+                    q.rectPx=r;
+                    q.clipRectPx=bounds;
+                    q.uvRect={w.shift,w.pan,w.extra,w.size};
+                    q.colorRgba8=w.color?w.color:0xffffffffu;
+                    q.kindAndTex=7u|((w.flags&1u)?0x100u:0u);
+                    q.pad0=w.arg0;
+                    q.pad1=w.arg1;
+                    q.pad2=w.accent;
+                    quads.push_back(q);
+                    break;
+                }
+                case Widget::Checker: {
+                    GpuUiQuad q{};
+                    q.rectPx=r;
+                    q.clipRectPx=bounds;
+                    q.colorRgba8=w.color;
+                    q.borderRgba8=w.accent;
+                    q.radiusPx=px(w.shift);
+                    q.borderWidthPx=px(w.size>0?w.size:6.f);
+                    q.kindAndTex=8u;
+                    quads.push_back(q);
+                    break;
+                }
                 default: break;
             }
         }

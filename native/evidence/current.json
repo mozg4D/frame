@@ -1,7 +1,7 @@
 {
   "stage": "current",
-  "revision": "7cd1d11867119633571a39b6e94d0b70db9efd5e",
-  "coreSourceId": "6b235c9d6c7796481afb6918b40b541256adc68a810a54e0d67a299f9e7f196e",
+  "revision": "47537e346cf19e88069fa6792d3c3412b3fd53b8",
+  "coreSourceId": "5f7977847f2de09ed33e7e8cd93199a1d89715df66b1679ead6b1fef4f7641f2",
   "device": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
   "browser": {
     "vendor": "nvidia",
@@ -10,14 +10,14 @@
     "dpr": 1
   },
   "source": {
-    "files": 410,
-    "scopes": 19978,
+    "files": 413,
+    "scopes": 19987,
     "sites": {
-      "call": 138926,
+      "call": 139061,
       "entry": 766,
-      "write": 58863,
-      "mutator": 33670,
-      "case": 1886,
+      "write": 58891,
+      "mutator": 33711,
+      "case": 1890,
       "conditional": 110
     },
     "scriptBlocks": 24,
@@ -26,8 +26,8 @@
       "polygonWorker/worker"
     ],
     "recoveries": 14,
-    "sourceSHA256": "7a3b5a9fd9e3d07cb2d8138a1ecf4dd2384cb36e2e78734d29b04b431c4a3597",
-    "sitesSHA256": "a353892b831472493937a6cd0bfda8827f669864a1414316597e8e81d5e81493"
+    "sourceSHA256": "36ced774177dcd38af34b86e1508ef6ac483b14dcb8395cbaff7375ae60ab8c2",
+    "sitesSHA256": "12246b95ec236599a7c67788903c6f8bb66b43a6968804b159720f74fa274629"
   },
   "public": {
     "live": {
@@ -52,8 +52,8 @@
     }
   },
   "links": {
-    "nativeMap": "c6f5c913ebfea8919674e7f8dfbe28274ef3a6547670a9ac51f5eb3a0a73aaac",
-    "wasmMap": "c7b3d2b3487b82e796ad19a54e1fb3e0f3aace5db9453759cf25365caec18d56",
+    "nativeMap": "64f87cd968aa74cb3954d742ffe788d8d55cda9a270e29e4932ff6477d983c42",
+    "wasmMap": "54195978edace4a40ecb9addcfeab6bcfe1f13997cd6a2e9588fba606a77fd1a",
     "hardwareSelection": {
       "symbol": "frame::parametric::chooseHardware",
       "wasmExports": [
@@ -1245,7 +1245,7 @@
       "wasmExport": "frame_wasm_edit_hierarchy_v1",
       "wasmStandalone": true
     },
-    "mappedPE": "8653495278fb80ef7f8ca3f4ced6ba6369d3dc3a10332485e6ee62e68db58fca",
+    "mappedPE": "4e1325b5c467609bb463056581b0053cf7c7082b5316f700c0ee400e1e6122c2",
     "mappedText": "85348028f3706c521eb7ad96e771465d09f2f88af8d5c763f97945d5d3cda248",
     "shippedText": "85348028f3706c521eb7ad96e771465d09f2f88af8d5c763f97945d5d3cda248",
     "sameCode": true,
@@ -3773,17 +3773,17 @@
       "The browser binds live PSR intervals and implicit pivots. Synchronous plug-in queries can precede session sync": [
         {
           "file": "index.html",
-          "line": 46901,
+          "line": 50571,
           "via": "function readTimedChannels("
         },
         {
           "file": "index.html",
-          "line": 46966,
+          "line": 50636,
           "via": "function pluginSampleTransforms("
         },
         {
           "file": "index.html",
-          "line": 46927,
+          "line": 50597,
           "via": "FrameWasmCore.animTimedGraph("
         },
         {
@@ -3795,17 +3795,17 @@
       "FrameValue marshals live JS values to/from the C++23 FrameValue WASM codec": [
         {
           "file": "index.html",
-          "line": 6811,
+          "line": 7351,
           "via": "function createValues(){"
         },
         {
           "file": "index.html",
-          "line": 6820,
+          "line": 7360,
           "via": "function marshal(input,replacer,command){"
         },
         {
           "file": "index.html",
-          "line": 6967,
+          "line": 7507,
           "via": "new constructors[kind]"
         },
         {
@@ -3822,17 +3822,17 @@
       "WebGPU traverses explicit BVH nodes and DXR builds driver acceleration structures": [
         {
           "file": "index.html",
-          "line": 34397,
+          "line": 37974,
           "via": "function buildWasmBLAS("
         },
         {
           "file": "index.html",
-          "line": 5083,
+          "line": 5086,
           "via": "globalThis.frameWasm.buildTLAS("
         },
         {
           "file": "index.html",
-          "line": 1790,
+          "line": 1793,
           "via": "function makeBVHWorker("
         },
         {
@@ -3849,17 +3849,17 @@
       "Browser WheelEvent units and Win32 wheel detents enter different event queues": [
         {
           "file": "index.html",
-          "line": 66135,
+          "line": 69818,
           "via": "onNavigation('wheel',event=>{"
         },
         {
           "file": "index.html",
-          "line": 66137,
+          "line": 69820,
           "via": "FrameWasmCore.wheelPixels(event,canvas.clientHeight)"
         },
         {
           "file": "index.html",
-          "line": 42112,
+          "line": 45689,
           "via": "wheelPixels(event,height){"
         },
         {
@@ -3871,12 +3871,12 @@
       "The graphics host owns resource fences, LOD installation and draw scheduling": [
         {
           "file": "index.html",
-          "line": 72601,
+          "line": 76284,
           "via": "async function runFastPatchLodQueue("
         },
         {
           "file": "index.html",
-          "line": 71955,
+          "line": 75638,
           "via": "function bindFastPatchLodToMesh("
         },
         {
@@ -3886,57 +3886,57 @@
         },
         {
           "file": "index.html",
-          "line": 53348,
+          "line": 57031,
           "via": "function encodeWireRaster("
         },
         {
           "file": "index.html",
-          "line": 53176,
+          "line": 56859,
           "via": "fn shortRow("
         },
         {
           "file": "index.html",
-          "line": 53169,
+          "line": 56852,
           "via": "fn rasterEdge("
         },
         {
           "file": "index.html",
-          "line": 53461,
+          "line": 57144,
           "via": "out.draw(3,Math.ceil(row.edges/16))"
         },
         {
           "file": "index.html",
-          "line": 53460,
+          "line": 57143,
           "via": "out.draw(3,Math.ceil(row.edges/2),0,256)"
         },
         {
           "file": "index.html",
-          "line": 45197,
+          "line": 48867,
           "via": "fn wirePair("
         },
         {
           "file": "index.html",
-          "line": 53463,
+          "line": 57146,
           "via": "if(stable)target.bundle=out.finish()"
         },
         {
           "file": "index.html",
-          "line": 53182,
+          "line": 56865,
           "via": "let stride=1u<<shift;"
         },
         {
           "file": "index.html",
-          "line": 45469,
+          "line": 49139,
           "via": "function topologyGroups("
         },
         {
           "file": "index.html",
-          "line": 45257,
+          "line": 48927,
           "via": "edgeKinds: edgeAdjacency"
         },
         {
           "file": "index.html",
-          "line": 45192,
+          "line": 48862,
           "via": "fn emitsEdge("
         },
         {
@@ -3948,14 +3948,14 @@
       "WebGPU device acquisition belongs to the browser": [
         {
           "file": "index.html",
-          "line": 1080,
+          "line": 1083,
           "via": "navigator.gpu.requestAdapter("
         }
       ],
       "The browser and desktop supply different file grants and paths": [
         {
           "file": "index.html",
-          "line": 21677,
+          "line": 22393,
           "via": "function pickerTarget("
         },
         {
@@ -3967,12 +3967,12 @@
       "JS must reject accessors before reading user values": [
         {
           "file": "index.html",
-          "line": 12203,
+          "line": 12911,
           "via": "function frameCopyJson(input"
         },
         {
           "file": "index.html",
-          "line": 12249,
+          "line": 12957,
           "via": "JSON accessors and hidden properties"
         }
       ],
@@ -4429,10 +4429,10 @@
       "Separate ID sort in the native author getters and replace projection": "G11-06"
     },
     "sourceBytes": {
-      "applicationJs": 3928446,
+      "applicationJs": 3950655,
       "frameWasmCore": 528362,
       "desktopCpp": 2295200,
-      "headers": 1979814,
+      "headers": 1984157,
       "commonCpp": 7807108,
       "wasmAdapterCpp": 885337
     }
@@ -4442,15 +4442,15 @@
     "atomic": 510
   },
   "pluginReportSHA256": "256ecdb855603111aaf5f131b69e15a29fe068dda793523dcfa349c1264fdb6a",
-  "routes": 49247,
+  "routes": 49269,
   "byWork": {
     "U6": 3098,
     "U0\u2013U2": 25,
     "U10": 1832,
-    "U9": 3150,
-    "U4": 12302,
-    "U5": 3506,
-    "U8": 9125,
+    "U9": 3151,
+    "U4": 12316,
+    "U5": 3510,
+    "U8": 9128,
     "U7": 4465,
     "U2\u2013U3": 149,
     "U3": 10032,
@@ -4468,24 +4468,24 @@
     "U2": 1331
   },
   "dispositions": {
-    "pending": 48405,
+    "pending": 48427,
     "shared": 755,
     "adapter": 87
   },
   "artifacts": {
     "index.html": {
-      "bytes": 9542653,
-      "sha256": "57dce91f69103759f2d1618a38823eb19d36c093b62cb6b80a737a35e6a6ff8d"
+      "bytes": 9647532,
+      "sha256": "6e4b091d4b4e0f8581c849191d2a5a9b93cb603d6ced0c6ecc801b291e85e390"
     },
     "frame-sw.js": {
       "bytes": 5829,
-      "sha256": "e430f65a78e86acaafeb3ada408e6c9e8c70b49c85e04d76be87fb5400d8d4e0"
+      "sha256": "afae3a623a44b6f8d625c6872cf99e8bf68d5cd5cde3a0c89e9aaa11e536e774"
     },
     "Frame.exe": {
-      "bytes": 34254861,
-      "sha256": "8653495278fb80ef7f8ca3f4ced6ba6369d3dc3a10332485e6ee62e68db58fca"
+      "bytes": 34268339,
+      "sha256": "4e1325b5c467609bb463056581b0053cf7c7082b5316f700c0ee400e1e6122c2"
     }
   },
-  "reportSHA256": "ea60fe32cd060ceb11a1c5d9228656928f4aa70dad66be734bd21724c4be098a",
+  "reportSHA256": "aa21bf1a970403c74d2990f6d9ca9bf1b9fbd1b75775b04019afed7343df33b9",
   "problems": []
 }

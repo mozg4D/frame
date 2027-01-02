@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Single source of truth generator & drift verifier for Slang -> WebGPU WGSL blocks in index.html.
-// Compiles both shared math helper blocks (wgsl_sync_exports.slang) and full multi-entry Unite
-// compute shader modules (native/shaders/shared/frame_unite_*.slang) via Slang -> WGSL.
+// Compiles shared math helper blocks (wgsl_sync_exports.slang) and full multi-entry compute
+// shader modules (Unite, NormalMap, FastPatch) via Slang -> WGSL.
 // Usage:
 //   node tools/sync-slang-wgsl.mjs --write   # Recompile via slangc and update index.html blocks
 //   node tools/sync-slang-wgsl.mjs --check   # Verify zero drift (source + body hashes always; live slangc when present)
@@ -302,10 +302,14 @@ const TARGETS = [
       const df0 = findByPrefix(decls, 'fn', 'frameDielectricF0').name;
       const eb = findByPrefix(decls, 'fn', 'frameViewportEnvBrdf').name;
       const gs = findByPrefix(decls, 'fn', 'frameStudioGlassSpecular').name;
+      const ign = findByPrefix(decls, 'fn', 'frameIgn').name;
+      const di = findByPrefix(decls, 'fn', 'frameApplyDisplayDither8').name;
       return [
         `fn frameDielectricF0(base: vec3f, metal: f32, ior: f32) -> vec3f { return ${df0}(base, metal, ior); }`,
         `fn frameViewportEnvBrdf(f0: vec3f, rough: f32, nv: f32) -> vec3f { return ${eb}(f0, rough, nv); }`,
         `fn frameStudioGlassSpecular(specLin: vec3f, ao: f32) -> vec3f { return ${gs}(specLin, ao); }`,
+        `fn frameIgn(px: vec2u, frameIdx: u32) -> f32 { return ${ign}(px, frameIdx); }`,
+        `fn frameApplyDisplayDither8(col: vec3f, px: vec2u) -> vec3f { return ${di}(col, px); }`,
       ].join('\n');
     },
   },
@@ -359,9 +363,24 @@ const TARGETS = [
     },
   },
   {
+    id: 'viewport-oct-normal',
+    entry: 'csSyncOctNormal',
+    sources: ['shared/frame_pbr.slang', 'shared/frame_studio.h', 'shared/wgsl_sync_exports.slang'],
+    wrap(decls) {
+      const pk = findByPrefix(decls, 'fn', 'framePackOctNormal16').name;
+      const up = findByPrefix(decls, 'fn', 'frameUnpackOctNormal16').name;
+      const dc = findByPrefix(decls, 'fn', 'frameDecodeOctNormal').name;
+      return [
+        `fn framePackOctNormal16(n: vec3f) -> u32 { return ${pk}(n); }`,
+        `fn frameUnpackOctNormal16(packed: u32) -> vec3f { return ${up}(packed); }`,
+        `fn frameDecodeOctNormal(o: vec2f) -> vec3f { return ${dc}(o); }`,
+      ].join('\n');
+    },
+  },
+  {
     id: 'ui-sdf-lcd',
     entry: 'csSyncUiSdf',
-    sources: ['shared/frame_ui_math.slang', 'shared/wgsl_sync_exports.slang'],
+    sources: ['shared/frame_ui_math.slang', 'shared/frame_color.h', 'shared/wgsl_sync_exports.slang'],
     wrap(decls) {
       const paintSt = findByPrefix(decls, 'struct', 'FrameUiPaint');
       const paintFields = parseStructFields(paintSt.text);
@@ -371,123 +390,53 @@ const TARGETS = [
       const px = findByPrefix(decls, 'fn', 'frameUiPixel').name;
       const sdf = findByPrefix(decls, 'fn', 'frameUiRoundedBoxSdf').name;
       const box = findByPrefix(decls, 'fn', 'frameUiRoundedBoxComposite').name;
+      const hg = findByPrefix(decls, 'fn', 'frameUiHslGrad').name;
+      const ck = findByPrefix(decls, 'fn', 'frameUiChecker').name;
+      const sp = findByPrefix(decls, 'fn', 'frameUiMaterialSphere').name;
       return [
         `struct Paint { source: vec4f, coverage: vec4f };`,
         `fn ordered(rgb: vec3f, gray: f32, stripes: u32) -> vec3f { return ${om}(rgb, gray, stripes); }`,
         `fn edge(gray: f32, dx: f32, stripes: u32) -> vec3f { return ${em}(gray, dx, stripes); }`,
         `fn ink(rgb: vec3f, mask: vec3f, a: f32) -> Paint { let p = ${px}(rgb, mask, a); return Paint(p.${paintFields[0].name}, p.${paintFields[1].name}); }`,
         `fn roundedBoxComposite(delta: vec2f, halfSize: vec2f, radius: f32, borderWidth: f32, fill: vec4f, border: vec4f, stripes: u32) -> Paint { let p = ${box}(${sdf}(delta, halfSize, radius), borderWidth, fill, border, stripes); return Paint(p.${paintFields[0].name}, p.${paintFields[1].name}); }`,
+        `fn uiHslGrad(t: f32, h: f32, s: f32, l: f32, axis: i32, alpha: f32) -> vec4f { return ${hg}(t, h, s, l, axis, alpha); }`,
+        `fn uiChecker(relPx: vec2f, cellPx: f32, cellA: vec4f, cellB: vec4f) -> vec4f { return ${ck}(relPx, cellPx, cellA, cellB); }`,
+        `fn uiMaterialSphere(uv: vec2f, sizePx: vec2f, hsla: vec4f, packedPbr: u32, ior: f32, darkBg: bool, hasAlbedo: bool, albedoRgb: vec3f) -> vec4f { return ${sp}(uv, sizePx, hsla, packedPbr, ior, darkBg, hasAlbedo, albedoRgb); }`,
       ].join('\n');
     },
   },
   {
-    id: 'fast-patch-common',
-    entry: 'csSyncPatchCommon',
-    sources: ['shared/frame_patch_math.slang', 'shared/wgsl_sync_exports.slang'],
-    wrap(decls) {
-      const cubSt = findByPrefix(decls, 'struct', 'FpCubic');
-      const cubFields = parseStructFields(cubSt.text);
-      const revSt = findByPrefix(decls, 'struct', 'FpRevolution');
-      const revFields = parseStructFields(revSt.text);
-      const triSt = findByPrefix(decls, 'struct', 'FpTriCorner');
-      const triFields = parseStructFields(triSt.text);
-      if (cubFields.length !== 4 || revFields.length !== 3 || triFields.length !== 4) {
-        throw new Error(`Unexpected FastPatch common struct fields`);
-      }
-      const su = findByPrefix(decls, 'fn', 'fpSafeUnit').name;
-      const sn = findByPrefix(decls, 'fn', 'fpSafeNorm').name;
-      const pv = findByPrefix(decls, 'fn', 'fpPerpVec').name;
-      const s5 = findByPrefix(decls, 'fn', 'fpS5').name;
-      const be = findByPrefix(decls, 'fn', 'fpBezEval').name;
-      const bd = findByPrefix(decls, 'fn', 'fpBezDeriv').name;
-      const bt = findByPrefix(decls, 'fn', 'fpBezTangent').name;
-      const he = findByPrefix(decls, 'fn', 'fpHermiteEval').name;
-      const sp = findByPrefix(decls, 'fn', 'fpIdealSpeed').name;
-      const sl = findByPrefix(decls, 'fn', 'fpSlerpDir').name;
-      const ab = findByPrefix(decls, 'fn', 'fpAngularBlendDir').name;
-      const ce = findByPrefix(decls, 'fn', 'fpIsCanonicalEdge').name;
-      const lw = findByPrefix(decls, 'fn', 'fpLineWeights').name;
-      const ap = findByPrefix(decls, 'fn', 'fpAimInPlane').name;
-      const lg = findByPrefix(decls, 'fn', 'fpLagrange5').name;
-      const dr = findByPrefix(decls, 'fn', 'fpDetectRevolution').name;
-      const rs = findByPrefix(decls, 'fn', 'fpEvalRevolutionSpan').name;
-      const cq = findByPrefix(decls, 'fn', 'fpEvalCoonsQuad').name;
-      const tc = findByPrefix(decls, 'fn', 'fpGridTriCorner').name;
-      const sq = findByPrefix(decls, 'fn', 'fpGridTriSymQ').name;
-      const sb = findByPrefix(decls, 'fn', 'fpGridTriSymBlend').name;
-      const tr = findByPrefix(decls, 'fn', 'fpGridTriRailRow').name;
-      const sr = findByPrefix(decls, 'fn', 'fpSparseQuadRails').name;
-      const sg = findByPrefix(decls, 'fn', 'fpGradeSparseQuad').name;
-      const ek = findByPrefix(decls, 'fn', 'fpEdgeKnotBlend').name;
-      const ra = findByPrefix(decls, 'fn', 'fpRmfArcFromTable').name;
-      return [
-        `struct Revolution { ok: bool, hdr: vec4f, axis: vec4f };`,
-        `struct TriCorner { k: u32, left: u32, right: u32, strength: f32 };`,
-        `fn toFpCubic(c: array<vec3f, 4>) -> ${cubSt.name} { return ${cubSt.name}(c[0], c[1], c[2], c[3]); }`,
-        `fn fromFpCubic(c: ${cubSt.name}) -> array<vec3f, 4> { return array<vec3f, 4>(c.${cubFields[0].name}, c.${cubFields[1].name}, c.${cubFields[2].name}, c.${cubFields[3].name}); }`,
-        `fn safeUnit(v: vec3f) -> vec3f { return ${su}(v); }`,
-        `fn safeNorm(v: vec3f) -> vec3f { return ${sn}(v); }`,
-        `fn perpVec(v: vec3f, axis: vec3f) -> vec3f { return ${pv}(v, axis); }`,
-        `fn s5(t: f32) -> f32 { return ${s5}(t); }`,
-        `fn bezEval(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, t: f32) -> vec3f { return ${be}(p0, p1, p2, p3, t); }`,
-        `fn bezDeriv(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, t: f32) -> vec3f { return ${bd}(p0, p1, p2, p3, t); }`,
-        `fn bezTangent(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, t: f32) -> vec3f { return ${bt}(p0, p1, p2, p3, t); }`,
-        `fn hermiteEval(A: vec3f, B: vec3f, dA: vec3f, dB: vec3f, s: f32) -> vec3f { return ${he}(A, B, dA, dB, s); }`,
-        `fn idealSpeed(chord: vec3f, dir: vec3f) -> f32 { return ${sp}(chord, dir); }`,
-        `fn slerpDir(a: vec3f, b: vec3f, t: f32, fallbackMid: vec3f) -> vec3f { return ${sl}(a, b, t, fallbackMid); }`,
-        `fn angularBlend(a: vec3f, b: vec3f, w: f32) -> vec3f { return ${ab}(a, b, w); }`,
-        `fn isCanonicalEdge(p0: vec3f, p3: vec3f) -> bool { return ${ce}(p0, p3); }`,
-        `fn lineWeights(cp: array<vec3f, 4>) -> vec4f { return ${lw}(toFpCubic(cp)); }`,
-        `fn aimInPlane(cVec: vec3f, T: vec3f, R: vec3f) -> vec3f { return ${ap}(cVec, T, R); }`,
-        `fn lagrange5(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, p4: vec3f, t: f32) -> vec3f { return ${lg}(p0, p1, p2, p3, p4, t); }`,
-        `fn detectRevolution(signFlip: f32, side: u32, a: array<vec3f, 4>, arc: array<vec3f, 4>, b: array<vec3f, 4>, back: array<vec3f, 4>) -> Revolution { let r = ${dr}(signFlip, side, toFpCubic(a), toFpCubic(arc), toFpCubic(b), toFpCubic(back)); return Revolution(r.${revFields[0].name}, r.${revFields[1].name}, r.${revFields[2].name}); }`,
-        `fn evalRevolutionSpan(a: vec3f, b: vec3f, axis: vec3f, w: f32, m: f32, tBez: f32) -> vec3f { return ${rs}(a, b, axis, w, m, tBez); }`,
-        `fn evalCoonsQuad(c00: vec3f, c10: vec3f, c01: vec3f, c11: vec3f, bottom: vec3f, top: vec3f, left: vec3f, right: vec3f, u: f32, v: f32) -> vec3f { return ${cq}(c00, c10, c01, c11, bottom, top, left, right, u, v); }`,
-        `fn gridTriCorner(midFrac: vec3f) -> TriCorner { let r = ${tc}(midFrac); return TriCorner(r.${triFields[0].name}, r.${triFields[1].name}, r.${triFields[2].name}, r.${triFields[3].name}); }`,
-        `fn gridTriSymQ(b: vec3f) -> vec3f { return ${sq}(b); }`,
-        `fn gridTriSymBlend(b: vec3f, q: vec3f, f: vec3f) -> vec3f { return ${sb}(b, q, f); }`,
-        `fn gridTriRailRow(k: u32, q: f32, fK: f32, fRight: f32, first: vec3f, last: vec3f) -> vec3f { return ${tr}(k, q, fK, fRight, first, last); }`,
-        `fn sparseQuadRails(flags: u32, cellEdges: vec4u) -> vec2u { return ${sr}(flags, cellEdges); }`,
-        `fn gradeSparseQuad(flags: u32, uv: vec2f, knots: vec2f) -> vec2f { return ${sg}(flags, uv, knots); }`,
-        `fn edgeKnotBlend(a: f32, b: f32, z: f32, j: u32) -> f32 { return ${ek}(a, b, z, j); }`,
-        `fn rmfArcFromTable(w0: f32, w1: f32, frac: f32, rev: bool, flipped: bool) -> f32 { return ${ra}(w0, w1, frac, rev, flipped); }`,
-      ].join('\n');
-    },
+    id: 'normal-map',
+    kind: 'module',
+    scriptId: 'frame-normal-map-kernel',
+    slangFile: 'shared/frame_normal_map.slang',
+    entries: ['prepare', 'morphology', 'seed', 'distance', 'bevel', 'downsample', 'normal'],
+    autoEntries: true,
+    sources: ['shared/frame_normal_map.slang'],
   },
   {
-    id: 'fast-patch-organic',
-    entry: 'csSyncPatchOrganic',
-    dedupeFrom: 'fast-patch-common',
-    sources: ['shared/frame_patch_math.slang', 'shared/wgsl_sync_exports.slang'],
-    wrap(decls) {
-      const cdSt = findByPrefix(decls, 'struct', 'FpOrgEdgeCD');
-      const cdFields = parseStructFields(cdSt.text);
-      const qcSt = findByPrefix(decls, 'struct', 'FpOrgQuadCore');
-      const qcFields = parseStructFields(qcSt.text);
-      if (cdFields.length !== 2 || qcFields.length !== 3) {
-        throw new Error(`Unexpected FastPatch struct fields`);
-      }
-      const sd = findByPrefix(decls, 'fn', 'fpSampleOrgDensity').name;
-      const sh = findByPrefix(decls, 'fn', 'fpOrgShiftEdge').name;
-      const b0 = findByPrefix(decls, 'fn', 'fpOrgLoadB0').name;
-      const b3 = findByPrefix(decls, 'fn', 'fpOrgLoadB3').name;
-      const cd = findByPrefix(decls, 'fn', 'fpOrgEdgeCD').name;
-      const tri = findByPrefix(decls, 'fn', 'fpEvalOrgTriPosRaw').name;
-      const quad = findByPrefix(decls, 'fn', 'fpEvalOrgQuadCore').name;
-      return [
-        `struct OrgEdgeCD { d0: vec3f, d1: vec3f };`,
-        `struct OrgQuadCore { pos: vec3f, du: vec3f, dv: vec3f };`,
-        `fn toFpEdgeCD(cd: OrgEdgeCD) -> ${cdSt.name} { return ${cdSt.name}(cd.d0, cd.d1); }`,
-        `fn fromFpEdgeCD(cd: ${cdSt.name}) -> OrgEdgeCD { return OrgEdgeCD(cd.${cdFields[0].name}, cd.${cdFields[1].name}); }`,
-        `fn orgSampleDensity(d0: vec4f, d1: vec4f, d2: vec4f, d3: vec4f, fraction: f32, reversed: bool) -> f32 { return ${sd}(d0, d1, d2, d3, fraction, reversed); }`,
-        `fn orgShiftEdge(c: array<vec3f, 4>, refP: vec3f) -> array<vec3f, 4> { return fromFpCubic(${sh}(toFpCubic(c), refP)); }`,
-        `fn orgLoadB0(cPrev: array<vec3f, 4>, cCur: array<vec3f, 4>) -> vec3f { return ${b0}(toFpCubic(cPrev), toFpCubic(cCur)); }`,
-        `fn orgLoadB3(cCur: array<vec3f, 4>, cNext: array<vec3f, 4>) -> vec3f { return ${b3}(toFpCubic(cCur), toFpCubic(cNext)); }`,
-        `fn orgEdgeCD(cPrev: array<vec3f, 4>, cCur: array<vec3f, 4>, cNext: array<vec3f, 4>) -> OrgEdgeCD { return fromFpEdgeCD(${cd}(toFpCubic(cPrev), toFpCubic(cCur), toFpCubic(cNext))); }`,
-        `fn evalOrgTriPosRaw(c0: array<vec3f, 4>, c1: array<vec3f, 4>, c2: array<vec3f, 4>, cd0: OrgEdgeCD, cd1: OrgEdgeCD, cd2: OrgEdgeCD, w1: f32, w2: f32) -> vec3f { return ${tri}(toFpCubic(c0), toFpCubic(c1), toFpCubic(c2), toFpEdgeCD(cd0), toFpEdgeCD(cd1), toFpEdgeCD(cd2), w1, w2); }`,
-        `fn evalOrgQuadCore(c0: array<vec3f, 4>, c1: array<vec3f, 4>, c2: array<vec3f, 4>, c3: array<vec3f, 4>, uIn: f32, vIn: f32) -> OrgQuadCore { let r = ${quad}(toFpCubic(c0), toFpCubic(c1), toFpCubic(c2), toFpCubic(c3), uIn, vIn); return OrgQuadCore(r.${qcFields[0].name}, r.${qcFields[1].name}, r.${qcFields[2].name}); }`,
-      ].join('\n');
-    },
+    id: 'fast-patch',
+    kind: 'module',
+    scriptId: 'frame-fast-patch-wgsl',
+    slangFile: 'shared/frame_fast_patch.slang',
+    entries: ['prepEdges', 'prepCells', 'evalAliases', 'organicEval', 'incidentNormals'],
+    perEntry: true,
+    sectionMarkers: [
+      { entry: 'prepEdges', header: '// === EDGES ===' },
+      { header: '// === RIBBON ===' },
+      { entry: 'prepCells', header: '// === PREP ===' },
+      { header: '// === GRID ===' },
+      { entry: 'evalAliases', header: '// === EVAL ===' },
+      { entry: 'organicEval', header: '// === ORGANIC ===' },
+      { entry: 'incidentNormals', header: '// === INCIDENT NORMALS ===' },
+    ],
+    sources: [
+      'shared/frame_pbr.slang',
+      'shared/frame_studio.h',
+      'shared/frame_patch_math.slang',
+      'shared/frame_fast_patch_core.slang',
+      'shared/frame_fast_patch.slang',
+    ],
   },
   {
     id: 'unite-raster',
@@ -533,7 +482,15 @@ const TARGETS = [
 
 function computeTargetSourceHash(target) {
   const parts = target.kind === 'module'
-    ? [target.id, 'module', target.scriptId, target.slangFile, target.entries.join(',')]
+    ? [
+        target.id,
+        'module',
+        target.scriptId,
+        target.slangFile,
+        target.entries.join(','),
+        target.perEntry ? 'perEntry' : 'shared',
+        target.sectionMarkers ? JSON.stringify(target.sectionMarkers) : '',
+      ]
     : [target.id, target.entry, target.wrap.toString()];
   for (const rel of target.sources) {
     parts.push(rel, readFileSync(join(SHADERS_DIR, rel), 'utf8').replace(/\r\n/g, '\n'));
@@ -541,11 +498,7 @@ function computeTargetSourceHash(target) {
   return sha16(parts.join('\n---FRAME-SLANG-SYNC---\n'));
 }
 
-function compileModuleTargetWgsl(slangc, target) {
-  const args = [join(SHADERS_DIR, target.slangFile), '-target', 'wgsl', '-I', SHADERS_DIR];
-  for (const e of target.entries) args.push('-entry', e, '-stage', 'compute');
-  const raw = execFileSync(slangc, args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
-
+function dedupeModuleDecls(raw, expectedEntries, label) {
   const allDecls = splitTopLevelDecls(raw);
   const kept = [];
   const seenStructs = new Map();
@@ -559,7 +512,7 @@ function compileModuleTargetWgsl(slangc, target) {
     if (d.kind === 'struct') {
       if (seenStructs.has(d.name)) {
         if (seenStructs.get(d.name) !== compact) {
-          throw new Error(`Conflicting duplicate struct ${d.name} in ${target.id}`);
+          throw new Error(`Conflicting duplicate struct ${d.name} in ${label}`);
         }
         continue;
       }
@@ -570,13 +523,13 @@ function compileModuleTargetWgsl(slangc, target) {
       if (bindM) {
         const bKey = `${bindM[2]}:${bindM[1]}`;
         if (seenBindings.has(bKey) && seenBindings.get(bKey) !== d.name) {
-          throw new Error(`Binding collision on group ${bindM[2]} binding ${bindM[1]} in ${target.id}: ${seenBindings.get(bKey)} vs ${d.name}`);
+          throw new Error(`Binding collision on group ${bindM[2]} binding ${bindM[1]} in ${label}: ${seenBindings.get(bKey)} vs ${d.name}`);
         }
         seenBindings.set(bKey, d.name);
       }
       if (seenVars.has(d.name)) {
         if (seenVars.get(d.name) !== compact) {
-          throw new Error(`Conflicting duplicate var ${d.name} in ${target.id}`);
+          throw new Error(`Conflicting duplicate var ${d.name} in ${label}`);
         }
         continue;
       }
@@ -585,7 +538,7 @@ function compileModuleTargetWgsl(slangc, target) {
     } else if (d.kind === 'fn') {
       if (d.isCompute) {
         if (foundEntries.has(d.name)) {
-          throw new Error(`Duplicate @compute entry point ${d.name} in ${target.id}`);
+          throw new Error(`Duplicate @compute entry point ${d.name} in ${label}`);
         }
         foundEntries.add(d.name);
         kept.push(compact);
@@ -593,7 +546,7 @@ function compileModuleTargetWgsl(slangc, target) {
         const sig = fnTypeSig(compact);
         if (seenFns.has(d.name)) {
           if (seenFns.get(d.name) !== sig) {
-            throw new Error(`Conflicting helper signature for ${d.name} in ${target.id}: ${sig} vs ${seenFns.get(d.name)}`);
+            throw new Error(`Conflicting helper signature for ${d.name} in ${label}: ${sig} vs ${seenFns.get(d.name)}`);
           }
           continue;
         }
@@ -605,14 +558,52 @@ function compileModuleTargetWgsl(slangc, target) {
     }
   }
 
-  for (const e of target.entries) {
+  for (const e of expectedEntries) {
     if (!foundEntries.has(e)) {
-      throw new Error(`Missing expected @compute entry point "${e}" in ${target.id}`);
+      throw new Error(`Missing expected @compute entry point "${e}" in ${label}`);
     }
   }
 
   const body = kept.join('\n\n').trim();
-  checkWgslHygiene(body, target.id);
+  checkWgslHygiene(body, label);
+  return body;
+}
+
+function compileModuleTargetWgsl(slangc, target) {
+  if (target.perEntry) {
+    const byEntry = new Map();
+    for (const e of target.entries) {
+      const args = [join(SHADERS_DIR, target.slangFile), '-target', 'wgsl', '-I', SHADERS_DIR, '-entry', e, '-stage', 'compute'];
+      const raw = execFileSync(slangc, args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+      byEntry.set(e, dedupeModuleDecls(raw, [e], `${target.id}:${e}`));
+    }
+    const sections = [];
+    if (target.sectionMarkers) {
+      for (const sec of target.sectionMarkers) {
+        sections.push(sec.header);
+        if (sec.entry) {
+          const code = byEntry.get(sec.entry);
+          if (!code) throw new Error(`Missing compiled entry "${sec.entry}" for section "${sec.header}" in ${target.id}`);
+          sections.push(code);
+        }
+      }
+    } else {
+      for (const e of target.entries) {
+        sections.push(`// === ${e} ===`);
+        sections.push(byEntry.get(e));
+      }
+    }
+    const body = sections.join('\n\n').trim();
+    checkWgslHygiene(body, target.id);
+    return { body, emittedFnSigs: new Map(), emittedStructs: new Map() };
+  }
+
+  const args = [join(SHADERS_DIR, target.slangFile), '-target', 'wgsl', '-I', SHADERS_DIR];
+  if (!target.autoEntries) {
+    for (const e of target.entries) args.push('-entry', e, '-stage', 'compute');
+  }
+  const raw = execFileSync(slangc, args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  const body = dedupeModuleDecls(raw, target.entries, target.id);
   return { body, emittedFnSigs: new Map(), emittedStructs: new Map() };
 }
 
