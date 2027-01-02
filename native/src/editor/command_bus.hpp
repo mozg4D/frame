@@ -136,6 +136,13 @@ public:
     CommandService service;
     std::function<bool()> gestureActive;
     std::function<void(const std::string&)> beforeSave;
+    struct FieldChangeNotice {
+        std::string owner;
+        std::string name;
+        u64 revision = 0;
+        hash::FrameValue value;
+    };
+    std::function<void(std::span<const FieldChangeNotice>)> onFieldsWritten;
     bool busy() const { return gestureActive && gestureActive(); }
 
     // Only the UI that owns the gesture may finish it. Reentrant commands

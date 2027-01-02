@@ -1439,7 +1439,7 @@ export async function wasmContractMatrix() {
         assert.deepEqual(core.closeCommand(ticket),{completed:1,failedIndex:-1});
       }
     }
-    assert.equal(queued,141);
+    assert.equal(queued,139);
     assert(plan('api.batch',{commands:[{name:'scene.file.reload'}]}) & flags.Replace);
     assert(plan('api.batch',{commands:[{name:'scene.inspect'}]}) & flags.Save);
     assert(plan('view.window',{action:'close',index:1}) & flags.DuringGesture);
@@ -1975,61 +1975,6 @@ export async function wasmContractMatrix() {
       [[nhA,{enabled:true}],[nhC,{enabled:false}]]);
     const path=api.exports.frame_wasm_profile_paths_v1;
     for(const p of [0,end-8,end-3])assert.equal(path(p,1,0,1,0),0);
-  });
-
-  await check('Stock layout projects deep sheets and resolves Instance suffixes without recursion',async()=>{
-    const bridge=await freshBrowserCore(),kinds=bridge.creationCatalog().sessionKinds;
-    const guidOf=i=>(i+1).toString(16).padStart(32,'0');
-    const sq={version:2,next:5,approximation:{angle:10},
-      vertices:{v0:[0,0,0],v1:[100,0,0],v2:[100,0,100],v3:[0,0,100]},
-      segments:{s0:{id:'s0',a:'v0',b:'v1',ha:[0,0,0],hb:[0,0,0]},s1:{id:'s1',a:'v1',b:'v2',ha:[0,0,0],hb:[0,0,0]},
-        s2:{id:'s2',a:'v2',b:'v3',ha:[0,0,0],hb:[0,0,0]},s3:{id:'s3',a:'v3',b:'v0',ha:[0,0,0],hb:[0,0,0]}},
-      sequences:[{id:'q0',closed:true,first:'v0',segments:['s0','s1','s2','s3']}],freeHandles:{}};
-    const sqBlob=bridge.encodeSplineShape({type:'spline',params:{},data:sq});
-    const runAudit=(entities,args={})=>{
-      const h=bridge.editorSession();
-      assert.equal(bridge.editorSessionHost(h,10,{sectionMask:4,flags:1,entities},H.values).ok,true);
-      let step=bridge.editorSessionExec(h,0,{name:'stock.audit',args},H.values);
-      while(step.status===1){
-        step=bridge.editorSessionExec(h,1,{execId:step.execId,replies:step.requests.map(({slot,kind,params})=>({
-          slot,kind,ok:true,data:{
-            cages:(params?.cageIds||[]).map(()=>sqBlob),
-            occurrences:(params?.occurrenceIds||[]).map(()=>0)
-          }
-        }))},H.values);
-      }
-      return step;
-    };
-    const count=4096;
-    const deep=Array.from({length:count},(_,i)=>({
-      guid:guidOf(i),parentGuid:i?guidOf(i-1):'',
-      kind:i>=count-2?kinds.get('spline'):kinds.get('group'),
-      name:i>=count-2?'Sheet'+i:'Grp'+i
-    }));
-    const dAll=runAudit(deep);
-    assert.equal(dAll.ok,true,dAll.message);
-    assert.deepEqual(dAll.data.sheets.map(s=>s.id),[guidOf(count-2)]);
-    const dRoot=runAudit(deep,{sheets:[guidOf(0)]});
-    assert.equal(dRoot.ok,true,dRoot.message);
-    assert.deepEqual(dRoot.data.sheets.map(s=>s.id),[guidOf(count-2)]);
-    assert.equal(runAudit(deep,{sheets:['missing-sheet']}).ok,false);
-    // Deep Instance suffix chain without cycle resolves cleanly without recursion overflow.
-    const chain=Array.from({length:count},(_,i)=>({
-      guid:guidOf(i),parentGuid:'',
-      kind:i<count-1?kinds.get('instance'):kinds.get('group'),
-      sourceGuid:i<count-1?guidOf(i+1):'',name:'N'+i
-    }));
-    const cRes=runAudit(chain);
-    assert.equal(cRes.ok,true,cRes.message);
-    assert.equal(cRes.data.sheets.length,0);
-    // Cyclic Instance references reject cleanly.
-    const cyc=[
-      {guid:guidOf(0),parentGuid:'',kind:kinds.get('instance'),sourceGuid:guidOf(1),name:'I0'},
-      {guid:guidOf(1),parentGuid:'',kind:kinds.get('instance'),sourceGuid:guidOf(0),name:'I1'}
-    ];
-    assert.equal(runAudit(cyc).ok,false);
-    assert.equal(runAudit(deep,{cutterAllowance:-1}).code,'INVALID_ARGUMENT');
-    assert.equal(api.exports.frame_wasm_doc_session_exec_v1(0,0,0,0),0);
   });
 
   await check('Replica proposals use bounded caller scratch and follow every adopted source',async()=>{
@@ -4116,7 +4061,7 @@ export async function wasmContractMatrix() {
     return { clonerCopies:distribution.length, lastX:tail[3][12], lastZ:tail[3][14] };
   });
 
-  await check('U4o portable spline ops, extrude, patch remap, mesh ops, clearance plan, stock batch & SOX1 inner ABI', async () => {
+  await check('U4o portable spline ops, extrude, patch remap, mesh ops, clearance plan & SOX1 inner ABI', async () => {
     const core = await loadActualBrowserFrameWasmCore(), ex = api.exports;
     for (const name of [
       'frame_wasm_spline_edit_plan_v1',
@@ -4276,33 +4221,6 @@ export async function wasmContractMatrix() {
     assert.equal(cp.to.conservative, false);
     assert.ok(Math.abs(cp.from.min - (1e11 - 10)*.6) < 1e-4);
     assert.ok(Math.abs(cp.from.max - (1e11 + 10)*.6) < 1e-4);
-    const stockSession = await freshBrowserCore(), stockH = stockSession.editorSession();
-    const sheetGuid = '51'.repeat(16), stockKinds = stockSession.creationCatalog().sessionKinds;
-    assert.equal(stockSession.editorSessionHost(stockH, 10, {
-      sectionMask: 4, flags: 1,
-      entities: [{ guid: sheetGuid, kind: stockKinds.get('spline'), name: 'Sheet1' }]
-    }, H.values).ok, true);
-    const badStock = stockSession.editorSessionExec(stockH, 0, { name: 'stock.audit', args: { cutterAllowance: -1 } }, H.values);
-    assert.equal(badStock.ok, false);
-    assert.match(badStock.message, /nonnegative/);
-    let stockStep = stockSession.editorSessionExec(stockH, 0, {
-      name: 'stock.audit', args: { sheets: [sheetGuid], cutterAllowance: 2, edgeAllowance: 1 }
-    }, H.values);
-    while (stockStep.status === 1) {
-      stockStep = stockSession.editorSessionExec(stockH, 1, {
-        execId: stockStep.execId,
-        replies: stockStep.requests.map(({ slot, kind, params }) => ({
-          slot, kind, ok: true,
-          data: {
-            cages: (params?.cageIds || []).map(() => stockSession.encodeSplineShape({ type: 'spline', params: {}, data: sq })),
-            occurrences: (params?.occurrenceIds || []).map(() => 0)
-          }
-        }))
-      }, H.values);
-    }
-    assert.equal(stockStep.ok, true, stockStep.message);
-    assert.equal(stockStep.data.ok, true);
-    assert.equal(stockStep.data.summary.sheetCount, 1);
 
     // 7. Malformed/null/truncated guards on all 7 U4o exports (including truncated SEP2 topology and tangent handles)
     assert.equal(ex.frame_wasm_spline_edit_plan_v1(0, 0), 0);
@@ -5568,7 +5486,7 @@ export async function wasmContractMatrix() {
         abort(step);
         return params;
       };
-      const ok = checkUpload(begin('mesh.create',{...geometry,storage:'texture',creaseAngle:30}),140,48);
+      const ok = checkUpload(begin('mesh.create',{...geometry,storage:'texture',creaseAngle:30}),138,48);
       assert.equal(ok.storage,'texture');
       assert.equal(ok.creaseAngle,30);
       for (const bad of [{indices:[0,1,9]},{storage:'bogus'},{creaseAngle:200}])

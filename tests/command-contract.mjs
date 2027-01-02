@@ -348,7 +348,7 @@ try {
   }
   console.log('PASS descriptors',adapter,dx12);
   const nativeTools=new Map(desktop.listTools().map(t=>[t.name,t]));
-  assert.equal(tools.length,153);
+  assert.equal(tools.length,151);
   assert.deepEqual([...nativeTools.keys()].sort(),tools.map(t=>t.name).sort());
   for(const {name,description,inputSchema,annotations} of tools){
     const desktopTool=nativeTools.get(name);

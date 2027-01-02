@@ -323,20 +323,6 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'globalThis.frameWasm.normalMapSettings(', 'ex.frame_wasm_normal_map_settings_v1('),
         'Share preset lookup and 2%/98% premultiplied quantile height-range analysis across desktop and WebGPU normal-map generation.',
         'U5', 'shared')
-    add('stock.audit', 'portable stock audit',
-        locate(sources, 'editor/ungroup.cpp', 'u32 projectStock(', 'projectBrowser(nodes, sheets)') +
-        locate(sources, 'geometry/stock_audit.cpp', 'StockSheetReport auditStockSheet(', 'shapeToShapeDistance(',
-               'void StockYield::finish()', 'StockAuditBatchReport auditStockBatch(', 'auto rep = auditStockSheet(sheet,') +
-        locate(sources, 'editor/stock_layout.cpp', 'StockRow stockRow(', 'projectStock(tree, stock, rows, roots, discover)',
-               'CommandResult StockLayout::audit(', 'stock_audit::auditStockBatch(inputs,', 'const auto& placement = data[part.owner]') +
-        locate(sources, 'editor/frame_ai_views.cpp', 'layout.project(tree, stock, roots, discover)', 'return layout.audit(data,') +
-        locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_exec_v1(') +
-        locate(sources, WEB, 'const runStockAudit = async a =>', 'FrameWasmCore.encodeSplineShape(s)', 'ex.frame_wasm_doc_session_exec_v1('),
-        'Resolve individual sheet placements, pivots and consumer chains. Audit geometry and emit one ordered result.', 'U4', 'shared')
-    add('stock.audit', 'host stock cage extraction',
-        locate(sources, 'editor/frame_ai_views.cpp', 'for (const auto [slot, fields] : layout.reads())', 'return layout.audit(data,') +
-        locate(sources, WEB, 'const runStockAudit = async a =>', 'const cageIds = a.cageIds || [], occIds = a.occurrenceIds || [];', 'return { cages, occurrences };'),
-        'Bind requested control nets, identifiers and transforms to the shared layout.', 'U4')
     add('measure.gap', 'portable mesh clearance',
         locate(sources, 'geometry/clearance_kernel.hpp', 'const char* setMode(std::string_view name)') +
         locate(sources, 'geometry/clearance_kernel.cpp', 'bool groupParts(', 'bool normalizeDirection(',
@@ -1255,12 +1241,6 @@ def public_rows(scan, sources, registry):
         locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_exec_v1(') +
         locate(sources, WEB, 'const runDiagnosticsMesh = async a =>', 'ex.frame_wasm_doc_session_exec_v1('),
         'Compute exact Kahan compensated signed volume, finiteness, index bounds and synchronous SHA-256 mesh/cell digests identically on both hosts.', 'U4', 'shared')
-    add('belt.route', 'portable belt pitch-line routing',
-        locate(sources, 'geometry/belt_routing.cpp', 'BeltRouteResult solveBeltRoute(') +
-        locate(sources, 'editor/frame_ai_views.cpp', 'belt_routing::solveBeltRoute(') +
-        locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_exec_v1(') +
-        locate(sources, WEB, 'const runBeltRoute =', 'FrameWasmCore.decodeSplineShape(blob)', 'ex.frame_wasm_doc_session_exec_v1('),
-        'Solve 3D pulley wraps, tangent transitions, belt pitch length and spline/surface cages in one C++23 kernel.', 'U4', 'shared')
     add('mesh.inspect', 'portable mesh topology inspection',
         locate(sources, 'geometry/mesh_edit.cpp', 'LogicalMeshTopology LogicalMeshTopology::build(') +
         locate(sources, 'editor/frame_ai_editing.cpp', handlers['mesh.inspect']) +

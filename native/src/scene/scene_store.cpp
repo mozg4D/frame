@@ -42,6 +42,11 @@ u64 snapshotHeapBytes(const EntitySnapshot& snap) {
     for (const auto& tag : snap.materialTags) {
         bytes += materialTagHeapBytes(tag);
     }
+    bytes += vectorHeapBytes(snap.namedSurfaces);
+    for (const auto& ns : snap.namedSurfaces) {
+        bytes += stringHeapBytes(ns.name) + vectorHeapBytes(ns.cellIndices) + vectorHeapBytes(ns.cellKeys);
+        for (const auto& k : ns.cellKeys) bytes += stringHeapBytes(k);
+    }
     for (const auto& ct : snap.curvatureTags) {
         bytes += vectorHeapBytes(ct.maskedFaces) + canonicalMeshHeapBytes(ct.sourceBackup);
     }
@@ -936,6 +941,10 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
             if (auto mit = matIdRemap.find(tg.materialId); mit != matIdRemap.end()) {
                 tg.materialId = mit->second;
             }
+            editor::material::remapPatchCellKeys(tg.cellKeys, guidRemap);
+        }
+        for (auto& ns : copy.namedSurfaces) {
+            editor::material::remapPatchCellKeys(ns.cellKeys, guidRemap);
         }
         if (copy.hasMorphTag && !copy.morphTag.uid.empty()) {
             copy.morphTag.uid = scene.allocateFreshGuid().toHex();
@@ -1160,7 +1169,10 @@ void SceneStore::clear() {
     cadStructureRevision_ = 1;
     profileUsers_.clear();
     pendingCadOwners_.clear();
+    dirtyWhileDisabledCad_.clear();
     profileGraphRevision_ = scopedCadRevision_ = 0;
+    pendingSweepPreviews_.clear();
+    sweepPreviewHistoryRev_ = historyReplayRevision_;
     depthOrder_.clear();
     levelOffsets_.clear();
     childOffsets_.clear();
@@ -2814,6 +2826,8 @@ void SceneStore::dropOwnerData(EntityId id, bool& camera, bool& light, bool& cad
     erase(opaqueObjectParams_);
     erase(lastCsgEvalCache_);
     erase(lastParamSolidCache_);
+    erase(pendingSweepPreviews_);
+    erase(dirtyWhileDisabledCad_);
     light |= erase(lightParams_);
     // A Patch can own both its cage and generator parameters. Erase every component.
     cad |= erase(splineData_);
@@ -3290,7 +3304,10 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids, bool freeze
         cadStructureRevision_ = 1;
         profileUsers_.clear();
         pendingCadOwners_.clear();
+        dirtyWhileDisabledCad_.clear();
         profileGraphRevision_ = scopedCadRevision_ = 0;
+        pendingSweepPreviews_.clear();
+        sweepPreviewHistoryRev_ = historyReplayRevision_;
 
         selectedList_.clear();
         selectedCount_   = 0u;
@@ -3649,13 +3666,58 @@ void SceneStore::setEnabled(EntityId id, bool enabled) {
 
 void SceneStore::publishEnabled(u32 slot, bool enabled) {
     const auto id = entityIds_[slot];
+    const EntityKind k = kinds_[slot];
+    const bool wasEnabled = (flags_[slot] & kEntityEnabled) != 0u;
+    const bool hasProfileGens =
+        !splinePatchParams_.empty() || !extrudeParams_.empty() ||
+        !latheParams_.empty() || !sweepParams_.empty();
+
+    std::vector<u32> affectedProfileOwners;
+    bool profileFallback = false;
+    auto addUniqueProfileOwner = [&](u32 ownerRaw) {
+        if (std::find(affectedProfileOwners.begin(), affectedProfileOwners.end(), ownerRaw) ==
+            affectedProfileOwners.end()) {
+            affectedProfileOwners.push_back(ownerRaw);
+        }
+    };
+
+    // Inspect profile dependencies BEFORE clearing kEntityEnabled on an Instance,
+    // because profileNode(slot) stops resolving disabled Instances.
+    if (!enabled && wasEnabled && k == EntityKind::Instance && hasProfileGens) {
+        if (!ensureProfileUsers()) {
+            profileFallback = true;
+        } else {
+            const auto [first, end] = profileUsers_.equal_range(id.raw);
+            for (auto it = first; it != end; ++it) addUniqueProfileOwner(it->second.owner);
+            const u32 p = parentSlots_[slot];
+            if (p < count() && editor::profileGenerator(kinds_[p])) {
+                addUniqueProfileOwner(entityIds_[p].raw);
+            }
+        }
+    }
+
     if (enabled) flags_[slot] |= kEntityEnabled;
     else flags_[slot] &= static_cast<u8>(~kEntityEnabled);
     markVisibilityDirty(slot);
-    if (kinds_[slot] == EntityKind::Light) ++lightRevision_;
-    if (kinds_[slot] == EntityKind::Target) {
+
+    if (k == EntityKind::Light) {
+        ++lightRevision_;
+        return;
+    }
+    if (!lightParams_.empty()) {
+        for (const auto& [lRaw, _] : lightParams_) {
+            const EntityId lid{lRaw};
+            if (isAlive(lid) && isAncestorOf(id, lid)) {
+                ++lightRevision_;
+                break;
+            }
+        }
+    }
+    if (k == EntityKind::Camera) return;
+    if (k == EntityKind::Target) {
+        EntityId ownerId = EntityId::invalid();
         if (auto it = targetParams_.find(id.raw); it != targetParams_.end() && it->second.targetGuid.isValid()) {
-            const EntityId ownerId = findByGuid(it->second.targetGuid);
+            ownerId = findByGuid(it->second.targetGuid);
             if (ownerId.isValid()) {
                 const u32 oSlot = handles_.toDense(ownerId);
                 if (oSlot != kInvalidU32) {
@@ -3668,10 +3730,113 @@ void SceneStore::publishEnabled(u32 slot, bool enabled) {
             }
         }
         ++transformRevision_;
+        if (hasCadGenerators() && ownerId.isValid()) {
+            changeCadInput(ownerId, CadChange::Local);
+        }
+        return;
     }
-    if (hasCadGenerators()) ++cadGeneratorRevision_;
-    ++structureRevision_;
-    ++cadStructureRevision_;
+
+    if (!hasCadGenerators()) return;
+
+    const bool isPatchSpline = (k == EntityKind::Spline) && [&]() {
+        const auto* sd = splineData(id);
+        return sd && sd->isSurfacePatch;
+    }();
+    const bool isCadSurfaceKind =
+        k == EntityKind::SplinePatch || k == EntityKind::Extrude ||
+        k == EntityKind::Lathe || k == EntityKind::Sweep ||
+        k == EntityKind::ParamSolid || k == EntityKind::Plant ||
+        k == EntityKind::Boolean || k == EntityKind::Unite ||
+        isPatchSpline;
+    if (isCadSurfaceKind) {
+        if (!enabled) {
+            clearEntityError(id);
+        } else {
+            const bool needsRebuild =
+                meshIndices_[slot] == kInvalidU32 ||
+                dirtyWhileDisabledCad_.contains(id.raw) ||
+                (k == EntityKind::SplinePatch && !resolvedSplineSummaries_.contains(id.raw));
+            if (needsRebuild) queueScopedCadOwner(id);
+        }
+    }
+
+    if (hasProfileGens) {
+        if (k == EntityKind::Instance) {
+            if (!enabled) {
+                if (!affectedProfileOwners.empty()) profileGraphRevision_ = 0;
+            } else {
+                const u32 p = parentSlots_[slot];
+                bool maySupplyProfile = (p < count() && editor::profileGenerator(kinds_[p]));
+                if (!maySupplyProfile) {
+                    if (const auto* ip = instanceParams(id); ip && ip->sourceGuid.isValid()) {
+                        const EntityId src = findByGuid(ip->sourceGuid);
+                        if (isAlive(src)) {
+                            const EntityKind sk = kinds_[handles_.toDense(src)];
+                            maySupplyProfile = (sk == EntityKind::Spline || sk == EntityKind::ParamSpline ||
+                                                sk == EntityKind::Group || sk == EntityKind::Instance);
+                        }
+                    }
+                }
+                if (maySupplyProfile) {
+                    profileGraphRevision_ = 0;
+                    if (!ensureProfileUsers()) {
+                        profileFallback = true;
+                    } else {
+                        const auto [first, end] = profileUsers_.equal_range(id.raw);
+                        for (auto it = first; it != end; ++it) addUniqueProfileOwner(it->second.owner);
+                        if (p < count() && editor::profileGenerator(kinds_[p])) {
+                            addUniqueProfileOwner(entityIds_[p].raw);
+                        }
+                    }
+                }
+            }
+        } else if (k == EntityKind::Spline || k == EntityKind::ParamSpline) {
+            if (!ensureProfileUsers()) {
+                profileFallback = true;
+            } else {
+                const auto [first, end] = profileUsers_.equal_range(id.raw);
+                for (auto it = first; it != end; ++it) addUniqueProfileOwner(it->second.owner);
+                const u32 p = parentSlots_[slot];
+                if (p < count() && editor::profileGenerator(kinds_[p])) {
+                    addUniqueProfileOwner(entityIds_[p].raw);
+                }
+                if (!affectedProfileOwners.empty()) profileGraphRevision_ = 0;
+            }
+        }
+    }
+
+    std::vector<u32> csgSeeds;
+    csgSeeds.push_back(slot);
+    if (profileFallback) {
+        profileGraphRevision_ = 0;
+        ++cadStructureRevision_;
+        ++cadGeneratorRevision_;
+    } else {
+        for (u32 ownerRaw : affectedProfileOwners) {
+            const EntityId ownerId{ownerRaw};
+            if (!isAlive(ownerId)) continue;
+            const u32 oSlot = handles_.toDense(ownerId);
+            if ((flags_[oSlot] & kEntityEnabled) != 0u) {
+                queueScopedCadOwner(ownerId);
+                csgSeeds.push_back(oSlot);
+            } else {
+                dirtyWhileDisabledCad_.insert(ownerRaw);
+            }
+        }
+    }
+
+    if (!booleanParams_.empty() || !uniteParams_.empty()) {
+        std::vector<u32> depCsgSlots;
+        collectDependentCsgOwners(csgSeeds, false, depCsgSlots);
+        for (u32 csgSlot : depCsgSlots) {
+            const EntityId csgId = entityIds_[csgSlot];
+            if ((flags_[csgSlot] & kEntityEnabled) != 0u) {
+                queueScopedCadOwner(csgId);
+            } else {
+                dirtyWhileDisabledCad_.insert(csgId.raw);
+            }
+        }
+    }
 }
 
 void SceneStore::setSelected(EntityId id, bool selected) {

@@ -683,7 +683,7 @@ constexpr Property splineInspectInputFields[] = {
 constexpr Rule splineInspectInput{.type = Type::Object, .properties = splineInspectInputFields};
 
 constexpr Property splineReplaceInputFields[] = {
-    {"id", &text, true, Binding::Entity}, {"data", &openObject, true},
+    {"id", &text, true, Binding::Entity}, {"data", &openObject, true}, {"preview", &flagValue},
 };
 constexpr Rule splineReplaceInput{.type = Type::Object, .properties = splineReplaceInputFields};
 
@@ -732,16 +732,18 @@ constexpr Rule transformSetLiveBatchInput{.type = Type::Object, .properties = tr
 constexpr const Rule* measureGapFromChoices[] = {&text, &requiredNames};
 constexpr Rule measureGapFrom{.choices = measureGapFromChoices};
 constexpr std::string_view measureGapModeTokens[] = {
-    "all", "projection", "closest", "swept",
+    "all", "projection", "closest", "swept", "deviation",
 };
 constexpr Rule measureGapMode{.tokens = measureGapModeTokens};
 constexpr Rule namesMin2Max2{.type = Type::Array, .minCount = 2, .maxCount = 2, .item = &text};
 constexpr const Rule* measureGapSweepExcludePairsItemChoices[] = {&text, &namesMin2Max2};
 constexpr Rule measureGapSweepExcludePairsItem{.choices = measureGapSweepExcludePairsItemChoices};
 constexpr Rule measureGapSweepExcludePairs{.type = Type::Array, .item = &measureGapSweepExcludePairsItem};
+constexpr Rule integerValueFrom1To10000{.type = Type::Integer, .low = 1, .high = 10000};
 constexpr Property measureGapSweepFields[] = {
-    {"min", &numberValue, true}, {"max", &numberValue, true}, {"clearance", &numberValueFrom0},
-    {"tolerance", &numberValueAbove0}, {"exclude", &names},
+    {"min", &numberValue, true}, {"max", &numberValue, true}, {"direction", &numbersMin3Max3},
+    {"clearance", &numberValueFrom0}, {"tolerance", &numberValueAbove0},
+    {"maxContacts", &integerValueFrom1To10000}, {"exclude", &names},
     {"excludePairs", &measureGapSweepExcludePairs},
 };
 constexpr Rule measureGapSweep{.type = Type::Object, .properties = measureGapSweepFields};
@@ -749,51 +751,10 @@ constexpr Rule measureGapSweep{.type = Type::Object, .properties = measureGapSwe
 constexpr Property measureGapInputFields[] = {
     {"from", &measureGapFrom, true}, {"to", &measureGapFrom, true}, {"direction", &numbersMin3Max3},
     {"mode", &measureGapMode}, {"sweep", &measureGapSweep}, {"exclude", &names},
-    {"excludePairs", &measureGapSweepExcludePairs},
+    {"excludePairs", &measureGapSweepExcludePairs}, {"excludeSelf", &flagValue},
+    {"deviationTolerance", &numberValueFrom0},
 };
 constexpr Rule measureGapInput{.type = Type::Object, .properties = measureGapInputFields};
-
-constexpr std::string_view beltRouteRollersItemSideTokens[] = {
-    "tooth", "back",
-};
-constexpr Rule beltRouteRollersItemSide{.tokens = beltRouteRollersItemSideTokens};
-constexpr Rule integerValueFromMinus1To1{.type = Type::Integer, .low = -1, .high = 1};
-constexpr Property beltRouteRollersItemFields[] = {
-    {"id", &text}, {"center", &numbersMin3Max3}, {"axis", &numbersMin3Max3},
-    {"pitchRadius", &numberValueAbove0}, {"side", &beltRouteRollersItemSide},
-    {"wrapSign", &integerValueFromMinus1To1}, {"twistDeg", &numberValue}, {"twistAfterDeg", &numberValue},
-};
-constexpr Rule beltRouteRollersItem{.type = Type::Object, .properties = beltRouteRollersItemFields};
-
-constexpr Rule beltRouteRollers{.type = Type::Array, .item = &beltRouteRollersItem};
-constexpr Property beltRouteSectionFields[] = {
-    {"width", &numberValueAbove0}, {"backingOffset", &numberValueFrom0},
-    {"tipOffset", &numberValueFrom0},
-};
-constexpr Rule beltRouteSection{.type = Type::Object, .properties = beltRouteSectionFields};
-
-constexpr Rule numberValueAbove0To180{.type = Type::Number, .exclusiveLow = true, .low = 0, .high = 180};
-constexpr std::string_view beltRouteCreateModeTokens[] = {
-    "none", "spline", "surface",
-};
-constexpr Rule beltRouteCreateMode{.tokens = beltRouteCreateModeTokens};
-constexpr Property beltRouteCreateFields[] = {
-    {"mode", &beltRouteCreateMode}, {"name", &text}, {"parent", &text}, {"material", &text},
-};
-constexpr Rule beltRouteCreate{.type = Type::Object, .properties = beltRouteCreateFields};
-
-constexpr Property beltRouteInputFields[] = {
-    {"rollers", &beltRouteRollers, true}, {"closed", &flagValue}, {"startAttachment", &numbersMin3Max3},
-    {"endAttachment", &numbersMin3Max3}, {"section", &beltRouteSection}, {"initialTwistDeg", &numberValue},
-    {"approxAngleDeg", &numberValueAbove0To180}, {"create", &beltRouteCreate},
-};
-constexpr Rule beltRouteInput{.type = Type::Object, .properties = beltRouteInputFields};
-
-constexpr Property stockAuditInputFields[] = {
-    {"sheets", &measureGapFrom}, {"cutterAllowance", &numberValueFrom0},
-    {"edgeAllowance", &numberValueFrom0}, {"checkSheetEdge", &flagValue},
-};
-constexpr Rule stockAuditInput{.type = Type::Object, .properties = stockAuditInputFields};
 
 constexpr std::string_view viewWindowActionTokens[] = {
     "open", "focus", "close",
@@ -1217,7 +1178,7 @@ constexpr CommandSpec definitions[] = {
     {Operation::SplineInspect, "spline.inspect", ReadOnly | Atomic, ResultType::Handler,
      R"help(Read one authored/evaluated spline cage; optional cells returns freshly resolved editable cell loops.)help", &splineInspectInput},
     {Operation::SplineReplace, "spline.replace", Atomic | PublishesScene, ResultType::Handler,
-     R"help(Replace an editable spline/patch cage in one Undo transaction. Validated by the HASH codec and shared spline kernel.)help", &splineReplaceInput},
+     R"help(Replace an editable spline/patch cage in one Undo transaction. Optional preview draws a private Sweep input without editing its authored source or Undo history; replace without preview to commit.)help", &splineReplaceInput},
     {Operation::SplineRebuild, "spline.rebuild", Atomic | PublishesScene, ResultType::Handler,
      R"help(Rebuild a surface from source with a fresh resolver; diagnostic oracle, no source or Undo changes.)help", &convertInput},
     {Operation::SplineDelete, "spline.delete", Atomic | PublishesScene, ResultType::Handler,
@@ -1231,11 +1192,7 @@ constexpr CommandSpec definitions[] = {
     {Operation::TransformSetLiveBatch, "transform.setLiveBatch", Write, ResultType::Handler,
      R"help(High-rate non-Undo batch transform update for virtual controllers and live kinematics (mm/degrees). Updates local or world transforms without recording Undo or changing selection.)help", &transformSetLiveBatchInput},
     {Operation::MeasureGap, "measure.gap", ReadOnly | Atomic, ResultType::Handler,
-     R"help(Measure directional signed projection gap, exact 3D surface-to-surface closest points (including Instance/Symmetry/Cloner copies), and optional swept travel clearance along a direction. Uses shared C++23/WASM BVH exact triangle-triangle and 1-Lipschitz swept solver. Does not change selection.)help", &measureGapInput},
-    {Operation::BeltRoute, "belt.route", Atomic | PublishesScene, ResultType::Handler,
-     R"help(Solve exact belt pitch-line routing (external/internal common tangents, 3D span twists, pulley wrap angles, invariant pitch length) using the shared C++23/WASM kernel, and optionally create a pitch-line spline or 3D belt surface in 1 Undo.)help", &beltRouteInput},
-    {Operation::StockAudit, "stock.audit", ReadOnly | Atomic, ResultType::Handler,
-     R"help(Measure installed area, useful spares and contour gaps below cutterAllowance. Explicit links take priority. Repeated solids consume matching copies of their profile on the same sheet in object order.)help", &stockAuditInput},
+     R"help(Measure directional signed projection gap, exact 3D surface-to-surface closest points (including Instance/Symmetry/Cloner copies), optional swept travel clearance (with multi-pair contacts, group exclusions and excludeSelf), or bidirectional surface deviation. Uses shared C++23/WASM BVH solvers. Does not change selection.)help", &measureGapInput},
     {Operation::ViewWindows, "view.windows", ReadOnly | Atomic | NoEntities, ResultType::Handler,
      R"help(Inspect main and additional independent camera instances sharing one live scene and GPU device.)help", &noArguments},
     {Operation::ViewWindow, "view.window", CloseView | NoEntities, ResultType::Handler,

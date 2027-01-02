@@ -28,7 +28,10 @@ enum class QueryMode : u8 {
     Projection = 2,
     Closest    = 3,
     Swept      = 4,
+    Deviation  = 5,
 };
+
+inline constexpr u32 kMaxSweptContacts = 10000u;
 
 enum class QueryPlanStatus : u32 {
     Ok              = 0,
@@ -36,15 +39,21 @@ enum class QueryPlanStatus : u32 {
 };
 
 struct ClearanceQueryOptions {
-    QueryMode                                        mode            = QueryMode::Unset;
-    bool                                             sameSingleton   = false;
-    bool                                             hasDirection    = false;
+    QueryMode                                        mode                  = QueryMode::Unset;
+    bool                                             sameSingleton         = false;
+    bool                                             hasDirection          = false;
     Vec3d                                            direction{1.0, 0.0, 0.0};
-    bool                                             hasSweep        = false;
-    f64                                              travelMin       = 0.0;
-    f64                                              travelMax       = 0.0;
-    f64                                              clearanceMargin = 0.0;
-    f64                                              tolerance       = 1e-4;
+    bool                                             hasSweep              = false;
+    bool                                             hasSweepDirection     = false;
+    Vec3d                                            sweepDirection{1.0, 0.0, 0.0};
+    f64                                              travelMin             = 0.0;
+    f64                                              travelMax             = 0.0;
+    f64                                              clearanceMargin       = 0.0;
+    f64                                              tolerance             = 1e-4;
+    bool                                             excludeSelf           = false;
+    u32                                              maxContacts           = 1u;
+    bool                                             hasDeviationTolerance = false;
+    f64                                              deviationTolerance    = 0.0;
     std::vector<std::string>                         excludedIds;
     std::vector<std::pair<std::string, std::string>> excludedPairTuples;
     std::vector<std::string>                         excludedPairRaw;
@@ -55,7 +64,8 @@ struct ClearanceQueryOptions {
         else if (name == "projection") mode = QueryMode::Projection;
         else if (name == "closest")    mode = QueryMode::Closest;
         else if (name == "swept")      mode = QueryMode::Swept;
-        else return "mode must be all, projection, closest or swept";
+        else if (name == "deviation")  mode = QueryMode::Deviation;
+        else return "mode must be all, projection, closest, swept or deviation";
         return nullptr;
     }
 };
@@ -66,16 +76,22 @@ struct SweptClearanceOptions {
     f64                             travelMax       = 0.0;    // End of travel interval (mm)
     f64                             clearanceMargin = 0.0;    // Contact threshold distance (mm, >= 0)
     f64                             tolerance       = 1e-4;   // Convergence tolerance (mm)
+    bool                            excludeSelf     = false;  // Skip pairs where a.id == b.id
+    u32                             maxContacts     = 1u;     // Max contacts/closest-approach pairs in sweep report
     std::unordered_set<std::string> excludedIds;              // Object IDs to skip on either side
     std::unordered_set<std::string> excludedPairs;            // "idA|idB" pairs to skip (order-independent)
 };
 
 struct ClearanceQueryPlan : SweptClearanceOptions {
-    QueryMode resolvedMode  = QueryMode::Closest;
-    bool hasDirection       = false;
-    bool wantSweep          = false;
-    bool needSurfaces       = true;
-    Mat4d projectionMat     = Mat4d::identity();
+    QueryMode resolvedMode          = QueryMode::Closest;
+    bool      hasDirection          = false;
+    bool      hasSweepDirection     = false;
+    bool      wantSweep             = false;
+    bool      needSurfaces          = true;
+    bool      hasDeviationTolerance = false;
+    f64       deviationTolerance    = 0.0;
+    Vec3d     projectionDirection{1.0, 0.0, 0.0}; // Normalized top-level projection direction
+    Mat4d     projectionMat         = Mat4d::identity();
 };
 
 QueryPlanStatus planClearanceQuery(const ClearanceQueryOptions& in,
@@ -92,17 +108,27 @@ void projectControlBox(Vec3d unitDir,
 // Parameters of the closest points on two finite segments.
 Vec2d closestSegmentParameters(Vec3d p1, Vec3d q1, Vec3d p2, Vec3d q2);
 
+struct ClearanceMesh;
+struct SurfaceDeviationResult;
+
 // Patch corners borrow GPU rows. A collision query transforms each source
 // vertex once and borrows indices until the end of the simulation step.
 class SurfaceProjector {
     struct Index;
     std::unique_ptr<Index> index_;
+    friend SurfaceDeviationResult computeSurfaceDeviation(
+        const std::vector<ClearanceMesh>&,
+        const std::vector<ClearanceMesh>&,
+        const std::unordered_set<std::string>*,
+        const std::unordered_set<std::string>*,
+        bool, bool, f64);
 public:
     SurfaceProjector();
     ~SurfaceProjector();
     SurfaceProjector(SurfaceProjector&&) noexcept;
     bool build(std::span<const Vec3f> vertices, std::span<const u32> indices,
                const Mat4d* toLocal = nullptr);
+    bool build(std::span<const Vec3d> vertices, std::span<const u32> indices);
     u32 nearest(Vec3d p, Vec3d& weights, Vec3d* closest = nullptr);
     bool resolveContact(Vec3d& point, f64 margin);
 };
@@ -173,15 +199,31 @@ struct SweptContact {
 };
 
 struct SweptClearanceResult {
-    bool         valid         = false;
-    bool         clear         = true;
-    u64          pairsChecked  = 0;
-    u64          excludedPairs = 0;
-    f64          travelMin     = 0.0;
-    f64          travelMax     = 0.0;
-    f64          clearanceMargin = 0.0;
-    SweptContact firstContact{}; // Earliest contact along travelMin -> travelMax when !clear
-    SweptContact minClearance{}; // Global closest approach across [travelMin, travelMax]
+    bool                      valid           = false;
+    bool                      clear           = true;
+    u64                       pairsChecked    = 0;
+    u64                       excludedPairs   = 0;
+    f64                       travelMin       = 0.0;
+    f64                       travelMax       = 0.0;
+    f64                       clearanceMargin = 0.0;
+    SweptContact              firstContact{}; // Earliest contact along travelMin -> travelMax when !clear
+    SweptContact              minClearance{}; // Global closest approach across [travelMin, travelMax]
+    std::vector<SweptContact> contacts;       // Populated when options.maxContacts > 1
+};
+
+struct SurfaceDeviationResult {
+    bool   valid           = false;
+    bool   withinTolerance = false;
+    f64    maxDeviationMm  = 0.0;
+    f64    meanDeviationMm = 0.0;
+    f64    rmsDeviationMm  = 0.0;
+    f64    forwardMaxMm    = 0.0;
+    f64    reverseMaxMm    = 0.0;
+    u64    sampleCount     = 0;
+    Vec3d  pointA{};
+    Vec3d  pointB{};
+    size_t fromOccurrence  = 0;
+    size_t toOccurrence    = 0;
 };
 
 // Exact 3D triangle-triangle closest points (intersecting check + 9 edge-edge + 6 vertex-triangle).
@@ -196,7 +238,17 @@ ClosestPointsResult computeClosestPoints(const std::vector<ClearanceMesh>& setA,
                                          const std::unordered_set<std::string>* excludedIds = nullptr,
                                          const std::unordered_set<std::string>* excludedPairs = nullptr,
                                          u64* outPairsChecked = nullptr,
-                                         u64* outExcludedPairs = nullptr);
+                                         u64* outExcludedPairs = nullptr,
+                                         bool excludeSelf = false);
+
+// Bidirectional Hausdorff/RMS/mean surface deviation between mesh sets A and B in millimetres.
+SurfaceDeviationResult computeSurfaceDeviation(const std::vector<ClearanceMesh>& setA,
+                                               const std::vector<ClearanceMesh>& setB,
+                                               const std::unordered_set<std::string>* excludedIds = nullptr,
+                                               const std::unordered_set<std::string>* excludedPairs = nullptr,
+                                               bool excludeSelf = false,
+                                               bool hasTolerance = false,
+                                               f64 tolerance = 0.0);
 
 // An all-mode travel query shares both prepared triangle trees.
 struct Nearest {

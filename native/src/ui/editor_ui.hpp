@@ -155,6 +155,8 @@ enum class EditorHostEvent : u32 {
     DropOpenFiles,
     DropMergeFiles,
     AssignTextureToSelection,
+    AssignMaterialToBrowserRow,
+    AssignMaterialToSelection,
 };
 
 enum class StandaloneToolKind : u8 {
@@ -528,6 +530,7 @@ public:
         return v;
     }
     EntityId    pendingUvClearEntity() const { return pendingUvClearEntity_; }
+    EntityId    pendingMatAssignRow() const { return pendingMatAssignRow_; }
     bool        consumePendingCompCoordDelta(Mat4d& outWorldDelta,
                                              bool& outUseStretch,
                                              Vec3d& outStretchAxis,
@@ -827,6 +830,7 @@ private:
     std::vector<std::pair<u32, Vec4f>> lastVisibleRowNameRects_;
     bool     browserClearedComponents_ = false;
     EntityId pendingUvClearEntity_     = EntityId::invalid();
+    EntityId pendingMatAssignRow_      = EntityId::invalid();
 
     // Selected tag in Objects Browser (shows tag attributes or opens Material Editor)
     SelectedTagKind selectedTagKind_    = SelectedTagKind::None;

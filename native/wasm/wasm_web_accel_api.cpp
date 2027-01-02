@@ -4582,17 +4582,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_affine_transform(
 
 namespace {
 
-void writeCageCells(WireBufWriter& w, const frame::SplineCageData& c, bool belt = false) {
-    if (!belt) {
-        w.u8v(!c.sourceCells.empty());
-        if (c.sourceCells.empty()) return;
-    }
+void writeCageCells(WireBufWriter& w, const frame::SplineCageData& c) {
+    w.u8v(!c.sourceCells.empty());
+    if (c.sourceCells.empty()) return;
     w.u32v(static_cast<uint32_t>(c.sourceCells.size()));
     for (const auto& cell : c.sourceCells) {
-        if (belt) {
-            w.u8v(cell.gridKind);
-            w.u8v((cell.hasPlanar ? 1u : 0u) | (cell.planar ? 2u : 0u));
-        }
         writeCellLoops(w, cell.loops);
     }
 }
@@ -5793,7 +5787,7 @@ bool readMeasuredPart(WireBufReader& r, frame::editor::MeasuredPart& out,
             Vec3d lo{}, hi{};
             for (auto& v : world.m) if (!r.f64v(v)) return false;
             if (!readVec3d(r, lo) || !readVec3d(r, hi)) return false;
-            clearance::projectControlBox(plan.direction, world, lo, hi, out);
+            clearance::projectControlBox(plan.projectionDirection, world, lo, hi, out);
         }
     }
     if (!plan.needSurfaces) {
@@ -5834,7 +5828,7 @@ bool readMeasuredPart(WireBufReader& r, frame::editor::MeasuredPart& out,
         if (count > 1) sources.push_back(src);
         out.vertices += src.vertices;
         out.appendSurface(std::move(id), src.pos, src.vertices, src.idx, src.indices, world, 1.0,
-                          projectReadback ? &plan.direction : nullptr);
+                          projectReadback ? &plan.projectionDirection : nullptr);
     }
     return true;
 }
@@ -5858,10 +5852,26 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_measure_v1(uint32_t handle, cons
         setLastError("Invalid clearance readback");
         return 0;
     }
-    const auto fields = 8 + (plan->hasDirection ? 16 : 0) + (plan->needSurfaces ? 24 : 0) +
-                        (plan->wantSweep ? 36 : 0);
-    auto result = frame::editor::measureGap(*plan, a, b, frame::hash::FrameRecordTape(fields), [](auto&, bool) {});
+    const bool wantDeviation = plan->resolvedMode == frame::clearance::QueryMode::Deviation;
+    const size_t fields = 8u + (plan->hasDirection ? 16u : 0u) +
+                          (plan->needSurfaces ? 24u : 0u) +
+                          (plan->wantSweep ? 38u : 0u) +
+                          (wantDeviation ? 20u : 0u);
     using frame::editor::MissingPart;
+    if (plan->wantSweep && plan->maxContacts > 1u) {
+        auto result = frame::editor::measureGap(*plan, a, b, frame::editor::reply::Record(24u), [](auto&, bool) {});
+        if (result.missing != MissingPart::None) {
+            setLastError(result.missing == MissingPart::From ? "NO_GEOMETRY:from" : "NO_GEOMETRY:to");
+            return 0;
+        }
+        std::vector<uint8_t> tape;
+        if (!frame::hash::flattenFrameValueToTape(result.fields, tape)) {
+            setLastError("Failed to encode clearance result");
+            return 0;
+        }
+        return storeBytesResult(std::move(tape));
+    }
+    auto result = frame::editor::measureGap(*plan, a, b, frame::hash::FrameRecordTape(fields), [](auto&, bool) {});
     if (result.missing != MissingPart::None) {
         setLastError(result.missing == MissingPart::From ? "NO_GEOMETRY:from" : "NO_GEOMETRY:to");
         return 0;

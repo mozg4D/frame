@@ -5823,8 +5823,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     if (dropTagEnt.isValid() && dropTagChipIdx != kInvalidU32) {
                         scene.replaceEntityMaterialTagWithUndo(dropTagEnt, dropTagChipIdx, activeMaterial_, &activeMaterial_);
                     } else if (dropRowEnt.isValid()) {
-                        const EntityId arr[1] = {dropRowEnt};
-                        scene.setEntityMaterialWithUndo(arr, activeMaterial_, &activeMaterial_);
+                        pendingMatAssignRow_ = dropRowEnt;
+                        hostEvent            = EditorHostEvent::AssignMaterialToBrowserRow;
                     } else if (droppedInVp) {
                         hostEvent      = EditorHostEvent::AssignMaterialAtViewport;
                     }
@@ -6790,7 +6790,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             }
                         }
                     } else if (item.uiAction == kActMenuMatAssign && scene.selectedCount() > 0) {
-                        scene.setEntityMaterialWithUndo(scene.selectedEntities(), activeMaterial_, &activeMaterial_);
+                        hostEvent = EditorHostEvent::AssignMaterialToSelection;
                     } else if (item.uiAction == kActMenuMatDup) {
                         executeShelfCommand(scene, editor::material::ShelfCommand::Duplicate);
                     } else if (item.uiAction == kActMenuMatRen && activeMaterial_ < scene.materials().size()) {

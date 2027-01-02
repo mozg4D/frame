@@ -1086,6 +1086,7 @@ public:
     void setMaterialTags(EntityId id, std::vector<MaterialFaceTag> tags);
     const std::vector<NamedSurfaceDef>* namedSurfaces(EntityId id) const;
     void setNamedSurfaces(EntityId id, std::vector<NamedSurfaceDef> surfaces);
+    EntityId resolveMaterialSurfaceOwner(EntityId id) const;
     std::vector<std::string> patchCellKeysForEntity(EntityId id) const;
     void resolveMaterialTagCells(EntityId id,
                                  const MaterialFaceTag& tag,
@@ -1265,7 +1266,25 @@ public:
     bool hasActivePhysics() const { return !physicsTags_.empty(); }
     void markCadDirty() { ++cadGeneratorRevision_; }
     u64  cadGeneratorRevision() const { return cadGeneratorRevision_; }
+    bool hasPendingCadWork() const noexcept {
+        if (!hasCadGenerators()) return false;
+        return cadGeneratorRevision_ != lastCadEvalGenRev_ ||
+               cadStructureRevision_ != lastCadEvalStructRev_ ||
+               !pendingCadOwners_.empty() ||
+               !pendingAutoLodEntities_.empty() ||
+               ((!booleanParams_.empty() || !uniteParams_.empty()) &&
+                lastCadEvalTransformRev_ != transformRevision_) ||
+               (!pendingSweepPreviews_.empty() &&
+                sweepPreviewHistoryRev_ != historyReplayRevision_);
+    }
     EntityId splinePreviewOwner(EntityId source, u64 evaluatedRevision) const;
+    bool canPreviewSweep(EntityId id) const;
+    bool queueSweepPreview(EntityId id, SplineCageData cage);
+    bool clearSweepPreview(EntityId id = EntityId::invalid());
+    const SplineCageData* sweepPreviewCage(EntityId id) const;
+    bool hasSweepPreviews() const noexcept {
+        return !pendingSweepPreviews_.empty() && sweepPreviewHistoryRev_ == historyReplayRevision_;
+    }
     void setInteractiveTransformActive(bool active) {
         if (interactiveTransformActive_ == active) return;
         interactiveTransformActive_ = active;
@@ -1290,7 +1309,8 @@ public:
     bool buildGeneratorCage(EntityId owner, ProfileSurface& out, ProfilePurpose purpose) const;
     bool visitProfileCages(EntityId owner, EntityId child,
         const std::function<void(const SplineCageData&, const Mat4d&)>& visit,
-        std::vector<std::string>* sourcePaths = nullptr) const;
+        std::vector<std::string>* sourcePaths = nullptr,
+        bool allowSweepPreview = false) const;
     bool evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                                std::vector<u32>& outRebuiltMeshIndices,
                                const GpuSplinePatchFn& gpuPatchFn = {},
@@ -1848,12 +1868,22 @@ public:
     EntityId findByGuid(Guid128 guid) const;
     Guid128  allocateFreshGuid();
     void collectSplineCagesInGenSpace(EntityId owner, EntityId child, std::vector<SplineCageData>& out,
-                                      std::vector<std::string>* sourcePaths = nullptr) const;
+                                      std::vector<std::string>* sourcePaths = nullptr,
+                                      bool allowSweepPreview = false) const;
 
 private:
     editor::ProfileNode profileNode(u32 slot) const;
     using CadChange = editor::ProfileChange;
     void changeCadInput(EntityId id, CadChange change);
+    bool ensureProfileUsers();
+    void queueScopedCadOwner(EntityId target);
+    void collectDependentCsgOwners(std::span<const u32> seedSlots, bool includeSeedSelf,
+                                   std::vector<u32>& outCsgSlots) const;
+    bool hasPatchCellsKind(EntityId id) const;
+    bool hasPatchMaterialMask(EntityId id) const;
+    bool extrudeNeedsCellIds(EntityId id) const;
+    bool ensureExtrudeCellMesh(EntityId id, std::vector<CanonicalMesh>& meshes);
+    static std::vector<std::string> buildCageCellKeys(const SplineCageData& cage, std::string_view prefix = {});
     void collectPatchSources(EntityId owner, std::vector<SplineCageData>& cages, std::vector<std::string>* paths,
                              std::vector<EntityId>* consumed = nullptr,
                              std::vector<EntityId>* editable = nullptr) const;
@@ -2054,7 +2084,10 @@ private:
     struct CadConsumer { u32 owner; CadChange change; };
     std::unordered_multimap<u32, CadConsumer> profileUsers_;
     std::unordered_set<u32> pendingCadOwners_;
+    std::unordered_set<u32> dirtyWhileDisabledCad_;
     u64 profileGraphRevision_ = 0, scopedCadRevision_ = 0;
+    std::unordered_map<u32, SplineCageData> pendingSweepPreviews_;
+    u64 sweepPreviewHistoryRev_ = 0;
     std::unordered_set<u32> pendingAutoLodEntities_;
     std::vector<AutoLodView> lastLodViews_;
     std::array<u64, 6> lastLodRevisions_{};

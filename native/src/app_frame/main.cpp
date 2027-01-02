@@ -1420,13 +1420,59 @@ int main(int argc, char** argv) {
     mainTargets.resize(dx12, mainWin.width(), mainWin.height());
 
 
-    auto exportSceneFile = [&](const std::filesystem::path& path) -> bool {
+    auto appendMaterialWarningSummary = [&](std::string& banner, size_t warnCount, std::string_view firstMsg) {
+        if (warnCount == 0u) return;
+        banner += " — Warning: " + std::to_string(warnCount) + " unresolved material selection(s)";
+        if (!firstMsg.empty()) {
+            banner += ": ";
+            banner += firstMsg;
+        }
+        editorUi.showToast(banner, 4.0);
+    };
+
+    auto exportSceneFile = [&](const std::filesystem::path& path, bool* outHasMaterialWarnings = nullptr) -> bool {
+        if (outHasMaterialWarnings) *outHasMaterialWarnings = false;
         const std::string ext = lowerExtension(path);
         if (ext == ".hash" || ext.empty()) {
             auto target = path;
             if (ext.empty()) target += ".hash";
             auto saved = cmdBus.dispatch("scene.saveAs", {{"path", pathToUtf8(target)}});
-            statusBanner = std::move(saved.message);
+            if (!saved.message.empty()) {
+                statusBanner = std::move(saved.message);
+            } else if (saved.value) {
+                statusBanner = saved.value->root.getString("message", saved.ok ? ("Saved " + pathToUtf8(target.filename())) : "Save failed");
+            } else {
+                statusBanner = saved.ok ? ("Saved " + pathToUtf8(target.filename())) : "Save failed";
+            }
+            if (saved.ok) {
+                size_t warnCount = 0u;
+                std::string firstWarnMsg;
+                if (saved.value) {
+                    if (const auto* mw = saved.value->root.findKey("materialWarnings")) {
+                        if (const auto* rows = saved.value->rows(mw); rows && rows->count > 0u) {
+                            warnCount = rows->count;
+                            hash::FrameValue row0;
+                            rows->read(0u, row0);
+                            firstWarnMsg = row0.getString("message");
+                        } else if (mw->isArray() && !mw->arrayVal.empty()) {
+                            warnCount = mw->arrayVal.size();
+                            firstWarnMsg = mw->arrayVal[0].getString("message");
+                        }
+                    } else {
+                        const auto matWarns = scene.validateMaterials(&assets.canonical);
+                        warnCount = matWarns.size();
+                        if (!matWarns.empty()) firstWarnMsg = matWarns[0].message;
+                    }
+                } else {
+                    const auto matWarns = scene.validateMaterials(&assets.canonical);
+                    warnCount = matWarns.size();
+                    if (!matWarns.empty()) firstWarnMsg = matWarns[0].message;
+                }
+                if (warnCount > 0u) {
+                    if (outHasMaterialWarnings) *outHasMaterialWarnings = true;
+                    appendMaterialWarningSummary(statusBanner, warnCount, firstWarnMsg);
+                }
+            }
             return saved.ok;
         }
         if (cmdBus.beforeSave) cmdBus.beforeSave(ext);
@@ -1436,20 +1482,28 @@ int main(int argc, char** argv) {
             statusBanner = "Cannot resolve full patch detail";
             return false;
         }
+        auto finish3dExport = [&]() -> bool {
+            const auto matWarns = scene.validateMaterials(&assets.canonical);
+            if (!matWarns.empty()) {
+                if (outHasMaterialWarnings) *outHasMaterialWarnings = true;
+                appendMaterialWarningSummary(statusBanner, matWarns.size(), matWarns[0].message);
+            }
+            return true;
+        };
         if (ext == ".glb") {
             if (!io::saveGlbFile(path, scene, assets.canonical, &err, exportTextures)) { statusBanner = "GLB export failed: " + err; return false; }
             statusBanner = "Exported " + fileUtf8;
-            return true;
+            return finish3dExport();
         }
         if (ext == ".obj") {
             if (!io::saveObjFile(path, scene, assets.canonical, 1000.0, &err)) { statusBanner = "OBJ export failed: " + err; return false; }
             statusBanner = "Exported " + fileUtf8;
-            return true;
+            return finish3dExport();
         }
         if (ext == ".stl") {
             if (!io::saveStlFile(path, scene, assets.canonical, 1000.0, &err)) { statusBanner = "STL export failed: " + err; return false; }
             statusBanner = "Exported " + fileUtf8;
-            return true;
+            return finish3dExport();
         }
         if (ext == ".html" || ext == ".htm") {
             std::vector<u8> htmlBytes;
@@ -1462,7 +1516,7 @@ int main(int argc, char** argv) {
             out.write(reinterpret_cast<const char*>(htmlBytes.data()), static_cast<std::streamsize>(htmlBytes.size()));
             if (!out.good()) { statusBanner = "Export failed: IO error"; return false; }
             statusBanner = "Exported " + fileUtf8;
-            return true;
+            return finish3dExport();
         }
         if (ext == ".exe") {
             io::ExePlayerExportOptions exeOpts{};
@@ -1477,13 +1531,13 @@ int main(int argc, char** argv) {
             std::error_code szEc;
             const auto outSz = std::filesystem::file_size(path, szEc);
             statusBanner = "Exported " + fileUtf8 + (szEc ? "" : (" (" + std::to_string(outSz / (1024u * 1024u)) + " MB)"));
-            return true;
+            return finish3dExport();
         }
         if (ext == ".ply" || ext == ".vtk" || ext == ".3mf" || ext == ".svg" || ext == ".dxf" ||
             ext == ".step" || ext == ".stp" || ext == ".gltf") {
             if (!io::saveExtraFormatFile(path, scene, assets.canonical, 1000.0, &err, exportTextures)) { statusBanner = "Export failed: " + err; return false; }
             statusBanner = "Exported " + fileUtf8;
-            return true;
+            return finish3dExport();
         }
         if (ext == ".png") {
             dx12.waitIdle();
@@ -2663,23 +2717,31 @@ int main(int argc, char** argv) {
     auto performMeshAssignFaceMaterial = [&]() {
         if (scene.materials().empty()) return;
         const u32 matId = std::min(editorUi.activeMaterialIndex(), static_cast<u32>(scene.materials().size()) - 1u);
-        // SplinePatch Polygon mode: persist cell-indexed MaterialFaceTag so painted cells survive rebuilds & Undo!
+        const std::string matName = scene.materials()[matId].name;
+        // Patch/CAD Polygon mode: persist cell-indexed MaterialFaceTag on the surface owner so painted cells survive rebuilds & Undo!
         const EntityId selEnt = scene.selectedEntity();
         if (selEnt.isValid() && scene.isAlive(selEnt) && !selectedPatchCells.empty()) {
-            const EntityKind sk = scene.kinds()[scene.toDense(selEnt)];
-            const auto* sd = scene.splineData(selEnt);
-            if (sk == EntityKind::SplinePatch || (sk == EntityKind::Spline && sd && sd->isSurfacePatch)) {
-                if (scene.assignMaskedMaterialWithUndo(selEnt, matId, {}, selectedPatchCells))
-                    statusBanner = "Painted " + std::to_string(selectedPatchCells.size()) + " patch cell(s) with " + scene.materials()[matId].name;
-                else statusBanner = "Selected patch cells are no longer available";
-                return;
+            const EntityId targetEnt = scene.resolveMaterialSurfaceOwner(selEnt);
+            if (targetEnt.isValid() && scene.isAlive(targetEnt)) {
+                const EntityKind tk = scene.kinds()[scene.toDense(targetEnt)];
+                const auto* sd = scene.splineData(targetEnt);
+                const bool isPatchSurface =
+                    tk == EntityKind::SplinePatch || tk == EntityKind::ParamSolid ||
+                    tk == EntityKind::Extrude || tk == EntityKind::Lathe || tk == EntityKind::Sweep ||
+                    (tk == EntityKind::Spline && sd && sd->isSurfacePatch);
+                if (isPatchSurface) {
+                    if (scene.assignMaskedMaterialWithUndo(targetEnt, matId, {}, selectedPatchCells))
+                        statusBanner = "Painted " + std::to_string(selectedPatchCells.size()) + " patch cell(s) with " + matName;
+                    else statusBanner = "Selected patch cells are no longer available";
+                    return;
+                }
             }
         }
         EntityId owner{}; u32 mIdx = kInvalidU32;
         if (!ensureComponentTopology(owner, mIdx)) return;
         if (compSel.faces.empty()) { statusBanner = "Select polygon faces to paint"; return; }
         if (scene.assignMaskedMaterialWithUndo(owner, matId, compSel.faces, {})) {
-            statusBanner = "Painted " + std::to_string(compSel.faces.size()) + " face(s) with " + scene.materials()[matId].name;
+            statusBanner = "Painted " + std::to_string(compSel.faces.size()) + " face(s) with " + matName;
         }
     };
 
@@ -3171,7 +3233,10 @@ int main(int argc, char** argv) {
             std::filesystem::path chosen;
             const std::wstring defName = currentFilePath.empty() ? L"scene_001.hash" : (currentFilePath.stem().wstring() + L"_001.hash");
             if (!gpu::Win32Window::showSaveHashDialog(mainWin.hwnd(), chosen, defName)) return;
-            exportSceneFile(chosen);
+            bool hasMatWarns = false;
+            if (exportSceneFile(chosen, &hasMatWarns) && !hasMatWarns) {
+                editorUi.showToast("Saved " + chosen.filename().string());
+            }
             return;
         }
         std::string stem = base.stem().string();
@@ -3191,7 +3256,8 @@ int main(int argc, char** argv) {
             std::snprintf(buf, sizeof(buf), "_%03u", num);
             nextPath = base.parent_path() / (stem + buf + ".hash");
         }
-        if (exportSceneFile(nextPath)) {
+        bool hasMatWarns = false;
+        if (exportSceneFile(nextPath, &hasMatWarns) && !hasMatWarns) {
             editorUi.showToast("Saved " + nextPath.filename().string());
         }
     };
@@ -3992,6 +4058,7 @@ int main(int argc, char** argv) {
     u64 lastScStructRev  = 0ull;
     u64 lastScProgRev    = 0ull;
     u64 lastScDocToken   = 0ull;
+    u64 lastScStructEventRev = scene.structureRevision();
     u64 lastScTransformRev = scene.transformRevision();
     u64 lastScFieldsRev    = scene.fields().revision();
     u64 lastScHistoryRev   = scene.historyReplayRevision();
@@ -4000,6 +4067,8 @@ int main(int argc, char** argv) {
     auto onScToolExecuted = [&](const std::string& toolName) {
         if (toolName == "transform.setLiveBatch") {
             scene.evaluateHierarchy(jobs);
+            scene.publishCad(assets.canonical, &jobs);
+            if (assets.syncAppendedFromCanonical()) gpuMeshesDirty = true;
             return;
         }
         if (editor::isReadOnlyToolName(toolName) || toolName == "programs.panel" || toolName == "programs.surfaces")
@@ -4032,6 +4101,7 @@ int main(int argc, char** argv) {
         // and hierarchy evaluation before activation belong to the initial state.
         if (docReset || !sceneControlHost.isStarted() || !sceneControlHost.isRuntimeReady()) {
             lastScHistoryRev = scene.historyReplayRevision();
+            lastScStructEventRev = scene.structureRevision();
             lastScTransformRev = scene.transformRevision();
             lastScFieldsRev = scene.fields().revision();
             lastScTimelineFrame = scene.animation().timeline().currentFrame;
@@ -4072,19 +4142,38 @@ int main(int argc, char** argv) {
         scene.setSavedSingleView(!quadView);
     };
 
+    cmdBus.onFieldsWritten = [&](std::span<const editor::CommandBus::FieldChangeNotice> notices) {
+        if (notices.empty() || !sceneControlHost.isStarted() || !sceneControlHost.isRuntimeReady()) return;
+        std::vector<std::string> changedHashes;
+        std::unordered_set<std::string_view> seen;
+        changedHashes.reserve(notices.size());
+        for (const auto& n : notices) {
+            if (!n.owner.empty() && n.owner != "scene" && seen.insert(n.owner).second) {
+                changedHashes.push_back(n.owner);
+            }
+        }
+        sceneControlHost.notifySceneEvent(scene, "fields", "fields.write", "", changedHashes, notices);
+    };
+
     auto notifySceneControlLifecycleEvents = [&]() {
         if (!sceneControlHost.isStarted() || !sceneControlHost.isRuntimeReady()) return;
         const u64 hRev = scene.historyReplayRevision();
+        const u64 sRev = scene.structureRevision();
         const u64 tRev = scene.transformRevision();
         const u64 fRev = scene.fields().revision();
         const f64 curFrame = scene.animation().timeline().currentFrame;
         if (hRev != lastScHistoryRev) {
             lastScHistoryRev = hRev;
+            lastScStructEventRev = sRev;
             lastScTransformRev = tRev;
             lastScFieldsRev = fRev;
             lastScTimelineFrame = curFrame;
             sceneControlHost.notifySceneEvent(scene, "history", scene.lastHistoryReplayAction(), scene.lastHistoryReplayAction());
             return;
+        }
+        if (sRev != lastScStructEventRev) {
+            lastScStructEventRev = sRev;
+            sceneControlHost.notifySceneEvent(scene, "objects", "objects");
         }
         if (fRev != lastScFieldsRev) {
             lastScFieldsRev = fRev;
@@ -5150,13 +5239,18 @@ int main(int argc, char** argv) {
         }
         if (shortcutCtrl && kin.keyPressed == 'S') {
             if (!currentFilePath.empty() && lowerExtension(currentFilePath) == ".hash") {
-                if (exportSceneFile(currentFilePath)) editorUi.showToast("Saved " + currentFilePath.filename().string());
+                bool hasMatWarns = false;
+                if (exportSceneFile(currentFilePath, &hasMatWarns) && !hasMatWarns) {
+                    editorUi.showToast("Saved " + currentFilePath.filename().string());
+                }
             } else {
                 std::filesystem::path chosen;
                 const std::wstring defName = currentFilePath.empty() ? L"scene.hash" : (currentFilePath.stem().wstring() + L".hash");
                 if (gpu::Win32Window::showSaveHashDialog(mainWin.hwnd(), chosen, defName)) {
-                    exportSceneFile(chosen);
-                    editorUi.showToast("Saved " + chosen.filename().string());
+                    bool hasMatWarns = false;
+                    if (exportSceneFile(chosen, &hasMatWarns) && !hasMatWarns) {
+                        editorUi.showToast("Saved " + chosen.filename().string());
+                    }
                 }
             }
             return;
@@ -6574,15 +6668,18 @@ int main(int argc, char** argv) {
         }
         case ui::EditorHostEvent::SaveHash: {
             if (!currentFilePath.empty() && lowerExtension(currentFilePath) == ".hash") {
-                if (exportSceneFile(currentFilePath)) {
+                bool hasMatWarns = false;
+                if (exportSceneFile(currentFilePath, &hasMatWarns) && !hasMatWarns) {
                     editorUi.showToast("Saved " + currentFilePath.filename().string());
                 }
             } else {
                 std::filesystem::path chosen;
                 const std::wstring defName = currentFilePath.empty() ? L"scene.hash" : (currentFilePath.stem().wstring() + L".hash");
                 if (gpu::Win32Window::showSaveHashDialog(mainWin.hwnd(), chosen, defName)) {
-                    exportSceneFile(chosen);
-                    editorUi.showToast("Saved " + chosen.filename().string());
+                    bool hasMatWarns = false;
+                    if (exportSceneFile(chosen, &hasMatWarns) && !hasMatWarns) {
+                        editorUi.showToast("Saved " + chosen.filename().string());
+                    }
                 }
             }
             break;
@@ -6591,8 +6688,10 @@ int main(int argc, char** argv) {
             std::filesystem::path chosen;
             const std::wstring defName = currentFilePath.empty() ? L"scene.hash" : (currentFilePath.stem().wstring() + L".hash");
             if (gpu::Win32Window::showSaveHashDialog(mainWin.hwnd(), chosen, defName)) {
-                exportSceneFile(chosen);
-                editorUi.showToast("Saved " + chosen.filename().string());
+                bool hasMatWarns = false;
+                if (exportSceneFile(chosen, &hasMatWarns) && !hasMatWarns) {
+                    editorUi.showToast("Saved " + chosen.filename().string());
+                }
             }
             break;
         }
@@ -6611,7 +6710,8 @@ int main(int argc, char** argv) {
             std::filesystem::path chosen;
             const std::wstring defName = currentFilePath.empty() ? L"scene.stl" : (currentFilePath.stem().wstring() + L".stl");
             if (gpu::Win32Window::showSaveWithExtDialog(mainWin.hwnd(), chosen, L"Binary STL (*.stl)\0*.stl\0", L"stl", defName, L"Export STL")) {
-                if (exportSceneFile(chosen)) editorUi.showToast("Exported " + chosen.filename().string());
+                bool hasMatWarns = false;
+                if (exportSceneFile(chosen, &hasMatWarns) && !hasMatWarns) editorUi.showToast("Exported " + chosen.filename().string());
             }
             break;
         }
@@ -6619,7 +6719,8 @@ int main(int argc, char** argv) {
             std::filesystem::path chosen;
             const std::wstring defName = currentFilePath.empty() ? L"scene.glb" : (currentFilePath.stem().wstring() + L".glb");
             if (gpu::Win32Window::showSaveWithExtDialog(mainWin.hwnd(), chosen, L"glTF Binary (*.glb)\0*.glb\0", L"glb", defName, L"Export GLB")) {
-                if (exportSceneFile(chosen)) editorUi.showToast("Exported " + chosen.filename().string());
+                bool hasMatWarns = false;
+                if (exportSceneFile(chosen, &hasMatWarns) && !hasMatWarns) editorUi.showToast("Exported " + chosen.filename().string());
             }
             break;
         }
@@ -6627,7 +6728,8 @@ int main(int argc, char** argv) {
             std::filesystem::path chosen;
             const std::wstring defName = currentFilePath.empty() ? L"scene.ply" : (currentFilePath.stem().wstring() + L".ply");
             if (gpu::Win32Window::showSaveWithExtDialog(mainWin.hwnd(), chosen, L"Stanford PLY (*.ply)\0*.ply\0", L"ply", defName, L"Export PLY")) {
-                if (exportSceneFile(chosen)) editorUi.showToast("Exported " + chosen.filename().string());
+                bool hasMatWarns = false;
+                if (exportSceneFile(chosen, &hasMatWarns) && !hasMatWarns) editorUi.showToast("Exported " + chosen.filename().string());
             }
             break;
         }
@@ -6635,7 +6737,8 @@ int main(int argc, char** argv) {
             std::filesystem::path chosen;
             const std::wstring defName = currentFilePath.empty() ? L"scene.vtk" : (currentFilePath.stem().wstring() + L".vtk");
             if (gpu::Win32Window::showSaveWithExtDialog(mainWin.hwnd(), chosen, L"VTK PolyData (*.vtk)\0*.vtk\0", L"vtk", defName, L"Export VTK")) {
-                if (exportSceneFile(chosen)) editorUi.showToast("Exported " + chosen.filename().string());
+                bool hasMatWarns = false;
+                if (exportSceneFile(chosen, &hasMatWarns) && !hasMatWarns) editorUi.showToast("Exported " + chosen.filename().string());
             }
             break;
         }
@@ -6643,7 +6746,8 @@ int main(int argc, char** argv) {
             std::filesystem::path chosen;
             const std::wstring defName = currentFilePath.empty() ? L"scene.3mf" : (currentFilePath.stem().wstring() + L".3mf");
             if (gpu::Win32Window::showSaveWithExtDialog(mainWin.hwnd(), chosen, L"3D Manufacturing Format (*.3mf)\0*.3mf\0", L"3mf", defName, L"Export 3MF")) {
-                if (exportSceneFile(chosen)) editorUi.showToast("Exported " + chosen.filename().string());
+                bool hasMatWarns = false;
+                if (exportSceneFile(chosen, &hasMatWarns) && !hasMatWarns) editorUi.showToast("Exported " + chosen.filename().string());
             }
             break;
         }
@@ -6651,7 +6755,8 @@ int main(int argc, char** argv) {
             std::filesystem::path chosen;
             const std::wstring defName = currentFilePath.empty() ? L"scene.html" : (currentFilePath.stem().wstring() + L".html");
             if (gpu::Win32Window::showSaveWithExtDialog(mainWin.hwnd(), chosen, L"Standalone HTML Player (*.html)\0*.html\0", L"html", defName, L"Export HTML Player")) {
-                if (exportSceneFile(chosen)) editorUi.showToast("Exported " + chosen.filename().string());
+                bool hasMatWarns = false;
+                if (exportSceneFile(chosen, &hasMatWarns) && !hasMatWarns) editorUi.showToast("Exported " + chosen.filename().string());
             }
             break;
         }
@@ -6659,7 +6764,8 @@ int main(int argc, char** argv) {
             std::filesystem::path chosen;
             const std::wstring defName = currentFilePath.empty() ? L"scene.exe" : (currentFilePath.stem().wstring() + L".exe");
             if (gpu::Win32Window::showSaveWithExtDialog(mainWin.hwnd(), chosen, L"Standalone EXE Player (*.exe)\0*.exe\0", L"exe", defName, L"Export EXE Player")) {
-                if (exportSceneFile(chosen)) editorUi.showToast("Exported " + chosen.filename().string());
+                bool hasMatWarns = false;
+                if (exportSceneFile(chosen, &hasMatWarns) && !hasMatWarns) editorUi.showToast("Exported " + chosen.filename().string());
             }
             break;
         }
@@ -6743,7 +6849,9 @@ int main(int argc, char** argv) {
                 const EntityId hitId{pk.entityRaw};
                 if (scene.isAlive(hitId)) {
                     u32 matId = std::min(editorUi.activeMaterialIndex(), static_cast<u32>(scene.materials().size()) - 1u);
-                    if (editMode == mesh_edit::EditMode::Polygon && hitId == scene.selectedEntity() &&
+                    const EntityId selSurface = scene.resolveMaterialSurfaceOwner(scene.selectedEntity());
+                    if (editMode == mesh_edit::EditMode::Polygon &&
+                        selSurface.isValid() && scene.resolveMaterialSurfaceOwner(hitId) == selSurface &&
                         (!compSel.faces.empty() || !selectedPatchCells.empty())) {
                         performMeshAssignFaceMaterial();
                     } else {
@@ -6753,6 +6861,46 @@ int main(int argc, char** argv) {
                     }
                     editorUi.showToast(statusBanner);
                 }
+            }
+            break;
+        }
+        case ui::EditorHostEvent::AssignMaterialToBrowserRow: {
+            const EntityId rowEnt = editorUi.pendingMatAssignRow();
+            if (rowEnt.isValid() && scene.isAlive(rowEnt) && !scene.materials().empty()) {
+                u32 matId = std::min(editorUi.activeMaterialIndex(), static_cast<u32>(scene.materials().size()) - 1u);
+                const EntityId selSurface = scene.resolveMaterialSurfaceOwner(scene.selectedEntity());
+                if (editMode == mesh_edit::EditMode::Polygon &&
+                    selSurface.isValid() && scene.resolveMaterialSurfaceOwner(rowEnt) == selSurface &&
+                    (!compSel.faces.empty() || !selectedPatchCells.empty())) {
+                    performMeshAssignFaceMaterial();
+                } else {
+                    scene.setEntityMaterialWithUndo({&rowEnt, 1}, matId, &matId);
+                    editorUi.setActiveMaterialIndex(matId);
+                    statusBanner = "Assigned " + scene.materials()[matId].name + " to " + scene.names()[scene.toDense(rowEnt)];
+                }
+                editorUi.showToast(statusBanner);
+            }
+            break;
+        }
+        case ui::EditorHostEvent::AssignMaterialToSelection: {
+            const auto sels = scene.selectedEntities();
+            if (!sels.empty() && !scene.materials().empty()) {
+                u32 matId = std::min(editorUi.activeMaterialIndex(), static_cast<u32>(scene.materials().size()) - 1u);
+                const EntityId selSurface = scene.resolveMaterialSurfaceOwner(scene.selectedEntity());
+                if (editMode == mesh_edit::EditMode::Polygon && sels.size() == 1u &&
+                    selSurface.isValid() && scene.resolveMaterialSurfaceOwner(sels[0]) == selSurface &&
+                    (!compSel.faces.empty() || !selectedPatchCells.empty())) {
+                    performMeshAssignFaceMaterial();
+                } else {
+                    scene.setEntityMaterialWithUndo(sels, matId, &matId);
+                    editorUi.setActiveMaterialIndex(matId);
+                    if (sels.size() == 1u && scene.isAlive(sels[0])) {
+                        statusBanner = "Assigned " + scene.materials()[matId].name + " to " + scene.names()[scene.toDense(sels[0])];
+                    } else {
+                        statusBanner = "Assigned " + scene.materials()[matId].name + " to " + std::to_string(sels.size()) + " object(s)";
+                    }
+                }
+                editorUi.showToast(statusBanner);
             }
             break;
         }

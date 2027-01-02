@@ -525,6 +525,7 @@ bool SceneStore::assignMaskedMaterialWithUndo(EntityId id,
                                               u32 materialId,
                                               std::span<const u32> faceIndices,
                                               std::span<const u32> cellIndices) {
+    if (!faceIndices.empty() || !cellIndices.empty()) id = resolveMaterialSurfaceOwner(id);
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32 || materialId >= materials_.size()) return false;
     if (faceIndices.empty() && cellIndices.empty()) {
@@ -548,11 +549,16 @@ bool SceneStore::assignMaskedMaterialWithUndo(EntityId id,
 
 bool SceneStore::assignMaskedMaterialWithUndo(EntityId id, MaterialFaceTag newTag,
                                               std::vector<CanonicalMesh>* meshes) {
+    id = resolveMaterialSurfaceOwner(id);
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32 || newTag.materialId >= materials_.size() || isUnmaskedMaterialTag(newTag)) return false;
     if (canonicalMeshesMut_) meshes = canonicalMeshesMut_;
+    if (newTag.hasCells() && kinds_[slot] == EntityKind::Extrude && meshes) {
+        ensureExtrudeCellMesh(id, *meshes);
+    }
     const u32 origMi = meshIndices_[slot];
     const bool hasMesh = meshes && origMi < meshes->size();
+    const bool patchKind = hasPatchCellsKind(id);
     if (!newTag.cellIndices.empty() && newTag.cellKeys.empty()) {
         const auto keys = patchCellKeysForEntity(id);
         for (u32 ci : newTag.cellIndices) {
@@ -565,7 +571,7 @@ bool SceneStore::assignMaskedMaterialWithUndo(EntityId id, MaterialFaceTag newTa
         const size_t triangles = mesh.indices.size() / 3;
         if (std::ranges::any_of(newTag.faceIndices, [triangles](u32 f) { return f >= triangles; })) return false;
         newTag.authoredFaceMaskBytes = static_cast<u32>((triangles + 7) / 8);
-        if (kinds_[slot] == EntityKind::SplinePatch &&
+        if (patchKind &&
             !capturePatchMask(newTag, mesh, PatchCellIndex(patchCellKeysForEntity(id))))
             newTag.maskTriangleCount = static_cast<u32>(triangles);
     } else if (!meshes && !newTag.faceIndices.empty()) {
@@ -574,7 +580,7 @@ bool SceneStore::assignMaskedMaterialWithUndo(EntityId id, MaterialFaceTag newTa
         const size_t triangles = meta.triCount;
         if (std::ranges::any_of(newTag.faceIndices, [triangles](u32 f) { return f >= triangles; })) return false;
         newTag.authoredFaceMaskBytes = static_cast<u32>((triangles + 7) / 8);
-        if (kinds_[slot] == EntityKind::SplinePatch) newTag.maskTriangleCount = static_cast<u32>(triangles);
+        if (patchKind) newTag.maskTriangleCount = static_cast<u32>(triangles);
     }
     std::vector<MaterialFaceTag> afterTags;
     if (const auto* old = materialTags(id)) afterTags = *old;
@@ -789,6 +795,7 @@ const SplineNodeData* SceneStore::splineData(EntityId id) const {
 SplineNodeData* SceneStore::splineDataMut(EntityId id) {
     auto it = splineData_.find(id.raw);
     if (it == splineData_.end()) return nullptr;
+    pendingSweepPreviews_.erase(id.raw);
     ++cadGeneratorRevision_;
     return &it->second;
 }
@@ -990,6 +997,18 @@ const std::vector<MaterialFaceTag>* SceneStore::materialTags(EntityId id) const 
 void SceneStore::setMaterialTags(EntityId id, std::vector<MaterialFaceTag> tags) {
     if (tags.empty()) materialTags_.erase(id.raw);
     else materialTags_[id.raw] = std::move(tags);
+    if (isAlive(id)) {
+        const u32 slot = handles_.toDense(id);
+        if (kinds_[slot] == EntityKind::Extrude && extrudeNeedsCellIds(id) && canonicalMeshesMut_) {
+            const u32 mi = meshIndices_[slot];
+            if (mi < canonicalMeshesMut_->size()) {
+                const auto& cm = (*canonicalMeshesMut_)[mi];
+                if (!cm.indices.empty() && cm.triCellIds.size() != cm.indices.size() / 3u) {
+                    changeCadInput(id, CadChange::Geometry);
+                }
+            }
+        }
+    }
     markMeshPaletteDirty();
 }
 
@@ -1102,9 +1121,72 @@ void SceneStore::setNamedSurfaces(EntityId id, std::vector<NamedSurfaceDef> surf
     ++structureRevision_; ++cadStructureRevision_;
 }
 
+EntityId SceneStore::resolveMaterialSurfaceOwner(EntityId id) const {
+    if (!id.isValid() || !isAlive(id)) return EntityId::invalid();
+    const u32 slot = handles_.toDense(id);
+    if (kinds_[slot] == EntityKind::Spline) {
+        const auto* sd = splineData(id);
+        if (!sd || !sd->isSurfacePatch) {
+            const EntityId p = parentOf(id);
+            if (p.isValid() && isAlive(p) && kinds_[handles_.toDense(p)] == EntityKind::SplinePatch) {
+                return p;
+            }
+        }
+    }
+    return id;
+}
+
+bool SceneStore::hasPatchCellsKind(EntityId id) const {
+    if (!id.isValid() || !isAlive(id)) return false;
+    const EntityKind k = kinds_[handles_.toDense(id)];
+    if (k == EntityKind::SplinePatch || k == EntityKind::ParamSolid ||
+        k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep) {
+        return true;
+    }
+    if (k == EntityKind::Spline) {
+        const auto* sd = splineData(id);
+        return sd && sd->isSurfacePatch;
+    }
+    return false;
+}
+
+bool SceneStore::hasPatchMaterialMask(EntityId id) const {
+    const auto* tags = materialTags(id);
+    return tags && std::ranges::any_of(*tags, [](const auto& tag) {
+        return tag.hasCells() || (!tag.faceIndices.empty() && !tag.maskTriangleCount);
+    });
+}
+
+bool SceneStore::extrudeNeedsCellIds(EntityId id) const {
+    if (hasPatchMaterialMask(id)) return true;
+    const auto* ns = namedSurfaces(id);
+    return ns && !ns->empty();
+}
+
 std::vector<std::string> SceneStore::patchCellKeysForEntity(EntityId id) const {
     std::vector<std::string> keys;
-    if (isAlive(id)) resolvePatchSources(id, nullptr, &keys);
+    if (!isAlive(id)) return keys;
+    const EntityKind k = kinds_[handles_.toDense(id)];
+    if (k == EntityKind::SplinePatch || k == EntityKind::Spline) {
+        resolvePatchSources(id, nullptr, &keys);
+        return keys;
+    }
+    if (k == EntityKind::ParamSolid) {
+        if (const auto* pd = paramSolidDesc(id)) {
+            SplineCageData cage{};
+            if (parametric::generateParamSolidCage(*pd, cage)) {
+                keys = buildCageCellKeys(cage);
+            }
+        }
+        return keys;
+    }
+    if (k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep) {
+        ProfileSurface surface{};
+        if (buildGeneratorCage(id, surface, ProfilePurpose::Inspect)) {
+            keys = buildCageCellKeys(surface.cage);
+        }
+        return keys;
+    }
     return keys;
 }
 
@@ -1126,7 +1208,9 @@ static bool capturePatchMask(MaterialFaceTag& tag, const CanonicalMesh& mesh, co
 }
 
 void SceneStore::bindPatchMasks(EntityId id, const CanonicalMesh& mesh, const PatchCellIndex& index) {
-    for (auto& tag : materialTags_.at(id.raw)) {
+    auto it = materialTags_.find(id.raw);
+    if (it == materialTags_.end()) return;
+    for (auto& tag : it->second) {
         if (tag.hasCells() || tag.faceIndices.empty() || tag.maskTriangleCount) continue;
         if (!capturePatchMask(tag, mesh, index)) tag.maskTriangleCount = static_cast<u32>(mesh.indices.size() / 3);
     }
@@ -1396,6 +1480,7 @@ void SceneStore::restoreSplineDataNoUndo(EntityId id,
                                          const std::optional<parametric::ParamSplineDesc>& restoreParamDesc) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
+    pendingSweepPreviews_.erase(id.raw);
     splineData_[id.raw] = d;
     localSpheres_[slot] = spline_edit::computeCageSphere(d.cage);
     if (restoreKind == EntityKind::ParamSpline && restoreParamDesc.has_value()) {
@@ -1416,6 +1501,10 @@ void SceneStore::setSplineData(EntityId id, SplineNodeData data, bool recordUndo
                                std::optional<HistoryCustomOp> selection) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
+    if (!pendingSweepPreviews_.empty()) {
+        if (!historyReplay_ && sweepPreviewHistoryRev_ != historyReplayRevision_) clearSweepPreview();
+        else pendingSweepPreviews_.erase(id.raw);
+    }
     const EntityKind beforeKind = kinds_[slot];
     std::optional<parametric::ParamSplineDesc> beforeParamDesc;
     if (beforeKind == EntityKind::ParamSpline) {

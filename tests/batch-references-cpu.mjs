@@ -24,7 +24,7 @@ for(const [,name,flags,description,schema] of catalogue){
   assert.deepEqual(input,schema);
   assert.equal(readOnly,flags.includes('ReadOnly'));
 }
-assert.equal(checked,153);
+assert.equal(checked,151);
 assert.equal(Object.keys(projection).length,checked);
 const part = (a,b) => extractBetween(ai,a,b);
 const A = 'a'.repeat(32);

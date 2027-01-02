@@ -1329,7 +1329,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(Operation::FieldsWrite,
-        [&scene, meshes, state, syncCollab, observeField, fieldRow, describeFields, fieldGeneration,
+        [&bus, &scene, meshes, state, syncCollab, observeField, fieldRow, describeFields, fieldGeneration,
          observeFieldRevisions, valueMatchesEnum, valueMatchesHostChoices, parseHostFieldsHeader,
          hostFieldRow](const CommandArgs& args) -> CommandResult {
             syncCollab();
@@ -2096,7 +2096,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 entry.ops.emplace_back(std::move(op));
                 applyBags(scene, *items, true);
             }
-            if (!entry.ops.empty()) scene.commitHistory(std::move(entry));
+            const bool didMutate = !entry.ops.empty();
+            if (didMutate) scene.commitHistory(std::move(entry));
             if (touchedMeshCrease && observeFieldRevisions() == state->fieldObservedRevisions) {
                 state->fieldObservedReplayRev = scene.historyReplayRevision();
                 ++state->fieldCasGeneration;
@@ -2108,6 +2109,14 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             rows.reserve(refs.size());
             for (const auto& ref : refs)
                 rows.push_back(fieldRow(ref.eid, ref.owner->strVal, ref.field->strVal));
+            if (didMutate && bus.onFieldsWritten && !rows.empty()) {
+                std::vector<CommandBus::FieldChangeNotice> notices;
+                notices.reserve(rows.size());
+                for (const auto& row : rows) {
+                    notices.push_back({row.owner, row.id, postRev, row.observed.rawValue});
+                }
+                bus.onFieldsWritten(notices);
+            }
             auto result = CommandResult::data(reply::array());
             result.value->bind(result.value->root, {}, std::move(rows), describeFields(postRev, postFrame));
             return result;
@@ -2383,9 +2392,14 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         {"register", R"(ctx.control.register(mount, {id, mode: "auto"|"overlay"|"window", anchor, x, y, right, bottom, width, height, zIndex, visible, title, resizable, background, defaultNavigation}))"}})},
                     {"surfaces", reply::record({{"available", true}, {"modes", modes()}, {"multipleOverlays", true},
                         {"multipleWindows", true}, {"fullscreen", true}, {"command", "programs.surfaces"}})},
-                    {"subscriptions", reply::record({{"subscribe", "ctx.subscribe(filter, handler) -> unsubscribe"},
-                        {"payload", "{ type, reason, revision, frame, playing, history, objects, poses, fields }"}})},
-                    {"lifecycle", reply::record({{"hooks", "ctx.lifecycle.{onHistory, onBeforeSave, onFrame}(fn) or activate return hooks"}})},
+                    {"subscriptions", reply::record({
+                        {"subscribe", R"(ctx.subscribe(filter, handler) -> unsubscribe (auto-cleaned on stop). Filter: { objects?: string[]|"all", fields?: string[]|"all", events?: ("transform"|"objects"|"fields"|"history"|"frame")[] }.)"},
+                        {"payload", R"({ type, reason, revision, frame, playing, history: "undo"|"redo"|null, objects: string[], poses: Record<string, { pos, matrix, pivot, worldMatrix }>, fields: Array<{ owner, name, revision, value }> })"}})},
+                    {"lifecycle", reply::record({
+                        {"hooks", "ctx.lifecycle.{onHistory, onBeforeSave, onFrame}(fn) or return { onHistory, onBeforeSave, onFrame } from activate(ctx)."},
+                        {"onHistory", R"(Invoked after Undo/Redo replay with { action: "undo"|"redo", objects, poses, frame, playing, revision }.)"},
+                        {"onBeforeSave", "Awaited sequentially before HASH/export serialization (5000ms budget per hook) so controllers can flush dependent geometry before bytes are written."},
+                        {"onFrame", "Invoked when timeline frame changes with { frame, playing, objects, poses, revision }."}})},
                     {"sourceExecution", true}});
             }
             if (state->effects) {

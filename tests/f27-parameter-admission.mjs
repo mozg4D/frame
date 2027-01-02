@@ -549,7 +549,7 @@ async function cpu() {
     else globalThis.FrameSpline = previous;
   }
   assert.equal(families,21);
-  assert.equal(sizesTested,197);
+  assert.equal(sizesTested,198);
   console.log('PASS hardware choices',families,'families,',sizesTested,'sizes');
 }
 

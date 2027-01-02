@@ -520,19 +520,6 @@ def require_mesh_record_links(pc, objects, functions, exports, refs):
     return dict(desktop=sorted(kernels), wasmExports=sorted(abi))
 
 
-def require_stock_links(pc, web, objects, functions, exports, refs):
-    # Require the shared audit, placement consumers and geometry in deployed code.
-    pc_ops = {'frame::editor::projectStock', 'frame::stock_audit::auditStockSheet', 'frame::editor::StockLayout::audit'}
-    kernels = {'frame::editor::projectBrowser', 'frame::stock_audit::(anonymous namespace)::shapeToShapeDistance', 'frame::editor::StockLayout::audit'}
-    abi = {'frame_wasm_doc_session_exec_v1'}
-    if ({'ungroup.cpp', 'stock_audit.cpp', 'stock_layout.cpp', 'frame_ai_views.cpp'} - objects or
-            pc_ops - pc or kernels - web or abi - (functions & set(exports) & refs)):
-        raise ValueError('Missing stock layout, geometry or consumer')
-    return dict(desktop=sorted(pc_ops), wasmKernels=sorted(kernels), wasmExports=sorted(abi),
-                desktopBatchStandalone='frame::stock_audit::auditStockBatch' in pc,
-                wasmBatchStandalone='frame::stock_audit::auditStockBatch' in web)
-
-
 def require_clearance_links(pc, web, objects, functions, exports, refs):
     shared = {'frame::clearance::' + name for name in
               ('nearestPrepared', 'triangleTriangleDistance', 'computeSweptClearance')}
@@ -1480,18 +1467,6 @@ def require_journal_links(native, wasm, functions, exports, refs):
     return dict(header='native/src/editor/history_journal.hpp', desktop=desktop, wasm=web, wasmExport=abi)
 
 
-def require_belt_routing_links(pc, web, objects, functions, exports, refs):
-    """Verify portable belt pitch-line routing solver linkage across Desktop and WASM."""
-    needed_objs = {'belt_routing.cpp', 'frame_ai_views.cpp'}
-    abi = 'frame_wasm_doc_session_exec_v1'
-    if (needed_objs - objects or abi not in (functions & set(exports) & refs)):
-        raise ValueError('Missing portable belt routing link evidence')
-    return dict(desktop='frame::belt_routing::solveBeltRoute',
-                wasmExport=abi,
-                desktopStandalone='frame::belt_routing::solveBeltRoute' in pc,
-                wasmStandalone='frame::belt_routing::solveBeltRoute' in web)
-
-
 def require_mesh_inspect_links(pc, web, objects, functions, exports, refs):
     """Verify portable polygon mesh topology inspection linkage across Desktop and WASM."""
     needed_objs = {'mesh_edit.cpp', 'frame_ai_editing.cpp'}
@@ -1529,7 +1504,7 @@ def require_soft_selection_links(pc, web, objects, functions, exports, refs):
 
 
 def require_wasm_editor_core_links(pc, web, objects, functions, exports, refs, catalogue_handlers=()):
-    """Verify live portable 153-command CommandBus + SceneStore document session linked into both Desktop and WASM."""
+    """Verify live portable 151-command CommandBus + SceneStore document session linked into both Desktop and WASM."""
     needed_objs = {
         'command_bus.cpp', 'scene_creation.cpp', 'frame_ai_bridge.cpp', 'frame_ai_tools.cpp',
         'frame_ai_editing.cpp', 'frame_ai_materials.cpp', 'frame_ai_animation.cpp',
@@ -1684,10 +1659,6 @@ def link_report(registry, sources, desktop, wasm_dir):
         web.add('frame::(anonymous namespace)::readBoundaries')
     if re.search(r'^\d+:frame::io::\(anonymous namespace\)::scanlines\(frame::io::RadianceImage const&', wasm, re.M):
         web.add('frame::io::(anonymous namespace)::scanlines')
-    if re.search(r'^\d+:frame::stock_audit::\(anonymous namespace\)::shapeToShapeDistance\(', wasm, re.M):
-        web.add('frame::stock_audit::(anonymous namespace)::shapeToShapeDistance')
-    if re.search(r'frame::editor::StockLayout::audit\(', wasm):
-        web.add('frame::editor::StockLayout::audit')
     if re.search(r'^\d+:frame::anim::\(anonymous namespace\)::solveUnitTime\(double, double, double\)', wasm, re.M):
         web.add('frame::anim::(anonymous namespace)::solveUnitTime')
     exports = sorted(n for n in registry['exports'] if n.startswith('frame_wasm_'))
@@ -1823,7 +1794,6 @@ def link_report(registry, sources, desktop, wasm_dir):
                    curvePlot=require_curve_links(pc, web, objects, functions, exports, refs, native),
                    meshClearance=require_clearance_links(pc, web, objects, functions, exports, refs),
                    meshRecords=require_mesh_record_links(pc, objects, functions, exports, refs),
-                   stockAudit=require_stock_links(pc, web, objects, functions, exports, refs),
                    radiance=require_radiance_links(pc, web, objects, functions, exports, refs),
                    animationSegment=require_segment_links(pc, web, objects, functions, exports, refs),
                    curveBounds=require_curve_bounds_links(pc, web, objects, functions, exports, refs),
@@ -1866,7 +1836,6 @@ def link_report(registry, sources, desktop, wasm_dir):
                    viewState=require_view_state_links(pc, web, objects, functions, exports, refs),
                    renderDiagnostics=require_render_diagnostics_links(pc, web, objects, functions, exports, refs),
                    collabContract=require_collab_contract_links(pc, web, objects, functions, exports, refs),
-                   beltRouting=require_belt_routing_links(pc, web, objects, functions, exports, refs),
                    meshInspect=require_mesh_inspect_links(pc, web, objects, functions, exports, refs),
                    meshToPatch=require_mesh_to_patch_links(pc, web, objects, functions, exports, refs),
                    softSelection=require_soft_selection_links(pc, web, objects, functions, exports, refs),

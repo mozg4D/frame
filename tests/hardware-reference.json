@@ -698,6 +698,12 @@
       ],
       "rows": [
         [
+          2,
+          2.2,
+          7,
+          0.8
+        ],
+        [
           2.5,
           2.7,
           8,
@@ -760,7 +766,8 @@
       ],
       "sources": [
         "boellhoff9021",
-        "pgb9021"
+        "pgb9021",
+        "accu9021M2"
       ]
     },
     "DIN 6797J": {
@@ -1869,6 +1876,7 @@
     "bossard670": "https://www.bossard.com/fr-fr/eshop/rondelles-plates-sans-chanfrein/rondelles-sans-chanfrein/p/670/",
     "boellhoff9021": "https://eshop.boellhoff.de/out/media/pdf/DIN_9021_Stahl_140_HV___en.pdf",
     "pgb9021": "https://www.pgb-europe.com/de-de/overview/17307/edelstahl-a2?isgridview=true&pagesize=24&searchterm=pgb-fasteners&sortorder=12",
+    "accu9021M2": "https://www.accu.co.uk/",
     "boellhoff6797": "https://eshop.boellhoff.de/out/media/pdf/DIN_6797_I_Edelstahl_A2___en.pdf",
     "network6797": "https://gmsingapore.com/wp-content/uploads/2020/02/DIN6797.pdf",
     "boellhoff127": "https://eshop-tr.boellhoff.com/out/media/pdf/DIN_127_A_Stahl_Federstahl___en.pdf",
@@ -1933,6 +1941,7 @@
     "MISUMI HNTT external bodies are shared by thread sizes within one slot series.",
     "Manufacturer product listings establish commercial catalogue existence, not perpetual stock or suitability for an engineering load.",
     "DIN 912 now includes the omitted 35 mm length for M3 through M16; M6 x 35 is cross-checked against Orbital, Dibolt and the Boellhoff dimensions.",
-    "Confirmat uses the internal-hex series. L includes the head. The 90 degree cone with 0.1 mm rim and 45 degree thread lead are modelling assumptions. The smooth guide is one pitch long, at the short end of the Metiz range. Diameter at the guide is 3.2 for D4.8 and D5, 4.25 for the D6 series and 4.5 for D7. For drilled-head lengths in FF43, cap bores use 2.5 by 5 and 3 by 7 from Krepcom. Other sizes have a hex socket only. The industrial D4.8 series shares the D5 head and pilot profile. The D6 group shares the D6.3 reference profile where sellers provide only the trade diameter and length. Individual vendors vary."
+    "Confirmat uses the internal-hex series. L includes the head. The 90 degree cone with 0.1 mm rim and 45 degree thread lead are modelling assumptions. The smooth guide is one pitch long, at the short end of the Metiz range. Diameter at the guide is 3.2 for D4.8 and D5, 4.25 for the D6 series and 4.5 for D7. For drilled-head lengths in FF43, cap bores use 2.5 by 5 and 3 by 7 from Krepcom. Other sizes have a hex socket only. The industrial D4.8 series shares the D5 head and pilot profile. The D6 group shares the D6.3 reference profile where sellers provide only the trade diameter and length. Individual vendors vary.",
+    "Commercial catalogue additions include DIN 912 M2 x 30 and DIN 9021 M2 wide washers (ID 2.2 mm, OD 7 mm, thickness 0.8 mm; Accu)."
   ]
 }

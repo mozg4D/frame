@@ -20,8 +20,6 @@ The viewport, mesh edits, quad projection and remeshing use the [median partitio
 
 [ControlInsert](src/geometry/spline_authoring.cpp) subdivides the source cubic, assigns IDs and places reverse occurrences. Check the inserted vertex and the next edit after Undo in both applications. [Material layouts](cmake/material_layout.py) derive their field order from the same definitions as the native record. Exercise UV seams on shared points with both Morph and keyed point positions. Restore the original aliases on Undo and retain the authored rows across HASH.
 
-[StockLayout](src/editor/stock_layout.cpp) resolves the physical blanks on each sheet through nested Instance pivots. Both hosts supply the requested cages, transforms and generator occurrence counts. Explicit references take priority over repeated solids. Only equal placements of the same profile on the same sheet can satisfy additional uses. A spare has no matching consumer in the scene. The label alone cannot identify a part. Run the paired `stock/` cases after changing Instance, Symmetry or Cloner evaluation.
-
 For an unrecognized hardware standard in an imported file, keep its authored value. `scene.inspect` reports the effective catalogue geometry in `hardwareWarning`. Check `creation/hardware-warning` after changing the resolver or the inspection record.
 
 [Spline patch records](src/geometry/spline_patch.cpp) use SLP1 for the shared cage, parameters and topology. Reuse the same codec in the browser and its workers. Verify exact anchors and handle directions on forward and reversed Sweep paths, including an offset profile whose rim touches the path. Run `wasm-web-accel`, `spline-surfaces-cpu` and the browser Sweep cases. Keep geometry in authored units until GPU packing.

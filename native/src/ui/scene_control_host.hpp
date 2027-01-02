@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -104,7 +105,8 @@ public:
                           const std::string& type,
                           const std::string& reason,
                           const std::string& historyAction = "",
-                          const std::vector<std::string>& changedHashes = {});
+                          const std::vector<std::string>& changedHashes = {},
+                          std::span<const editor::CommandBus::FieldChangeNotice> changedFields = {});
 
     // Synchronously awaits all active ctx.lifecycle.onBeforeSave hooks (pumping AI commands)
     // before HASH/export serialization writes bytes to disk.

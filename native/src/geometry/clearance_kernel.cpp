@@ -645,6 +645,7 @@ f64 bvhPairSweptMinDist(const TriBvh& a, const TriBvh& b, Vec3d dir, f64 t0, f64
 
 struct SurfaceProjector::Index {
     std::span<const Vec3f> vertices;
+    std::span<const Vec3d> vertices64;
     std::span<const u32> indices;
     TriBvh tree;
     std::vector<Vec3d> local;
@@ -652,8 +653,49 @@ struct SurfaceProjector::Index {
     std::vector<u32> stack;
     Vec3d point(size_t corner) const {
         if (!local.empty()) return local[indices[corner]];
+        if (!vertices64.empty()) return vertices64[indices[corner]];
         const auto v = vertices[indices[corner]];
         return {v.x, v.y, v.z};
+    }
+
+    template<class AllowFace>
+    u32 nearestWhere(Vec3d p, Vec3d& weights, Vec3d* closest, AllowFace&& allow) {
+        if (tree.empty() || !isFiniteVec3(p)) return kInvalidU32;
+        auto& queue = stack;
+        queue.clear();
+        const auto distance = [&](const Box3d& b) {
+            return distSq(p, {std::clamp(p.x, b.mn.x, b.mx.x), std::clamp(p.y, b.mn.y, b.mx.y),
+                              std::clamp(p.z, b.mn.z, b.mx.z)});
+        };
+        u32 face = kInvalidU32;
+        f64 best = kInf;
+        queue.push_back(0);
+        while (!queue.empty()) {
+            const auto& node = tree.nodes[queue.back()];
+            queue.pop_back();
+            if (distance(node.box) > best) continue;
+            if (node.count == 0) {
+                const f64 dl = distance(tree.nodes[node.left].box), dr = distance(tree.nodes[node.right].box);
+                if (std::max(dl, dr) <= best) queue.push_back(dl <= dr ? node.right : node.left);
+                if (std::min(dl, dr) <= best) queue.push_back(dl <= dr ? node.left : node.right);
+                continue;
+            }
+            for (u32 j = 0; j < node.count; ++j) {
+                const auto f = tree.triOrder[node.left + j];
+                if (!allow(f) || distance(tree.triBoxes[f]) > best) continue;
+                const size_t c = size_t(f) * 3;
+                Vec3d bary;
+                const auto q = closestPointOnTriangle(p, point(c), point(c + 1), point(c + 2), &bary);
+                const auto d = distSq(p, q);
+                if (d < best || (d == best && f < face)) {
+                    best = d;
+                    face = f;
+                    weights = bary;
+                    if (closest) *closest = q;
+                }
+            }
+        }
+        return face;
     }
 };
 
@@ -700,44 +742,36 @@ bool SurfaceProjector::build(std::span<const Vec3f> vertices, std::span<const u3
     return true;
 }
 
-u32 SurfaceProjector::nearest(Vec3d p, Vec3d& weights, Vec3d* closest) {
-    if (!index_ || index_->tree.empty() || !isFiniteVec3(p)) return kInvalidU32;
-    auto& src = *index_;
-    auto& queue = src.stack;
-    const auto& tree = src.tree;
-    const auto distance = [&](const Box3d& b) {
-        return distSq(p, {std::clamp(p.x, b.mn.x, b.mx.x), std::clamp(p.y, b.mn.y, b.mx.y),
-                          std::clamp(p.z, b.mn.z, b.mx.z)});
-    };
-    u32 face = kInvalidU32;
-    f64 best = kInf;
-    queue.push_back(0);
-    while (!queue.empty()) {
-        const auto& node = tree.nodes[queue.back()];
-        queue.pop_back();
-        if (distance(node.box) > best) continue;
-        if (node.count == 0) {
-            const f64 dl = distance(tree.nodes[node.left].box), dr = distance(tree.nodes[node.right].box);
-            if (std::max(dl, dr) <= best) queue.push_back(dl <= dr ? node.right : node.left);
-            if (std::min(dl, dr) <= best) queue.push_back(dl <= dr ? node.left : node.right);
-            continue;
+bool SurfaceProjector::build(std::span<const Vec3d> vertices, std::span<const u32> indices) {
+    index_.reset();
+    if (indices.empty() || indices.size() > UINT32_MAX || indices.size() % 3) return false;
+    auto src = std::make_unique<Index>();
+    src->vertices64 = vertices;
+    src->indices = indices;
+    auto& tree = src->tree;
+    const u32 n = static_cast<u32>(indices.size() / 3);
+    ExpansionBudget heap{ExpansionBudget::remainingBytes()};
+    if (!heap.reserve(tree.triBoxes, n) || !heap.reserve(tree.triOrder, n) ||
+        !heap.reserve(tree.nodes, n) || !heap.take(u64(n) * sizeof(Vec3d))) return false;
+    for (u32 f = 0; f < n; ++f) {
+        auto& box = tree.triBoxes.emplace_back();
+        for (size_t k = 0; k < 3; ++k) {
+            const size_t c = size_t(f) * 3 + k;
+            if (indices[c] >= vertices.size()) return false;
+            const auto p = vertices[indices[c]];
+            if (!isFiniteVec3(p)) return false;
+            box.expand(p);
         }
-        for (u32 j = 0; j < node.count; ++j) {
-            const auto f = tree.triOrder[node.left + j];
-            if (distance(tree.triBoxes[f]) > best) continue;
-            const size_t c = size_t(f) * 3;
-            Vec3d bary;
-            const auto q = closestPointOnTriangle(p, src.point(c), src.point(c + 1), src.point(c + 2), &bary);
-            const auto d = distSq(p, q);
-            if (d < best || (d == best && f < face)) {
-                best = d;
-                face = f;
-                weights = bary;
-                if (closest) *closest = q;
-            }
-        }
+        tree.triOrder.push_back(f);
     }
-    return face;
+    tree.partition();
+    index_ = std::move(src);
+    return true;
+}
+
+u32 SurfaceProjector::nearest(Vec3d p, Vec3d& weights, Vec3d* closest) {
+    if (!index_) return kInvalidU32;
+    return index_->nearestWhere(p, weights, closest, [](u32) { return true; });
 }
 
 bool SurfaceProjector::resolveContact(Vec3d& p, f64 margin) {
@@ -803,7 +837,7 @@ QueryPlanStatus planClearanceQuery(const ClearanceQueryOptions& in,
                                    ClearanceQueryPlan& out,
                                    std::string* outError) {
     out = {};
-    if (in.sameSingleton) {
+    if (in.sameSingleton && !in.excludeSelf) {
         if (outError) *outError = "Choose two different parts";
         return QueryPlanStatus::InvalidArgument;
     }
@@ -821,7 +855,19 @@ QueryPlanStatus planClearanceQuery(const ClearanceQueryOptions& in,
         if (outError) *outError = "sweep.min and sweep.max must be finite numbers (mm)";
         return QueryPlanStatus::InvalidArgument;
     }
-    if ((mode == QueryMode::Projection || wantSweep) && !in.hasDirection) {
+    if (in.maxContacts == 0u || in.maxContacts > kMaxSweptContacts) {
+        if (outError) *outError = "sweep.maxContacts must be an integer between 1 and 10000";
+        return QueryPlanStatus::InvalidArgument;
+    }
+    if (in.hasDeviationTolerance && (!std::isfinite(in.deviationTolerance) || in.deviationTolerance < 0.0)) {
+        if (outError) *outError = "deviationTolerance must be a finite number >= 0 (mm)";
+        return QueryPlanStatus::InvalidArgument;
+    }
+    if (mode == QueryMode::Projection && !in.hasDirection) {
+        if (outError) *outError = "direction is required for projection or swept clearance";
+        return QueryPlanStatus::InvalidArgument;
+    }
+    if (wantSweep && !in.hasDirection && !in.hasSweepDirection) {
         if (outError) *outError = "direction is required for projection or swept clearance";
         return QueryPlanStatus::InvalidArgument;
     }
@@ -829,25 +875,39 @@ QueryPlanStatus planClearanceQuery(const ClearanceQueryOptions& in,
         mode = QueryMode::Closest;
     }
 
-    Vec3d unit{1.0, 0.0, 0.0};
+    Vec3d projUnit{1.0, 0.0, 0.0};
     if (in.hasDirection) {
-        unit = in.direction;
-        if (!normalizeDirection(unit)) {
+        projUnit = in.direction;
+        if (!normalizeDirection(projUnit)) {
             if (outError) *outError = "Direction must be nonzero and finite";
             return QueryPlanStatus::InvalidArgument;
         }
     }
+    Vec3d sweepUnit = projUnit;
+    if (in.hasSweepDirection) {
+        sweepUnit = in.sweepDirection;
+        if (!normalizeDirection(sweepUnit)) {
+            if (outError) *outError = "Sweep direction must be nonzero and finite";
+            return QueryPlanStatus::InvalidArgument;
+        }
+    }
 
-    out.resolvedMode    = mode;
-    out.hasDirection    = in.hasDirection;
-    out.wantSweep       = wantSweep;
-    out.needSurfaces    = (mode != QueryMode::Projection) || wantSweep;
-    out.direction       = unit;
-    out.projectionMat   = in.hasDirection ? projectionFrame(unit) : Mat4d::identity();
-    out.travelMin       = in.hasSweep ? in.travelMin : 0.0;
-    out.travelMax       = in.hasSweep ? in.travelMax : 0.0;
-    out.clearanceMargin = std::isfinite(in.clearanceMargin) ? std::max(0.0, in.clearanceMargin) : 0.0;
-    out.tolerance       = (std::isfinite(in.tolerance) && in.tolerance > 0.0) ? in.tolerance : 1e-4;
+    out.resolvedMode          = mode;
+    out.hasDirection          = in.hasDirection;
+    out.hasSweepDirection     = in.hasSweepDirection;
+    out.wantSweep             = wantSweep;
+    out.needSurfaces          = (mode != QueryMode::Projection) || wantSweep;
+    out.hasDeviationTolerance = in.hasDeviationTolerance;
+    out.deviationTolerance    = in.hasDeviationTolerance ? in.deviationTolerance : 0.0;
+    out.projectionDirection   = projUnit;
+    out.direction             = sweepUnit;
+    out.projectionMat         = in.hasDirection ? projectionFrame(projUnit) : Mat4d::identity();
+    out.travelMin             = in.hasSweep ? in.travelMin : 0.0;
+    out.travelMax             = in.hasSweep ? in.travelMax : 0.0;
+    out.clearanceMargin       = std::isfinite(in.clearanceMargin) ? std::max(0.0, in.clearanceMargin) : 0.0;
+    out.tolerance             = (std::isfinite(in.tolerance) && in.tolerance > 0.0) ? in.tolerance : 1e-4;
+    out.excludeSelf           = in.excludeSelf;
+    out.maxContacts           = in.maxContacts;
 
     for (const auto& s : in.excludedIds)
         if (!s.empty()) out.excludedIds.insert(s);
@@ -1095,7 +1155,8 @@ struct PairQuery {
     u64 total = 0, excluded = 0;
 
     PairQuery(const std::vector<ClearanceMesh>& setA, const std::vector<ClearanceMesh>& setB,
-              const std::unordered_set<std::string>* ids, const std::unordered_set<std::string>* pairs) {
+              const std::unordered_set<std::string>* ids, const std::unordered_set<std::string>* pairs,
+              bool excludeSelf = false) {
         if (setA.empty() || setB.empty()) return;
         const auto prepare = [&](const auto& meshes, auto& out) {
             u64 valid = 0;
@@ -1114,15 +1175,22 @@ struct PairQuery {
         };
         const u64 a = prepare(setA, moving), b = prepare(setB, fixed);
         total = u64(moving.size()) * fixed.size();
-        if (total && pairs && !pairs->empty()) {
+        if (total && ((pairs && !pairs->empty()) || excludeSelf)) {
             std::unordered_map<std::string_view, u64> left, right;
             for (const auto& m : moving) ++left[m.mesh->id];
             for (const auto& m : fixed) ++right[m.mesh->id];
-            for (std::string_view key : *pairs) {
-                for (size_t k = key.find('|'); k != key.npos; k = key.find('|', k + 1)) {
-                    const auto x = key.substr(0, k), y = key.substr(k + 1);
-                    if (left.contains(x) && right.contains(y)) ignore.emplace_back(x, y);
-                    if (left.contains(y) && right.contains(x)) ignore.emplace_back(y, x);
+            if (pairs && !pairs->empty()) {
+                for (std::string_view key : *pairs) {
+                    for (size_t k = key.find('|'); k != key.npos; k = key.find('|', k + 1)) {
+                        const auto x = key.substr(0, k), y = key.substr(k + 1);
+                        if (left.contains(x) && right.contains(y)) ignore.emplace_back(x, y);
+                        if (left.contains(y) && right.contains(x)) ignore.emplace_back(y, x);
+                    }
+                }
+            }
+            if (excludeSelf) {
+                for (const auto& [id, _] : left) {
+                    if (right.contains(id)) ignore.emplace_back(id, id);
                 }
             }
             std::sort(ignore.begin(), ignore.end());
@@ -1224,9 +1292,279 @@ ClosestPointsResult computeClosestPoints(const std::vector<ClearanceMesh>& setA,
                                          const std::unordered_set<std::string>* excludedIds,
                                          const std::unordered_set<std::string>* excludedPairs,
                                          u64* outPairsChecked,
-                                         u64* outExcludedPairs) {
-    PairQuery query(setA, setB, excludedIds, excludedPairs);
+                                         u64* outExcludedPairs,
+                                         bool excludeSelf) {
+    PairQuery query(setA, setB, excludedIds, excludedPairs, excludeSelf);
     return nearestPrepared(query, shiftA, outPairsChecked, outExcludedPairs);
+}
+
+SurfaceDeviationResult computeSurfaceDeviation(const std::vector<ClearanceMesh>& setA,
+                                               const std::vector<ClearanceMesh>& setB,
+                                               const std::unordered_set<std::string>* excludedIds,
+                                               const std::unordered_set<std::string>* excludedPairs,
+                                               bool excludeSelf,
+                                               bool hasTolerance,
+                                               f64 tolerance) {
+    SurfaceDeviationResult out{};
+    if (setA.empty() || setB.empty()) return out;
+    if (hasTolerance && (!std::isfinite(tolerance) || tolerance < 0.0)) return out;
+
+    struct MeshSlice {
+        size_t ordinal   = 0;
+        u32    vertBegin = 0, vertEnd = 0;
+        u32    triBegin  = 0, triEnd  = 0;
+    };
+    struct PreparedSet {
+        std::vector<Vec3d>     verts;
+        std::vector<u32>       indices;
+        std::vector<size_t>    triOcc;
+        std::vector<MeshSlice> slices;
+    };
+
+    ExpansionBudget heap{ExpansionBudget::remainingBytes()};
+    auto prepareSet = [&](const std::vector<ClearanceMesh>& meshes, PreparedSet& dst) -> bool {
+        u64 estVerts = 0, estTris = 0;
+        for (const auto& m : meshes) {
+            if (excludedIds && excludedIds->contains(m.id)) continue;
+            estVerts += m.vertices.size();
+            estTris += m.packedIndices.size() / (3u * sizeof(u32));
+        }
+        if (!estTris || estVerts >= kInvalidU32 || estTris > UINT32_MAX / 3u) return false;
+        if (!heap.reserve(dst.verts, static_cast<size_t>(estVerts)) ||
+            !heap.reserve(dst.indices, static_cast<size_t>(estTris * 3u)) ||
+            !heap.reserve(dst.triOcc, static_cast<size_t>(estTris))) {
+            return false;
+        }
+        std::vector<u32> remap;
+        for (size_t occ = 0; occ < meshes.size(); ++occ) {
+            const auto& m = meshes[occ];
+            if (excludedIds && excludedIds->contains(m.id)) continue;
+            const u32 triCount = static_cast<u32>(m.packedIndices.size() / (3u * sizeof(u32)));
+            const u32 vCount = static_cast<u32>(m.vertices.size());
+            if (!triCount || !vCount) continue;
+            remap.assign(vCount, kInvalidU32);
+            const u32 vBegin = static_cast<u32>(dst.verts.size());
+            const u32 tBegin = static_cast<u32>(dst.triOcc.size());
+            for (u32 t = 0; t < triCount; ++t) {
+                const u32 i0 = m.index(t * 3u + 0u);
+                const u32 i1 = m.index(t * 3u + 1u);
+                const u32 i2 = m.index(t * 3u + 2u);
+                if (i0 >= vCount || i1 >= vCount || i2 >= vCount) continue;
+                const Vec3d& p0 = m.vertices[i0];
+                const Vec3d& p1 = m.vertices[i1];
+                const Vec3d& p2 = m.vertices[i2];
+                if (!isFiniteVec3(p0) || !isFiniteVec3(p1) || !isFiniteVec3(p2)) continue;
+                auto mapV = [&](u32 idx) -> u32 {
+                    u32& slot = remap[idx];
+                    if (slot == kInvalidU32) {
+                        slot = static_cast<u32>(dst.verts.size());
+                        dst.verts.push_back(m.vertices[idx]);
+                    }
+                    return slot;
+                };
+                const u32 r0 = mapV(i0);
+                const u32 r1 = mapV(i1);
+                const u32 r2 = mapV(i2);
+                dst.indices.push_back(r0);
+                dst.indices.push_back(r1);
+                dst.indices.push_back(r2);
+                dst.triOcc.push_back(occ);
+            }
+            const u32 vEnd = static_cast<u32>(dst.verts.size());
+            const u32 tEnd = static_cast<u32>(dst.triOcc.size());
+            if (tEnd > tBegin) dst.slices.push_back({occ, vBegin, vEnd, tBegin, tEnd});
+        }
+        return !dst.triOcc.empty();
+    };
+
+    PreparedSet prepA, prepB;
+    if (!prepareSet(setA, prepA) || !prepareSet(setB, prepB)) return out;
+
+    using Ids = std::pair<std::string_view, std::string_view>;
+    std::vector<Ids> ignoreAB;
+    if (excludeSelf || (excludedPairs && !excludedPairs->empty())) {
+        std::unordered_set<std::string_view> idsA, idsB;
+        for (const auto& s : prepA.slices) idsA.insert(setA[s.ordinal].id);
+        for (const auto& s : prepB.slices) idsB.insert(setB[s.ordinal].id);
+        if (excludedPairs && !excludedPairs->empty()) {
+            for (std::string_view key : *excludedPairs) {
+                for (size_t k = key.find('|'); k != key.npos; k = key.find('|', k + 1)) {
+                    const auto x = key.substr(0, k), y = key.substr(k + 1);
+                    if (idsA.contains(x) && idsB.contains(y)) ignoreAB.emplace_back(x, y);
+                    if (idsA.contains(y) && idsB.contains(x)) ignoreAB.emplace_back(y, x);
+                }
+            }
+        }
+        if (excludeSelf) {
+            for (std::string_view id : idsA) {
+                if (idsB.contains(id)) ignoreAB.emplace_back(id, id);
+            }
+        }
+        std::sort(ignoreAB.begin(), ignoreAB.end());
+        ignoreAB.erase(std::unique(ignoreAB.begin(), ignoreAB.end()), ignoreAB.end());
+    }
+    auto pairIgnored = [&](std::string_view idA, std::string_view idB) -> bool {
+        return !ignoreAB.empty() && std::binary_search(ignoreAB.begin(), ignoreAB.end(), Ids{idA, idB});
+    };
+
+    SurfaceProjector projA, projB;
+    if (!projA.build(prepA.verts, prepA.indices) || !projB.build(prepB.verts, prepB.indices)) {
+        return out;
+    }
+
+    f64 sum = 0.0, sumComp = 0.0;
+    f64 rmsScale = 0.0, rmsSsq = 0.0;
+    auto accumulate = [&](f64 d) {
+        const f64 t = sum + d;
+        if (std::abs(sum) >= std::abs(d)) sumComp += (sum - t) + d;
+        else sumComp += (d - t) + sum;
+        sum = t;
+        if (d > 0.0) {
+            if (d > rmsScale) {
+                const f64 r = rmsScale / d;
+                rmsSsq = 1.0 + rmsSsq * r * r;
+                rmsScale = d;
+            } else {
+                const f64 r = d / rmsScale;
+                rmsSsq += r * r;
+            }
+        }
+    };
+
+    struct PassStats {
+        u64    count    = 0;
+        f64    maxMm    = 0.0;
+        bool   hasWorst = false;
+        Vec3d  pointA{};
+        Vec3d  pointB{};
+        size_t occA     = 0;
+        size_t occB     = 0;
+    };
+
+    size_t maxTriSpan = 0;
+    for (const auto& sl : prepA.slices) maxTriSpan = std::max<size_t>(maxTriSpan, sl.triEnd - sl.triBegin);
+    for (const auto& sl : prepB.slices) maxTriSpan = std::max<size_t>(maxTriSpan, sl.triEnd - sl.triBegin);
+    std::vector<u64> edges;
+    if (maxTriSpan > SIZE_MAX / 3u || !heap.reserve(edges, maxTriSpan * 3u)) return out;
+
+    auto runPass = [&](const PreparedSet& src, const std::vector<ClearanceMesh>& srcMeshes,
+                       const PreparedSet& dst, const std::vector<ClearanceMesh>& dstMeshes,
+                       SurfaceProjector& dstProj, bool forward) -> PassStats {
+        PassStats ps{};
+        for (const auto& sl : src.slices) {
+            const std::string_view srcId = srcMeshes[sl.ordinal].id;
+            bool hasExcl = false;
+            if (!ignoreAB.empty()) {
+                bool anyAllowed = false;
+                for (const auto& dsl : dst.slices) {
+                    const std::string_view dstId = dstMeshes[dsl.ordinal].id;
+                    const bool blocked = forward ? pairIgnored(srcId, dstId) : pairIgnored(dstId, srcId);
+                    if (blocked) hasExcl = true;
+                    else anyAllowed = true;
+                }
+                if (!anyAllowed) continue;
+            }
+
+            auto evalPoint = [&](const Vec3d& p) {
+                Vec3d weights{}, q{};
+                u32 face = dstProj.nearest(p, weights, &q);
+                if (face == kInvalidU32) return;
+                if (hasExcl) {
+                    const std::string_view hitId = dstMeshes[dst.triOcc[face]].id;
+                    const bool blocked = forward ? pairIgnored(srcId, hitId) : pairIgnored(hitId, srcId);
+                    if (blocked) {
+                        face = dstProj.index_->nearestWhere(p, weights, &q, [&](u32 f) {
+                            const std::string_view candId = dstMeshes[dst.triOcc[f]].id;
+                            return !(forward ? pairIgnored(srcId, candId) : pairIgnored(candId, srcId));
+                        });
+                        if (face == kInvalidU32) return;
+                    }
+                }
+                const f64 d = safeNorm3(p.x - q.x, p.y - q.y, p.z - q.z);
+                if (!std::isfinite(d)) return;
+                accumulate(d);
+                ++ps.count;
+                if (!ps.hasWorst || d > ps.maxMm) {
+                    ps.hasWorst = true;
+                    ps.maxMm    = d;
+                    if (forward) {
+                        ps.pointA = p;
+                        ps.pointB = q;
+                        ps.occA   = sl.ordinal;
+                        ps.occB   = dst.triOcc[face];
+                    } else {
+                        ps.pointA = q;
+                        ps.pointB = p;
+                        ps.occA   = dst.triOcc[face];
+                        ps.occB   = sl.ordinal;
+                    }
+                }
+            };
+
+            // 1. All unique referenced mesh vertices
+            for (u32 v = sl.vertBegin; v < sl.vertEnd; ++v) {
+                evalPoint(src.verts[v]);
+            }
+
+            // 2. All unique undirected edge midpoints
+            edges.clear();
+            auto addEdge = [&](u32 u, u32 v) {
+                if (u == v) return;
+                if (u > v) std::swap(u, v);
+                edges.push_back((static_cast<u64>(u) << 32) | static_cast<u64>(v));
+            };
+            for (u32 t = sl.triBegin; t < sl.triEnd; ++t) {
+                const u32 i0 = src.indices[static_cast<size_t>(t) * 3u + 0u];
+                const u32 i1 = src.indices[static_cast<size_t>(t) * 3u + 1u];
+                const u32 i2 = src.indices[static_cast<size_t>(t) * 3u + 2u];
+                addEdge(i0, i1);
+                addEdge(i1, i2);
+                addEdge(i2, i0);
+            }
+            std::sort(edges.begin(), edges.end());
+            edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+            for (u64 key : edges) {
+                const Vec3d& va = src.verts[static_cast<u32>(key >> 32)];
+                const Vec3d& vb = src.verts[static_cast<u32>(key & 0xffffffffu)];
+                evalPoint(va + (vb - va) * 0.5);
+            }
+
+            // 3. All triangle centroids
+            for (u32 t = sl.triBegin; t < sl.triEnd; ++t) {
+                const Vec3d& p0 = src.verts[src.indices[static_cast<size_t>(t) * 3u + 0u]];
+                const Vec3d& p1 = src.verts[src.indices[static_cast<size_t>(t) * 3u + 1u]];
+                const Vec3d& p2 = src.verts[src.indices[static_cast<size_t>(t) * 3u + 2u]];
+                evalPoint(p0 + ((p1 - p0) + (p2 - p0)) * (1.0 / 3.0));
+            }
+        }
+        return ps;
+    };
+
+    const PassStats fwd = runPass(prepA, setA, prepB, setB, projB, true);
+    const PassStats rev = runPass(prepB, setB, prepA, setA, projA, false);
+    const u64 totalSamples = fwd.count + rev.count;
+    if (!totalSamples) return out;
+
+    out.valid           = true;
+    out.forwardMaxMm    = fwd.maxMm;
+    out.reverseMaxMm    = rev.maxMm;
+    out.maxDeviationMm  = std::max(fwd.maxMm, rev.maxMm);
+    out.sampleCount     = totalSamples;
+    out.meanDeviationMm = std::max(0.0, (sum + sumComp) / static_cast<f64>(totalSamples));
+    out.rmsDeviationMm  = (rmsScale > 0.0) ? (rmsScale * std::sqrt(rmsSsq / static_cast<f64>(totalSamples))) : 0.0;
+    if (rev.hasWorst && (!fwd.hasWorst || rev.maxMm > fwd.maxMm)) {
+        out.pointA         = rev.pointA;
+        out.pointB         = rev.pointB;
+        out.fromOccurrence = rev.occA;
+        out.toOccurrence   = rev.occB;
+    } else {
+        out.pointA         = fwd.pointA;
+        out.pointB         = fwd.pointB;
+        out.fromOccurrence = fwd.occA;
+        out.toOccurrence   = fwd.occB;
+    }
+    out.withinTolerance = (!hasTolerance || out.maxDeviationMm <= tolerance);
+    return out;
 }
 
 SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& movingSet,
@@ -1252,7 +1590,7 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
     out.travelMax = tEnd;
     out.clearanceMargin = margin;
 
-    PairQuery query(movingSet, staticSet, &options.excludedIds, &options.excludedPairs);
+    PairQuery query(movingSet, staticSet, &options.excludedIds, &options.excludedPairs, options.excludeSelf);
     if (atRest) atRest->closest = nearestPrepared(query, {}, &atRest->checked, &atRest->excluded);
     out.pairsChecked = query.total;
     out.excludedPairs = query.excluded;
@@ -1297,84 +1635,318 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
         }
     };
 
-    const auto atStart = [&] { return out.firstContact.hit && out.firstContact.travel == tStart; };
-    query.walk(dir * tLo, dir * tHi, [&] { return (atStart() ? globalMinDist : std::max(margin, globalMinDist)) + tol; },
-               [&](const TriBvh& a, const TriBvh& b, f64 sweptLb) {
-        // Single-point interval
+    if (options.maxContacts <= 1u) {
+        const auto atStart = [&] { return out.firstContact.hit && out.firstContact.travel == tStart; };
+        query.walk(dir * tLo, dir * tHi, [&] { return (atStart() ? globalMinDist : std::max(margin, globalMinDist)) + tol; },
+                   [&](const TriBvh& a, const TriBvh& b, f64 sweptLb) {
+            // Single-point interval
+            if (tHi == tLo) {
+                const ClosestPointsResult r0 = evalPairAt(a, b, tStart);
+                recordGlobalMin(r0, tStart);
+                if (r0.valid && r0.distance <= margin + tol) {
+                    recordFirstContact(r0, tStart);
+                }
+                return globalMinDist != 0.0;
+            }
+
+            const ClosestPointsResult rStart = evalPairAt(a, b, tStart);
+            const ClosestPointsResult rEnd   = evalPairAt(a, b, tEnd);
+            recordGlobalMin(rStart, tStart);
+            recordGlobalMin(rEnd, tEnd);
+
+            // Exact continuous collision binary search using swept-prism BVH minimum distance.
+            // Converges in O(log(span/tol)) even at arbitrarily shallow grazing angles.
+            if (rStart.valid && rStart.distance <= margin + tol) {
+                recordFirstContact(rStart, tStart);
+            } else if (sweptLb <= margin + tol && !atStart()) {
+                const f64 contactThresh = margin + eps;
+                auto hasContact = [&](f64 ta, f64 tb) {
+                    return bvhPairSweptMinDist(a, b, dir, ta, tb, contactThresh, true) <= contactThresh;
+                };
+                f64 lo = tStart, hi = out.firstContact.hit ? out.firstContact.travel : tEnd;
+                if (hasContact(lo, hi)) {
+                    // Refine actual travel coordinates. Offsets from a distant
+                    // start lose the low bits at the opposite end of a sweep.
+                    while (std::abs(hi - lo) > 0.5 * tol) {
+                        const f64 mid = std::midpoint(lo, hi);
+                        if (mid == lo || mid == hi) break;
+                        if (hasContact(lo, mid)) {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    // Check hi as well so minClearance records exact contact (e.g. dist == 0) when crossing margin.
+                    const f64 tMid = std::midpoint(lo, hi);
+                    bool recorded = false;
+                    for (f64 tCand : {lo, tMid, hi}) {
+                        const ClosestPointsResult rc = evalPairAt(a, b, tCand);
+                        recordGlobalMin(rc, tCand);
+                        if (!recorded && rc.valid && rc.distance <= margin + tol) {
+                            recordFirstContact(rc, tCand);
+                            recorded = true;
+                        }
+                    }
+                    if (!recorded) {
+                        const ClosestPointsResult rc = evalPairAt(a, b, tMid);
+                        recordGlobalMin(rc, tMid);
+                        if (rc.valid) recordFirstContact(rc, tMid);
+                    }
+                }
+            }
+
+            // Refine exact global minimum clearance for this pair using swept-prism lower bounds.
+            if (sweptLb < globalMinDist - tol && rStart.valid && rEnd.valid && globalMinDist > eps) {
+                const f64 rootLb = bvhPairSweptMinDist(a, b, dir, tLo, tHi, globalMinDist, false);
+                if (rootLb < globalMinDist - tol) {
+                    struct MinSeg {
+                        f64 lb;
+                        f64 a, b;
+                        bool operator>(const MinSeg& o) const { return lb > o.lb; }
+                    };
+                    std::priority_queue<MinSeg, std::vector<MinSeg>, std::greater<MinSeg>> mq;
+                    mq.push({rootLb, tLo, tHi});
+
+                    while (!mq.empty()) {
+                        const MinSeg seg = mq.top();
+                        mq.pop();
+                        if (seg.lb >= globalMinDist - tol) break;
+                        // Witness coordinates and prism faces round independently.
+                        // A nonzero bound within their last bits cannot certify an
+                        // improvement. Do not prune an actual crossing on that basis.
+                        if (seg.lb > 0) {
+                            const auto& p = out.minClearance.pointA;
+                            const auto& q = out.minClearance.pointB;
+                            const auto axis = (p - q) * (1 / globalMinDist);
+                            const auto precision = [&](Vec3d v) {
+                                return std::numeric_limits<f64>::epsilon() * (std::abs(v.x * axis.x) +
+                                       std::abs(v.y * axis.y) + std::abs(v.z * axis.z));
+                            };
+                            if (globalMinDist - seg.lb <= precision(p) + precision(q)) break;
+                        }
+                        if (seg.b - seg.a <= tol) continue;
+
+                        const f64 tMid = std::midpoint(seg.a, seg.b);
+                        if (tMid == seg.a || tMid == seg.b) continue;
+                        const ClosestPointsResult rm = evalPairAt(a, b, tMid);
+                        if (!rm.valid) continue;
+                        recordGlobalMin(rm, tMid);
+                        if (rm.distance <= margin + tol) {
+                            recordFirstContact(rm, tMid);
+                        }
+                        if (globalMinDist <= eps) break;
+
+                        const f64 lbL = bvhPairSweptMinDist(a, b, dir, seg.a, tMid, globalMinDist, false);
+                        if (lbL < globalMinDist - tol) {
+                            mq.push({lbL, seg.a, tMid});
+                        }
+                        const f64 lbR = bvhPairSweptMinDist(a, b, dir, tMid, seg.b, globalMinDist, false);
+                        if (lbR < globalMinDist - tol) {
+                            mq.push({lbR, tMid, seg.b});
+                        }
+                    }
+                }
+            }
+            return globalMinDist != 0.0 || out.minClearance.travel != tStart;
+        });
+        return out;
+    }
+
+    // Multi-pair swept assembly evaluation: check every non-excluded pair without
+    // early-exiting on the first 0 mm contact, keeping up to `maxContactsCap` entries.
+    const u32 maxContactsCap = std::min(options.maxContacts, kMaxSweptContacts);
+    const auto isContact = [&](const SweptContact& c) {
+        return c.hit || c.distance <= margin + tol;
+    };
+    const auto contactLess = [&](const SweptContact& x, const SweptContact& y) {
+        const bool cx = isContact(x), cy = isContact(y);
+        if (cx != cy) return cx;
+        if (cx) {
+            if (x.travel != y.travel) return earlier(x.travel, y.travel);
+            if (x.distance != y.distance) return x.distance < y.distance;
+        } else {
+            if (x.distance != y.distance) return x.distance < y.distance;
+            if (x.travel != y.travel) return earlier(x.travel, y.travel);
+        }
+        if (x.fromOccurrence != y.fromOccurrence) return x.fromOccurrence < y.fromOccurrence;
+        return x.toOccurrence < y.toOccurrence;
+    };
+
+    out.contacts.reserve(static_cast<size_t>(std::min<u64>(maxContactsCap, query.total)));
+    auto pushContact = [&](const SweptContact& c) {
+        if (out.contacts.size() < maxContactsCap) {
+            out.contacts.push_back(c);
+            std::push_heap(out.contacts.begin(), out.contacts.end(), contactLess);
+        } else if (contactLess(c, out.contacts.front())) {
+            std::pop_heap(out.contacts.begin(), out.contacts.end(), contactLess);
+            out.contacts.back() = c;
+            std::push_heap(out.contacts.begin(), out.contacts.end(), contactLess);
+        }
+    };
+    auto distThreshold = [&]() -> f64 {
+        if (out.contacts.size() < maxContactsCap) return kInf;
+        const auto& worst = out.contacts.front();
+        return isContact(worst) ? margin : worst.distance;
+    };
+    auto walkLimit = [&]() -> f64 {
+        const f64 dK = distThreshold();
+        if (!std::isfinite(dK)) return kInf;
+        return std::max({margin, dK, globalMinDist}) + tol;
+    };
+
+    struct MinSeg {
+        f64 lb;
+        f64 a, b;
+        bool operator>(const MinSeg& o) const { return lb > o.lb; }
+    };
+
+    query.walk(dir * tLo, dir * tHi, walkLimit, [&](const TriBvh& a, const TriBvh& b, f64 sweptLb) {
+        SweptContact pairMin{};
+        f64 pairMinDist = kInf;
+        auto recordPairMin = [&](const ClosestPointsResult& res, f64 t) {
+            if (!res.valid) return;
+            recordGlobalMin(res, t);
+            if (!pairMin.hit || res.distance < pairMinDist - eps ||
+                (std::abs(res.distance - pairMinDist) <= eps && earlier(t, pairMin.travel))) {
+                pairMinDist            = res.distance;
+                pairMin.hit            = true;
+                pairMin.intersecting   = res.intersecting;
+                pairMin.travel         = t;
+                pairMin.distance       = res.distance;
+                pairMin.pointA         = res.pointA;
+                pairMin.pointB         = res.pointB;
+                pairMin.fromOccurrence = res.occurrenceA;
+                pairMin.toOccurrence   = res.occurrenceB;
+            }
+        };
+
+        SweptContact pairContact{};
+        auto recordPairContact = [&](const ClosestPointsResult& res, f64 t) {
+            if (!res.valid) return;
+            recordFirstContact(res, t);
+            if (!pairContact.hit || earlier(t, pairContact.travel)) {
+                pairContact.hit            = true;
+                pairContact.intersecting   = res.intersecting;
+                pairContact.travel         = t;
+                pairContact.distance       = res.distance;
+                pairContact.pointA         = res.pointA;
+                pairContact.pointB         = res.pointB;
+                pairContact.fromOccurrence = res.occurrenceA;
+                pairContact.toOccurrence   = res.occurrenceB;
+            }
+        };
+
         if (tHi == tLo) {
             const ClosestPointsResult r0 = evalPairAt(a, b, tStart);
-            recordGlobalMin(r0, tStart);
+            recordPairMin(r0, tStart);
             if (r0.valid && r0.distance <= margin + tol) {
-                recordFirstContact(r0, tStart);
+                recordPairContact(r0, tStart);
             }
-            return globalMinDist != 0.0;
+            if (pairContact.hit) {
+                pushContact(pairContact);
+            } else if (pairMin.hit) {
+                SweptContact entry = pairMin;
+                entry.hit = false;
+                pushContact(entry);
+            }
+            return true;
         }
 
         const ClosestPointsResult rStart = evalPairAt(a, b, tStart);
         const ClosestPointsResult rEnd   = evalPairAt(a, b, tEnd);
-        recordGlobalMin(rStart, tStart);
-        recordGlobalMin(rEnd, tEnd);
+        recordPairMin(rStart, tStart);
+        recordPairMin(rEnd, tEnd);
 
-        // Exact continuous collision binary search using swept-prism BVH minimum distance.
-        // Converges in O(log(span/tol)) even at arbitrarily shallow grazing angles.
+        // Earliest contact for this pair across [tStart, tEnd].
         if (rStart.valid && rStart.distance <= margin + tol) {
-            recordFirstContact(rStart, tStart);
-        } else if (sweptLb <= margin + tol && !atStart()) {
+            recordPairContact(rStart, tStart);
+        } else if (sweptLb <= margin + tol) {
             const f64 contactThresh = margin + eps;
             auto hasContact = [&](f64 ta, f64 tb) {
                 return bvhPairSweptMinDist(a, b, dir, ta, tb, contactThresh, true) <= contactThresh;
             };
-            f64 lo = tStart, hi = out.firstContact.hit ? out.firstContact.travel : tEnd;
+            f64 lo = tStart, hi = tEnd;
             if (hasContact(lo, hi)) {
-                // Refine actual travel coordinates. Offsets from a distant
-                // start lose the low bits at the opposite end of a sweep.
                 while (std::abs(hi - lo) > 0.5 * tol) {
                     const f64 mid = std::midpoint(lo, hi);
                     if (mid == lo || mid == hi) break;
-                    if (hasContact(lo, mid)) {
-                        hi = mid;
-                    } else {
-                        lo = mid;
-                    }
+                    if (hasContact(lo, mid)) hi = mid;
+                    else lo = mid;
                 }
-                // Check hi as well so minClearance records exact contact (e.g. dist == 0) when crossing margin.
                 const f64 tMid = std::midpoint(lo, hi);
                 bool recorded = false;
                 for (f64 tCand : {lo, tMid, hi}) {
                     const ClosestPointsResult rc = evalPairAt(a, b, tCand);
-                    recordGlobalMin(rc, tCand);
+                    recordPairMin(rc, tCand);
                     if (!recorded && rc.valid && rc.distance <= margin + tol) {
-                        recordFirstContact(rc, tCand);
+                        recordPairContact(rc, tCand);
                         recorded = true;
                     }
                 }
                 if (!recorded) {
                     const ClosestPointsResult rc = evalPairAt(a, b, tMid);
-                    recordGlobalMin(rc, tMid);
-                    if (rc.valid) recordFirstContact(rc, tMid);
+                    recordPairMin(rc, tMid);
+                    if (rc.valid) recordPairContact(rc, tMid);
                 }
             }
         }
 
-        // Refine exact global minimum clearance for this pair using swept-prism lower bounds.
-        if (sweptLb < globalMinDist - tol && rStart.valid && rEnd.valid && globalMinDist > eps) {
+        // Refine closest approach for non-contact pairs (needed for accurate contact ranking)
+        // or global minimum clearance for contacting pairs (e.g. crossing deeper past margin).
+        if (!pairContact.hit) {
+            const f64 dK = distThreshold();
+            const f64 capLimit = std::isfinite(dK) ? std::min(pairMinDist, std::nextafter(dK + tol, kInf)) : pairMinDist;
+            if (rStart.valid && rEnd.valid && pairMinDist > eps &&
+                sweptLb < pairMinDist - tol && (!std::isfinite(dK) || sweptLb <= dK + tol)) {
+                const f64 rootLb = bvhPairSweptMinDist(a, b, dir, tLo, tHi, capLimit, false);
+                if (rootLb < pairMinDist - tol && (!std::isfinite(dK) || rootLb <= dK + tol)) {
+                    std::priority_queue<MinSeg, std::vector<MinSeg>, std::greater<MinSeg>> mq;
+                    mq.push({rootLb, tLo, tHi});
+                    while (!mq.empty()) {
+                        const MinSeg seg = mq.top();
+                        mq.pop();
+                        if (seg.lb >= pairMinDist - tol || (std::isfinite(dK) && seg.lb > dK + tol)) break;
+                        if (seg.lb > 0 && pairMin.hit && pairMinDist > 0) {
+                            const auto& p = pairMin.pointA;
+                            const auto& q = pairMin.pointB;
+                            const auto axis = (p - q) * (1 / pairMinDist);
+                            const auto precision = [&](Vec3d v) {
+                                return std::numeric_limits<f64>::epsilon() * (std::abs(v.x * axis.x) +
+                                       std::abs(v.y * axis.y) + std::abs(v.z * axis.z));
+                            };
+                            if (pairMinDist - seg.lb <= precision(p) + precision(q)) break;
+                        }
+                        if (seg.b - seg.a <= tol) continue;
+
+                        const f64 tMid = std::midpoint(seg.a, seg.b);
+                        if (tMid == seg.a || tMid == seg.b) continue;
+                        const ClosestPointsResult rm = evalPairAt(a, b, tMid);
+                        if (!rm.valid) continue;
+                        recordPairMin(rm, tMid);
+                        if (rm.distance <= margin + tol) recordPairContact(rm, tMid);
+                        if (pairMinDist <= eps) break;
+
+                        const f64 curCap = std::isfinite(dK) ? std::min(pairMinDist, std::nextafter(dK + tol, kInf)) : pairMinDist;
+                        const f64 lbL = bvhPairSweptMinDist(a, b, dir, seg.a, tMid, curCap, false);
+                        if (lbL < pairMinDist - tol && (!std::isfinite(dK) || lbL <= dK + tol)) {
+                            mq.push({lbL, seg.a, tMid});
+                        }
+                        const f64 lbR = bvhPairSweptMinDist(a, b, dir, tMid, seg.b, curCap, false);
+                        if (lbR < pairMinDist - tol && (!std::isfinite(dK) || lbR <= dK + tol)) {
+                            mq.push({lbR, tMid, seg.b});
+                        }
+                    }
+                }
+            }
+        } else if (sweptLb < globalMinDist - tol && rStart.valid && rEnd.valid && globalMinDist > eps) {
             const f64 rootLb = bvhPairSweptMinDist(a, b, dir, tLo, tHi, globalMinDist, false);
             if (rootLb < globalMinDist - tol) {
-                struct MinSeg {
-                    f64 lb;
-                    f64 a, b;
-                    bool operator>(const MinSeg& o) const { return lb > o.lb; }
-                };
                 std::priority_queue<MinSeg, std::vector<MinSeg>, std::greater<MinSeg>> mq;
                 mq.push({rootLb, tLo, tHi});
-
                 while (!mq.empty()) {
                     const MinSeg seg = mq.top();
                     mq.pop();
                     if (seg.lb >= globalMinDist - tol) break;
-                    // Witness coordinates and prism faces round independently.
-                    // A nonzero bound within their last bits cannot certify an
-                    // improvement. Do not prune an actual crossing on that basis.
                     if (seg.lb > 0) {
                         const auto& p = out.minClearance.pointA;
                         const auto& q = out.minClearance.pointB;
@@ -1391,25 +1963,29 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
                     if (tMid == seg.a || tMid == seg.b) continue;
                     const ClosestPointsResult rm = evalPairAt(a, b, tMid);
                     if (!rm.valid) continue;
-                    recordGlobalMin(rm, tMid);
-                    if (rm.distance <= margin + tol) {
-                        recordFirstContact(rm, tMid);
-                    }
+                    recordPairMin(rm, tMid);
+                    if (rm.distance <= margin + tol) recordPairContact(rm, tMid);
                     if (globalMinDist <= eps) break;
 
                     const f64 lbL = bvhPairSweptMinDist(a, b, dir, seg.a, tMid, globalMinDist, false);
-                    if (lbL < globalMinDist - tol) {
-                        mq.push({lbL, seg.a, tMid});
-                    }
+                    if (lbL < globalMinDist - tol) mq.push({lbL, seg.a, tMid});
                     const f64 lbR = bvhPairSweptMinDist(a, b, dir, tMid, seg.b, globalMinDist, false);
-                    if (lbR < globalMinDist - tol) {
-                        mq.push({lbR, tMid, seg.b});
-                    }
+                    if (lbR < globalMinDist - tol) mq.push({lbR, tMid, seg.b});
                 }
             }
         }
-        return globalMinDist != 0.0 || out.minClearance.travel != tStart;
+
+        if (pairContact.hit) {
+            pushContact(pairContact);
+        } else if (pairMin.hit) {
+            SweptContact entry = pairMin;
+            entry.hit = (entry.distance <= margin + tol);
+            pushContact(entry);
+        }
+        return true;
     });
+
+    std::sort(out.contacts.begin(), out.contacts.end(), contactLess);
     return out;
 }
 

@@ -42,11 +42,8 @@
 #include "editor/render_diagnostics.hpp"
 #include "editor/selection_tools.hpp"
 #include "editor/transform_gizmo.hpp"
-#include "geometry/belt_routing.hpp"
 #include "geometry/boolean_kernel_internal.hpp"
 #include "editor/clearance_measurement.hpp"
-#include "geometry/stock_audit.hpp"
-#include "editor/stock_layout.hpp"
 #include "geometry/unite_kernel.hpp"
 #include "geometry/cage_resolver.hpp"
 #include "geometry/spline_generators.hpp"
@@ -10557,7 +10554,7 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
 
         // runtime-pair compares the entire native registry with live frameAI.listTools().
         const auto schemas = bus.schemas();
-        CHECK(schemas.size() == 153u, "Portable core exposes all 153 canonical tools");
+        CHECK(schemas.size() == 151u, "Portable core exposes all 151 canonical tools");
         CHECK(bus.hasCommand("scene.create") && bus.hasCommand("measure.gap") && bus.hasCommand("api.batch") &&
               !bus.hasCommand("view.edgeAngles") && !bus.hasCommand("mesh.retopologize"),
               "Canonical tools are registered without native aliases");
@@ -25394,77 +25391,7 @@ static void testU4oModelingAndAudit() {
               "U4o projectControlBox retains Float64 precision at 1e11 mm");
     }
 
-    // 6. stock_audit::auditStockBatch: negative allowance rejection + multi-sheet summary & flattening
-    {
-        auto makeRectCage = [](f64 w, f64 h) {
-            SplineCageData c{};
-            c.vertices = {{"v0", {0, 0, 0}}, {"v1", {w, 0, 0}}, {"v2", {w, 0, h}}, {"v3", {0, 0, h}}};
-            c.segments = {
-                {"s0", 0, 1, {}, {}, "q0"}, {"s1", 1, 2, {}, {}, "q0"},
-                {"s2", 2, 3, {}, {}, "q0"}, {"s3", 3, 0, {}, {}, "q0"}
-            };
-            c.sequences = {{"q0", true, 0, {0, 1, 2, 3}}};
-            return c;
-        };
-        stock_audit::StockSheetInput sh1{};
-        sh1.id = "sh1"; sh1.name = "Sheet1"; const auto sh1Profile = makeRectCage(100.0, 100.0); sh1.sheetCage = &sh1Profile;
-        stock_audit::StockContourInput c1{};
-        c1.id = "c1"; c1.name = "Installed"; const auto c1Profile = makeRectCage(40.0, 50.0); c1.cage = &c1Profile;
-        c1.worldMatrix = Mat4d::translation({5.0, 0.0, 5.0}); c1.consumerIds = {"ext1"};
-        stock_audit::StockContourInput c2{};
-        c2.id = "c2"; c2.name = "Spare"; const auto c2Profile = makeRectCage(20.0, 50.0); c2.cage = &c2Profile;
-        c2.worldMatrix = Mat4d::translation({46.0, 0.0, 5.0});
-        sh1.contours = {c1, c2};
-
-        // The same profile can occur through several non-identity anchors.
-        // Its authored world position has no influence on a laid-out copy.
-        {
-            using namespace frame::editor;
-            const u32 none = kInvalidU32;
-            BrowserNode tree[]{{none, 0, 0}, {none, 1, 0}, {none, 2, 0}, {0, 3, 0}, {0, 4, 0}, {none, 5, 0}};
-            StockRow stock[]{{StockRow::Profile}, {StockRow::Profile}, {StockRow::Instance, 1},
-                {StockRow::Instance, 2}, {StockRow::Instance, 1}, {StockRow::Instance, 3}};
-            StockLayout layout;
-            CHECK(layout.project(tree, stock, {}, true), "Instance-only sheet resolves a shared profile");
-            std::vector<StockData> rows(layout.reads().size());
-            size_t profiles = 0;
-            for (size_t i = 0; i < rows.size(); ++i) {
-                const auto [j, mask] = layout.reads()[i];
-                auto& row = rows[i];
-                row.id = row.name = std::to_string(j);
-                row.world = Mat4d::identity();
-                row.pivot = Mat4d::identity();
-                if (mask & StockRead::Cage) { ++profiles; row.cage = j ? &c2Profile : &sh1Profile; }
-                if (j == 1) row.pivot = Mat4d::translation({6,0,0});
-                if (j == 2) row.pivot = Mat4d::translation({3,0,0});
-                if (j == 3) row.world = Mat4d::translation({14,0,10});
-                if (j == 4) row.world = Mat4d::translation({33,0,10});
-            }
-            auto answer = layout.audit(rows, 1.0, 3.0, 0.0, false);
-            const auto value = answer.ok ? answer.value->take() : hash::FrameValue{};
-            const auto* issues = value.findKey("clearanceViolations");
-            const auto* gap = issues && issues->arrayVal.size() == 1 ? issues->arrayVal[0].findKey("gapMm") : nullptr;
-            CHECK(profiles == 2 && gap && std::abs(gap->dblVal - 2) < 1e-6 && stock[3].firstUse == 5 &&
-                stock[4].firstUse == none, "A nested Instance subtracts both pivots and borrows its profile once");
-        }
-
-        const auto bad = stock_audit::auditStockBatch(std::span(&sh1, 1), -1.0, 0.0, false);
-        CHECK(!bad.ok && !bad.error.empty(), "U4o auditStockBatch rejects negative cutterAllowance");
-
-        const stock_audit::StockSheetInput batch[]{sh1, {}, sh1};
-        const auto ok = stock_audit::auditStockBatch(batch, 3.0, 6.0, false);
-        CHECK(ok.ok && ok.summary.sheetCount == 2u &&
-              std::abs(ok.summary.sheetAreaMm2 - 20000.0) < 1.0 &&
-              std::abs(ok.summary.installedAreaMm2 - 4000.0) < 1.0 &&
-              std::abs(ok.summary.spareAreaMm2 - 2000.0) < 1.0 &&
-              ok.summary.installedCount == 2u && ok.summary.spareCount == 2u &&
-              ok.summary.totalYieldPct == ok.sheets.at(0).totalYieldPct &&
-              ok.spares.size() == 2u && ok.clearanceViolations.size() == 2u &&
-              ok.spares[1].sheetIndex == 1u && ok.clearanceViolations[1].sheetIndex == 1u,
-              "U4o auditStockBatch computes multi-sheet summary, spares, and flattened violations");
-    }
-
-    // 7. End-to-end Desktop CommandBus U4o parity checks (bevel, outline, tangents, delete, stock.audit)
+    // 7. End-to-end Desktop CommandBus U4o parity checks (bevel, outline, tangents, delete)
     {
         SceneStore sc;
         std::vector<CanonicalMesh> ms;
@@ -25531,12 +25458,6 @@ static void testU4oModelingAndAudit() {
               sc.splineData(sq) && sc.splineData(sq)->cage.sourceCells.empty() &&
               sc.splineData(sq)->cage.version == 2,
               "U4o Desktop spline.outline emits real report, generated vertices, and version=2");
-
-        // stock.audit rejects negative cutterAllowance
-        const std::string badStock = editor::executeFrameAiJson(
-            "{\"op\":\"call\",\"tool\":\"stock.audit\",\"args\":{\"cutterAllowance\":-2}}", bus, sc);
-        CHECK(badStock.find("\"ok\":false") != std::string::npos,
-              "U4o Desktop stock.audit rejects negative cutterAllowance");
 
         // Rejected edits preserve Redo. A repeated border assignment does not
         // publish an extra Undo or replace missing attributes with defaults.
@@ -33762,7 +33683,7 @@ static void testPortableUngroup(JobSystem& jobs) {
         // owner. A nested command may only enter as an explicit forward.
         CommandService admission;
         const auto all = publicCommands();
-        CHECK(all.size() == 153 && !publicCommand(Operation{0}) &&
+        CHECK(all.size() == 151 && !publicCommand(Operation{0}) &&
               !publicCommand(Operation{UINT32_MAX}) && !publicCommand("scene.typo"), "Complete command catalogue");
         for (const auto& spec : all) {
             CHECK(publicCommand(spec.operation) == &spec && publicCommand(spec.name) == &spec &&
@@ -36213,103 +36134,6 @@ static void testEngineeringTools(JobSystem& jobs) {
               "Filtering invalid and excluded meshes preserves both input ordinals on all contacts");
     }
 
-    // 2. belt_routing: CoreXY 4-corner pitch length invariance + raised vs straight return + spline & surface cage
-    {
-        auto makeCoreXy = [](f64 cx, f64 cz, f64 raisedY) {
-            belt_routing::BeltRouteInput inp{};
-            inp.closed = false;
-            inp.hasStartAttachment = true;
-            inp.hasEndAttachment = true;
-            inp.startAttachment = {cx - 20.0, 0.0, cz - 10.0};
-            inp.endAttachment   = {cx + 20.0, 0.0, cz - 10.0};
-            inp.rollers = {
-                {"GantryL",  {0.0,   0.0,     cz},    {0.0, 1.0, 0.0}, 10.0, belt_routing::BeltSide::Tooth, 1, 0.0},
-                {"MotorA",   {0.0,   0.0,     0.0},   {0.0, 1.0, 0.0}, 10.0, belt_routing::BeltSide::Tooth, 1, 0.0},
-                {"CornerBR", {400.0, raisedY, 0.0},   {0.0, 1.0, 0.0}, 10.0, belt_routing::BeltSide::Tooth, 1, 0.0},
-                {"CornerFR", {400.0, 0.0,     400.0}, {0.0, 1.0, 0.0}, 10.0, belt_routing::BeltSide::Tooth, 1, 0.0},
-                {"GantryR",  {400.0, 0.0,     cz},    {0.0, 1.0, 0.0}, 10.0, belt_routing::BeltSide::Tooth, 1, 0.0}
-            };
-            return inp;
-        };
-        const std::array<std::pair<f64, f64>, 4> corners = {{{80.0, 100.0}, {320.0, 100.0}, {320.0, 300.0}, {80.0, 300.0}}};
-        f64 minL = 1e30, maxL = -1e30;
-        for (const auto& [cx, cz] : corners) {
-            const auto r = belt_routing::solveBeltRoute(makeCoreXy(cx, cz, 0.0));
-            CHECK(r.ok && r.pitchLengthMm > 1000.0, "belt_routing solves CoreXY corner");
-            minL = std::min(minL, r.pitchLengthMm);
-            maxL = std::max(maxL, r.pitchLengthMm);
-        }
-        CHECK((maxL - minL) < 1e-6, "belt_routing CoreXY 4-corner pitch length is invariant (< 1e-6 mm)");
-
-        const auto straight = belt_routing::solveBeltRoute(makeCoreXy(200.0, 200.0, 0.0));
-        const auto raised   = belt_routing::solveBeltRoute(makeCoreXy(200.0, 200.0, 50.0));
-        CHECK(raised.ok && raised.pitchLengthMm > straight.pitchLengthMm + 3.0,
-              "belt_routing 3D raised return computes strictly longer pitch length than planar return");
-
-        SplineCageData pitchCage{}, surfCage{};
-        const f64 angle = belt_routing::BeltRouteInput{}.approxAngleDeg;
-        CHECK(belt_routing::buildBeltPitchSplineCage(straight, angle, pitchCage) && !pitchCage.segments.empty() && pitchCage.approxAngle == angle,
-              "belt_routing builds pitch spline cage");
-        CHECK(belt_routing::buildBeltSurfaceCage(straight, angle, surfCage) && surfCage.vertices.size() >= 8u && !surfCage.segments.empty() && surfCage.approxAngle == angle,
-              "belt_routing builds 3D belt surface cage");
-        const auto pitchCount = pitchCage.segments.size(), surfaceCount = surfCage.segments.size();
-        CHECK(!belt_routing::buildBeltPitchSplineCage(straight, 1000.0, pitchCage) &&
-              !belt_routing::buildBeltSurfaceCage(straight, 1000.0, surfCage) &&
-              pitchCage.segments.size() == pitchCount && surfCage.segments.size() == surfaceCount &&
-              pitchCage.approxAngle == angle && surfCage.approxAngle == angle,
-              "belt_routing rejects invalid degrees without replacing existing cages");
-    }
-
-    // 3. stock_audit: installed vs spare yield separation + cutter allowance violation + nested hole contour
-    {
-        auto makeRectCage = [](f64 x0, f64 z0, f64 x1, f64 z1) {
-            SplineCageData c{};
-            c.vertices = {
-                {"v0", {x0, 0.0, z0}},
-                {"v1", {x1, 0.0, z0}},
-                {"v2", {x1, 0.0, z1}},
-                {"v3", {x0, 0.0, z1}}
-            };
-            c.segments = {
-                {"e0", 0u, 1u, {0,0,0}, {0,0,0}},
-                {"e1", 1u, 2u, {0,0,0}, {0,0,0}},
-                {"e2", 2u, 3u, {0,0,0}, {0,0,0}},
-                {"e3", 3u, 0u, {0,0,0}, {0,0,0}}
-            };
-            c.sequences = {{"seq0", true, 0u, {0u, 1u, 2u, 3u}}};
-            return c;
-        };
-        stock_audit::StockSheetInput s{};
-        s.id = "sheet1";
-        s.name = "Sheet 1";
-        const auto sProfile = makeRectCage(0.0, 0.0, 1000.0, 1000.0); s.sheetCage = &sProfile;
-        s.coordScale = 1.0;
-
-        stock_audit::StockContourInput cInstalled{};
-        cInstalled.id = "c1"; cInstalled.name = "Installed";
-        const auto cInstalledProfile = makeRectCage(10.0, 10.0, 510.0, 510.0); cInstalled.cage = &cInstalledProfile; // 250,000 mm^2 = 25%
-        cInstalled.coordScale = 1.0;
-        cInstalled.consumerIds = {"extrude1"};
-
-        stock_audit::StockContourInput cSpare{};
-        cSpare.id = "c2"; cSpare.name = "SpareTooClose";
-        const auto cSpareProfile = makeRectCage(512.0, 10.0, 712.0, 510.0); cSpare.cage = &cSpareProfile; // 100,000 mm^2 = 10%, gap = 2.0 mm < 3.175 mm!
-        cSpare.coordScale = 1.0;
-
-        s.contours = {cInstalled, cSpare};
-        const auto stock = stock_audit::auditStockBatch(std::span(&s, 1), 3.175, 0.0, false);
-        CHECK(stock.ok && stock.sheets.size() == 1u, "stock_audit returns the requested sheet");
-        const auto& rep = stock.sheets.at(0);
-        CHECK(rep.ok && std::abs(rep.sheetAreaMm2 - 1000000.0) < 1.0 &&
-              std::abs(rep.installedYieldPct - 25.0) < 0.05 &&
-              std::abs(rep.spareYieldPct - 10.0) < 0.05 &&
-              std::abs(rep.totalYieldPct - 35.0) < 0.05 &&
-              rep.installedCount == 1u && rep.spareCount == 1u &&
-              !rep.clearanceViolations.empty() &&
-              std::abs(rep.clearanceViolations[0].gapMm - 2.0) < 0.05,
-              "stock_audit separates installed (25%) vs spare (10%) yield and flags 2.0 mm < 3.175 mm cutter violation");
-    }
-
     // 4. Atomic api.batch (1-Undo / 1-Redo / rollback + Redo preservation) & 5. Persistent named patch surfaces + strictMaterials
     {
         SceneStore sc;
@@ -36456,6 +36280,170 @@ static void testEngineeringTools(JobSystem& jobs) {
         const auto expReject = bus.dispatch("scene.export", {{"strictMaterials", true}});
         CHECK(!expReject.ok && expReject.message.find("MATERIAL_UNRESOLVED") != std::string::npos,
               "scene.export with strictMaterials:true rejects unresolved surface");
+
+        // 5b. Make Editable (SplinePatch -> Mesh) cleans namedSurfaces & cell metadata cleanly
+        const auto restoreSurf = bus.dispatch("material.surfaces", {
+            {"id", patchId}, {"action", std::string("set")}, {"name", std::string("front_panel")},
+            {"cells", std::string("[0]")}
+        });
+        CHECK(restoreSurf.ok && sc.validateMaterials(&meshes, patchId).empty(), "Restored named surface before convert");
+        const auto convRes = bus.dispatch("scene.convert", {{"id", patchId}});
+        CHECK(convRes.ok && sc.kinds()[sc.toDense(patchId)] == EntityKind::Mesh &&
+              (!sc.namedSurfaces(patchId) || sc.namedSurfaces(patchId)->empty()) &&
+              sc.validateMaterials(&meshes, patchId).empty(),
+              "Make Editable (SplinePatch -> Mesh) bakes faces and cleans orphaned namedSurfaces with 0 warnings");
+
+        // 5c. ParamSolid persistent patch cell surfaces + beforeSave ordering before strictMaterials
+        const auto cubeCreate = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("ParamSurfCube")}});
+        CHECK(cubeCreate.ok && cubeCreate.affectedEntity.isValid(), "Created ParamSolid cube");
+        const EntityId cubeId = cubeCreate.affectedEntity;
+        sc.publishCad(meshes, &jobs);
+        CHECK(!sc.patchCellKeysForEntity(cubeId).empty(), "ParamSolid exposes canonical patch cell keys");
+        const auto cubeSurf = bus.dispatch("material.surfaces", {
+            {"id", cubeId}, {"action", std::string("set")}, {"name", std::string("top")}, {"cells", std::string("[0]")}
+        });
+        CHECK(cubeSurf.ok && bus.dispatch("material.assign", {{"id", cubeId}, {"material", matHex}, {"surface", std::string("top")}}).ok,
+              "ParamSolid supports persistent named surface assignment");
+        CHECK(sc.validateMaterials(&meshes, cubeId).empty(), "ParamSolid persistent surface validates cleanly");
+
+        bool beforeSaveRan = false;
+        bus.beforeSave = [&](const std::string&) {
+            beforeSaveRan = true;
+        };
+        const auto expBeforeSave = bus.dispatch("scene.export", {{"strictMaterials", true}, {"includeData", false}});
+        CHECK(expBeforeSave.ok && beforeSaveRan, "beforeSave executes before strictMaterials validation");
+        bus.beforeSave = {};
+
+        // 5d. DIN 912 M2x30 and DIN 9021 M2 hardware catalogue admission
+        const auto boltM2x30 = bus.dispatch("scene.create", {
+            {"type", std::string("bolt")},
+            {"params", std::string("{\"type\":\"DIN 912\",\"size\":\"M2\",\"length\":30}")}
+        });
+        const auto washerM2 = bus.dispatch("scene.create", {
+            {"type", std::string("washer")},
+            {"params", std::string("{\"type\":\"DIN 9021\",\"size\":\"M2\"}")}
+        });
+        const auto boltM2x40 = bus.dispatch("scene.create", {
+            {"type", std::string("bolt")},
+            {"params", std::string("{\"type\":\"DIN 912\",\"size\":\"M2\",\"length\":40}")}
+        });
+        CHECK(boltM2x30.ok && washerM2.ok && !boltM2x40.ok,
+              "DIN 912 M2x30 and DIN 9021 M2 are accepted while unlisted M2x40 stays rejected");
+
+        // 5e. Scoped publishEnabled fast path: toggling enabled OFF->ON causes zero structure/CAD rebuilds
+        const auto sqProf = bus.dispatch("scene.create", {{"type", std::string("square")}, {"name", std::string("ProfSq")}});
+        const auto extGen = bus.dispatch("scene.create", {{"type", std::string("extrude")}, {"name", std::string("FastExt")}});
+        CHECK(sqProf.ok && extGen.ok, "Created extrude fixture");
+        sc.reparentEntity(sqProf.affectedEntity, extGen.affectedEntity);
+        sc.publishCad(meshes, &jobs);
+        const u64 structBefore = sc.structureRevision();
+        const u64 cadGenBefore = sc.cadGeneratorRevision();
+        sc.setEnabled(extGen.affectedEntity, false);
+        CHECK(sc.structureRevision() == structBefore && sc.cadGeneratorRevision() == cadGenBefore && !sc.hasPendingCadWork(),
+              "Disabling an Extrude triggers zero structureRevision and zero CAD generator rebuild");
+        sc.setEnabled(extGen.affectedEntity, true);
+        CHECK(sc.structureRevision() == structBefore && sc.cadGeneratorRevision() == cadGenBefore && !sc.hasPendingCadWork(),
+              "Re-enabling an unchanged Extrude reuses its valid mesh with zero CAD rebuild");
+
+        // 5f. Continuous Sweep transient preview (spline.inspect sweepPreview + spline.replace preview:true)
+        const auto swGen = bus.dispatch("scene.create", {{"type", std::string("sweep")}, {"name", std::string("LiveSweep")}});
+        const auto swPath = bus.dispatch("scene.create", {{"type", std::string("spline")}, {"name", std::string("SwPath")}, {"parent", swGen.affectedEntity}});
+        const auto swCirc = bus.dispatch("scene.create", {{"type", std::string("circle")}, {"name", std::string("SwProf")}, {"parent", swGen.affectedEntity}});
+        CHECK(swGen.ok && swPath.ok && swCirc.ok, "Created Sweep preview fixture");
+        const std::string committedCage =
+            "{\"version\":2,\"approximation\":{\"angle\":5},\"next\":10,"
+            "\"vertices\":{\"a\":[0,0,0],\"b\":[0,100,0]},"
+            "\"segments\":{\"ab\":{\"id\":\"ab\",\"a\":\"a\",\"b\":\"b\",\"ha\":[0,0,0],\"hb\":[0,0,0],\"sequence\":\"q\"}},"
+            "\"sequences\":[{\"id\":\"q\",\"closed\":false,\"first\":\"a\",\"segments\":[\"ab\"]}],\"freeHandles\":{}}";
+        const std::string previewCage =
+            "{\"version\":2,\"approximation\":{\"angle\":10},\"next\":10,"
+            "\"vertices\":{\"a\":[0,0,0],\"b\":[50,100,0]},"
+            "\"segments\":{\"ab\":{\"id\":\"ab\",\"a\":\"a\",\"b\":\"b\",\"ha\":[0,0,0],\"hb\":[0,0,0],\"sequence\":\"q\"}},"
+            "\"sequences\":[{\"id\":\"q\",\"closed\":false,\"first\":\"a\",\"segments\":[\"ab\"]}],\"freeHandles\":{}}";
+        CHECK(bus.dispatch("spline.replace", {{"id", swPath.affectedEntity}, {"data", committedCage}}).ok, "Committed Sweep path");
+        sc.publishCad(meshes, &jobs);
+        const auto inspBefore = bus.dispatch("spline.inspect", {{"id", swPath.affectedEntity}});
+        CHECK(inspBefore.ok && inspBefore.value && inspBefore.value->root.getBool("sweepPreview", false),
+              "spline.inspect reports sweepPreview:true for private Sweep child");
+        const u32 undoBeforePrev = sc.undoDepth();
+        const auto prevRes = bus.dispatch("spline.replace", {{"id", swPath.affectedEntity}, {"data", previewCage}, {"preview", true}});
+        CHECK(prevRes.ok && sc.undoDepth() == undoBeforePrev && sc.hasSweepPreviews() &&
+              sc.splineData(swPath.affectedEntity)->cage.vertices[1].pos.x == 0.0,
+              "spline.replace preview:true updates Sweep display without mutating authored spline or Undo");
+        CHECK(bus.dispatch("spline.replace", {{"id", swPath.affectedEntity}, {"data", committedCage}}).ok && !sc.hasSweepPreviews(),
+              "Committing spline.replace clears transient Sweep preview");
+
+        // 5g. measure.gap: excludeSelf, group exclusions, multi-pair maxContacts, sweep.direction, mode:deviation
+        auto addTriMesh = [&](const char* nm, EntityId parent, std::array<Vec3f, 3> ptsMm) -> EntityId {
+            CanonicalMesh cm{};
+            cm.positions = {ptsMm[0] * 0.001f, ptsMm[1] * 0.001f, ptsMm[2] * 0.001f};
+            cm.normals = {{0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}};
+            cm.indices = {0u, 1u, 2u};
+            const u32 mi = static_cast<u32>(meshes.size());
+            meshes.push_back(std::move(cm));
+            EntityCreateDesc d{};
+            d.kind = EntityKind::Mesh;
+            d.name = nm;
+            d.parent = parent;
+            d.meshIndex = mi;
+            return sc.createEntity(d);
+        };
+        const auto gMove = bus.dispatch("scene.create", {{"type", std::string("group")}, {"name", std::string("MoveGrp")}}).affectedEntity;
+        const auto m0 = addTriMesh("PartTouch", gMove, {{{0, 0, 0}, {10, 0, 0}, {0, 10, 0}}});
+        const auto m1 = addTriMesh("PartGap", gMove, {{{0, 20, 0}, {10, 20, 0}, {0, 30, 0}}});
+        const auto gStat = bus.dispatch("scene.create", {{"type", std::string("group")}, {"name", std::string("StatGrp")}}).affectedEntity;
+        const auto s0 = addTriMesh("RailTouch", gStat, {{{0, 0, 0}, {10, 0, 0}, {0, 10, 0}}});
+        const auto s1 = addTriMesh("StopGap", gStat, {{{25, 20, 0}, {35, 20, 0}, {25, 30, 0}}});
+        sc.evaluateHierarchy(jobs);
+        CHECK(m0.isValid() && m1.isValid() && s0.isValid() && s1.isValid(), "Created assembly clearance fixture");
+        const auto multiSweep = bus.dispatch("measure.gap", {
+            {"from", std::vector<EntityId>{gMove}},
+            {"to", std::vector<EntityId>{gMove, gStat}},
+            {"direction", Vec3d{0, 1, 0}},
+            {"mode", std::string("all")},
+            {"excludeSelf", true},
+            {"sweep", std::string("{\"min\":0,\"max\":30,\"direction\":[1,0,0],\"clearance\":1,\"maxContacts\":8}")}
+        });
+        const auto* swObj = multiSweep.ok && multiSweep.value ? multiSweep.value->root.findKey("sweep") : nullptr;
+        const auto* swContacts = swObj ? swObj->findKey("contacts") : nullptr;
+        CHECK(multiSweep.ok && swContacts && swContacts->isArray() && swContacts->arrayVal.size() >= 2u,
+              "measure.gap supports excludeSelf, separate sweep.direction and multi-pair sweep.contacts despite a 0-mm pair");
+        const auto grpEx = bus.dispatch("measure.gap", {
+            {"from", std::vector<EntityId>{gMove}},
+            {"to", std::vector<EntityId>{gStat}},
+            {"mode", std::string("closest")},
+            {"exclude", std::string("[\"" + sc.guids()[sc.toDense(gStat)].toHex() + "\"]")}
+        });
+        CHECK(grpEx.ok && (!grpEx.value || !grpEx.value->root.findKey("closest")),
+              "measure.gap expands group exclusions to descendant leaf meshes");
+        const auto devRes = bus.dispatch("measure.gap", {
+            {"from", std::vector<EntityId>{m1}},
+            {"to", std::vector<EntityId>{s1}},
+            {"mode", std::string("deviation")},
+            {"deviationTolerance", 26.0}
+        });
+        const auto* devObj = devRes.ok && devRes.value ? devRes.value->root.findKey("deviation") : nullptr;
+        CHECK(devRes.ok && devObj && devObj->getBool("valid", false) &&
+              devObj->getBool("withinTolerance", false) &&
+              std::abs(devObj->getNumber("maxDeviationMm", -1.0) - 25.0) < 1e-3,
+              "measure.gap mode:deviation computes exact bidirectional Hausdorff surface deviation");
+
+        // 5h. CommandBus::onFieldsWritten fires on Desktop fields.write
+        size_t fieldNotices = 0;
+        bus.onFieldsWritten = [&](std::span<const editor::CommandBus::FieldChangeNotice> notices) {
+            fieldNotices += notices.size();
+        };
+        const auto fRead = bus.dispatch("fields.read", {{"owner", sc.guids()[sc.toDense(cubeId)].toHex()}, {"field", std::string("name")}});
+        if (fRead.ok && fRead.value) {
+            const std::string ep = fRead.value->root.getString("epoch");
+            const u64 rev = static_cast<u64>(fRead.value->root.getNumber("revision", 0.0));
+            const std::string wJson = "[{\"owner\":\"" + sc.guids()[sc.toDense(cubeId)].toHex() +
+                "\",\"field\":\"name\",\"value\":\"RenamedCube\",\"epoch\":\"" + ep +
+                "\",\"revision\":" + std::to_string(rev) + "}]";
+            const auto fWrite = bus.dispatch("fields.write", {{"writes", wJson}});
+            CHECK(fWrite.ok && fieldNotices == 1u, "fields.write invokes CommandBus::onFieldsWritten with written field notices");
+        }
+        bus.onFieldsWritten = {};
     }
 }
 
@@ -36653,51 +36641,6 @@ static void testHierarchyPrecision(JobSystem& jobs) {
         CHECK(gr.valid && !gr.clear && gr.firstContact.hit &&
               std::abs(gr.firstContact.travel - exactHit01) < 1e-5,
               "B-20: 0.1 deg shallow grazing collision pinpointed within 1e-5 mm");
-    }
-
-    // B-21: belt_routing skew 90 deg, vertical +Y open span, 90 deg auto wrapSign, antiparallel Möbius-free cage
-    {
-        belt_routing::BeltRouteInput skewIn{};
-        skewIn.closed = true;
-        skewIn.rollers = {
-            {"R0", {0, 0, 0},   {0, 1, 0}, 30.0, belt_routing::BeltSide::Tooth, +1, 90.0},
-            {"R1", {10, 80, 0}, {0, 0, 1}, 50.0, belt_routing::BeltSide::Tooth, +1, -90.0},
-        };
-        const auto skewOut = belt_routing::solveBeltRoute(skewIn);
-        CHECK(skewOut.ok && skewOut.spans.size() == 2u,
-              "B-21: 90 deg skew pulleys with cB projecting inside rA solve cleanly");
-
-        belt_routing::BeltRouteInput vertIn{};
-        vertIn.closed = false;
-        vertIn.hasStartAttachment = true; vertIn.startAttachment = {0, 0, 0};
-        vertIn.hasEndAttachment   = true; vertIn.endAttachment   = {0, 100, 0};
-        const auto vertOut = belt_routing::solveBeltRoute(vertIn);
-        SplineCageData vertCage{};
-        CHECK(vertOut.ok && belt_routing::buildBeltSurfaceCage(vertOut, 5.0, vertCage) &&
-              std::abs(dot(vertOut.spans[0].direction, vertOut.spans[0].startWidthDir)) < 1e-12 &&
-              vertCage.vertices.size() >= 4u &&
-              std::abs(length(vertCage.vertices[3].pos - vertCage.vertices[0].pos) - vertIn.section.width) < 1e-9,
-              "B-21: vertical +Y open belt keeps full orthogonal width");
-
-        belt_routing::BeltRouteInput antiIn{};
-        antiIn.closed = true;
-        antiIn.rollers = {
-            {"R0", {0, 0, 0},   {0, +1, 0}, 20.0, belt_routing::BeltSide::Tooth, +1, 0.0},
-            {"R1", {100, 0, 0}, {0, -1, 0}, 20.0, belt_routing::BeltSide::Tooth, -1, 0.0},
-        };
-        const auto antiOut = belt_routing::solveBeltRoute(antiIn);
-        SplineCageData antiCage{};
-        bool noFlips = antiOut.ok && belt_routing::buildBeltSurfaceCage(antiOut, 5.0, antiCage) && antiCage.vertices.size() >= 8u;
-        if (noFlips) {
-            const size_t nR = antiCage.vertices.size() / 4u;
-            for (size_t ri = 0; ri < nR; ++ri) {
-                const size_t rj = (ri + 1u) % nR;
-                const Vec3d wI = antiCage.vertices[ri * 4u + 3u].pos - antiCage.vertices[ri * 4u].pos;
-                const Vec3d wJ = antiCage.vertices[rj * 4u + 3u].pos - antiCage.vertices[rj * 4u].pos;
-                if (dot(wI, wJ) < 0.0) noFlips = false;
-            }
-        }
-        CHECK(noFlips, "B-21: antiparallel rollers (+Y,-Y) surface cage has zero Möbius width flips");
     }
 
     // B-22: Morph uses the same sparse interval and cubic controls as Curves.
@@ -37688,24 +37631,6 @@ static void testHistoryAndModelling(JobSystem& jobs) {
             cg.nextId = nid;
             return cg;
         };
-
-        // C-156 / C-210: stock_audit detects enveloped sheet hole
-        stock_audit::StockSheetInput si{}; si.id = "sh"; si.name = "Sh";
-        const auto siProfile = makePolyXZ({{{0, 0}, {100, 0}, {100, 100}, {0, 100}}, {{45, 45}, {55, 45}, {55, 55}, {45, 55}}}); si.sheetCage = &siProfile;
-        stock_audit::StockContourInput pc{}; pc.id = "p"; pc.name = "P"; pc.consumerIds = {"owner"};
-        const auto pcProfile = makePolyXZ({{{30, 30}, {70, 30}, {70, 70}, {30, 70}}}); pc.cage = &pcProfile;
-        si.contours.push_back(std::move(pc));
-        const auto checked = stock_audit::auditStockBatch(std::span(&si, 1), 0.0, 2.0, true);
-        CHECK(checked.ok && checked.sheets.size() == 1u, "C-156/C-210 stock_audit retains sheet with a hole");
-        const auto& sr = checked.sheets.at(0);
-        CHECK(sr.ok && !sr.contours.empty() && sr.contours[0].outOfBounds && !sr.clearanceViolations.empty(),
-              "C-156/C-210 stock_audit flags contour covering interior sheet hole");
-
-        // C-159 / C-160: belt_routing rejects non-finite inputs and avoids Möbius closure bowtie snap
-        belt_routing::BeltRouteInput bi{};
-        bi.hasStartAttachment = true; bi.startAttachment = {kNan64, 0, 0};
-        bi.hasEndAttachment = true; bi.endAttachment = {100, 0, 0};
-        CHECK(!belt_routing::solveBeltRoute(bi).ok, "C-159 belt_routing rejects NaN attachment");
 
         // C-219: spline_sampling scale-invariant TurnRate (4.5e153 and 1e-13)
         auto semi = [](f64 s) -> std::array<Vec3d, 4> {
@@ -39656,49 +39581,6 @@ static void testPhysicsStepCancellation() {
           "An exact fixed point advances counters without billions of identical substeps");
 }
 
-static void testStockHierarchy() {
-    using namespace frame::editor;
-    using S = StockRow;
-    constexpr u32 none = kInvalidU32, n = 100003, sheet = n - 6, profile = n - 5;
-    std::vector<BrowserNode> tree(n);
-    std::vector<BrowserRow> rows(n);
-    std::vector<S> stock(n);
-    for (u32 i = 0; i < n; ++i) {
-        tree[i] = {i ? i - 1 : none, static_cast<i32>(i), 0};
-        stock[i] = {S::Group};
-    }
-    stock[sheet] = stock[profile] = {S::Profile};
-    tree[profile + 1].parent = none;
-    stock[profile + 1] = {S::Generator};
-    for (u32 i = profile + 2; i < n; ++i) {
-        tree[i].parent = profile + 1;
-        stock[i] = {S::Instance, profile};
-    }
-    const u32 roots[]{0, 3, sheet};
-    CHECK(projectStock(tree, stock, rows, roots, false) == 1 && rows[0].denseSlot == sheet &&
-        stock[profile].firstUse == profile + 2 && stock[profile + 2].consumer == profile + 1 &&
-        stock[profile + 2].nextUse == none, "Stock expands deep groups once and counts one generator for repeated inputs");
-    CHECK(projectStock(tree, stock, rows, {}, false) == 0 && projectStock(tree, stock, rows, {}, true) == 1,
-        "Stock distinguishes an omitted sheet selection from an explicit empty list");
-    tree[profile + 1].parent = sheet - 1;
-    stock[0].flags |= S::Disabled;
-    CHECK(projectStock(tree, stock, rows, {}, true) == 1 && stock[profile].firstUse == none,
-        "Stock respects a disabled ancestor more than 100 levels above an Instance");
-    for (u32 i = 0; i < n; ++i) {
-        tree[i].parent = none;
-        stock[i] = {S::Instance, i + 1};
-    }
-    stock[n-1] = {S::Profile};
-    const auto links = projectStock(tree, stock, rows, {}, true);
-    u32 used = 0;
-    for (u32 i = stock[n-1].firstUse; i != none && used < n; i = stock[i].nextUse) ++used;
-    CHECK(!links && used == n-1 && stock[0].profile == n-1 && stock[0].source == 1, "Stock resolves deep shared Instance paths in input order");
-    stock[n-1] = {S::Instance, 0};
-    CHECK(projectStock(tree, stock, rows, {}, true) == none, "Stock rejects Instance cycles");
-    tree[0].parent = 0;
-    CHECK(projectStock(tree, stock, rows, {}, true) == none, "Stock rejects parent cycles");
-}
-
 static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
     {
         const FormulaVariables vars{{"Head.X", 12.5}, {"frame", 8}};
@@ -39714,7 +39596,7 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
         for (const auto* bad : {"head.x", "1.2.3", "12e+", "1,5", "min(1)", "2**3", "=", "lerp(1,2)"})
             CHECK(!parseFiniteExpression(bad, x, &vars) && x == 1, "Incomplete or unknown scene expression leaves the result unchanged");
     }
-    testStockHierarchy();
+    // Stock hierarchy helper removed with stock.audit.
     testExpandedUniteGrid();
     testExpandedQuadPatch(jobs);
     testPhysicsStepCancellation();

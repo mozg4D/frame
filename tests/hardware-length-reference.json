@@ -5232,7 +5232,8 @@
             16,
             18,
             20,
-            25
+            25,
+            30
           ],
           "previousLengths": [
             3,
@@ -5297,6 +5298,10 @@
             "25": {
               "source": "https://www.accu.co.uk/",
               "article": "DIN912-M2x25"
+            },
+            "30": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN912-M2x30"
             }
           }
         },

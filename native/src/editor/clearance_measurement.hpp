@@ -34,23 +34,30 @@ auto measureGap(const clearance::ClearanceQueryPlan& plan, const MeasuredPart& a
     using Result = Measurement<decltype(out.finish())>;
     const bool hasDir = plan.hasDirection;
     const bool wantSweep = plan.wantSweep;
-    const bool nearestRequested = plan.resolvedMode != clearance::QueryMode::Projection;
-    const auto& axisDir = plan.direction;
+    const bool wantDeviation = plan.resolvedMode == clearance::QueryMode::Deviation;
+    const bool nearestRequested = plan.resolvedMode != clearance::QueryMode::Projection && !wantDeviation;
+    const auto& axisDir = plan.projectionDirection;
     if (hasDir && (a.empty() || b.empty()))
         return Result{{}, a.empty() ? MissingPart::From : MissingPart::To};
 
     clearance::Nearest nearest;
     auto& closest = nearest.closest;
     clearance::SweptClearanceResult swept;
+    clearance::SurfaceDeviationResult deviation;
     if (wantSweep) {
         swept = clearance::computeSweptClearance(a.meshes, b.meshes, plan, nearestRequested ? &nearest : nullptr);
     } else if (nearestRequested && !a.meshes.empty() && !b.meshes.empty()) {
         closest = clearance::computeClosestPoints(a.meshes, b.meshes, {}, &plan.excludedIds, &plan.excludedPairs,
-                                                   &nearest.checked, &nearest.excluded);
+                                                   &nearest.checked, &nearest.excluded, plan.excludeSelf);
+    }
+    if (wantDeviation && !a.meshes.empty() && !b.meshes.empty()) {
+        deviation = clearance::computeSurfaceDeviation(a.meshes, b.meshes, &plan.excludedIds, &plan.excludedPairs,
+                                                       plan.excludeSelf, plan.hasDeviationTolerance,
+                                                       plan.deviationTolerance);
     }
 
     // Only reported hits need wire IDs. Keep labels alive through the borrowed tape's finish().
-    struct Labels { std::string from, to; } closestIds, contactIds, minimumIds;
+    struct Labels { std::string from, to; } closestIds, contactIds, minimumIds, deviationIds;
     const auto writeIds = [&](auto& row, size_t from, size_t to, Labels& labels,
                               std::string_view keyA, std::string_view keyB) {
         const auto& idA = a.meshes[from].id;
@@ -110,9 +117,15 @@ auto measureGap(const clearance::ClearanceQueryPlan& plan, const MeasuredPart& a
         out.numbers("b", xyz(closest.pointB * 0.001));
     }
     if (wantSweep) {
-        out.record("sweep", 9, [&](auto& row) {
+        constexpr bool supportsValueArray = requires(Record& r, reply::Value v) {
+            r.field(std::string_view{}, std::move(v));
+        };
+        const bool emitContacts = (plan.maxContacts > 1u) && supportsValueArray;
+        const size_t sweepFields = 9u + (plan.hasSweepDirection ? 1u : 0u) + (emitContacts ? 1u : 0u);
+        out.record("sweep", sweepFields, [&](auto& row) {
             row.field("valid", swept.valid);
             row.field("clear", swept.clear);
+            if (plan.hasSweepDirection) row.numbers("direction", xyz(plan.direction));
             row.field("travelMin", swept.travelMin);
             row.field("travelMax", swept.travelMax);
             row.field("clearanceMargin", swept.clearanceMargin);
@@ -132,6 +145,53 @@ auto measureGap(const clearance::ClearanceQueryPlan& plan, const MeasuredPart& a
             };
             contact("firstContact", swept.firstContact, contactIds);
             contact("minClearance", swept.minClearance, minimumIds);
+            if constexpr (supportsValueArray) {
+                if (plan.maxContacts > 1u) {
+                    auto contacts = reply::array(swept.contacts.size());
+                    for (const auto& c : swept.contacts) {
+                        reply::Record item(10);
+                        Labels itemIds;
+                        item.field("hit", c.hit);
+                        item.field("intersecting", c.intersecting);
+                        item.field("travel", c.travel);
+                        item.field("distance", c.distance);
+                        item.numbers("pointA", xyz(c.pointA));
+                        item.numbers("pointB", xyz(c.pointB));
+                        writeIds(item, c.fromOccurrence, c.toOccurrence, itemIds, "fromOccurrence", "toOccurrence");
+                        reply::item(contacts, item.finish());
+                    }
+                    row.field("contacts", std::move(contacts));
+                }
+            }
+        });
+    }
+    if (wantDeviation) {
+        const size_t devFields = 13u + (plan.hasDeviationTolerance ? 2u : 0u);
+        out.record("deviation", devFields, [&](auto& row) {
+            row.field("valid", deviation.valid);
+            row.field("maxDeviationMm", deviation.maxDeviationMm);
+            row.field("meanDeviationMm", deviation.meanDeviationMm);
+            row.field("rmsDeviationMm", deviation.rmsDeviationMm);
+            row.field("forwardMaxMm", deviation.forwardMaxMm);
+            row.field("reverseMaxMm", deviation.reverseMaxMm);
+            row.field("sampleCount", deviation.sampleCount);
+            if (deviation.valid) {
+                row.numbers("pointA", xyz(deviation.pointA));
+                row.numbers("pointB", xyz(deviation.pointB));
+                writeIds(row, deviation.fromOccurrence, deviation.toOccurrence, deviationIds,
+                         "occurrenceA", "occurrenceB");
+            } else {
+                row.field("pointA", nullptr);
+                row.field("pointB", nullptr);
+                row.field("fromId", nullptr);
+                row.field("toId", nullptr);
+                row.field("occurrenceA", nullptr);
+                row.field("occurrenceB", nullptr);
+            }
+            if (plan.hasDeviationTolerance) {
+                row.field("toleranceMm", plan.deviationTolerance);
+                row.field("withinTolerance", deviation.valid && deviation.withinTolerance);
+            }
         });
     }
     out.field("verticesA", a.vertices);

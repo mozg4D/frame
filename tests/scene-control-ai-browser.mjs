@@ -1747,7 +1747,7 @@ try{
  const copy=await call('scene.duplicate',{ids:[C]}),C2=copy.objects.find(o=>o.hash!==C).hash,copyData=await get(C2),copied=copyData.data.records.find(r=>r.kind==='opaque');await waitState(C2,copied.id,'running');check('Duplicate remaps typed source/binding references to copied owner',copied.refs[0].owner===C2&&copied.refs[2].owner===C2);check('Duplicate activation is independent',(await invoke(C2,'info',[],copied.id)).owner===C2);await invoke(C2,'write',[222],copied.id);check('Duplicate field write does not retarget original',(await call('fields.read',{owner:C,field:'param:size x'})).value===123&&(await call('fields.read',{owner:C2,field:'param:size x'})).value===222);
  const late=await call('programs.invoke',{...target(C),method:'late',args:[]});await call('scene.new');await page.waitForTimeout(180);const cancelled=await call('programs.job',{jobId:late.jobId});check('Old document invocation cannot publish into replacement',cancelled.state==='cancelled'||cancelled.state==='error',cancelled);check('Replacement is empty and cleans every managed context/DOM',(await call('scene.inspect')).objects.length===0&&(await call('programs.status')).contexts.length===0&&await page.locator('[data-scene-program]').count()===0);
  const stale=await page.evaluate(async()=>{try{await __retiredProgramContext.call('scene.create',{type:'cube'});return null;}catch(e){return e.code;}});check('Captured obsolete ctx rejects native mutations',stale==='STALE_INSTANCE',stale);
- // Atomic api.batch, ctx.subscribe / ctx.lifecycle, measure.gap 3D/swept, belt.route, stock.audit, persistent patch surfaces & strictMaterials
+ // Atomic api.batch, ctx.subscribe / ctx.lifecycle, measure.gap 3D/swept, persistent patch surfaces & strictMaterials
  {
   const b1=await call('scene.create',{type:'cube',name:'AtomA'}),b2=await call('scene.create',{type:'cube',name:'AtomB'});
   await call('transform.apply',{ids:[b2.hash],position:[200,0,0]});
@@ -1755,7 +1755,7 @@ try{
   // Lifecycle & field subscription test via live scene program
   const lifeCode=`export async function activate(ctx){
    const events={subs:0,history:[],beforeSave:0};
-   ctx.subscribe({types:['transform','fields']},e=>{events.subs++;});
+   ctx.subscribe({events:['transform','fields']},e=>{events.subs++;});
    ctx.lifecycle.onHistory(e=>{events.history.push(e.action||e.history||'?');});
    ctx.lifecycle.onBeforeSave(()=>{events.beforeSave++;});
    return {exports:{getEvents:()=>events}};
@@ -1783,32 +1783,6 @@ try{
   // measure.gap 3D closest + swept
   const mg=await call('measure.gap',{from:b1.hash,to:b2.hash,direction:[1,0,0],mode:'all',sweep:{min:0,max:300,clearance:5}});
   check('measure.gap computes exact 3D closest and swept first contact',mg.closest&&Math.abs(mg.closest.distance-100)<1e-2&&mg.sweep&&!mg.sweep.clear&&Math.abs(mg.sweep.firstContact.travel-95)<0.1,{closest:mg.closest,sweep:mg.sweep});
-
-  // belt.route pitch-line routing + spline creation
-  const belt=await call('belt.route',{
-   closed:false,startAttachment:[60,0,90],endAttachment:[100,0,90],
-   rollers:[
-    {id:'GL',center:[0,0,100],axis:[0,1,0],pitchRadius:10,wrapSign:1},
-    {id:'MA',center:[0,0,0],axis:[0,1,0],pitchRadius:10,wrapSign:1},
-    {id:'BR',center:[400,0,0],axis:[0,1,0],pitchRadius:10,wrapSign:1},
-    {id:'FR',center:[400,0,400],axis:[0,1,0],pitchRadius:10,wrapSign:1},
-    {id:'GR',center:[400,0,100],axis:[0,1,0],pitchRadius:10,wrapSign:1}
-   ],create:{mode:'spline',name:'TestBelt'}
-  });
-  check('belt.route solves pitch length and creates spline',belt.ok&&belt.pitchLengthMm>1700&&belt.created?.type==='spline',belt);
-
-  // stock.audit installed vs spare + clearance violation
-  const sheet=await call('scene.create',{type:'square',name:'AuditSheet',params:{'side 1':1000,'side 2':1000}});
-  const c1=await call('scene.create',{type:'square',name:'PartA',parent:sheet.hash,params:{'side 1':400,'side 2':400}});
-  const c2=await call('scene.create',{type:'square',name:'SpareB',parent:sheet.hash,params:{'side 1':200,'side 2':400}});
-  await call('transform.setLiveBatch',{coordinates:'local',items:[
-   {id:c1.hash,matrix:[1,0,0,0, 0,1,0,0, 0,0,1,0, 10,10,0,1]},
-   {id:c2.hash,matrix:[1,0,0,0, 0,1,0,0, 0,0,1,0, 412,10,0,1]}
-  ]});
-  const ext=await call('scene.create',{type:'extrude',name:'InstalledExt'});
-  await call('scene.create',{type:'instance',name:'InstA',parent:ext.hash,params:{object:c1.hash}});
-  const st=await call('stock.audit',{sheets:sheet.hash,cutterAllowance:3.175});
-  check('stock.audit separates installed vs spare yield and flags cutter gap violation',st.ok&&st.summary.installedCount===1&&st.summary.spareCount===1&&Math.abs(st.summary.installedYieldPct-16)<0.1&&Math.abs(st.summary.spareYieldPct-8)<0.1&&st.summary.violationCount>=1,st.summary);
 
   // Persistent named patch surface + strictMaterials save gate
   await call('scene.new');

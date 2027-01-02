@@ -1552,6 +1552,7 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
     // Per-owner evaluation: a recoverable failure retains only that owner's prior rows
     // while healthy generators and plain meshes continue updating independently.
     std::vector<EvaluatedOccurrence> nextOccs;
+    nextOccs.reserve(lastEvaluatedOccurrences_.size());
     std::vector<EvaluatedOccurrence> genOccs;
     bool anyRetainedFailure = false;
     for (u32 i = 0; i < n; ++i) {

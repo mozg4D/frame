@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from architecture import ARCHIVE, EARLY_ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
-from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, require_material_edit_links, require_uv_edit_links, require_replica_eval_links, require_spline_ops_links, require_mesh_ops_links, require_anim_edit_links, require_morph_links, require_physics_links, require_hash_plan_links, require_file_policy_links, require_doc_session_links, require_plugin_contract_links, require_scene_control_links, require_field_descriptor_batch_links, require_view_state_links, require_render_diagnostics_links, require_collab_contract_links, require_belt_routing_links, require_mesh_inspect_links, require_mesh_to_patch_links, require_soft_selection_links, require_wasm_editor_core_links, require_gizmo_gesture_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
+from links import (require_mesh_record_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, require_material_edit_links, require_uv_edit_links, require_replica_eval_links, require_spline_ops_links, require_mesh_ops_links, require_anim_edit_links, require_morph_links, require_physics_links, require_hash_plan_links, require_file_policy_links, require_doc_session_links, require_plugin_contract_links, require_scene_control_links, require_field_descriptor_batch_links, require_view_state_links, require_render_diagnostics_links, require_collab_contract_links, require_mesh_inspect_links, require_mesh_to_patch_links, require_soft_selection_links, require_wasm_editor_core_links, require_gizmo_gesture_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_solo_links, require_delete_links, require_creation_links, require_copy_links, require_convert_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
@@ -557,17 +557,6 @@ class InventoryTests(unittest.TestCase):
             for name in required:
                 with self.assertRaises(ValueError):
                     require_mesh_record_links(*args[:i], required - {name}, *args[i+1:])
-
-    def test_stock_links(self):
-        pc = {'frame::editor::projectStock', 'frame::stock_audit::auditStockSheet', 'frame::editor::StockLayout::audit'}
-        web = {'frame::editor::projectBrowser', 'frame::stock_audit::(anonymous namespace)::shapeToShapeDistance', 'frame::editor::StockLayout::audit'}
-        abi = {'frame_wasm_doc_session_exec_v1'}
-        args = [pc, web, {'ungroup.cpp', 'stock_audit.cpp', 'stock_layout.cpp', 'frame_ai_views.cpp'}, abi, abi, abi]
-        self.assertEqual(set(require_stock_links(*args)['wasmExports']), abi)
-        for i, required in enumerate(args):
-            for name in required:
-                with self.assertRaises(ValueError):
-                    require_stock_links(*args[:i], required - {name}, *args[i+1:])
 
     def test_clearance_links(self):
         shared = {'frame::clearance::' + name for name in
@@ -1376,7 +1365,6 @@ class InventoryTests(unittest.TestCase):
 
     def test_u11_final_parity_and_group_b_link_proofs(self):
         cases = [
-            (require_belt_routing_links, {'belt_routing.cpp', 'frame_ai_views.cpp'}, 'frame_wasm_doc_session_exec_v1'),
             (require_mesh_inspect_links, {'mesh_edit.cpp', 'frame_ai_editing.cpp'}, 'frame_wasm_doc_session_exec_v1'),
             (require_mesh_to_patch_links, {'surface_recognition.cpp', 'spline_edit.cpp', 'scene_hierarchy.cpp', 'frame_ai_editing.cpp'}, 'frame_wasm_surface_recognize'),
             (require_soft_selection_links, {'mesh_edit.cpp', 'frame_ai_views.cpp'}, 'frame_wasm_soft_selection_weights'),

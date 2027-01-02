@@ -133,123 +133,6 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await history('redo');await roundtrip();await verify(259);
   });
 
-  add('stock/layout','primitives',async()=>{
-    const cmds=[],ref=id=>({$ref:id+'.hash'});
-    const addNode=(as,type,args={})=>cmds.push({name:'scene.create',as,args:{name:as,type,...args}});
-    for(let i=0;i<21;i++)addNode('group'+i,'group',i?{parent:ref('group'+(i-1))}:{});
-    addNode('sheet','square',{parent:ref('group20'),params:{'side 1':500,'side 2':500}});
-    addNode('part','square',{parent:ref('sheet'),params:{'side 1':50,'side 2':50}});
-    for(let i=0;i<21;i++)addNode('copy'+i,'instance',{params:{object:ref(i?'copy'+(i-1):'part')}});
-    const batch=await call('api.batch',{commands:cmds});
-    check('assembled a nested stock layout',batch.ok&&batch.completed===cmds.length,batch.failedIndex);
-    const id=as=>batch.results[cmds.findIndex(c=>c.as===as)].result.hash;
-    const roots={sheets:[id('group0'),id('group2'),id('sheet')]};
-    for(const args of [roots,{}]){
-      const r=await call('stock.audit',args),part=r.sheets[0]?.contours[0];
-      check('one deep sheet with all consumer IDs',r.summary.sheetCount===1&&part?.consumerCount===21&&
-        new Set(part.consumerIds).size===21&&part.consumerIds.includes(id('copy20')),r.summary);
-    }
-    await call('scene.update',{id:id('copy20'),enabled:false});
-    const report=()=>call('stock.audit',roots).then(r=>r.sheets[0].contours[0].consumerCount);
-    check('disabled Instance releases one use',await report()===20);
-    await history('undo');check('Undo restores use',await report()===21);
-    await roundtrip();check('round-trip retains all uses',await report()===21);
-  });
-
-  add('stock/placements','primitives',async()=>{
-    const rect=(name,size,parent)=>create('square',name,{...(parent?{parent}:{}),params:{'side 1':size,'side 2':size}});
-    const copy=(name,object,parent)=>create('instance',name,{...(parent?{parent}:{}),params:{object}});
-    const sheet=(await rect('Plate',300)).hash;
-    const {hash:base,pivot}=await rect('Blank',20,sheet);
-    const first=(await copy('Left',base,sheet)).hash;
-    const second=(await copy('Right',first,sheet)).hash;
-    const use=(await copy('Assembled',second)).hash;
-    const matrix=x=>[1,0,0,0,0,1,0,0,0,0,1,0,x,30,0,1];
-    // Instance placement cancels the source pivot, including the rotation
-    // that a primitive receives when it is created in Perspective.
-    const copyMatrix=x=>[...pivot.slice(0,3),0,...pivot.slice(3,6),0,...pivot.slice(6,9),0,
-      x+pivot[9],30+pivot[10],pivot[11],1];
-    await call('transform.setLiveBatch',{coordinates:'world',items:[
-      {id:sheet,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]},
-      {id:base,matrix:matrix(20)},{id:first,matrix:copyMatrix(43)},{id:second,matrix:copyMatrix(90)}
-    ]});
-    const read=(sheets=[sheet])=>call('stock.audit',{sheets,cutterAllowance:4});
-    const verify=async(active,discover=false)=>{
-      const r=discover?await call('stock.audit',{cutterAllowance:4}):await read();
-      const parts=r.sheets[0]?.contours||[],at=id=>parts.find(p=>p.id===id);
-      check('each laid-out copy has its own identity',parts.length===3&&at(base)&&at(first)&&at(second),parts);
-      check('only the assembled blank is consumed',at(base).spare&&at(first).spare&&
-        at(second).consumerCount===Number(active)&&(!active||at(second).consumerIds[0]===use)&&
-        r.summary.spareCount===(active?2:3)&&r.summary.installedCount===Number(active),r.summary);
-      check('clearance follows each placement',closeNumber(at(first).minGapToPeerMm,3,1e-5)&&
-        closeNumber(at(second).minGapToPeerMm,27,1e-5)&&closeNumber(r.summary.totalUsedAreaMm2,1200,1e-4)&&
-        r.clearanceViolations.length===1&&[r.clearanceViolations[0].idA,r.clearanceViolations[0].idB].includes(first),r);
-    };
-    await verify(true,true);
-    await call('scene.update',{id:use,enabled:false});await verify(false);
-    await history('undo');await verify(true);
-    await history('redo');await verify(false);
-    await history('undo');await roundtrip();await verify(true);
-    const empty=await create('group','Elsewhere');
-    check('selecting an empty group does not discover other sheets',(await read([empty.hash])).summary.sheetCount===0);
-    await call('scene.update',{id:base,parent:empty.hash});
-    const isolated=await call('stock.audit');
-    check('a sheet containing only Instances is discoverable',isolated.sheets.some(s=>s.id===sheet&&s.contours.length===2),isolated.sheets);
-  });
-
-  add('stock/replicated-demand','primitives',async()=>{
-    const sheet=(await create('square','Plate',{params:{'side 1':400,'side 2':300}})).hash;
-    const {hash:base,pivot}=await create('square','Disc',{parent:sheet,params:{'side 1':20,'side 2':20}});
-    const copy=async(name,object,parent)=>(await create('instance',name,{parent,params:{object}})).hash;
-    const blanks=[];
-    for(let i=0;i<5;i++)blanks.push(await copy('Disc',base,sheet));
-    const scaled=await copy('Disc',base,sheet);
-    const stray=(await create('square','Disc',{parent:sheet,params:{'side 1':20,'side 2':20}})).hash;
-    const matrix=(x,y)=>[1,0,0,0,0,1,0,0,0,0,1,0,x,y,0,1];
-    const place=(x,f=1)=>[...pivot.slice(0,3),0,...pivot.slice(3,6),0,...pivot.slice(6,9),0,
-      x+pivot[9],30+pivot[10],pivot[11],1].map((v,i)=>i<12?v*f:v);
-    await call('transform.setLiveBatch',{coordinates:'world',items:[
-      {id:sheet,matrix:matrix(0,0)},{id:base,matrix:matrix(20,30)},{id:stray,matrix:matrix(20,120)},
-      ...blanks.map((id,i)=>({id,matrix:place(55+35*i)})),{id:scaled,matrix:place(255,2)}
-    ]});
-    const cloner=(await create('cloner','Stack',{params:{type:'matrix','count x':2,'count y':1,'count z':1,'spacing x':50}})).hash;
-    const mirror=(await create('symmetry','Pair',{parent:cloner,params:{X:true,Y:false,Z:false}})).hash;
-    const solid=(await create('extrude','Disc',{parent:mirror,params:{offset:3}})).hash;
-    await copy('Input',base,solid);
-    const verify=async count=>{
-      const r=await call('stock.audit',{sheets:[sheet]}),parts=r.sheets[0]?.contours||[];
-      check('only matching blanks are used, including copies',r.summary.installedCount===count&&
-        r.summary.spareCount===8-count&&parts.some(p=>p.id===scaled&&p.spare)&&parts.some(p=>p.id===stray&&p.spare)&&
-        parts.filter(p=>p.consumed).every(p=>p.consumerCount===1&&p.consumerIds[0]===solid),parts);
-    };
-    await verify(4);
-    await call('scene.update',{id:cloner,params:{'count x':4}});
-    await verify(6);
-    await history('undo');await verify(4);
-    await history('redo');await verify(6);
-    await roundtrip();await verify(6);
-  });
-
-  add('cad/expanded-distances','primitives',async()=>{
-    const radius=1000000001, span=radius*5;
-    const section={width:1000001,backingOffset:1000002,tipOffset:1000003};
-    const rollers=[0,span].map(x=>({center:[x,0,0],pitchRadius:radius}));
-    const route=await call('belt.route',{rollers,closed:true,section,approxAngleDeg:90});
-    check('route length uses the full radii',closeNumber(route.pitchLengthMm/radius,10+2*Math.PI,1e-10));
-    check('belt section keeps authored dimensions',Object.entries(section).every(([k,v])=>route.section[k]===v),route.section);
-    const open={rollers:[],startAttachment:[0,0,0],endAttachment:[100,0,0]};
-    const fine=await call('belt.route',{...open,section:{width:.001}});
-    check('fine section width is preserved',fine.section.width===.001);
-    const before=await snapshot();
-    await rejected('belt.route',{...open,initialTwistDeg:1e100,create:{mode:'surface'}});
-    await rejected('belt.route',{...open,section:{width:0}});
-    await rejected('belt.route',{closed:true,rollers:[rollers[0],{...rollers[1],pitchRadius:0}]});
-    check('invalid geometry leaves no partial objects',stringify(before)===stringify(await snapshot()));
-    const sheet=await create('square','Sheet');
-    const stock=await call('stock.audit',{sheets:[sheet.hash],cutterAllowance:1000001,edgeAllowance:1000002});
-    check('stock allowances preserve dimensions',stock.cutterAllowanceMm===1000001&&stock.edgeAllowanceMm===1000002);
-  });
-
   add('creation/empty-and-projected','primitives',async()=>{
     const xy=[1,0,0,0,1,0,0,0,1,0,0,0],xz=[1,0,0,0,0,1,0,-1,0,0,0,0],yz=[0,0,-1,0,1,0,1,0,0,0,0,0];
     const validate=async(index,id)=>{
@@ -3658,9 +3541,6 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     check('mesh.edit addPoint Undo restores original vertex count',
       (await call('mesh.inspect',{id:mId})).vertexCount===3);
     await rejected('mesh.edit',{id:mId,op:'lineCut',line:[[10,10],[100,100]],faces:[0],edges:['0:1']});
-
-    // 6. stock.audit rejects negative cutterAllowance
-    await rejected('stock.audit',{cutterAllowance:-1});
   });
 
   add('animation/u6a-unified-timeline-curves-morph-physics','animation',async()=>{

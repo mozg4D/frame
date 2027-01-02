@@ -2330,7 +2330,8 @@ void SceneControlHost::notifySceneEvent(const SceneStore& scene,
                                         const std::string& type,
                                         const std::string& reason,
                                         const std::string& historyAction,
-                                        const std::vector<std::string>& changedHashes) {
+                                        const std::vector<std::string>& changedHashes,
+                                        std::span<const editor::CommandBus::FieldChangeNotice> changedFields) {
     if (!shellReady_.load(std::memory_order_acquire)) return;
 
     const u64 rev = ++eventRevision_;
@@ -2380,7 +2381,77 @@ void SceneControlHost::notifySceneEvent(const SceneStore& scene,
         appendJsonFrame(out, world, 4);
         out += '}';
     }
-    out += "},\"fields\":[]}}";
+    out += "},\"fields\":[";
+    auto appendFieldValue = [&](const FrameValue& v) {
+        switch (v.kind) {
+        case FrameValue::Kind::Bool:
+            out += v.boolVal ? "true" : "false";
+            break;
+        case FrameValue::Kind::Int:
+            out += std::to_string(v.intVal);
+            break;
+        case FrameValue::Kind::Double:
+            appendJsonNumber(out, v.dblVal);
+            break;
+        case FrameValue::Kind::String:
+            out += jsonEscape(v.strVal);
+            break;
+        case FrameValue::Kind::Array:
+        case FrameValue::Kind::Object:
+            if (!editor::author::appendFrameValueJson(v, out, false)) out += "null";
+            break;
+        default:
+            out += "null";
+            break;
+        }
+    };
+    if (!changedFields.empty()) {
+        for (size_t k = 0; k < changedFields.size(); ++k) {
+            if (k) out += ',';
+            const auto& f = changedFields[k];
+            out += "{\"owner\":";
+            out += jsonEscape(f.owner);
+            out += ",\"name\":";
+            out += jsonEscape(f.name);
+            out += ",\"revision\":";
+            out += std::to_string(f.revision);
+            out += ",\"value\":";
+            appendFieldValue(f.value);
+            out += '}';
+        }
+    } else if (type == "fields") {
+        bool first = true;
+        for (const auto& [owner, fname] : scene.fields().order()) {
+            const auto* fe = scene.fields().read(owner, fname);
+            if (!fe) continue;
+            if (!first) out += ',';
+            first = false;
+            const std::string ownerStr = owner.isValid() ? owner.toHex() : std::string("scene");
+            out += "{\"owner\":";
+            out += jsonEscape(ownerStr);
+            out += ",\"name\":";
+            out += jsonEscape(fe->name);
+            out += ",\"revision\":";
+            out += std::to_string(fe->revision);
+            out += ",\"value\":";
+            if (fe->kind == "bool") {
+                out += fe->boolVal ? "true" : "false";
+            } else if (fe->kind == "number") {
+                appendJsonNumber(out, fe->numVal);
+            } else if (fe->kind == "json") {
+                FrameValue parsed;
+                if (!fe->strVal.empty() && editor::ai_protocol::JsonParser(fe->strVal).parse(parsed)) {
+                    appendFieldValue(parsed);
+                } else {
+                    out += jsonEscape(fe->strVal);
+                }
+            } else {
+                out += jsonEscape(fe->strVal);
+            }
+            out += '}';
+        }
+    }
+    out += "]}}";
     enqueueToWeb(std::move(out));
 }
 

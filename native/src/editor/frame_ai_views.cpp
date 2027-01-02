@@ -8,11 +8,8 @@
 #include "editor/replica_graph.hpp"
 #include "editor/selection.hpp"
 #include "editor/view_state.hpp"
-#include "geometry/belt_routing.hpp"
 #include "editor/clearance_measurement.hpp"
 #include "geometry/patch_mask.hpp"
-#include "editor/stock_layout.hpp"
-#include <deque>
 #include "geometry/mesh_incidence.hpp"
 
 #include <bit>
@@ -1258,30 +1255,59 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 }
             }
 
+            auto expandExcludeToken = [&](const std::string& tok, std::vector<std::string>& out) {
+                const EntityId e = resolveArgumentOwner(scene, tok, true);
+                if (!e.isValid() || !scene.isAlive(e)) {
+                    out.push_back(tok);
+                    return;
+                }
+                const auto sub = scene.subtreeOf(e);
+                out.reserve(out.size() + sub.size());
+                for (EntityId sid : sub) {
+                    if (sid.isValid() && scene.isAlive(sid)) {
+                        out.push_back(scene.guids()[scene.toDense(sid)].toHex());
+                    }
+                }
+            };
             auto ingestExcludes = [&](const FrameValue* exJ, const FrameValue* epJ) {
                 if (exJ && exJ->kind == FrameValue::Kind::Array) {
                     for (const auto& el : exJ->arrayVal) {
                         if (el.kind != FrameValue::Kind::String) continue;
-                        const EntityId e = resolveArgumentOwner(scene, el.strVal, true);
-                        qOpt.excludedIds.push_back(e.isValid() ? scene.guids()[scene.toDense(e)].toHex() : el.strVal);
+                        expandExcludeToken(el.strVal, qOpt.excludedIds);
                     }
                 }
                 if (epJ && epJ->kind == FrameValue::Kind::Array) {
+                    auto emitExpandedPairs = [&](const std::string& rawA, const std::string& rawB) {
+                        std::vector<std::string> aList, bList;
+                        expandExcludeToken(rawA, aList);
+                        expandExcludeToken(rawB, bList);
+                        for (const auto& sa : aList) {
+                            for (const auto& sb : bList) {
+                                qOpt.excludedPairTuples.emplace_back(sa, sb);
+                            }
+                        }
+                    };
                     for (const auto& el : epJ->arrayVal) {
                         if (el.kind == FrameValue::Kind::Array && el.arrayVal.size() == 2u &&
                             el.arrayVal[0].kind == FrameValue::Kind::String && el.arrayVal[1].kind == FrameValue::Kind::String) {
-                            const EntityId ea = resolveArgumentOwner(scene, el.arrayVal[0].strVal, true);
-                            const EntityId eb = resolveArgumentOwner(scene, el.arrayVal[1].strVal, true);
-                            const std::string sa = ea.isValid() ? scene.guids()[scene.toDense(ea)].toHex() : el.arrayVal[0].strVal;
-                            const std::string sb = eb.isValid() ? scene.guids()[scene.toDense(eb)].toHex() : el.arrayVal[1].strVal;
-                            qOpt.excludedPairTuples.emplace_back(sa, sb);
+                            emitExpandedPairs(el.arrayVal[0].strVal, el.arrayVal[1].strVal);
                         } else if (el.kind == FrameValue::Kind::String) {
-                            qOpt.excludedPairRaw.push_back(el.strVal);
+                            const size_t sep = el.strVal.find('|');
+                            if (sep != std::string::npos && sep > 0u && sep + 1u < el.strVal.size()) {
+                                emitExpandedPairs(el.strVal.substr(0u, sep), el.strVal.substr(sep + 1u));
+                            } else {
+                                qOpt.excludedPairRaw.push_back(el.strVal);
+                            }
                         }
                     }
                 }
             };
 
+            if (const auto* es = CommandBus::getArg<bool>(args, "excludeSelf")) qOpt.excludeSelf = *es;
+            if (const auto* dt = CommandBus::getArg<f64>(args, "deviationTolerance")) {
+                qOpt.hasDeviationTolerance = true;
+                qOpt.deviationTolerance = *dt;
+            }
             if (const ValueArgument names{args, "exclude"}) ingestExcludes(&names.value(), nullptr);
             if (const ValueArgument pairs{args, "excludePairs"}) ingestExcludes(nullptr, &pairs.value());
             if (const ValueArgument s{args, "sweep"}) {
@@ -1292,16 +1318,30 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 qOpt.hasSweep = true;
                 const auto* mn = j.findKey("min");
                 const auto* mx = j.findKey("max");
-                if (!mn || mn->kind != FrameValue::Kind::Double || !mx || mx->kind != FrameValue::Kind::Double) {
+                if (!mn || !mn->isNumber() || !mx || !mx->isNumber()) {
                     return invalid("sweep.min and sweep.max must be finite numbers (mm)");
                 }
-                qOpt.travelMin = mn->dblVal;
-                qOpt.travelMax = mx->dblVal;
-                if (const auto* cl = j.findKey("clearance"); cl && cl->kind == FrameValue::Kind::Double) {
-                    qOpt.clearanceMargin = cl->dblVal;
+                qOpt.travelMin = mn->asNumber(std::numeric_limits<f64>::quiet_NaN());
+                qOpt.travelMax = mx->asNumber(std::numeric_limits<f64>::quiet_NaN());
+                if (const auto* sd = j.findKey("direction")) {
+                    if (!readFiniteVec3(sd, qOpt.sweepDirection)) {
+                        return invalid("sweep.direction must be a 3-number vector");
+                    }
+                    qOpt.hasSweepDirection = true;
                 }
-                if (const auto* tl = j.findKey("tolerance"); tl && tl->kind == FrameValue::Kind::Double) {
-                    qOpt.tolerance = tl->dblVal;
+                if (const auto* cl = j.findKey("clearance"); cl && cl->isNumber()) {
+                    qOpt.clearanceMargin = cl->asNumber(std::numeric_limits<f64>::quiet_NaN());
+                }
+                if (const auto* tl = j.findKey("tolerance"); tl && tl->isNumber()) {
+                    qOpt.tolerance = tl->asNumber(std::numeric_limits<f64>::quiet_NaN());
+                }
+                if (const auto* mc = j.findKey("maxContacts"); mc && mc->isNumber()) {
+                    const f64 v = mc->asNumber(-1.0);
+                    if (!std::isfinite(v) || std::trunc(v) != v || v < 1.0 ||
+                        v > static_cast<f64>(clearance::kMaxSweptContacts)) {
+                        return invalid("sweep.maxContacts must be an integer between 1 and 10000");
+                    }
+                    qOpt.maxContacts = static_cast<u32>(v);
                 }
                 ingestExcludes(j.findKey("exclude"), j.findKey("excludePairs"));
             }
@@ -1313,7 +1353,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             }
 
             const bool hasDir = qPlan.hasDirection;
-            const Vec3d axisDir = qPlan.direction;
+            const Vec3d axisDir = qPlan.projectionDirection;
             const bool surfaces = qPlan.needSurfaces;
 
             refreshTransforms(scene, *state);
@@ -1352,6 +1392,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     case clearance::QueryMode::Projection: return "projection";
                     case clearance::QueryMode::Closest:    return "closest";
                     case clearance::QueryMode::Swept:      return "swept";
+                    case clearance::QueryMode::Deviation:  return "deviation";
                     case clearance::QueryMode::All:
                     case clearance::QueryMode::Unset:
                     default:                               return "all";
@@ -1382,18 +1423,27 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     {"needSurfaces", qPlan.needSurfaces},
                     {"exclude", std::move(exIdsArr)},
                     {"excludePairs", std::move(exPairsArr)},
+                    {"excludeSelf", qPlan.excludeSelf},
                 });
                 if (qPlan.hasDirection) {
-                    reply::field(req, "direction", reply::xyz(qPlan.direction));
+                    reply::field(req, "direction", reply::xyz(qPlan.projectionDirection));
                     reply::field(req, "projectionMat", reply::matrix(qPlan.projectionMat, 4));
                 }
+                if (qPlan.hasDeviationTolerance) {
+                    reply::field(req, "deviationTolerance", qPlan.deviationTolerance);
+                }
                 if (qPlan.wantSweep) {
-                    reply::field(req, "sweep", reply::record({
+                    auto sweepRec = reply::record({
                         {"min", qPlan.travelMin},
                         {"max", qPlan.travelMax},
                         {"clearance", qPlan.clearanceMargin},
                         {"tolerance", qPlan.tolerance},
-                    }));
+                        {"maxContacts", static_cast<f64>(qPlan.maxContacts)},
+                    });
+                    if (qPlan.hasSweepDirection) {
+                        reply::field(sweepRec, "direction", reply::xyz(qPlan.direction));
+                    }
+                    reply::field(req, "sweep", std::move(sweepRec));
                 }
                 fx->queueRequest(slot, std::move(req));
                 return CommandResult::suspendForHostEffects();
@@ -1513,504 +1563,6 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 return {false, "Part has no measurable geometry: " + guid(ids.front()), {}, "NO_GEOMETRY"};
             }
             return CommandResult::data(std::move(result.fields));
-        });
-
-    bus.registerCommand(Operation::BeltRoute,
-        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
-            const bool wasmHost = (!meshes && state->effects != nullptr);
-            const ValueArgument rollersInput{args, "rollers"};
-            if (!rollersInput) return {false, "Missing required array 'rollers'", {}, "INVALID_ARGUMENT"};
-            const auto& rollersJ = rollersInput.value();
-            if (rollersJ.kind != FrameValue::Kind::Array) {
-                return {false, "'rollers' must be an array of roller objects", {}, "INVALID_ARGUMENT"};
-            }
-
-            if (wasmHost) {
-                refreshTransforms(scene, *state);
-            } else {
-                JobSystem jobs(1);
-                scene.evaluateHierarchy(jobs);
-            }
-
-            auto parseVec3 = [](const FrameValue* j, Vec3d& out) -> bool {
-                return readFiniteVec3(j, out);
-            };
-
-            belt_routing::BeltRouteInput inp{};
-            if (const auto* cl = CommandBus::getArg<bool>(args, "closed")) inp.closed = *cl;
-            if (const auto* tw = CommandBus::getArg<f64>(args, "initialTwistDeg"); tw && std::isfinite(*tw)) inp.initialTwistDeg = *tw;
-            if (const auto* aa = CommandBus::getArg<f64>(args, "approxAngleDeg"); aa && std::isfinite(*aa) && *aa > 0.0) inp.approxAngleDeg = *aa;
-
-            if (const ValueArgument s{args, "startAttachment"}) {
-                const auto& j = s.value();
-                if (!parseVec3(&j, inp.startAttachment)) return {false, "startAttachment must be a 3-number vector (mm)", {}, "INVALID_ARGUMENT"};
-                inp.hasStartAttachment = true;
-            }
-            if (const ValueArgument s{args, "endAttachment"}) {
-                const auto& j = s.value();
-                if (!parseVec3(&j, inp.endAttachment)) return {false, "endAttachment must be a 3-number vector (mm)", {}, "INVALID_ARGUMENT"};
-                inp.hasEndAttachment = true;
-            }
-            if (const ValueArgument s{args, "section"}) {
-                const auto& j = s.value();
-                if (j.kind != FrameValue::Kind::Object) return {false, "section must be an object", {}, "INVALID_ARGUMENT"};
-                if (const auto* w = j.findKey("width"); w && w->isNumber()) {
-                    const f64 v = w->asNumber(std::numeric_limits<f64>::quiet_NaN());
-                    if (std::isfinite(v)) inp.section.width = v;
-                }
-                if (const auto* b = j.findKey("backingOffset"); b && b->isNumber()) {
-                    const f64 v = b->asNumber(std::numeric_limits<f64>::quiet_NaN());
-                    if (std::isfinite(v)) inp.section.backingOffset = v;
-                }
-                if (const auto* t = j.findKey("tipOffset"); t && t->isNumber()) {
-                    const f64 v = t->asNumber(std::numeric_limits<f64>::quiet_NaN());
-                    if (std::isfinite(v)) inp.section.tipOffset = v;
-                }
-            }
-
-            std::vector<size_t> queryRollerIndices;
-            auto queryRollerIds = reply::array();
-            inp.rollers.reserve(rollersJ.arrayVal.size());
-            for (size_t i = 0; i < rollersJ.arrayVal.size(); ++i) {
-                const FrameValue& rj = rollersJ.arrayVal[i];
-                if (rj.kind != FrameValue::Kind::Object) return {false, "Each roller must be an object", {}, "INVALID_ARGUMENT"};
-                belt_routing::BeltRollerInput rl{};
-                EntityId ent = EntityId::invalid();
-                if (const auto* idJ = rj.findKey("id"); idJ && idJ->kind == FrameValue::Kind::String && !idJ->strVal.empty()) {
-                    rl.id = idJ->strVal;
-                    ent = resolveArgumentOwner(scene, idJ->strVal);
-                }
-                const auto* prArg = rj.findKey("pitchRadius");
-                const bool hasExplicitPitchRadius = prArg && prArg->isNumber() && std::isfinite(prArg->asNumber(std::numeric_limits<f64>::quiet_NaN()));
-                if (ent.isValid() && scene.isAlive(ent)) {
-                    const u32 sl = scene.toDense(ent);
-                    const Mat4d& wm = scene.worldTransforms()[sl];
-                    rl.id = scene.guids()[sl].toHex();
-                    rl.center = wm.translationVec() * 1000.0;
-                    const Vec3d rawAxis = wm.transformVector({0.0, 1.0, 0.0});
-                    const f64 axisLen = std::hypot(rawAxis.x, rawAxis.y, rawAxis.z);
-                    rl.axis = axisLen > 1e-12 ? (rawAxis * (1.0 / axisLen)) : Vec3d{0.0, 1.0, 0.0};
-                    if (meshes && scene.meshIndices()[sl] < meshes->size()) {
-                        const auto& cm = (*meshes)[scene.meshIndices()[sl]];
-                        const Mat4d placedM = cm.placedFrame(wm);
-                        rl.center = placedM.translationVec() * 1000.0;
-                        if (!cm.positions.empty()) {
-                            f64 maxR = 0.0;
-                            for (const auto& p : cm.positions) {
-                                const Vec3d dp = placedM.transformPoint({p.x, p.y, p.z}) * 1000.0 - rl.center;
-                                const Vec3d rad = dp - rl.axis * dot(dp, rl.axis);
-                                maxR = std::max(maxR, std::hypot(rad.x, rad.y, rad.z));
-                            }
-                            if (maxR > 0.0) rl.pitchRadius = maxR;
-                        }
-                    } else if (HostMeshMeta meta{}; !meshes && scene.resolveMeshMeta(scene.meshIndices()[sl], meta) &&
-                               meta.localBounds.min.x <= meta.localBounds.max.x) {
-                        const Mat4d placedM = scene.meshPlacedFrame(scene.meshIndices()[sl], wm);
-                        if (!wasmHost) {
-                            rl.center = placedM.translationVec() * 1000.0;
-                            f64 maxR = 0.0;
-                            for (int ix = 0; ix < 2; ++ix)
-                                for (int iy = 0; iy < 2; ++iy)
-                                    for (int iz = 0; iz < 2; ++iz) {
-                                        const Vec3d lp{
-                                            ix ? meta.localBounds.max.x : meta.localBounds.min.x,
-                                            iy ? meta.localBounds.max.y : meta.localBounds.min.y,
-                                            iz ? meta.localBounds.max.z : meta.localBounds.min.z};
-                                        const Vec3d dp = placedM.transformPoint(lp) * 1000.0 - rl.center;
-                                        const Vec3d rad = dp - rl.axis * dot(dp, rl.axis);
-                                        maxR = std::max(maxR, std::hypot(rad.x, rad.y, rad.z));
-                                    }
-                            if (maxR > 0.0) rl.pitchRadius = maxR;
-                        } else if (!hasExplicitPitchRadius) {
-                            Vec3d bMin{std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
-                            Vec3d bMax{-std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity()};
-                            for (int ix = 0; ix < 2; ++ix)
-                                for (int iy = 0; iy < 2; ++iy)
-                                    for (int iz = 0; iz < 2; ++iz) {
-                                        const Vec3d lp{
-                                            ix ? meta.localBounds.max.x : meta.localBounds.min.x,
-                                            iy ? meta.localBounds.max.y : meta.localBounds.min.y,
-                                            iz ? meta.localBounds.max.z : meta.localBounds.min.z};
-                                        const Vec3d wp = placedM.transformPoint(lp) * 1000.0;
-                                        bMin.x = std::min(bMin.x, wp.x); bMin.y = std::min(bMin.y, wp.y); bMin.z = std::min(bMin.z, wp.z);
-                                        bMax.x = std::max(bMax.x, wp.x); bMax.y = std::max(bMax.y, wp.y); bMax.z = std::max(bMax.z, wp.z);
-                                    }
-                            const f64 rEst = std::max((bMax.x - bMin.x) * 0.5, (bMax.z - bMin.z) * 0.5);
-                            if (std::isfinite(rEst) && rEst > 0.0) rl.pitchRadius = rEst;
-                        }
-                    } else if (wasmHost && !hasExplicitPitchRadius) {
-                        queryRollerIndices.push_back(i);
-                        reply::item(queryRollerIds, rl.id);
-                    }
-                }
-                if (const auto* cJ = rj.findKey("center")) {
-                    if (!parseVec3(cJ, rl.center)) return {false, "roller.center must be a 3-number vector (mm)", {}, "INVALID_ARGUMENT"};
-                } else if (!ent.isValid()) {
-                    return {false, "Each roller requires either a valid scene 'id' or explicit 'center'", {}, "INVALID_ARGUMENT"};
-                }
-                if (const auto* aJ = rj.findKey("axis")) {
-                    if (!parseVec3(aJ, rl.axis)) return {false, "roller.axis must be a 3-number vector", {}, "INVALID_ARGUMENT"};
-                }
-                if (hasExplicitPitchRadius) {
-                    rl.pitchRadius = prArg->asNumber(rl.pitchRadius);
-                }
-                if (const auto* sd = rj.findKey("side"); sd && sd->kind == FrameValue::Kind::String) {
-                    if (sd->strVal == "back") rl.side = belt_routing::BeltSide::Back;
-                    else if (sd->strVal == "tooth") rl.side = belt_routing::BeltSide::Tooth;
-                    else return {false, "roller.side must be 'tooth' or 'back'", {}, "INVALID_ARGUMENT"};
-                }
-                if (const auto* ws = rj.findKey("wrapSign"); ws && ws->isNumber()) {
-                    const f64 v = ws->asNumber(std::numeric_limits<f64>::quiet_NaN());
-                    if (std::isfinite(v)) rl.wrapSign = static_cast<i32>(std::llround(v));
-                }
-                if (const auto* tw = rj.findKey("twistAfterDeg"); tw && tw->isNumber()) {
-                    const f64 v = tw->asNumber(std::numeric_limits<f64>::quiet_NaN());
-                    if (std::isfinite(v)) rl.twistAfterDeg = v;
-                } else if (const auto* tw2 = rj.findKey("twistDeg"); tw2 && tw2->isNumber()) {
-                    const f64 v = tw2->asNumber(std::numeric_limits<f64>::quiet_NaN());
-                    if (std::isfinite(v)) rl.twistAfterDeg = v;
-                }
-                inp.rollers.push_back(std::move(rl));
-            }
-
-            if (wasmHost && !queryRollerIndices.empty()) {
-                auto* fx = state->effects;
-                const u32 querySlot = fx->nextRequestSlot();
-                auto* queryRep = fx->replyFor(querySlot);
-                if (!queryRep) {
-                    fx->queueRequest(querySlot, reply::record({
-                        {"phase", "query"},
-                        {"rollerIds", std::move(queryRollerIds)},
-                    }));
-                    return CommandResult::suspendForHostEffects();
-                }
-                if (!queryRep->ok) return finishHostReply(*queryRep);
-                const auto* radiiVal = queryRep->data.isObject() ? queryRep->data.findKey("pitchRadii") : nullptr;
-                if (!radiiVal || !radiiVal->isArray() || radiiVal->arrayVal.size() != queryRollerIndices.size()) {
-                    return {false, "Invalid belt.route roller radius query reply", {}, "INVALID_ARGUMENT"};
-                }
-                for (size_t qi = 0u; qi < queryRollerIndices.size(); ++qi) {
-                    const auto& el = radiiVal->arrayVal[qi];
-                    if (el.isNumber()) {
-                        const f64 rEst = el.asNumber(0.0);
-                        if (std::isfinite(rEst) && rEst > 0.0) {
-                            inp.rollers[queryRollerIndices[qi]].pitchRadius = rEst;
-                        }
-                    }
-                }
-            }
-
-            auto res = belt_routing::solveBeltRoute(inp);
-            if (!res.ok) return {false, res.error.empty() ? "Belt route solve failed" : res.error, {}, "INVALID_ARGUMENT"};
-
-            std::string createdHash, createdName, createdType;
-            if (const ValueArgument cs{args, "create"}) {
-                const auto& cj = cs.value();
-                if (cj.kind != FrameValue::Kind::Object) return {false, "create must be an object", {}, "INVALID_ARGUMENT"};
-                std::string mode = "none";
-                if (const auto* mJ = cj.findKey("mode"); mJ && mJ->kind == FrameValue::Kind::String) mode = mJ->strVal;
-                if (mode != "none" && mode != "spline" && mode != "surface") {
-                    return {false, "create.mode must be none, spline or surface", {}, "INVALID_ARGUMENT"};
-                }
-                if (mode != "none") {
-                    EntityId parentId = EntityId::invalid();
-                    if (const auto* pJ = cj.findKey("parent"); pJ && pJ->kind == FrameValue::Kind::String && !pJ->strVal.empty()) {
-                        parentId = resolveArgumentOwner(scene, pJ->strVal);
-                        if (!parentId.isValid()) return {false, "Unknown create.parent entity: " + pJ->strVal, {}, "NOT_FOUND"};
-                    }
-                    std::string objName = (mode == "spline") ? "Belt Pitch" : "Belt Surface";
-                    if (const auto* nJ = cj.findKey("name"); nJ && nJ->kind == FrameValue::Kind::String && !nJ->strVal.empty()) objName = nJ->strVal;
-                    std::string matTok;
-                    if (const auto* matJ = cj.findKey("material"); matJ && matJ->kind == FrameValue::Kind::String && !matJ->strVal.empty()) {
-                        matTok = matJ->strVal;
-                    }
-
-                    if (wasmHost) {
-                        auto* fx = state->effects;
-                        const u32 applySlot = fx->nextRequestSlot();
-                        if (auto* applyRep = fx->replyFor(applySlot)) {
-                            if (!applyRep->ok) return finishHostReply(*applyRep);
-                            if (!applyRep->data.isObject()) {
-                                return {false, "Invalid belt.route create reply", {}, "COMMAND_FAILED"};
-                            }
-                            createdHash = applyRep->data.getString("hash");
-                            createdName = applyRep->data.getString("name", objName);
-                            createdType = applyRep->data.getString("type", mode == "spline" ? "spline" : "spline_patch");
-                        } else {
-                            SplineCageData cage{};
-                            const bool built = (mode == "spline")
-                                ? belt_routing::buildBeltPitchSplineCage(res, inp.approxAngleDeg, cage)
-                                : belt_routing::buildBeltSurfaceCage(res, inp.approxAngleDeg, cage);
-                            if (!built) return {false, "Belt geometry is degenerate or exceeds expansion storage", {}, "INVALID_ARGUMENT"};
-                            std::vector<u8> cageBlob;
-                            std::string encErr;
-                            if (!encodeSplineBlob(SplineShapeType::Spline, {}, &cage, 1.0, cageBlob, &encErr)) {
-                                return {false, encErr.empty() ? "Failed to encode belt cage" : encErr, {}, "INVALID_ARGUMENT"};
-                            }
-                            auto applyParams = reply::record({
-                                {"phase", "apply"},
-                                {"mode", mode},
-                                {"name", objName},
-                            });
-                            if (parentId.isValid()) {
-                                reply::field(applyParams, "parent", scene.guids()[scene.toDense(parentId)].toHex());
-                            }
-                            if (!matTok.empty()) {
-                                reply::field(applyParams, "material", matTok);
-                            }
-                            fx->queueRequest(applySlot, std::move(applyParams), std::move(cageBlob));
-                            return CommandResult::suspendForHostEffects();
-                        }
-                    } else {
-                        SplineCageData cage{};
-                        const bool built = (mode == "spline")
-                            ? belt_routing::buildBeltPitchSplineCage(res, inp.approxAngleDeg, cage)
-                            : belt_routing::buildBeltSurfaceCage(res, inp.approxAngleDeg, cage);
-                        if (!built) return {false, "Belt geometry is degenerate or exceeds expansion storage", {}, "INVALID_ARGUMENT"};
-                        // Native SceneStore coordinates are metres (mm * 0.001)
-                        rescaleSplineCage(cage, 0.001);
-
-                        EntityCreateDesc desc{};
-                        desc.name = objName;
-                        desc.parent = parentId;
-                        desc.kind = (mode == "spline") ? EntityKind::Spline : EntityKind::SplinePatch;
-                        if (!matTok.empty()) {
-                            u32 mIdx = kInvalidU32;
-                            if (!resolveMaterialToken(scene, matTok, mIdx)) {
-                                return {false, "Unknown create.material: " + matTok, {}, "NOT_FOUND"};
-                            }
-                            desc.materialId = mIdx;
-                        }
-                        JobSystem jobs(1);
-                        const EntityId created = scene.createEntityWithUndo(desc, "Belt Route");
-                        if (created.isValid()) {
-                            SplineNodeData snd{};
-                            snd.cage = std::move(cage);
-                            snd.isSurfacePatch = (mode == "surface");
-                            scene.setSplineData(created, std::move(snd), false);
-                            if (mode == "surface") {
-                                SplinePatchParams sp{};
-                                sp.mode = SplinePatchMode::Cad;
-                                sp.subdiv = 6u;
-                                scene.setSplinePatchParams(created, sp, false);
-                                if (meshes) {
-                                    scene.publishCad(*meshes, &jobs);
-                                }
-                            }
-                            scene.refreshLastCreateUndoSnapshot(created);
-                            scene.evaluateHierarchy(jobs);
-                            createdHash = scene.guids()[scene.toDense(created)].toHex();
-                            createdName = objName;
-                            createdType = (mode == "spline") ? "spline" : "spline_patch";
-                        }
-                    }
-                }
-            }
-
-            using namespace reply;
-            Value created;
-            if (!createdHash.empty())
-                created = record({{"hash", std::move(createdHash)}, {"name", std::move(createdName)}, {"type", std::move(createdType)}});
-            auto result = CommandResult::fields({{"ok", true}, {"units", "mm"}, {"closed", res.closed},
-                {"pitchLengthMm", res.pitchLengthMm}, {"totalWrapDeg", res.totalWrapDeg},
-                {"totalArcMm", res.totalArcMm}, {"totalSpanMm", res.totalSpanMm},
-                {"section", record({{"width", res.section.width}, {"backingOffset", res.section.backingOffset},
-                    {"tipOffset", res.section.tipOffset}})}, {"rollers", array()}, {"spans", array()}, {"created", std::move(created)}});
-            auto& data = *result.value;
-            data.bind(data.root, "rollers", std::move(res.rollers), [](const auto& r, Value& row) {
-                row = record({{"id", r.id}, {"center", xyz(r.center)}, {"axis", xyz(r.axis)},
-                    {"pitchRadius", r.pitchRadius}, {"side", r.side == belt_routing::BeltSide::Back ? "back" : "tooth"},
-                    {"wrapSign", r.wrapSign}, {"entryPoint", xyz(r.entryPoint)}, {"exitPoint", xyz(r.exitPoint)},
-                    {"wrapAngleDeg", r.wrapAngleDeg}, {"arcLengthMm", r.arcLengthMm}});
-            });
-            data.bind(data.root, "spans", std::move(res.spans), [](const auto& s, Value& row) {
-                row = record({{"fromId", s.fromId}, {"toId", s.toId}, {"startPoint", xyz(s.startPoint)},
-                    {"endPoint", xyz(s.endPoint)}, {"direction", xyz(s.direction)}, {"lengthMm", s.lengthMm},
-                    {"twistDeg", s.twistDeg}, {"crossed", s.crossed}});
-            });
-            return result;
-        });
-
-    bus.registerCommand(Operation::StockAudit,
-        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
-            refreshTransforms(scene, *state);
-
-            const f64 cutterAllow = CommandBus::getArg<f64>(args, "cutterAllowance")
-                ? *CommandBus::getArg<f64>(args, "cutterAllowance") : 0.0;
-            const f64 edgeAllow = CommandBus::getArg<f64>(args, "edgeAllowance")
-                ? *CommandBus::getArg<f64>(args, "edgeAllowance") : 0.0;
-            const bool checkEdge = CommandBus::getArg<bool>(args, "checkSheetEdge")
-                ? *CommandBus::getArg<bool>(args, "checkSheetEdge") : false;
-            if (!std::isfinite(cutterAllow) || cutterAllow < 0.0 ||
-                !std::isfinite(edgeAllow) || edgeAllow < 0.0) {
-                return {false, "cutterAllowance and edgeAllowance must be finite and nonnegative", {}, "INVALID_ARGUMENT"};
-            }
-            std::vector<u32> roots;
-            bool discover = true;
-            const auto addSheetCandidate = [&](EntityId root) { roots.push_back(scene.toDense(root)); };
-            if (auto it = args.find("sheets"); it != args.end() && !std::holds_alternative<std::monostate>(it->second)) {
-                discover = false;
-                if (const auto* eid = std::get_if<EntityId>(&it->second)) {
-                    if (!eid->isValid() || !scene.isAlive(*eid))
-                        return {false, "Unknown stock sheet entity", {}, "NOT_FOUND"};
-                    addSheetCandidate(*eid);
-                } else if (const auto* list = std::get_if<std::vector<EntityId>>(&it->second)) {
-                    for (EntityId e : *list) {
-                        if (!e.isValid() || !scene.isAlive(e))
-                            return {false, "Unknown stock sheet entity", {}, "NOT_FOUND"};
-                        addSheetCandidate(e);
-                    }
-                } else if (const ValueArgument input{it->second}) {
-                    const auto& j = input.value();
-                    if (j.kind == FrameValue::Kind::Array) {
-                        for (const auto& el : j.arrayVal) {
-                            if (el.kind != FrameValue::Kind::String)
-                                return {false, "sheets elements must be strings", {}, "INVALID_ARGUMENT"};
-                            const EntityId e = resolveArgumentOwner(scene, el.strVal);
-                            if (!e.isValid())
-                                return {false, "Unknown stock sheet entity: " + el.strVal, {}, "NOT_FOUND"};
-                            addSheetCandidate(e);
-                        }
-                    } else {
-                        const auto* s = input.literal();
-                        if (!s) return {false, "Invalid sheets", {}, "INVALID_ARGUMENT"};
-                        const EntityId e = resolveArgumentOwner(scene, *s);
-                        if (!e.isValid())
-                            return {false, "Unknown stock sheet entity: " + *s, {}, "NOT_FOUND"};
-                        addSheetCandidate(e);
-                    }
-                }
-            }
-            using S = StockRow;
-            std::vector<BrowserNode> tree(scene.count());
-            std::vector<S> stock(scene.count());
-            for (u32 i = 0; i < scene.count(); ++i) {
-                const auto id = scene.entityIds()[i];
-                tree[i] = {scene.parentSlots()[i], scene.siblingOrderOf(id), 0};
-                const auto* ref = scene.kinds()[i] == EntityKind::Instance ? scene.instanceParams(id) : nullptr;
-                const EntityId srcId = ref && ref->sourceGuid.isValid() ? scene.findByGuid(ref->sourceGuid) : EntityId::invalid();
-                const u32 source = (srcId.isValid() && scene.isAlive(srcId)) ? scene.toDense(srcId) : kInvalidU32;
-                stock[i] = stockRow(scene.kinds()[i], (scene.flags()[i] & kEntityEnabled) != 0, source);
-            }
-            StockLayout layout;
-            if (!layout.project(tree, stock, roots, discover))
-                return {false, "Invalid stock hierarchy", {}, "INVALID_ARGUMENT"};
-
-            const bool wasmHost = (!meshes && state->effects != nullptr);
-            const FrameValue* hostCages = nullptr;
-            const FrameValue* hostOccs = nullptr;
-            if (wasmHost) {
-                auto cageIds = reply::array();
-                auto occurrenceIds = reply::array();
-                for (const auto [slot, fields] : layout.reads()) {
-                    if (fields & StockRead::Cage)
-                        reply::item(cageIds, scene.guids()[slot].toHex());
-                    if (fields & StockRead::Occurrences)
-                        reply::item(occurrenceIds, scene.guids()[slot].toHex());
-                }
-                if (!cageIds.arrayVal.empty() || !occurrenceIds.arrayVal.empty()) {
-                    auto* fx = state->effects;
-                    const u32 rSlot = fx->nextRequestSlot();
-                    auto* rep = fx->replyFor(rSlot);
-                    if (!rep) {
-                        fx->queueRequest(rSlot, reply::record({
-                            {"phase", "query"},
-                            {"cageIds", std::move(cageIds)},
-                            {"occurrenceIds", std::move(occurrenceIds)}
-                        }));
-                        return CommandResult::suspendForHostEffects();
-                    }
-                    if (!rep->ok) return finishHostReply(*rep);
-                    if (rep->data.kind != FrameValue::Kind::Object)
-                        return {false, "Invalid stock audit query reply", {}, "INVALID_ARGUMENT"};
-                    if (!cageIds.arrayVal.empty()) {
-                        hostCages = rep->data.findKey("cages");
-                        if (!hostCages || hostCages->kind != FrameValue::Kind::Array ||
-                            hostCages->arrayVal.size() != cageIds.arrayVal.size())
-                            return {false, "Invalid stock audit cages reply", {}, "INVALID_ARGUMENT"};
-                    }
-                    if (!occurrenceIds.arrayVal.empty()) {
-                        hostOccs = rep->data.findKey("occurrences");
-                        if (!hostOccs || hostOccs->kind != FrameValue::Kind::Array ||
-                            hostOccs->arrayVal.size() != occurrenceIds.arrayVal.size())
-                            return {false, "Invalid stock audit occurrences reply", {}, "INVALID_ARGUMENT"};
-                    }
-                }
-            }
-
-            std::vector<StockData> data(layout.reads().size());
-            std::vector<u32> counts;
-            std::deque<SplineCageData> generated;
-            size_t index = 0;
-            size_t cageIdx = 0;
-            size_t occIdx = 0;
-            for (const auto [slot, fields] : layout.reads()) {
-                auto& item = data[index++];
-                const auto owner = scene.entityIds()[slot];
-                if (fields & StockRead::Identity) item.id = scene.guids()[slot].toHex();
-                if (fields & StockRead::Placement) {
-                    item.name = scene.names()[slot];
-                    item.world = scene.worldFrames()[slot].millimetres();
-                }
-                if (fields & StockRead::Pivot) item.pivot = scene.pivotFrames()[slot].millimetres();
-                if (fields & StockRead::Occurrences) {
-                    if (wasmHost) {
-                        const auto& el = hostOccs->arrayVal[occIdx++];
-                        const f64 num = el.asNumber(-1.0);
-                        if (!el.isNumber() || !std::isfinite(num) || std::trunc(num) != num ||
-                            num < 0.0 || num > static_cast<f64>(std::numeric_limits<u32>::max()))
-                            return {false, "Invalid stock occurrence count", {}, "INVALID_ARGUMENT"};
-                        item.occurrences = static_cast<u32>(num);
-                    } else {
-                        if (counts.empty()) {
-                            std::vector<EvaluatedOccurrence> occurrences;
-                            scene.collectEvaluatedOccurrences(occurrences, false);
-                            counts.resize(scene.count());
-                            for (const auto& occ : occurrences)
-                                if (const auto source = scene.toDense(occ.sourceId); source < counts.size()) ++counts[source];
-                        }
-                        item.occurrences = counts[slot];
-                    }
-                }
-                if (fields & StockRead::Cage) {
-                    if (wasmHost) {
-                        const auto& el = hostCages->arrayVal[cageIdx++];
-                        if (el.kind == FrameValue::Kind::Null || el.kind == FrameValue::Kind::Undefined) {
-                            item.cage = nullptr;
-                        } else if (el.kind == FrameValue::Kind::TypedBytes && el.typedVal.arrayKind == 0u) {
-                            if (el.typedVal.bytes.empty()) {
-                                item.cage = nullptr;
-                            } else {
-                                SplineAuthoringBlob blob{};
-                                std::string decErr;
-                                if (!decodeSplineBlob(el.typedVal.bytes, blob, &decErr)) {
-                                    return {false, decErr.empty() ? "Invalid stock cage data" : decErr, {}, "INVALID_ARGUMENT"};
-                                }
-                                if (blob.data) {
-                                    generated.push_back(std::move(*blob.data));
-                                    item.cage = &generated.back();
-                                } else if (parametric::isParamSplineType(blob.type)) {
-                                    const auto ps = parametric::paramSplineFromSplineBlob(blob, 1.0);
-                                    auto& cage = generated.emplace_back();
-                                    parametric::generateParamSpline(ps, cage);
-                                    item.cage = &cage;
-                                } else {
-                                    item.cage = nullptr;
-                                }
-                            }
-                        } else {
-                            return {false, "Invalid stock cage payload", {}, "INVALID_ARGUMENT"};
-                        }
-                    } else if (const auto* ps = scene.paramSplineDesc(owner)) {
-                        auto& cage = generated.emplace_back();
-                        parametric::generateParamSpline(*ps, cage);
-                        item.cage = &cage;
-                    } else if (const auto* sd = scene.splineData(owner)) {
-                        item.cage = &sd->cage;
-                    }
-                }
-            }
-            return layout.audit(data, wasmHost ? 1.0 : 1000.0, cutterAllow, edgeAllow, checkEdge);
         });
 
     bus.registerCommand(Operation::DiagnosticsNormals,

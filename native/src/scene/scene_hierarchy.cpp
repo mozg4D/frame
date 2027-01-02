@@ -6,6 +6,7 @@
 #include "editor/convert_edit.hpp"
 #include "editor/rescale.hpp"
 #include "editor/ungroup.hpp"
+#include "geometry/patch_mask.hpp"
 
 namespace frame {
 
@@ -1691,6 +1692,10 @@ std::vector<EntityId> SceneStore::duplicatePlanned(CopyPlacement& plan, bool rec
         }
         for (auto& tg : copy.materialTags) {
             tg.tagUid = allocateFreshGuid();
+            editor::material::remapPatchCellKeys(tg.cellKeys, remap);
+        }
+        for (auto& ns : copy.namedSurfaces) {
+            editor::material::remapPatchCellKeys(ns.cellKeys, remap);
         }
         if (copy.hasMorphTag && !copy.morphTag.uid.empty()) {
             auto fresh = allocateFreshGuid().toHex();
@@ -2561,6 +2566,34 @@ void SceneStore::applyConvertedSnapInPlace(EntityId target, const EntitySnapshot
     if (snap.hasStockAsset)  stockAssetParams_[target.raw]  = snap.stockAssetParams;
     if (!snap.materialTags.empty()) materialTags_[target.raw] = snap.materialTags;
     else materialTags_.erase(target.raw);
+    if (snap.kind == EntityKind::Mesh) {
+        namedSurfaces_.erase(target.raw);
+        if (auto mtIt = materialTags_.find(target.raw); mtIt != materialTags_.end()) {
+            u32 triCount = 0u;
+            if (canonicalMeshesMut_ && snap.meshIndex < canonicalMeshesMut_->size()) {
+                triCount = static_cast<u32>((*canonicalMeshesMut_)[snap.meshIndex].indices.size() / 3u);
+            } else if (HostMeshMeta meta{}; resolveMeshMeta(snap.meshIndex, meta)) {
+                triCount = meta.triCount;
+            }
+            const u32 maskBytes = (triCount > 0u) ? ((triCount + 7u) / 8u) : 1u;
+            for (auto& tag : mtIt->second) {
+                if (tag.hasCells()) {
+                    if (tag.faceIndices.empty() && tag.authoredFaceMaskBytes == 0u) {
+                        tag.authoredFaceMaskBytes = maskBytes;
+                    }
+                    tag.cellIndices.clear();
+                    tag.cellKeys.clear();
+                    tag.surfaceName.clear();
+                    tag.surfaceNames.clear();
+                }
+                tag.maskTriangleCount = 0u;
+            }
+        }
+    } else if (!snap.namedSurfaces.empty()) {
+        namedSurfaces_[target.raw] = snap.namedSurfaces;
+    } else {
+        namedSurfaces_.erase(target.raw);
+    }
     if (!snap.curvatureTags.empty()) curvatureTags_[target.raw] = snap.curvatureTags;
     else curvatureTags_.erase(target.raw);
     if (snap.hasQuadPatchTag) quadPatchTags_[target.raw] = snap.quadPatchTag;
@@ -2808,6 +2841,50 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         return bakeLocalOriginFrame(before.local.packedMm(), before.pivot.packedMm(), origMm, childLocalsMm, checkRes) == Status::Ok;
     };
 
+    auto bakePatchTagsToMesh = [&](EntityId srcOwner, u32 srcMeshIdx, std::vector<MaterialFaceTag>& tags) {
+        if (tags.empty()) return;
+        const CanonicalMesh* srcMesh = (canonicalMeshesMut_ && srcMeshIdx < canonicalMeshesMut_->size())
+            ? &(*canonicalMeshesMut_)[srcMeshIdx] : nullptr;
+        HostMeshMeta hMeta{};
+        const size_t triCount = srcMesh
+            ? (srcMesh->indices.size() / 3u)
+            : ((!canonicalMeshesMut_ && resolveMeshMeta(srcMeshIdx, hMeta)) ? static_cast<size_t>(hMeta.triCount) : 0u);
+        const u32 maskBytes = (triCount > 0u) ? static_cast<u32>((triCount + 7u) / 8u) : 1u;
+        std::optional<PatchCellIndex> cellIdx;
+        std::vector<patch_mask::Range> ranges;
+        for (auto& tag : tags) {
+            if (tag.hasCells()) {
+                if (srcMesh && srcMesh->triCellIds.size() == triCount && triCount > 0u) {
+                    if (!cellIdx) {
+                        cellIdx.emplace(patchCellKeysForEntity(srcOwner));
+                        ranges = patch_mask::ranges(srcMesh->triCellIds, cellIdx->keys.size());
+                    }
+                    std::vector<u32> resolvedCells;
+                    resolveMaterialTagCells(srcOwner, tag, resolvedCells, nullptr, nullptr, nullptr, &*cellIdx);
+                    std::vector<u32> bakedFaces;
+                    for (u32 ci : resolvedCells) {
+                        if (ci < ranges.size()) {
+                            const auto [first, cnt] = ranges[ci];
+                            bakedFaces.reserve(bakedFaces.size() + cnt);
+                            for (u32 f = 0u; f < cnt; ++f) bakedFaces.push_back(first + f);
+                        }
+                    }
+                    std::sort(bakedFaces.begin(), bakedFaces.end());
+                    bakedFaces.erase(std::unique(bakedFaces.begin(), bakedFaces.end()), bakedFaces.end());
+                    tag.faceIndices = std::move(bakedFaces);
+                }
+                tag.authoredFaceMaskBytes = maskBytes;
+                tag.cellIndices.clear();
+                tag.cellKeys.clear();
+                tag.surfaceName.clear();
+                tag.surfaceNames.clear();
+                tag.maskTriangleCount = 0u;
+            } else if (tag.maskTriangleCount != 0u) {
+                tag.maskTriangleCount = 0u;
+            }
+        }
+    };
+
     // 1. Parametric Spline -> IN-PLACE editable Spline (preserves approxAngleDeg, pivot, GUID, 1 Undo)
     if (k == EntityKind::ParamSpline) {
         const auto* ps = paramSplineDesc(genId);
@@ -2896,6 +2973,12 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         if (planConsumedCleanup(cNodes, cRefs, consumedSlots, cSolo, opts, cleanup) != Status::Ok) return baked;
         if (!toPatch && !preflightBakeMeshOrigin(gSlot, before, cleanup)) return baked;
 
+        std::vector<MaterialFaceTag> bakedMeshTags;
+        if (!toPatch) {
+            bakedMeshTags = before.materialTags;
+            bakePatchTagsToMesh(genId, before.meshIndex, bakedMeshTags);
+        }
+
         HistoryEntry hist{};
         hist.label = "Make Editable";
         applyConvertCleanup(cleanup, &hist, recordUndo);
@@ -2907,6 +2990,10 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         after.hasSpline = after.hasParamSolid = false;
         after.splinePatchParams = {};
         after.splineData = {};
+        if (!toPatch) {
+            after.materialTags = std::move(bakedMeshTags);
+            after.namedSurfaces.clear();
+        }
         if (!toPatch && !bakeMeshOriginIntoSnap(genId, before, after, hist)) return baked;
 
         applyConvertedSnapInPlace(genId, after);
@@ -3226,6 +3313,8 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         after.kind = EntityKind::Mesh;
         after.hasSpline = false;
         after.splineData = {};
+        bakePatchTagsToMesh(genId, before.meshIndex, after.materialTags);
+        after.namedSurfaces.clear();
         if (!bakeMeshOriginIntoSnap(genId, before, after, hist)) return baked;
         applyConvertedSnapInPlace(genId, after);
         pushInPlaceUndoOp(hist, targetGuid, before, std::move(after));
@@ -3300,7 +3389,13 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                                 if (auto it = remap.find(cg); it != remap.end()) cg = it->second;
                             }
                         }
-                        for (auto& tg : copy.materialTags) tg.tagUid = allocateFreshGuid();
+                        for (auto& tg : copy.materialTags) {
+                            tg.tagUid = allocateFreshGuid();
+                            editor::material::remapPatchCellKeys(tg.cellKeys, remap);
+                        }
+                        for (auto& ns : copy.namedSurfaces) {
+                            editor::material::remapPatchCellKeys(ns.cellKeys, remap);
+                        }
                         if (copy.hasMorphTag && !copy.morphTag.uid.empty()) {
                             copy.morphTag.uid = allocateFreshGuid().toHex();
                         }
@@ -3458,6 +3553,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
             sm.pivot = localPivots_[ss];
             if (auto it = materialTags_.find(occ.sourceId.raw); it != materialTags_.end()) {
                 sm.matTags = it->second;
+                bakePatchTagsToMesh(occ.sourceId, occ.meshIndex, sm.matTags);
             }
         }
         srcMeta.push_back(std::move(sm));

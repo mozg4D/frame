@@ -4075,6 +4075,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                             decodedBlob.data ? "INVALID_ARGUMENT" : "UNSUPPORTED"};
                 }
                 const bool editable = rep->data.getBool("editable", false);
+                const bool sweepPreview = rep->data.getBool("sweepPreview", scene.canPreviewSweep(id));
                 std::string srcHex = rep->data.getString("id");
                 if (srcHex.empty()) srcHex = ownerHex;
 
@@ -4096,6 +4097,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     {"owner", ownerHex},
                     {"id", srcHex},
                     {"editable", editable},
+                    {"sweepPreview", sweepPreview},
                     {"sources", std::move(sourcesVal)},
                     {"report", std::move(reportVal)},
                     {"display", std::move(displayVal)}
@@ -4160,7 +4162,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             // Existing cages are borrowed until the synchronous projection. Only a generated cage needs ownership.
             const std::shared_ptr<const SplineCageData> cage(std::move(generated), &sd->cage);
             auto result = CommandResult::fields({{"owner", scene.guids()[ownerSl].toHex()}, {"id", scene.guids()[srcSl].toHex()},
-                {"editable", editable}, {"vertices", cage->vertices.size()}, {"segments", cage->segments.size()},
+                {"editable", editable}, {"sweepPreview", scene.canPreviewSweep(splineEid)},
+                {"vertices", cage->vertices.size()}, {"segments", cage->segments.size()},
                 {"cells", cage->sourceCells.size()}, {"isSurfacePatch", isPatch}, {"subdiv", subdiv}}, id);
             bindSplineReply(result, "data", std::move(cage), editable);
             return result;
@@ -5113,6 +5116,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
         [&scene, meshes, state, resolveEditableSpline](const CommandArgs& args) -> CommandResult {
             const EntityId reqId = *CommandBus::getArg<EntityId>(args, "id");
             if (!reqId.isValid() || !scene.isAlive(reqId)) return {false, "Entity not alive", {}, "NOT_FOUND"};
+            const bool preview = CommandBus::getArg<bool>(args, "preview") && *CommandBus::getArg<bool>(args, "preview");
             const u32 reqSl = scene.toDense(reqId);
             const EntityKind reqKind = scene.kinds()[reqSl];
             if (!meshes && state->effects) {
@@ -5147,6 +5151,9 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 if (!dStr || dStr.emptyText()) {
                     return {false, "Expected vertices, segments and sequences", {}, "INVALID_ARGUMENT"};
                 }
+                if (preview && dStr.value().kind != FrameValue::Kind::Object) {
+                    return {false, "Sweep preview needs a structured spline cage", {}, "INVALID_ARGUMENT"};
+                }
                 SplineCageData cage{};
                 std::string parseErr;
                 if (!parseWebSplineReplaceCage(dStr.value(), cage, parseErr)) {
@@ -5173,10 +5180,12 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     return {false, joined.empty() ? "Invalid spline cage" : joined, {}, "INVALID_ARGUMENT"};
                 }
 
-                fx->queueRequest(applySlot, reply::record({
+                auto applyReq = reply::record({
                     {"phase", "apply"},
                     {"id", scene.guids()[reqSl].toHex()}
-                }), std::move(outBlob));
+                });
+                if (preview) reply::field(applyReq, "preview", true);
+                fx->queueRequest(applySlot, std::move(applyReq), std::move(outBlob));
                 return CommandResult::suspendForHostEffects();
             }
             if (reqKind == EntityKind::ParamSpline) {
@@ -5197,8 +5206,12 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             if (!dStr || dStr.emptyText()) return {false, "data is required"};
             const auto& root = dStr.value();
             if (root.kind == FrameValue::Kind::Undefined) return {false, "data must be valid JSON"};
+            if (preview && root.kind != FrameValue::Kind::Object) {
+                return {false, "Sweep preview needs a structured spline cage", {}, "INVALID_ARGUMENT"};
+            }
 
             auto replaced = [&](std::string message) {
+                if (meshes) scene.publishCad(*meshes);
                 auto result = entityValue(scene, meshes, reqId);
                 reply::field(result, "message", std::move(message));
                 return CommandResult::data(std::move(result), reqId);
@@ -5400,6 +5413,12 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 std::string problem;
                 if (!spline_authoring::validateSplineEdit(next.cage, &problem)) return {false, std::move(problem)};
                 rescaleSplineCage(next.cage, 0.001);
+                if (preview) {
+                    if (!scene.queueSweepPreview(id, std::move(next.cage))) {
+                        return {false, "Sweep input is not ready for preview", {}, "INVALID_ARGUMENT"};
+                    }
+                    return replaced("Previewed Sweep");
+                }
                 scene.setSplineData(id, next, true);
                 return replaced("Replaced structured spline cage (" + std::to_string(next.cage.vertices.size()) + " pts)");
             }

@@ -4052,11 +4052,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         return true;
     };
 
-    auto doSaveHash = [&bus, &scene, state, exportHashBytesForIds](
+    auto doSaveHash = [&bus, &scene, meshes, state, exportHashBytesForIds](
                           const std::string& p,
                           bool createOnly = false,
                           const std::vector<EntityId>* filterIds = nullptr,
-                          bool bindPath = true) -> CommandResult {
+                          bool bindPath = true,
+                          bool alreadyRanBeforeSave = false) -> CommandResult {
         if (p.empty()) return {false, "No save path specified"};
         const std::filesystem::path outPath = pathFromUtf8(p);
         const std::string ext = toLowerCopy(pathToUtf8(outPath.extension()));
@@ -4067,7 +4068,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         if (createOnly && state->fileRuntime->fileExists(p)) {
             return {false, "FILE_EXISTS: File already exists and createOnly is true: " + p};
         }
-        if (bus.beforeSave) bus.beforeSave(".hash");
+        if (!alreadyRanBeforeSave && bus.beforeSave) bus.beforeSave(".hash");
+        if (meshes && !scene.ensureFullPatchMeshes(*meshes)) {
+            return {false, "Cannot resolve full patch detail"};
+        }
         std::vector<u8> bytes;
         std::string expErr;
         if (!exportHashBytesForIds(filterIds, bytes, expErr)) return {false, expErr};
@@ -4088,7 +4092,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         return !(strict && !outWarns.empty());
     };
     bus.registerCommand(Operation::SceneSave,
-        [meshes, state, doSaveHash, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
+        [&bus, &scene, meshes, state, doSaveHash, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
                 auto* fx = state->effects;
                 const u32 applySlot = fx->nextRequestSlot();
@@ -4111,22 +4115,28 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 fx->queueRequest(applySlot, std::move(req));
                 return CommandResult::suspendForHostEffects();
             }
-            std::vector<MaterialDiagnosticWarning> warns;
-            if (!checkStrictMaterialsBeforeSave(args, warns)) {
-                return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
-            }
             const auto* explicitPath = CommandBus::getArg<std::string>(args, "path");
             const std::string p = (explicitPath && !explicitPath->empty())
                 ? *explicitPath
                 : (state->fileRuntime ? state->fileRuntime->rootScenePathUtf8() : std::string{});
             if (p.empty()) return {false, "No active .hash file path; use scene.saveAs with a .hash path"};
-            if (!explicitPath || explicitPath->empty()) {
-                const std::string ext = toLowerCopy(pathToUtf8(pathFromUtf8(p).extension()));
-                if (ext != ".hash") {
+            const std::string ext = toLowerCopy(pathToUtf8(pathFromUtf8(p).extension()));
+            if (ext != ".hash") {
+                if (!explicitPath || explicitPath->empty()) {
                     return {false, "Active file is not a .hash project; use scene.saveAs with a .hash path"};
                 }
+                return {false, "Save path must end in .hash"};
             }
-            return includeMaterialWarnings(doSaveHash(p, false, nullptr, true), std::move(warns), args);
+            if (!state->fileRuntime) return {false, "File runtime unavailable"};
+            if (bus.beforeSave) bus.beforeSave(".hash");
+            if (meshes && !scene.ensureFullPatchMeshes(*meshes)) {
+                return {false, "Cannot resolve full patch detail"};
+            }
+            std::vector<MaterialDiagnosticWarning> warns;
+            if (!checkStrictMaterialsBeforeSave(args, warns)) {
+                return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
+            }
+            return includeMaterialWarnings(doSaveHash(p, false, nullptr, true, true), std::move(warns), args);
         });
 
     bus.registerCommand(Operation::SceneSaveAs,
@@ -4203,21 +4213,35 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 fx->queueRequest(applySlot, std::move(req));
                 return CommandResult::suspendForHostEffects();
             }
+            const bool createOnly = CommandBus::getArg<bool>(args, "createOnly") && *CommandBus::getArg<bool>(args, "createOnly");
+            const auto* idsArg = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+            const bool hasFilterIds = (idsArg && !idsArg->empty());
+            const auto* p = CommandBus::getArg<std::string>(args, "path");
+            const bool hasPath = (p && !p->empty());
+            if (hasPath) {
+                const std::string ext = toLowerCopy(pathToUtf8(pathFromUtf8(*p).extension()));
+                if (ext != ".hash") {
+                    return {false, "Save path must end in .hash"};
+                }
+                if (!state->fileRuntime) return {false, "File runtime unavailable"};
+                if (createOnly && state->fileRuntime->fileExists(*p)) {
+                    return {false, "FILE_EXISTS: File already exists and createOnly is true: " + *p};
+                }
+            } else if (createOnly) {
+                return {false, "createOnly requires a file path"};
+            }
+            if (bus.beforeSave) bus.beforeSave(".hash");
+            if (meshes && !scene.ensureFullPatchMeshes(*meshes)) {
+                return {false, "Cannot resolve full patch detail"};
+            }
             std::vector<MaterialDiagnosticWarning> warns;
             if (!checkStrictMaterialsBeforeSave(args, warns)) {
                 return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
             }
-            const bool createOnly = CommandBus::getArg<bool>(args, "createOnly") && *CommandBus::getArg<bool>(args, "createOnly");
-            const auto* idsArg = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
-            const bool hasFilterIds = (idsArg && !idsArg->empty());
-            if (const auto* p = CommandBus::getArg<std::string>(args, "path"); p && !p->empty()) {
-                return includeMaterialWarnings(doSaveHash(*p, createOnly, hasFilterIds ? idsArg : nullptr, !hasFilterIds),
+            if (hasPath) {
+                return includeMaterialWarnings(doSaveHash(*p, createOnly, hasFilterIds ? idsArg : nullptr, !hasFilterIds, true),
                                                std::move(warns), args);
             }
-            if (createOnly) {
-                return {false, "createOnly requires a file path"};
-            }
-            if (bus.beforeSave) bus.beforeSave(".hash");
             std::vector<u8> bytes;
             std::string expErr;
             if (!exportHashBytesForIds(hasFilterIds ? idsArg : nullptr, bytes, expErr)) return {false, expErr};
@@ -4225,7 +4249,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             auto result = CommandResult::fields({{"bytes", bytes.size()}});
             auto& root = result.value->root;
             if (inc) reply::field(root, "base64", hash::encodeBase64(bytes));
-            return includeMaterialWarnings(std::move(result), std::move(warns), args, true);
+            return includeMaterialWarnings(std::move(result), std::move(warns), args, false);
         });
 
     bus.registerCommand(Operation::SceneExport,
@@ -4290,7 +4314,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 fx->queueRequest(querySlot, std::move(req));
                 return CommandResult::suspendForHostEffects();
             }
-            std::vector<MaterialDiagnosticWarning> warns = scene.validateMaterials(meshes);
             const bool strict = CommandBus::getArg<bool>(args, "strictMaterials") && *CommandBus::getArg<bool>(args, "strictMaterials");
             std::string fmt = CommandBus::getArg<std::string>(args, "format") ? toLowerCopy(*CommandBus::getArg<std::string>(args, "format")) : "hash";
             if (!fmt.empty() && fmt[0] == '.') fmt.erase(0, 1);
@@ -4298,12 +4321,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const auto* idsArg = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             const bool hasFilterIds = (idsArg && !idsArg->empty());
             std::string policyErr;
-            const auto pst = io::policy::validateExportRequest(
-                fmt, {}, hasFilterIds, strict, static_cast<u32>(warns.size()), true, &policyErr);
-            if (pst == io::policy::FileError::MaterialUnresolved) {
-                return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
-            }
-            if (pst != io::policy::FileError::Ok) {
+            if (io::policy::validateExportRequest(fmt, {}, hasFilterIds, false, 0u, true, &policyErr) != io::policy::FileError::Ok) {
                 return {false, policyErr};
             }
             if (bus.beforeSave) bus.beforeSave(fmt);
@@ -4319,7 +4337,18 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
                 if (hasUnresolved && state->fileRuntime)
                     (void)state->fileRuntime->refreshLinkedParts(scene, meshes, false);
-                if (!scene.ensureFullPatchMeshes(*meshes)) return {false, "Cannot resolve full patch detail"};
+            }
+            if (meshes && !scene.ensureFullPatchMeshes(*meshes)) {
+                return {false, "Cannot resolve full patch detail"};
+            }
+            std::vector<MaterialDiagnosticWarning> warns = scene.validateMaterials(meshes);
+            const auto pst = io::policy::validateExportRequest(
+                fmt, {}, hasFilterIds, strict, static_cast<u32>(warns.size()), true, &policyErr);
+            if (pst == io::policy::FileError::MaterialUnresolved) {
+                return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
+            }
+            if (pst != io::policy::FileError::Ok) {
+                return {false, policyErr};
             }
             const std::span<const CanonicalMesh> ms = meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
             std::vector<u8> bytes;

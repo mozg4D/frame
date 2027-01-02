@@ -283,6 +283,67 @@ std::string stripPatchCellKeyPrefix(std::string_view key) {
     return result;
 }
 
+bool remapPatchCellKey(std::string& key,
+                       const std::unordered_map<Guid128, Guid128, Guid128Hash>& guidRemap) {
+    if (key.empty() || guidRemap.empty()) return false;
+    if (key.find('|') == std::string::npos) return false;
+    std::vector<std::string> remappedEdges;
+    bool changed = false;
+    std::string_view rest(key);
+    while (!rest.empty()) {
+        const size_t comma = rest.find(',');
+        const std::string_view edge = (comma == std::string_view::npos) ? rest : rest.substr(0u, comma);
+        const size_t bar = edge.find('|');
+        if (bar == std::string_view::npos) {
+            remappedEdges.emplace_back(edge);
+        } else {
+            std::string_view prefix = edge.substr(0u, bar);
+            const std::string_view suffix = edge.substr(bar);
+            std::string newEdge;
+            newEdge.reserve(edge.size());
+            bool edgeChanged = false;
+            while (!prefix.empty()) {
+                const size_t slash = prefix.find('/');
+                const std::string_view seg = (slash == std::string_view::npos) ? prefix : prefix.substr(0u, slash);
+                if (!newEdge.empty()) newEdge.push_back('/');
+                if (const auto parsed = Guid128::fromHex(seg)) {
+                    if (const auto it = guidRemap.find(*parsed); it != guidRemap.end() && it->second != *parsed) {
+                        newEdge.append(it->second.toHex());
+                        edgeChanged = true;
+                    } else {
+                        newEdge.append(seg);
+                    }
+                } else {
+                    newEdge.append(seg);
+                }
+                if (slash == std::string_view::npos) break;
+                prefix.remove_prefix(slash + 1u);
+            }
+            newEdge.append(suffix);
+            if (edgeChanged) changed = true;
+            remappedEdges.push_back(std::move(newEdge));
+        }
+        if (comma == std::string_view::npos) break;
+        rest.remove_prefix(comma + 1u);
+    }
+    if (!changed) return false;
+    std::vector<std::string_view> views;
+    views.reserve(remappedEdges.size());
+    for (const auto& e : remappedEdges) views.emplace_back(e);
+    key = canonicalPatchCellKey(views);
+    return true;
+}
+
+bool remapPatchCellKeys(std::vector<std::string>& keys,
+                        const std::unordered_map<Guid128, Guid128, Guid128Hash>& guidRemap) {
+    if (keys.empty() || guidRemap.empty()) return false;
+    bool any = false;
+    for (auto& k : keys) {
+        if (remapPatchCellKey(k, guidRemap)) any = true;
+    }
+    return any;
+}
+
 PatchCellIndex::PatchCellIndex(std::vector<std::string> source) : keys(std::move(source)) {
     byKey.reserve(keys.size() * 2u);
     for (u32 i = 0; i < static_cast<u32>(keys.size()); ++i) {

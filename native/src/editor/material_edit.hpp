@@ -110,6 +110,10 @@ Status planAndApplyTextureEdit(MaterialRecord& mat,
 // Canonical patch cell key helpers & ambiguity-safe lookup index (retires duplicate C++ & JS copies).
 std::string canonicalPatchCellKey(std::span<const std::string_view> edges);
 std::string stripPatchCellKeyPrefix(std::string_view key);
+bool remapPatchCellKey(std::string& key,
+                       const std::unordered_map<Guid128, Guid128, Guid128Hash>& guidRemap);
+bool remapPatchCellKeys(std::vector<std::string>& keys,
+                        const std::unordered_map<Guid128, Guid128, Guid128Hash>& guidRemap);
 
 struct PatchCellIndex {
     std::vector<std::string>             keys;

@@ -2274,6 +2274,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
         entityByGuid[obj.id] = eid;
         // Binary appearance tags are authoring (including their identities and
         // precedence), even when their evaluated mesh will be rebuilt.
+        std::unordered_map<Guid128, Guid128, Guid128Hash> tagUidRemap;
         if (!obj.materialTags.empty()) {
             std::vector<MaterialFaceTag> tags;
             tags.reserve(obj.materialTags.size());
@@ -2284,6 +2285,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 tag.tagUid = authored.tagUid;
                 if (merge && (!tag.tagUid.isValid() || usedMatTagUids.contains(tag.tagUid))) {
                     tag.tagUid = scene.allocateFreshGuid();
+                    if (authored.tagUid.isValid()) tagUidRemap.emplace(authored.tagUid, tag.tagUid);
                 }
                 if (merge && tag.tagUid.isValid()) usedMatTagUids.insert(tag.tagUid);
                 tag.materialId = mat->second;
@@ -2850,14 +2852,21 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 for (const auto& entry : cmVal->arrayVal) {
                     if (entry.kind != FrameValue::Kind::Object) continue;
                     const FrameValue* mHex = entry.findKey("material");
-                    if (!mHex || mHex->kind != FrameValue::Kind::String) continue;
-                    auto mg = Guid128::fromHex(mHex->strVal);
-                    if (!mg) continue;
-                    auto mit = matIdByGuid.find(*mg);
-                    if (mit == matIdByGuid.end()) continue;
+                    if (!mHex || mHex->kind != FrameValue::Kind::String || mHex->strVal.empty()) continue;
+                    u32 resolvedMatId = kInvalidU32;
+                    if (auto mg = Guid128::fromHex(mHex->strVal)) {
+                        if (auto mit = matIdByGuid.find(*mg); mit != matIdByGuid.end()) {
+                            resolvedMatId = mit->second;
+                        }
+                    }
                     Guid128 explicitTagUid{};
                     if (const FrameValue* tv = entry.findKey("tagUid"); tv && tv->kind == FrameValue::Kind::String) {
-                        if (auto tg = Guid128::fromHex(tv->strVal)) explicitTagUid = *tg;
+                        if (auto tg = Guid128::fromHex(tv->strVal)) {
+                            explicitTagUid = *tg;
+                            if (auto rit = tagUidRemap.find(explicitTagUid); rit != tagUidRemap.end()) {
+                                explicitTagUid = rit->second;
+                            }
+                        }
                     }
                     bool cellOnly = false;
                     if (const FrameValue* co = entry.findKey("cellOnly"); co && co->kind == FrameValue::Kind::Bool) {
@@ -2865,7 +2874,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     }
                     MaterialFaceTag tag{};
                     tag.tagUid = explicitTagUid;
-                    tag.materialId = mit->second;
+                    tag.materialId = resolvedMatId;
                     if (const FrameValue* cells = entry.findKey("cells"); cells && cells->kind == FrameValue::Kind::Array) {
                         for (const auto& c : cells->arrayVal) tag.cellIndices.push_back(static_cast<u32>(std::max<i64>(0, std::llround(c.asNumber(0.0)))));
                     }
@@ -2878,21 +2887,23 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     if (const FrameValue* svs = entry.findKey("surfaces"); svs && svs->kind == FrameValue::Kind::Array) {
                         for (const auto& s : svs->arrayVal) if (s.kind == FrameValue::Kind::String) tag.surfaceNames.push_back(s.strVal);
                     }
-                    if (!tag.cellIndices.empty() || !tag.cellKeys.empty() || !tag.surfaceName.empty() || !tag.surfaceNames.empty()) {
+                    if (tag.hasCells() || resolvedMatId == kInvalidU32) {
                         size_t matchedIdx = mTags.size();
-                        if (explicitTagUid.isValid()) {
-                            for (size_t ti = 0; ti < mTags.size(); ++ti) {
-                                if (!pairedTags.contains(ti) && mTags[ti].tagUid == explicitTagUid && mTags[ti].materialId == tag.materialId) {
+                        if (resolvedMatId != kInvalidU32) {
+                            if (explicitTagUid.isValid()) {
+                                for (size_t ti = 0; ti < mTags.size(); ++ti) {
+                                    if (!pairedTags.contains(ti) && mTags[ti].tagUid == explicitTagUid && mTags[ti].materialId == tag.materialId) {
+                                        matchedIdx = ti;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (matchedIdx == mTags.size()) {
+                                for (size_t ti = 0; ti < mTags.size(); ++ti) {
+                                    if (pairedTags.contains(ti) || mTags[ti].materialId != tag.materialId || mTags[ti].faceIndices.empty()) continue;
                                     matchedIdx = ti;
                                     break;
                                 }
-                            }
-                        }
-                        if (matchedIdx == mTags.size()) {
-                            for (size_t ti = 0; ti < mTags.size(); ++ti) {
-                                if (pairedTags.contains(ti) || mTags[ti].materialId != tag.materialId || mTags[ti].faceIndices.empty()) continue;
-                                matchedIdx = ti;
-                                break;
                             }
                         }
                         if (matchedIdx < mTags.size()) {
@@ -2906,6 +2917,11 @@ bool importHashToSceneImpl(const HashDocument& doc,
                             }
                             pairedTags.insert(matchedIdx);
                         } else {
+                            if (merge && (!tag.tagUid.isValid() || usedMatTagUids.contains(tag.tagUid))) {
+                                tag.tagUid = scene.allocateFreshGuid();
+                            }
+                            if (merge && tag.tagUid.isValid()) usedMatTagUids.insert(tag.tagUid);
+                            if (!tag.hasCells()) tag.authoredFaceMaskBytes = 1u;
                             mTags.push_back(std::move(tag));
                         }
                     }
@@ -3094,8 +3110,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 opaqueObj.kind = FrameValue::Kind::Object;
                 auto isNativeParamKey = [&](std::string_view k) -> bool {
                     return k == "version" || k == "library" || k == "patchUV" || k == "cellMasks" ||
-                           k == "creaseAngle" || k == "tags" || k == "physics" || k == "authorData" ||
-                           k == "animation" || k == "lightKind" || k == "emptyMesh" ||
+                           k == "namedSurfaces" || k == "creaseAngle" || k == "tags" || k == "physics" ||
+                           k == "authorData" || k == "animation" || k == "lightKind" || k == "emptyMesh" ||
                            (k == "fillet" && desc.kind == EntityKind::Extrude);
                 };
                 for (const auto& [pk, pv] : obj.parameters->objectVal) {
@@ -3185,9 +3201,15 @@ bool importHashToSceneImpl(const HashDocument& doc,
     }
 
     // 1. On HASH Merge with colliding GUIDs, remap internal cross-entity references
-    // (Target, Instance, Cloner and SplinePhysics colliders) before cycle breaking.
-    // AuthorData references already used the same object map at admission.
+    // (Target, Instance, Cloner, SplinePhysics colliders, and persistent patch cellKeys)
+    // before cycle breaking. AuthorData references already used the same object map at admission.
     if (merge && !mergeCreatedEntities.empty()) {
+        std::unordered_map<Guid128, Guid128, Guid128Hash> mergedGuidRemap;
+        for (const auto& [srcGuid, createdId] : entityByGuid) {
+            if (!scene.isAlive(createdId)) continue;
+            const Guid128 dstGuid = scene.guids()[scene.toDense(createdId)];
+            if (dstGuid != srcGuid) mergedGuidRemap.emplace(srcGuid, dstGuid);
+        }
         auto remapMergedGuid = [&](Guid128& g) -> bool {
             if (!g.isValid()) return false;
             auto it = entityByGuid.find(g);
@@ -3213,6 +3235,24 @@ bool importHashToSceneImpl(const HashDocument& doc,
             }
             if (auto* pt = scene.physicsTag(eid)) {
                 for (Guid128& cg : pt->colliderEntityGuids) remapMergedGuid(cg);
+            }
+            if (!mergedGuidRemap.empty()) {
+                if (const auto* ns = scene.namedSurfaces(eid)) {
+                    auto nextSurfs = *ns;
+                    bool changed = false;
+                    for (auto& def : nextSurfs) {
+                        if (editor::material::remapPatchCellKeys(def.cellKeys, mergedGuidRemap)) changed = true;
+                    }
+                    if (changed) scene.setNamedSurfaces(eid, std::move(nextSurfs));
+                }
+                if (const auto* mt = scene.materialTags(eid)) {
+                    auto nextTags = *mt;
+                    bool changed = false;
+                    for (auto& tg : nextTags) {
+                        if (editor::material::remapPatchCellKeys(tg.cellKeys, mergedGuidRemap)) changed = true;
+                    }
+                    if (changed) scene.setMaterialTags(eid, std::move(nextTags));
+                }
             }
         }
     }

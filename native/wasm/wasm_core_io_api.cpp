@@ -4497,7 +4497,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_plan_v1(const uint8_t* ptr, uint
     U4oBinReader r{ptr, bytes, 0u};
     uint8_t flags = 0u;
     ClearanceQueryOptions in{};
-    if (!r.tag("CLP3") || !r.u8v(flags) || (flags & ~15u) ||
+    if (!r.tag("CLP3") || !r.u8v(flags) ||
         !r.f64v(in.direction.x) || !r.f64v(in.direction.y) || !r.f64v(in.direction.z) ||
         !r.f64v(in.travelMin) || !r.f64v(in.travelMax) || !r.f64v(in.clearanceMargin) || !r.f64v(in.tolerance)) {
         setLastError("Malformed CLP3 header");
@@ -4510,12 +4510,20 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_plan_v1(const uint8_t* ptr, uint
         if (const auto* error = in.setMode(mode)) { setLastError(error); return 0u; }
         r.pos += n;
     }
-    in.hasDirection  = (flags & 1u) != 0u;
-    in.hasSweep      = (flags & 2u) != 0u;
-    in.sameSingleton = (flags & 4u) != 0u;
+    in.hasDirection          = (flags & 1u) != 0u;
+    in.hasSweep              = (flags & 2u) != 0u;
+    in.sameSingleton         = (flags & 4u) != 0u;
+    in.excludeSelf           = (flags & 16u) != 0u;
+    const bool hasMaxContacts = (flags & 32u) != 0u;
+    in.hasSweepDirection     = (flags & 64u) != 0u;
+    in.hasDeviationTolerance = (flags & 128u) != 0u;
 
-    // A query without exclusions ends in three zero counts. It allocates no exclusion storage.
-    ExpansionBudget budget{r.len - r.pos > 3 * sizeof(uint32_t) ? ExpansionBudget::remainingBytes() : 0};
+    const size_t extBytes = (hasMaxContacts ? sizeof(uint32_t) : 0u) +
+                            (in.hasSweepDirection ? 3u * sizeof(double) : 0u) +
+                            (in.hasDeviationTolerance ? sizeof(double) : 0u);
+
+    // A query without exclusions ends in three zero counts (plus optional trailing extension fields).
+    ExpansionBudget budget{r.len - r.pos > 3u * sizeof(uint32_t) + extBytes ? ExpansionBudget::remainingBytes() : 0u};
     uint32_t nExId = 0u, nExPair = 0u, nExRaw = 0u;
     if (!r.u32v(nExId) || !r.canCount(nExId, 4u)) { setLastError("Malformed CLP3 excludedIds"); return 0u; }
     if (!budget.reserve(in.excludedIds, nExId)) { setLastError("Invalid clearance id count"); return 0u; }
@@ -4534,6 +4542,19 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_plan_v1(const uint8_t* ptr, uint
     if (!budget.reserve(in.excludedPairRaw, nExRaw)) { setLastError("Invalid clearance raw pair count"); return 0u; }
     in.excludedPairRaw.resize(nExRaw);
     for (uint32_t i = 0; i < nExRaw; ++i) if (!r.str(in.excludedPairRaw[i])) { setLastError("Malformed CLP3 raw pair"); return 0u; }
+
+    if (hasMaxContacts) {
+        if (!r.u32v(in.maxContacts)) { setLastError("Malformed CLP3 maxContacts"); return 0u; }
+    }
+    if (in.hasSweepDirection) {
+        if (!r.f64v(in.sweepDirection.x) || !r.f64v(in.sweepDirection.y) || !r.f64v(in.sweepDirection.z)) {
+            setLastError("Malformed CLP3 sweepDirection");
+            return 0u;
+        }
+    }
+    if (in.hasDeviationTolerance) {
+        if (!r.f64v(in.deviationTolerance)) { setLastError("Malformed CLP3 deviationTolerance"); return 0u; }
+    }
 
     if (r.pos != r.len) { setLastError("Unexpected clearance plan data"); return 0u; }
     auto plan = std::make_unique<ClearanceQueryPlan>();

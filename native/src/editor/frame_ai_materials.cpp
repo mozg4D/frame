@@ -927,12 +927,15 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             const bool hasSurfaces = ((surfaceStr && !surfaceStr->empty()) || static_cast<bool>(surfacesStr));
             const int modeCount = (useSel ? 1 : 0) + (hasFaces ? 1 : 0) + (hasCells ? 1 : 0) + (hasSurfaces ? 1 : 0);
             if (modeCount > 1) return {false, "Choose at most one of selection, faces, cells, or surface/surfaces"};
+            if (meshes && scene.hasReducedPatchMeshes()) (void)scene.ensureFullPatchMeshes(*meshes);
             if (modeCount == 0) {
                 scene.setEntityMaterialWithUndo(std::span<const EntityId>(&id, 1), matId);
                 return {true, "Assigned material", id};
             }
 
-            const u32 slot = scene.toDense(id);
+            const EntityId resolvedTarget = scene.resolveMaterialSurfaceOwner(id);
+            const EntityId target = resolvedTarget.isValid() ? resolvedTarget : id;
+            const u32 slot = scene.toDense(target);
             const u32 mi = scene.meshIndices()[slot];
             size_t triCount = 0u;
             if (meshes && mi < meshes->size()) {
@@ -941,7 +944,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 HostMeshMeta meta{};
                 if (scene.resolveMeshMeta(mi, meta)) triCount = meta.triCount;
             }
-            const PatchCellIndex index((hasCells || useSel) ? scene.patchCellKeysForEntity(id) : std::vector<std::string>{});
+            const PatchCellIndex index((hasCells || useSel) ? scene.patchCellKeysForEntity(target) : std::vector<std::string>{});
             const auto& entityCellKeys = index.keys;
 
             std::vector<u32> maskFaces;
@@ -986,7 +989,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     return {false, cellErr, {}, material::statusErrorCode(st)};
                 }
             } else if (hasSurfaces) {
-                const auto* defs = scene.namedSurfaces(id);
+                const auto* defs = scene.namedSurfaces(target);
                 auto hasDef = [&](const std::string& name) -> bool {
                     if (!defs) return false;
                     for (const auto& d : *defs) if (d.name == name) return true;
@@ -1012,8 +1015,18 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     }
                 }
             } else {
-                if (scene.selectedEntity() != id || state->selectedComponents.empty()) {
+                const EntityId sel = scene.selectedEntity();
+                const bool selMatches = (sel == target) ||
+                    (sel.isValid() && scene.isAlive(sel) && scene.resolveMaterialSurfaceOwner(sel) == target);
+                if (!selMatches || state->selectedComponents.empty()) {
                     return {false, "No selected faces or cells on target entity"};
+                }
+                std::vector<u32> selCellMap;
+                if (sel != target) {
+                    const std::string prefix = scene.guids()[scene.toDense(sel)].toHex() + "|";
+                    for (u32 pi = 0u; pi < static_cast<u32>(entityCellKeys.size()); ++pi) {
+                        if (entityCellKeys[pi].starts_with(prefix)) selCellMap.push_back(pi);
+                    }
                 }
                 bool anyCell = false, anyFace = false;
                 std::unordered_set<u32> seen;
@@ -1023,15 +1036,21 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                         const std::string numStr = ck.substr(5);
                         char* ep = nullptr;
                         const long ci = std::strtol(numStr.c_str(), &ep, 10);
-                        if (numStr.empty() || !ep || *ep != '\0' || ci < 0 || static_cast<size_t>(ci) >= entityCellKeys.size()) {
-                            return {false, "Selected cell index out of range"};
+                        u32 uci = kInvalidU32;
+                        if (sel == target) {
+                            if (numStr.empty() || !ep || *ep != '\0' || ci < 0 || static_cast<size_t>(ci) >= entityCellKeys.size()) {
+                                return {false, "Selected cell index out of range"};
+                            }
+                            uci = static_cast<u32>(ci);
+                        } else {
+                            if (numStr.empty() || !ep || *ep != '\0' || ci < 0 || static_cast<size_t>(ci) >= selCellMap.size()) {
+                                return {false, "Selected cell index out of range"};
+                            }
+                            uci = selCellMap[static_cast<size_t>(ci)];
                         }
-                        const u32 uci = static_cast<u32>(ci);
-                        if (seen.insert(uci).second) {
-                            maskCells.push_back(uci);
-                            if (!entityCellKeys[uci].empty()) maskCellKeys.push_back(entityCellKeys[uci]);
-                        }
+                        if (seen.insert(uci).second) maskCells.push_back(uci);
                     } else {
+                        if (sel != target) return {false, "No valid selected faces or cells"};
                         anyFace = true;
                         char* ep = nullptr;
                         const long fi = std::strtol(ck.c_str(), &ep, 10);
@@ -1044,6 +1063,9 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 if (anyCell && anyFace) return {false, "Cannot mix polygon face and spline cell selections"};
                 std::sort(maskFaces.begin(), maskFaces.end());
                 std::sort(maskCells.begin(), maskCells.end());
+                for (u32 uci : maskCells) {
+                    if (!entityCellKeys[uci].empty()) maskCellKeys.push_back(entityCellKeys[uci]);
+                }
                 if (maskFaces.empty() && maskCells.empty()) return {false, "No valid selected faces or cells"};
             }
 
@@ -1054,10 +1076,10 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             newTag.cellKeys     = std::move(maskCellKeys);
             newTag.surfaceName  = std::move(surfSingle);
             newTag.surfaceNames = std::move(surfList);
-            if (!scene.assignMaskedMaterialWithUndo(id, std::move(newTag), meshes))
+            if (!scene.assignMaskedMaterialWithUndo(target, std::move(newTag), meshes))
                 return {false, "Invalid material mask or stale patch selection"};
 
-            return {true, "Assigned masked material", id};
+            return {true, "Assigned masked material", target};
         });
 
     bus.registerCommand(Operation::MaterialSurfaces,
@@ -1274,9 +1296,15 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 return CommandResult::suspendForHostEffects();
             }
 
-            PatchCellIndex index(scene.patchCellKeysForEntity(id));
+            if (meshes && scene.hasReducedPatchMeshes()) (void)scene.ensureFullPatchMeshes(*meshes);
+            const EntityId resolvedTarget = (action == "set" && useSel) ? scene.resolveMaterialSurfaceOwner(id) : id;
+            const EntityId target = resolvedTarget.isValid() ? resolvedTarget : id;
+            const u32 targetSl = scene.toDense(target);
+            const std::string targetHex = scene.guids()[targetSl].toHex();
+
+            PatchCellIndex index(scene.patchCellKeysForEntity(target));
             auto& cellKeys = index.keys;
-            const u32 mi = scene.meshIndices()[sl];
+            const u32 mi = scene.meshIndices()[targetSl];
             const CanonicalMesh* cm = (meshes && mi < meshes->size()) ? &(*meshes)[mi] : nullptr;
 
             auto emitList = [&](const std::vector<u32>* hostSpanPairs = nullptr) {
@@ -1294,19 +1322,19 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     }
                 }
                 auto surfaces = reply::array();
-                if (const auto* defs = scene.namedSurfaces(id)) {
+                if (const auto* defs = scene.namedSurfaces(target)) {
                     for (const auto& d : *defs) {
                         std::vector<std::string> unres;
                         std::vector<u32> resolved, bad;
                         MaterialFaceTag tag;
                         tag.surfaceName = d.name;
-                        scene.resolveMaterialTagCells(id, tag, resolved, nullptr, &unres, &bad, &index);
+                        scene.resolveMaterialTagCells(target, tag, resolved, nullptr, &unres, &bad, &index);
                         reply::item(surfaces, reply::record({{"name", d.name}, {"cells", reply::list(d.cellIndices)},
                             {"cellKeys", reply::list(d.cellKeys)}, {"resolvedCount", resolved.size()},
                             {"unresolvedKeys", reply::list(unres)}, {"valid", unres.empty() && bad.empty()}}));
                     }
                 }
-                auto result = CommandResult::fields({{"id", hashHex}, {"cellCount", cellKeys.size()},
+                auto result = CommandResult::fields({{"id", targetHex}, {"cellCount", cellKeys.size()},
                     {"cells", reply::array()}, {"surfaces", std::move(surfaces)}});
                 const size_t count = spans.size();
                 result.value->view("cells", count, [keys = std::move(cellKeys), spans = std::move(spans)](size_t i, auto& row) {
@@ -1319,10 +1347,10 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
 
                 return emitList();
             }
-            if (action == "validate") return materialReport(scene.validateMaterials(meshes, id), hashHex);
+            if (action == "validate") return materialReport(scene.validateMaterials(meshes, target), targetHex);
 
             std::vector<NamedSurfaceDef> before;
-            if (const auto* cur = scene.namedSurfaces(id)) before = *cur;
+            if (const auto* cur = scene.namedSurfaces(target)) before = *cur;
             std::vector<NamedSurfaceDef> after = before;
 
             if (action == "delete") {
@@ -1340,19 +1368,36 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                         return {false, cellErr, {}, material::statusErrorCode(st)};
                     }
                 } else if (useSel) {
+                    const EntityId sel = scene.selectedEntity();
+                    const bool selMatches = (sel == target) ||
+                        (sel.isValid() && scene.isAlive(sel) && scene.resolveMaterialSurfaceOwner(sel) == target);
+                    if (!selMatches || state->selectedComponents.empty()) return {false, "No selected cells on target entity"};
+                    std::vector<u32> selCellMap;
+                    if (sel != target) {
+                        const std::string prefix = scene.guids()[scene.toDense(sel)].toHex() + "|";
+                        for (u32 pi = 0u; pi < static_cast<u32>(cellKeys.size()); ++pi) {
+                            if (cellKeys[pi].starts_with(prefix)) selCellMap.push_back(pi);
+                        }
+                    }
                     std::unordered_set<u32> seen;
-                    if (scene.selectedEntity() != id || state->selectedComponents.empty()) return {false, "No selected cells on target entity"};
                     for (const auto& ck : state->selectedComponents) {
                         const auto pt = comp_sel::parseSplineToken(ck, comp_sel::Mode::Polygon);
-                        if (pt.kind == comp_sel::SplineTokenKind::Cell && pt.cellIdx < cellKeys.size()) {
-                            if (seen.insert(pt.cellIdx).second) {
-                                def.cellIndices.push_back(pt.cellIdx);
-                                if (!cellKeys[pt.cellIdx].empty()) def.cellKeys.push_back(cellKeys[pt.cellIdx]);
-                            }
+                        if (pt.kind != comp_sel::SplineTokenKind::Cell) continue;
+                        u32 resolvedCi = kInvalidU32;
+                        if (sel == target) {
+                            if (pt.cellIdx < cellKeys.size()) resolvedCi = pt.cellIdx;
+                        } else if (pt.cellIdx < selCellMap.size()) {
+                            resolvedCi = selCellMap[pt.cellIdx];
+                        }
+                        if (resolvedCi != kInvalidU32 && seen.insert(resolvedCi).second) {
+                            def.cellIndices.push_back(resolvedCi);
                         }
                     }
                     if (def.cellIndices.empty()) return {false, "No valid patch cells selected"};
                     std::sort(def.cellIndices.begin(), def.cellIndices.end());
+                    for (u32 ci : def.cellIndices) {
+                        if (!cellKeys[ci].empty()) def.cellKeys.push_back(cellKeys[ci]);
+                    }
                 } else {
                     return {false, "Specify cells or selection:true when defining a named surface"};
                 }
@@ -1363,10 +1408,10 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 if (!replaced) after.push_back(std::move(def));
             }
 
-            const Guid128 ownerGuid = scene.guids()[sl];
-            const u32 origMi = scene.meshIndices()[sl];
+            const Guid128 ownerGuid = scene.guids()[targetSl];
+            const u32 origMi = scene.meshIndices()[targetSl];
             u32 targetMi = origMi;
-            const bool didCow = (meshes && origMi < meshes->size() && isMeshSlotShared(scene, id, origMi));
+            const bool didCow = (meshes && origMi < meshes->size() && isMeshSlotShared(scene, target, origMi));
             if (didCow) {
                 targetMi = static_cast<u32>(meshes->size());
                 meshes->push_back((*meshes)[origMi]);

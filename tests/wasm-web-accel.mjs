@@ -1,4 +1,4 @@
-import {projectView} from './scene-command-plan.mjs';
+import {projectView, sceneCommandPlan} from './scene-command-plan.mjs';
 import {profile as splineProfile} from './spline-profile.mjs';
 // Comprehensive head-to-head parity, error-contract, memory-stability, and performance
 // benchmark suite for all 9 Web CPU-JS -> C++23 WASM acceleration subsystems in the embedded core.
@@ -2491,33 +2491,6 @@ async function main() {
                 assert.throws(() => host.splinePrimitive(type, { [key]: 1e100 }), /expansion storage/i);
             const helix = host.splinePrimitive('helix', { turns: 257.25, pitch: 1 }).data;
             assert.equal(Object.keys(helix.segments).length, 1029, 'a rejected allocation leaves the next profile intact');
-            const runBelt = (args, mode = 'surface') => {
-                const h = host.editorSession();
-                let step = host.editorSessionExec(h, 0, {
-                    name: 'belt.route',
-                    args: mode ? { ...args, create: { mode } } : args
-                }, FrameHash.values);
-                let cage = null;
-                while (step.status === 1) {
-                    const req = step.requests[0];
-                    if (req.params?.phase === 'apply' && req.blob) cage = host.decodeSplineShape(req.blob).data;
-                    step = host.editorSessionExec(h, 1, {
-                        execId: step.execId,
-                        replies: step.requests.map(({ slot, kind }) => ({
-                            slot, kind, ok: true,
-                            data: { hash: 'b1'.repeat(16), name: 'Belt', type: mode === 'spline' ? 'spline' : 'spline_patch' }
-                        }))
-                    }, FrameHash.values);
-                }
-                return { ok: step.ok, data: step.data, cage };
-            };
-            const line = { rollers: [], startAttachment: [0, 0, 0], endAttachment: [100, 0, 0] };
-            const wide = runBelt({ ...line, section: { width: .001 }, approxAngleDeg: 90 }, 'surface');
-            assert.ok(wide.ok && wide.cage);
-            const coordinates = Object.values(wide.cage.vertices).map(p => p[1]);
-            assert.equal(Math.max(...coordinates) - Math.min(...coordinates), .001);
-            assert.equal(runBelt({ ...line, initialTwistDeg: 1e100 }, 'surface').ok, false);
-            assert.equal(runBelt({ rollers: [{ center: [0, 0, 0], pitchRadius: 0 }] }, null).ok, false);
         }
         assert.ok(browserCore.diagnostics().stats.splinePrimitives >= primCases.length, 'browser splinePrimitives stat incremented');
         results.push({ name: 'Spline Profile Primitives (22)', jsMs: jsPrimMs, wasmMs: wasmPrimMs, maxPrimDelta });
@@ -3028,7 +3001,35 @@ async function main() {
             for (const lens of Object.values(t.lengths)) boltLengths += lens.length;
         }
         assert.equal(boltSizes, 71, '71 DIN/ISO bolt sizes');
-        assert.equal(boltLengths, 1422, '1422 DIN/ISO bolt lengths');
+        assert.equal(boltLengths, 1423, '1423 DIN/ISO bolt lengths');
+        assert.deepEqual(cat.washers.DIN9021.M2, {id:2.2, od:7, t:0.8});
+        assert.equal(Object.keys(cat.washers.DIN9021)[0], 'M2');
+        assert.deepEqual(standards.DIN912.lengths.M2, families.DIN912.rows.M2.lengths, 'DIN 912 M2 lengths');
+        assert.ok(standards.DIN912.lengths.M2.includes(30) && !standards.DIN912.lengths.M2.includes(40));
+        const selM2x30 = core.hardwareSelection(8, 'DIN 912', 'M2', 30);
+        assert.equal(selM2x30.size, 'M2');
+        assert.equal(selM2x30.length, 30);
+        const selW9021M2 = core.hardwareSelection(7, 'DIN 9021', 'M2', 0);
+        assert.equal(selW9021M2.size, 'M2');
+        assert.deepEqual(selW9021M2.dimensions, {id:2.2, od:7, t:0.8});
+        const w9021M2Pts = Object.values(core.splinePrimitive('washer', { type: 'DIN 9021', size: 'M2', 'angle approximation': 20 }, true).data.vertices);
+        const w9021M2Radii = w9021M2Pts.map(([x, , z]) => Math.hypot(x, z));
+        const w9021M2Y = w9021M2Pts.map(([, y]) => y);
+        assert.ok(Math.abs(Math.max(...w9021M2Radii) * 2 - 7) < 1e-6 && Math.abs(Math.min(...w9021M2Radii) * 2 - 2.2) < 1e-6 &&
+            Math.abs(Math.min(...w9021M2Y)) < 1e-6 && Math.abs(Math.max(...w9021M2Y) - 0.8) < 1e-6, 'DIN 9021 M2 geometry dimensions');
+        const b912M2x30Y = Object.values(core.splinePrimitive('bolt', { type: 'DIN 912', size: 'M2', length: 30, 'angle approximation': 20 }, true).data.vertices).map(([, y]) => y);
+        assert.ok(Math.abs(Math.max(...b912M2x30Y) - 2) < 1e-6 && Math.abs(Math.min(...b912M2x30Y) + 30) < 1e-6, 'DIN 912 M2 x 30 geometry height');
+        const {create: hwCreate} = sceneCommandPlan(core);
+        const createdM2x30 = hwCreate({ type: 'bolt', params: { type: 'DIN 912', size: 'M2', length: 30 } });
+        assert.equal(createdM2x30.params.type, 'DIN 912');
+        assert.equal(createdM2x30.params.size, 'M2');
+        assert.equal(createdM2x30.params.length, 30);
+        const createdW9021M2 = hwCreate({ type: 'washer', params: { type: 'DIN 9021', size: 'M2' } });
+        assert.equal(createdW9021M2.params.type, 'DIN 9021');
+        assert.equal(createdW9021M2.params.size, 'M2');
+        assert.throws(() => hwCreate({ type: 'bolt', params: { type: 'DIN 912', size: 'M2', length: 40 } }), { code: 'INVALID_ARGUMENT' });
+        assert.equal(core.hardwareAutoName('bolt', { type: 'DIN 912', size: 'M2', length: 30 }), 'DIN 912 M2*30');
+        assert.equal(core.hardwareAutoName('washer', { type: 'DIN 9021', size: 'M2' }), 'DIN 9021 M2');
         assert.equal(core.hardwareAutoName('bolt', { type: 'DIN 912', size: 'M6', length: 20 }), 'DIN 912 M6*20');
         assert.equal(loader.hardwareAutoName('bolt', { type: 'DIN 912', size: 'M6', length: 20 }), 'DIN 912 M6*20');
         assert.equal(core.hardwareAutoName('nut', { type: 'T-slot slide', size: '5/M3' }), 'T-slot slide 5/M3');
@@ -3399,7 +3400,7 @@ async function main() {
             const kSrc = HTML.match(/<script id="frame-spline-kernel" type="text\/plain">([\s\S]*?)<\/script>/)[1];
             const wSrc = HTML.match(/<script id="frame-spline-worker" type="text\/plain">([\s\S]*?)<\/script>/)[1];
             const workerBindings=browserCore.splineWorkerRuntimeSource();
-            assert.ok(!/FrameSplineKernel|generatedCellPlans|frame_wasm_spline_insert_v1|frame_wasm_stock_audit/.test(workerBindings+wSrc),
+            assert.ok(!/FrameSplineKernel|generatedCellPlans|frame_wasm_spline_insert_v1/.test(workerBindings+wSrc),
                 'workers use shared WASM bindings without editor handlers');
             assert.ok(!/buildSurface|frame_wasm_spline_build_surface/.test(wSrc + workerBindings), 'no second surface worker for recognition');
             assert.ok(!/prepareFresh|assembleDelta|buildBatch|assembleSurface/.test(wSrc), 'worker does not own geometry assembly');
@@ -4141,7 +4142,7 @@ async function main() {
             // Source hygiene: handwritten JS numeric parser removed, 18 Slang WGSL blocks present (13 math/UI + 5 Unite compute)
             assert.equal(HTML.includes('const NUMERIC_FUNCTIONS='), false, 'Superseded JS NUMERIC_FUNCTIONS still present in index.html');
             const slangBlocks = HTML.match(/\/\/ BEGIN GENERATED SLANG WGSL \(/g) || [];
-            assert.equal(slangBlocks.length, 18, `Expected 18 generated Slang WGSL blocks in index.html, got ${slangBlocks.length}`);
+            assert.equal(slangBlocks.length, 19, `Expected 19 generated Slang WGSL blocks in index.html, got ${slangBlocks.length}`);
             for (const [sid, bid] of [
                 ['frame-unite-wgsl', 'unite-raster'],
                 ['frame-unite-filter', 'unite-filter'],
@@ -4296,7 +4297,7 @@ async function main() {
             results.push({ name: 'Phase 5c Core Anim/Expr/Target/Auth', wasmMs: dt5c });
         }
 
-        // --- Subsystem 33: Clearance 3D/Swept, Belt Pitch-Line Routing & Stock Cut-Layout Audit ---
+        // --- Subsystem 33: Clearance 3D/Swept ---
         const memClearA = [{
             id: 'stripA',
             positions: Float32Array.of(-100,0,-5, 100,0,-5, 100,0,5, -100,0,5),
@@ -4313,119 +4314,14 @@ async function main() {
         const memGap = () => measureParts(measureClearance, {
             direction: [0, 1, 0], hasSweep: true, travelMin: 0, travelMax: 10, clearanceMargin: 1.0
         }, [{meshes: memClearA}, {meshes: memClearB}], true);
-        const memBeltInput = {
-            closed: false,
-            startAttachment: [60, 0, 90],
-            endAttachment: [100, 0, 90],
-            rollers: [
-                { id: 'GL', center: [0, 0, 100], axis: [0, 1, 0], pitchRadius: 10, side: 'tooth', wrapSign: 1 },
-                { id: 'MA', center: [0, 0, 0],   axis: [0, 1, 0], pitchRadius: 10, side: 'tooth', wrapSign: 1 },
-                { id: 'BR', center: [400, 0, 0], axis: [0, 1, 0], pitchRadius: 10, side: 'tooth', wrapSign: 1 },
-                { id: 'FR', center: [400, 0, 400], axis: [0, 1, 0], pitchRadius: 10, side: 'tooth', wrapSign: 1 },
-                { id: 'GR', center: [400, 0, 100], axis: [0, 1, 0], pitchRadius: 10, side: 'tooth', wrapSign: 1 }
-            ]
-        };
-        const mkStockRect = (x0, z0, x1, z1) => ({
-            version: 2, next: 5, approximation: { angle: 10 },
-            vertices: { v0: [x0, 0, z0], v1: [x1, 0, z0], v2: [x1, 0, z1], v3: [x0, 0, z1] },
-            segments: {
-                e0: { id: 'e0', a: 'v0', b: 'v1', ha: [0,0,0], hb: [0,0,0], soft: false },
-                e1: { id: 'e1', a: 'v1', b: 'v2', ha: [0,0,0], hb: [0,0,0], soft: false },
-                e2: { id: 'e2', a: 'v2', b: 'v3', ha: [0,0,0], hb: [0,0,0], soft: false },
-                e3: { id: 'e3', a: 'v3', b: 'v0', ha: [0,0,0], hb: [0,0,0], soft: false }
-            },
-            sequences: [{ id: 'q0', first: 'v0', segments: ['e0', 'e1', 'e2', 'e3'], closed: true }],
-            freeHandles: {}
-        });
-        const stockGuid = tag => {
-            let hex = '';
-            for (let i = 0; i < tag.length; i++) hex += tag.charCodeAt(i).toString(16).padStart(2, '0');
-            return hex.padEnd(32, '0').slice(0, 32);
-        };
-        const stockRows = suffix => [
-            { nativeHash: stockGuid('sh' + suffix), type: 'spline', name: 'Sheet' + suffix, cage: mkStockRect(0, 0, 1000, 1000) },
-            { nativeHash: stockGuid('c' + suffix), type: 'spline', parent: stockGuid('sh' + suffix), name: 'Installed', cage: mkStockRect(10, 10, 510, 510) },
-            { nativeHash: stockGuid('c' + (suffix + 1)), type: 'spline', parent: stockGuid('sh' + suffix), name: 'Spare', cage: mkStockRect(512, 10, 712, 510) },
-            { nativeHash: stockGuid('ext' + suffix), type: 'instance', source: stockGuid('c' + suffix), name: 'Ext' + suffix }
-        ];
-        const memStockInput = stockRows(1);
-        const sessionKinds = core.creationCatalog().sessionKinds;
-        const memBeltSession = (args, mode = 'spline') => {
-            const h = core.editorSession();
-            let step = core.editorSessionExec(h, 0, { name: 'belt.route', args: { ...args, create: { mode } } }, FrameHash.values);
-            let cage = null;
-            while (step.status === 1) {
-                const req = step.requests[0];
-                if (req.params?.phase === 'apply' && req.blob) cage = core.decodeSplineShape(req.blob).data;
-                step = core.editorSessionExec(h, 1, {
-                    execId: step.execId,
-                    replies: step.requests.map(({ slot, kind }) => ({
-                        slot, kind, ok: true,
-                        data: { hash: 'b2'.repeat(16), name: 'Belt', type: mode === 'spline' ? 'spline' : 'spline_patch' }
-                    }))
-                }, FrameHash.values);
-            }
-            return { ok: step.ok, pitchLengthMm: step.data?.pitchLengthMm, cage };
-        };
-        const memStock = (rows = memStockInput, opts = {}) => {
-            const h = core.editorSession();
-            const byHash = new Map(rows.map(r => [r.nativeHash, r]));
-            const entities = rows.map(r => ({
-                guid: r.nativeHash,
-                parentGuid: r.parent || '',
-                kind: sessionKinds.get(r.type),
-                sourceGuid: r.source || '',
-                name: r.name || ''
-            }));
-            assert.equal(core.editorSessionHost(h, 10, { sectionMask: 4, flags: 1, entities }, FrameHash.values).ok, true);
-            let step = core.editorSessionExec(h, 0, { name: 'stock.audit', args: { cutterAllowance: 3.175, ...opts } }, FrameHash.values);
-            while (step.status === 1) {
-                step = core.editorSessionExec(h, 1, {
-                    execId: step.execId,
-                    replies: step.requests.map(({ slot, kind, params }) => ({
-                        slot, kind, ok: true,
-                        data: {
-                            cages: (params?.cageIds || []).map(id => {
-                                const c = byHash.get(id)?.cage;
-                                return c ? core.encodeSplineShape({ type: 'spline', params: {}, data: c }) : null;
-                            }),
-                            occurrences: (params?.occurrenceIds || []).map(() => 0)
-                        }
-                    }))
-                }, FrameHash.values);
-            }
-            if (!step.ok) throw Error(step.message || 'Stock audit failed');
-            return step.data;
-        };
         {
             const t33 = performance.now();
             const {closest: c, sweep: sw, signedGapMm} = memGap();
             assert.ok(c && !c.intersecting && Math.abs(c.distance - 4.5) < 1e-5);
             assert.equal(signedGapMm, c.distance);
             assert.ok(sw.valid && !sw.clear && sw.firstContact?.hit && Math.abs(sw.firstContact.travel - 3.5) < 1e-2);
-            const br1 = memBeltSession(memBeltInput, 'spline');
-            const br2 = memBeltSession({ ...memBeltInput, startAttachment: [300, 0, 290], endAttachment: [340, 0, 290], rollers: memBeltInput.rollers.map((r, i) => (i === 0 || i === 4) ? { ...r, center: [r.center[0], 0, 300] } : r) }, 'surface');
-            assert.ok(br1.ok && br2.ok && Math.abs(br1.pitchLengthMm - br2.pitchLengthMm) < 1e-6 && br1.cage && br2.cage, 'belt.route 4-corner invariance + cages');
-            const batch = memStock();
-            assert.ok(batch.ok && batch.summary.sheetCount === 1 && batch.summary.violationCount === 1);
-            const [st] = batch.sheets;
-            assert.ok(st.ok && Math.abs(st.installedYieldPct - 25) < 0.05 && Math.abs(st.spareYieldPct - 10) < 0.05 && st.clearanceViolations.length === 1, `stock.audit=${JSON.stringify(st)}`);
-            assert.equal(st.contours[0].consumed, true);
-            assert.deepEqual(st.contours[0].consumerIds, [stockGuid('ext1')]);
-            assert.equal(st.contours[1].spare, true);
-            assert.equal(batch.spares[0].id, stockGuid('c2'));
-            assert.deepEqual(batch.clearanceViolations, [{ sheetId: st.id, sheetName: st.name, ...st.clearanceViolations[0] }]);
-            assert.ok(Math.abs(batch.clearanceViolations[0].gapMm - 2) < 1e-5);
-            const checked = memStock([...memStockInput, { nativeHash: stockGuid('ignored'), type: 'group', name: 'Ignored' }, ...stockRows(3)],
-                { edgeAllowance: 11, checkSheetEdge: true });
-            assert.deepEqual(checked.sheets.map(s => s.id), [stockGuid('sh1'), stockGuid('sh3')]);
-            assert.equal(checked.summary.totalYieldPct, st.totalYieldPct);
-            assert.deepEqual(checked.spares.map(s => s.sheetId), [stockGuid('sh1'), stockGuid('sh3')]);
-            assert.deepEqual(checked.clearanceViolations.map(v => v.kind),
-                ['contour-edge', 'contour-edge', 'contour-contour', 'contour-edge', 'contour-edge', 'contour-contour']);
-            assert.throws(() => memStock(memStockInput, { edgeAllowance: -1 }), /nonnegative/);
             const dt33 = performance.now() - t33;
-            results.push({ name: 'Clearance / Belt / Stock Kernels', wasmMs: dt33 });
+            results.push({ name: 'Clearance Kernel', wasmMs: dt33 });
         }
         const surface = surfaceHarness(core, box.positions, box.indices, [1,0,0, 0,1,0, 0,0,1]);
         const runAllOnce = async () => {
@@ -4533,8 +4429,6 @@ async function main() {
                 core.orientTargetWorldFrame(memAffMat, null, [100, 50, -25], true);
                 core.authorValidateText('owner', 'scene');
                 memGap();
-                memBeltSession(memBeltInput, 'spline');
-                memStock();
             }
         };
         for (let i = 0; i < 5; i++) await runAllOnce();
