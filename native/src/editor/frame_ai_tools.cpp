@@ -234,6 +234,76 @@ bool ai_detail::setPlantProperty(plants::PlantParams& p, std::string_view key, c
 
 namespace {
 
+constexpr i64 kMaxSafeJsInt = 9007199254740991ll;
+
+bool hasNonWhitespace(std::string_view s) noexcept {
+    for (unsigned char c : s) {
+        if (c > 0x20u) return true;
+    }
+    return false;
+}
+
+bool hasAsciiControl(std::string_view s) noexcept {
+    for (unsigned char c : s) {
+        if (c < 0x20u) return true;
+    }
+    return false;
+}
+
+std::string_view pathLeafName(std::string_view p) noexcept {
+    const size_t slash = p.find_last_of("/\\");
+    return (slash == std::string_view::npos) ? p : p.substr(slash + 1u);
+}
+
+bool equalsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0u; i < a.size(); ++i) {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+bool endsWithIgnoreCaseAscii(std::string_view s, std::string_view suffix) noexcept {
+    return s.size() >= suffix.size() &&
+           equalsIgnoreCaseAscii(s.substr(s.size() - suffix.size()), suffix);
+}
+
+bool parseLoopbackFileHostUrl(std::string_view raw, std::string& outCanonical) {
+    outCanonical.clear();
+    while (!raw.empty() && static_cast<unsigned char>(raw.front()) <= 0x20u) raw.remove_prefix(1u);
+    while (!raw.empty() && static_cast<unsigned char>(raw.back()) <= 0x20u) raw.remove_suffix(1u);
+    if (raw.size() < 7u || !equalsIgnoreCaseAscii(raw.substr(0u, 7u), "http://")) return false;
+    std::string_view rest = raw.substr(7u);
+    constexpr std::string_view kHostPrefix = "127.0.0.1:";
+    if (!rest.starts_with(kHostPrefix)) return false;
+    rest.remove_prefix(kHostPrefix.size());
+    const size_t slash = rest.find('/');
+    if (slash == std::string_view::npos || slash == 0u) return false;
+    const std::string_view portSv = rest.substr(0u, slash);
+    u32 port = 0u;
+    for (char ch : portSv) {
+        if (ch < '0' || ch > '9') return false;
+        port = port * 10u + static_cast<u32>(ch - '0');
+        if (port > 65535u) return false;
+    }
+    if (port == 0u || port == 80u) return false;
+    if (rest.substr(slash) != "/frame-file/v1/") return false;
+    outCanonical = "http://127.0.0.1:" + std::to_string(port) + "/frame-file/v1/";
+    return true;
+}
+
+bool isLowerHex64(std::string_view s) noexcept {
+    if (s.size() != 64u) return false;
+    for (char ch : s) {
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
+    }
+    return true;
+}
+
 bool patchPlant(plants::PlantParams& p, const FrameValue& params) {
     const FrameValue* type = params.findKey("type");
     if (!type) type = params.findKey("preset");
@@ -2047,7 +2117,30 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(Operation::SceneDelete,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                auto* fx = state->effects;
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(applySlot)) return finishHostReply(*rep);
+                const auto& targets = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+                if (targets.empty()) return CommandResult::fields({{"deleted", reply::array()}});
+                std::vector<std::string> deletedHex;
+                deletedHex.reserve(targets.size());
+                std::unordered_set<u64> seen;
+                seen.reserve(targets.size());
+                for (EntityId id : targets) {
+                    if (!id.isValid() || !scene.isAlive(id)) {
+                        return {false, "Entity not alive", {}, "NOT_FOUND"};
+                    }
+                    if (seen.insert(id.raw).second) {
+                        deletedHex.push_back(scene.guids()[scene.toDense(id)].toHex());
+                    }
+                }
+                auto idsArr = reply::array(deletedHex.size());
+                for (const auto& hex : deletedHex) reply::item(idsArr, hex);
+                fx->queueRequest(applySlot, reply::record({
+                    {"phase", "apply"},
+                    {"ids", std::move(idsArr)}
+                }));
+                return CommandResult::suspendForHostEffects();
             }
             const auto& targets = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             if (targets.empty()) return CommandResult::fields({{"deleted", reply::array()}});
@@ -2870,9 +2963,13 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         });
 
     bus.registerCommand(Operation::Inspect,
-        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs&) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                auto* fx = state->effects;
+                const u32 querySlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(querySlot)) return finishHostReply(*rep);
+                fx->queueRequest(querySlot, reply::record({{"phase", "query"}}));
+                return CommandResult::suspendForHostEffects();
             }
             u64 totalVerts = 0, totalTris = 0, totalMeshes = 0;
             const auto& mats = scene.materials();
@@ -3260,7 +3357,36 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(Operation::Connect,
         [&scene, meshes, state, localize, runConvertOne, mergeSplineCagesInFrame, connectMeshList](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                auto* fx = state->effects;
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(applySlot)) return finishHostReply(*rep);
+                const auto& list = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+                if (list.empty()) {
+                    return {false, "Choose convertible geometry", {}, "UNSUPPORTED"};
+                }
+                std::vector<std::string> idsHex;
+                idsHex.reserve(list.size());
+                std::unordered_set<u64> seen;
+                seen.reserve(list.size());
+                for (EntityId id : list) {
+                    if (!id.isValid() || !scene.isAlive(id)) {
+                        return {false, "Entity not alive", {}, "NOT_FOUND"};
+                    }
+                    const u32 sl = scene.toDense(id);
+                    if (!convert::isConnectableKind(scene.kinds()[sl])) {
+                        return {false, "Choose convertible geometry", {}, "UNSUPPORTED"};
+                    }
+                    if (seen.insert(id.raw).second) {
+                        idsHex.push_back(scene.guids()[sl].toHex());
+                    }
+                }
+                auto idsArr = reply::array(idsHex.size());
+                for (const auto& hex : idsHex) reply::item(idsArr, hex);
+                fx->queueRequest(applySlot, reply::record({
+                    {"phase", "apply"},
+                    {"ids", std::move(idsArr)}
+                }));
+                return CommandResult::suspendForHostEffects();
             }
             using namespace convert;
             const auto& list = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
@@ -3665,16 +3791,38 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(Operation::Convert,
         [&scene, meshes, state, runConvertOne](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                auto* fx = state->effects;
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(applySlot)) return finishHostReply(*rep);
+                const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+                if (!id.isValid() || !scene.isAlive(id)) {
+                    return {false, "Entity not alive", {}, "NOT_FOUND"};
+                }
+                const u32 sl = scene.toDense(id);
+                if (convert::classifyConvert(scene.kinds()[sl], 0u, true) == convert::ConvertAction::Unsupported) {
+                    return {false, "Object cannot be converted", {}, "UNSUPPORTED"};
+                }
+                fx->queueRequest(applySlot, reply::record({
+                    {"phase", "apply"},
+                    {"id", scene.guids()[sl].toHex()}
+                }));
+                return CommandResult::suspendForHostEffects();
             }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             return runConvertOne(id);
         });
 
     bus.registerCommand(Operation::SceneNew,
-        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs&) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                auto* fx = state->effects;
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(applySlot)) {
+                    if (rep->ok) state->clearExportHandles();
+                    return finishHostReply(*rep);
+                }
+                fx->queueRequest(applySlot, reply::record({{"phase", "apply"}}));
+                return CommandResult::suspendForHostEffects();
             }
             if (state->viewport.onNewScene) {
                 auto res = state->viewport.onNewScene();
@@ -3952,13 +4100,32 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         return !(strict && !outWarns.empty());
     };
     bus.registerCommand(Operation::SceneSave,
-        [&scene, meshes, state, doSaveHash, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
+        [meshes, state, doSaveHash, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                auto* fx = state->effects;
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(applySlot)) return finishHostReply(*rep);
+                const auto* explicitPath = CommandBus::getArg<std::string>(args, "path");
+                if (explicitPath) {
+                    if (!hasNonWhitespace(*explicitPath) || hasAsciiControl(*explicitPath)) {
+                        return {false, "A nonempty local path is required", {}, "INVALID_ARGUMENT"};
+                    }
+                    const std::string_view leaf = pathLeafName(*explicitPath);
+                    if (leaf.empty() || !endsWithIgnoreCaseAscii(leaf, ".hash")) {
+                        return {false, "Project target must end in .hash", {}, "INVALID_ARGUMENT"};
+                    }
+                }
+                const bool strict = CommandBus::getArg<bool>(args, "strictMaterials") && *CommandBus::getArg<bool>(args, "strictMaterials");
+                auto req = reply::object(3);
+                reply::field(req, "phase", "apply");
+                if (explicitPath) reply::field(req, "path", *explicitPath);
+                reply::field(req, "strictMaterials", strict);
+                fx->queueRequest(applySlot, std::move(req));
+                return CommandResult::suspendForHostEffects();
+            }
             std::vector<MaterialDiagnosticWarning> warns;
             if (!checkStrictMaterialsBeforeSave(args, warns)) {
                 return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
-            }
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
             }
             const auto* explicitPath = CommandBus::getArg<std::string>(args, "path");
             const std::string p = (explicitPath && !explicitPath->empty())
@@ -3976,12 +4143,81 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
     bus.registerCommand(Operation::SceneSaveAs,
         [&bus, &scene, meshes, state, doSaveHash, exportHashBytesForIds, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                auto* fx = state->effects;
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(applySlot)) return finishHostReply(*rep);
+                const auto* pathArg = CommandBus::getArg<std::string>(args, "path");
+                const auto* nameArg = CommandBus::getArg<std::string>(args, "name");
+                const auto* idsArg = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+                const auto* incArg = CommandBus::getArg<bool>(args, "includeData");
+                const auto* dlArg = CommandBus::getArg<bool>(args, "download");
+                const auto* createOnlyArg = CommandBus::getArg<bool>(args, "createOnly");
+                const bool strict = CommandBus::getArg<bool>(args, "strictMaterials") && *CommandBus::getArg<bool>(args, "strictMaterials");
+                if (pathArg) {
+                    if (nameArg || idsArg || incArg || dlArg) {
+                        return {false, "Provide path and optional createOnly/strictMaterials for a bound Save As", {}, "INVALID_ARGUMENT"};
+                    }
+                    if (!hasNonWhitespace(*pathArg) || hasAsciiControl(*pathArg)) {
+                        return {false, "A nonempty local path is required", {}, "INVALID_ARGUMENT"};
+                    }
+                    const std::string_view leaf = pathLeafName(*pathArg);
+                    if (leaf.empty() || !endsWithIgnoreCaseAscii(leaf, ".hash")) {
+                        return {false, "Project target must end in .hash", {}, "INVALID_ARGUMENT"};
+                    }
+                    auto req = reply::object(4);
+                    reply::field(req, "phase", "apply");
+                    reply::field(req, "path", *pathArg);
+                    if (createOnlyArg) reply::field(req, "createOnly", *createOnlyArg);
+                    reply::field(req, "strictMaterials", strict);
+                    fx->queueRequest(applySlot, std::move(req));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (createOnlyArg) {
+                    return {false, "createOnly requires an authorized path", {}, "INVALID_ARGUMENT"};
+                }
+                const bool hasFilterIds = (idsArg != nullptr);
+                if (hasFilterIds && idsArg->empty()) {
+                    return {false, "ids must not be empty", {}, "INVALID_ARGUMENT"};
+                }
+                std::string policyErr;
+                if (io::policy::validateExportRequest(
+                        "hash", nameArg ? std::string_view(*nameArg) : std::string_view{},
+                        hasFilterIds, false, 0u, false, &policyErr) != io::policy::FileError::Ok) {
+                    return {false, policyErr.empty() ? "Expected a filename ending in .hash" : policyErr,
+                            {}, "INVALID_ARGUMENT"};
+                }
+                std::vector<std::string> idsHex;
+                if (hasFilterIds) {
+                    idsHex.reserve(idsArg->size());
+                    std::unordered_set<u64> seen;
+                    seen.reserve(idsArg->size());
+                    for (EntityId id : *idsArg) {
+                        if (!id.isValid() || !scene.isAlive(id)) {
+                            return {false, "Entity not alive", {}, "NOT_FOUND"};
+                        }
+                        if (seen.insert(id.raw).second) {
+                            idsHex.push_back(scene.guids()[scene.toDense(id)].toHex());
+                        }
+                    }
+                }
+                auto req = reply::object(6);
+                reply::field(req, "phase", "apply");
+                if (nameArg && !nameArg->empty()) reply::field(req, "name", *nameArg);
+                if (hasFilterIds) {
+                    auto idsArr = reply::array(idsHex.size());
+                    for (const auto& hex : idsHex) reply::item(idsArr, hex);
+                    reply::field(req, "ids", std::move(idsArr));
+                }
+                reply::field(req, "includeData", incArg && *incArg);
+                reply::field(req, "download", dlArg && *dlArg);
+                reply::field(req, "strictMaterials", strict);
+                fx->queueRequest(applySlot, std::move(req));
+                return CommandResult::suspendForHostEffects();
+            }
             std::vector<MaterialDiagnosticWarning> warns;
             if (!checkStrictMaterialsBeforeSave(args, warns)) {
                 return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
-            }
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
             }
             const bool createOnly = CommandBus::getArg<bool>(args, "createOnly") && *CommandBus::getArg<bool>(args, "createOnly");
             const auto* idsArg = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
@@ -4006,6 +4242,66 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
     bus.registerCommand(Operation::SceneExport,
         [&bus, &scene, meshes, state, exportHashBytesForIds](const CommandArgs& args) -> CommandResult {
+            if (!meshes && state->effects) {
+                auto* fx = state->effects;
+                const u32 querySlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(querySlot)) return finishHostReply(*rep);
+                std::string fmt = CommandBus::getArg<std::string>(args, "format")
+                    ? toLowerCopy(*CommandBus::getArg<std::string>(args, "format"))
+                    : std::string("hash");
+                if (!fmt.empty() && fmt[0] == '.') fmt.erase(0, 1);
+                if (fmt.empty()) fmt = "hash";
+                if (fmt != "hash" && fmt != "stl" && fmt != "glb" && fmt != "ply" &&
+                    fmt != "vtk" && fmt != "3mf" && fmt != "html") {
+                    return {false, "Unsupported export format: " + fmt, {}, "INVALID_ARGUMENT"};
+                }
+                const auto* nameArg = CommandBus::getArg<std::string>(args, "name");
+                const auto* idsArg = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+                const bool hasFilterIds = (idsArg != nullptr);
+                if (hasFilterIds && idsArg->empty()) {
+                    return {false, "ids must not be empty", {}, "INVALID_ARGUMENT"};
+                }
+                std::string policyErr;
+                if (io::policy::validateExportRequest(
+                        fmt, nameArg ? std::string_view(*nameArg) : std::string_view{},
+                        hasFilterIds, false, 0u, false, &policyErr) != io::policy::FileError::Ok) {
+                    return {false, policyErr.empty() ? ("Expected a filename ending in ." + fmt) : policyErr,
+                            {}, "INVALID_ARGUMENT"};
+                }
+                std::vector<std::string> idsHex;
+                if (hasFilterIds) {
+                    idsHex.reserve(idsArg->size());
+                    std::unordered_set<u64> seen;
+                    seen.reserve(idsArg->size());
+                    for (EntityId id : *idsArg) {
+                        if (!id.isValid() || !scene.isAlive(id)) {
+                            return {false, "Entity not alive", {}, "NOT_FOUND"};
+                        }
+                        if (seen.insert(id.raw).second) {
+                            idsHex.push_back(scene.guids()[scene.toDense(id)].toHex());
+                        }
+                    }
+                }
+                const bool includeData = CommandBus::getArg<bool>(args, "includeData") && *CommandBus::getArg<bool>(args, "includeData");
+                const bool transfer = CommandBus::getArg<bool>(args, "transfer") && *CommandBus::getArg<bool>(args, "transfer");
+                const bool download = CommandBus::getArg<bool>(args, "download") && *CommandBus::getArg<bool>(args, "download");
+                const bool strict = CommandBus::getArg<bool>(args, "strictMaterials") && *CommandBus::getArg<bool>(args, "strictMaterials");
+                auto req = reply::object(8);
+                reply::field(req, "phase", "query");
+                reply::field(req, "format", fmt);
+                if (nameArg && !nameArg->empty()) reply::field(req, "name", *nameArg);
+                if (hasFilterIds) {
+                    auto idsArr = reply::array(idsHex.size());
+                    for (const auto& hex : idsHex) reply::item(idsArr, hex);
+                    reply::field(req, "ids", std::move(idsArr));
+                }
+                reply::field(req, "includeData", includeData);
+                reply::field(req, "transfer", transfer);
+                reply::field(req, "download", download);
+                reply::field(req, "strictMaterials", strict);
+                fx->queueRequest(querySlot, std::move(req));
+                return CommandResult::suspendForHostEffects();
+            }
             std::vector<MaterialDiagnosticWarning> warns = scene.validateMaterials(meshes);
             const bool strict = CommandBus::getArg<bool>(args, "strictMaterials") && *CommandBus::getArg<bool>(args, "strictMaterials");
             std::string fmt = CommandBus::getArg<std::string>(args, "format") ? toLowerCopy(*CommandBus::getArg<std::string>(args, "format")) : "hash";
@@ -4021,9 +4317,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
             if (pst != io::policy::FileError::Ok) {
                 return {false, policyErr};
-            }
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
             }
             if (bus.beforeSave) bus.beforeSave(fmt);
             // Resolve uncached FileInstances before export.
@@ -4099,12 +4392,31 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         });
 
     bus.registerCommand(Operation::SceneExportRead,
-        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+        [meshes, state](const CommandArgs& args) -> CommandResult {
             const std::string& idS = *CommandBus::getArg<std::string>(args, "id");
             auto it = state->exportHandles.find(idS);
             if (it == state->exportHandles.end()) {
                 if (!meshes && state->effects) {
-                    return suspendHostCommand(*state, scene, args);
+                    auto* fx = state->effects;
+                    const u32 querySlot = fx->nextRequestSlot();
+                    if (auto* rep = fx->replyFor(querySlot)) return finishHostReply(*rep);
+                    const auto* offset = CommandBus::getArg<i64>(args, "offset");
+                    const auto* length = CommandBus::getArg<i64>(args, "length");
+                    const i64 offI = offset ? *offset : 0;
+                    const i64 lenI = length ? *length : static_cast<i64>(1024 * 1024);
+                    if (offI < 0 || lenI <= 0 || offI > kMaxSafeJsInt || lenI > kMaxSafeJsInt) {
+                        return {false, "Offset exceeds file size or length <= 0", {}, "INVALID_ARGUMENT"};
+                    }
+                    if (idS.empty()) {
+                        return {false, "Export transfer not found", {}, "NOT_FOUND"};
+                    }
+                    fx->queueRequest(querySlot, reply::record({
+                        {"phase", "query"},
+                        {"id", idS},
+                        {"offset", offI},
+                        {"length", lenI}
+                    }));
+                    return CommandResult::suspendForHostEffects();
                 }
                 return {false, "Export handle not found"};
             }
@@ -4152,9 +4464,23 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const auto* limit = CommandBus::getArg<i64>(args, "limit");
             const auto* cursor = CommandBus::getArg<i64>(args, "cursor");
             if ((offset && *offset < 0) || (limit && *limit < 1) || (cursor && *cursor < 0))
-                return {false, "Invalid file change range"};
+                return {false, "Invalid file change range", {}, "INVALID_ARGUMENT"};
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                auto* fx = state->effects;
+                const u32 querySlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(querySlot)) return finishHostReply(*rep);
+                const i64 offI = offset ? *offset : 0;
+                const i64 limI = limit ? *limit : 50;
+                if (offI > kMaxSafeJsInt || limI > kMaxSafeJsInt || (cursor && *cursor > kMaxSafeJsInt)) {
+                    return {false, "Invalid file change range", {}, "INVALID_ARGUMENT"};
+                }
+                auto req = reply::object(4);
+                reply::field(req, "phase", "query");
+                reply::field(req, "offset", offI);
+                reply::field(req, "limit", limI);
+                if (cursor) reply::field(req, "cursor", *cursor);
+                fx->queueRequest(querySlot, std::move(req));
+                return CommandResult::suspendForHostEffects();
             }
             if (!state->fileRuntime) return {false, "File runtime unavailable"};
             return CommandResult::data(state->fileRuntime->projectChanges(scene,
@@ -4183,7 +4509,20 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(Operation::SceneFileReload,
         [&bus, &scene, meshes, state](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                auto* fx = state->effects;
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(applySlot)) return finishHostReply(*rep);
+                const std::string& reqBase = *CommandBus::getArg<std::string>(args, "baseVersion");
+                const std::string& reqVer  = *CommandBus::getArg<std::string>(args, "version");
+                if (hasAsciiControl(reqBase) || hasAsciiControl(reqVer)) {
+                    return {false, "Invalid reload version token", {}, "INVALID_ARGUMENT"};
+                }
+                fx->queueRequest(applySlot, reply::record({
+                    {"phase", "apply"},
+                    {"baseVersion", reqBase},
+                    {"version", reqVer}
+                }));
+                return CommandResult::suspendForHostEffects();
             }
             if (!state->fileRuntime) return {false, "File runtime unavailable"};
             const std::string rp = state->fileRuntime->rootScenePathUtf8();
@@ -4202,14 +4541,32 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         });
 
     bus.registerCommand(Operation::SceneFileRequest,
-        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+        [meshes, state](const CommandArgs& args) -> CommandResult {
             const std::string& act = *CommandBus::getArg<std::string>(args, "action");
             std::string reqErr;
             if (io::policy::validateFileRequest(act, &reqErr) != io::policy::FileError::Ok) {
-                return {false, reqErr + ": " + act};
+                return {false, reqErr + ": " + act, {}, "INVALID_ARGUMENT"};
             }
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                auto* fx = state->effects;
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(applySlot)) return finishHostReply(*rep);
+                if (act != "open" && act != "saveAs" && act != "save") {
+                    return {false, "Expected open, saveAs or save", {}, "INVALID_ARGUMENT"};
+                }
+                const auto* nameArg = CommandBus::getArg<std::string>(args, "name");
+                if (nameArg) {
+                    if (act != "saveAs" || nameArg->empty() || nameArg->size() > 255u ||
+                        io::policy::validateExportRequest("hash", *nameArg, false, false, 0u, false) != io::policy::FileError::Ok) {
+                        return {false, "name must be a .hash filename without a path, for saveAs only", {}, "INVALID_ARGUMENT"};
+                    }
+                }
+                auto req = reply::object(3);
+                reply::field(req, "phase", "apply");
+                reply::field(req, "action", act);
+                if (nameArg) reply::field(req, "name", *nameArg);
+                fx->queueRequest(applySlot, std::move(req));
+                return CommandResult::suspendForHostEffects();
             }
             state->requestedFilePath = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : act;
             state->pendingFileReq    = true;
@@ -4229,7 +4586,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(Operation::SceneFileSync,
         [&bus, &scene, meshes, state](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                auto* fx = state->effects;
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(applySlot)) return finishHostReply(*rep);
+                const bool verify = CommandBus::getArg<bool>(args, "verify") && *CommandBus::getArg<bool>(args, "verify");
+                fx->queueRequest(applySlot, reply::record({
+                    {"phase", "apply"},
+                    {"verify", verify}
+                }));
+                return CommandResult::suspendForHostEffects();
             }
             auto& files = *state->fileRuntime;
             const std::string rp = files.rootScenePathUtf8();
@@ -4258,9 +4623,27 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         });
 
     bus.registerCommand(Operation::SceneHostConnect,
-        [&scene, state](const CommandArgs& args) -> CommandResult {
+        [state](const CommandArgs& args) -> CommandResult {
             if (state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                auto* fx = state->effects;
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(applySlot)) return finishHostReply(*rep);
+                const std::string& rawUrl = *CommandBus::getArg<std::string>(args, "url");
+                const std::string& token = *CommandBus::getArg<std::string>(args, "token");
+                std::string canonicalUrl;
+                if (!parseLoopbackFileHostUrl(rawUrl, canonicalUrl) || !isLowerHex64(token)) {
+                    const bool looksLikeUrl = rawUrl.find("://") != std::string::npos;
+                    return {false, looksLikeUrl
+                        ? "Use the exact URL and session token printed by the local Frame file host"
+                        : "A loopback file host URL is required",
+                        {}, "INVALID_ARGUMENT"};
+                }
+                fx->queueRequest(applySlot, reply::record({
+                    {"phase", "apply"},
+                    {"url", std::move(canonicalUrl)},
+                    {"token", token}
+                }));
+                return CommandResult::suspendForHostEffects();
             }
             state->hostConnected   = true;
             state->hostEndpoint    = *CommandBus::getArg<std::string>(args, "url");

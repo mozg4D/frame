@@ -1,7 +1,9 @@
 #include "editor/command_bus.hpp"
 #include "editor/command_validation.hpp"
+#include "editor/copy_edit.hpp"
 #include "editor/frame_ai_bridge.hpp"
 #include "editor/frame_ai_internal.hpp"
+#include "editor/ungroup.hpp"
 #include "io/hash_codec.hpp"
 #include "frame_core_id.hpp"
 
@@ -13,6 +15,8 @@
 #include <cstring>
 #include <limits>
 #include <sstream>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace frame::editor {
 
@@ -252,6 +256,189 @@ CommandResult sceneDiagnostics(const SceneStore& scene) {
         })}});
 }
 
+namespace {
+
+EntityId firstObjectEntity(const SceneStore& scene, const hash::FrameValue& arr) {
+    if (!arr.isArray() || arr.arrayVal.empty() || !arr.arrayVal[0].isObject()) {
+        return EntityId::invalid();
+    }
+    const std::string hashHex = arr.arrayVal[0].getString("hash");
+    if (hashHex.empty()) return EntityId::invalid();
+    if (const auto g = Guid128::fromHex(hashHex)) {
+        const EntityId eid = scene.findByGuid(*g);
+        if (eid.isValid() && scene.isAlive(eid)) return eid;
+    }
+    return EntityId::invalid();
+}
+
+// Mirrors SceneStore::projectHierarchy(HierarchyOp::Group, ...) without mutating scene state or
+// touching placeHierarchy / validTargetLinks trace counters. Validates all IDs are alive, checks
+// parent-chain acyclicity, collapses duplicates and descendant-covered IDs, and returns top-level
+// roots in exact Browser preorder plus planned anchor & destination parent slots.
+bool planGroupRoots(const SceneStore& scene,
+                    std::span<const EntityId> ids,
+                    std::vector<u32>& outRoots,
+                    u32& outAnchorSlot,
+                    u32& outParentSlot,
+                    const char*& outCode,
+                    const char*& outMsg) {
+    outRoots.clear();
+    outAnchorSlot = kInvalidU32;
+    outParentSlot = kInvalidU32;
+    if (ids.empty()) {
+        outCode = "INVALID_ARGUMENT";
+        outMsg  = "Choose objects";
+        return false;
+    }
+    const auto parentSlots   = scene.parentSlots();
+    const auto siblingOrders = scene.siblingOrders();
+    const auto kinds         = scene.kinds();
+    const u32  n             = scene.count();
+
+    std::unordered_map<u32, u32> index;
+    index.reserve(ids.size() * 2u);
+    std::vector<u32> slots;
+    std::vector<HierarchyRow> rows;
+    slots.reserve(ids.size() * 2u);
+    rows.reserve(ids.size() * 2u);
+
+    auto append = [&](u32 slot) -> bool {
+        if (!index.emplace(slot, static_cast<u32>(slots.size())).second) return false;
+        slots.push_back(slot);
+        rows.push_back(HierarchyRow{noParent, siblingOrders[slot], HierarchyRole::Context, noParent, noParent});
+        return true;
+    };
+
+    for (EntityId id : ids) {
+        if (!id.isValid() || !scene.isAlive(id)) {
+            outCode = "NOT_FOUND";
+            outMsg  = "Object not found";
+            return false;
+        }
+        const u32 target = scene.toDense(id);
+        u32 steps = 0u;
+        for (u32 s = target; s != kInvalidU32; s = parentSlots[s]) {
+            if (s >= n || ++steps > n) {
+                outCode = "INVALID_ARGUMENT";
+                outMsg  = "Choose objects";
+                return false;
+            }
+            if (!append(s)) break;
+        }
+        auto& role = rows[index.at(target)].role;
+        if (role == HierarchyRole::Context) {
+            role = (kinds[target] == EntityKind::Group) ? HierarchyRole::Group : HierarchyRole::Object;
+        }
+    }
+
+    for (size_t i = 0u; i < slots.size(); ++i) {
+        const u32 p = parentSlots[slots[i]];
+        if (p != kInvalidU32) {
+            const auto it = index.find(p);
+            if (it == index.end()) {
+                outCode = "INVALID_ARGUMENT";
+                outMsg  = "Choose objects";
+                return false;
+            }
+            rows[i].parent = it->second;
+        }
+    }
+
+    std::vector<u32> rootsScratch(rows.size());
+    std::vector<HierarchyWrite> writes(rows.size() + 1u);
+    const u32 written = editHierarchy(HierarchyOp::Group, rows, rootsScratch, writes);
+    if (written < 2u || writes[0].node != newGroup || writes[0].anchor >= slots.size()) {
+        outCode = "INVALID_ARGUMENT";
+        outMsg  = "Choose objects";
+        return false;
+    }
+
+    outAnchorSlot = slots[writes[0].anchor];
+    outParentSlot = (writes[0].parent != noParent && writes[0].parent < slots.size())
+        ? slots[writes[0].parent] : kInvalidU32;
+    outRoots.reserve(written - 1u);
+    for (u32 i = 1u; i < written; ++i) {
+        if (writes[i].node < slots.size()) {
+            outRoots.push_back(slots[writes[i].node]);
+        }
+    }
+    if (outRoots.empty()) {
+        outCode = "INVALID_ARGUMENT";
+        outMsg  = "Choose objects";
+        return false;
+    }
+    return true;
+}
+
+// Validates all requested (or implicitly selected) targets for scene.ungroup without mutating scene
+// state or invoking editHierarchy(Ungroup) (which carries a trace probe in --trace-input).
+// Every target must be alive and EntityKind::Group (any non-Group rejects the whole command,
+// matching editHierarchy(HierarchyOp::Ungroup)). Strips duplicates and Group descendants covered
+// by a targeted Group ancestor, and sorts top-level Group roots in authored order.
+bool planUngroupRoots(const SceneStore& scene,
+                      std::span<const EntityId> targets,
+                      std::vector<u32>& outRoots,
+                      const char*& outCode,
+                      const char*& outMsg) {
+    outRoots.clear();
+    if (targets.empty()) {
+        outCode = "INVALID_ARGUMENT";
+        outMsg  = "Choose Group objects";
+        return false;
+    }
+    const auto parentSlots   = scene.parentSlots();
+    const auto siblingOrders = scene.siblingOrders();
+    const auto kinds         = scene.kinds();
+    const u32  n             = scene.count();
+
+    std::unordered_set<u32> targetSlots;
+    targetSlots.reserve(targets.size());
+    for (EntityId id : targets) {
+        if (!id.isValid() || !scene.isAlive(id)) {
+            outCode = "NOT_FOUND";
+            outMsg  = "Object not found";
+            return false;
+        }
+        const u32 slot = scene.toDense(id);
+        if (slot >= n || kinds[slot] != EntityKind::Group) {
+            outCode = "INVALID_ARGUMENT";
+            outMsg  = "Choose Group objects";
+            return false;
+        }
+        targetSlots.insert(slot);
+    }
+
+    outRoots.reserve(targetSlots.size());
+    for (u32 slot : targetSlots) {
+        bool covered = false;
+        u32 steps = 0u;
+        for (u32 p = parentSlots[slot]; p != kInvalidU32; p = parentSlots[p]) {
+            if (p >= n || ++steps > n) {
+                outCode = "INVALID_ARGUMENT";
+                outMsg  = "Choose Group objects";
+                return false;
+            }
+            if (targetSlots.contains(p)) {
+                covered = true;
+            }
+        }
+        if (!covered) {
+            outRoots.push_back(slot);
+        }
+    }
+    if (outRoots.empty()) {
+        outCode = "INVALID_ARGUMENT";
+        outMsg  = "Choose Group objects";
+        return false;
+    }
+    std::sort(outRoots.begin(), outRoots.end(), [&](u32 a, u32 b) {
+        return siblingOrders[a] != siblingOrders[b] ? siblingOrders[a] < siblingOrders[b] : a < b;
+    });
+    return true;
+}
+
+} // namespace
+
 void registerCoreSceneCommands(CommandBus& bus,
                                SceneStore& scene,
                                SceneClipboard* clipboard,
@@ -269,8 +456,53 @@ void registerCoreSceneCommands(CommandBus& bus,
 
     bus.registerCommand(Operation::Group,
         [&scene, meshes, sharedState](const CommandArgs& args) -> CommandResult {
-            if (!meshes && sharedState && sharedState->effects) {
-                return ai_detail::suspendHostCommand(*sharedState, scene, args);
+            if (auto* host = (!meshes && sharedState) ? sharedState->effects : nullptr) {
+                const u32 applySlot = host->nextRequestSlot();
+                if (auto* rep = host->replyFor(applySlot)) {
+                    if (!rep->ok) return ai_detail::finishHostReply(*rep);
+                    if (!rep->data.isObject()) {
+                        return {false, "Invalid group reply", {}, "COMMAND_FAILED"};
+                    }
+                    const std::string createdHash = rep->data.getString("hash");
+                    if (createdHash.empty()) {
+                        return {false, "Missing created group hash", {}, "COMMAND_FAILED"};
+                    }
+                    EntityId createdId = EntityId::invalid();
+                    if (const auto g = Guid128::fromHex(createdHash)) {
+                        const EntityId found = scene.findByGuid(*g);
+                        if (found.isValid() && scene.isAlive(found)) createdId = found;
+                    }
+                    return ai_detail::finishHostReply(*rep, createdId);
+                }
+                const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+                std::vector<u32> rootSlots;
+                u32 anchorSlot = kInvalidU32;
+                u32 parentSlot = kInvalidU32;
+                const char* errCode = nullptr;
+                const char* errMsg = nullptr;
+                if (!planGroupRoots(scene, ids, rootSlots, anchorSlot, parentSlot, errCode, errMsg)) {
+                    return {false, errMsg, {}, errCode};
+                }
+                const auto guids = scene.guids();
+                auto idsArr = reply::array(rootSlots.size());
+                for (u32 slot : rootSlots) {
+                    reply::item(idsArr, guids[slot].toHex());
+                }
+                auto req = reply::record({
+                    {"phase", "apply"},
+                    {"ids", std::move(idsArr)},
+                    {"anchor", guids[anchorSlot].toHex()},
+                });
+                if (parentSlot != kInvalidU32 && parentSlot < guids.size()) {
+                    reply::field(req, "parent", guids[parentSlot].toHex());
+                } else {
+                    reply::field(req, "parent", nullptr);
+                }
+                if (const auto* nameArg = CommandBus::getArg<std::string>(args, "name")) {
+                    reply::field(req, "name", *nameArg);
+                }
+                host->queueRequest(applySlot, std::move(req));
+                return CommandResult::suspendForHostEffects();
             }
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             const EntityId gid = scene.group(ids, defaultGroupName, true);
@@ -280,8 +512,43 @@ void registerCoreSceneCommands(CommandBus& bus,
 
     bus.registerCommand(Operation::Ungroup,
         [&scene, meshes, sharedState](const CommandArgs& args) -> CommandResult {
-            if (!meshes && sharedState && sharedState->effects) {
-                return ai_detail::suspendHostCommand(*sharedState, scene, args);
+            if (auto* host = (!meshes && sharedState) ? sharedState->effects : nullptr) {
+                const u32 applySlot = host->nextRequestSlot();
+                if (auto* rep = host->replyFor(applySlot)) {
+                    if (!rep->ok) return ai_detail::finishHostReply(*rep);
+                    const auto* objs = rep->data.isObject() ? rep->data.findKey("objects") : nullptr;
+                    if (!objs || !objs->isArray()) {
+                        return {false, "Invalid ungroup reply", {}, "COMMAND_FAILED"};
+                    }
+                    const EntityId firstId = firstObjectEntity(scene, *objs);
+                    return ai_detail::finishHostReply(*rep, firstId);
+                }
+                const auto* idsArg = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+                std::vector<EntityId> implicitSel;
+                std::span<const EntityId> targets;
+                if (idsArg) {
+                    targets = *idsArg;
+                } else {
+                    implicitSel = scene.selectedEntities();
+                    targets = implicitSel;
+                }
+                std::vector<u32> rootSlots;
+                const char* errCode = nullptr;
+                const char* errMsg = nullptr;
+                if (!planUngroupRoots(scene, targets, rootSlots, errCode, errMsg)) {
+                    return {false, errMsg, {}, errCode};
+                }
+                const auto guids = scene.guids();
+                auto idsArr = reply::array(rootSlots.size());
+                for (u32 slot : rootSlots) {
+                    reply::item(idsArr, guids[slot].toHex());
+                }
+                host->queueRequest(applySlot, reply::record({
+                    {"phase", "apply"},
+                    {"ids", std::move(idsArr)},
+                    {"explicitIds", idsArg != nullptr},
+                }));
+                return CommandResult::suspendForHostEffects();
             }
             const auto* ids = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             const u32 cnt = ids ? scene.ungroup(*ids) : scene.ungroupSelected();
@@ -291,8 +558,49 @@ void registerCoreSceneCommands(CommandBus& bus,
 
     bus.registerCommand(Operation::Duplicate,
         [&scene, meshes, sharedState](const CommandArgs& args) -> CommandResult {
-            if (!meshes && sharedState && sharedState->effects) {
-                return ai_detail::suspendHostCommand(*sharedState, scene, args);
+            if (auto* host = (!meshes && sharedState) ? sharedState->effects : nullptr) {
+                const u32 applySlot = host->nextRequestSlot();
+                if (auto* rep = host->replyFor(applySlot)) {
+                    if (!rep->ok) return ai_detail::finishHostReply(*rep);
+                    const auto* objs = rep->data.isObject() ? rep->data.findKey("objects") : nullptr;
+                    if (!objs || !objs->isArray()) {
+                        return {false, "Invalid duplicate reply", {}, "COMMAND_FAILED"};
+                    }
+                    const EntityId firstId = firstObjectEntity(scene, *objs);
+                    return ai_detail::finishHostReply(*rep, firstId);
+                }
+                const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+                if (ids.empty()) {
+                    return {false, "No entities provided to duplicate", {}, "INVALID_ARGUMENT"};
+                }
+                std::vector<u32> requestedSlots;
+                requestedSlots.reserve(ids.size());
+                for (EntityId id : ids) {
+                    if (!id.isValid() || !scene.isAlive(id)) {
+                        return {false, "Object not found", {}, "NOT_FOUND"};
+                    }
+                    requestedSlots.push_back(scene.toDense(id));
+                }
+                std::vector<copy::SceneNode> nodes;
+                std::vector<copy::ObjectRef> refs;
+                scene.fillCopySceneInput(nodes, refs);
+                copy::CopyPlan copyPlan{};
+                const auto st = copy::planDuplicate(nodes, refs, requestedSlots, {}, copyPlan);
+                if (st != copy::Status::Ok) {
+                    const char* code = copy::statusCode(st);
+                    return {false, copy::statusMessage(st), {}, code ? code : "INVALID_ARGUMENT"};
+                }
+                const auto guids = scene.guids();
+                auto idsArr = reply::array(copyPlan.selectedMemberIdx.size());
+                for (u32 mi : copyPlan.selectedMemberIdx) {
+                    reply::item(idsArr, guids[copyPlan.members[mi].sourceSlot].toHex());
+                }
+                host->queueRequest(applySlot, reply::record({
+                    {"phase", "apply"},
+                    {"ids", std::move(idsArr)},
+                    {"memberCount", static_cast<i64>(copyPlan.members.size())},
+                }));
+                return CommandResult::suspendForHostEffects();
             }
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             if (ids.empty()) return {false, "No entities provided to duplicate"};
@@ -305,9 +613,68 @@ void registerCoreSceneCommands(CommandBus& bus,
         });
 
     bus.registerCommand(Operation::EditCopy,
-        [&scene, clipboard, meshes, sharedState](const CommandArgs& args) -> CommandResult {
-            if (!meshes && sharedState && sharedState->effects) {
-                return ai_detail::suspendHostCommand(*sharedState, scene, args);
+        [&scene, clipboard, meshes, sharedState](const CommandArgs&) -> CommandResult {
+            if (auto* host = (!meshes && sharedState) ? sharedState->effects : nullptr) {
+                const u32 applySlot = host->nextRequestSlot();
+                if (auto* rep = host->replyFor(applySlot)) {
+                    if (!rep->ok) return ai_detail::finishHostReply(*rep);
+                    if (!rep->data.isObject()) {
+                        return {false, "Invalid copy reply", {}, "COMMAND_FAILED"};
+                    }
+                    const f64 objCount = rep->data.getNumber("objects", -1.0);
+                    const f64 rootCount = rep->data.getNumber("roots", -1.0);
+                    if (!std::isfinite(objCount) || objCount < 0.0 || objCount > 9007199254740991.0 ||
+                        std::trunc(objCount) != objCount ||
+                        !std::isfinite(rootCount) || rootCount < 0.0 || rootCount > 9007199254740991.0 ||
+                        std::trunc(rootCount) != rootCount) {
+                        return {false, "Invalid copy reply", {}, "COMMAND_FAILED"};
+                    }
+                    return CommandResult::fields({
+                        {"objects", static_cast<i64>(objCount)},
+                        {"roots", static_cast<i64>(rootCount)},
+                    });
+                }
+                if (sharedState->selectionScope != "objects") {
+                    return CommandResult::fields({{"objects", static_cast<i64>(0)}, {"roots", static_cast<i64>(0)}});
+                }
+                const auto selected = scene.selectedEntities();
+                std::vector<u32> selSlots;
+                selSlots.reserve(selected.size());
+                for (EntityId id : selected) {
+                    if (id.isValid() && scene.isAlive(id)) {
+                        selSlots.push_back(scene.toDense(id));
+                    }
+                }
+                if (selSlots.empty()) {
+                    return CommandResult::fields({{"objects", static_cast<i64>(0)}, {"roots", static_cast<i64>(0)}});
+                }
+                std::vector<copy::SceneNode> nodes;
+                std::vector<copy::ObjectRef> refs;
+                scene.fillCopySceneInput(nodes, refs);
+                copy::CapturePlan capPlan{};
+                const auto st = copy::planClipboardCapture(nodes, selSlots, capPlan);
+                if (st == copy::Status::NoOp) {
+                    return CommandResult::fields({{"objects", static_cast<i64>(0)}, {"roots", static_cast<i64>(0)}});
+                }
+                if (st != copy::Status::Ok) {
+                    const char* code = copy::statusCode(st);
+                    return {false, copy::statusMessage(st), {}, code ? code : "INVALID_ARGUMENT"};
+                }
+                const auto guids = scene.guids();
+                auto rootsArr = reply::array(capPlan.roots.size());
+                for (u32 slot : capPlan.roots) {
+                    reply::item(rootsArr, guids[slot].toHex());
+                }
+                auto objectsArr = reply::array(capPlan.authoredOrder.size());
+                for (u32 slot : capPlan.authoredOrder) {
+                    reply::item(objectsArr, guids[slot].toHex());
+                }
+                host->queueRequest(applySlot, reply::record({
+                    {"phase", "apply"},
+                    {"roots", std::move(rootsArr)},
+                    {"objects", std::move(objectsArr)},
+                }));
+                return CommandResult::suspendForHostEffects();
             }
             if (!clipboard) return {false, "Clipboard unavailable"};
             if (scene.selectedRoots().empty()) {
@@ -321,9 +688,52 @@ void registerCoreSceneCommands(CommandBus& bus,
         });
 
     bus.registerCommand(Operation::EditPaste,
-        [&scene, clipboard, meshes, sharedState](const CommandArgs& args) -> CommandResult {
-            if (!meshes && sharedState && sharedState->effects) {
-                return ai_detail::suspendHostCommand(*sharedState, scene, args);
+        [&scene, clipboard, meshes, sharedState](const CommandArgs&) -> CommandResult {
+            if (auto* host = (!meshes && sharedState) ? sharedState->effects : nullptr) {
+                const u32 applySlot = host->nextRequestSlot();
+                if (auto* rep = host->replyFor(applySlot)) {
+                    if (!rep->ok) return ai_detail::finishHostReply(*rep);
+                    const auto* objs = rep->data.isObject() ? rep->data.findKey("objects") : nullptr;
+                    if (!objs || !objs->isArray()) {
+                        return {false, "Invalid paste reply", {}, "COMMAND_FAILED"};
+                    }
+                    const EntityId firstId = firstObjectEntity(scene, *objs);
+                    return ai_detail::finishHostReply(*rep, firstId);
+                }
+                if (scene.count() >= newGroup) {
+                    return {false, copy::statusMessage(copy::Status::LimitExceeded), {},
+                            copy::statusCode(copy::Status::LimitExceeded)};
+                }
+                std::vector<copy::SceneNode> destNodes;
+                std::vector<copy::ObjectRef> destRefs;
+                scene.fillCopySceneInput(destNodes, destRefs);
+                const u32 n = static_cast<u32>(destNodes.size());
+                for (u32 i = 0u; i < n; ++i) {
+                    if (destNodes[i].parent != kInvalidU32 && destNodes[i].parent >= n) {
+                        return {false, copy::statusMessage(copy::Status::InvalidInput), {},
+                                copy::statusCode(copy::Status::InvalidInput)};
+                    }
+                }
+                u32 uniteSlot = kInvalidU32;
+                if (sharedState->selectionScope == "objects") {
+                    const auto selRoots = scene.selectedRoots();
+                    std::vector<u32> selRootSlots;
+                    selRootSlots.reserve(selRoots.size());
+                    for (EntityId id : selRoots) {
+                        if (id.isValid() && scene.isAlive(id)) {
+                            selRootSlots.push_back(scene.toDense(id));
+                        }
+                    }
+                    uniteSlot = copy::resolveUnitePasteParent(destNodes, selRootSlots);
+                }
+                auto req = reply::record({{"phase", "apply"}});
+                if (uniteSlot != kInvalidU32 && uniteSlot < scene.count()) {
+                    reply::field(req, "pasteParent", scene.guids()[uniteSlot].toHex());
+                } else {
+                    reply::field(req, "pasteParent", nullptr);
+                }
+                host->queueRequest(applySlot, std::move(req));
+                return CommandResult::suspendForHostEffects();
             }
             if (!clipboard) return {false, "Clipboard unavailable"};
             if (clipboard->empty()) {

@@ -780,10 +780,6 @@ inline CommandResult suspendForHostEffect(FrameAiSessionState& state,
     return requestHost(state, [&] { return std::move(params); });
 }
 
-inline CommandResult suspendHostCommand(FrameAiSessionState& state, const SceneStore& scene, const CommandArgs& args) {
-    return requestHost(state, [&] { return commandArgsToFrameValue(scene, args); });
-}
-
 void bindSplineReply(CommandResult& result, std::string_view name,
                      std::shared_ptr<const SplineCageData> cage, bool editable);
 

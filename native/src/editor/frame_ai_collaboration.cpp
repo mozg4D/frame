@@ -1329,10 +1329,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(Operation::FieldsWrite,
-        [&scene, meshes, state, syncCollab, observeField, fieldRow, describeFields, fieldGeneration, observeFieldRevisions, valueMatchesEnum](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
+        [&scene, meshes, state, syncCollab, observeField, fieldRow, describeFields, fieldGeneration,
+         observeFieldRevisions, valueMatchesEnum, valueMatchesHostChoices, parseHostFieldsHeader,
+         hostFieldRow](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const ValueArgument writesInput{args, "writes"};
             if (!writesInput) return {false, "Invalid field write batch", {}, "INVALID_ARGUMENT"};
@@ -1340,6 +1339,349 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (arr.kind != FrameValue::Kind::Array ||
                 arr.arrayVal.empty()) {
                 return {false, "Invalid field write batch", {}, "INVALID_ARGUMENT"};
+            }
+            if (!meshes && state->effects) {
+                auto* fx = state->effects;
+                auto parseRevision = [](const FrameValue* rv, u64& outRev) -> bool {
+                    if (!rv || !rv->isNumber()) return false;
+                    const f64 n = rv->asNumber();
+                    if (!std::isfinite(n) || std::trunc(n) != n || n < 0.0 || n >= 9007199254740991.0) return false;
+                    outRev = static_cast<u64>(n);
+                    return true;
+                };
+                auto formatWriteError = [&](fields::FieldStatus verdict, u32 failedIdx) -> CommandResult {
+                    std::string errMsg = fields::statusErrorMessage(verdict);
+                    if (verdict == fields::FieldStatus::AmbiguousOwner) {
+                        errMsg = "Ambiguous native owner";
+                    } else if (failedIdx < arr.arrayVal.size()) {
+                        const auto& fItem = arr.arrayVal[failedIdx];
+                        const FrameValue* ow = fItem.kind == FrameValue::Kind::Object ? fItem.findKey("owner") : nullptr;
+                        const FrameValue* fl = fItem.kind == FrameValue::Kind::Object ? fItem.findKey("field") : nullptr;
+                        const std::string fName = (fl && fl->kind == FrameValue::Kind::String) ? fl->strVal : "";
+                        const std::string pKey = fName.starts_with("param:") ? fName.substr(6) : fName;
+                        if (verdict == fields::FieldStatus::InvalidArgument && ow && ow->kind == FrameValue::Kind::String &&
+                            !author_rules::isValidHex32(ow->strVal)) {
+                            errMsg = "Invalid canonical owner hash";
+                        } else if (verdict == fields::FieldStatus::TypeMismatch) {
+                            errMsg = (fName == "name" || fName == "visible") ? ("Invalid native " + fName) : ("Invalid parameter " + pKey);
+                        } else if (verdict == fields::FieldStatus::OutOfRange || verdict == fields::FieldStatus::NotInteger) {
+                            errMsg = "Parameter outside declared range: " + pKey;
+                        } else if (verdict == fields::FieldStatus::InvalidEnum || verdict == fields::FieldStatus::InvalidParamString) {
+                            errMsg = "Invalid parameter " + pKey;
+                        }
+                    }
+                    return {false, std::move(errMsg), {}, fields::statusErrorCode(verdict)};
+                };
+
+                // Pre-validate item 0 structural syntax before touching the host:
+                // item 0 can never be a duplicate, so structural errors on item 0 always win.
+                {
+                    const auto& item0 = arr.arrayVal[0];
+                    const bool keysOk = commandKeys(item0, {"owner", "field", "value", "epoch", "revision"});
+                    const FrameValue* ow = keysOk ? item0.findKey("owner") : nullptr;
+                    const FrameValue* fl = keysOk ? item0.findKey("field") : nullptr;
+                    const FrameValue* vl = keysOk ? item0.findKey("value") : nullptr;
+                    const FrameValue* ep = keysOk ? item0.findKey("epoch") : nullptr;
+                    const FrameValue* rv = keysOk ? item0.findKey("revision") : nullptr;
+                    u64 parsedRev = 0u;
+                    const bool ownerOk = ow && ow->kind == FrameValue::Kind::String && author_rules::isValidHex32(ow->strVal);
+                    const bool fieldOk = fl && fl->kind == FrameValue::Kind::String && fields::validateFieldIdUtf8(fl->strVal);
+                    if (!keysOk || !ownerOk || !fieldOk || !vl || !ep || ep->kind != FrameValue::Kind::String ||
+                        !parseRevision(rv, parsedRev)) {
+                        return formatWriteError(fields::FieldStatus::InvalidArgument, 0u);
+                    }
+                }
+
+                std::unordered_map<std::string_view, size_t> ownerSlots;
+                ownerSlots.reserve(arr.arrayVal.size());
+                std::vector<std::string_view> queriedOwners;
+                queriedOwners.reserve(arr.arrayVal.size());
+                std::vector<EntityId> queriedEids;
+                queriedEids.reserve(arr.arrayVal.size());
+                std::unordered_set<std::string_view> seenFields;
+                seenFields.reserve(arr.arrayVal.size());
+                std::vector<std::string_view> queriedFields;
+                queriedFields.reserve(arr.arrayVal.size());
+
+                for (const auto& item : arr.arrayVal) {
+                    if (item.kind != FrameValue::Kind::Object) continue;
+                    const FrameValue* ow = item.findKey("owner");
+                    const FrameValue* fl = item.findKey("field");
+                    if (fl && fl->kind == FrameValue::Kind::String && fields::validateFieldIdUtf8(fl->strVal)) {
+                        if (seenFields.insert(fl->strVal).second) queriedFields.push_back(fl->strVal);
+                    }
+                    if (ow && ow->kind == FrameValue::Kind::String && author_rules::isValidHex32(ow->strVal)) {
+                        if (!ownerSlots.contains(ow->strVal)) {
+                            const auto guid = Guid128::fromHex(ow->strVal);
+                            const EntityId eid = guid ? scene.findByGuid(*guid) : EntityId::invalid();
+                            ownerSlots.emplace(ow->strVal, queriedOwners.size());
+                            queriedOwners.push_back(ow->strVal);
+                            queriedEids.push_back(eid);
+                        }
+                    }
+                }
+
+                const u32 querySlot = fx->nextRequestSlot();
+                auto* queryRep = fx->replyFor(querySlot);
+                if (!queryRep) {
+                    auto ownersReq = reply::array(queriedOwners.size());
+                    for (const std::string_view ow : queriedOwners) reply::item(ownersReq, ow);
+                    auto fieldsReq = reply::array(queriedFields.size());
+                    for (const std::string_view fl : queriedFields) reply::item(fieldsReq, fl);
+                    fx->queueRequest(querySlot, reply::record({
+                        {"phase", "query"},
+                        {"owners", std::move(ownersReq)},
+                        {"allFields", false},
+                        {"fields", std::move(fieldsReq)}
+                    }));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!queryRep->ok) return finishHostReply(*queryRep);
+
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* applyRep = fx->replyFor(applySlot)) {
+                    if (!applyRep->ok) return finishHostReply(*applyRep);
+                    std::string postEpoch;
+                    u64 postRev = 0u;
+                    f64 postObsFrame = 0.0;
+                    if (!parseHostFieldsHeader(applyRep->data, postEpoch, postRev, postObsFrame)) {
+                        return {false, "Invalid fields apply reply", {}, "INVALID_ARGUMENT"};
+                    }
+                    const auto* postOwnersV = applyRep->data.findKey("owners");
+                    if (!postOwnersV || postOwnersV->kind != FrameValue::Kind::Array ||
+                        postOwnersV->arrayVal.size() != queriedOwners.size()) {
+                        return {false, "Invalid fields apply owners reply", {}, "INVALID_ARGUMENT"};
+                    }
+                    std::vector<FieldRow> postRows;
+                    postRows.reserve(arr.arrayVal.size());
+                    for (const auto& item : arr.arrayVal) {
+                        const std::string& ow = item.findKey("owner")->strVal;
+                        const std::string& fl = item.findKey("field")->strVal;
+                        const auto oIt = ownerSlots.find(ow);
+                        if (oIt == ownerSlots.end()) {
+                            return {false, "Invalid fields apply owner mapping", {}, "INVALID_ARGUMENT"};
+                        }
+                        postRows.push_back(hostFieldRow(postOwnersV->arrayVal[oIt->second], queriedEids[oIt->second], ow, fl));
+                    }
+                    auto result = CommandResult::data(reply::array());
+                    result.value->bind(result.value->root, {}, std::move(postRows),
+                                       describeFields(postRev, postObsFrame, std::move(postEpoch)));
+                    return result;
+                }
+
+                std::string liveEpoch;
+                u64 liveRev = 0u;
+                f64 liveObsFrame = 0.0;
+                if (!parseHostFieldsHeader(queryRep->data, liveEpoch, liveRev, liveObsFrame)) {
+                    return {false, "Invalid fields query reply", {}, "INVALID_ARGUMENT"};
+                }
+                const auto* ownersV = queryRep->data.findKey("owners");
+                if (!ownersV || ownersV->kind != FrameValue::Kind::Array ||
+                    ownersV->arrayVal.size() != queriedOwners.size()) {
+                    return {false, "Invalid fields query owners reply", {}, "INVALID_ARGUMENT"};
+                }
+
+                std::vector<fields::FieldWriteCheckRow> checkRows;
+                checkRows.reserve(arr.arrayVal.size());
+                std::vector<FieldRow> observedRows;
+                observedRows.reserve(arr.arrayVal.size());
+                std::unordered_set<std::string> uniqueTargets;
+                uniqueTargets.reserve(arr.arrayVal.size());
+
+                for (const auto& item : arr.arrayVal) {
+                    fields::FieldWriteCheckRow row{};
+                    FieldRow obsRow{};
+                    if (!commandKeys(item, {"owner", "field", "value", "epoch", "revision"})) {
+                        row.flags = fields::kWriteFlagOwnerInvalid;
+                        checkRows.push_back(row);
+                        observedRows.push_back(std::move(obsRow));
+                        continue;
+                    }
+                    const FrameValue* ow = item.findKey("owner");
+                    const FrameValue* fl = item.findKey("field");
+                    const FrameValue* vl = item.findKey("value");
+                    const FrameValue* ep = item.findKey("epoch");
+                    const FrameValue* rv = item.findKey("revision");
+                    u64 reqRev = 0u;
+                    const bool ownerOk = ow && ow->kind == FrameValue::Kind::String && author_rules::isValidHex32(ow->strVal);
+                    const bool fieldOk = fl && fl->kind == FrameValue::Kind::String && fields::validateFieldIdUtf8(fl->strVal);
+                    if (!ownerOk) row.flags |= fields::kWriteFlagOwnerInvalid;
+                    if (!fieldOk) row.flags |= fields::kWriteFlagFieldInvalid;
+                    if (ownerOk && fieldOk) {
+                        std::string tkey;
+                        tkey.reserve(ow->strVal.size() + 1u + fl->strVal.size());
+                        tkey.append(ow->strVal);
+                        tkey.push_back(':');
+                        tkey.append(fl->strVal);
+                        if (!uniqueTargets.insert(std::move(tkey)).second) row.flags |= fields::kWriteFlagDuplicate;
+                    }
+                    if (!vl || !ep || ep->kind != FrameValue::Kind::String || !parseRevision(rv, reqRev)) {
+                        row.flags |= fields::kWriteFlagOwnerInvalid;
+                        checkRows.push_back(row);
+                        observedRows.push_back(std::move(obsRow));
+                        continue;
+                    }
+                    const FrameValue* ownerObj = nullptr;
+                    EntityId fallbackEid = EntityId::invalid();
+                    if (ownerOk) {
+                        const auto oIt = ownerSlots.find(ow->strVal);
+                        if (oIt == ownerSlots.end()) {
+                            row.flags |= fields::kWriteFlagMissingOwner;
+                        } else {
+                            ownerObj = &ownersV->arrayVal[oIt->second];
+                            fallbackEid = queriedEids[oIt->second];
+                            if (ownerObj->kind != FrameValue::Kind::Object) {
+                                return {false, "Invalid fields query owner entry", {}, "INVALID_ARGUMENT"};
+                            }
+                            const std::string status = ownerObj->getString("status");
+                            if (status == "missing") row.flags |= fields::kWriteFlagMissingOwner;
+                            else if (status == "ambiguous") row.flags |= fields::kWriteFlagAmbiguousOwner;
+                            else if (status != "ok") {
+                                return {false, "Invalid fields query owner status", {}, "INVALID_ARGUMENT"};
+                            }
+                        }
+                    }
+                    if (ownerOk && fieldOk && ownerObj &&
+                        (row.flags & (fields::kWriteFlagMissingOwner | fields::kWriteFlagAmbiguousOwner)) == 0u) {
+                        obsRow = hostFieldRow(*ownerObj, fallbackEid, ow->strVal, fl->strVal);
+                        const auto& obs = obsRow.observed;
+                        if (!obs.cls.supported) {
+                            row.flags |= fields::kWriteFlagUnsupported;
+                        } else {
+                            if (obs.cls.isReadWrite) row.flags |= fields::kWriteFlagReadWrite;
+                            if (!obs.cls.unavailableReason.empty()) row.flags |= fields::kWriteFlagAnimated;
+                            if (ep->strVal == liveEpoch) row.flags |= fields::kWriteFlagEpochMatch;
+                            if (obs.cls.isReadWrite && reqRev == liveRev) row.flags |= fields::kWriteFlagRevisionMatch;
+                            if (obs.cls.isMetadata) {
+                                row.flags |= fields::kWriteFlagIsMetadata;
+                                if (fl->strVal == "name") {
+                                    row.flags |= fields::kWriteFlagIsName;
+                                    row.valueKind = static_cast<u32>(fields::ValueKind::String);
+                                    if (vl->kind == FrameValue::Kind::String) {
+                                        row.flags |= fields::kWriteFlagTypeOk;
+                                        if (fields::validateNativeNameUtf8(vl->strVal)) row.flags |= fields::kWriteFlagValueValid;
+                                    }
+                                } else {
+                                    row.valueKind = static_cast<u32>(fields::ValueKind::Boolean);
+                                    if (vl->kind == FrameValue::Kind::Bool) row.flags |= fields::kWriteFlagTypeOk | fields::kWriteFlagValueValid;
+                                }
+                            } else if (obs.hostSpec) {
+                                const auto& hs = *obs.hostSpec;
+                                if (obs.availability == "available") row.flags |= fields::kWriteFlagValueAvail;
+                                if (!hs.choices.empty()) {
+                                    row.valueKind = static_cast<u32>(fields::ValueKind::Enum);
+                                    if (vl->kind == FrameValue::Kind::String || (vl->isNumber() && std::isfinite(vl->asNumber()))) {
+                                        row.flags |= fields::kWriteFlagTypeOk;
+                                        const FrameValue cmpVal = vl->kind == FrameValue::Kind::Int
+                                            ? FrameValue::makeNumber(static_cast<f64>(vl->intVal)) : *vl;
+                                        if (valueMatchesHostChoices(cmpVal, hs.choices)) row.flags |= fields::kWriteFlagEnumOk;
+                                    }
+                                } else if (hs.kind == fields::ValueKind::Number) {
+                                    row.valueKind = static_cast<u32>(fields::ValueKind::Number);
+                                    if (vl->isNumber() && std::isfinite(vl->asNumber())) {
+                                        row.flags |= fields::kWriteFlagTypeOk;
+                                        row.numValue = vl->asNumber();
+                                    }
+                                    if (hs.hasMin) { row.flags |= fields::kWriteFlagHasMin; row.minVal = hs.minVal; }
+                                    if (hs.hasMax) { row.flags |= fields::kWriteFlagHasMax; row.maxVal = hs.maxVal; }
+                                    if (hs.isInteger) row.flags |= fields::kWriteFlagIsInteger;
+                                } else if (hs.kind == fields::ValueKind::Boolean) {
+                                    row.valueKind = static_cast<u32>(fields::ValueKind::Boolean);
+                                    if (vl->kind == FrameValue::Kind::Bool) row.flags |= fields::kWriteFlagTypeOk | fields::kWriteFlagValueValid;
+                                } else if (hs.kind == fields::ValueKind::String) {
+                                    row.valueKind = static_cast<u32>(fields::ValueKind::String);
+                                    if (vl->kind == FrameValue::Kind::String) {
+                                        row.flags |= fields::kWriteFlagTypeOk;
+                                        if (fields::validateParamStringUtf8(vl->strVal)) row.flags |= fields::kWriteFlagParamStringOk;
+                                    }
+                                }
+                            } else {
+                                const auto& spec = *obs.cls.spec;
+                                if (obs.availability == "available") row.flags |= fields::kWriteFlagValueAvail;
+                                if (!obs.choices.empty()) {
+                                    row.valueKind = static_cast<u32>(fields::ValueKind::Enum);
+                                    if (vl->kind == FrameValue::Kind::String) {
+                                        row.flags |= fields::kWriteFlagTypeOk;
+                                        if (valueMatchesEnum(*vl, obs.choices)) row.flags |= fields::kWriteFlagEnumOk;
+                                    }
+                                } else if (spec.kind == fields::ValueKind::Number) {
+                                    row.valueKind = static_cast<u32>(fields::ValueKind::Number);
+                                    if (vl->isNumber() && std::isfinite(vl->asNumber())) {
+                                        row.flags |= fields::kWriteFlagTypeOk;
+                                        row.numValue = vl->asNumber();
+                                    }
+                                    if ((spec.flags & fields::kFieldHasMin) != 0u) { row.flags |= fields::kWriteFlagHasMin; row.minVal = spec.minVal; }
+                                    if ((spec.flags & fields::kFieldHasMax) != 0u) { row.flags |= fields::kWriteFlagHasMax; row.maxVal = spec.maxVal; }
+                                    if ((spec.flags & fields::kFieldIsInteger) != 0u) row.flags |= fields::kWriteFlagIsInteger;
+                                } else if (spec.kind == fields::ValueKind::Boolean) {
+                                    row.valueKind = static_cast<u32>(fields::ValueKind::Boolean);
+                                    if (vl->kind == FrameValue::Kind::Bool) row.flags |= fields::kWriteFlagTypeOk | fields::kWriteFlagValueValid;
+                                } else if (spec.kind == fields::ValueKind::String) {
+                                    row.valueKind = static_cast<u32>(fields::ValueKind::String);
+                                    if (vl->kind == FrameValue::Kind::String) {
+                                        row.flags |= fields::kWriteFlagTypeOk;
+                                        if (fields::validateParamStringUtf8(vl->strVal)) row.flags |= fields::kWriteFlagParamStringOk;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    checkRows.push_back(row);
+                    observedRows.push_back(std::move(obsRow));
+                }
+
+                u32 failedIdx = 0u;
+                const auto verdict = fields::validateWriteBatch(checkRows, failedIdx);
+                if (verdict != fields::FieldStatus::Ok) {
+                    return formatWriteError(verdict, failedIdx);
+                }
+
+                auto fieldValueEqual = [](const FrameValue& a, const FrameValue& b) -> bool {
+                    if (a.isNumber() && b.isNumber()) return a.asNumber() == b.asNumber();
+                    if (a.kind != b.kind) return false;
+                    switch (a.kind) {
+                    case FrameValue::Kind::Bool:   return a.boolVal == b.boolVal;
+                    case FrameValue::Kind::String: return a.strVal == b.strVal;
+                    default: return false;
+                    }
+                };
+                bool anyChanged = false;
+                for (size_t i = 0u; i < arr.arrayVal.size(); ++i) {
+                    const FrameValue* vl = arr.arrayVal[i].findKey("value");
+                    if (!vl || !fieldValueEqual(observedRows[i].observed.rawValue, *vl)) {
+                        anyChanged = true;
+                        break;
+                    }
+                }
+                if (!anyChanged) {
+                    auto result = CommandResult::data(reply::array());
+                    result.value->bind(result.value->root, {}, std::move(observedRows),
+                                       describeFields(liveRev, liveObsFrame, std::move(liveEpoch)));
+                    return result;
+                }
+
+                auto ownersReq = reply::array(queriedOwners.size());
+                for (const std::string_view ow : queriedOwners) reply::item(ownersReq, ow);
+                auto fieldsReq = reply::array(queriedFields.size());
+                for (const std::string_view fl : queriedFields) reply::item(fieldsReq, fl);
+                auto applyWrites = reply::array(arr.arrayVal.size());
+                for (const auto& item : arr.arrayVal) {
+                    const FrameValue* ow = item.findKey("owner");
+                    const FrameValue* fl = item.findKey("field");
+                    const FrameValue* vl = item.findKey("value");
+                    reply::item(applyWrites, reply::record({
+                        {"owner", ow->strVal},
+                        {"field", fl->strVal},
+                        {"value", *vl}
+                    }));
+                }
+                fx->queueRequest(applySlot, reply::record({
+                    {"phase", "apply"},
+                    {"owners", std::move(ownersReq)},
+                    {"fields", std::move(fieldsReq)},
+                    {"writes", std::move(applyWrites)}
+                }));
+                return CommandResult::suspendForHostEffects();
             }
             struct OwnerBag {
                 Guid128 guid{};
@@ -1976,12 +2318,49 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         const auto* rt = state->viewport.programs.get();
         return rt && rt->isStarted ? rt : nullptr;
     };
-    auto suspendProgram = [&scene, state](const CommandArgs& args) -> CommandResult {
-        return suspendHostCommand(*state, scene, args);
+    auto extractSurfacePatch = [](const CommandArgs& args, FrameValue& outPatch, std::string& outErr) -> bool {
+        static constexpr std::array<std::string_view, 17> kPatchKeys = {
+            "mode", "anchor", "x", "y", "right", "bottom",
+            "width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight",
+            "zIndex", "visible", "title", "resizable", "background"
+        };
+        FrameValue raw = FrameValue::makeObject();
+        for (const std::string_view key : kPatchKeys) {
+            const auto it = args.find(std::string(key));
+            if (it == args.end()) continue;
+            const auto& v = it->second;
+            if (std::holds_alternative<std::monostate>(v)) {
+                raw.objectVal.emplace_back(std::string(key), FrameValue::makeNull());
+            } else if (const auto* b = std::get_if<bool>(&v)) {
+                raw.objectVal.emplace_back(std::string(key), FrameValue::makeBool(*b));
+            } else if (const auto* i = std::get_if<i64>(&v)) {
+                raw.objectVal.emplace_back(std::string(key), FrameValue::makeInt(*i));
+            } else if (const auto* u = std::get_if<u32>(&v)) {
+                raw.objectVal.emplace_back(std::string(key), FrameValue::makeInt(static_cast<i64>(*u)));
+            } else if (const auto* d = std::get_if<f64>(&v)) {
+                if (!std::isfinite(*d)) {
+                    outErr = "Invalid Scene Control surface option: " + std::string(key);
+                    return false;
+                }
+                raw.objectVal.emplace_back(std::string(key), FrameValue::makeNumber(*d));
+            } else if (const auto* s = std::get_if<std::string>(&v)) {
+                raw.objectVal.emplace_back(std::string(key), FrameValue::makeString(*s));
+            } else {
+                outErr = "Invalid Scene Control surface option: " + std::string(key);
+                return false;
+            }
+        }
+        if (raw.objectVal.empty()) {
+            outPatch = FrameValue::makeObject();
+            return true;
+        }
+        scene_control::SurfaceConfig cfg{};
+        return scene_control::validateSurfaceOptions(raw, true, cfg, outPatch, outErr) ==
+               scene_control::ControlStatus::Ok;
     };
 
     bus.registerCommand(Operation::ProgramsDescribe,
-        [hostPrograms, state, suspendProgram](const CommandArgs& args) -> CommandResult {
+        [hostPrograms, state](const CommandArgs&) -> CommandResult {
             if (const auto* rt = hostPrograms()) {
                 const bool inlineMode = rt->isPlayerInline && rt->isPlayerInline();
                 const bool winVis = rt->isWindowVisible && rt->isWindowVisible();
@@ -2009,7 +2388,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     {"lifecycle", reply::record({{"hooks", "ctx.lifecycle.{onHistory, onBeforeSave, onFrame}(fn) or activate return hooks"}})},
                     {"sourceExecution", true}});
             }
-            if (state->effects) return suspendProgram(args);
+            if (state->effects) {
+                return requestHost(*state, [] { return reply::record({{"phase", "query"}}); });
+            }
             return CommandResult::fields({{"format", "frame.scene-control"}, {"version", 1},
                 {"declarative", reply::record({{"available", true}, {"widgets", reply::list(std::array{"slider", "toggle", "button"})}})},
                 {"managed", reply::record({{"available", false}, {"reason", "No JavaScript/Worker runtime is attached"}})},
@@ -2018,7 +2399,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(Operation::ProgramsPanel,
-        [hostPrograms, state, suspendProgram](const CommandArgs& args) -> CommandResult {
+        [hostPrograms, state, extractSurfacePatch](const CommandArgs& args) -> CommandResult {
             const auto* actP = CommandBus::getArg<std::string>(args, "action");
             const std::string act = (actP && !actP->empty()) ? *actP : "inspect";
             const auto* idP = CommandBus::getArg<std::string>(args, "id");
@@ -2029,7 +2410,26 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             }
             const auto* rt = hostPrograms();
             if (!rt) {
-                if (state->effects) return suspendProgram(args);
+                if (state->effects) {
+                    if (args.contains("id") && !idP) {
+                        return {false, "Surface id must be a string", {}, "INVALID_ARGUMENT"};
+                    }
+                    FrameValue patchFv;
+                    std::string patchErr;
+                    if (!extractSurfacePatch(args, patchFv, patchErr)) {
+                        return {false, std::move(patchErr), {}, "INVALID_ARGUMENT"};
+                    }
+                    const bool isQuery = (act == "inspect" && patchFv.objectVal.empty());
+                    return requestHost(*state, [&] {
+                        auto req = reply::record({
+                            {"phase", isQuery ? "query" : "apply"},
+                            {"action", act}
+                        });
+                        if (idP) reply::field(req, "id", *idP);
+                        if (!patchFv.objectVal.empty()) reply::field(req, "patch", std::move(patchFv));
+                        return req;
+                    });
+                }
                 if (act == "inspect")
                     return CommandResult::fields({{"available", false}, {"open", false}, {"panels", 0}, {"mode", "auto"},
                         {"fullscreen", false}, {"surfaces", reply::array()}, {"reason", "No Scene Control panel host is attached"}});
@@ -2060,19 +2460,41 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(Operation::ProgramsSurfaces,
-        [hostPrograms, state, suspendProgram](const CommandArgs& args) -> CommandResult {
+        [hostPrograms, state, extractSurfacePatch](const CommandArgs& args) -> CommandResult {
             const auto* actP = CommandBus::getArg<std::string>(args, "action");
             const std::string act = (actP && !actP->empty()) ? *actP : "list";
             const auto* idP = CommandBus::getArg<std::string>(args, "id");
             const auto* rt = hostPrograms();
             if (!rt) {
                 if (state->effects) {
+                    if (args.contains("id") && !idP) {
+                        return {false, "Surface id must be a string", {}, "INVALID_ARGUMENT"};
+                    }
+                    const auto* enP = CommandBus::getArg<bool>(args, "enabled");
+                    if (args.contains("enabled") && !enP) {
+                        return {false, "fullscreen enabled must be a boolean", {}, "INVALID_ARGUMENT"};
+                    }
                     std::string cmdErr;
                     if (scene_control::validateControlCommand("surfaces", act, idP && !idP->empty(), cmdErr) !=
                         scene_control::ControlStatus::Ok) {
                         return {false, cmdErr, {}, "INVALID_ARGUMENT"};
                     }
-                    return suspendProgram(args);
+                    FrameValue patchFv;
+                    std::string patchErr;
+                    if (!extractSurfacePatch(args, patchFv, patchErr)) {
+                        return {false, std::move(patchErr), {}, "INVALID_ARGUMENT"};
+                    }
+                    const bool isQuery = (act == "list" || act == "inspect" || (act == "fullscreen" && !enP));
+                    return requestHost(*state, [&] {
+                        auto req = reply::record({
+                            {"phase", isQuery ? "query" : "apply"},
+                            {"action", act}
+                        });
+                        if (idP && act != "list" && act != "fullscreen") reply::field(req, "id", *idP);
+                        if (enP && act == "fullscreen") reply::field(req, "enabled", *enP);
+                        if (act == "update") reply::field(req, "patch", std::move(patchFv));
+                        return req;
+                    });
                 }
                 if (act == "list")
                     return CommandResult::fields({{"available", false}, {"fullscreen", false}, {"surfaces", reply::array()},
@@ -2115,11 +2537,92 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return rt->requestCommand("surfaces", args, 6000u);
         });
 
-    auto makeProgramHandler = [hostPrograms, hasAnyProgram, state, suspendProgram](std::string_view op, u32 timeoutMs) {
-        return [hostPrograms, hasAnyProgram, state, suspendProgram, op, timeoutMs](const CommandArgs& args) -> CommandResult {
+    auto makeProgramHandler = [hostPrograms, hasAnyProgram, state](std::string_view op, u32 timeoutMs) {
+        return [hostPrograms, hasAnyProgram, state, op, timeoutMs](const CommandArgs& args) -> CommandResult {
             const auto* rt = hostPrograms();
             if (!rt) {
-                if (state->effects) return suspendProgram(args);
+                if (state->effects) {
+                    if (op == "status") {
+                        const auto* ownerP = CommandBus::getArg<std::string>(args, "owner");
+                        const auto* idP = CommandBus::getArg<std::string>(args, "id");
+                        if ((args.contains("owner") && !ownerP) || (args.contains("id") && !idP) ||
+                            ((ownerP || idP) && (!ownerP || !idP ||
+                                !author_rules::isValidOwnerRef(*ownerP) || !author_rules::isValidHex32(*idP)))) {
+                            return {false, "Canonical owner and program descriptor ID required", {}, "INVALID_ARGUMENT"};
+                        }
+                        return requestHost(*state, [&] {
+                            auto req = reply::record({{"phase", "query"}});
+                            if (ownerP && idP) {
+                                reply::field(req, "owner", *ownerP);
+                                reply::field(req, "id", *idP);
+                            }
+                            return req;
+                        });
+                    }
+                    if (op == "start" || op == "stop" || op == "restart") {
+                        const auto* ownerP = CommandBus::getArg<std::string>(args, "owner");
+                        const auto* idP = CommandBus::getArg<std::string>(args, "id");
+                        if (!ownerP || !idP || !author_rules::isValidOwnerRef(*ownerP) || !author_rules::isValidHex32(*idP)) {
+                            return {false, "Canonical owner and program descriptor ID required", {}, "INVALID_ARGUMENT"};
+                        }
+                        return requestHost(*state, [&] {
+                            return reply::record({
+                                {"phase", "apply"},
+                                {"owner", *ownerP},
+                                {"id", *idP}
+                            });
+                        });
+                    }
+                    if (op == "invoke") {
+                        const auto* ownerP = CommandBus::getArg<std::string>(args, "owner");
+                        const auto* idP = CommandBus::getArg<std::string>(args, "id");
+                        if (!ownerP || !idP || !author_rules::isValidOwnerRef(*ownerP) || !author_rules::isValidHex32(*idP)) {
+                            return {false, "Canonical owner and program descriptor ID required", {}, "INVALID_ARGUMENT"};
+                        }
+                        const auto* methodP = CommandBus::getArg<std::string>(args, "method");
+                        if (!methodP) {
+                            return {false, "Program export method is required", {}, "INVALID_ARGUMENT"};
+                        }
+                        const ValueArgument callArgs{args, "args"};
+                        if (args.contains("args") && (!callArgs || callArgs.value().kind != FrameValue::Kind::Array)) {
+                            return {false, "Export args must be an array", {}, "INVALID_ARGS"};
+                        }
+                        return requestHost(*state, [&] {
+                            return reply::record({
+                                {"phase", "apply"},
+                                {"owner", *ownerP},
+                                {"id", *idP},
+                                {"method", *methodP},
+                                {"args", callArgs ? callArgs.value() : reply::array()}
+                            });
+                        });
+                    }
+                    if (op == "job") {
+                        const auto* jobIdP = CommandBus::getArg<std::string>(args, "jobId");
+                        if (!jobIdP) {
+                            return {false, "Scene program jobId is required", {}, "INVALID_ARGUMENT"};
+                        }
+                        return requestHost(*state, [&] {
+                            return reply::record({
+                                {"phase", "query"},
+                                {"jobId", *jobIdP}
+                            });
+                        });
+                    }
+                    if (op == "terminateContext") {
+                        const auto* ctxP = CommandBus::getArg<std::string>(args, "context");
+                        if (!ctxP || *ctxP == "main" || !scene_control::isValidProgramContext(*ctxP)) {
+                            return {false, "Only a named Worker context can be terminated", {}, "INVALID_CONTEXT"};
+                        }
+                        return requestHost(*state, [&] {
+                            return reply::record({
+                                {"phase", "apply"},
+                                {"context", *ctxP}
+                            });
+                        });
+                    }
+                    return {false, "Unsupported program operation", {}, "INVALID_OPERATION"};
+                }
                 if (op == "status") {
                     return CommandResult::fields({{"available", false}, {"runtime", "unavailable"},
                         {"instances", reply::array()}, {"contexts", reply::array()},

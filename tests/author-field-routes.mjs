@@ -4,17 +4,45 @@ import assert from 'node:assert/strict';
 // request. A bridge call whose result is ignored must not qualify as shared.
 export async function checkDataWriteRoute(environment, core, owner, source, operation) {
   const author = operation === 'authorData.replace';
-  const method = author ? 'editorSessionExec' : 'preflightFieldWrites';
   const calls = [];
-  let refusal;
-  const probe = Object.create(core, {[method]: {value(...args) {
-    const result = core[method](...args);
-    if (author && (args[1] !== 0 || args[2].name !== operation)) return result;
-    if (author && refusal && result.status === 1)
-      core.editorSessionExec(args[0], 2, {execId: result.execId}, args[3]);
-    calls.push(result);
-    return refusal ?? result;
-  }}});
+  let refusal, fieldExecId = null;
+  const probe = Object.create(core, {
+    editorSessionExec: {value(...args) {
+      const result = core.editorSessionExec(...args);
+      if (author) {
+        if (args[1] !== 0 || args[2].name !== operation) return result;
+        if (refusal && result.status === 1)
+          core.editorSessionExec(args[0], 2, {execId: result.execId}, args[3]);
+        calls.push(result);
+        return refusal ?? result;
+      }
+      if (args[1] === 0 && args[2].name === operation) {
+        if (result.status === 1 && result.requests?.[0]?.params?.phase === 'query') {
+          fieldExecId = result.execId;
+          return result;
+        }
+        if (result.status === 1) return result;
+        calls.push(result);
+        return refusal ?? result;
+      }
+      if (args[1] === 1 && fieldExecId !== null && args[2].execId === fieldExecId) {
+        fieldExecId = null;
+        if (refusal && result.status === 1)
+          core.editorSessionExec(args[0], 2, {execId: result.execId}, args[3]);
+        calls.push(result);
+        return refusal ?? result;
+      }
+      return result;
+    }},
+    preflightFieldWrites: {value(...args) {
+      const result = core.preflightFieldWrites(...args);
+      if (!author) {
+        calls.push(result);
+        return refusal ?? result;
+      }
+      return result;
+    }}
+  });
   const editor = environment(probe);
   const read = () => author ? editor.call('authorData.get', {owner}) :
     editor.call('fields.read', {owner, field: 'name'});
