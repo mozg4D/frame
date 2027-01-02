@@ -36,8 +36,9 @@ inline bool validCollider(const PhysicsCollider& c) noexcept {
 inline bool massesEqual(const std::vector<std::pair<std::string, f64>>& a,
                         const std::vector<std::pair<std::string, f64>>& b) {
     if (a.size() != b.size()) return false;
+    if (a.empty()) return true;
     std::unordered_map<std::string_view, f64> mapA;
-    mapA.reserve(a.size() * 2u + 1u);
+    mapA.reserve(a.size());
     for (const auto& [k, v] : a) mapA[k] = v;
     if (mapA.size() != a.size()) return false;
     for (const auto& [k, v] : b) {
@@ -49,10 +50,16 @@ inline bool massesEqual(const std::vector<std::pair<std::string, f64>>& a,
 
 } // namespace
 
+PhysicsConfigMm controls(const SplinePhysicsTag& tag, f64 sceneToMm) {
+    return {tag.version, tag.enabled, tag.vertexMass, tag.gravity * sceneToMm,
+            tag.damping, tag.stretchStiff, tag.bendStiff, tag.followStiff, tag.iterations,
+            tag.hasGroundY, tag.groundY * sceneToMm, {}, {}};
+}
+
 PhysicsConfigMm configuration(const SplinePhysicsTag& tag, std::span<const std::string_view> ids) {
-    PhysicsConfigMm cfg{tag.version, tag.enabled, tag.vertexMass, tag.gravity * 1000.,
-                        tag.damping, tag.stretchStiff, tag.bendStiff, tag.followStiff, tag.iterations,
-                        tag.hasGroundY, tag.groundY * 1000., tag.colliders, tag.namedMasses};
+    auto cfg = controls(tag, 1000.);
+    cfg.colliders = tag.colliders;
+    cfg.masses = tag.namedMasses;
     if (cfg.masses.empty()) {
         const auto n = std::min(tag.vertexMasses.size(), ids.size());
         cfg.masses.reserve(n);
@@ -227,8 +234,10 @@ Status planPhysicsSetMasses(const std::optional<PhysicsConfigMm>& before,
         return Status::InvalidArgument;
     }
     std::unordered_set<std::string_view> validVerts;
-    validVerts.reserve(cageVertIds.size() * 2u + 1u);
-    for (std::string_view v : cageVertIds) validVerts.insert(v);
+    if (!patch.masses.empty()) {
+        validVerts.reserve(cageVertIds.size());
+        validVerts.insert(cageVertIds.begin(), cageVertIds.end());
+    }
 
     for (const auto& [k, m] : patch.masses) {
         if (!validVerts.contains(k)) {
@@ -245,8 +254,10 @@ Status planPhysicsSetMasses(const std::optional<PhysicsConfigMm>& before,
     if (patch.hasDefaultMass) next.defaultMass = patch.defaultMass;
     if (patch.replace) next.masses.clear();
     if (!patch.masses.empty()) {
-        std::unordered_map<std::string, size_t> byId;
-        byId.reserve(next.masses.size() * 2u + patch.masses.size() * 2u + 1u);
+        // Keep the borrowed keys stable while adding new overrides in patch order.
+        next.masses.reserve(next.masses.size() + patch.masses.size());
+        std::unordered_map<std::string_view, size_t> byId;
+        byId.reserve(next.masses.size() + patch.masses.size());
         for (size_t i = 0; i < next.masses.size(); ++i) byId.emplace(next.masses[i].first, i);
         for (const auto& [k, m] : patch.masses) {
             auto [it, inserted] = byId.try_emplace(k, next.masses.size());
@@ -257,10 +268,7 @@ Status planPhysicsSetMasses(const std::optional<PhysicsConfigMm>& before,
 
     if (const Status vs = validatePhysicsConfig(next, outError); vs != Status::Ok) return vs;
 
-    const auto counts = summarizePhysicsCounts(next, cageVertIds);
-    out.dynamicCount = counts.dynamicVertices;
-    out.pinnedCount  = counts.pinnedVertices;
-    out.next         = std::move(next);
+    out.next = std::move(next);
 
     if (before.has_value() && configsEqual(*before, out.next)) {
         return Status::NoOp;

@@ -1191,7 +1191,7 @@ constexpr CommandSpec definitions[] = {
     {Operation::SplineLineCut, "spline.lineCut", Atomic | PublishesScene, ResultType::Handler,
      R"help(Cut editable cubic splines with a finite screen polyline, preserving curves and connecting intersections inside filled cells in one Undo. Explicit segments restrict subdivision to those edges. Set useSelection to false to cut across the editable surface.)help", &splineLineCutInput},
     {Operation::MeshInspect, "mesh.inspect", ReadOnly | Atomic, ResultType::Handler,
-     R"help(Read explicit native vertex/triangle IDs and positions. Topology reports exact-position welded incidence, winding-independent dihedral angles and the applicable crease policy. An optional angle override is only for polygons.)help", &meshInspectInput},
+     R"help(Read native vertex/triangle IDs and positions. Add the Float64 localOrigin to each position (both in mm) before applying the source frame. Topology reports exact-position welded incidence, winding-independent dihedral angles and the applicable crease policy. An optional angle override is only for polygons.)help", &meshInspectInput},
     {Operation::MeshReplace, "mesh.replace", Atomic | PublishesScene, ResultType::Handler,
      R"help(Replace an editable polygon mesh through native topology publication and one Undo. sourceFaces maps each new triangle to its old material selection; -1 is unassigned. Existing UV requires explicit new corner UVs. Morph owners reject.)help", &meshReplaceInput},
     {Operation::MeshEdit, "mesh.edit", Atomic | PublishesScene, ResultType::Handler,

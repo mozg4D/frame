@@ -382,6 +382,13 @@ struct BoundsFlashView {
     f64 nearP, farP;
     Vec2d origin{};
     f32 insetPx = 1.0f;
+    view::ViewVolume volume;
+
+    BoundsFlashView() = default;
+    BoundsFlashView(view::OrbitProjection p, f64 nearDistance, f64 farDistance,
+                    Vec2d offset = {}, f32 inset = 1.0f) noexcept
+        : projection(p), nearP(nearDistance), farP(farDistance), origin(offset), insetPx(inset),
+          volume(view::ViewVolume::fromCamera(p, nearDistance, farDistance)) {}
 };
 struct BoundsFlashSegment {
     Vec2d p0{}, p1{};

@@ -5,7 +5,7 @@ import {profile as splineProfile} from './spline-profile.mjs';
 import assert from 'node:assert/strict';
 import {FramePolygonKernel as jsPolygonKernel} from './reference/polygon.mjs';
 import {H as FrameHash} from './hash-codec-fixture.mjs';
-import {extractFunction, extractScript} from './source-extract.mjs';
+import {extractFunction, extractScript, extractStatement} from './source-extract.mjs';
 import * as jsUv from './reference/uv.mjs';
 import {buildReferenceSplinePrimitive} from './reference/spline_primitives.mjs';
 import * as ptHelpers from './reference/path_tracer.mjs';
@@ -195,21 +195,6 @@ function surfaceHarness(core, positions, indices, columns) {
 
 function extractJsReferences() {
     // BVH and HDR references live in reference/path_tracer.mjs.
-    // 3. FrameSplinePhysics JS step (with frameWasm disabled)
-    const physSrc = fs.readFileSync(new URL('./reference/physics.js', import.meta.url), 'utf8');
-    const physSandbox = {
-        window: {},
-        globalThis: {},
-        frameValueKey: (v) => JSON.stringify(v),
-        FrameSpline: { sourceNode: (n) => n, isActive: () => false, request: () => {} },
-        nodes: [],
-        structuredClone,
-        Math, Number, Object, Array, Map, Set, WeakMap, Float32Array, Float64Array, Int32Array, Uint32Array, Uint8Array,
-    };
-    physSandbox.window = physSandbox;
-    vm.runInNewContext(physSrc, physSandbox);
-    const jsPhysics = physSandbox.FrameSplinePhysics;
-
     // 7. FramePlants pure-JS reference (with frameWasm disabled and raw-RGBA OffscreenCanvas stub for bark())
     const plantsSrc = fs.readFileSync(new URL('./reference/plants.js', import.meta.url), 'utf8');
     const plantsSandbox = {
@@ -236,7 +221,6 @@ function extractJsReferences() {
         jsBuildTLAS: ptHelpers.buildTLAS,
         jsDecodeRGBE: ptHelpers.decodeRGBE,
         jsF32ToF16: ptHelpers.f32ToF16,
-        jsPhysics,
         jsPolygonKernel,
         jsUvComputeStats: jsUv.uvComputeStats,
         jsUvProjectPoints3D: jsUv.uvProjectPoints3D,
@@ -487,12 +471,38 @@ async function main() {
     // 4. XPBD/Verlet Spline Cage Physics + Higham Polar Handle Rotation
     // =========================================================================
     {
-        const makeSplineNode = (nx, ny) => {
+        // Closed form for semi-implicit Euler with h=1/8, g=-64, mass=2, no drag.
+        // Every number here is exactly representable. Vertex 1 has zero mass.
+        const drop=core.createPhysicsCage(Float64Array.of(0,100,0, 1,20,0),new Uint32Array(),new Float64Array());
+        try {
+            core.bindPhysics({version:1,enabled:true,masses:{moving:2},gravity:[0,-64,0],substeps:1,damping:0},
+                ['moving','fixed'],drop.handle);
+            for(let n=1;n<=6;n++){
+                core.splinePhysicsStep(drop,1/8);
+                const fall=n*(n+1)/2;
+                assert.deepEqual([...drop.outPos],[0,100-fall,0, 1,20,0]);
+                assert.equal(drop.step,n);
+                assert.equal(drop.maxDisplacement,fall);
+                assert.equal(drop.kineticEnergy,64*n*n);
+            }
+            core.resetPhysicsCage(drop);
+            assert.deepEqual([...drop.outPos],[0,100,0, 1,20,0]);
+            assert.equal(drop.kineticEnergy,0);
+        } finally { core.releasePhysicsCage(drop); }
+
+        // Fixed samples of the earlier 17-column sinusoidal cage, independent
+        // of differences between JavaScript engines' trigonometric libraries.
+        const depth=[0,1.917702154416812,3.365883939231586,3.989979946416218,3.637189707302727,
+            2.3938885764158258,0.5644800322394689,-1.4031329107584793,-3.027209981231713,
+            -3.910120470660388,-3.835697098652554,-2.8221613022815677,-1.1176619927957034,
+            0.8604799523512621,2.6279463948751562,3.7519999070989556,3.957432986493527];
+        const makeSplineNode = () => {
+            const nx=depth.length-1,ny=16;
             const vertices = {}, segments = {}, masses = {};
             for (let y = 0; y <= ny; y++) {
                 for (let x = 0; x <= nx; x++) {
                     const id = `v_${x}_${y}`;
-                    vertices[id] = [x * 10, 100 - y * 10, Math.sin(x * 0.5) * 4];
+                    vertices[id] = [x * 10, 100 - y * 10, depth[x]];
                     masses[id] = y === 0 ? 0 : 1.0;
                 }
             }
@@ -520,9 +530,11 @@ async function main() {
             };
         };
 
-        const nodeJs = makeSplineNode(16, 16);
-        const nodeWasm = makeSplineNode(16, 16);
-        // Build an identical physics state for WASM direct stepping
+        const owner=makeSplineNode(),nodeWasm=makeSplineNode();
+        const adapter=Function('window','globalThis','FrameSpline',
+            extractStatement(HTML,'window.FrameSplinePhysics=')+';return window.FrameSplinePhysics;')(
+                {},{frameWasm:core},{sourceNode:n=>n,request(){}});
+        // Direct core calls and the real PWA adapter must publish identical data.
         const vIds = Object.keys(nodeWasm.splineData.vertices);
         const eIds = Object.keys(nodeWasm.splineData.segments);
         const vCount = vIds.length, eCount = eIds.length;
@@ -535,29 +547,63 @@ async function main() {
             handles.set(e.ha,6*i);handles.set(e.hb,6*i+3);
         }
         const st=core.createPhysicsCage(restPos,edges,handles);
-        const masses=core.physicsPlan('counts',{handle:st.handle,cageVertIds:vIds,config:nodeWasm.physics});
-        assert.equal(masses.vertexCount, vCount);
-
-        let lastJs, lastWasm;
-        const tJs0 = performance.now();
-        for (let s = 0; s < 30; s++) lastJs = refs.jsPhysics.stepNode(nodeJs, 1 / 60);
-        const jsMs = performance.now() - tJs0;
-
-        const tWasm0 = performance.now();
-        for (let s = 0; s < 30; s++) lastWasm = core.splinePhysicsStep(st, 1 / 60);
-        const wasmMs = performance.now() - tWasm0;
-
-        assert(Math.abs(lastWasm.kineticEnergy - lastJs.kineticEnergy) / Math.max(1, lastJs.kineticEnergy) < 1e-9,
-            `Physics KE diff: ${lastWasm.kineticEnergy} vs ${lastJs.kineticEnergy}`);
-        assert(Math.abs(lastWasm.maxDisplacement - lastJs.maxDisplacement) < 1e-6,
-            `Physics maxDisp diff: ${lastWasm.maxDisplacement} vs ${lastJs.maxDisplacement}`);
-        const jsOutPos = new Float32Array(vCount * 3), jsOutH = new Float32Array(eCount * 6);
-        for (let i = 0; i < vCount; i++) jsOutPos.set(nodeJs.splineData.vertices[vIds[i]], i * 3);
-        for (let i = 0; i < eCount; i++) { const e = nodeJs.splineData.segments[eIds[i]]; jsOutH.set([...e.ha, ...e.hb], i * 6); }
-        assertCloseArray(st.outPos, jsOutPos, 1e-4, 'Physics outPos (30 steps)');
-        assertCloseArray(st.outHandles, jsOutH, 1e-4, 'Physics outHandles (30 steps)');
-        core.releasePhysicsCage(st);
-        results.push({ name: 'XPBD Physics (289v x 30 steps)', jsMs, wasmMs });
+        // Frozen solver outputs from 99c68fe. Compare every particle and both
+        // handles at the original 1e-4 mm precision in explicit little-endian order.
+        const digest=values=>{
+            const data=Buffer.alloc(values.length*4);
+            for(let i=0;i<values.length;i++){
+                assert(Number.isFinite(values[i]),'Non-finite physics coordinate '+i);
+                data.writeInt32LE(Math.round(values[i]*1e4),i*4);
+            }
+            return createHash('sha256').update(data).digest('base64');
+        };
+        const checkpoints=[
+            [1,13622522780.517963,427.91596755630644,
+                'T/OAEl8ElOPc8fsRul2LuYrbh0pGXKLQwx1gJgVxWrs=','N9fEcjkodAP3sCFnJerhAvqPy7P2ubtjWkItJ/0q2os='],
+            [10,39419623.014858924,80.8248912355447,
+                'S4pm0S32acglnm3fpFDPb/RuD8u/mKCN+hJ06VZTgdE=','un6UwoucCxLq4kKgq3sUUhJGRXeD72U5T3raBZNtUtY='],
+            [30,897717.5379024947,80.39686884599223,
+                'DPTQQaJxGgVKAWWa/PDtEv3HrH5fyTA05dmhyEcxCZs=','3eKWpXkwis5kH9xIZkhvaWOImdPIXtnrFkdEYc/8Tkc=']
+        ];
+        let coreMs=0,hostMs=0;
+        try {
+            const masses=core.bindPhysics(nodeWasm.physics,vIds,st.handle);
+            assert.deepEqual(masses,{vertexCount:vCount,dynamicVertices:272,pinnedVertices:17});
+            for(const [frame,ke,disp,positions,controls] of checkpoints){
+                const first=st.step;
+                const t0=performance.now();
+                for(let i=first;i<frame;i++)core.splinePhysicsStep(st,1/60);
+                coreMs+=performance.now()-t0;
+                const t1=performance.now();
+                let receipt;
+                for(let i=first;i<frame;i++)receipt=adapter.stepNode(owner,1/60);
+                hostMs+=performance.now()-t1;
+                assert.equal(st.step,frame);
+                assert.equal(receipt.step,frame);
+                assert.equal(receipt.kineticEnergy,st.kineticEnergy);
+                assert.equal(receipt.maxDisplacement,st.maxDisplacement);
+                assert(Math.abs(st.kineticEnergy-ke)/ke<1e-9);
+                assert(Math.abs(st.maxDisplacement-disp)<1e-6);
+                assert.equal(digest(st.outPos),positions,'Physics positions, frame '+frame);
+                assert.equal(digest(st.outHandles),controls,'Physics handles, frame '+frame);
+                for(let i=0;i<vCount;i++){
+                    const p=owner.splineData.vertices[vIds[i]];
+                    for(let k=0;k<3;k++)assert.equal(p[k],st.outPos[i*3+k]);
+                }
+                for(let i=0;i<eCount;i++){
+                    const e=owner.splineData.segments[eIds[i]];
+                    for(let k=0;k<3;k++){
+                        assert.equal(e.ha[k],st.outHandles[i*6+k]);
+                        assert.equal(e.hb[k],st.outHandles[i*6+k+3]);
+                    }
+                }
+            }
+        } finally {
+            adapter.forget(owner);
+            core.releasePhysicsCage(st);
+        }
+        results.push({name:'XPBD Physics (289v x 30 steps)',wasmMs:coreMs});
+        results.push({name:'XPBD with PWA cage publication',wasmMs:hostMs});
     }
 
     // =========================================================================
@@ -2149,6 +2195,17 @@ async function main() {
                         const cold=api.compileFastPatchTopology(strip,cells,{mode:'cad',controls:true});
                         assertBitExact(fp.cageVerts,cold.cageVerts,'An angular bend has the same packed controls after a drag');
                         assert.deepEqual(released,cold.bounds);
+                        const direct=api.packPatchControls(fp);
+                        assert.deepEqual(direct.origin,cold.bounds.origin,'An animation upload preserves the settled angular origin');
+                        const moved=Float64Array.from(fp.cageVertIds.flatMap(id=>strip.vertices[id]));
+                        const handles=Float64Array.from(fp.cageEdgeIds.flatMap(id=>{
+                            const e=strip.segments[id];
+                            return [...e.ha,...e.hb];
+                        }));
+                        for(let j=0;j<moved.length;j+=3)moved[j]+=3000;
+                        const flat=api.packPatchControls(fp,null,moved,handles);
+                        assert.deepEqual(Array.from(flat.origin),[x+.001+3000,400,0]);
+                        assertBitExact(fp.cageVerts,cold.cageVerts,'Unplanned motion reuses the precision test on flat input');
                         strip.vertices[ids[0]][0]=x;
                     }
                 }
@@ -2163,8 +2220,7 @@ async function main() {
                 // Organic and planar ring row. The reference module's SHA-256
                 // is /crS8azT8nfscXOZQMiWL98vVdQmRguFPhZU6v8PWqc=.
                 const samples = a => a.flatMap(s => [s.t, s.bezierT, ...s.position]);
-                const displayRows = Function('FrameWasmCore',extractFunction(HTML,'frameSplineDisplayCount')+
-                    extractFunction(HTML,'sampledDisplaySegments')+';return sampledDisplaySegments;')(core);
+                const displayRows = Function('FrameWasmCore',extractFunction(HTML,'sampledDisplaySegments')+';return sampledDisplaySegments;')(core);
                 const keys = [...coldGot.edgeMap.keys()];
                 const adaptive = core.sampleSplineEdges(d2,keys.map(id=>({id,kind:1,count:0})));
                 const replay = (plan,edgeSubdivs=null) => displayRows(d2,keys,{mode:'cad',plan,edgeSubdivs,edgeMap:plan.edgeMap}).map(r=>r.samples);
@@ -3591,11 +3647,28 @@ async function main() {
 
             // Primitives: anchor, frame, region, fit, capture, adapt, adaptPolygon
             const refPts = { a: [0,0,0], b: [20,0,0], c: [20,10,0], d: [40,0,0], e: [40,10,0] };
-            const an = loader.morphAnchor(refPts, [20, 0, 0], ['b']);
-            assert.ok(an.ids.includes('b') && an.ids.length >= 3, 'morphAnchor valid basis');
-            const rg = loader.morphRegion(refPts, ['d', 'e'], { center: [20, 0, 0], axis: [0, 0, 1], angle: 65 });
-            assert.deepEqual(rg.ids, ['d', 'e'], 'morphRegion ids');
-            assert.equal(rg.frame.axes.length, 3, 'morphRegion includes its computed local frame');
+            const planKey=(api,vertices,region,extra={})=>api.morphPlan({
+                action:'key',snapshot:{exists:true,mode:'Solve',activeId:'pose',
+                    poses:[{id:'pose',name:'Turn',keys:[{q:0,regions:[]}]}]},
+                hasRegions:true,regions:[region],reference:{vertices},...extra
+            });
+            const turn={controls:['d','e'],center:[20,0,0],axis:[0,0,1],angle:65};
+            const group={controls:['d','e'],axes:['a','b','c'],center:[20,0,0]};
+            for(const api of [loader,browserCore]){
+                const plan=planKey(api,refPts,turn,{hasGroups:true,groups:[group]});
+                assert.equal(plan.status,0,plan.error);
+                const an=plan.groups[0].frame.anchor,rg=plan.keys[1].regions[0];
+                assert.ok(an.ids.includes('b')&&an.ids.length>=3,'A group binds its anchor to the current reference');
+                assert.deepEqual(rg.ids,['d','e']);
+                assert.equal(rg.frame.axes.length,3);
+                assert.equal(planKey(api,refPts,{...turn,controls:['missing']}).status,2);
+                assert.equal(planKey(api,refPts,{...turn,controls:['d','d']}).status,2);
+                assert.equal(planKey(api,refPts,turn,{hasGroups:true,groups:[{...group,axes:['a','a','a']}]}).status,2);
+                assert.equal(planKey(api,refPts,turn,{frame:25,hasMax:true,max:2e-15}).keys[1].q,5e-16);
+                assert.equal(planKey(api,refPts,turn,{
+                    frame:1,hasMin:true,min:1,hasMax:true,max:1+Number.EPSILON
+                }).status,2);
+            }
             const ref = {vertices:refPts,segments:{de:{a:'d',b:'e',ha:[0,0,0],hb:[0,0,0]}}};
             const target = {...refPts, d:[20,20,0], e:[10,20,0], 'h:de:ha':[20,20,0], 'h:de:hb':[10,20,0]};
             const captured = loader.morphCapture(ref, target, 1);
@@ -3659,6 +3732,45 @@ async function main() {
             assert.ok(Math.abs(trajOut.v0[1] - 80) < 1e-8 && Math.abs(trajOut.v0[0]) < 1e-8 && Math.abs(trajOut.v0[2] - 10) < 1e-8,
                 `nativeCurves cubic midpoint expected [0,80,10], got ${JSON.stringify(trajOut.v0)}`);
 
+            for(const [min,max] of [[0,1e-25],[-1e-25,2e-25],[-1e308,1e308]]){
+                const range={...trajChannel,min,max,_fraction:.5,
+                    keys:trajChannel.keys.map((key,i)=>({...key,q:i?max:min}))};
+                const inferred=loader.morphPoseTracks(trajRef,{...range,curveMeta:{}});
+                assert.deepEqual(Array.from(inferred.tracks.get('point:v0').keys.keys()),[0,100]);
+                for(const core of [loader,browserCore]){
+                    const model={reference:trajRef,morphs:[range]};
+                    assert.ok(Math.abs(core.morphEvaluate(model).v0[1]-80)<1e-8);
+                    const linear={...range,nativeCurves:false,interpolation:'Linear',keys:range.keys.slice().reverse()};
+                    assert.ok(Math.abs(core.morphEvaluate({...model,morphs:[linear]}).v0[1]-50)<1e-8);
+                }
+            }
+
+            // Curves and HASH must retain off-grid frame positions and the original
+            // authored coordinates when an interval changes under existing keys.
+            {
+                const frames=[-.125,5.25,5.250000001,100,2**32+1.5,2**32+2.5];
+                const keys=frames.map((q,i)=>({...trajCap100,q,regions:i?trajCap100.regions:[]}));
+                const channel={...trajChannel,min:0,max:100,keys,curveMeta:{}};
+                const reference=trajRef,model={reference,morphs:[channel]};
+                for(const api of [loader,browserCore]){
+                    const curves=api.morphPoseTracks(reference,channel);
+                    const track=curves.tracks.get('point:v0');
+                    assert.equal(track.keys.size,frames.length);
+                    const before=[...track.keys.keys()];
+                    const synced=api.morphSyncTracks(model,0,curves.tracks);
+                    assert.deepEqual(synced.keys.map(k=>k.q),frames);
+                    assert.deepEqual(synced.curveMeta['point:v0'].map(([f])=>f),before);
+                    const reopened=api.morphPoseTracks(reference,{...channel,...synced});
+                    assert.deepEqual([...reopened.tracks.get('point:v0').keys.keys()],before);
+                    const conflict={...channel,min:1,max:1+Number.EPSILON,keys:[]};
+                    const edits=new Map([['point:v0',{base:trajRef.vertices.v0,
+                        keys:new Map([[0,{v:[0,0,10]}],[1,{v:[0,1,10]}]])}]]);
+                    assert.throws(()=>api.morphSyncTracks({reference,morphs:[conflict]},0,edits),/distinct finite frame/i);
+                    edits.get('point:v0').keys.delete(0);
+                    assert.throws(()=>api.morphSyncTracks({reference,morphs:[conflict]},0,edits),/distinct finite frame/i);
+                }
+            }
+
             // Morph evaluation and live Curves must agree with independent sparse
             // axes, explicit and automatic tangents and a missing axis.
             const sparseChannel = {...trajChannel, curveMeta:{
@@ -3677,10 +3789,15 @@ async function main() {
             }
 
             // adaptPolygon: split edge 0:1 and confirm surviving + new vertex IDs and preserved keys/deltas
+            const polyPoints = { '0': [0,0,10], '1': [100,0,0], '2': [0,100,0] };
+            const rise=planKey(loader,polyPoints,{
+                controls:['0'],center:[0,0,10],axis:[0,0,1],angle:0,position:[0,50,0]
+            });
+            assert.equal(rise.status,0,rise.error);
             const polyBefore = {
-                reference: { vertices: { '0': [0,0,10], '1': [100,0,0], '2': [0,100,0] }, segments: {}, freeHandles: {} },
+                reference: {vertices:polyPoints,segments:{},freeHandles:{}},
                 morphs: [
-                    { id: 'r1', name: 'R1', min: 0, max: 1, value: 0, interpolation: 'Arc', keys: [{ q: 0, regions: [] }, { q: 1, regions: [loader.morphRegion({ '0': [0,0,10], '1': [100,0,0], '2': [0,100,0] }, ['0'], { center: [0,0,10], position: [0,50,0] })] }] },
+                    { id: 'r1', name: 'R1', min: 0, max: 1, value: 0, interpolation: 'Arc', keys: rise.keys },
                     { id: 'd1', name: 'D1', min: 0, max: 1, value: 0, interpolation: 'Linear', directDeltas: true, deltas: [['0', [0, 20, 0]]] },
                 ],
             };
@@ -4001,10 +4118,10 @@ async function main() {
         // =========================================================================
         {
             const t5c = performance.now();
-            // Source hygiene: handwritten JS numeric parser removed, 12 Slang WGSL blocks present (7 math + 5 Unite compute)
+            // Source hygiene: handwritten JS numeric parser removed, 18 Slang WGSL blocks present (13 math/UI + 5 Unite compute)
             assert.equal(HTML.includes('const NUMERIC_FUNCTIONS='), false, 'Superseded JS NUMERIC_FUNCTIONS still present in index.html');
             const slangBlocks = HTML.match(/\/\/ BEGIN GENERATED SLANG WGSL \(/g) || [];
-            assert.equal(slangBlocks.length, 12, `Expected 12 generated Slang WGSL blocks in index.html, got ${slangBlocks.length}`);
+            assert.equal(slangBlocks.length, 18, `Expected 18 generated Slang WGSL blocks in index.html, got ${slangBlocks.length}`);
             for (const [sid, bid] of [
                 ['frame-unite-wgsl', 'unite-raster'],
                 ['frame-unite-filter', 'unite-filter'],

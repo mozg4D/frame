@@ -37,6 +37,12 @@ constexpr u64 mixGuidBits(u64 x) noexcept {
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
     return x ^ (x >> 31);
 }
+
+inline void writeHexByte(u8 byte, char* out) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    out[0] = kHex[byte >> 4];
+    out[1] = kHex[byte & 0x0Fu];
+}
 } // namespace detail
 
 // 128-bit stable HASH GUID (compatible with Frame's 16-byte XOR-addressed HASH identity)
@@ -48,7 +54,7 @@ struct Guid128 {
     constexpr bool isValid() const { return (lo | hi) != 0; }
     constexpr Guid128 operator^(const Guid128& rhs) const { return {lo ^ rhs.lo, hi ^ rhs.hi}; }
 
-    static Guid128 fromWireBytes(const u8 bytes[16]) {
+    static constexpr Guid128 fromWireBytes(const u8 bytes[16]) {
         u64 a = 0, b = 0;
         for (int i = 0; i < 8; ++i) {
             a |= static_cast<u64>(bytes[i]) << (i * 8);
@@ -64,12 +70,12 @@ struct Guid128 {
         }
     }
 
-    static std::optional<Guid128> fromHex(std::string_view hex32) {
+    static constexpr std::optional<Guid128> fromHex(std::string_view hex32, bool allowUpperCase = true) {
         if (hex32.size() != 32) return std::nullopt;
-        auto nib = [](char c) -> int {
+        auto nib = [allowUpperCase](char c) -> int {
             if (c >= '0' && c <= '9') return c - '0';
             if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            if (allowUpperCase && c >= 'A' && c <= 'F') return c - 'A' + 10;
             return -1;
         };
         u8 bytes[16]{};
@@ -82,34 +88,19 @@ struct Guid128 {
         return fromWireBytes(bytes);
     }
 
-    static constexpr Guid128 fromHexLiteral(std::string_view hex32) {
-        auto nib = [](char c) -> u8 {
-            if (c >= '0' && c <= '9') return static_cast<u8>(c - '0');
-            if (c >= 'a' && c <= 'f') return static_cast<u8>(c - 'a' + 10);
-            if (c >= 'A' && c <= 'F') return static_cast<u8>(c - 'A' + 10);
-            return 0;
-        };
-        u64 a = 0, b = 0;
-        for (int i = 0; i < 8; ++i) {
-            const u8 byteA = static_cast<u8>((nib(hex32[static_cast<size_t>(i * 2)]) << 4) |
-                                              nib(hex32[static_cast<size_t>(i * 2 + 1)]));
-            const u8 byteB = static_cast<u8>((nib(hex32[static_cast<size_t>((8 + i) * 2)]) << 4) |
-                                              nib(hex32[static_cast<size_t>((8 + i) * 2 + 1)]));
-            a |= static_cast<u64>(byteA) << (i * 8);
-            b |= static_cast<u64>(byteB) << (i * 8);
-        }
-        return {a, b};
+    static consteval Guid128 fromHexLiteral(std::string_view hex32) {
+        return fromHex(hex32).value();
+    }
+
+    void toHex(std::span<char, 32> out) const {
+        u8 bytes[16]{};
+        toWireBytes(bytes);
+        for (int i = 0; i < 16; ++i) detail::writeHexByte(bytes[i], out.data() + i * 2);
     }
 
     std::string toHex() const {
-        static constexpr char kHex[] = "0123456789abcdef";
-        u8 bytes[16]{};
-        toWireBytes(bytes);
         std::string out(32, '0');
-        for (int i = 0; i < 16; ++i) {
-            out[static_cast<size_t>(i * 2)]     = kHex[bytes[i] >> 4];
-            out[static_cast<size_t>(i * 2 + 1)] = kHex[bytes[i] & 0x0Fu];
-        }
+        toHex(std::span<char, 32>(out.data(), 32));
         return out;
     }
 

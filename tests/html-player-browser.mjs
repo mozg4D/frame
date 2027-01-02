@@ -71,8 +71,16 @@ try {
   await context.route(/^https?:/, route => {transmitted.push(route.request().url());return route.abort('blockedbyclient');});
   builder = await context.newPage();
   const builderPath = join(directory, 'builder.html');
-  await writeFile(builderPath, '<!doctype html><meta charset="utf-8"><title>Package test builder</title>');
+  const bridge = extractStatement(extractScript(html, 'frame-native-engine'), 'const {FrameWasmCore,measureClearance}=(()=>{');
+  const wasmMeta = html.match(/<meta name="frame-wasm"[^>]+>/)[0];
+  await writeFile(builderPath, `<!doctype html><meta charset="utf-8">${wasmMeta}<title>Package test builder</title>
+    <script id="frame-core" type="text/plain">${extractScript(html, 'frame-core')}</script>
+    <script>${extractScript(html, 'frame-popup-bootstrap')}</script>
+    <script>${extractFunction(html, 'createFrameHashCodec')}
+    const FrameHash=createFrameHashCodec();
+    ${bridge}</script>`);
   await builder.goto(pathToFileURL(builderPath).href);
+  assert.equal(await builder.evaluate(() => frameWasm.ready), true);
   await builder.evaluate(source => {window.__testPackager = Function(source + '\nreturn createFrameHTMLPackage;')()();}, packagerSource);
   const page = await context.newPage();
   const errors = [];

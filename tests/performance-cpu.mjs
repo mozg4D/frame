@@ -32,18 +32,27 @@ check('Address results preserve exact native XOR identity for field names and ex
 check('Warm field lookups reuse owner and field keys without constructing compound address keys',()=>{const owner=id(1);H.address(owner,'matrix');watching=true;for(let i=0;i<10000;i++)assert.equal(H.address(owner,'matrix'),oracle(owner,H.K.matrix));watching=false;assert.equal(longKeys,0);assert.equal(lookups,20000);});
 check('Invalid owner and field identities reject without entering the cache',()=>{for(const owner of ['',null,'ABC',id(0).toUpperCase()+'0',{}])assert.throws(()=>H.address(owner,'matrix'),/Invalid HASH identifier/);for(const field of ['unknown','',null,{}])assert.throws(()=>H.address(id(99999),field),/Invalid HASH identifier/);});
 check('FIFO eviction bounds 140000 distinct owners and recreates retired owner rows exactly',()=>{
- for(let i=1;i<=140000;i++)H.address(id(i),'matrix');const fifo=maps.find(map=>map.size===131072&&map.keys().next().value?.field),owners=maps.find(map=>map.size===131072&&typeof map.keys().next().value==='string'&&map.values().next().value instanceof Map);assert(fifo);assert(owners);assert.equal(fifo.size,131072);assert.equal(owners.size,131072);assert(!owners.has(id(1)));assert.equal(H.address(id(1),'matrix'),oracle(id(1),H.K.matrix));assert.equal(fifo.size,131072);assert.equal(owners.size,131072);assert(owners.has(id(1)));for(const entry of fifo.keys())assert.equal(owners.get(entry.id).get(entry.field),entry);
+ for(let i=1;i<=140000;i++)H.address(id(i),'matrix');
+ const owners=maps.find(map=>map.size===131072&&map.values().next().value instanceof Map);
+ assert(owners);assert(!owners.has(id(1)));
+ assert.equal(H.address(id(1),'matrix'),oracle(id(1),H.K.matrix));
+ assert.equal(owners.size,131072);assert(owners.has(id(1)));
+ for(const [key,row] of owners){assert.equal(row.size,1);assert.equal(row.get(H.K.matrix),oracle(key,H.K.matrix));}
 });
 check('Owner eviction during a new field lookup publishes the new row and keeps remaining fields reachable',()=>{
  const owner=id(999999);H.address(owner,'matrix');for(let i=140001;i<271073;i++)H.address(id(i),'matrix');assert.equal(H.address(owner,'pivot'),oracle(owner,H.K.pivot));assert.equal(H.address(owner,'matrix'),oracle(owner,H.K.matrix));assert.equal(H.address(owner,'pivot'),oracle(owner,H.K.pivot));
 });
 check('Scoped address calculation reuses exact known masks and validates arbitrary declared field IDs',()=>{
  const fields=['type','name','parent','flags','matrix','pivot','parameters','spline','tags','positions','indices','projection','light',id(281732)];
- for(let i=0;i<1000;i++){
-  const owner=id(i*104729+1),address=H.addressOwner(owner);
-  for(const field of fields){const key=H.K[field]||field;assert.equal(address(field),oracle(owner,key));assert.equal(address(key),oracle(owner,key));}
+ const ids=Array.from({length:1000},(_,i)=>id(i*104729+1)),address=H.addresses(ids);
+ for(const [i,owner] of ids.entries())for(const field of fields){
+   const key=H.K[field]||field;
+   assert.equal(address(i,field),oracle(owner,key));assert.equal(address(i,key),oracle(owner,key));
  }
- for(const bad of ['',null,'u'.repeat(32),'A'.repeat(32),id(0)+'0']){assert.throws(()=>H.addressOwner(bad),/Invalid HASH identifier/);assert.throws(()=>H.addressOwner(id(10))(bad),/Invalid HASH identifier/);}
+ for(const bad of ['',null,'u'.repeat(32),'A'.repeat(32),id(0)+'0']){
+   assert.throws(()=>H.addresses([bad])(0,'matrix'),/Invalid HASH identifier/);
+   assert.throws(()=>address(0,bad),/Invalid HASH identifier/);
+ }
 });
 const report={pass:true,checks,indexSHA256:createHash('sha256').update(html).digest('hex')};await mkdir(new URL('./results/',import.meta.url),{recursive:true});await writeFile(new URL('./results/hash-address-cache.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
     return finalizeCapturedScript("hashAddressCache", _logs);
@@ -56,12 +65,23 @@ export async function hashIdentifierCodecChecks() {
     const _logs = [], console = createCapturedConsole(_logs);
     // Source-executed identifier hot path; persisted HASH bytes remain identical.
 
-const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),source=extractBetween(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();'),exposed=replaceCode(source,'return Object.freeze({K,T,ZIP,PREDICT,address,addressOwner,newId,','return Object.freeze({idBytes,hex,K,T,ZIP,PREDICT,address,addressOwner,newId,');
-const H=Function(exposed+';return createFrameHashCodec();')(),checks=[];
+const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),source=extractBetween(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();');
+const H=Function(source+';return createFrameHashCodec();')(),checks=[];
+H.attachWasm(await loadActualBrowserFrameWasmCore());
 const check=async(name,fn)=>{await fn();checks.push({name,pass:true});},oldBytes=id=>Uint8Array.from({length:16},(_,i)=>parseInt(id.slice(i*2,i*2+2),16)),oldHex=bytes=>Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
 await check('Every byte and10000 mixed lowercase identifiers preserve the native hexadecimal representation',()=>{assert.equal(H.hex(Uint8Array.from({length:256},(_,i)=>i)),oldHex(Uint8Array.from({length:256},(_,i)=>i)));for(let i=0;i<10000;i++){const id=(Math.imul(i+1,31312813)>>>0).toString(16).padStart(8,'0').repeat(4);assert.deepEqual(H.idBytes(id),oldBytes(id));assert.equal(H.hex(H.idBytes(id)),id);}assert.equal(H.hex(new Uint8Array()),'');});
 await check('Invalid types, uppercase, whitespace, nonhex and wrong lengths keep exact rejection',()=>{for(const id of [null,undefined,0,{},new String('0'.repeat(32)),'','0'.repeat(31),'0'.repeat(33),'A'.repeat(32),'g'.repeat(32),'0'.repeat(31)+'\n',' '.repeat(32),'１'.repeat(32)])assert.throws(()=>H.idBytes(id),/^Error: Invalid HASH identifier$/);});
-await check('Real HASH headers and record payloads remain byte-for-byte compatible with the previous codec',async()=>{const hexDecl=extractStatement(source,"const hex=bytes=>{let value='';"),idBytesFn=extractFunction(source,'idBytes');const legacy=Function(source.replace(hexDecl,"const hex=bytes=>Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');").replace(idBytesFn,"function idBytes(id){if(typeof id!=='string'||!/^[0-9a-f]{32}$/.test(id))throw Error('Invalid HASH identifier');return Uint8Array.from({length:16},(_,i)=>parseInt(id.slice(i*2,i*2+2),16));}")+';return createFrameHashCodec();')();for(const record of [{id:H.K.all,type:H.T.ids,value:[H.K.matrix,H.K.spline,H.K.all]},{id:H.K.parameters,type:H.T.value,value:{x:-0,unicode:'Ковш 🚜',path:['panel','hose'],nested:{size:12.5}}},{id:H.K.name,type:H.T.text,value:'Engineering workload'}]){const a=await H.pack(record),b=await legacy.pack(record);assert.deepEqual(new Uint8Array(await a.blob.arrayBuffer()),new Uint8Array(await b.blob.arrayBuffer()));const index=await H.index(a.blob);assert.deepEqual(await H.read(a.blob,index.get(record.id)),record.value);}});
+await check('Real HASH headers and record payloads retain their exact on-disk bytes',async()=>{
+ const hashes=['c66b9a2f778978227f40f40fcf594fb5797aa81a878779433cafd3b409fef9c4',
+   'd677ed7f1a1204791d3f0bb816d3f192464c1d2334433d284547871751edf388','a7fffb6c3fd4999163f27695a3e08ad13ceb943a94ac087cf23b9d45f7233e3c'];
+ const rows=[{id:H.K.all,type:H.T.ids,value:[H.K.matrix,H.K.spline,H.K.all]},{id:H.K.parameters,type:H.T.value,value:{x:-0,unicode:'Ковш 🚜',path:['panel','hose'],nested:{size:12.5}}},{id:H.K.name,type:H.T.text,value:'Engineering workload'}];
+ for(const [i,record] of rows.entries()){
+   const {blob}=await H.pack(record);
+   assert.equal(createHash('sha256').update(new Uint8Array(await blob.arrayBuffer())).digest('hex'),hashes[i]);
+   const index=await H.index(blob);
+   assert.deepEqual(await H.read(blob,index.get(record.id)),record.value);
+ }
+});
 const report={pass:true,native:false,sourceSHA256:createHash('sha256').update(html).digest('hex'),checks};await mkdir(new URL('results/',import.meta.url),{recursive:true});await writeFile(new URL('results/hash-identifier-codec.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report));
     return finalizeCapturedScript("hashIdentifierCodec", _logs);
   })();
@@ -678,13 +698,16 @@ export async function splineHighlightWorkChecks() {
     // Execute the owning selection/highlight synchronizer without a native GPU.
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),source=extractBetween(html,'let splineHighlightState=null;','function clearSplineWire('),checks=[];
+const core=await loadActualBrowserFrameWasmCore();
 function fixture(count=10000){
  const counters={world:0,active:0,owners:0,allocations:0,writes:0},owners=new Map(),displays=new Map(),identity=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
  const display=i=>{const d={hash:String(i),selection:new Set(),selectionRevision:0,lineValues:new Float32Array(6),ranges:new Map([['edge',{line:0,length:6}]]),data:{},buffers:[],groups:[]};prepare(env.renderer,d);return d;};
- const env={scene:{meshes:Array.from({length:count},()=>({objectFrame:{},splineHighlightActive:false}))},elementMode:'object',objectSelection:[],splineHover:null,renderer:{device:{queue:{writeBuffer(){counters.writes++;}}}},splineDisplays:displays,frameNodeByHash(hash){counters.owners++;return owners.get(hash);},objectWorld(){counters.world++;return identity;},FrameSpline:{isActive(){counters.active++;return false;},isEditable(){return true;},componentEdges(data,selection){return selection;},generatorSources(){return [];}},makeGPUBuffer(){counters.allocations++;return {};},GPUBufferUsage:{STORAGE:1,COPY_DST:2},releaseGPU(){},FM:{},splineWireSlot(){throw Error('Unexpected endpoint mapping');}};
- const {sync,prepare}=Function('env',`with(env){${source};return {sync:syncSplineHighlights,prepare:prepareSplineLineFlags};}`)(env);
+ const env={scene:{meshes:Array.from({length:count},()=>({objectFrame:{},splineHighlightActive:false}))},elementMode:'object',objectSelection:[],splineHover:null,renderer:{device:{queue:{writeBuffer(){counters.writes++;}}}},splineDisplays:displays,frameNodeByHash(hash){counters.owners++;return owners.get(hash);},objectWorld(){counters.world++;return identity;},FrameSpline:{isActive(){counters.active++;return false;},isEditable(){return true;},componentEdges(data,selection){return selection;},generatorSources(){return [];}},makeGPUBuffer(){counters.allocations++;return {};},GPUBufferUsage:{STORAGE:1,COPY_DST:2},releaseGPU(){},FrameWasmCore:core,FM:{...core.affine,inv:m=>core.inverseAffine(m),I:()=>identity}};
+ env.splineWireToken=0;
+ const bind=extractFunction(html,'bindPatchWire')+extractFunction(html,'splineWireTable');
+ const {sync,prepare,register}=Function('env',`with(env){${source};${bind};return {sync:syncSplineHighlights,prepare:prepareSplineLineFlags,register:bindPatchWire};}`)(env);
  for(let i=0;i<count;i++){const d=display(i);displays.set(d.hash,d);owners.set(d.hash,{hash:d.hash});}
- return {env,counters,displays,display,sync,prepare};
+ return {env,counters,displays,display,sync,prepare,register};
 }
 function check(name,fn){fn();checks.push({name,pass:true});}
 check('10000 inactive cages allocate once and camera/affine changes perform no world-frame or active-source queries',()=>{const f=fixture();f.sync();assert.equal(f.counters.allocations,10000);assert.equal(f.counters.world,0);assert.equal(f.counters.active,0);const before={...f.counters};for(let i=0;i<10;i++)f.sync();assert.deepEqual(f.counters,before);});
@@ -697,6 +720,66 @@ check('A published cage has bindable flags before any camera or highlight pass a
  assert.ok(d.lineFlags);assert.notEqual(d.lineFlags,first);assert.deepEqual(d.buffers,[d.lineFlags]);
  assert.equal(d.groups.length,0);assert.equal(d.lineStates.length,3);assert.equal(f.counters.writes,0);
  f.prepare(f.env.renderer,d);f.sync();assert.equal(f.counters.allocations,2);
+});
+check('Transformed source highlights follow the exact wire slot and disappear on motion',()=>{
+  const f=fixture(2),source=f.displays.get('0'),target=f.displays.get('1');
+  f.env.elementMode='edge';f.env.objectSelection=['0'];
+  source.lineValues[3]=1;
+  source.selection.add('edge');
+  target.lineValues.set([4,0,0,3,0,0]);
+  const table=Function('FrameWasmCore',extractFunction(html,'splineWireTable')+';return splineWireTable;')(core)(target,0);
+  const at=8*target.wireSlots[0]+3;
+  let offset=3;
+  f.env.objectWorld=h=>{const m=f.env.FM.I().slice();if(h==='0')m[12]=offset;return m;};
+  f.env.FrameSpline.generatorSources=()=>[{instances:[],node:{nativeHash:'0'}}];
+  f.sync();assert.equal(table[at],3);
+  f.env.splineHover={hash:'0',key:'edge',segment:true};
+  f.sync();assert.equal(table[at],7);
+  offset=5;
+  f.sync();assert.equal(table[at],1);
+  offset=3;
+  f.sync();assert.equal(table[at],7);
+});
+check('Fast Patch defers slot links until a source highlights and updates every ready tier',()=>{
+ const f=fixture(3),source=f.displays.get('0'),target=f.displays.get('1'),other=f.displays.get('2');
+ const mesh=f.env.scene.meshes[1],unused=f.env.scene.meshes[2];
+ const lod=()=>({splineWireEdges:{},splineHighlightOffset:0}),tiers=[lod(),lod()];
+ mesh.fastPatch={lods:new Map([[0,tiers[0]],[1,tiers[1]]])};mesh.splineWireEdges=tiers[0].splineWireEdges;
+ unused.fastPatch={lods:new Map([[0,lod()]])};
+ let hashes=0,links=0,fail=false;
+ const writes=[];
+ f.env.renderer.device.queue.writeBuffer=(buffer)=>writes.push(buffer);
+ f.env.FrameWasmCore={...core,splineWire(...args){hashes++;return core.splineWire(...args);}};
+ f.env.FrameSpline.generatorSources=o=>o.hash==='1'?[{node:{nativeHash:'0'},instances:[]}]:[];
+ f.env.applyFastPatchWireTable=(_gpu,m,t,d)=>{
+   if(fail)throw Error('Simulated binding failure');
+   assert.equal(m,mesh);assert.equal(d,target);assert.ok(d.wireTable);links++;
+   t.splineHighlightOffset=7;
+ };
+ f.register(unused,other);f.register(mesh,target);f.sync();
+ for(let i=1;i<=15;i++){
+   target.wireVersion=i;source.lineValues[3]=target.lineValues[3]=i;
+   f.register(mesh,target);f.sync();
+ }
+ assert.equal(mesh.wireDisplayVersion,15);assert.equal(mesh.wireHighlightDisplay,target);
+ f.env.elementMode='edge';f.env.objectSelection=['0'];f.sync();
+ assert.equal(hashes,0);assert.equal(links,0);
+ source.selection.add('edge');source.selectionRevision++;f.sync();
+ assert.equal(hashes,1);assert.equal(links,2);
+ assert.equal(mesh.wireHighlightTable,target.wireTable);assert.equal(mesh.splineHighlightActive,true);
+ assert.equal(unused.wireHighlightTable,null);assert.equal(other.wireTable,null);
+ f.register(mesh,target);f.sync();assert.equal(hashes,1);assert.equal(links,2);
+ writes.length=0;f.env.splineHover={hash:'0',key:'edge',segment:true};f.sync();
+ for(const t of tiers)assert.equal(writes.filter(b=>b===t.splineWireEdges).length,1);
+ assert.equal(target.wireTable[8*target.wireSlots[0]+3],7);
+ f.env.elementMode='object';f.sync();
+ assert.equal(mesh.splineHighlightActive,false);
+ target.wireVersion++;f.register(mesh,target);f.sync();
+ assert.equal(mesh.wireHighlightTable,null);assert.equal(target.wireTable,null);
+ f.env.elementMode='polygon';fail=true;assert.throws(f.sync,/Simulated binding failure/);
+ assert.equal(mesh.wireHighlightTable,null);assert.equal(mesh.splineHighlightActive,false);
+ fail=false;f.sync();
+ assert.equal(mesh.splineHighlightActive,true);assert.equal(hashes,2);assert.equal(links,4);
 });
 check('Selected hover states remain exact in edge and polygon modes',()=>{const f=fixture(1);f.env.elementMode='polygon';f.env.objectSelection=['0'];f.env.splineHover={hash:'0',key:'edge',cell:true};const d=f.displays.get('0');d.selection.add('edge');f.sync();assert.equal(d.lineStates[0],3);f.env.splineHover=null;d.selectionRevision++;f.sync();assert.equal(d.lineStates[0],1);});
 const report={pass:true,native:false,sourceSHA256:createHash('sha256').update(html).digest('hex'),checks};await mkdir(new URL('results/',import.meta.url),{recursive:true});await writeFile(new URL('results/spline-highlight-work.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
@@ -717,7 +800,7 @@ function runtime(html,FrameWasmCore){
  let source=extractBetween(html,'function projectSplineCached(','function curveReplicaDisplays(')+'\n'+extractBetween(html,'const splineNavigationSampleBoxes=','function splineSnapPoint(');
  assert.equal(countCode(source,'if(!splineNavigationBoxHit(d,cache,x,y,8,undefined,true))continue;'),1);
  source=replaceCode(replaceCode(replaceCode(source,'if(!splineNavigationBoxHit(d,cache,x,y,8,undefined,true))continue;','if(!reference&&!splineNavigationBoxHit(d,cache,x,y,8,undefined,true))continue;'),'of navigationSegmentRows(d,cache,x,y)','of (reference?d.samples:navigationSegmentRows(d,cache,x,y))'),'function projectedSplineSegment(cache,id,samples){','function projectedSplineSegment(cache,id,samples){projectionCalls++;');
- const api=Function('env',`with(env){${source};return {point:splineNavigationPoint,box:splineNavigationSampleBox,screen:splineNavigationScreenBox,hit:splineNavigationBoxHit,round:splineNavigationRound,project:projectSplineCached,tree:navigationTree,query:queryNavigationTree};}`)(env);
+ const api=Function('env',`with(env){${source};return {point:splineNavigationPoint,box:splineNavigationSampleBox,tree:navigationSegmentTree,screen:splineNavigationScreenBox,hit:splineNavigationBoxHit,project:projectSplineCached};}`)(env);
  const cache=(frame=FM.I(),options={})=>({frame,cx:0,cy:0,pixels:1,ortho:true,segments:new Map(),controls:new Map(),...options});
  const display=(hash,points,c=cache())=>({hash,world:c.frame,wireVersion:0,lineValues:new Float32Array(Math.max(0,points.length-1)*6),samples:new Map([['edge',points.map((position,i)=>({t:i/Math.max(1,points.length-1),position:[...position]}))]]),cache:c});
  const parity=(displays,x,y)=>{env.splineDisplays=new Map(displays.map(d=>[d.hash,d]));env.ortho=displays[0]?.cache.ortho;env.reference=true;env.projectionCalls=0;const original=api.point(x,y),before=env.projectionCalls;env.reference=false;env.projectionCalls=0;const fast=api.point(x,y),after=env.projectionCalls;assert.deepEqual(fast,original,'exact hash/segment/point/depth/distance');return {original,before,after};};
@@ -740,19 +823,32 @@ async function splineNavigationBoundsChecks(){
  });
  check('Median partitions retain authored hit order, tied boxes and conservative nonfinite leaves',()=>{
   const points=Array.from({length:8193},(_,i)=>[i%7===0?0:i%53,i%3===0?0:i%17,0]);points.at(-1)[0]=NaN;
-  const rows=points.map((p,order)=>({min:p,max:p,order,value:order})),leaves=[];
-  const tree=f.api.tree(rows.slice(),(node,entries)=>{assert(entries.length<=8);leaves.push(node);});
-  assert.equal(leaves.reduce((sum,leaf)=>sum+leaf.rows.length,0),rows.length);
-  for(const leaf of leaves){let depth=0;for(let n=leaf;n.parent;n=n.parent)depth++;assert(depth<=11);}
+  const rows=points.map((p,order)=>({min:p,max:p,order,value:order}));
+  const tree=core.navigationIndex(rows,true),camera=[0,0,0,0,0,0,0,0,0,.8,0,7,0,1,400,200,.1,10];
   for(let x=0;x<55;x+=3){
    const hit=b=>b.max[0]>=x&&b.min[0]<=x+4&&b.max[1]>=3&&b.min[1]<=11;
    const accepts=id=>!Number.isFinite(points[id][0])||hit(rows[id]);
-   assert.deepEqual(f.api.query(tree,hit).filter(accepts),rows.map(r=>r.value).filter(accepts));
+   const projection=f.cache(f.FM.I(),{pixels:1});
+   const set=core.splineCandidates(tree,projection,x+2,-7,4);
+   assert.deepEqual(set.filter(accepts),rows.map(r=>r.value).filter(accepts));
+   const cone=core.raySurfaces(tree,{origin:[x,0,3],direction:[0,0,-1],clip:[0,4]},f.env.scene);
+   const ray=id=>!Number.isFinite(points[id][0])||points[id][0]===x&&points[id][1]===0;
+   assert.deepEqual(cone.filter(ray),rows.map(r=>r.value).filter(ray));
+   camera[10]=x+2;
+   core.setViewVolume(camera);
+   const expected=rows.filter(b=>!Number.isFinite(b.min[0])||core.viewBox(b.min,b.max)).map(r=>r.value);
+   assert.deepEqual(core.visibleSurfaces(tree),expected);
+   // Exercise an allocation change and a cold return to both cached tables.
+   core.navigationIndex(rows.slice(1,7),true);
+   core.freeNavigationIndices();
+   assert.deepEqual(core.visibleSurfaces(tree),expected);
   }
  });
- check('Outward Float64 steps enclose the adjacent representable number including subnormals and cancellation scales',()=>{
-  const data=new DataView(new ArrayBuffer(8)),adjacent=(value,up)=>{if(value===0)return up?Number.MIN_VALUE:-Number.MIN_VALUE;data.setFloat64(0,value);let bits=data.getBigUint64(0);bits+=(value>0)===up?1n:-1n;data.setBigUint64(0,bits);return data.getFloat64(0);};
-  for(const n of [0,-0,Number.MIN_VALUE,-Number.MIN_VALUE,1,-1,1e-300,-1e-300,1e20,-1e20,Number.MAX_VALUE,-Number.MAX_VALUE]){assert(f.api.round(n,1)>=adjacent(n,true));assert(f.api.round(n,-1)<=adjacent(n,false));}
+ check('Outward screen intervals enclose Float64 points, including cancellation and subnormals',()=>{
+  for(const x of [0,-0,Number.MIN_VALUE,-Number.MIN_VALUE,-1,1,1e-300,-1e20,1e300]){
+   const c=f.cache(),p=[x,0,0],b=core.projectedSplineBox({min:p,max:p},c,x,0,0,true);
+   assert.ok(b.valid&&b.minX<x&&b.maxX>x&&b.hit);
+  }
  });
  check('Unclamped queries preserve exact hits outside each viewport edge and at the8CSS-pixel boundary',()=>{
   for(const points of [[[-12,0,0],[-10,0,0]],[[1010,0,0],[1012,0,0]],[[0,12,0],[0,10,0]],[[0,-1010,0],[0,-1012,0]]]){const d=f.display('outside',points);for(const offset of [-8,-7.999,0,7.999,8]){const p=new Float64Array(3);f.api.project(d.cache,points[0],p);const x=p[0]+(points[0][0]?offset:0),y=p[1]+(points[0][0]?0:offset);f.parity([d],x,y);}}
@@ -770,6 +866,60 @@ async function splineNavigationBoundsChecks(){
   d.samples.get('edge')[0].position[0]=-90;d.wireVersion++;const second=f.api.box(d);assert.notEqual(second,first);assert.equal(second.min[0],-90);assert.equal(reads,5);
   for(const mutate of [()=>d.lineValues=new Float32Array(d.lineValues.length),()=>d.lineValues=new Float32Array(d.lineValues.length+6),()=>d.samples=new Map(d.samples),()=>d.samples.set('added',[{position:[400,0,0],t:0},{position:[401,0,0],t:1}])]){const old=f.api.box(d);mutate();assert.notEqual(f.api.box(d),old);}
   const old=f.api.screen(d,d.cache);d.samples.get('edge')[1].position[1]=500;d.wireVersion++;assert.notEqual(f.api.screen(d,d.cache),old);const projected=f.api.screen(d,{...d.cache,frame:f.FM.translation([100,0,0])});assert.notEqual(projected,old);
+ });
+ check('Packed display bounds preserve exact samples across empty, split, cloned and nonfinite rows',()=>{
+  const blank=[Infinity,Infinity,Infinity,-Infinity,-Infinity,-Infinity];
+  assert.deepEqual(core.sampleBounds(new Map()),Float64Array.from(blank));
+  const lo=1e12+.125,hi=1e12+.5,z=Number.MIN_VALUE;
+  const long=Array.from({length:12001},(_,i)=>({position:[i===0?lo:i===12000?hi:lo+.25,i===1?-z:z,-0]}));
+  const d=f.display('split',[]);
+  d.samples=new Map([['empty',[]],['long',long],[47,[{position:[-0,-0,-0]}]],['tail',[{position:[0,+0,+0]},{position:[-0,-0,-0]}]]]);
+  assert.deepEqual(core.sampleBounds(d.samples),Float64Array.from([
+   -0,-z,-0,hi,z,+0,...blank,lo,-z,-0,hi,z,-0,-0,-0,-0,-0,-0,-0,-0,-0,-0,+0,+0,+0]));
+  const first=f.api.box(d),table=first.bounds;
+  d.samples=structuredClone(d.samples);d.samples.get('long')[11999].position[0]=hi+7;
+  const second=f.api.box(d);
+  assert.notEqual(second,first);assert.equal(second.bounds,table);assert.equal(first.bounds,null);assert.equal(first.max[0],hi);assert.equal(second.max[0],hi+7);
+  for(const invalid of [NaN,-NaN,-Infinity,Infinity]){
+   long[8191].position[0]=invalid;
+   const b=core.sampleBounds(new Map([[1,long],[2,[{position:[3,4,5]}]]]));
+   assert.ok(b.subarray(0,12).every(Number.isNaN));
+   assert.deepEqual(Array.from(b.subarray(12)),[3,4,5,3,4,5]);
+  }
+ });
+ check('Several parked spline trees keep entry identity, insertion order and exact hit parity after reload',()=>{
+  const items=[37,1033,73].map((count,j)=>{
+   const d=f.display('multi'+j,[]);
+   d.samples=new Map(Array.from({length:count},(_,i)=>{
+    const x=i%21*100;
+    return [i%2?'row'+(count-i):i,[{t:0,position:[x,0,0]},{t:1,position:[x+1,0,0]}]];
+   }));
+   const tree=f.api.tree(d);
+   assert.deepEqual(tree.values,Array.from(d.samples));
+   for(const [id,points] of tree.values)assert.equal(points,d.samples.get(id));
+   return {d,tree,before:core.splineCandidates(tree,d.cache,100.5,0,8,true)};
+  });
+  assert.throws(()=>core.navigationIndex(items[0].tree.values,false,new Float64Array(6)),/Invalid navigation bounds/);
+  for(const i of [0,2,1,2,0,1]){
+   core.freeNavigationIndices();
+   const {d,tree}=items[i],hits=core.splineCandidates(tree,d.cache,100.5,0,8,true);
+   assert.equal(f.api.tree(d),tree);
+   assert.deepEqual(hits,items[i].before);
+   const crosses=([,row])=>row[0].position[0]===100;
+   assert.deepEqual(hits.filter(crosses),tree.values.filter(crosses));
+   for(const h of hits)assert.equal(h[1],d.samples.get(h[0]));
+   assert.equal(f.parity([d],100.5,0).original.hash,d.hash);
+  }
+  const {d,tree}=items[0],before=tree.values[1];
+  d.samples=structuredClone(d.samples);
+  const clone=f.api.tree(d);
+  assert.notEqual(clone,tree);assert.notEqual(clone.values[1][1],before[1]);
+  for(const sample of clone.values[1][1])sample.position[0]+=5000;
+  d.wireVersion++;
+  const moved=f.api.tree(d);
+  assert.notEqual(moved,clone);
+  assert.ok(core.splineCandidates(moved,d.cache,5100.5,0,8,true).includes(moved.values[1]));
+  assert.equal(core.splineCandidates(tree,d.cache,5100.5,0,8,true).length,0);
  });
  check('A cached projected box conservatively contains all actual sample and interior projections under shear/reflection/nonuniform frames',()=>{
   let seed=0x8923abcd;const random=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296;};let projected=0;
@@ -803,18 +953,24 @@ async function splineNavigationBoundsChecks(){
    mesh.boundsMin=[i-300, -i, 0];mesh.boundsMax=[i+200,i,1];
    const row={mesh,min:[0,0,0],max:[0,0,0]};segment.rows.push(row);return row;
   });
-  const leaves=new Map(),tree=f.api.tree(rows.slice(),(cell,items)=>{
-   for(const row of items)leaves.set(row.mesh,{row,segment,cell,posed:false});
-  });
+  const leaves=new Map(),tree=core.navigationIndex(rows.map((row,index)=>{
+   const value={row,segment,index,posed:false};leaves.set(row.mesh,value);return {...row,value};
+  }),true);
   env.navigationScene={scene,epoch:0,ready:true,surfaceTree:tree,surfaceLeaves:leaves};
+  // This frustum reaches only the rightmost tip of the moving leaf.
+  core.setViewVolume([0,0,0,0,0,0,0,0,0,32,1230,0,0,1,200,200,.1,10]);
+  assert.deepEqual(core.visibleSurfaces(tree),[]);
   env.poseEpoch=1;assert.equal(retain(full),true);
-  assert.deepEqual(tree.min,[-300,-1030,0]);assert.deepEqual(tree.max,[1230,1030,1]);
-  assert.deepEqual(tree.min,segment.boundsMin);assert.deepEqual(tree.max,segment.boundsMax);
+  assert.deepEqual(segment.boundsMin,[-300,-1030,0]);assert.deepEqual(segment.boundsMax,[1230,1030,1]);
   const end=rows.at(-1).mesh;
+  assert.deepEqual(core.visibleSurfaces(tree),[leaves.get(end)]);
   end.boundsMin=[0,0,0];end.boundsMax=[1,1,1];
   env.poseEpoch=2;assert.equal(retain({...full,meshes:[end]}),true);
-  assert.deepEqual(tree.min,[-300,-1029,0]);assert.deepEqual(tree.max,[1229,1029,1]);
-  assert.deepEqual(tree.min,segment.boundsMin);assert.deepEqual(tree.max,segment.boundsMax);
+  assert.deepEqual(segment.boundsMin,[-300,-1029,0]);assert.deepEqual(segment.boundsMax,[1229,1029,1]);
+  assert.deepEqual(core.visibleSurfaces(tree),[]);
+  end.boundsMin=[1230,0,0];end.boundsMax=[1231,1,1];
+  env.poseEpoch=3;assert.equal(retain({...full,meshes:[end]}),true);
+  assert.deepEqual(core.visibleSurfaces(tree),[leaves.get(end)]);
   nodes[1].type='target';scene.topologyRevision++;
   assert.equal(run(),null);
  });
@@ -2171,8 +2327,8 @@ export async function splineWireLifecycleChecks() {
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
 const take=(a,b)=>extractBetween(html,a,b);
 const writes=[],released=[],buffers=[],flags={},gpu={dummyTexture:{view:{}},device:{queue:{writeBuffer:(buffer,offset,value)=>{assert(buffer,'No write may target missing derived buffer');writes.push({buffer,offset,value});},submit:()=>{}},createComputePipelineAsync:async()=>({getBindGroupLayout:()=>({})}),createShaderModule:()=>({}),createCommandEncoder:()=>({clearBuffer:()=>{},finish:()=>({})}),createBindGroup:()=>({})}};
-const make=(device,descriptor)=>{const buffer={...descriptor};buffers.push(buffer);return buffer;},e={scene:{meshes:[]},splineWireToken:0,SPLINE_WIRE_MARK:'',GPUBufferUsage:{STORAGE:1,COPY_DST:2,COPY_SRC:4,UNIFORM:8},releaseGPU:buffer=>released.push(buffer),retireOrderedReplicas:()=>{},meshRenderGroups:()=>e.groups++,groups:0,makeGPUBuffer:make,meshAllocator:(gpu,mesh)=>(label,size,usage)=>{const b=make(gpu.device,{label,size,usage});mesh.buffers.push(b);return b;},dispatchOn:()=>e.dispatches++,dispatches:0,splineWireTable:()=>new Uint32Array(16)};
-vm.createContext(e);vm.runInContext(take('    function clearSplineWire(','    async function setSplineDisplay('),e);
+const make=(device,descriptor)=>{const buffer={...descriptor};buffers.push(buffer);return buffer;},e={scene:{meshes:[]},splineWireToken:0,SPLINE_WIRE_MARK:'',GPUBufferUsage:{STORAGE:1,COPY_DST:2,COPY_SRC:4,UNIFORM:8},releaseGPU:buffer=>released.push(buffer),retireOrderedReplicas:()=>{},meshRenderGroups:()=>e.groups++,groups:0,makeGPUBuffer:make,meshAllocator:(gpu,mesh)=>(label,size,usage)=>{const b=make(gpu.device,{label,size,usage});mesh.buffers.push(b);return b;},dispatchOn:()=>e.dispatches++,dispatches:0,FrameWasmCore:await loadActualBrowserFrameWasmCore()};
+vm.createContext(e);vm.runInContext(extractFunction(html,'splineWireTable')+take('    function clearSplineWire(','    async function setSplineDisplay('),e);
 const owned={size:256},shared={size:512},mesh={gpu,buffers:[owned],parts:[{splineWireEdges:owned,splineHighlightOffset:7},{splineWireEdges:null,splineHighlightOffset:19},{splineWireEdges:shared,splineHighlightOffset:21}],objectFrame:flags,splineHighlightActive:true,wireHighlightDisplay:{},wireHighlightTable:{},wireDisplay:5,wireDisplayVersion:3};
 e.clearSplineWire(mesh);for(const p of mesh.parts){assert.equal(p.splineWireEdges,null);assert.equal(p.splineHighlightOffset,0);}assert.deepEqual(released,[owned]);assert.equal(mesh.wireHighlightDisplay,null);assert.equal(mesh.wireHighlightTable,null);assert.equal(mesh.wireDisplayVersion,null);assert.equal(mesh.splineHighlightActive,false);assert.equal(writes.length,1);assert.equal(writes[0].buffer,flags);assert.equal(writes[0].offset,124);assert.equal(writes[0].value[0],0);e.clearSplineWire(mesh);assert.equal(released.length,1);assert.equal(writes.length,1);checks.push({name:'Retirement clears missing-buffer offsets, source-table identities and active flags without retiring borrowed resources',pass:true});
 const part={count:3,edgeCount:3,normals:{},renderIndices:{},lines:{},splineWireEdges:null,splineHighlightOffset:28},owner={hashId:'patch',gpu,triangleCount:1,edgeCounts:[3],parts:[part],buffers:[],wireDisplay:11,wireDisplayVersion:0,positions:{},objectFrame:{},frameWorld:null},display={wireToken:11,wireVersion:0,lineValues:new Float32Array(6)};e.scene.meshes=[owner];await e.markSplineSurface('patch',display);assert(part.splineWireEdges);assert(part.splineHighlightOffset>0);assert.equal(owner.wireHighlightDisplay,display);assert.equal(owner.wireHighlightTable,display.wireTable);assert.equal(e.dispatches,1);const count=buffers.length,writeCount=writes.length;await e.markSplineSurface('patch',display);assert.equal(e.dispatches,1);assert.equal(buffers.length,count);assert.equal(writes.length,writeCount);checks.push({name:'A restored token cannot bypass classification when its native GPU masks are missing, while complete masks reuse their exact resources',pass:true});

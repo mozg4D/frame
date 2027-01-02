@@ -4342,10 +4342,6 @@ FlatRawMesh resolveOperandPartsOrigin(std::span<const RawPart> parts, const std:
     return out;
 }
 
-FlatRawMesh resolveOperandParts(std::span<const RawPart> parts) {
-    return resolveOperandPartsOrigin(parts, nullptr);
-}
-
 GridBoxesResult computeBooleanGridBoxes(const PreparedMesh& A, const PreparedMesh& B) {
     GridBoxesResult res{};
     res.frame = computePairFrame(A, B);

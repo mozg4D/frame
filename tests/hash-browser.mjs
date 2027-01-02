@@ -294,12 +294,17 @@ async function hashBestEffortBrowserChecks(parent) {
     // The manifest and probe are fulfilled in this context. Neither is an installed runtime.
     const probe = 'hash-probe.mjs';
     await context.route('**/plugins/index.json', route => route.fulfill({json: [...catalogue, knownID + '/plugin.json', ...(lateInstalled ? [missingID + '/plugin.json'] : [])]}));
-    await context.route('**/plugins/' + knownID + '/plugin.json', route => route.fulfill({json: {id: knownID, name: 'HASH known fixture', icon: '../atomic/icon.svg', module: probe, objects: [declaration(knownType), ...(lateInstalled ? [declaration(missingMeshType)] : [])]}}));
+    await context.route('**/plugins/' + knownID + '/plugin.json', route => route.fulfill({json: {id: knownID, name: 'HASH known fixture', icon: 'icon.svg', module: probe, objects: [declaration(knownType), ...(lateInstalled ? [declaration(missingMeshType)] : [])]}}));
     // HASH now discovers referenced manifests directly, before catalogue loading.
     // A missing package must return 404 until the late-installation case.
-    await context.route('**/plugins/' + missingID + '/plugin.json', route => lateInstalled?route.fulfill({json: {id: missingID, name: 'HASH formerly unavailable fixture', icon: '../atomic/icon.svg', module: probe, objects: [declaration(missingType)], tags: [{kind: missingTag, name: 'Formerly unavailable tag', text: 'HT', fields: {Value: 12}}]}}):route.fulfill({status:404,contentType:'text/plain',body:'Fixture plugin is not installed'}));
+    await context.route('**/plugins/' + missingID + '/plugin.json', route => lateInstalled?route.fulfill({json: {id: missingID, name: 'HASH formerly unavailable fixture', icon: 'icon.svg', module: probe, objects: [declaration(missingType)], tags: [{kind: missingTag, name: 'Formerly unavailable tag', text: 'HT', fields: {Value: 12}}]}}):route.fulfill({status:404,contentType:'text/plain',body:'Fixture plugin is not installed'}));
     const module = `export function activate(context) { context.operations.register([{id:'probe',description:'Read known HASH fixture',inputSchema:{type:'object',properties:{},additionalProperties:false},readOnly:true,run(hash) { const n=context.document.object(hash); return {hash:n.nativeHash,type:n.type,params:n.params}; }}]); }`;
-    for (const id of [knownID, missingID]) await context.route('**/plugins/' + id + '/' + probe, route => route.fulfill({contentType: 'text/javascript', body: module}));
+    for (const id of [knownID, missingID]) {
+      await context.route('**/plugins/' + id + '/icon.svg', route => route.fulfill({
+        contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="6"/></svg>'
+      }));
+      await context.route('**/plugins/' + id + '/' + probe, route => route.fulfill({contentType: 'text/javascript', body: module}));
+    }
     await page.goto(parent.url());
     await ready(page);
     diagnostics.hardware = await attachGPU(page); scoped = true;

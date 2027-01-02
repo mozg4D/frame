@@ -524,14 +524,21 @@ Result operation(CaseContext& t, int op, int step, int index, Rng& rng,
         mayReject = triangles <= 3;
         return dispatchStep("delete.face");
     }
-    case 9:
-        args["op"] = std::string("subdivide");
-        mayReject = triangles == 0;
-        return dispatchStep("subdivide levels=1 smoothLoop=true");
-    case 10:
-        args["op"] = std::string("smooth");
-        mayReject = triangles == 0;
-        return dispatchStep("taubinSmooth iterations=3 lambda=.45 mu=-.47 preserveBoundary=true");
+    case 9: {
+        const CanonicalMesh before = m;
+        directStep("subdivide levels=1 smoothLoop=true");
+        CanonicalMesh output;
+        const bool ok = cad::subdivideMesh(m, 1u, true, output);
+        if (ok) { m = std::move(output); customCommit(scene, meshes, owner, before, "Subdivide Mesh"); }
+        return {ok, triangles == 0, "subdivide"};
+    }
+    case 10: {
+        const CanonicalMesh before = m;
+        directStep("taubinSmooth iterations=3 lambda=.45 mu=-.47 preserveBoundary=true");
+        const bool ok = cad::smoothMeshTaubin(m, 3u);
+        if (ok) customCommit(scene, meshes, owner, before, "Smooth Mesh");
+        return {ok, triangles == 0, "taubinSmooth"};
+    }
     case 11:
         args["op"] = std::string("slice");
         // The current command rejects an empty positive-half result. Such a

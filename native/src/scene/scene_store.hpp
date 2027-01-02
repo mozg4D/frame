@@ -1356,7 +1356,6 @@ public:
     bool                  validTargetGraph(EntityId owner, EntityId parent,
                                            std::optional<Guid128> reference = std::nullopt) const;
     bool                  wouldReparentCreateTargetCycle(EntityId id, EntityId newParent) const;
-    bool                  wouldReparentCreateInstanceCycle(EntityId id, EntityId newParent) const;
     EntityId              createGeneratorWithInputs(const EntityCreateDesc& desc, std::span<const EntityId> inputs,
                                                      HistoryEntry& history);
     bool                  isInstanceLinkValid(EntityId instanceEntity, EntityId sourceEntity,
@@ -1470,7 +1469,6 @@ public:
     u32  findEnvironmentAsset(std::string_view reference) const;
     bool isTextureReferencedLive(u32 assetIdx) const;
     bool isTextureCardHidden(Guid128 guid) const { return hiddenTextureCards_.contains(guid); }
-    void setTextureCardHidden(Guid128 guid, bool hidden);
     u32  addMaterial(MaterialRecord mat);
     u32  addMaterialWithUndo(MaterialRecord mat);
     u32  insertMaterialCopiesWithUndo(const MaterialClipboard& source, editor::material::ShelfInsert placement,
@@ -1552,7 +1550,6 @@ public:
     Vec3d                                  meshLocalOrigin(u32 meshIndex) const noexcept;
     Mat4d                                  meshPlacedFrame(u32 meshIndex, const Mat4d& world) const noexcept;
     std::span<const u32>                   meshMaterialPalette(u32 meshIndex) const noexcept;
-    std::vector<u32>*                      meshMaterialPaletteMut(u32 meshIndex);
     u64                                    hostMeshMetaRevision() const noexcept { return hostMeshMetaRevision_; }
 
     // Mesh slot garbage-collection & retention tracking across live entities + Undo/Redo history

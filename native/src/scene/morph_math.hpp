@@ -2,8 +2,10 @@
 
 #include "core/math.hpp"
 #include "core/types.hpp"
+#include "scene/animation_eval.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -24,6 +26,52 @@ enum class InterpKind : u8 {
     Arc    = 1,
     Spline = 2,
 };
+
+// Native poses use vertex indices and named handles. Packed GPU controls
+// use dense slots. Both bind the same relative deltas to Float64 rows.
+struct SplineDelta {
+    Vec3d* control;
+    Vec3d offset;
+};
+
+inline f64 poseAmount(f64 min, f64 max, f64 fraction) {
+    if (!std::isfinite(fraction)) return fraction;
+    if (!std::isfinite(min)) min = 0.;
+    if (!std::isfinite(max)) max = 1.;
+    return max > min ? std::lerp(min, max, fraction) : fraction;
+}
+
+inline f64 posePercentage(f64 min, f64 max, f64 value) {
+    return anim::relativeTime(min, max, value) * 100.;
+}
+
+inline f64 poseTrackFrame(f64 min, f64 max, f64 q) {
+    const f64 frame = posePercentage(min, max, q);
+    // Recover an authored integer frame only if it reproduces this exact key.
+    const f64 whole = std::round(frame);
+    return whole != frame && poseAmount(min, max, whole / 100.) == q ? whole : frame;
+}
+
+// A new key must have a representable position that reopens on the same
+// frame. A narrow interval may map several authored frames to one value.
+inline std::optional<f64> poseKeyAmount(f64 min, f64 max, f64 frame) {
+    const f64 q = poseAmount(min, max, frame / 100.);
+    if (!std::isfinite(q) || poseTrackFrame(min, max, q) != frame) return std::nullopt;
+    return q;
+}
+
+template<class Binding>
+bool applyLinearSplinePose(f64 min, f64 max, f64 fraction, size_t count, Binding bind) {
+    const f64 weight = poseAmount(min, max, fraction);
+    if (!std::isfinite(weight)) return false;
+    if (weight != 0.) {
+        for (size_t i = 0; i < count; ++i) {
+            const SplineDelta term = bind(i);
+            if (term.control) *term.control = *term.control + term.offset * weight;
+        }
+    }
+    return true;
+}
 
 struct SegmentDef {
     std::string id;
@@ -140,7 +188,7 @@ struct MorphTransformGroup {
 
 // Native Curves per-key metadata for `curveMeta[path] = [[frame, fields], ...]`
 struct MorphCurveKeyMeta {
-    i32                      frame     = 0;
+    f64                      frame     = 0.;
     bool                     hasAxes   = false;
     std::vector<u8>          axes; // Subset of {0, 1, 2}
     bool                     hasInterp = false;
@@ -184,6 +232,13 @@ struct MorphChannel {
     std::vector<MorphCurveMetaEntry>           curveMeta;
     std::vector<MorphTransformGroup>           transformGroups;
 };
+
+// An unchanged value must retain the exact authored percentage. Inverting
+// the rounded result of interpolation could otherwise change it on replay.
+inline std::optional<f64> solvedPercentage(const MorphChannel& pose, f64 value) {
+    if (value == pose.value) return std::nullopt;
+    return posePercentage(pose.minVal, pose.maxVal, value);
+}
 
 struct MorphModel {
     ReferenceData             reference;
@@ -234,9 +289,9 @@ struct InverseResult {
     const char*      failure = nullptr;
 };
 
-// Materialized 3D vector curve track (frames 0..100) for `frameMorphPoseTracks`
+// Materialized curve keys retain subframes and positions outside the active interval.
 struct PoseCurveKey {
-    i32                 frame = 0;
+    f64                 frame = 0.;
     Vec3d               v{0.0, 0.0, 0.0};
     std::vector<u8>     axes{0, 1, 2};
     bool                interpSoft = true;
@@ -261,6 +316,7 @@ struct PoseCurveTrack {
 struct PoseTracksResult {
     std::vector<PoseCurveTrack> tracks;
     std::vector<std::string>    affected; // Control point IDs
+    const char*                 failure = nullptr;
 };
 
 struct AdaptPolygonResult {
@@ -433,7 +489,7 @@ AdaptPolygonResult adaptPolygonModel(const MorphModel& beforeModel,
                                      std::span<const f32> positions,
                                      std::span<const u32> indices);
 
-// Builds 0..100 cubic Bezier pose tracks for a MorphChannel (exact `frameMorphPoseTracks`).
+// Builds the cubic Bezier tracks used for both Curves and pose evaluation.
 PoseTracksResult buildPoseTracks(const ReferenceData& reference, const MorphChannel& channel);
 
 // Sample the same per-axis curve windows as Curves and timeline playback.

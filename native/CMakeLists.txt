@@ -24,7 +24,6 @@ endif()
 
 set(FRAME_THIRD_PARTY "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 set(FRAME_AGILITY_DIR "${FRAME_THIRD_PARTY}/agility_sdk/build/native")
-set(FRAME_D3D12MA_DIR    "${FRAME_THIRD_PARTY}/d3d12ma")
 set(FRAME_STREAMLINE_DIR "${FRAME_THIRD_PARTY}/streamline")
 set(FRAME_LIBWEBP_DIR    "${FRAME_THIRD_PARTY}/libwebp")
 set(FRAME_WEBVIEW2_DIR   "${FRAME_THIRD_PARTY}/webview2")
@@ -57,22 +56,8 @@ target_compile_definitions(frame_compile_opts INTERFACE
 )
 
 # =============================================================================
-# Third-party libraries (clean warnings & exact Agility SDK header order)
+# Third-party libraries
 # =============================================================================
-
-# D3D12MemoryAllocator (compiled directly against Agility SDK 621 headers)
-add_library(frame_d3d12ma STATIC
-    "${FRAME_D3D12MA_DIR}/src/D3D12MemAlloc.cpp"
-)
-target_include_directories(frame_d3d12ma PUBLIC
-    "${FRAME_AGILITY_DIR}/include"
-    "${FRAME_D3D12MA_DIR}/include"
-)
-target_compile_definitions(frame_d3d12ma PRIVATE
-    NOMINMAX
-    WIN32_LEAN_AND_MEAN
-)
-target_compile_options(frame_d3d12ma PRIVATE /W0 /EHsc)
 
 # Google libwebp decoder (BSD, static C library for WebP textures on all Windows machines without Store codec)
 set(FRAME_HAS_LIBWEBP OFF)
@@ -148,7 +133,6 @@ target_include_directories(frame_gpu PUBLIC
 target_link_libraries(frame_gpu PUBLIC
     frame_core
     frame_io
-    frame_d3d12ma
     d3d12.lib
     dxgi.lib
     dxguid.lib
@@ -162,7 +146,6 @@ target_link_libraries(frame_gpu PUBLIC
 add_library(frame_render STATIC
     src/render/dxr_accel.cpp
     src/render/dxr_pathtracer.cpp
-    src/render/gpu_quad_patch.cpp
     src/render/gpu_spline_patch.cpp
     src/render/gpu_unite.cpp
     src/render/material_system.cpp
@@ -175,7 +158,6 @@ target_link_libraries(frame_render PUBLIC
     frame_gpu
     frame_scene
     frame_geometry
-    windowscodecs.lib
     ole32.lib
     mfplat.lib
     mfreadwrite.lib
@@ -204,7 +186,6 @@ target_link_libraries(frame_ui PUBLIC
     frame_gpu
     frame_render
     frame_editor
-    d2d1.lib
 )
 set(WEBVIEW_SDK "${FRAME_WEBVIEW2_DIR}/build/native")
 if(NOT EXISTS "${WEBVIEW_SDK}/include/WebView2.h" OR NOT EXISTS "${WEBVIEW_SDK}/x64/WebView2LoaderStatic.lib")
@@ -223,6 +204,7 @@ set(SLANG_SHARED_PBR "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_pbr.slang
 set(SLANG_SHARED_CURV "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_curvature.slang")
 set(SLANG_SHARED_VIEWPORT "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_viewport_math.slang")
 set(SLANG_SHARED_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_patch_math.slang")
+set(SLANG_SHARED_UI "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_ui_math.slang")
 set(SLANG_SHARED_UNITE_RASTER  "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_unite_raster.slang")
 set(SLANG_SHARED_UNITE_FILTER  "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_unite_filter.slang")
 set(SLANG_SHARED_UNITE_RESTORE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_unite_restore.slang")
@@ -277,41 +259,26 @@ frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ui_sdf.slang"
     ENTRY vsUiQuad PROFILE vs_6_6 OUTPUT_NAME ui_vs DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ui_sdf.slang"
-    ENTRY psUiQuad PROFILE ps_6_6 OUTPUT_NAME ui_ps DEPENDS ${SLANG_COMMON_DEPS})
-# Compile the same special CAD surface equations as the PWA.
+    ENTRY psUiQuad PROFILE ps_6_6 OUTPUT_NAME ui_ps DEPENDS ${SLANG_COMMON_DEPS} "${SLANG_SHARED_UI}")
+# Pack the canonical Scene Control runtime into the WebView2 host.
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 set(SCENE_RUNTIME "${CMAKE_CURRENT_BINARY_DIR}/frame_programs.inc")
 add_custom_command(OUTPUT "${SCENE_RUNTIME}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_programs.py"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../index.html" "${SCENE_RUNTIME}"
-    DEPENDS cmake/pack_programs.py "${CMAKE_CURRENT_SOURCE_DIR}/../index.html"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/scene_control_runtime.js" "${SCENE_RUNTIME}"
+    DEPENDS cmake/pack_programs.py "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/scene_control_runtime.js"
     VERBATIM)
 target_sources(frame_ui PRIVATE "${SCENE_RUNTIME}")
 target_include_directories(frame_ui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
-set(PATCH_SHARED "${CMAKE_CURRENT_BINARY_DIR}/generated/frame_revolution.slang"
-                 "${CMAKE_CURRENT_BINARY_DIR}/generated/frame_quad.slang"
-                 "${CMAKE_CURRENT_BINARY_DIR}/generated/frame_edge_exact.slang"
-                 "${CMAKE_CURRENT_BINARY_DIR}/generated/frame_grid.slang")
-add_custom_command(OUTPUT ${PATCH_SHARED}
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_patch.py"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../index.html" "${CMAKE_CURRENT_BINARY_DIR}/generated"
-    DEPENDS cmake/pack_patch.py "${CMAKE_CURRENT_SOURCE_DIR}/../index.html"
-    VERBATIM)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
-    ENTRY csPrepEdges PROFILE cs_6_6 OUTPUT_NAME rmf_prep_edges DEPENDS ${SLANG_COMMON_DEPS} "${SLANG_SHARED_PATCH}" ${PATCH_SHARED})
+    ENTRY csPrepEdges PROFILE cs_6_6 OUTPUT_NAME rmf_prep_edges DEPENDS ${SLANG_COMMON_DEPS} "${SLANG_SHARED_PATCH}")
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
-    ENTRY csPrepCells PROFILE cs_6_6 OUTPUT_NAME rmf_prep_cells DEPENDS ${SLANG_COMMON_DEPS} "${SLANG_SHARED_PATCH}" ${PATCH_SHARED})
+    ENTRY csPrepCells PROFILE cs_6_6 OUTPUT_NAME rmf_prep_cells DEPENDS ${SLANG_COMMON_DEPS} "${SLANG_SHARED_PATCH}")
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
-    ENTRY csEvalAliases PROFILE cs_6_6 OUTPUT_NAME rmf_eval_aliases DEPENDS ${SLANG_COMMON_DEPS} "${SLANG_SHARED_PATCH}" ${PATCH_SHARED})
+    ENTRY csEvalAliases PROFILE cs_6_6 OUTPUT_NAME rmf_eval_aliases DEPENDS ${SLANG_COMMON_DEPS} "${SLANG_SHARED_PATCH}")
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
-    ENTRY csOrganicEval PROFILE cs_6_6 OUTPUT_NAME rmf_organic_eval DEPENDS ${SLANG_COMMON_DEPS} "${SLANG_SHARED_PATCH}" ${PATCH_SHARED})
-frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/quad_patch_gpu.slang"
-    ENTRY csQuadRelax PROFILE cs_6_6 OUTPUT_NAME quad_patch_relax DEPENDS ${SLANG_COMMON_DEPS})
-frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/quad_patch_gpu.slang"
-    ENTRY csQuadBezierFit PROFILE cs_6_6 OUTPUT_NAME quad_patch_bezier DEPENDS ${SLANG_COMMON_DEPS})
-frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/quad_patch_gpu.slang"
-    ENTRY csQuadG1Align PROFILE cs_6_6 OUTPUT_NAME quad_patch_g1 DEPENDS ${SLANG_COMMON_DEPS})
+    ENTRY csOrganicEval PROFILE cs_6_6 OUTPUT_NAME rmf_organic_eval DEPENDS ${SLANG_COMMON_DEPS} "${SLANG_SHARED_PATCH}")
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_tlas_build.slang"
     ENTRY csBuildTlasInstances PROFILE cs_6_6 OUTPUT_NAME dxr_tlas_build DEPENDS ${SLANG_COMMON_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_pathtrace.slang"
@@ -421,7 +388,6 @@ set_target_properties(frame_hub PROPERTIES OUTPUT_NAME "frame-hub")
 target_link_libraries(frame_hub PRIVATE
     frame_core
     ws2_32.lib
-    bcrypt.lib
 )
 
 # =============================================================================

@@ -96,6 +96,59 @@ CameraBasis computeViewBasis(u8 webKind, f64 yawRad, f64 pitchRad, f64 rollRad, 
     return b;
 }
 
+namespace {
+template<class P>
+constexpr P subtractRow(P a, P b) noexcept {
+    return {a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w};
+}
+
+template<class P>
+constexpr std::array<P, 6> clipVolume(P x, P y, P w, P nearP, P farP) noexcept {
+    const auto add = [w](P r) { return P{w.x + r.x, w.y + r.y, w.z + r.z, w.w + r.w}; };
+    return {add(x), subtractRow(w,x), add(y), subtractRow(w,y), nearP, farP};
+}
+} // namespace
+
+std::array<Vec4f,6> reverseZFrustum(const f32* m) noexcept {
+    const auto row = [m](int i) { return Vec4f{m[i], m[4+i], m[8+i], m[12+i]}; };
+    const auto z = row(2), w = row(3);
+    auto result = clipVolume(row(0), row(1), w, subtractRow(w,z), z);
+    for (auto& plane : result) {
+        const f32 length = std::hypot(plane.x, plane.y, plane.z);
+        if (length > 0) {
+            const f32 inv = 1.0f / length;
+            plane = {plane.x * inv, plane.y * inv, plane.z * inv, plane.w * inv};
+        } else plane = {0,0,0,1};
+    }
+    return result;
+}
+
+ViewVolume ViewVolume::fromCamera(const OrbitProjection& p, f64 nearP, f64 farP) noexcept {
+    const auto row = [](Vec3d axis, f64 t, f64 k) {
+        return ClipPlane{axis.x*k, axis.y*k, axis.z*k, t*k};
+    };
+    const f64 inv = 1.0 / p.halfHeight, depth = p.eyeZ - p.orbit.z;
+    const auto x = row(p.basis.right, p.orbit.x + p.panX, inv / (p.width / p.height));
+    const auto y = row(p.basis.up, p.orbit.y + p.panY, inv);
+    const auto w = p.ortho ? ClipPlane{0,0,0,1} : row(p.basis.forward, depth, 1);
+    return {clipVolume(x, y, w, row(p.basis.forward, depth - nearP, 1),
+                      row(p.basis.forward, depth - farP, -1)), p.centerMm, p.scale};
+}
+
+ViewVolume::Relation ViewVolume::classify(Vec3d lo, Vec3d hi, bool containment) const noexcept {
+    lo = (lo - centerMm) * scale;
+    hi = (hi - centerMm) * scale;
+    for (const auto& p : planes) {
+        const auto distance = [&](Vec3d a, Vec3d b) {
+            return p.w + p.x * (p.x < 0 ? a.x : b.x) + p.y * (p.y < 0 ? a.y : b.y) +
+                   p.z * (p.z < 0 ? a.z : b.z);
+        };
+        if (distance(lo,hi) < 0) return Outside;
+        if (containment && !(distance(hi,lo) >= 0)) containment = false;
+    }
+    return containment ? Inside : Partial;
+}
+
 size_t PaneLayout::write(CameraArray& values, size_t preserve) const noexcept {
     values[21] = active;
     values[22] = single ? 1.0 : 0.0;

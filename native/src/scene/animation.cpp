@@ -773,44 +773,6 @@ bool AnimationSystem::setSingleChannelKeyWithUndo(SceneStore& scene, Guid128 tar
     return true;
 }
 
-bool AnimationSystem::setEntitiesPsrKeysWithUndo(SceneStore& scene, std::span<const EntityId> ids, f64 frame, InterpMode interp) {
-    if (ids.empty() || !std::isfinite(frame)) return false;
-    std::vector<AnimationTrack> beforeTracks = tracks_;
-    AuthoringRestorers restoreBefore;
-    const u64 beforeRevision = revision_;
-    for (EntityId id : ids) {
-        if (!id.isValid() || !scene.isAlive(id)) continue;
-        const u32 slot = scene.toDense(id);
-        const Guid128 guid = scene.guids()[slot];
-        const Mat4d loc = scene.localFrames()[slot].millimetres();
-        const Vec3d pos = loc.translationVec();
-        const Vec3d rotDeg = Mat4d::extractEulerXYZ(loc) * (180.0 / kPiD);
-        const Vec3d scl = loc.columnLengths();
-        for (u8 c = 0; c <= static_cast<u8>(AnimChannelKind::ExtrudeDepth); ++c) {
-            if (auto restore = captureUnkeyedAuthoring(scene, guid, static_cast<AnimChannelKind>(c)))
-                restoreBefore.push_back(std::move(restore));
-        }
-        setKey(guid, AnimChannelKind::PosX, frame, pos.x, interp);
-        setKey(guid, AnimChannelKind::PosY, frame, pos.y, interp);
-        setKey(guid, AnimChannelKind::PosZ, frame, pos.z, interp);
-        setKey(guid, AnimChannelKind::RotX, frame, rotDeg.x, interp);
-        setKey(guid, AnimChannelKind::RotY, frame, rotDeg.y, interp);
-        setKey(guid, AnimChannelKind::RotZ, frame, rotDeg.z, interp);
-        setKey(guid, AnimChannelKind::SclX, frame, scl.x, interp);
-        setKey(guid, AnimChannelKind::SclY, frame, scl.y, interp);
-        setKey(guid, AnimChannelKind::SclZ, frame, scl.z, interp);
-        if (const LightParams* lp = scene.lightParams(id)) {
-            setKey(guid, AnimChannelKind::LightIntensity, frame, lp->percent(), InterpMode::Linear);
-        }
-        if (const cad::ExtrudeParams* ep = scene.extrudeParams(id)) {
-            setKey(guid, AnimChannelKind::ExtrudeDepth, frame, ep->depth, InterpMode::Linear);
-        }
-    }
-    if (revision_ == beforeRevision) return true;
-    commitTrackHistory(scene, "Set Keyframe", std::move(beforeTracks), tracks_, std::move(restoreBefore));
-    return true;
-}
-
 bool AnimationSystem::deleteSingleChannelKeyWithUndo(SceneStore& scene, Guid128 target, AnimChannelKind ch, f64 frame, std::string_view propertyPath) {
     if (!target.isValid()) return false;
     std::vector<AnimationTrack> beforeTracks = tracks_;

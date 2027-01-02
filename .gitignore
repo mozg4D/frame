@@ -6,7 +6,6 @@ tests/.step-reference/
 # Heavy local scenes: keep on disk, never publish them.
 /Frame_Campus_1000_5M.hash
 /tests/scenes/*.stl
-!/tests/scenes/1, 2.stl
 /tests/scenes/model_05_color.obj
 /tests/scenes/stress-mesh-100m.hash
 /tests/scenes/release-1000-10m.hash

@@ -6,6 +6,7 @@
 #include "editor/author_contract.hpp"
 
 #include <array>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -100,6 +101,7 @@ struct GlobalMeta {
     u8   unitLen                 = 0u;
     u8   unit0                   = 2u;
     u8   unit1                   = 2u;
+    bool allowExternalMapRefs    = false;
 };
 
 enum class IgnoredFeatureKind : u8 {
@@ -115,10 +117,39 @@ struct IgnoredFeatureRow {
     u32                extra = 0u;
 };
 
+struct MaterialMeta {
+    Guid128 id{};
+    std::string_view name;
+    std::span<const Guid128> maps;
+    bool hasMaps = false;
+};
+struct AssetMeta {
+    Guid128 id{};
+    std::optional<std::string_view> path;
+    std::optional<u64> imageBytes;
+};
+struct TagMeta {
+    Guid128 id{};
+    u32 owner = 0;
+    Guid128 material{};
+    std::optional<u32> references;
+    std::optional<u64> maskBytes;
+    u8 maskTail = 0;
+    std::optional<u8> uvType;
+};
+enum class TagRole : u8 { Missing, Material, Masked, UV };
+
+// Validate the same compact geometry summary for resident and streaming readers.
+// A negative UV byte count denotes an absent field. Streams check indices per block.
+const char* meshLayoutError(u64 positionBytes, u64 indexBytes, i64 uvBytes,
+                            i64 maxIndex, u64 requiredTriangles) noexcept;
+
 struct ValidationResult {
     u32                            failedObjectIndex = kInvalidU32;
     std::vector<u8>                resolvedTypes;
     std::vector<IgnoredFeatureRow> ignoredFeatures;
+    std::vector<TagRole>           tagRoles;
+    std::vector<u64>               requiredTriangles;
 };
 
 bool validLightRecord(std::span<const f64> light, bool pointRadius);
@@ -126,9 +157,9 @@ bool validLightRecord(std::span<const f64> light, bool pointRadius);
 Status validateHashDocumentPlan(const GlobalMeta& global,
                                 std::span<const ObjectMetaRow> objects,
                                 std::span<const PluginRecordDecl> pluginRecords,
-                                std::span<const Guid128> materialIds,
-                                std::span<const Guid128> assetIds,
-                                std::span<const Guid128> tagIds,
+                                std::span<const MaterialMeta> materials,
+                                std::span<const AssetMeta> assets,
+                                std::span<const TagMeta> tags,
                                 ValidationResult& out,
                                 std::string* outError = nullptr);
 
@@ -148,11 +179,7 @@ enum class DiffAction : u8 {
     Record   = 3,
 };
 
-// Bit indices in IndexDiffRow::fieldMask (canonical order matching index.html):
-// 0:type 1:name 2:parent 3:flags 4:matrix 5:pivot 6:parameters
-// 7:spline 8:tags 9:positions 10:indices 11:projection 12:light
-inline constexpr u32 kOwnerDiffFieldCount = 13u;
-
+// Record indices use K::canonicalKeys. Owner mask bits use K::ownerSlots.
 struct IndexDiffRow {
     Guid128    id{};
     DiffAction action         = DiffAction::Modified;

@@ -2,7 +2,6 @@
 #include "editor/command_validation.hpp"
 #include "editor/frame_ai_bridge.hpp"
 #include "editor/frame_ai_internal.hpp"
-#include "editor/physics_edit.hpp"
 #include "io/hash_codec.hpp"
 #include "frame_core_id.hpp"
 
@@ -365,19 +364,17 @@ void registerCoreSceneCommands(CommandBus& bus,
 
     bus.registerCommand(Operation::PhysicsConfigure,
         [&scene, meshes, sharedState, readDouble](const CommandArgs& args) -> CommandResult {
-            if (!meshes && sharedState && sharedState->effects) {
-                return ai_detail::suspendHostCommand(*sharedState, scene, args);
-            }
             const EntityId target = *CommandBus::getArg<EntityId>(args, "id");
             if (!target.isValid() || !scene.isAlive(target)) return {false, "Entity not alive"};
-            const EntityId splineSrc = scene.resolveSplineSource(target);
-            const Guid128 targetGuid = scene.guids()[scene.toDense(target)];
-            const Guid128 srcGuid    = splineSrc.isValid() ? scene.guids()[scene.toDense(splineSrc)] : Guid128{};
-            const std::optional<SplinePhysicsTag> beforeTag = scene.physicsTag(target) ? std::optional<SplinePhysicsTag>(*scene.physicsTag(target)) : std::nullopt;
-            const std::optional<SplineNodeData> beforeSpline = (splineSrc.isValid() && scene.splineData(splineSrc)) ? std::optional<SplineNodeData>(*scene.splineData(splineSrc)) : std::nullopt;
-
-            std::optional<physics_edit::PhysicsConfigMm> beforeCfg;
-            if (beforeTag) beforeCfg = physics_edit::configuration(*beforeTag);
+            auto* host = !meshes && sharedState ? sharedState->effects : nullptr;
+            ai_detail::PhysicsEdit edit{scene.guids()[scene.toDense(target)]};
+            EntityId splineSrc = EntityId::invalid();
+            if (host) {
+                if (auto result = edit.read(*host, false)) return std::move(*result);
+            } else {
+                splineSrc = scene.resolveSplineSource(target);
+                if (const auto* tag = scene.physicsTag(target)) edit.before = physics_edit::configuration(*tag);
+            }
 
             physics_edit::PhysicsConfigurePatch patch{};
             if (const auto* rem = CommandBus::getArg<bool>(args, "remove"); rem && *rem) patch.remove = true;
@@ -397,29 +394,26 @@ void registerCoreSceneCommands(CommandBus& bus,
                     patch.groundYMm = readDouble(args, "groundY", std::numeric_limits<f64>::quiet_NaN());
                 }
             }
+            std::string err;
             if (args.contains("colliders")) {
                 const ai_detail::ValueArgument input(args, "colliders");
-                const auto& values = input.value();
-                if (values.kind != hash::FrameValue::Kind::Array)
-                    return {false, "Invalid physics colliders", {}, "INVALID_ARGUMENT"};
                 patch.hasColliders = true;
-                patch.colliders.reserve(values.arrayVal.size());
-                for (const auto& item : values.arrayVal) {
-                    auto col = hash::physicsCollider(item);
-                    if (!col) return {false, "Invalid physics collider", {}, "INVALID_ARGUMENT"};
-                    patch.colliders.push_back(*col);
-                }
+                if (!hash::readPhysicsColliders(input.value(), patch.colliders, err))
+                    return {false, err, {}, "INVALID_ARGUMENT"};
             }
 
             physics_edit::PhysicsConfigPlan plan{};
-            std::string err;
-            const auto st = physics_edit::planPhysicsConfigure(beforeCfg, splineSrc.isValid(), patch, plan, &err);
-            if (st == physics_edit::Status::NoOp) {
-                return {true, patch.remove ? "No SplinePhysicsTag to remove" : "Updated SplinePhysicsTag", target};
-            }
-            if (st != physics_edit::Status::Ok) {
+            const auto st = physics_edit::planPhysicsConfigure(edit.before, host || splineSrc.isValid(), patch, plan, &err);
+            if (st != physics_edit::Status::Ok && st != physics_edit::Status::NoOp)
                 return {false, err, {}, physics_edit::statusErrorCode(st)};
-            }
+            if (host) return edit.publish(*host, st, plan);
+            if (st == physics_edit::Status::NoOp)
+                return {true, patch.remove ? "No SplinePhysicsTag to remove" : "Updated SplinePhysicsTag", target};
+
+            const Guid128 targetGuid = edit.owner;
+            const Guid128 srcGuid    = splineSrc.isValid() ? scene.guids()[scene.toDense(splineSrc)] : Guid128{};
+            const std::optional<SplinePhysicsTag> beforeTag = scene.physicsTag(target) ? std::optional<SplinePhysicsTag>(*scene.physicsTag(target)) : std::nullopt;
+            const std::optional<SplineNodeData> beforeSpline = (splineSrc.isValid() && scene.splineData(splineSrc)) ? std::optional<SplineNodeData>(*scene.splineData(splineSrc)) : std::nullopt;
 
             auto commitPhysUndo = [&](const std::string& label) {
                 const std::optional<SplinePhysicsTag> afterTag = scene.physicsTag(target) ? std::optional<SplinePhysicsTag>(*scene.physicsTag(target)) : std::nullopt;

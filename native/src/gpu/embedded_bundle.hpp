@@ -12,9 +12,6 @@ namespace frame::gpu {
 // Returns false if no embedded bundle is linked or the entry does not exist.
 bool readEmbeddedFile(std::string_view key, std::vector<u8>& outBytes);
 
-// Returns true if an embedded FRMB resource bundle is linked into this executable.
-bool hasEmbeddedBundle();
-
 // Ensures Agility SDK 621 DLLs are available when running as a standalone single-file Frame.exe.
 // If <exeDir>/D3D12/D3D12Core.dll already exists on disk, returns an empty path (use default PE export).
 // Otherwise extracts embedded D3D12Core.dll + D3D12StateObjectCompiler.dll once into

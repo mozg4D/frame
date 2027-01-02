@@ -23,15 +23,6 @@ bool parseStrictU32(std::string_view s, u32& out) noexcept {
 
 } // namespace
 
-bool parseMeshOp(std::string_view raw, MeshOp& out) noexcept {
-    if (raw == "addPoint" || raw == "addpoint" || raw == "add_point") { out = MeshOp::AddPoint; return true; }
-    if (raw == "lineCut" || raw == "linecut" || raw == "line_cut") { out = MeshOp::LineCut; return true; }
-    if (raw == "bridge") { out = MeshOp::Bridge; return true; }
-    if (raw == "closeHole" || raw == "closehole" || raw == "close_hole" || raw == "fillhole") { out = MeshOp::CloseHole; return true; }
-    if (raw == "delete") { out = MeshOp::Delete; return true; }
-    return false;
-}
-
 bool parseElemMode(std::string_view raw, ElemMode& out) noexcept {
     if (raw == "object") { out = ElemMode::Object; return true; }
     if (raw == "vertex") { out = ElemMode::Vertex; return true; }

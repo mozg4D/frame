@@ -9,6 +9,7 @@
 #include "scene/scene_store.hpp"
 #include "scene/viewport_camera.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
@@ -20,6 +21,8 @@
 #include <unordered_map>
 #include <variant>
 #include <vector>
+
+namespace frame::editor::physics_edit { struct PhysicsConfigMm; }
 
 namespace frame::hash {
 
@@ -42,7 +45,7 @@ constexpr u32 kChunkBytes  = 1572864u; // 1.5 MiB
 // In SPL1, omitted environment is off. Newly created cameras use the editor default.
 inline constexpr std::string_view kOmittedCameraEnvironment = "off";
 
-// All 26 canonical 128-bit XOR property keys (exact match to index.html FrameHash.K)
+// Canonical 128-bit XOR keys, also published as FrameHash.K.
 namespace K {
 inline constexpr Guid128 spline     = Guid128::fromHexLiteral("60ff567f12db4fbea03cf36d8170f725");
 inline constexpr Guid128 version    = Guid128::fromHexLiteral("630553d3ae7e273caf69b0142abbe596");
@@ -70,6 +73,62 @@ inline constexpr Guid128 faces      = Guid128::fromHexLiteral("9b3809c5b3567cbc6
 inline constexpr Guid128 projection = Guid128::fromHexLiteral("8a8a6c569a2b820b3cbe45b497a0016c");
 inline constexpr Guid128 uv         = Guid128::fromHexLiteral("3e64885f6f32cce52badd0c106a30cbb");
 inline constexpr Guid128 light      = Guid128::fromHexLiteral("6d1e2923a88b638b178c6653fdb6eead");
+
+// Global record slots and owner field bits have different orders on the wire.
+struct Key {
+    Guid128          id;
+    std::string_view name;
+};
+
+inline constexpr std::array<Key, 26> canonicalKeys = {{
+    {spline,     "spline"},
+    {version,    "version"},
+    {all,        "all"},
+    {type,       "type"},
+    {name,       "name"},
+    {parent,     "parent"},
+    {flags,      "flags"},
+    {positions,  "positions"},
+    {indices,    "indices"},
+    {camera,     "camera"},
+    {matrix,     "matrix"},
+    {pivot,      "pivot"},
+    {units,      "units"},
+    {zero,       "zero"},
+    {materials,  "materials"},
+    {assets,     "assets"},
+    {tags,       "tags"},
+    {parameters, "parameters"},
+    {maps,       "maps"},
+    {path,       "path"},
+    {image,      "image"},
+    {material,   "material"},
+    {faces,      "faces"},
+    {projection, "projection"},
+    {uv,         "uv"},
+    {light,      "light"},
+}};
+
+static_assert(canonicalKeys.size() <= 255);
+constexpr u8 keySlot(Guid128 id) noexcept {
+    for (size_t i = 0; i < canonicalKeys.size(); ++i)
+        if (canonicalKeys[i].id == id) return static_cast<u8>(i);
+    return 255;
+}
+
+inline constexpr std::array ownerSlots{
+    keySlot(type), keySlot(name), keySlot(parent), keySlot(flags), keySlot(matrix), keySlot(pivot),
+    keySlot(parameters), keySlot(spline), keySlot(tags), keySlot(positions), keySlot(indices),
+    keySlot(projection), keySlot(light)
+};
+inline constexpr auto ownerFields = [] {
+    std::array<Guid128, ownerSlots.size()> ids{};
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = canonicalKeys[ownerSlots[i]].id;
+    return ids;
+}();
+inline constexpr std::array materialFields{name, parameters, maps};
+inline constexpr std::array assetFields{image, path};
+inline constexpr std::array tagFields{material, faces, uv};
 } // namespace K
 
 constexpr Guid128 address(Guid128 owner, Guid128 field) { return owner ^ field; }
@@ -140,14 +199,39 @@ constexpr void writeOwnerFields(u8 fields, Emit&& put) {
     if (fields & WritePivot) put(WritePivot, K::pivot, RecordType::Float64);
 }
 
-// A zero flag uses the caller's raw bytes. Chunk slices have already
-// passed the eligibility checks on the complete record.
+// The reader may see only a header page and the total bytes left in the file.
+constexpr size_t kHeaderBytes = sizeof(u16) + 16 + sizeof(u64);
+struct HashHeader {
+    Guid128 id;
+    u64 length;
+    u16 encoding;
+    RecordType type;
+    bool unsupported;
+};
+const char* readHashHeader(std::span<const u8> page, u64 remaining, HashHeader& row);
+
+constexpr u64 hashBlockCount(u64 bytes, u32 block) { return bytes ? 1 + (bytes - 1) / block : 0; }
+struct HashChunk { u32 storedBytes, flags; };
+struct HashChunkTable {
+    u64 rawBytes;
+    u32 blockBytes, count;
+    u64 bytes() const { return sizeof(*this) + u64(count) * sizeof(HashChunk); }
+    u64 rawLength(u64 i) const { return std::min<u64>(blockBytes, rawBytes - i * blockBytes); }
+};
+const char* readHashChunkTable(std::span<const u8> head, RecordType type, u64 length, u64 limit, HashChunkTable& table);
+const char* readHashChunk(const u8* entry, RecordType type, u64 raw, u64 available, HashChunk& part);
+// A single payload uses its stored length. Block plans provide the raw length.
+// The returned prefix excludes payloads and omits tables for entirely raw data.
+size_t writeHashPrefix(std::span<u8> dst, Guid128 id, u16 encoding, u64 length,
+                       u32 blockBytes = 0, std::span<const HashChunk> chunks = {});
+
 // 0 keeps raw bytes, 1 encodes one block, otherwise the result is a chunk size.
 // For image detection the first 12 bytes suffice.
 u32 hashBlockLayout(RecordType type, u64 bytes, std::span<const u8> prefix);
-bool decodeHashBlock(RecordType type, u16 encoding, std::span<const u8> input, u64 limit,
+// Raw bytes remain borrowed after validation. Compressed data goes into out.
+bool readHashBlock(RecordType type, u16 encoding, std::span<const u8> input, u64 limit,
                      std::vector<u8>& out, PredictionChecks checks, std::string* error = nullptr);
-u16 encodeHashBlock(RecordType type, std::span<const u8> raw, std::vector<u8>& encoded, bool chunk = false);
+u16 encodeHashBlock(RecordType type, std::span<const u8> raw, std::vector<u8>& encoded);
 bool appendHashRecord(std::vector<u8>& out, Guid128 id, RecordType type, std::span<const u8> raw, bool compress);
 
 struct RawHashRecord {
@@ -217,6 +301,10 @@ struct HashDocument {
 // when it contains no additional records.
 bool readParametersSnapshot(std::span<const u8> bytes, FrameValue& value);
 
+// Unwrap `__frameHashOpaqueAuthoring` when stored alongside `__frameHashImportLayout`.
+FrameValue* unwrapOpaqueAuthoring(FrameValue& value);
+const FrameValue* unwrapOpaqueAuthoring(const FrameValue& value);
+
 // Reads & validates a binary HASH byte stream or file into a structured HashDocument.
 bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::string* outError = nullptr);
 bool loadHashFile(const std::filesystem::path& path, HashDocument& outDoc, std::string* outError = nullptr);
@@ -262,7 +350,11 @@ bool mergeHashToScene(const HashDocument& doc,
                       bool recordUndo = true);
 
 // Decode the same analytic collider from an API argument or a HASH value.
-std::optional<PhysicsCollider> physicsCollider(const FrameValue& row, f64 scaleMm = 1.);
+bool physicsVertexIds(const FrameValue* rows, std::vector<std::string_view>& ids);
+bool readPhysicsColliders(const FrameValue& rows, std::vector<PhysicsCollider>& out, std::string& error);
+bool readPhysicsMasses(const FrameValue& rows, std::vector<std::pair<std::string, f64>>& out, std::string& error);
+bool readPhysicsConfig(const FrameValue& value, editor::physics_edit::PhysicsConfigMm& out, std::string& error);
+FrameValue physicsConfig(const editor::physics_edit::PhysicsConfigMm& cfg);
 // The public physics.inspect and HASH records use the same millimetre-based configuration.
 FrameValue physicsConfig(const SceneStore& scene, EntityId owner, const SplinePhysicsTag& tag, f64 sceneToMmScale);
 

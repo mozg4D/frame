@@ -70,11 +70,51 @@ inline float3 frameApplyDisplayDither8(float3 col, uint2 px) {
     return saturate(col + float3(d, d, d));
 }
 
+// --- Analytical Studio Viewport Lighting (shared by DX12 VisBuf & WebGPU Cubemap Baker) ---
+inline float frameStudioHorizon(float ny, float rough, bool isDiffuse, float sss) {
+    float y = isDiffuse ? (ny * 0.65f * (1.0f - sss)) : (ny * (1.0f - rough * 0.5f));
+    return 0.1475f + 0.1125f * y;
+}
+
+inline float frameStudioDiffuseLobe(float cosine, float sss) {
+    return (cosine * (1.0f - sss) + sqrt(cosine * cosine + 0.0025f)) * 0.15915494f;
+}
+
+inline float frameStudioSpecularLobe(float cosine, float sharpness, float rough) {
+    float spread = rough * rough;
+    float sharp = 1.0f / (1.0f / sharpness + spread * spread * 2.0f);
+    float q = max(0.0f, sharp * (1.0f - cosine));
+    float flat2 = (q * 0.9064025f) * (q * 0.9064025f);
+    return lerp(exp(-flat2 * flat2), exp(-q), smoothstep(0.0f, 0.7f, rough)) * sharp * 0.15915494f;
+}
+
+// --- Viewport Split-Sum EnvBRDF Fit (Lazarov) & Studio Glass Specular ---
+inline float3 frameViewportEnvBrdf(float3 f0, float rough, float nv) {
+    float4 fit = rough * float4(-1.0f, -0.0275f, -0.572f, 0.022f) + float4(1.0f, 0.0425f, 1.04f, -0.04f);
+    float a = min(fit.x * fit.x, exp2(-9.28f * saturate(nv))) * fit.x + fit.y;
+    float2 ab = float2(-1.04f, 1.04f) * a + fit.zw;
+    return max(float3(0.0f, 0.0f, 0.0f), f0 * ab.x + ab.y);
+}
+
+inline float3 frameStudioGlassSpecular(float3 specLin, float ao) {
+    return max(float3(0.0f, 0.0f, 0.0f),
+               sqrt(max(specLin * ao + float3(0.04f, 0.04f, 0.04f), float3(0.0f, 0.0f, 0.0f))) - float3(0.2f, 0.2f, 0.2f));
+}
+
 // --- Albedo-Adaptive Plain Polygon Wireframe Modulation (matches index.html polygonWireLayer) ---
+inline float frameWireEdgeCoverage(float3 distPx) {
+    return saturate(2.5f - 2.0f * min(distPx.x, min(distPx.y, distPx.z)));
+}
+
+inline float frameWireStrokeStrength(float3 distPx, float frequency) {
+    float coverage = frameWireEdgeCoverage(distPx);
+    if (coverage <= 0.0f) return 0.0f;
+    return coverage * (1.0f - 0.55f * saturate(1.5f * frequency - 0.5f));
+}
+
 inline float3 frameModulateWireStroke(float3 col, float3 distPx, float frequency, bool lightWire, float luma) {
-    float coverage = saturate(2.5f - 2.0f * min(distPx.x, min(distPx.y, distPx.z)));
-    if (coverage <= 0.0f) return col;
-    float strength = coverage * (1.0f - 0.55f * saturate(1.5f * frequency - 0.5f));
+    float strength = frameWireStrokeStrength(distPx, frequency);
+    if (strength <= 0.0f) return col;
     float3 display = saturate(col);
     float  ink     = lightWire ? 1.0f : 0.0f;
     float  amount  = (0.073f + 0.035f * luma) / max(abs(ink - luma), 0.2f);
@@ -120,4 +160,41 @@ inline float3 frameOrthoGridBlend(float3 baseColor, float2 coord2, float pxWorld
     float3 colB = (viewKind == 1u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.23f, 0.48f, 0.28f);
     col = lerp(col, colA, axA * 0.85f);
     return lerp(col, colB, axB * 0.85f);
+}
+
+// --- Exact Zero-Z-Bias Line-Over-Surface Visibility Certification ---
+inline bool frameLineIncidentTriangle(float3 x, float3 y, float3 z, float3 a, float3 b, bool fan) {
+    bool atA = all(a == x) || all(a == y) || all(a == z);
+    bool atB = all(b == x) || all(b == y) || all(b == z);
+    if (atA && atB) return true;
+    if (!fan || (!atA && !atB)) return false;
+    float3 origin    = atA ? a : b;
+    float3 direction = (atA ? b : a) - origin;
+    float3 u = x - origin;
+    float3 v = y - origin;
+    if (all(u == float3(0.0f, 0.0f, 0.0f))) u = z - origin;
+    else if (all(v == float3(0.0f, 0.0f, 0.0f))) v = z - origin;
+    float3 terms = abs(u.yzx * v.zxy) + abs(u.zxy * v.yzx);
+    float  err   = dot(abs(direction), terms) * (8.0f / 8388608.0f);
+    return abs(dot(direction, cross(u, v))) <= err;
+}
+
+inline bool frameLinePointOnPlane(float4 plane, float3 p) {
+    float dist = dot(plane.xyz, p) + plane.w;
+    float err  = (dot(abs(plane.xyz), abs(p)) + abs(plane.w)) * (8.0f / 8388608.0f);
+    return abs(dist) <= err;
+}
+
+inline bool frameLineEndpointsOnPlane(float4 plane, float3 a, float3 b) {
+    return frameLinePointOnPlane(plane, a) && frameLinePointOnPlane(plane, b);
+}
+
+// Returns 1 if strictly on camera side of plane, -1 if strictly behind, 0 if coplanar within Float32 roundoff.
+inline int frameLinePlaneSide(float4 plane, float3 p, float camSide) {
+    float side = dot(plane.xyz, p) + plane.w;
+    float err  = (dot(abs(plane.xyz), abs(p)) + abs(plane.w)) * (8.0f / 8388608.0f);
+    if (abs(side) > err) {
+        return (side * camSide) > 0.0f ? 1 : -1;
+    }
+    return 0;
 }

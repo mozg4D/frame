@@ -527,7 +527,7 @@ export async function wasmGeometryBridgeCPU() {
       const controls=new Float64Array(before,p+pos.byteLength,handles.length);
       const ends=new Uint32Array(before,p+bytes,lod.edgeEndpoints.length);
       pos.set(points);controls.set(handles);ends.set(lod.edgeEndpoints);
-      const fp={...lod,edgeEndpoints:ends,localOrigin:lod.bounds.origin,
+      const fp={...lod,data:sphere.data,edgeEndpoints:ends,localOrigin:lod.bounds.origin,
         cageVerts:new Float32Array(lod.cageVerts.length),cageEdges:new Float32Array(lod.cageEdges.length)};
       Object.assign(fresh,{step:0,fail:1,grow:0});
       assert.throws(()=>fresh.core.packPatchControls(fp,null,pos,controls),/OOM/);

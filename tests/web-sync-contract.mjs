@@ -256,14 +256,16 @@ export async function webSyncContractChecks(options = {}) {
     const curvPath = join(root, 'native/shaders/shared/frame_curvature.slang');
     const vpPath = join(root, 'native/shaders/shared/frame_viewport_math.slang');
     const patchPath = join(root, 'native/shaders/shared/frame_patch_math.slang');
-    if (!existsSync(pbrPath) || !existsSync(curvPath) || !existsSync(vpPath) || !existsSync(patchPath)) {
+    const uiPath = join(root, 'native/shaders/shared/frame_ui_math.slang');
+    if (!existsSync(pbrPath) || !existsSync(curvPath) || !existsSync(vpPath) || !existsSync(patchPath) || !existsSync(uiPath)) {
       return {skipped: 'native/shaders/shared not present'};
     }
-    const [pbrSlang, curvSlang, vpSlang, patchSlang] = await Promise.all([
+    const [pbrSlang, curvSlang, vpSlang, patchSlang, uiSlang] = await Promise.all([
       readFile(pbrPath, 'utf8'),
       readFile(curvPath, 'utf8'),
       readFile(vpPath, 'utf8'),
       readFile(patchPath, 'utf8'),
+      readFile(uiPath, 'utf8'),
     ]);
 
     // Verify exact AgX inset/outset matrix parity with Slang-synced WGSL in index.html
@@ -272,15 +274,16 @@ export async function webSyncContractChecks(options = {}) {
       const f32Prefix = String(Math.fround(Number(coeff))).slice(0, 8);
       assert.ok(html.includes(f32Prefix), 'index.html AgX WGSL missing f32 coeff ' + f32Prefix);
     }
-    // Verify zero drift between native/shaders/shared/*.slang and all 12 synced WGSL blocks in index.html
+    // Verify zero drift between native/shaders/shared/*.slang and all 18 synced WGSL blocks in index.html
     const slangSync = syncSlangWgsl({write: false});
     assert.equal(slangSync.ok, true, 'Slang -> WGSL sync drifted: ' + JSON.stringify(slangSync));
-    assert.equal(slangSync.blockCount, 12, 'Expected all 12 Slang -> WGSL synced blocks in index.html');
+    assert.equal(slangSync.blockCount, 18, 'Expected all 18 Slang -> WGSL synced blocks in index.html');
+    assert.ok(!existsSync(join(root, 'native/cmake/pack_patch.py')), 'Legacy pack_patch.py regex generator must stay removed');
     for (const uniteFile of ['frame_unite_raster.slang', 'frame_unite_filter.slang', 'frame_unite_restore.slang', 'frame_unite_qef.slang', 'frame_unite_relax.slang']) {
       assert.ok(existsSync(join(root, 'native/shaders/shared', uniteFile)), 'Missing shared Unite Slang shader ' + uniteFile);
     }
-    // Verify Smart Glass / Smart SSS / Multi-scatter GGX / VNDF / Studio Dome functions exist in shared Slang
-    for (const fn of ['evalSmartGlassFresnel', 'evalSmartGlassAbsorption', 'evalSmartSssSlab', 'evalBrdfDirect', 'agxToneMap', 'frameSrgbToLinear', 'frameSampleGgxVndf', 'frameEvalStudioDome']) {
+    // Verify Smart Glass / Smart SSS / Multi-scatter GGX / VNDF / Studio Dome / sampling functions exist in shared Slang
+    for (const fn of ['evalSmartGlassFresnel', 'evalSmartGlassAbsorption', 'frameEvalSmartGlassTransmit', 'evalSmartSssSlab', 'frameSssStepAlbedo', 'frameSssSampleFreeFlight', 'evalBrdfDirect', 'agxToneMap', 'frameSrgbToLinear', 'frameMakeOnb', 'frameSampleGgxVndf', 'frameSampleGgxVndfLocal', 'frameSampleCosineHemisphereLocal', 'frameSampleUniformSphere', 'frameSampleUniformCone', 'frameOffsetRay', 'frameEvalStudioDome']) {
       assert.ok(pbrSlang.includes(fn), 'frame_pbr.slang missing ' + fn);
     }
     // Verify Curvature II-tensor & eigenvalue functions match Web CURV_TRIII_WGSL
@@ -291,8 +294,12 @@ export async function webSyncContractChecks(options = {}) {
     for (const fn of ['frameCubeWeights', 'frameCubeAxisUV', 'framePerturbWorldNormal', 'frameApplyPlainWireStroke', 'frameUnshadedLineTint', 'frameOrthoGridBlend', 'frameApplyDisplayDither8']) {
       assert.ok(vpSlang.includes(fn), 'frame_viewport_math.slang missing ' + fn);
     }
+    // Verify UI SDF & LCD subpixel coverage functions exist in shared Slang
+    for (const fn of ['frameUiOrderedMask', 'frameUiEdgeMask', 'frameUiPixel', 'frameUiRoundedBoxSdf', 'frameUiRoundedBoxComposite']) {
+      assert.ok(uiSlang.includes(fn), 'frame_ui_math.slang missing ' + fn);
+    }
     // Verify FastPatch CAD & Organic pure math functions exist in shared Slang
-    for (const fn of ['fpBezEval', 'fpBezTangent', 'fpHermiteEval', 'fpSampleOrgDensity', 'fpOrgEdgeCDQuad', 'fpOrgSurfaceShift', 'fpEvalOrgTriPosRaw', 'fpEvalOrgQuadCore']) {
+    for (const fn of ['fpBezEval', 'fpBezTangent', 'fpHermiteEval', 'fpDetectRevolution', 'fpEvalRevolutionSpan', 'fpEvalCoonsQuad', 'fpGridTriCorner', 'fpGridTriSymQ', 'fpGridTriSymBlend', 'fpGridTriRailRow', 'fpSparseQuadRails', 'fpGradeSparseQuad', 'fpEdgeKnotBlend', 'fpRmfArcFromTable', 'fpSampleOrgDensity', 'fpOrgEdgeCDQuad', 'fpOrgSurfaceShift', 'fpEvalOrgTriPosRaw', 'fpEvalOrgQuadCore']) {
       assert.ok(patchSlang.includes(fn), 'frame_patch_math.slang missing ' + fn);
     }
 

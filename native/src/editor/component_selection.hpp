@@ -195,7 +195,6 @@ bool             parseMode(std::string_view text, Mode& out) noexcept;
 std::string_view modeName(Mode mode) noexcept;
 bool             parseSetOp(std::string_view text, SetOp& out) noexcept;
 bool             parseStrictU32(std::string_view text, u32& out) noexcept;
-std::string_view stripMorphVertexPrefix(std::string_view token) noexcept;
 ParsedSplineToken parseSplineToken(std::string_view token, Mode mode) noexcept;
 bool             parseMeshEdgeKey(std::string_view token, u32 vertexCount, EdgePair& out) noexcept;
 std::string_view statusMessage(Status status) noexcept;

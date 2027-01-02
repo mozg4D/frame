@@ -253,15 +253,19 @@ set(CORE_IO_EXPORTS
     _frame_wasm_browser_scroll_v1
     _frame_wasm_browser_marquee_v1
     _frame_wasm_hash_block_layout_v1
-    _frame_wasm_hash_decode_block
-    _frame_wasm_hash_encode_block
-    _frame_wasm_hash_owners_v1
+    _frame_wasm_hash_decode_block_v2
+    _frame_wasm_hash_encode_block_v2
+    _frame_wasm_hash_ids_v1
     _frame_wasm_hash_owner_fields_v2
-    _frame_wasm_hash_layout_v1
+    _frame_wasm_hash_layout_v4
+    _frame_wasm_hash_addresses_v1
     _frame_wasm_hash_write_plan_v1
     _frame_wasm_empty_perspective_v1
     _frame_wasm_valid_camera_v1
-    _frame_wasm_hash_records_v1
+    _frame_wasm_hash_headers_v1
+    _frame_wasm_hash_prefix_v1
+    _frame_wasm_hash_blocks_v1
+    _frame_wasm_hash_records_v2
     _frame_wasm_bvh_build_blas
     _frame_wasm_bvh_blas_header
     _frame_wasm_bvh_blas_free
@@ -306,7 +310,9 @@ set(CORE_IO_EXPORTS
     _frame_wasm_fast_patch_levels_v1
     _frame_wasm_fast_patch_controls_v1
     _frame_wasm_fast_patch_jobs_v1
+    _frame_wasm_spline_display_v1
     _frame_wasm_spline_samples_v1
+    _frame_wasm_spline_wire_v1
     _frame_wasm_fast_patch_compile
     _frame_wasm_fast_patch_plan_header
     _frame_wasm_fast_patch_plan_free
@@ -396,8 +402,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_spline_set_sequence
     _frame_wasm_spline_resolve_topology
     _frame_wasm_spline_validate
-    _frame_wasm_morph_anchor
-    _frame_wasm_morph_region
     _frame_wasm_morph_capture
     _frame_wasm_morph_adapt
     _frame_wasm_morph_adapt_polygon
@@ -432,7 +436,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_curves_grid
     _frame_wasm_curves_value_bounds
     _frame_wasm_curves_view_v1
-    _frame_wasm_physics_plan_v1
+    _frame_wasm_physics_bind
     _frame_wasm_physics_create
     _frame_wasm_physics_run
     _frame_wasm_physics_end
@@ -441,7 +445,8 @@ set(CORE_IO_EXPORTS
     _frame_wasm_clearance_parts_v1
     _frame_wasm_clearance_measure_v1
     _frame_wasm_belt_route
-    _frame_wasm_hash_validate_plan_v1
+    _frame_wasm_hash_validate_plan_v2
+    _frame_wasm_hash_mesh_v1
     _frame_wasm_hash_index_diff_v1
     _frame_wasm_export_subset_plan_v1
     _frame_wasm_share_link_v1
@@ -468,6 +473,9 @@ set(CORE_IO_EXPORTS
     _frame_wasm_doc_session_mesh_meta_v1
     _frame_wasm_doc_session_views_v1
     _frame_wasm_marquee_clip_6p_v1
+    _frame_wasm_spline_bounds_v1
+    _frame_wasm_navigation_index_v1
+    _frame_wasm_view_volume_v1
     _frame_wasm_bounds_flash_batch_v1
     _frame_wasm_native_helper_v1
     _frame_wasm_gizmo_math_v1
@@ -479,6 +487,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_plant_garden_png_v1
     _frame_wasm_obj_materials
     _frame_wasm_write_indexed_mesh_v1
+    _frame_wasm_html_player_pack_v1
 )
 add_executable(frame_core_io_wasm
     wasm_geometry_api.cpp

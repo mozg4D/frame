@@ -605,39 +605,7 @@ void ViewportCamera::updateMatrices(f32 aspect, Vec3d gpuOrigin) {
     }
     prevPositionWorld_ = positionWorld_;
 
-    extractFrustumPlanes();
-}
-
-void ViewportCamera::extractFrustumPlanes() {
-    // Gribb-Hartmann extraction for column-major VP with DX12 Reverse-Z clip z in [0, w]:
-    const f32* m = viewProjCameraRel_.m;
-    auto row = [&](int r) -> Vec4f { return {m[r], m[4 + r], m[8 + r], m[12 + r]}; };
-    const Vec4f r0 = row(0);
-    const Vec4f r1 = row(1);
-    const Vec4f r2 = row(2);
-    const Vec4f r3 = row(3);
-
-    auto normPlane = [](Vec4f p) -> Vec4f {
-        const f32 len = std::hypot(p.x, p.y, p.z);
-        if (len > 0) {
-            const f32 inv = 1.0f / len;
-            return {p.x * inv, p.y * inv, p.z * inv, p.w * inv};
-        }
-        return {0.0f, 0.0f, 0.0f, 1.0f};
-    };
-
-    // Left:   w + x >= 0
-    frustumPlanes_[0] = normPlane({r3.x + r0.x, r3.y + r0.y, r3.z + r0.z, r3.w + r0.w});
-    // Right:  w - x >= 0
-    frustumPlanes_[1] = normPlane({r3.x - r0.x, r3.y - r0.y, r3.z - r0.z, r3.w - r0.w});
-    // Bottom: w + y >= 0
-    frustumPlanes_[2] = normPlane({r3.x + r1.x, r3.y + r1.y, r3.z + r1.z, r3.w + r1.w});
-    // Top:    w - y >= 0
-    frustumPlanes_[3] = normPlane({r3.x - r1.x, r3.y - r1.y, r3.z - r1.z, r3.w - r1.w});
-    // Near (Reverse-Z: z <= w -> w - z >= 0)
-    frustumPlanes_[4] = normPlane({r3.x - r2.x, r3.y - r2.y, r3.z - r2.z, r3.w - r2.w});
-    // Far (Reverse-Z: z >= 0 -> r2 >= 0)
-    frustumPlanes_[5] = normPlane({r2.x, r2.y, r2.z, r2.w});
+    frustumPlanes_ = editor::view::reverseZFrustum(viewProjCameraRel_.m);
 }
 
 void ViewportCamera::screenToWorldRay(f32 px, f32 py, u32 viewW, u32 viewH, Vec3d& outOriginWorld, Vec3d& outDirWorld) const {

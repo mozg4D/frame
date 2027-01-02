@@ -4,12 +4,14 @@
 #include "core/utf8_path.hpp"
 #include "core/expansion_budget.hpp"
 #include "editor/author_contract.hpp"
+#include "editor/physics_edit.hpp"
 #include "geometry/frame_parametric.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "geometry/patch_mask.hpp"
 #include "geometry/procedural_plants.hpp"
 #include "geometry/spline_edit.hpp"
 #include "geometry/uv_tools.hpp"
+#include "io/field_reader.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_plan.hpp"
 
@@ -28,6 +30,8 @@
 #include <unordered_set>
 
 namespace frame::hash {
+
+static std::optional<PhysicsCollider> physicsCollider(const FrameValue& row, f64 scaleMm);
 
 #ifndef __EMSCRIPTEN__
 namespace {
@@ -51,10 +55,6 @@ bool validFrameRate(f64 fps) {
 bool validSceneDocumentation(const FrameValue& global, std::string_view current = {}) {
     const auto* doc = global.findKey("documentation");
     return !doc || (doc->kind == FrameValue::Kind::String && SceneDocStore::canImport(doc->strVal, current));
-}
-
-bool isValidBaseType(u16 base) {
-    return base == 0 || base == 3 || base == 4 || base == 5 || base == 6 || base == 7 || base == 8;
 }
 
 bool isPrecompressedImage(std::span<const u8> raw) {
@@ -83,26 +83,10 @@ u64 readU64LE(const u8* p) {
     return v;
 }
 
-void writeU32LE(std::vector<u8>& out, u32 v) {
-    const size_t at = out.size();
-    out.resize(at + 4);
-    std::memcpy(out.data() + at, &v, 4);
-}
-void writeU64LE(std::vector<u8>& out, u64 v) {
-    const size_t at = out.size();
-    out.resize(at + 8);
-    std::memcpy(out.data() + at, &v, 8);
-}
-
-constexpr size_t kHeaderBytes = sizeof(u16) + 16 + sizeof(u64);
-
 void writeHeader(std::vector<u8>& out, u16 encoding, Guid128 id, u64 length) {
     const size_t at = out.size();
     out.resize(at + kHeaderBytes);
-    auto* wire = out.data() + at;
-    std::memcpy(wire, &encoding, sizeof(encoding));
-    id.toWireBytes(wire + sizeof(encoding));
-    std::memcpy(wire + sizeof(encoding) + 16, &length, sizeof(length));
+    writeHashPrefix(std::span(out).subspan(at), id, encoding, length);
 }
 
 Mat4d unpackFrameMatrix12(std::span<const f64> v) {
@@ -194,7 +178,7 @@ bool preparePredict(std::span<const u8> raw, RecordType type, std::vector<u8>& o
 
     if (type == RecordType::Uint32) {
         out.reserve(4u + size_t(n) * 2u);
-        writeU32LE(out, n);
+        io::appendField<u32>(out, n);
         u32 anchor = 0;
         for (u32 i = 0; i < n; ++i) {
             const u32 word = readU32LE(raw.data() + size_t(i) * 4);
@@ -334,6 +318,80 @@ struct HashAuthorAdmission {
 };
 } // namespace
 
+static bool validBlockFlags(RecordType type, u32 flags) {
+    return !flags || flags == kFlagZip || (flags == (kFlagZip | kFlagPredict) &&
+        (type == RecordType::Float32 || type == RecordType::Uint32));
+}
+
+const char* readHashHeader(std::span<const u8> page, u64 remaining, HashHeader& row) {
+    if (page.size() < kHeaderBytes || remaining < kHeaderBytes) return "Truncated HASH header";
+    row.length = readU64LE(page.data() + 18);
+    if (row.length > remaining - kHeaderBytes) return "Invalid HASH record size";
+    const u16 enc = row.encoding = readU16LE(page.data());
+    row.id = Guid128::fromWireBytes(page.data() + 2);
+    row.type = static_cast<RecordType>(enc & 255u);
+    const bool chunkable = row.type != RecordType::Text && row.type != RecordType::Value;
+    const u32 flags = enc & ~255u;
+    row.unsupported = !typeWidth(row.type) || (flags == kFlagChunked ? !chunkable : !validBlockFlags(row.type, flags));
+    return nullptr;
+}
+
+static_assert(sizeof(HashChunkTable) == 16 && sizeof(HashChunk) == 8);
+
+const char* readHashChunkTable(std::span<const u8> head, RecordType type, u64 length, u64 limit, HashChunkTable& table) {
+    if (head.size() < sizeof(table) || length < sizeof(table)) return "Truncated HASH chunk header";
+    std::memcpy(&table, head.data(), sizeof(table));
+    if (table.rawBytes > limit) return "Invalid HASH chunk size";
+    const u32 width = typeWidth(type);
+    if (!width || table.rawBytes % width || !table.blockBytes || table.blockBytes % width) return "Invalid HASH chunk header";
+    if (table.count != hashBlockCount(table.rawBytes, table.blockBytes) || table.bytes() > length)
+        return "Invalid HASH chunk table";
+    return nullptr;
+}
+
+const char* readHashChunk(const u8* entry, RecordType type, u64 raw, u64 available, HashChunk& part) {
+    std::memcpy(&part, entry, sizeof(part));
+    if (!validBlockFlags(type, part.flags)) return "Unsupported HASH chunk encoding";
+    if (!part.flags && part.storedBytes != raw) return "Invalid HASH chunk length";
+    if (part.storedBytes > available) return "Invalid HASH chunk table";
+    return nullptr;
+}
+
+size_t writeHashPrefix(std::span<u8> dst, Guid128 id, u16 encoding, u64 length,
+                       u32 blockBytes, std::span<const HashChunk> chunks) {
+    if (dst.size() < kHeaderBytes) return 0;
+    size_t prefix = kHeaderBytes;
+    if (!chunks.empty()) {
+        const auto type = static_cast<RecordType>(encoding);
+        const u32 width = typeWidth(type);
+        if (!width || type == RecordType::Text || type == RecordType::Value ||
+            !blockBytes || blockBytes % width || !length || length % width ||
+            chunks.size() != hashBlockCount(length, blockBytes) || chunks.size() > UINT32_MAX) return 0;
+        const HashChunkTable table{length, blockBytes, static_cast<u32>(chunks.size())};
+        u64 stored = table.bytes();
+        bool compressed = false;
+        for (u32 i = 0; i < table.count; ++i) {
+            const auto& part = chunks[i];
+            if (part.storedBytes > UINT64_MAX - stored || !validBlockFlags(type, part.flags) ||
+                (!part.flags && part.storedBytes != table.rawLength(i))) return 0;
+            stored += part.storedBytes;
+            compressed |= part.flags != 0;
+        }
+        if (compressed) {
+            if (table.bytes() > dst.size() - prefix) return 0;
+            encoding |= kFlagChunked;
+            length = stored;
+            std::memcpy(dst.data() + prefix, &table, sizeof(table));
+            std::memmove(dst.data() + prefix + sizeof(table), chunks.data(), chunks.size_bytes());
+            prefix += static_cast<size_t>(table.bytes());
+        }
+    }
+    std::memcpy(dst.data(), &encoding, sizeof(encoding));
+    id.toWireBytes(dst.data() + 2);
+    std::memcpy(dst.data() + 18, &length, sizeof(length));
+    return prefix;
+}
+
 // Resolve a record into its final typed vector. Large compressed payloads
 // are measured with a bounded deflate history before trusting any raw length.
 // The second pass writes straight to the destination. Only predictions need
@@ -346,15 +404,15 @@ static bool decodePayload(std::span<const u8> slice, RecordType type, u16 encodi
     const bool chunked = (encoding & kFlagChunked) != 0;
     size_t count = 1, start = 0;
     u64 size = 0;
-    u32 blockSize = 0;
+    HashChunkTable table{};
     if (chunked) {
-        if (slice.size() < 16) return false;
-        size = readU64LE(slice.data());
-        blockSize = readU32LE(slice.data() + 8);
-        count = readU32LE(slice.data() + 12);
-        if (size > limit || size % width || !blockSize || blockSize % width ||
-            count != (size ? 1 + (size - 1) / blockSize : 0) || count > (slice.size() - 16) / 8) return false;
-        start = 16 + 8 * count;
+        if (const char* reason = readHashChunkTable(slice, type, slice.size(), limit, table)) {
+            if (error) *error = reason;
+            return false;
+        }
+        size = table.rawBytes;
+        count = table.count;
+        start = static_cast<size_t>(table.bytes());
     }
     std::vector<u8> scratch;
     u64 scratchBytes = 0;
@@ -363,14 +421,20 @@ static bool decodePayload(std::span<const u8> slice, RecordType type, u16 encodi
     auto blocks = [&](bool write) {
         size_t at = start, offset = 0;
         for (size_t i = 0; i < count; ++i) {
-            const size_t len = chunked ? readU32LE(slice.data() + 16 + i * 8) : slice.size();
-            const u32 flags = chunked ? readU32LE(slice.data() + 20 + i * 8) : encoding & (kFlagPredict | kFlagZip);
-            if (len > slice.size() - at || (flags != 0 && flags != kFlagZip &&
-                (flags != (kFlagZip | kFlagPredict) || (type != RecordType::Float32 && type != RecordType::Uint32)))) return false;
+            const u64 expected = chunked ? table.rawLength(i) : limit;
+            HashChunk chunk{};
+            if (chunked) {
+                if (const char* reason = readHashChunk(slice.data() + sizeof(table) + i * sizeof(chunk),
+                                                       type, expected, slice.size() - at, chunk)) {
+                    if (error) *error = reason;
+                    return false;
+                }
+            }
+            const size_t len = chunked ? chunk.storedBytes : slice.size();
+            const u32 flags = chunked ? chunk.flags : encoding & (kFlagZip | kFlagPredict);
             const auto input = slice.subspan(at, len);
             at += len;
             const bool predict = flags & kFlagPredict;
-            const u64 expected = chunked ? std::min<u64>(blockSize, size - offset) : limit;
             if (!write) {
                 u64 decoded = 0;
                 u32 words = 0;
@@ -471,17 +535,20 @@ static bool decodePayload(std::span<const u8> slice, RecordType type, u16 encodi
     return blocks(true);
 }
 
-bool decodeHashBlock(RecordType type, u16 encoding, std::span<const u8> input, u64 limit,
+bool readHashBlock(RecordType type, u16 encoding, std::span<const u8> input, u64 limit,
                      std::vector<u8>& out, PredictionChecks checks, std::string* error) {
     out.clear();
     if (checks.maximum) *checks.maximum = -1;
-    if (encoding & ~(255u | kFlagZip | kFlagPredict)) return false;
+    if (!validBlockFlags(type, encoding & ~255u)) return false;
     ExpansionBudget memory{ExpansionBudget::remainingBytes()};
-    limit = std::min<u64>({limit, out.max_size(), memory.remaining});
-    const auto allocate = [&](size_t n) {
-        out.resize(n);
-        return std::span<u8>(out);
-    };
+    std::function<std::span<u8>(size_t)> allocate;
+    if (encoding & ~255u) {
+        limit = std::min<u64>({limit, out.max_size(), memory.remaining});
+        allocate = [&](size_t n) {
+            out.resize(n);
+            return std::span<u8>(out);
+        };
+    }
     if (decodePayload(input, type, encoding, limit, memory, allocate, error, checks, &out)) return true;
     out.clear();
     if (error && error->empty()) *error = "Invalid HASH block size or encoding";
@@ -523,39 +590,25 @@ static bool readHashDocument(std::span<const u8> bytes, HashDocument& outDoc, st
     std::unordered_map<Guid128, IndexedRow, Guid128Hash> index;
     size_t at = 0;
     while (at < bytes.size()) {
-        if (bytes.size() - at < kHeaderBytes) {
-            if (outError) *outError = "Truncated HASH header";
+        HashHeader row;
+        if (const char* reason = readHashHeader(bytes.subspan(at), bytes.size() - at, row)) {
+            if (outError) *outError = reason;
             return false;
         }
-        const u16 enc = readU16LE(bytes.data() + at);
-        const u16 base = enc & 0xFFu;
-        const Guid128 id = Guid128::fromWireBytes(bytes.data() + at + 2);
-        const u64 len64 = readU64LE(bytes.data() + at + 18);
-        if (len64 > bytes.size() - at - kHeaderBytes) {
-            if (outError) *outError = "Invalid HASH record size";
-            return false;
-        }
-        if (index.contains(id)) {
+        if (!charge(1, sizeof(decltype(index)::value_type) + 3 * sizeof(void*))) return false;
+        const size_t length = static_cast<size_t>(row.length);
+        if (!index.emplace(row.id, IndexedRow{row.type, row.encoding, at + kHeaderBytes, length, row.unsupported}).second) {
             if (outError) *outError = "Duplicate HASH record ID";
             return false;
         }
-        const bool chunkableBase = (base == 0 || base == 3 || base == 4 || base == 5 || base == 6);
-        const bool unsupported =
-            !isValidBaseType(base) ||
-            (enc & ~(255u | kFlagZip | kFlagPredict | kFlagChunked)) != 0 ||
-            ((enc & kFlagChunked) ? ((enc & (kFlagZip | kFlagPredict)) != 0 || !chunkableBase)
-                                  : ((enc & kFlagPredict) && (!(enc & kFlagZip) || (base != 3 && base != 5))));
-        if (!charge(1, sizeof(decltype(index)::value_type) + 3 * sizeof(void*))) return false;
-        index.emplace(id, IndexedRow{
-            static_cast<RecordType>(base), enc, at + kHeaderBytes, static_cast<size_t>(len64), unsupported
-        });
-        at += kHeaderBytes + static_cast<size_t>(len64);
+        at += kHeaderBytes + length;
     }
     outDoc.totalRecordCount = index.size();
 
     // No intermediate full-size copy of geometry, images, masks, or text.
     // Direct byte writes match the little-endian field representation.
-    auto readTyped = [&](Guid128 id, RecordType expectedType, auto& out, u64 maxDecoded = UINT64_MAX) {
+    auto readTyped = [&](Guid128 id, RecordType expectedType, auto& out,
+                         u64 maxDecoded = UINT64_MAX, PredictionChecks checks = {}) {
         auto it = index.find(id);
         if (it == index.end() || it->second.type != expectedType || it->second.unsupported) return false;
         auto& row = it->second;
@@ -568,7 +621,7 @@ static bool readHashDocument(std::span<const u8> bytes, HashDocument& outDoc, st
                 if (n % sizeof(T)) return {};
                 out.resize(n / sizeof(T));
                 return {reinterpret_cast<u8*>(out.data()), n};
-            }, outError);
+            }, outError, checks);
     };
     auto readIds = [&](Guid128 id, std::vector<Guid128>& ids, u64 limit = UINT64_MAX) {
         static_assert(sizeof(Guid128) == 16 && std::endian::native == std::endian::little);
@@ -638,14 +691,18 @@ static bool readHashDocument(std::span<const u8> bytes, HashDocument& outDoc, st
         if (!authorInput.accept(outDoc.globalParameters, outError)) return false;
     }
 
-    // 3. Materials library & texture assets (K::materials, K::assets)
+    // Borrow names, maps and paths only after moving each row into its final reserved vector.
+    std::vector<plan::MaterialMeta> materialMeta;
+    std::vector<plan::AssetMeta> assetMeta;
+    std::vector<plan::TagMeta> tagMeta;
     std::vector<Guid128> matIds;
     if (index.contains(K::materials)) {
         if (!readIds(K::materials, matIds)) {
             if (outError) *outError = "Invalid HASH materials list";
             return false;
         }
-        if (!charge(matIds.size(), sizeof(HashMaterial))) return false;
+        if (!charge(matIds.size(), sizeof(HashMaterial) + sizeof(plan::MaterialMeta))) return false;
+        materialMeta.reserve(matIds.size());
         outDoc.materials.reserve(matIds.size());
         for (Guid128 uid : matIds) {
             HashMaterial m{};
@@ -664,11 +721,14 @@ static bool readHashDocument(std::span<const u8> bytes, HashDocument& outDoc, st
             }
             m.params.resize(count);
             const Guid128 matMapsId = address(uid, K::maps);
-            if (index.contains(matMapsId) && !readIds(matMapsId, m.maps)) {
+            const bool hasMaps = index.contains(matMapsId);
+            if (hasMaps && !readIds(matMapsId, m.maps)) {
                 if (outError) *outError = "Invalid HASH material maps record";
                 return false;
             }
             outDoc.materials.push_back(std::move(m));
+            const auto& row = outDoc.materials.back();
+            materialMeta.push_back({uid, row.name, row.maps, hasMaps});
         }
     }
 
@@ -678,22 +738,30 @@ static bool readHashDocument(std::span<const u8> bytes, HashDocument& outDoc, st
             if (outError) *outError = "Invalid HASH assets list";
             return false;
         }
-        if (!charge(assetIds.size(), sizeof(HashAsset))) return false;
+        if (!charge(assetIds.size(), sizeof(HashAsset) + sizeof(plan::AssetMeta))) return false;
+        assetMeta.reserve(assetIds.size());
         outDoc.assets.reserve(assetIds.size());
         for (Guid128 aid : assetIds) {
             HashAsset a{};
             a.uid = aid;
             const Guid128 assetPathId = address(aid, K::path);
-            if (index.contains(assetPathId) && !readTyped(assetPathId, RecordType::Text, a.path)) {
+            const bool hasPath = index.contains(assetPathId);
+            if (hasPath && !readTyped(assetPathId, RecordType::Text, a.path)) {
                 if (outError) *outError = "Invalid HASH asset path record";
                 return false;
             }
             const Guid128 assetImgId = address(aid, K::image);
-            if (index.contains(assetImgId) && !readTyped(assetImgId, RecordType::Bytes, a.imageBytes)) {
+            const bool hasImage = index.contains(assetImgId);
+            if (hasImage && !readTyped(assetImgId, RecordType::Bytes, a.imageBytes)) {
                 if (outError) *outError = "Invalid HASH asset image record";
                 return false;
             }
             outDoc.assets.push_back(std::move(a));
+            const auto& row = outDoc.assets.back();
+            auto& fact = assetMeta.emplace_back();
+            fact.id = aid;
+            if (hasPath) fact.path = row.path;
+            if (hasImage) fact.imageBytes = row.imageBytes.size();
         }
     }
 
@@ -703,12 +771,13 @@ static bool readHashDocument(std::span<const u8> bytes, HashDocument& outDoc, st
         if (outError && outError->empty()) *outError = "Missing HASH object list (K.all)";
         return false;
     }
-    std::unordered_map<Guid128, size_t, Guid128Hash> objIdxById;
-    if (!charge(objIds.size(), sizeof(HashObject) + sizeof(decltype(objIdxById)::value_type) +
-                3 * sizeof(void*) + sizeof(size_t) + sizeof(u8))) return false;
-    objIdxById.reserve(objIds.size());
-    for (size_t i = 0; i < objIds.size(); ++i) {
-        if (!objIdxById.emplace(objIds[i], i).second) {
+    // Reject repeated owners before decoding potentially large payloads. Release
+    // the short-lived set before the shared planner indexes the hierarchy.
+    {
+        std::unordered_set<Guid128, Guid128Hash> ids;
+        if (!charge(objIds.size(), sizeof(HashObject) + sizeof(Guid128) + 3 * sizeof(void*))) return false;
+        ids.reserve(objIds.size());
+        for (Guid128 id : objIds) if (!ids.insert(id).second) {
             if (outError) *outError = "Duplicate object GUID in K.all";
             return false;
         }
@@ -821,13 +890,11 @@ static bool readHashDocument(std::span<const u8> bytes, HashDocument& outDoc, st
         }
         const Guid128 idxRecId = address(oid, K::indices);
         if (index.contains(idxRecId)) {
-            if (!readTyped(idxRecId, RecordType::Uint32, obj.indices) || obj.indices.size() % 3) {
-                if (outError) *outError = "Invalid or misaligned HASH indices payload";
-                return false;
-            }
-            const size_t vertexCount = obj.positions.size() / 3;
-            for (u32 vi : obj.indices) if (vi >= vertexCount) {
-                if (outError) *outError = "Out-of-range triangle vertex index in HASH";
+            PredictionChecks checks{};
+            const size_t count = obj.positions.size() / 3;
+            if (count <= UINT32_MAX) checks.maxExclusive = static_cast<u32>(count);
+            if (!readTyped(idxRecId, RecordType::Uint32, obj.indices, UINT64_MAX, checks)) {
+                if (outError && outError->empty()) *outError = "Invalid HASH indices payload";
                 return false;
             }
         }
@@ -886,10 +953,17 @@ static bool readHashDocument(std::span<const u8> bytes, HashDocument& outDoc, st
                 if (outError) *outError = "Invalid HASH object tags list";
                 return false;
             }
+            if (!charge(tagIds.size(), sizeof(plan::TagMeta))) return false;
             for (Guid128 tid : tagIds) {
+                auto& fact = tagMeta.emplace_back();
+                fact.id = tid;
+                fact.owner = static_cast<u32>(outDoc.objects.size());
                 const Guid128 matRefId = address(tid, K::material);
                 const Guid128 facesId  = address(tid, K::faces);
                 const Guid128 uvId     = address(tid, K::uv);
+                if (const auto uv = index.find(uvId); uv != index.end())
+                    fact.uvType = static_cast<u8>(uv->second.type);
+                if (index.contains(facesId)) fact.maskBytes = 0;
                 if (index.contains(matRefId)) {
                     std::vector<Guid128> matRefs;
                     if (!readIds(matRefId, matRefs, 16u) || matRefs.size() != 1) {
@@ -900,17 +974,23 @@ static bool readHashDocument(std::span<const u8> bytes, HashDocument& outDoc, st
                     HashMaterialTag tag{};
                     tag.tagUid      = tid;
                     tag.materialUid = matRefs[0];
-                    if (index.contains(facesId) && !readTyped(facesId, RecordType::Bytes, tag.faceMaskBits)) {
+                    fact.references = 1;
+                    fact.material = tag.materialUid;
+                    if (fact.maskBytes && !readTyped(facesId, RecordType::Bytes, tag.faceMaskBits)) {
                         if (outError) *outError = "Invalid HASH material tag faces record";
                         return false;
                     }
+                    if (!tag.faceMaskBits.empty()) {
+                        fact.maskBytes = tag.faceMaskBits.size();
+                        fact.maskTail = tag.faceMaskBits.back();
+                    }
                     obj.materialTags.push_back(std::move(tag));
-                } else if (obj.uv.empty() && index.contains(uvId)) {
+                } else if (fact.uvType && !obj.uvTagUid.isValid()) {
                     if (!readTyped(uvId, RecordType::Float32, obj.uv)) {
                         if (outError) *outError = "Invalid HASH UV record";
                         return false;
                     }
-                    if (!obj.uv.empty()) obj.uvTagUid = tid;
+                    obj.uvTagUid = tid;
                 }
             }
         }
@@ -924,10 +1004,11 @@ static bool readHashDocument(std::span<const u8> bytes, HashDocument& outDoc, st
         plan::GlobalMeta gm{};
         gm.hasSchemaVersion  = true;
         gm.schemaVersion     = outDoc.schemaVersion;
+        // Native material slots can retain a GUID without a resident texture.
+        gm.allowExternalMapRefs = true;
 
         std::vector<plan::ObjectMetaRow> metaRows;
         std::vector<plan::PluginRecordDecl> pluginDecls;
-        std::vector<Guid128> allTagIds;
         metaRows.reserve(outDoc.objects.size());
 
         for (const auto& obj : outDoc.objects) {
@@ -1008,23 +1089,25 @@ static bool readHashDocument(std::span<const u8> bytes, HashDocument& outDoc, st
                     }
                 }
             }
-            const Guid128 tagsRecId = address(obj.id, K::tags);
-            if (index.contains(tagsRecId)) {
-                std::vector<Guid128> rawTagIds;
-                if (readIds(tagsRecId, rawTagIds)) {
-                    allTagIds.insert(allTagIds.end(), rawTagIds.begin(), rawTagIds.end());
-                }
-            }
-            for (const auto& mt : obj.materialTags) allTagIds.push_back(mt.tagUid);
-            if (obj.uvTagUid.isValid()) allTagIds.push_back(obj.uvTagUid);
             metaRows.push_back(row);
         }
 
         plan::ValidationResult vres{};
         std::string verr;
-        if (plan::validateHashDocumentPlan(gm, metaRows, pluginDecls, matIds, assetIds, allTagIds, vres, &verr) != plan::Status::Ok) {
+        if (plan::validateHashDocumentPlan(gm, metaRows, pluginDecls, materialMeta, assetMeta, tagMeta, vres, &verr) != plan::Status::Ok) {
             if (outError) *outError = verr.empty() ? "Invalid HASH document" : verr;
             return false;
+        }
+        for (size_t i = 0; i < outDoc.objects.size(); ++i) {
+            const auto& obj = outDoc.objects[i];
+            if ((metaRows[i].bits & plan::kObjHasPositions) == 0u) continue;
+            const auto reason = plan::meshLayoutError(u64(obj.positions.size()) * sizeof(f32),
+                u64(obj.indices.size()) * sizeof(u32), obj.uvTagUid.isValid() ? i64(obj.uv.size()) * 4 : -1,
+                -1, vres.requiredTriangles.empty() ? 0 : vres.requiredTriangles[i]);
+            if (reason) {
+                if (outError) *outError = reason;
+                return false;
+            }
         }
     }
 
@@ -1089,9 +1172,9 @@ u32 hashBlockLayout(RecordType type, u64 bytes, std::span<const u8> prefix) {
     return kChunkBytes;
 }
 
-u16 encodeHashBlock(RecordType type, std::span<const u8> raw, std::vector<u8>& encoded, bool chunk) {
+u16 encodeHashBlock(RecordType type, std::span<const u8> raw, std::vector<u8>& encoded) {
     encoded.clear();
-    if (!chunk && !hashBlockLayout(type, raw.size(), raw)) return 0;
+    if (!hashBlockLayout(type, raw.size(), raw)) return 0;
     u16 flags = 0;
     if (io::gzipCompress(raw, encoded) && encoded.size() < raw.size()) flags = kFlagZip;
     if (type == RecordType::Float32 || type == RecordType::Uint32) {
@@ -1126,36 +1209,37 @@ u8 ownerFields(u8 type, std::string_view name, bool hasParent, u8 flags,
 bool appendHashRecord(std::vector<u8>& out, Guid128 id, RecordType type, std::span<const u8> raw, bool compress) {
     const u32 width = typeWidth(type);
     if (!width || raw.size() % width) return false;
-    const u32 blockRaw = compress ? hashBlockLayout(type, raw.size(), raw) : 0;
+    const u32 blockRaw = compress && raw.size() > kChunkBytes ? hashBlockLayout(type, raw.size(), raw) : 0;
     if (blockRaw > 1) {
-        const auto blocks = 1 + (raw.size() - 1) / blockRaw;
-        if (blocks > std::numeric_limits<u32>::max()) return false;
-        const u32 blockCount = static_cast<u32>(blocks);
-        writeHeader(out, static_cast<u16>(type) | kFlagChunked, id, 0);
-        const auto begin = out.size();
-        writeU64LE(out, static_cast<u64>(raw.size()));
-        writeU32LE(out, blockRaw);
-        writeU32LE(out, blockCount);
-        auto entry = out.size();
-        out.resize(entry + 8 * blocks);
+        const auto count = static_cast<size_t>(hashBlockCount(raw.size(), blockRaw));
+        std::vector<HashChunk> chunks;
+        if (count > UINT32_MAX || count > chunks.max_size()) return false;
+        chunks.reserve(count);
+        const size_t begin = out.size();
+        constexpr auto fixed = kHeaderBytes + sizeof(HashChunkTable);
+        if (out.max_size() - begin < fixed || count > (out.max_size() - begin - fixed) / sizeof(HashChunk)) return false;
         std::vector<u8> encoded;
-        while (!raw.empty()) {
-            const auto slice = raw.first(std::min<size_t>(blockRaw, raw.size()));
-            const u32 flags = encodeHashBlock(type, slice, encoded, true);
+        for (size_t at = 0; at < raw.size();) {
+            const auto slice = raw.subspan(at, std::min<size_t>(blockRaw, raw.size() - at));
+            const u32 flags = encodeHashBlock(type, slice, encoded);
             const auto payload = flags ? std::span<const u8>(encoded) : slice;
-            const u32 length = static_cast<u32>(payload.size());
-            std::memcpy(out.data() + entry, &length, sizeof(length));
-            std::memcpy(out.data() + entry + 4, &flags, sizeof(flags));
-            out.insert(out.end(), payload.begin(), payload.end());
-            entry += 8;
-            raw = raw.subspan(slice.size());
+            chunks.push_back({static_cast<u32>(payload.size()), flags});
+            // Leave an uncompressed prefix in the source until the first compressed block.
+            if (flags && out.size() == begin) {
+                out.resize(begin + fixed + count * sizeof(HashChunk));
+                out.insert(out.end(), raw.begin(), raw.begin() + at);
+            }
+            if (out.size() != begin) out.insert(out.end(), payload.begin(), payload.end());
+            at += slice.size();
         }
-        const u64 length = out.size() - begin;
-        std::memcpy(out.data() + begin - sizeof(length), &length, sizeof(length));
-        return true;
+        if (out.size() == begin) out.resize(begin + kHeaderBytes);
+        const size_t prefix = writeHashPrefix(std::span(out).subspan(begin), id, static_cast<u16>(type),
+                                              raw.size(), blockRaw, chunks);
+        if (prefix == kHeaderBytes) out.insert(out.end(), raw.begin(), raw.end());
+        return prefix != 0;
     }
     std::vector<u8> encoded;
-    const u16 flags = blockRaw ? encodeHashBlock(type, raw, encoded, true) : 0;
+    const u16 flags = compress ? encodeHashBlock(type, raw, encoded) : 0;
     const std::span<const u8> payload = flags ? std::span<const u8>(encoded) : raw;
     writeHeader(out, static_cast<u16>(type) | flags, id, payload.size());
     if (!payload.empty()) out.insert(out.end(), payload.begin(), payload.end());
@@ -1163,9 +1247,9 @@ bool appendHashRecord(std::vector<u8>& out, Guid128 id, RecordType type, std::sp
 }
 
 bool readParametersSnapshot(std::span<const u8> bytes, FrameValue& value) {
-    return bytes.size() >= kHeaderBytes && readU16LE(bytes.data()) == static_cast<u16>(RecordType::Value) &&
-        Guid128::fromWireBytes(bytes.data() + 2) == K::parameters &&
-        readU64LE(bytes.data() + 18) == bytes.size() - kHeaderBytes &&
+    HashHeader row;
+    return !readHashHeader(bytes, bytes.size(), row) && row.encoding == static_cast<u16>(RecordType::Value) &&
+        row.id == K::parameters && row.length == bytes.size() - kHeaderBytes &&
         decodeFrameValue(bytes.subspan(kHeaderBytes), value);
 }
 
@@ -1261,12 +1345,27 @@ void importAuthorDataEnvelope(const FrameValue& value, Guid128 owner, SceneStore
 constexpr std::string_view kImportLayout = "__frameHashImportLayout";
 constexpr std::string_view kOpaqueAuthoring = "__frameHashOpaqueAuthoring";
 
+} // namespace
+
 FrameValue* unwrapOpaqueAuthoring(FrameValue& value) {
-    for (auto& [key, child] : value.objectVal) {
-        if (key == kOpaqueAuthoring && child.kind == FrameValue::Kind::Object && value.findKey(kImportLayout)) return &child;
+    if (value.kind == FrameValue::Kind::Object && value.findKey(kImportLayout)) {
+        if (auto* inner = value.findKeyMut(kOpaqueAuthoring); inner && inner->kind == FrameValue::Kind::Object) {
+            return inner;
+        }
     }
     return &value;
 }
+
+const FrameValue* unwrapOpaqueAuthoring(const FrameValue& value) {
+    if (value.kind == FrameValue::Kind::Object && value.findKey(kImportLayout)) {
+        if (const auto* inner = value.findKey(kOpaqueAuthoring); inner && inner->kind == FrameValue::Kind::Object) {
+            return inner;
+        }
+    }
+    return &value;
+}
+
+namespace {
 
 // Owner-scoped, inert AuthorData extension for authored native controls that
 // the shared SPL1 schema does not declare. Web preserves AuthorData on load/save;
@@ -2490,7 +2589,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                                             if (rowV.kind != FrameValue::Kind::Array || rowV.arrayVal.size() < 2u) continue;
                                             if (rowV.arrayVal[1].kind != FrameValue::Kind::Object) continue;
                                             MorphCurveKeyMeta km{};
-                                            km.frame = static_cast<i32>(std::llround(rowV.arrayVal[0].asNumber(0.0)));
+                                            km.frame = rowV.arrayVal[0].asNumber(0.0);
                                             const auto& ko = rowV.arrayVal[1];
                                             if (const FrameValue* av = ko.findKey("axes"); av && av->kind == FrameValue::Kind::Array) {
                                                 km.hasAxes = true;
@@ -3661,16 +3760,21 @@ bool mergeHashToScene(const HashDocument& doc,
     return importHashToSceneImpl(doc, scene, meshes, jobs, outResult, mmToSceneScale, true, recordUndo, nullptr);
 }
 
-std::optional<PhysicsCollider> physicsCollider(const FrameValue& row, f64 scaleMm) {
+static bool physicsPoint(const FrameValue* value, Vec3d& point) {
+    if (!value || !value->isArray() || value->arrayVal.size() != 3) return false;
+    constexpr f64 invalid = std::numeric_limits<f64>::quiet_NaN();
+    const auto& xyz = value->arrayVal;
+    point = {xyz[0].asNumber(invalid), xyz[1].asNumber(invalid), xyz[2].asNumber(invalid)};
+    return std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z);
+}
+
+static std::optional<PhysicsCollider> physicsCollider(const FrameValue& row, f64 scaleMm) {
     const auto* type = row.findKey("type");
     const auto* radius = row.findKey("radius");
     if (!type || !radius || !(radius->asNumber() > 0.0)) return {};
     const auto point = [&](std::string_view name, Vec3d& out) {
-        const auto* p = row.findKey(name);
-        if (!p || p->arrayVal.size() != 3) return false;
-        const auto& xyz = p->arrayVal;
-        constexpr f64 invalid = std::numeric_limits<f64>::quiet_NaN();
-        out = Vec3d{xyz[0].asNumber(invalid), xyz[1].asNumber(invalid), xyz[2].asNumber(invalid)} * scaleMm;
+        if (!physicsPoint(row.findKey(name), out)) return false;
+        out = out * scaleMm;
         return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
     };
     PhysicsCollider result{};
@@ -3684,38 +3788,145 @@ std::optional<PhysicsCollider> physicsCollider(const FrameValue& row, f64 scaleM
     return result;
 }
 
-FrameValue physicsConfig(const SceneStore& scene, EntityId owner, const SplinePhysicsTag& tag, f64 sceneToMmScale) {
-    auto makeDbl = [](f64 v) { FrameValue fv{}; fv.kind = FrameValue::Kind::Double; fv.dblVal = v; return fv; };
-    auto makeStr = [](std::string s) { FrameValue fv{}; fv.kind = FrameValue::Kind::String; fv.strVal = std::move(s); return fv; };
-    auto makeBool = [](bool b) { FrameValue fv{}; fv.kind = FrameValue::Kind::Bool; fv.boolVal = b; return fv; };
-    FrameValue ph{}; ph.kind = FrameValue::Kind::Object;
-    FrameValue verV{}; verV.kind = FrameValue::Kind::Int; verV.intVal = static_cast<i64>(std::max<u32>(1u, tag.version));
-    FrameValue subV{}; subV.kind = FrameValue::Kind::Int; subV.intVal = static_cast<i64>(tag.iterations);
-    ph.objectVal.push_back({"version", std::move(verV)});
-    ph.objectVal.push_back({"enabled", makeBool(tag.enabled)});
-    ph.objectVal.push_back({"defaultMass", makeDbl(tag.vertexMass)});
-    ph.objectVal.push_back({"damping", makeDbl(tag.damping)});
-    ph.objectVal.push_back({"stiffness", makeDbl(tag.stretchStiff)});
-    ph.objectVal.push_back({"bendStiffness", makeDbl(tag.bendStiff)});
-    ph.objectVal.push_back({"followStiffness", makeDbl(tag.followStiff)});
-    ph.objectVal.push_back({"substeps", std::move(subV)});
-    if (tag.hasGroundY) {
-        ph.objectVal.push_back({"groundY", makeDbl(tag.groundY * sceneToMmScale)});
-    } else {
-        FrameValue nullV{}; nullV.kind = FrameValue::Kind::Null;
-        ph.objectVal.push_back({"groundY", std::move(nullV)});
+bool physicsVertexIds(const FrameValue* rows, std::vector<std::string_view>& ids) {
+    if (!rows || !rows->isArray()) return false;
+    ids.clear();
+    ids.reserve(rows->arrayVal.size());
+    for (const auto& key : rows->arrayVal) {
+        if (!key.isString()) return false;
+        ids.push_back(key.strVal);
     }
-    FrameValue gv{}; gv.kind = FrameValue::Kind::Array;
-    gv.arrayVal.push_back(makeDbl(tag.gravity.x * sceneToMmScale));
-    gv.arrayVal.push_back(makeDbl(tag.gravity.y * sceneToMmScale));
-    gv.arrayVal.push_back(makeDbl(tag.gravity.z * sceneToMmScale));
-    ph.objectVal.push_back({"gravity", std::move(gv)});
-    FrameValue massesObj{}; massesObj.kind = FrameValue::Kind::Object;
-    if (!tag.namedMasses.empty()) {
-        for (const auto& [vid, m] : tag.namedMasses) {
-            massesObj.objectVal.push_back({vid, makeDbl(m)});
+    return true;
+}
+
+bool readPhysicsColliders(const FrameValue& rows, std::vector<PhysicsCollider>& out, std::string& error) {
+    if (!rows.isArray()) { error = "Invalid physics colliders"; return false; }
+    out.clear();
+    out.reserve(rows.arrayVal.size());
+    for (const auto& item : rows.arrayVal) {
+        auto col = physicsCollider(item, 1.);
+        if (!col) { error = "Invalid physics collider"; return false; }
+        out.push_back(*col);
+    }
+    return true;
+}
+
+bool readPhysicsMasses(const FrameValue& rows, std::vector<std::pair<std::string, f64>>& out, std::string& error) {
+    if (!rows.isObject()) { error = "Invalid physics masses"; return false; }
+    out.clear();
+    out.reserve(rows.objectVal.size());
+    for (const auto& [id, value] : rows.objectVal) {
+        if (!value.isNumber()) { error = "Invalid per-vertex mass for '" + id + "'"; return false; }
+        out.emplace_back(id, value.asNumber(std::numeric_limits<f64>::quiet_NaN()));
+    }
+    return true;
+}
+
+// Read the same millimetre fields on a suspended edit, HASH validation and cage binding.
+// Omitted fields use the planner's defaults. Explicit null clears the floor only.
+bool readPhysicsConfig(const FrameValue& value, editor::physics_edit::PhysicsConfigMm& out, std::string& error) {
+    using namespace editor::physics_edit;
+    if (value.getNumber("version") != 1.) { error = "Invalid physics metadata"; return false; }
+    const auto* enabled = value.findKey("enabled");
+    if (!enabled || !enabled->isBool()) { error = "Invalid physics enabled flag"; return false; }
+    const auto field = [&](const char* key) -> const FrameValue* {
+        const auto* v = value.findKey(key);
+        return v && v->kind != FrameValue::Kind::Undefined ? v : nullptr;
+    };
+    const auto number = [&](const char* key, f64& target) {
+        if (const auto* v = field(key)) target = v->asNumber(std::numeric_limits<f64>::quiet_NaN());
+    };
+    PhysicsConfigMm cfg{};
+    cfg.enabled = enabled->boolVal;
+    number("defaultMass", cfg.defaultMass);
+    if (const auto* v = field("gravity"); v && !physicsPoint(v, cfg.gravityMm)) {
+        error = "Invalid physics gravity";
+        return false;
+    }
+    number("damping", cfg.damping);
+    number("stiffness", cfg.stiffness);
+    number("bendStiffness", cfg.bendStiffness);
+    number("followStiffness", cfg.followStiffness);
+    if (const auto* v = field("substeps")) {
+        const auto n = v->asNumber();
+        cfg.substeps = SplinePhysicsTag::validSubsteps(n) ? static_cast<u32>(n) : 0u;
+    }
+    if (const auto* v = field("groundY"); v && v->kind != FrameValue::Kind::Null) {
+        cfg.hasGroundY = true;
+        cfg.groundYMm = v->asNumber(std::numeric_limits<f64>::quiet_NaN());
+    }
+    if (const auto* v = field("colliders"); v && !readPhysicsColliders(*v, cfg.colliders, error)) return false;
+    if (const auto* v = field("masses"); v && !readPhysicsMasses(*v, cfg.masses, error)) return false;
+    if (validatePhysicsConfig(cfg, &error) != Status::Ok) return false;
+    out = std::move(cfg);
+    return true;
+}
+
+static FrameValue physicsMasses(std::span<const std::pair<std::string, f64>> rows) {
+    auto result = FrameValue::makeObject();
+    result.objectVal.reserve(rows.size());
+    for (const auto& [id, mass] : rows) result.objectVal.emplace_back(id, FrameValue::makeNumber(mass));
+    return result;
+}
+
+static FrameValue physicsRecord(const editor::physics_edit::PhysicsConfigMm& cfg,
+                                std::span<const PhysicsCollider> colliders, f64 scaleMm,
+                                FrameValue masses, bool hashOrder) {
+    using FV = FrameValue;
+    const auto point = [](Vec3d p) {
+        auto out = FV::makeArray();
+        out.arrayVal.reserve(3);
+        for (double v : {p.x, p.y, p.z}) out.arrayVal.push_back(FV::makeNumber(v));
+        return out;
+    };
+    auto shapes = FV::makeArray();
+    shapes.arrayVal.reserve(colliders.size());
+    for (const auto& col : colliders) {
+        auto& row = shapes.arrayVal.emplace_back(FV::makeObject()).objectVal;
+        row.reserve(4);
+        if (col.kind == PhysicsCollider::Kind::Sphere) {
+            row.emplace_back("type", FV::makeString("sphere"));
+            row.emplace_back("center", point(col.aMm * scaleMm));
+        } else {
+            row.emplace_back("type", FV::makeString("capsule"));
+            row.emplace_back("a", point(col.aMm * scaleMm));
+            row.emplace_back("b", point(col.bMm * scaleMm));
         }
-    } else if (!tag.vertexMasses.empty()) {
+        row.emplace_back("radius", FV::makeNumber(col.radiusMm * scaleMm));
+    }
+    auto result = FV::makeObject();
+    auto& fields = result.objectVal;
+    fields.reserve(12);
+    fields.emplace_back("version", FV::makeInt(cfg.version));
+    fields.emplace_back("enabled", FV::makeBool(cfg.enabled));
+    fields.emplace_back("defaultMass", FV::makeNumber(cfg.defaultMass));
+    if (!hashOrder) fields.emplace_back("gravity", point(cfg.gravityMm));
+    fields.emplace_back("damping", FV::makeNumber(cfg.damping));
+    fields.emplace_back("stiffness", FV::makeNumber(cfg.stiffness));
+    fields.emplace_back("bendStiffness", FV::makeNumber(cfg.bendStiffness));
+    fields.emplace_back("followStiffness", FV::makeNumber(cfg.followStiffness));
+    fields.emplace_back("substeps", FV::makeInt(cfg.substeps));
+    fields.emplace_back("groundY", cfg.hasGroundY ? FV::makeNumber(cfg.groundYMm) : FV::makeNull());
+    // Preserve both established wire orders without maintaining two field encoders.
+    if (hashOrder) {
+        fields.emplace_back("gravity", point(cfg.gravityMm));
+        fields.emplace_back("masses", std::move(masses));
+    }
+    fields.emplace_back("colliders", std::move(shapes));
+    if (!hashOrder) fields.emplace_back("masses", std::move(masses));
+    return result;
+}
+
+FrameValue physicsConfig(const editor::physics_edit::PhysicsConfigMm& cfg) {
+    return physicsRecord(cfg, cfg.colliders, 1., physicsMasses(cfg.masses), false);
+}
+
+FrameValue physicsConfig(const SceneStore& scene, EntityId owner, const SplinePhysicsTag& tag, f64 sceneToMmScale) {
+    auto cfg = editor::physics_edit::controls(tag, sceneToMmScale);
+    cfg.version = std::max<u32>(cfg.version, 1u);
+    auto masses = physicsMasses(tag.namedMasses);
+    if (tag.namedMasses.empty() && !tag.vertexMasses.empty()) {
+        masses.objectVal.reserve(tag.vertexMasses.size());
         const SplineCageData* cg = nullptr;
         if (const auto* sdOwn = scene.splineData(owner); sdOwn && !sdOwn->cage.vertices.empty()) cg = &sdOwn->cage;
         else {
@@ -3727,45 +3938,17 @@ FrameValue physicsConfig(const SceneStore& scene, EntityId owner, const SplinePh
             const std::string vid = (cg && vi < cg->vertices.size() && !cg->vertices[vi].id.empty())
                                         ? cg->vertices[vi].id
                                         : ("v" + std::to_string(vi));
-            massesObj.objectVal.push_back({vid, makeDbl(tag.vertexMasses[vi])});
+            masses.objectVal.emplace_back(vid, FrameValue::makeNumber(tag.vertexMasses[vi]));
         }
     }
-    ph.objectVal.push_back({"masses", std::move(massesObj)});
-    // Canonical Web HASH physics.colliders contains analytic {type:"sphere"|"capsule"} objects in mm
-    const f64 scaleMm = sceneToMmScale * .001;
-    FrameValue cv{}; cv.kind = FrameValue::Kind::Array;
-    for (const auto& col : tag.colliders) {
-        FrameValue co{}; co.kind = FrameValue::Kind::Object;
-        if (col.kind == PhysicsCollider::Kind::Sphere) {
-            co.objectVal.push_back({"type", makeStr("sphere")});
-            FrameValue ctr{}; ctr.kind = FrameValue::Kind::Array;
-            ctr.arrayVal.push_back(makeDbl(col.aMm.x * scaleMm));
-            ctr.arrayVal.push_back(makeDbl(col.aMm.y * scaleMm));
-            ctr.arrayVal.push_back(makeDbl(col.aMm.z * scaleMm));
-            co.objectVal.push_back({"center", std::move(ctr)});
-        } else {
-            co.objectVal.push_back({"type", makeStr("capsule")});
-            FrameValue av{}; av.kind = FrameValue::Kind::Array;
-            av.arrayVal.push_back(makeDbl(col.aMm.x * scaleMm));
-            av.arrayVal.push_back(makeDbl(col.aMm.y * scaleMm));
-            av.arrayVal.push_back(makeDbl(col.aMm.z * scaleMm));
-            FrameValue bv{}; bv.kind = FrameValue::Kind::Array;
-            bv.arrayVal.push_back(makeDbl(col.bMm.x * scaleMm));
-            bv.arrayVal.push_back(makeDbl(col.bMm.y * scaleMm));
-            bv.arrayVal.push_back(makeDbl(col.bMm.z * scaleMm));
-            co.objectVal.push_back({"a", std::move(av)});
-            co.objectVal.push_back({"b", std::move(bv)});
-        }
-        co.objectVal.push_back({"radius", makeDbl(col.radiusMm * scaleMm)});
-        cv.arrayVal.push_back(std::move(co));
-    }
-    ph.objectVal.push_back({"colliders", std::move(cv)});
+    auto result = physicsRecord(cfg, tag.colliders, sceneToMmScale * .001, std::move(masses), true);
     if (!tag.colliderEntityGuids.empty()) {
-        FrameValue ce{}; ce.kind = FrameValue::Kind::Array;
-        for (const Guid128& cg : tag.colliderEntityGuids) ce.arrayVal.push_back(makeStr(cg.toHex()));
-        ph.objectVal.push_back({"colliderEntities", std::move(ce)});
+        auto refs = FrameValue::makeArray();
+        refs.arrayVal.reserve(tag.colliderEntityGuids.size());
+        for (const auto& guid : tag.colliderEntityGuids) refs.arrayVal.push_back(FrameValue::makeString(guid.toHex()));
+        result.objectVal.emplace_back("colliderEntities", std::move(refs));
     }
-    return ph;
+    return result;
 }
 
 CameraRecord cameraRecord(const SceneStore& scene, const ViewportCamera* perspective, f64 sceneToMmScale) {
@@ -4973,8 +5156,7 @@ bool exportSceneToHash(const SceneStore& scene,
                             FrameValue rowsArr{}; rowsArr.kind = FrameValue::Kind::Array;
                             for (const auto& km : entry.keys) {
                                 FrameValue row{}; row.kind = FrameValue::Kind::Array;
-                                FrameValue fInt{}; fInt.kind = FrameValue::Kind::Int; fInt.intVal = km.frame;
-                                row.arrayVal.push_back(std::move(fInt));
+                                row.arrayVal.push_back(frameJsonNumber(km.frame));
                                 FrameValue ko{}; ko.kind = FrameValue::Kind::Object;
                                 if (km.hasAxes) {
                                     FrameValue axA{}; axA.kind = FrameValue::Kind::Array;

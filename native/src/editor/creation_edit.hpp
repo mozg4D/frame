@@ -192,7 +192,6 @@ ObjectType                        parseCanonicalType(std::string_view key) noexc
 const TypeSpec*                   typeSpec(ObjectType type) noexcept;
 std::span<const TypeSpec>         allTypeSpecs() noexcept;
 bool                              hasPrimitivePivot(ObjectType type) noexcept;
-PivotPolicy                       pivotPolicyFor(ObjectType type) noexcept;
 std::span<const DefaultParamValue> creationDefaultsForType(ObjectType type) noexcept;
 hash::FrameValue                  defaultParamsObject(ObjectType type);
 bool                              isCanonicalParamKey(ObjectType type, std::string_view key) noexcept;

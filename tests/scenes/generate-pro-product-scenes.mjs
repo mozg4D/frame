@@ -49,16 +49,14 @@ let codecsPromise;
 export function loadProductionCodecs() {
   return codecsPromise ??= (async () => {
     const html = await readFile(join(repoRoot, 'index.html'), 'utf8');
-    // Deliberately use the production codec with its supported uncompressed
-    // path. This avoids zlib-version/OS differences in committed golden bytes.
-    // DecompressionStream remains available for reading native compressed output.
-    const H = new Function('CompressionStream',
+    const H = new Function(
       between(html, 'function createFrameHashCodec(){', 'const FrameHash=createFrameHashCodec();') +
-      '\nreturn createFrameHashCodec();')(undefined);
+      '\nreturn createFrameHashCodec();')();
     const kernel = extractScript(html, 'frame-spline-kernel');
     const K = new Function(kernel + '\nreturn FrameSplineKernel();')();
     const frameWasm = await loadActualBrowserFrameWasmCore();
     K.attachWasm(frameWasm);
+    H.attachWasm(frameWasm);
     const definitionsSource = between(html, 'const approximation = ', 'const polygonGenerator=');
     const boltLabels = extractStatement(html, 'const boltLabels =');
     const parameterSource = between(html, 'const FrameParameters=(()=>{', 'const FrameFields=(()=>{');

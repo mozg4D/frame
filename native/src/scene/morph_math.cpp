@@ -49,10 +49,6 @@ inline f64 vecComp(Vec3d v, int axis) {
     return axis == 0 ? v.x : (axis == 1 ? v.y : v.z);
 }
 
-inline i32 jsRoundToI32(f64 x) {
-    return static_cast<i32>(std::floor(x + 0.5));
-}
-
 // Exact Gauss-Jordan linear system solver with partial pivoting (`FrameMorphMath.solve`)
 bool solveLinearGJ(std::vector<std::vector<f64>>& M, std::vector<f64>& out) {
     const size_t n = M.size();
@@ -319,41 +315,23 @@ struct EvalRegionItem {
 void interpolateCompiledKeys(const CompiledMorph& m, f64 q, std::vector<EvalRegionItem>& outItems) {
     outItems.clear();
     if (m.keys.empty()) return;
-    for (const auto& k : m.keys) {
-        if (std::abs(k.q - q) < 1e-12) {
-            outItems.reserve(k.regions.size());
-            for (const auto& r : k.regions) {
-                EvalRegionItem item{};
-                item.src = &r;
-                item.r   = r.r;
-                item.t   = r.t;
-                item.s   = r.s;
-                outItems.push_back(item);
-            }
-            return;
+    const auto right = std::lower_bound(m.keys.begin(), m.keys.end(), q,
+        [](const CompiledKey& k, f64 value) { return k.q < value; });
+    if (right != m.keys.end() && right->q == q) {
+        outItems.reserve(right->regions.size());
+        for (const auto& r : right->regions) {
+            EvalRegionItem item{};
+            item.src = &r;
+            item.r   = r.r;
+            item.t   = r.t;
+            item.s   = r.s;
+            outItems.push_back(item);
         }
+        return;
     }
-
-    std::vector<size_t> order(m.keys.size());
-    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        return m.keys[a].q < m.keys[b].q;
-    });
-
-    size_t aIdx = order.front(), bIdx = order.back();
-    for (size_t i = 0; i + 1u < order.size(); ++i) {
-        if (q >= m.keys[order[i]].q && q <= m.keys[order[i + 1u]].q) {
-            aIdx = order[i];
-            bIdx = order[i + 1u];
-            break;
-        }
-    }
-    if (q <= m.keys[order.front()].q) aIdx = bIdx = order.front();
-    if (q >= m.keys[order.back()].q)  aIdx = bIdx = order.back();
-
-    const CompiledKey& ka = m.keys[aIdx];
-    const CompiledKey& kb = m.keys[bIdx];
-    f64 t = (aIdx == bIdx) ? 0.0 : (q - ka.q) / (kb.q - ka.q);
+    const CompiledKey& ka = right == m.keys.begin() ? m.keys.front() : *(right - 1);
+    const CompiledKey& kb = right == m.keys.end() ? m.keys.back() : *right;
+    f64 t = anim::segmentFraction(ka.q, kb.q, q);
     if (m.interp == InterpKind::Spline) {
         const f64 u = t;
         const f64 u2 = u * u, u3 = u2 * u;
@@ -535,8 +513,7 @@ void evaluateCompiledNative(const CompiledMorph& m, f64 q,
                             const std::vector<u8>& inOut,
                             const std::vector<Vec3d>& refPts) {
     const auto& nd = m.nativeData;
-    const f64 span = m.maxVal - m.minVal;
-    const f64 f = (std::abs(span) > 1e-18) ? ((q - m.minVal) / span * 100.0) : 0.0;
+    const f64 f = posePercentage(m.minVal, m.maxVal, q);
 
     const size_t nTracks = nd.tracksRes.tracks.size();
     std::vector<u8> trackCached(nTracks, 0u);
@@ -695,6 +672,10 @@ bool compileChannel(CompiledModel& cm, const MorphModel& model, size_t i, std::s
         }
         dst.keys.push_back(std::move(ck));
     }
+    // Solve reuses these keys for every trial. Keep the author's order among ties.
+    const auto earlier = [](const CompiledKey& a, const CompiledKey& b) { return a.q < b.q; };
+    if (!std::is_sorted(dst.keys.begin(), dst.keys.end(), earlier))
+        std::stable_sort(dst.keys.begin(), dst.keys.end(), earlier);
     if (src.nativeCurves) compileNativeChannel(model.reference, src, cm.refMap, dst.nativeData);
     return active;
 }
@@ -1994,7 +1975,6 @@ PoseTracksResult buildPoseTracks(const ReferenceData& reference, const MorphChan
     };
 
     const auto baseFields = extractDataFields(reference);
-    const f64 span = channel.maxVal - channel.minVal;
 
     // Single non-native pose model for evaluating posed keys at any q
     MorphModel singleModel{};
@@ -2021,12 +2001,16 @@ PoseTracksResult buildPoseTracks(const ReferenceData& reference, const MorphChan
     };
 
     // Insertion-ordered pose frame cache
-    std::vector<i32> poseFramesOrder;
-    std::unordered_map<i32, std::unordered_map<std::string, Vec3d>> posesByFrame;
+    std::vector<f64> poseFramesOrder;
+    std::unordered_map<f64, std::unordered_map<std::string, Vec3d>> posesByFrame;
     for (const auto& k : channel.keys) {
-        const i32 f = (std::abs(span) > 1e-18) ? jsRoundToI32((k.q - channel.minVal) / span * 100.0) : 0;
-        if (posesByFrame.find(f) == posesByFrame.end()) poseFramesOrder.push_back(f);
-        posesByFrame[f] = evalFieldsAtQ(k.q);
+        const f64 f = poseTrackFrame(channel.minVal, channel.maxVal, k.q);
+        if (!std::isfinite(f) || posesByFrame.contains(f)) {
+            result.failure = "Distinct Morph keys require distinct finite frame positions";
+            return result;
+        }
+        poseFramesOrder.push_back(f);
+        posesByFrame.emplace(f, evalFieldsAtQ(k.q));
     }
 
     std::unordered_map<std::string, const MorphCurveMetaEntry*> metaLookup;
@@ -2046,13 +2030,17 @@ PoseTracksResult buildPoseTracks(const ReferenceData& reference, const MorphChan
         const MorphCurveMetaEntry* metaEntry = (mit != metaLookup.end()) ? mit->second : nullptr;
 
         if (metaEntry) {
-            std::unordered_map<i32, size_t> frameIdx;
+            std::unordered_map<f64, size_t> frameIdx;
             tr.keys.reserve(metaEntry->keys.size());
             for (const auto& mk : metaEntry->keys) {
-                const i32 f = mk.frame;
+                const f64 f = mk.frame;
+                if (!std::isfinite(f)) {
+                    result.failure = "Morph key frame must be finite";
+                    return result;
+                }
                 auto pit = posesByFrame.find(f);
                 if (pit == posesByFrame.end()) {
-                    const f64 q = channel.minVal + (static_cast<f64>(f) / 100.0) * span;
+                    const f64 q = poseAmount(channel.minVal, channel.maxVal, f / 100.);
                     pit = posesByFrame.emplace(f, evalFieldsAtQ(q)).first;
                 }
                 auto vit = pit->second.find(path);
@@ -2085,7 +2073,7 @@ PoseTracksResult buildPoseTracks(const ReferenceData& reference, const MorphChan
             }
         } else {
             tr.keys.reserve(poseFramesOrder.size());
-            for (i32 f : poseFramesOrder) {
+            for (f64 f : poseFramesOrder) {
                 auto pit = posesByFrame.find(f);
                 auto vit = pit->second.find(path);
                 const Vec3d val = (vit != pit->second.end()) ? vit->second : base;
@@ -2241,6 +2229,8 @@ bool displayPoint(Vec3d point, f64 unitsPerMm) {
 static bool evaluateInto(const MorphModel& model, PointMap& out, std::span<const f64> values,
                          std::optional<f64> displayUnits) {
     CompiledModel cm = compileModel(model);
+    for (const auto& channel : cm.morphs)
+        if (channel.nativeData.tracksRes.failure) return false;
     std::vector<Vec3d> outPts;
     std::vector<EvalRegionItem> scratch;
     evaluateCompiled(cm, values, outPts, scratch);
@@ -2301,6 +2291,8 @@ InverseResult solveInverse(const MorphModel& model,
     }
 
     const CompiledSubset subset = buildInverseSubset(model, targets);
+    for (const auto& channel : subset.model.morphs)
+        if (const auto* failure = channel.nativeData.tracksRes.failure) return {.failure = failure};
     const InverseResult first = runLocalInverse(subset, original, targets, safeOpts);
     if (first.failure || first.error <= safeOpts.tolerance || first.active == 0u || !safeOpts.restart) {
         return first;

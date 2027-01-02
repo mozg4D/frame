@@ -91,6 +91,8 @@ struct MorphPoseSummary {
     f64         minVal = 0.0;
     f64         maxVal = 1.0;
     f64         weightPct = 0.0;
+    std::vector<f64> keyPositions;
+    std::vector<morph_math::MorphCurveMetaEntry> curveMeta;
 };
 
 struct MorphTagSnapshot {
@@ -123,11 +125,19 @@ struct MorphEditRequest {
     bool                                        hasGroups        = false;
     std::vector<std::pair<std::string, f64>>    valueUpdates;
     std::vector<RawDelta>                       deltas;
+    f64                                         frame = 100.;
     std::vector<RawRegionInput>                 regions;
     std::vector<RawGroupInput>                  groups;
 };
 
+struct KeyEdit {
+    morph_math::MorphKey key;
+    std::vector<u32> order; // Prior key indices, kInvalidU32 inserts key.
+    std::vector<morph_math::MorphTransformGroup> groups;
+};
+
 struct MorphEditPlan {
+    KeyEdit                              authored;
     EditSessionOp                       sessionOp       = EditSessionOp::None;
     u32                                 resolvedPoseIdx = kInvalidU32;
     f64                                 resolvedMin     = 0.0;
@@ -135,7 +145,6 @@ struct MorphEditPlan {
     std::vector<std::pair<u32, f64>>    resolvedWeights; // (poseIdx, weightPct)
 };
 
-bool parseAction(std::string_view raw, Action& out) noexcept;
 bool parseMode(std::string_view raw, u8& out) noexcept;
 bool parseInterp(std::string_view raw, morph_math::InterpKind& out) noexcept;
 
@@ -145,23 +154,26 @@ Status validateMorphDeltas(const std::unordered_set<std::string_view>& validKeys
                            std::span<const RawDelta> deltas,
                            std::string* outError = nullptr);
 
-Status validateMorphRegions(const std::unordered_set<std::string_view>* validKeys,
-                            std::span<const RawRegionInput> regions,
-                            std::string* outError = nullptr);
-
 Status validateMorphKeys(std::span<const morph_math::MorphKey> keys,
                          std::string* outError = nullptr);
 
-Status validateMorphGroups(bool isSpline,
-                           const morph_math::PointMap& ptsMm,
-                           const std::unordered_set<std::string_view>& validKeys,
-                           std::span<const RawGroupInput> groups,
-                           std::string* outError = nullptr);
+// Point coordinates use the owner's units. Inputs from the authoring
+// protocol are millimetres. Positions stay in the authored pose interval.
+Status prepareKeyEdit(bool spline, const morph_math::PointMap& points, f64 unitsPerMm,
+                      const MorphEditRequest& req, f64 min, f64 max, std::span<const f64> positions,
+                      KeyEdit& out, std::string* error = nullptr);
+
+// The caller owns the pending tracks. Their frame positions and horizontal
+// tangents are percentages. MorphKey::q remains in the original pose units.
+Status updatePoseTracks(f64 beforeMin, f64 beforeMax, f64 min, f64 max,
+                        std::span<const f64> positions,
+                        std::span<morph_math::MorphCurveMetaEntry> tracks,
+                        const morph_math::MorphKey* inserted, std::string* error);
 
 Status planMorphEdit(const MorphTagSnapshot& current,
                      const MorphEditRequest& req,
                      const std::unordered_set<std::string_view>* validKeys,
-                     const morph_math::PointMap* ptsMm,
+                     const morph_math::PointMap* points,
                      MorphEditPlan& out,
                      std::string* outError = nullptr);
 

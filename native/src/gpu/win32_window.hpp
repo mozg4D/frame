@@ -196,7 +196,6 @@ public:
     static bool isQualifyingMiddleClick(f64 elapsedMs, f32 maxDistDip);
 
     // Native Win32 Open/Merge/Save/Export/Texture/HDRI file dialogs
-    static bool showOpenHashDialog(HWND owner, std::filesystem::path& outPath);
     static bool showSaveHashDialog(HWND owner, std::filesystem::path& outPath, const std::wstring& defaultName = L"scene.hash");
     static bool showOpenSceneDialog(HWND owner, std::filesystem::path& outPath, bool merge = false);
     static bool showExportSceneDialog(HWND owner, std::filesystem::path& outPath, const std::wstring& defaultName = L"scene.glb");

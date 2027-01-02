@@ -74,7 +74,6 @@ Mat4d surfaceSampleToClonerFrame(const Mat4d& targetWorld,
                                  Vec3d localPos,
                                  Vec3d localUnitN);
 
-Mat4d clonerFamilyPivotCancel(const Mat4d& familyRootWorld, const Mat4d& familyRootPivot);
 // Exact algebraic product T(-(W*p)) * W = (A, -A*p) with zero dependence on W.translation.
 Mat4d clonerFamilyPivotCanceledFrame(const Mat4d& familyRootWorld, const Mat4d& familyRootPivot);
 

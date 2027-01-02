@@ -2,10 +2,10 @@
 #include "core/utf8_path.hpp"
 #include "core/job_system.hpp"
 #include "core/expansion_budget.hpp"
+#include "io/image_decode.hpp"
+#include "io/jpeg_decode.hpp"
 #include "io/radiance.hpp"
 
-#include <objbase.h>
-#include <wincodec.h>
 #ifdef FRAME_HAS_LIBWEBP
 #include <webp/decode.h>
 #endif
@@ -289,17 +289,19 @@ bool MaterialSystem::decodeTexture(const TextureAssetRecord& asset, const std::f
 bool MaterialSystem::decodeImageBytes(std::span<const u8> encodedBytes, DecodedImageRgba8& outImage) {
     outImage = DecodedImageRgba8{};
     if (encodedBytes.empty()) return false;
-    auto fits = [](u32 w, u32 h) {
-        return w && h && w <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION && h <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
-               u64(w) * h * 4 <= ExpansionBudget::available();
-    };
 
 #ifdef FRAME_HAS_LIBWEBP
-    // Fast native libwebp path for RIFF/WEBP (works on all Windows machines without Microsoft Store WebP codec!)
+    // 1. Fast native libwebp path for RIFF/WEBP (works on all Windows machines without Microsoft Store WebP codec!)
     if (encodedBytes.size() >= 12u &&
         std::memcmp(encodedBytes.data(), "RIFF", 4) == 0 &&
         std::memcmp(encodedBytes.data() + 8, "WEBP", 4) == 0) {
         int w = 0, h = 0;
+        const auto fits = [](int dimW, int dimH) {
+            return dimW > 0 && dimH > 0 &&
+                   static_cast<u32>(dimW) <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+                   static_cast<u32>(dimH) <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+                   u64(dimW) * u64(dimH) * 4ull <= ExpansionBudget::available();
+        };
         if (!WebPGetInfo(encodedBytes.data(), encodedBytes.size(), &w, &h) || !fits(w, h)) return false;
         outImage.pixels.resize(static_cast<size_t>(w) * h * 4u);
         if (WebPDecodeRGBAInto(encodedBytes.data(), encodedBytes.size(), outImage.pixels.data(),
@@ -312,65 +314,25 @@ bool MaterialSystem::decodeImageBytes(std::span<const u8> encodedBytes, DecodedI
     }
 #endif
 
-    if (encodedBytes.size() > MAXDWORD) return false;
-    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool didInitCom = (comHr == S_OK || comHr == S_FALSE);
+    // 2. Portable C++23 PNG path (RFC 2083)
+    if (io::isPngBytes(encodedBytes)) {
+        return io::decodePngRgba8(encodedBytes, outImage.width, outImage.height, outImage.pixels,
+                                  D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+    }
 
-    bool ok = false;
-    do {
-        gpu::ComPtr<IWICImagingFactory> factory;
-        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
-            break;
-        }
+    // 3. Portable C++23 JPEG path (ITU-T T.81 Baseline/Sequential/Progressive)
+    if (io::isJpegBytes(encodedBytes)) {
+        return io::decodeJpegRgba8(encodedBytes, outImage.width, outImage.height, outImage.pixels,
+                                   D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+    }
 
-        gpu::ComPtr<IWICStream> stream;
-        if (FAILED(factory->CreateStream(&stream))) break;
-        if (FAILED(stream->InitializeFromMemory(
-                const_cast<BYTE*>(reinterpret_cast<const BYTE*>(encodedBytes.data())),
-                static_cast<DWORD>(encodedBytes.size())))) {
-            break;
-        }
+    // 4. Portable C++23 BMP path (24/32-bit BI_RGB & 32-bit BI_BITFIELDS)
+    if (io::isBmpBytes(encodedBytes)) {
+        return io::decodeBmpRgba8(encodedBytes, outImage.width, outImage.height, outImage.pixels,
+                                  D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+    }
 
-        gpu::ComPtr<IWICBitmapDecoder> decoder;
-        if (FAILED(factory->CreateDecoderFromStream(
-                stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &decoder))) {
-            break;
-        }
-
-        gpu::ComPtr<IWICBitmapFrameDecode> frame;
-        if (FAILED(decoder->GetFrame(0, &frame))) break;
-
-        UINT w = 0, h = 0;
-        if (FAILED(frame->GetSize(&w, &h)) || !fits(w, h)) break;
-
-        gpu::ComPtr<IWICFormatConverter> converter;
-        if (FAILED(factory->CreateFormatConverter(&converter))) break;
-        if (FAILED(converter->Initialize(
-                frame.Get(),
-                GUID_WICPixelFormat32bppRGBA,
-                WICBitmapDitherTypeNone,
-                nullptr,
-                0.0,
-                WICBitmapPaletteTypeCustom))) {
-            break;
-        }
-
-        outImage.width  = static_cast<u32>(w);
-        outImage.height = static_cast<u32>(h);
-        outImage.pixels.resize(static_cast<size_t>(w) * h * 4u);
-        if (FAILED(converter->CopyPixels(
-                nullptr,
-                w * 4u,
-                static_cast<UINT>(outImage.pixels.size()),
-                outImage.pixels.data()))) {
-            outImage = DecodedImageRgba8{};
-            break;
-        }
-        ok = true;
-    } while (false);
-
-    if (didInitCom) CoUninitialize();
-    return ok;
+    return false;
 }
 
 namespace {

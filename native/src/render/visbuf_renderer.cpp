@@ -2,14 +2,13 @@
 #include "render/mesh_stream.hpp"
 #include "render/shader_source.hpp"
 #include "render/gpu_spline_patch.hpp"
+#include "io/gzip_codec.hpp"
 #include "scene/lighting.hpp"
-
-#include <d3dx12/d3dx12_pipeline_state_stream.h>
-#include <wincodec.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 
 namespace frame::render {
 
@@ -121,6 +120,86 @@ struct WorldLinePushConstants {
     u32 pad0;
     u32 pad1;
 };
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
+template<typename T, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Tag>
+struct alignas(void*) PsoSubobject {
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = Tag;
+    T value{};
+};
+
+struct MeshPsoStream {
+    PsoSubobject<ID3D12RootSignature*, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE> rootSignature;
+    PsoSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS> ms;
+    PsoSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS> ps;
+    PsoSubobject<D3D12_BLEND_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND> blend;
+    PsoSubobject<UINT, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK> sampleMask;
+    PsoSubobject<D3D12_RASTERIZER_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER> rasterizer;
+    PsoSubobject<D3D12_DEPTH_STENCIL_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL> depthStencil;
+    PsoSubobject<D3D12_PRIMITIVE_TOPOLOGY_TYPE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY> primitiveTopology;
+    PsoSubobject<D3D12_RT_FORMAT_ARRAY, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS> rtvFormats;
+    PsoSubobject<DXGI_FORMAT, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT> dsvFormat;
+    PsoSubobject<DXGI_SAMPLE_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC> sampleDesc;
+};
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+constexpr D3D12_BLEND_DESC defaultBlendDesc() noexcept {
+    D3D12_BLEND_DESC desc{};
+    desc.AlphaToCoverageEnable  = FALSE;
+    desc.IndependentBlendEnable = FALSE;
+    D3D12_RENDER_TARGET_BLEND_DESC rt{};
+    rt.BlendEnable           = FALSE;
+    rt.LogicOpEnable         = FALSE;
+    rt.SrcBlend              = D3D12_BLEND_ONE;
+    rt.DestBlend             = D3D12_BLEND_ZERO;
+    rt.BlendOp               = D3D12_BLEND_OP_ADD;
+    rt.SrcBlendAlpha         = D3D12_BLEND_ONE;
+    rt.DestBlendAlpha        = D3D12_BLEND_ZERO;
+    rt.BlendOpAlpha          = D3D12_BLEND_OP_ADD;
+    rt.LogicOp               = D3D12_LOGIC_OP_NOOP;
+    rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    for (auto& dst : desc.RenderTarget) dst = rt;
+    return desc;
+}
+
+constexpr D3D12_RASTERIZER_DESC defaultRasterizerDesc() noexcept {
+    D3D12_RASTERIZER_DESC desc{};
+    desc.FillMode              = D3D12_FILL_MODE_SOLID;
+    desc.CullMode              = D3D12_CULL_MODE_BACK;
+    desc.FrontCounterClockwise = FALSE;
+    desc.DepthBias             = D3D12_DEFAULT_DEPTH_BIAS;
+    desc.DepthBiasClamp        = D3D12_DEFAULT_DEPTH_BIAS_CLAMP;
+    desc.SlopeScaledDepthBias  = D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS;
+    desc.DepthClipEnable       = TRUE;
+    desc.MultisampleEnable     = FALSE;
+    desc.AntialiasedLineEnable = FALSE;
+    desc.ForcedSampleCount     = 0;
+    desc.ConservativeRaster    = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+    return desc;
+}
+
+constexpr D3D12_DEPTH_STENCIL_DESC defaultDepthStencilDesc() noexcept {
+    D3D12_DEPTH_STENCIL_DESC desc{};
+    desc.DepthEnable      = TRUE;
+    desc.DepthWriteMask   = D3D12_DEPTH_WRITE_MASK_ALL;
+    desc.DepthFunc        = D3D12_COMPARISON_FUNC_LESS;
+    desc.StencilEnable    = FALSE;
+    desc.StencilReadMask  = D3D12_DEFAULT_STENCIL_READ_MASK;
+    desc.StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK;
+    D3D12_DEPTH_STENCILOP_DESC op{};
+    op.StencilFailOp      = D3D12_STENCIL_OP_KEEP;
+    op.StencilDepthFailOp = D3D12_STENCIL_OP_KEEP;
+    op.StencilPassOp      = D3D12_STENCIL_OP_KEEP;
+    op.StencilFunc        = D3D12_COMPARISON_FUNC_ALWAYS;
+    desc.FrontFace        = op;
+    desc.BackFace         = op;
+    return desc;
+}
 
 u32 prevPow2(u32 v) {
     if (v <= 1) return 1;
@@ -446,35 +525,33 @@ void VisBufRenderer::ensureDeferredPso(u32 index) {
     auto* dev     = ctx_->device();
     auto* rootSig = ctx_->globalRootSignature();
 
-    auto makeBaseMeshDesc = [&]() {
-        D3DX12_MESH_SHADER_PIPELINE_STATE_DESC psoDesc{};
-        psoDesc.pRootSignature                        = rootSig;
-        psoDesc.AS                                    = {nullptr, 0};
-        psoDesc.BlendState                            = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
-        psoDesc.SampleMask                            = UINT_MAX;
-        psoDesc.RasterizerState                       = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
-        psoDesc.RasterizerState.CullMode              = D3D12_CULL_MODE_NONE;
-        psoDesc.RasterizerState.FrontCounterClockwise = TRUE;
-        psoDesc.DepthStencilState                     = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
-        psoDesc.DepthStencilState.DepthEnable         = TRUE;
-        psoDesc.DepthStencilState.DepthWriteMask      = D3D12_DEPTH_WRITE_MASK_ALL;
-        psoDesc.DepthStencilState.DepthFunc           = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
-        psoDesc.PrimitiveTopologyType                 = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        psoDesc.NumRenderTargets                      = 1;
-        psoDesc.RTVFormats[0]                         = DXGI_FORMAT_R32G32_UINT;
-        psoDesc.DSVFormat                             = DXGI_FORMAT_D32_FLOAT;
-        psoDesc.SampleDesc                            = {1, 0};
-        return psoDesc;
+    auto makeBaseMeshStream = [&]() {
+        MeshPsoStream stream{};
+        stream.rootSignature.value                    = rootSig;
+        stream.blend.value                            = defaultBlendDesc();
+        stream.sampleMask.value                       = UINT_MAX;
+        stream.rasterizer.value                       = defaultRasterizerDesc();
+        stream.rasterizer.value.CullMode              = D3D12_CULL_MODE_NONE;
+        stream.rasterizer.value.FrontCounterClockwise = TRUE;
+        stream.depthStencil.value                     = defaultDepthStencilDesc();
+        stream.depthStencil.value.DepthEnable         = TRUE;
+        stream.depthStencil.value.DepthWriteMask      = D3D12_DEPTH_WRITE_MASK_ALL;
+        stream.depthStencil.value.DepthFunc           = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        stream.primitiveTopology.value                = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        stream.rtvFormats.value.NumRenderTargets      = 1;
+        stream.rtvFormats.value.RTFormats[0]          = DXGI_FORMAT_R32G32_UINT;
+        stream.dsvFormat.value                        = DXGI_FORMAT_D32_FLOAT;
+        stream.sampleDesc.value                       = {1, 0};
+        return stream;
     };
 
     switch (index) {
     case 0u: {
         auto msFiltBytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "visbuf_ms_filtered.dxil");
         auto psFiltBytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "visbuf_ps_filtered.dxil");
-        auto psoDesc = makeBaseMeshDesc();
-        psoDesc.MS = {msFiltBytes.data(), msFiltBytes.size()};
-        psoDesc.PS = {psFiltBytes.data(), psFiltBytes.size()};
-        auto psoFiltStream = CD3DX12_PIPELINE_STATE_STREAM2(psoDesc);
+        auto psoFiltStream = makeBaseMeshStream();
+        psoFiltStream.ms.value = {msFiltBytes.data(), msFiltBytes.size()};
+        psoFiltStream.ps.value = {psFiltBytes.data(), psFiltBytes.size()};
         D3D12_PIPELINE_STATE_STREAM_DESC filtStreamDesc{sizeof(psoFiltStream), &psoFiltStream};
         DX_CHECK(dev->CreatePipelineState(&filtStreamDesc, IID_PPV_ARGS(&psoVisBufMeshFiltered_)));
         psoVisBufMeshFiltered_->SetName(L"PsoVisBufDirectMeshShaderFiltered");
@@ -483,10 +560,9 @@ void VisBufRenderer::ensureDeferredPso(u32 index) {
     case 1u: {
         auto msFiltBytes   = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "visbuf_ms_filtered.dxil");
         auto psCutoutBytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "visbuf_ps_cutout.dxil");
-        auto psoDesc = makeBaseMeshDesc();
-        psoDesc.MS = {msFiltBytes.data(), msFiltBytes.size()};
-        psoDesc.PS = {psCutoutBytes.data(), psCutoutBytes.size()};
-        auto psoCutoutStream = CD3DX12_PIPELINE_STATE_STREAM2(psoDesc);
+        auto psoCutoutStream = makeBaseMeshStream();
+        psoCutoutStream.ms.value = {msFiltBytes.data(), msFiltBytes.size()};
+        psoCutoutStream.ps.value = {psCutoutBytes.data(), psCutoutBytes.size()};
         D3D12_PIPELINE_STATE_STREAM_DESC cutoutStreamDesc{sizeof(psoCutoutStream), &psoCutoutStream};
         DX_CHECK(dev->CreatePipelineState(&cutoutStreamDesc, IID_PPV_ARGS(&psoVisBufMeshCutout_)));
         psoVisBufMeshCutout_->SetName(L"PsoVisBufDirectMeshShaderCutout");
@@ -495,11 +571,11 @@ void VisBufRenderer::ensureDeferredPso(u32 index) {
     case 2u: {
         auto msFiltBytes  = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "visbuf_ms_filtered.dxil");
         auto psWboitBytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "visbuf_ps_wboit.dxil");
-        auto wboitDesc = makeBaseMeshDesc();
-        wboitDesc.MS = {msFiltBytes.data(), msFiltBytes.size()};
-        wboitDesc.PS = {psWboitBytes.data(), psWboitBytes.size()};
-        wboitDesc.BlendState.IndependentBlendEnable = TRUE;
-        auto& rt0 = wboitDesc.BlendState.RenderTarget[0];
+        auto wboitStream = makeBaseMeshStream();
+        wboitStream.ms.value = {msFiltBytes.data(), msFiltBytes.size()};
+        wboitStream.ps.value = {psWboitBytes.data(), psWboitBytes.size()};
+        wboitStream.blend.value.IndependentBlendEnable = TRUE;
+        auto& rt0 = wboitStream.blend.value.RenderTarget[0];
         rt0.BlendEnable           = TRUE;
         rt0.SrcBlend              = D3D12_BLEND_ONE;
         rt0.DestBlend             = D3D12_BLEND_ONE;
@@ -508,7 +584,7 @@ void VisBufRenderer::ensureDeferredPso(u32 index) {
         rt0.DestBlendAlpha        = D3D12_BLEND_ONE;
         rt0.BlendOpAlpha          = D3D12_BLEND_OP_ADD;
         rt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-        auto& rt1 = wboitDesc.BlendState.RenderTarget[1];
+        auto& rt1 = wboitStream.blend.value.RenderTarget[1];
         rt1.BlendEnable           = TRUE;
         rt1.SrcBlend              = D3D12_BLEND_ZERO;
         rt1.DestBlend             = D3D12_BLEND_INV_SRC_COLOR;
@@ -517,13 +593,12 @@ void VisBufRenderer::ensureDeferredPso(u32 index) {
         rt1.DestBlendAlpha        = D3D12_BLEND_INV_SRC_ALPHA;
         rt1.BlendOpAlpha          = D3D12_BLEND_OP_ADD;
         rt1.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-        wboitDesc.DepthStencilState.DepthEnable    = TRUE;
-        wboitDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-        wboitDesc.DepthStencilState.DepthFunc      = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
-        wboitDesc.NumRenderTargets = 2;
-        wboitDesc.RTVFormats[0]    = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        wboitDesc.RTVFormats[1]    = DXGI_FORMAT_R16_FLOAT;
-        auto wboitStream = CD3DX12_PIPELINE_STATE_STREAM2(wboitDesc);
+        wboitStream.depthStencil.value.DepthEnable    = TRUE;
+        wboitStream.depthStencil.value.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        wboitStream.depthStencil.value.DepthFunc      = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        wboitStream.rtvFormats.value.NumRenderTargets = 2;
+        wboitStream.rtvFormats.value.RTFormats[0]     = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        wboitStream.rtvFormats.value.RTFormats[1]     = DXGI_FORMAT_R16_FLOAT;
         D3D12_PIPELINE_STATE_STREAM_DESC wboitStreamDesc{sizeof(wboitStream), &wboitStream};
         DX_CHECK(dev->CreatePipelineState(&wboitStreamDesc, IID_PPV_ARGS(&psoVisBufWboit_)));
         psoVisBufWboit_->SetName(L"PsoVisBufWboit");
@@ -558,30 +633,25 @@ void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir, boo
     auto msBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "visbuf_ms.dxil");
     auto psBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "visbuf_ps.dxil");
 
-    D3DX12_MESH_SHADER_PIPELINE_STATE_DESC psoDesc{};
-    psoDesc.pRootSignature = rootSig;
-    psoDesc.AS             = {nullptr, 0};
-    psoDesc.MS             = {msBytes.data(), msBytes.size()};
-    psoDesc.PS             = {psBytes.data(), psBytes.size()};
+    MeshPsoStream psoStream{};
+    psoStream.rootSignature.value                    = rootSig;
+    psoStream.ms.value                               = {msBytes.data(), msBytes.size()};
+    psoStream.ps.value                               = {psBytes.data(), psBytes.size()};
+    psoStream.blend.value                            = defaultBlendDesc();
+    psoStream.sampleMask.value                       = UINT_MAX;
+    psoStream.rasterizer.value                       = defaultRasterizerDesc();
+    psoStream.rasterizer.value.CullMode              = D3D12_CULL_MODE_NONE;
+    psoStream.rasterizer.value.FrontCounterClockwise = TRUE;
+    psoStream.depthStencil.value                     = defaultDepthStencilDesc();
+    psoStream.depthStencil.value.DepthEnable         = TRUE;
+    psoStream.depthStencil.value.DepthWriteMask      = D3D12_DEPTH_WRITE_MASK_ALL;
+    psoStream.depthStencil.value.DepthFunc           = D3D12_COMPARISON_FUNC_GREATER_EQUAL; // Reverse-Z!
+    psoStream.primitiveTopology.value                = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    psoStream.rtvFormats.value.NumRenderTargets      = 1;
+    psoStream.rtvFormats.value.RTFormats[0]          = DXGI_FORMAT_R32G32_UINT;
+    psoStream.dsvFormat.value                        = DXGI_FORMAT_D32_FLOAT;
+    psoStream.sampleDesc.value                       = {1, 0};
 
-    psoDesc.BlendState                        = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
-    psoDesc.SampleMask                        = UINT_MAX;
-    psoDesc.RasterizerState                   = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
-    psoDesc.RasterizerState.CullMode          = D3D12_CULL_MODE_NONE;
-    psoDesc.RasterizerState.FrontCounterClockwise = TRUE;
-
-    psoDesc.DepthStencilState                 = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
-    psoDesc.DepthStencilState.DepthEnable     = TRUE;
-    psoDesc.DepthStencilState.DepthWriteMask  = D3D12_DEPTH_WRITE_MASK_ALL;
-    psoDesc.DepthStencilState.DepthFunc       = D3D12_COMPARISON_FUNC_GREATER_EQUAL; // Reverse-Z!
-
-    psoDesc.PrimitiveTopologyType             = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    psoDesc.NumRenderTargets                  = 1;
-    psoDesc.RTVFormats[0]                     = DXGI_FORMAT_R32G32_UINT;
-    psoDesc.DSVFormat                         = DXGI_FORMAT_D32_FLOAT;
-    psoDesc.SampleDesc                        = {1, 0};
-
-    auto psoStream = CD3DX12_PIPELINE_STATE_STREAM2(psoDesc);
     D3D12_PIPELINE_STATE_STREAM_DESC streamDesc{sizeof(psoStream), &psoStream};
     DX_CHECK(dev->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&psoVisBufMesh_)));
     psoVisBufMesh_->SetName(L"PsoVisBufDirectMeshShader");
@@ -591,26 +661,24 @@ void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir, boo
     {
         auto lineMsBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "line_mesh_ms.dxil");
         auto linePsBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "line_mesh_ps.dxil");
-        D3DX12_MESH_SHADER_PIPELINE_STATE_DESC lineDesc{};
-        lineDesc.pRootSignature                     = rootSig;
-        lineDesc.AS                                 = {nullptr, 0};
-        lineDesc.MS                                 = {lineMsBytes.data(), lineMsBytes.size()};
-        lineDesc.PS                                 = {linePsBytes.data(), linePsBytes.size()};
-        lineDesc.BlendState                         = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
-        lineDesc.BlendState.RenderTarget[0].BlendEnable = FALSE;
-        lineDesc.SampleMask                         = UINT_MAX;
-        lineDesc.RasterizerState                    = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
-        lineDesc.RasterizerState.CullMode           = D3D12_CULL_MODE_NONE;
-        lineDesc.DepthStencilState                  = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
-        lineDesc.DepthStencilState.DepthEnable      = TRUE;
-        lineDesc.DepthStencilState.DepthWriteMask   = D3D12_DEPTH_WRITE_MASK_ALL;
-        lineDesc.DepthStencilState.DepthFunc        = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
-        lineDesc.PrimitiveTopologyType              = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
-        lineDesc.NumRenderTargets                   = 1;
-        lineDesc.RTVFormats[0]                      = DXGI_FORMAT_R8G8B8A8_UNORM;
-        lineDesc.DSVFormat                          = DXGI_FORMAT_D32_FLOAT;
-        lineDesc.SampleDesc                         = {1, 0};
-        auto lineStream = CD3DX12_PIPELINE_STATE_STREAM2(lineDesc);
+        MeshPsoStream lineStream{};
+        lineStream.rootSignature.value                      = rootSig;
+        lineStream.ms.value                                 = {lineMsBytes.data(), lineMsBytes.size()};
+        lineStream.ps.value                                 = {linePsBytes.data(), linePsBytes.size()};
+        lineStream.blend.value                              = defaultBlendDesc();
+        lineStream.blend.value.RenderTarget[0].BlendEnable  = FALSE;
+        lineStream.sampleMask.value                         = UINT_MAX;
+        lineStream.rasterizer.value                         = defaultRasterizerDesc();
+        lineStream.rasterizer.value.CullMode                = D3D12_CULL_MODE_NONE;
+        lineStream.depthStencil.value                       = defaultDepthStencilDesc();
+        lineStream.depthStencil.value.DepthEnable           = TRUE;
+        lineStream.depthStencil.value.DepthWriteMask        = D3D12_DEPTH_WRITE_MASK_ALL;
+        lineStream.depthStencil.value.DepthFunc             = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        lineStream.primitiveTopology.value                  = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+        lineStream.rtvFormats.value.NumRenderTargets        = 1;
+        lineStream.rtvFormats.value.RTFormats[0]            = DXGI_FORMAT_R8G8B8A8_UNORM;
+        lineStream.dsvFormat.value                          = DXGI_FORMAT_D32_FLOAT;
+        lineStream.sampleDesc.value                         = {1, 0};
         D3D12_PIPELINE_STATE_STREAM_DESC lineStreamDesc{sizeof(lineStream), &lineStream};
         DX_CHECK(dev->CreatePipelineState(&lineStreamDesc, IID_PPV_ARGS(&psoEdgeLines_)));
         psoEdgeLines_->SetName(L"PsoEdgeLines");
@@ -626,7 +694,7 @@ void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir, boo
         wlDesc.pRootSignature = rootSig;
         wlDesc.VS             = {wlVsBytes.data(), wlVsBytes.size()};
         wlDesc.PS             = {wlPsBytes.data(), wlPsBytes.size()};
-        wlDesc.BlendState     = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+        wlDesc.BlendState     = defaultBlendDesc();
         auto& rt0 = wlDesc.BlendState.RenderTarget[0];
         rt0.BlendEnable           = TRUE;
         rt0.SrcBlend              = D3D12_BLEND_SRC_ALPHA;
@@ -637,9 +705,9 @@ void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir, boo
         rt0.BlendOpAlpha          = D3D12_BLEND_OP_ADD;
         rt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
         wlDesc.SampleMask         = UINT_MAX;
-        wlDesc.RasterizerState    = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
+        wlDesc.RasterizerState    = defaultRasterizerDesc();
         wlDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-        wlDesc.DepthStencilState  = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
+        wlDesc.DepthStencilState  = defaultDepthStencilDesc();
         wlDesc.DepthStencilState.DepthEnable    = TRUE;
         wlDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
         wlDesc.DepthStencilState.DepthFunc      = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
@@ -1662,48 +1730,22 @@ void VisBufRenderer::copyColorRegion(ID3D12GraphicsCommandList7* cmd,
 }
 
 bool VisBufRenderer::encodePng(u32 width, u32 height, std::span<const u8> rgba,
-                              const std::filesystem::path& path, std::vector<u8>* bytes) {
-    if (!width || !height || width > UINT_MAX / 4 || height > rgba.size() / (width * 4u)) return false;
-    const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    struct Cleanup { HRESULT hr; ~Cleanup() { if (SUCCEEDED(hr)) CoUninitialize(); } } cleanup{co};
-    gpu::ComPtr<IWICImagingFactory> factory;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return false;
-    gpu::ComPtr<IStream> stream;
-    if (bytes) {
-        if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) return false;
-    } else {
-        gpu::ComPtr<IWICStream> file;
-        if (FAILED(factory->CreateStream(&file)) || FAILED(file->InitializeFromFilename(path.c_str(), GENERIC_WRITE))) return false;
-        stream = std::move(file);
+                               const std::filesystem::path& path, std::vector<u8>* bytes) {
+    if (!width || !height || width > UINT_MAX / 4u || height > rgba.size() / (static_cast<size_t>(width) * 4u)) {
+        return false;
     }
-    gpu::ComPtr<IWICBitmapEncoder> encoder;
-    gpu::ComPtr<IWICBitmapFrameEncode> image;
-    WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppRGBA;
-    if (FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) ||
-        FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) ||
-        FAILED(encoder->CreateNewFrame(&image, nullptr)) || FAILED(image->Initialize(nullptr)) ||
-        FAILED(image->SetSize(width, height)) || FAILED(image->SetPixelFormat(&fmt))) return false;
-    const u32 stride = width * 4u;
-    if (fmt == GUID_WICPixelFormat32bppRGBA && height <= UINT_MAX / stride) {
-        // WIC takes a non-const pointer for this input buffer.
-        if (FAILED(image->WritePixels(height, stride, height * stride, const_cast<u8*>(rgba.data())))) return false;
-    } else if (fmt == GUID_WICPixelFormat32bppBGRA || fmt == GUID_WICPixelFormat32bppRGBA) {
-        std::vector<u8> row(stride);
-        for (u32 y = 0; y < height; ++y) {
-            std::copy_n(rgba.data() + size_t(y) * stride, stride, row.data());
-            if (fmt == GUID_WICPixelFormat32bppBGRA)
-                for (u32 i = 0; i < stride; i += 4) std::swap(row[i], row[i+2]);
-            if (FAILED(image->WritePixels(1, stride, stride, row.data()))) return false;
-        }
-    } else return false;
-    if (FAILED(image->Commit()) || FAILED(encoder->Commit())) return false;
-    if (!bytes) return true;
-    STATSTG stat{};
-    if (FAILED(stream->Stat(&stat, STATFLAG_NONAME)) || stat.cbSize.HighPart || !stat.cbSize.LowPart ||
-        FAILED(stream->Seek({}, STREAM_SEEK_SET, nullptr))) return false;
-    bytes->resize(stat.cbSize.LowPart);
-    ULONG read = 0;
-    return SUCCEEDED(stream->Read(bytes->data(), stat.cbSize.LowPart, &read)) && read == bytes->size();
+    auto encoded = frame::io::encodeRgbaPng(
+        width, height, rgba.first(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u), true);
+    if (bytes) {
+        *bytes = std::move(encoded);
+        return !bytes->empty();
+    }
+    if (encoded.empty()) return false;
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
+    f.flush();
+    return f.good();
 }
 
 void VisBufRenderer::ensureWorklistPages(u32 instanceCount) {

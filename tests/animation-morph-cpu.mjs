@@ -31,7 +31,7 @@ function animationTransactionFixture({source=html,oldTransaction=false,oldInsert
  const hash=e.nodes[0].nativeHash;
  e.scene.records=new Map();e.poseWorlds=new Map();e.poseRecordCache={records:e.scene.records,objects:[{hash}]};
  vm.runInContext(part(source,'const FM=(()=>{','const CAMERA_RELATIVE_WGSL=')+
-   ['nativeRecord','nativePut','nativeValue','objectLocal','putPackedFrame','publishAnimationFrame',
+   ['nativeRecord','poseIndex','nativePut','nativeValue','objectLocal','putPackedFrame','publishAnimationFrame',
     'animationPlayback','animationTransform'].map(n=>extractFunction(source,n)).join('\n'),e);
  e.window.frameEngine.animationPlayback=e.animationPlayback;
  e.window.frameEngine.animationTransform=e.animationTransform;

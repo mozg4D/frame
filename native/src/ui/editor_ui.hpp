@@ -233,7 +233,7 @@ enum class PanelTab : u8 {
     Plugins    = 5,
 };
 
-// Exact HTML-parity Frame Desktop Native Editor UI powered by shared Frame layout + Frame glyph atlas + Direct2D SVG Atlas:
+// Exact HTML-parity Frame Desktop Native Editor UI powered by shared Frame layout + Frame glyph atlas + portable SVG Atlas:
 // - Right 256dip #panel (#101010):
 //   - #filebar (8x32 SVG icons: New, Open+menu, Save+formats menu, Download, Share, Control, Doc, Fold/Unfold)
 //   - #obWrap (Virtualized Objects Browser, 17px rows, frameObjectPalette colors, tags, Show/Enable paint, DnD, F2 rename)
@@ -431,7 +431,6 @@ public:
         Materials,
         Textures,
     };
-    SelectionArea selectionArea() const { return selectionArea_; }
     std::span<const u32> selectedMaterials() const { return selectedMaterials_; }
     bool handleShelfShortcut(SceneStore& scene, const gpu::WindowInputState& input, bool viewportHovered);
     void ensureEditableMaterial(SceneStore& scene, editor::CommandBus& bus);
@@ -510,7 +509,6 @@ public:
     const std::array<Vec4f, 3>& lastHudHeaderRectsPx() const { return lastHudHeaderRects_; }
     const std::array<Vec4f, 9>& lastHudCellRectsPx()   const { return lastHudCellRects_; }
     bool  isNumericEditing() const { return editFieldId_ != kNumNone; }
-    const std::string& numericEditBuffer() const { return editBuffer_; }
     Vec4f lastHelpRectPx() const { return lastHelpRect_; }
 
     u32         activeMaterialIndex() const { return activeMaterial_; }
@@ -834,7 +832,6 @@ private:
     SelectedTagKind selectedTagKind_    = SelectedTagKind::None;
     EntityId        selectedTagOwner_   = EntityId::invalid();
     u32             selectedTagChipIdx_ = 0u;
-    u32             selectedTagMatId_   = kInvalidU32;
 
     // Material tag chip drag-and-drop between Objects Browser rows (move or Ctrl+copy!)
     bool     browserMatTagDragging_    = false;
@@ -1077,7 +1074,6 @@ private:
     f64                         editStartValue_          = 0.0;
     f64                         editSessionOrigValue_    = 0.0;
     bool                        editSessionMutated_      = false;
-    EntityId                    editSessionEntity_       = EntityId::invalid();
     bool                        editSessionAffectsPivot_ = false;
     std::vector<ScrubRootSnap>  editSessionBeforeRoots_;
     std::vector<SceneStore::AttributeEdit> editSessionBeforeAttr_;
@@ -1085,8 +1081,6 @@ private:
 
     // Continuous label/field scrub state (1 Undo transaction on release, Escape reverts!)
     u32                         scrubFieldId_            = kNumNone;
-    f32                         scrubStartMouseX_        = 0.0f;
-    f32                         scrubStartMouseY_        = 0.0f;
     f32                         scrubPrevMouseX_         = 0.0f;
     f32                         scrubPrevMouseY_         = 0.0f;
     editor::NumericScrubState   scrubState_{};
@@ -1109,8 +1103,6 @@ private:
 
     // Enum/cycle button diagonal scrub state (1 Undo on release, Escape reverts!)
     u32                         enumScrubAct_            = 0u;
-    f32                         enumScrubStartX_         = 0.0f;
-    f32                         enumScrubStartY_         = 0.0f;
     f32                         enumScrubPrevX_          = 0.0f;
     f32                         enumScrubPrevY_          = 0.0f;
     f64                         enumScrubAccumDip_       = 0.0;

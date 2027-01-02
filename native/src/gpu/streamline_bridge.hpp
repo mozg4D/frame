@@ -102,7 +102,7 @@ struct DlssSRInputs {
 // Dynamic Manual-Hooking NVIDIA Streamline v2.14.16 Bridge:
 // - Loads `sl.interposer.dll` dynamically from the executable directory with graceful runtime fallback on non-RTX GPUs.
 // - Supports DLSS Ray Reconstruction (DLSS-RR), DLSS Super Resolution (DLSS SR), NVIDIA Reflex + PCL, and RTX 40/50 DLSS-G detection.
-// - Uses Manual Hooking (`eUseManualHooking`) so Agility SDK 621, D3D12MA, and Enhanced Barriers run on native ID3D12Device10.
+// - Uses Manual Hooking (`eUseManualHooking`) so Agility SDK 621 and Enhanced Barriers run on native ID3D12Device10.
 class StreamlineBridge {
 public:
     ~StreamlineBridge();
@@ -158,8 +158,6 @@ public:
                         const DlssSRInputs& in);
 
     void freeViewportResources(u32 viewportId);
-
-    u64 estimatedDlssRRVramBytes(u32 viewportId) const;
 
 private:
     bool setCommonConstants(u32 viewportId, const DlssCameraParams& cam) const;

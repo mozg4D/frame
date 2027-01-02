@@ -364,10 +364,6 @@ bool validateParamStringUtf16(std::span<const u16> utf16) {
     return isValidUtf16WellFormed(utf16);
 }
 
-bool isKnownNativeType(SV typeName) {
-    return findTypeEntry(typeName) != nullptr;
-}
-
 std::span<const NativeParamSpec> nativeParamsForType(SV typeName) {
     const auto* entry = findTypeEntry(typeName);
     return entry ? entry->params : std::span<const NativeParamSpec>{};

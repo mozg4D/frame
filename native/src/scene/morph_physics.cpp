@@ -24,9 +24,7 @@ morph_math::InterpKind toMathInterp(MorphInterp interp) {
 }
 
 f64 poseNormalizedQ(const MorphPose& pose, f64 weightFraction) {
-    const f64 mn = std::isfinite(pose.minWeight) ? pose.minWeight : 0.0;
-    const f64 mx = std::isfinite(pose.maxWeight) ? pose.maxWeight : 1.0;
-    return (mx > mn) ? std::lerp(mn, mx, weightFraction) : weightFraction;
+    return morph_math::poseAmount(pose.minWeight, pose.maxWeight, weightFraction);
 }
 
 bool isDirectLinearPose(const MorphPose& pose) {
@@ -89,24 +87,14 @@ bool matchSplineSegId(const SplineSegment& seg, size_t si, const std::string& id
            (seg.id.empty() && (idStr == fallbackId || idStr == ("s" + std::to_string(si)) || stripped == std::to_string(si)));
 }
 
-void applyHandleDeltasToCage(SplineCageData& cage, const MorphPose& pose, f64 weightScale) {
-    if (pose.handleDeltas.empty() || weightScale == 0.) return;
-    for (const auto& [hk, hd] : pose.handleDeltas) {
-        if (hk.size() < 4u) continue;
-        const bool isHa = (hk.rfind("ha:", 0) == 0);
-        const bool isHb = (hk.rfind("hb:", 0) == 0);
-        if (!isHa && !isHb) continue;
-        const std::string idStr = hk.substr(3);
-        for (size_t si = 0; si < cage.segments.size(); ++si) {
-            auto& seg = cage.segments[si];
-            if (matchSplineSegId(seg, si, idStr)) {
-                const Vec3d delta{hd.x * weightScale, hd.y * weightScale, hd.z * weightScale};
-                if (isHa) seg.ha = seg.ha + delta;
-                else      seg.hb = seg.hb + delta;
-                break;
-            }
-        }
+Vec3d* splineHandle(SplineCageData& cage, const std::string& key) {
+    if (key.size() < 4u || (!key.starts_with("ha:") && !key.starts_with("hb:"))) return nullptr;
+    const std::string id = key.substr(3);
+    for (size_t i = 0; i < cage.segments.size(); ++i) {
+        auto& seg = cage.segments[i];
+        if (matchSplineSegId(seg, i, id)) return key[1] == 'a' ? &seg.ha : &seg.hb;
     }
+    return nullptr;
 }
 
 void addUniqueTriangleEdges(std::span<const u32> indices,
@@ -626,13 +614,6 @@ bool MorphTag::setPoseWeight(u32 poseIdx, f64 weightPct) {
     return true;
 }
 
-bool MorphTag::setPoseWeightByName(const std::string& name, f64 weightPct) {
-    for (u32 i = 0; i < poses.size(); ++i) {
-        if (poses[i].name == name) return setPoseWeight(i, weightPct);
-    }
-    return false;
-}
-
 bool MorphTag::setPoseInterp(u32 poseIdx, MorphInterp interp) {
     if (poseIdx >= poses.size()) return false;
     poses[poseIdx].interp = interp;
@@ -792,11 +773,8 @@ bool MorphTag::commitSolvedWeights(const morph_math::MorphModel& model, const mo
     std::vector<f64> next;
     next.reserve(poses.size());
     for (size_t i = 0; i < poses.size(); ++i) {
-        const auto& m = model.morphs[i];
-        const f64 q = result.values[i];
-        const f64 s = std::isfinite(m.maxVal - m.minVal) ? 1. : .5;
-        const f64 pct = q == m.value ? poses[i].weight :
-            (q * s - m.minVal * s) / (m.maxVal * s - m.minVal * s) * 100.;
+        const auto changed = morph_math::solvedPercentage(model.morphs[i], result.values[i]);
+        const f64 pct = changed.value_or(poses[i].weight);
         if (!std::isfinite(pct)) return false;
         next.push_back(pct);
     }
@@ -941,12 +919,17 @@ bool MorphTag::evaluateSpline(SplineCageData& outCage) const {
         const size_t end = isolateEdit ? activePoseIndex + 1u : poses.size();
         for (size_t i = isolateEdit ? activePoseIndex : 0u; i < end; ++i) {
             const auto& pose = poses[i];
-            const f64 w = poseNormalizedQ(pose, isolateEdit ? 1. : pose.weight / 100.);
-            if (!std::isfinite(w)) return false;
-            if (w == 0.) continue;
-            for (const auto& [vi, d] : pose.deltas)
-                if (vi < cage.vertices.size()) cage.vertices[vi].pos = cage.vertices[vi].pos + Vec3d{d.x * w, d.y * w, d.z * w};
-            applyHandleDeltasToCage(cage, pose, w);
+            const auto n = pose.deltas.size();
+            if (!morph_math::applyLinearSplinePose(pose.minWeight, pose.maxWeight,
+                isolateEdit ? 1. : pose.weight / 100., n + pose.handleDeltas.size(),
+                [&](size_t j) -> morph_math::SplineDelta {
+                    if (j < n) {
+                        const auto& [vi, d] = pose.deltas[j];
+                        return {vi < cage.vertices.size() ? &cage.vertices[vi].pos : nullptr, {d.x, d.y, d.z}};
+                    }
+                    const auto& [key, d] = pose.handleDeltas[j - n];
+                    return {splineHandle(cage, key), {d.x, d.y, d.z}};
+                })) return false;
         }
         for (const auto& v : cage.vertices)
             if (!morph_math::displayPoint(v.pos, .001)) return false;
@@ -1147,11 +1130,11 @@ inline void solveXpbdDistConstraint(f64* pos, const f64* invMass,
 } // namespace
 
 bool PhysicsSolve::begin(const SplinePhysicsTag& tag, f64 dtSec, f64 steps, bool inMm,
-                         std::span<const BoundPhysicsSphere> spheres) {
+                         std::span<const BoundPhysicsSphere> spheres, std::string* error) {
     using namespace editor::physics_edit;
     PhysicsStepPlan plan{};
     if (!tag.initialized || !tag.iterations ||
-        planPhysicsStep(tag.simStep, tag.enabled, steps, dtSec, plan) != Status::Ok) return false;
+        planPhysicsStep(tag.simStep, tag.enabled, steps, dtSec, plan, error) != Status::Ok) return false;
     const auto n = tag.particleCount(), count = tag.edges.size();
     const u64 colliders = u64(tag.colliders.size()) + spheres.size();
     if (colliders > UINT32_MAX || tag.vel.size() != tag.restPos.size()) return false;

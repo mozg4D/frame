@@ -1,3 +1,4 @@
+#include "geometry/spatial_index.hpp"
 #include "geometry/quad_spline_patch.hpp"
 #include "geometry/patch_lod.hpp"
 #include "geometry/retopology.hpp"
@@ -788,7 +789,6 @@ bool buildQuadPatchGpuBvh(const CanonicalMesh& input, QuadPatchGpuBvh& outBvh, s
     std::vector<Vec3f> triCent(nTris);
     std::vector<Vec3f> triNrm(nTris);
     for (u32 t = 0u; t < nTris; ++t) {
-        triOrder[t] = t;
         const Vec3f a = nPos[input.indices[t * 3u + 0u]];
         const Vec3f b = nPos[input.indices[t * 3u + 1u]];
         const Vec3f c = nPos[input.indices[t * 3u + 2u]];
@@ -796,15 +796,11 @@ bool buildQuadPatchGpuBvh(const CanonicalMesh& input, QuadPatchGpuBvh& outBvh, s
         triNrm[t]  = safeNorm(cross(b - a, c - a));
     }
 
-    outBvh.nodes.clear();
-    outBvh.nodes.reserve(static_cast<size_t>(nTris) / 2u + 32u);
-    outBvh.nodes.push_back(GpuBvhNode{});
-
-    auto buildInto = [&](auto& self, u32 nodeIdx, u32 begin, u32 end) -> void {
+    outBvh.nodes.resize(spatial::medianNodeCount(nTris));
+    const auto measure = [&](u32 nodeIdx, std::span<const u32> ids) {
         Vec3f bmin{1e20f, 1e20f, 1e20f}, bmax{-1e20f, -1e20f, -1e20f};
         Vec3f cmin{1e20f, 1e20f, 1e20f}, cmax{-1e20f, -1e20f, -1e20f};
-        for (u32 i = begin; i < end; ++i) {
-            const u32 t = triOrder[i];
+        for (u32 t : ids) {
             for (u32 k = 0u; k < 3u; ++k) {
                 const Vec3f p = nPos[input.indices[t * 3u + k]];
                 bmin.x = std::min(bmin.x, p.x); bmin.y = std::min(bmin.y, p.y); bmin.z = std::min(bmin.z, p.z);
@@ -817,36 +813,14 @@ bool buildQuadPatchGpuBvh(const CanonicalMesh& input, QuadPatchGpuBvh& outBvh, s
         outBvh.nodes[nodeIdx].bminX = bmin.x; outBvh.nodes[nodeIdx].bminY = bmin.y; outBvh.nodes[nodeIdx].bminZ = bmin.z;
         outBvh.nodes[nodeIdx].bmaxX = bmax.x; outBvh.nodes[nodeIdx].bmaxY = bmax.y; outBvh.nodes[nodeIdx].bmaxZ = bmax.z;
 
-        const u32 cnt = end - begin;
-        if (cnt <= 8u) {
-            outBvh.nodes[nodeIdx].first = begin;
-            outBvh.nodes[nodeIdx].count = cnt;
-            return;
-        }
-
-        const Vec3f ext = cmax - cmin;
-        int axis = 0;
-        if (ext.y > ext.x && ext.y >= ext.z) axis = 1;
-        else if (ext.z > ext.x && ext.z > ext.y) axis = 2;
-
-        const u32 mid = begin + cnt / 2u;
-        std::nth_element(triOrder.begin() + begin, triOrder.begin() + mid, triOrder.begin() + end,
-                         [&](u32 a, u32 b) {
-                             const Vec3f ca = triCent[a], cb = triCent[b];
-                             if (axis == 0) return ca.x < cb.x;
-                             if (axis == 1) return ca.y < cb.y;
-                             return ca.z < cb.z;
-                         });
-
-        const u32 childBase = static_cast<u32>(outBvh.nodes.size());
-        outBvh.nodes[nodeIdx].first = childBase;
-        outBvh.nodes[nodeIdx].count = 0u;
-        outBvh.nodes.push_back(GpuBvhNode{});
-        outBvh.nodes.push_back(GpuBvhNode{});
-        self(self, childBase, begin, mid);
-        self(self, childBase + 1u, mid, end);
+        return spatial::longest(cmax - cmin);
     };
-    buildInto(buildInto, 0u, 0u, nTris);
+    spatial::buildMedian(triOrder, measure,
+        [&](u32 t, spatial::Axis axis) { return spatial::component(triCent[t], axis); },
+        [&](u32 node, u32 first, u32 count) {
+            outBvh.nodes[node].first = first;
+            outBvh.nodes[node].count = count;
+        });
 
     // Pre-order GPU triangles directly in leaf order (zero indirection on GPU!)
     outBvh.tris.resize(nTris);

@@ -42,6 +42,13 @@ void coordinate(std::string& text, f64 value) {
     char buf[32];
     text.append(buf, std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::general).ptr);
 }
+bool isIdentityMat4(const Mat4d& m) noexcept {
+    static constexpr f64 kI[16] = {
+        1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1
+    };
+    for (int i = 0; i < 16; ++i) if (m.m[i] != kI[i]) return false;
+    return true;
+}
 void escape(std::string& text, std::string_view value) {
     for (char c : value) {
         switch (c) {
@@ -243,8 +250,9 @@ bool ThreeMfWriter::vertices(std::span<const Vec3f> positions, std::vector<u8>& 
         xml_ += "\"><mesh><vertices>";
     }
     constexpr f64 max = std::numeric_limits<f32>::max();
+    const bool identity = (scale_ == 1.0) && isIdentityMat4(part.world);
     for (const auto& p : positions) {
-        const Vec3d q = part.world.transformPoint({p.x, p.y, p.z}) * scale_;
+        const Vec3d q = identity ? Vec3d{p.x, p.y, p.z} : (part.world.transformPoint({p.x, p.y, p.z}) * scale_);
         if (!(std::abs(q.x) <= max && std::abs(q.y) <= max && std::abs(q.z) <= max)) return false;
         xml_ += "<vertex x=\""; coordinate(xml_, q.x);
         xml_ += "\" y=\""; coordinate(xml_, -q.z);

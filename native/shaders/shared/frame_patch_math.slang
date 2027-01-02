@@ -4,11 +4,26 @@
 // Compiles identically via Slang -> DXIL (SM 6.6 native DX12) and Slang -> WGSL (WebGPU).
 // Formulas match index.html frame-fast-patch-wgsl 1:1.
 
+static const float FP_PI = 3.14159265359f;
+
 struct FpCubic {
     float3 p0;
     float3 p1;
     float3 p2;
     float3 p3;
+};
+
+struct FpRevolution {
+    bool   ok;
+    float4 hdr;
+    float4 axis;
+};
+
+struct FpTriCorner {
+    uint  k;
+    uint  left;
+    uint  right;
+    float strength;
 };
 
 struct FpOrgEdgeCD {
@@ -35,6 +50,10 @@ inline float3 fpSafeNorm(float3 v) {
 inline float3 fpPerpVec(float3 v) {
     float3 ax = abs(v.x) < 0.8f ? float3(1.0f, 0.0f, 0.0f) : float3(0.0f, 1.0f, 0.0f);
     return fpSafeNorm(cross(v, ax));
+}
+
+inline float3 fpPerpVec(float3 v, float3 axis) {
+    return v - axis * dot(v, axis);
 }
 
 inline float fpS5(float t) {
@@ -116,19 +135,192 @@ inline float fpAngularBlend(float3 dA, float3 dB, float t) {
     return wB / max(wA + wB, 1e-12f);
 }
 
+inline float3 fpSlerpDir(float3 a, float3 b, float t, float3 fallbackMid) {
+    float dp = clamp(dot(a, b), -1.0f, 1.0f);
+    if (dp > 0.99999f) return fpSafeUnit(lerp(a, b, t));
+    if (dp < -0.99999f) {
+        float3 mid = fpPerpVec(fallbackMid, a);
+        if (length(mid) < 1e-6f) {
+            float3 ax = (abs(a.x) < 0.8f) ? float3(1.0f, 0.0f, 0.0f) : float3(0.0f, 1.0f, 0.0f);
+            mid = fpPerpVec(ax, a);
+        }
+        mid = fpSafeUnit(mid);
+        float ang = FP_PI * t;
+        return fpSafeUnit(a * cos(ang) + mid * sin(ang));
+    }
+    float ang  = acos(dp);
+    float invS = 1.0f / max(1e-12f, sin(ang));
+    return fpSafeUnit(a * (sin((1.0f - t) * ang) * invS) + b * (sin(t * ang) * invS));
+}
+
+inline float3 fpAngularBlendDir(float3 a, float3 b, float w) {
+    return fpSlerpDir(a, b, w, a + b);
+}
+
+inline bool fpIsCanonicalEdge(float3 p0, float3 p3) {
+    if (p0.x != p3.x) return p0.x < p3.x;
+    if (p0.y != p3.y) return p0.y < p3.y;
+    return p0.z <= p3.z;
+}
+
+inline float4 fpLineWeights(FpCubic c) {
+    float3 d = c.p3 - c.p0;
+    float l2 = dot(d, d);
+    if (l2 <= 1e-20f) return float4(-1.0f, -1.0f, -1.0f, -1.0f);
+    float w1 = dot(c.p1 - c.p0, d) / l2;
+    float w2 = dot(c.p2 - c.p0, d) / l2;
+    if (w1 < -1e-5f || w2 > 1.0f + 1e-5f || w2 < w1 - 1e-5f) return float4(-1.0f, -1.0f, -1.0f, -1.0f);
+    float tol = 1e-4f * sqrt(l2);
+    if (length((c.p1 - c.p0) - d * w1) > tol || length((c.p2 - c.p0) - d * w2) > tol) return float4(-1.0f, -1.0f, -1.0f, -1.0f);
+    return float4(1.0f, w1, w2, 0.0f);
+}
+
+inline float3 fpAimInPlane(float3 cVec, float3 T, float3 R) {
+    float cT = dot(cVec, T);
+    float cR = dot(cVec, R);
+    float m  = sqrt(cT * cT + cR * cR);
+    return (m > 1e-6f) ? (T * (cT / m) + R * (cR / m)) : R;
+}
+
 inline float3 fpLagrange5(float3 p0, float3 p1, float3 p2, float3 p3, float3 p4, float t) {
     float u = clamp(t, 0.0f, 1.0f) * 4.0f;
-    float u0 = u;
     float u1 = u - 1.0f;
     float u2 = u - 2.0f;
     float u3 = u - 3.0f;
     float u4 = u - 4.0f;
-    float L0 = (u1 * u2 * u3 * u4) * (1.0f / 24.0f);
-    float L1 = (u0 * u2 * u3 * u4) * (-1.0f / 6.0f);
-    float L2 = (u0 * u1 * u3 * u4) * (1.0f / 4.0f);
-    float L3 = (u0 * u1 * u2 * u4) * (-1.0f / 6.0f);
-    float L4 = (u0 * u1 * u2 * u3) * (1.0f / 24.0f);
-    return p0 * L0 + p1 * L1 + p2 * L2 + p3 * L3 + p4 * L4;
+    float L1 = (u * u2 * u3 * u4) * (-1.0f / 6.0f);
+    float L2 = (u * u1 * u3 * u4) * 0.25f;
+    float L3 = (u * u1 * u2 * u4) * (-1.0f / 6.0f);
+    float L4 = (u * u1 * u2 * u3) * (1.0f / 24.0f);
+    return p0 + (p1 - p0) * L1 + (p2 - p0) * L2 + (p3 - p0) * L3 + (p4 - p0) * L4;
+}
+
+inline float3 fpCubicPt(FpCubic c, uint j) {
+    return (j == 0u) ? c.p0 : ((j == 1u) ? c.p1 : ((j == 2u) ? c.p2 : c.p3));
+}
+
+// A pair of circular rails and rotated copies of all four profile controls
+// define a tensor product, including after conversion to an editable cage.
+inline FpRevolution fpDetectRevolution(float signFlip, uint side, FpCubic a, FpCubic arc, FpCubic b, FpCubic back) {
+    FpRevolution res;
+    res.ok   = false;
+    res.hdr  = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    res.axis = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float3 chord = arc.p3 - arc.p0;
+    float3 h     = arc.p1 - arc.p0;
+    float3 g     = arc.p3 - arc.p2;
+    float  d2    = dot(chord, chord);
+    float3 cr    = cross(h, g);
+    float  area  = length(cr);
+    if (d2 < 1e-20f || area < 1e-5f * d2) return res;
+    float3 axis  = cr / area;
+    float  w     = dot(h, chord) / d2;
+    float  m     = -dot(h, cross(axis, chord)) / d2;
+    float  eps   = 2e-5f * max(length(a.p3 - a.p0), sqrt(d2));
+    if (w <= 0.0f || m <= 0.0f || abs(dot(axis, chord)) > eps ||
+        length(g - (w * chord + m * cross(axis, chord))) > eps) return res;
+    float3 other = back.p0 - back.p3;
+    float3 skew  = m * cross(axis, other);
+    if (length((back.p2 - back.p3) - (w * other - skew)) > eps ||
+        length((back.p0 - back.p1) - (w * other + skew)) > eps) return res;
+    float  hh    = dot(h, h);
+    float  cosA  = dot(h, g) / hh;
+    float  sinA  = area / hh;
+    if (abs(3.0f * length(h) / sqrt(d2) * (1.0f + sqrt(max(0.0f, 0.5f + 0.5f * cosA))) - 2.0f) > 0.001f) return res;
+    for (uint j = 0u; j < 3u; ++j) {
+        float3 d = fpCubicPt(a, j) - a.p3;
+        float3 rotated = d * cosA + cross(axis, d) * sinA + axis * dot(axis, d) * (1.0f - cosA);
+        if (length((fpCubicPt(b, 3u - j) - b.p0) - rotated) > eps) return res;
+    }
+    res.ok   = true;
+    res.hdr  = float4(signFlip, 3.0f + float(side), w, m);
+    res.axis = float4(axis, 0.0f);
+    return res;
+}
+
+inline float3 fpEvalRevolutionSpan(float3 a, float3 b, float3 axis, float w, float m, float tBez) {
+    float3 d = b - a;
+    float3 skew = m * cross(axis, d);
+    return fpBezEval(a, a + w * d - skew, b - w * d - skew, b, tBez);
+}
+
+inline float3 fpEvalCoonsQuad(float3 c00, float3 c10, float3 c01, float3 c11,
+                              float3 bottom, float3 top, float3 left, float3 right,
+                              float u, float v) {
+    return lerp(bottom, top, v) + (lerp(left, right, u) - lerp(lerp(c00, c10, u), lerp(c01, c11, u), v));
+}
+
+// Triangular grid corner concentration detector, symmetric 3-sided blend, and corner rail grading.
+inline FpTriCorner fpGridTriCorner(float3 midFrac) {
+    float3 mid = midFrac - float3(0.5f, 0.5f, 0.5f);
+    float3 score = -mid * mid.zxy;
+    uint k = (score.y > score.x) ? 1u : 0u;
+    float sk = (k == 0u) ? score.x : score.y;
+    if (score.z > sk) { k = 2u; sk = score.z; }
+    uint left  = (k + 1u) % 3u;
+    uint right = (k + 2u) % 3u;
+    float sL = (left == 0u) ? score.x : ((left == 1u) ? score.y : score.z);
+    float sR = (right == 0u) ? score.x : ((right == 1u) ? score.y : score.z);
+    FpTriCorner res;
+    res.k        = k;
+    res.left     = left;
+    res.right    = right;
+    res.strength = smoothstep(0.0001f, 0.004f, sk - max(0.0f, max(sL, sR)));
+    return res;
+}
+
+inline float3 fpGridTriSymQ(float3 b) {
+    float3 span = b + b.yzx;
+    return b.yzx / max(span, float3(1e-8f, 1e-8f, 1e-8f));
+}
+
+inline float3 fpGridTriSymBlend(float3 b, float3 q, float3 f) {
+    float3 weights = b * b.yzx;
+    float3 span = b + b.yzx;
+    float3 shift = (f - q) * span * weights / max(dot(weights, float3(1.0f, 1.0f, 1.0f)), 1e-8f);
+    return b + (shift.zxy - shift);
+}
+
+inline float3 fpGridTriRailRow(uint k, float q, float fK, float fRight, float3 first, float3 last) {
+    float h = lerp(fK, 1.0f - fRight, q);
+    float scale = max(0.65f, length(lerp(first, last, q)));
+    float falloff = (1.0f - h) * (1.0f - h);
+    h += h * (1.0f / scale - 1.0f) * falloff * falloff;
+    float a = 1.0f - h;
+    float b = h * (1.0f - q);
+    float c = h * q;
+    if (k == 0u) return float3(a, b, c);
+    if (k == 1u) return float3(c, a, b);
+    return float3(b, c, a);
+}
+
+// Sparse-corner quad grading & inverse arcToBez knot blending.
+inline uint2 fpSparseQuadRails(uint flags, uint4 cellEdges) {
+    bool revX = (flags & 8u) != 0u;
+    bool revY = (flags & 16u) != 0u;
+    uint railX = revY ? cellEdges.x : (cellEdges.z ^ 1u);
+    uint railY = revX ? (cellEdges.w ^ 1u) : cellEdges.y;
+    return uint2(railX, railY);
+}
+
+inline float2 fpGradeSparseQuad(uint flags, float2 uv, float2 knots) {
+    bool revX = (flags & 8u) != 0u;
+    bool revY = (flags & 16u) != 0u;
+    float2 q = float2(revX ? (1.0f - uv.x) : uv.x, revY ? (1.0f - uv.y) : uv.y);
+    float2 railUV = float2(revX ? (1.0f - knots.x) : knots.x, revY ? (1.0f - knots.y) : knots.y);
+    float2 t = q.yx * q.yx;
+    float2 ramp = lerp(q - 0.5f * q * q, float2(1.0f, 1.0f), t * t);
+    float2 w = float2((railUV.x > q.x) ? ramp.x : 1.0f, (railUV.y > q.y) ? ramp.y : 1.0f);
+    return lerp(uv, knots, w);
+}
+
+inline float fpEdgeKnotBlend(float a, float b, float z, uint j) {
+    return lerp(a, b, z - float(j));
+}
+
+inline float fpRmfArcFromTable(float w0, float w1, float frac, bool rev, bool flipped) {
+    float f = lerp(w0, w1, frac);
+    return (rev != flipped) ? (1.0f - f) : f;
 }
 
 // --- Organic 16-Entry Cumulative Length+Turn Density Table Inversion (matches orgBezierT) ---

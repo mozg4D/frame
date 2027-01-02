@@ -1212,16 +1212,20 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             require_anim_edit_links(a_pc, a_web, a_objs - {'animation_edit.cpp'}, set(a_abis), a_abis, set(a_abis))
 
-        m_pc = {'frame::editor::morph_edit::validateMorphGroups',
-                'frame::editor::morph_edit::validateMorphRegions',
-                'frame::editor::morph_edit::planSkeletonImportTracks'}
-        m_web = {'frame::editor::morph_edit::validateMorphRegions'}
-        m_objs = {'morph_edit.cpp', 'frame_ai_materials.cpp', 'gltf_io.cpp'}
+        m_web = {'frame::editor::morph_edit::prepareKeyEdit'}
+        m_pc = m_web | {'frame::editor::morph_edit::planSkeletonImportTracks'}
+        m_objs = {'morph_edit.cpp', 'morph_math.cpp', 'morph_physics.cpp', 'frame_ai_materials.cpp', 'gltf_io.cpp'}
         m_abis = ['frame_wasm_morph_plan_v1',
+                  'frame_wasm_morph_pose_tracks',
+                  'frame_wasm_morph_evaluate',
+                  'frame_wasm_morph_inverse',
                   'frame_wasm_morph_sync_tracks_v1',
                   'frame_wasm_morph_skeleton_plan_v1']
         mproof = require_morph_links(m_pc, m_web, m_objs, set(m_abis), m_abis, set(m_abis))
         self.assertEqual(mproof['wasmExports'], m_abis)
+        for pc, web in ((m_pc - m_web, m_web), (m_pc, set())):
+            with self.assertRaises(ValueError):
+                require_morph_links(pc, web, m_objs, set(m_abis), m_abis, set(m_abis))
         for missing in m_abis:
             with self.assertRaises(ValueError):
                 require_morph_links(m_pc, m_web, m_objs, set(m_abis), m_abis, set(m_abis) - {missing})
@@ -1233,8 +1237,8 @@ class InventoryTests(unittest.TestCase):
                 'frame::editor::physics_edit::validatePhysicsConfig'}
         p_web = {'frame::editor::physics_edit::validatePhysicsConfig',
                  'frame::editor::physics_edit::configsEqual'}
-        p_objs = {'physics_edit.cpp', 'morph_physics.cpp', 'command_bus.cpp', 'frame_ai_materials.cpp'}
-        p_abis = ['frame_wasm_physics_plan_v1',
+        p_objs = {'physics_edit.cpp', 'morph_physics.cpp', 'command_bus.cpp', 'frame_ai_materials.cpp', 'hash_codec.cpp'}
+        p_abis = ['frame_wasm_physics_bind',
                   'frame_wasm_physics_create',
                   'frame_wasm_physics_run', 'frame_wasm_physics_end']
         pproof = require_physics_links(p_pc, p_web, p_objs, set(p_abis), p_abis, set(p_abis))
@@ -1244,6 +1248,8 @@ class InventoryTests(unittest.TestCase):
                 require_physics_links(p_pc, p_web, p_objs, set(p_abis), p_abis, set(p_abis) - {missing})
         with self.assertRaises(ValueError):
             require_physics_links(p_pc, p_web, p_objs - {'physics_edit.cpp'}, set(p_abis), p_abis, set(p_abis))
+        with self.assertRaises(ValueError):
+            require_physics_links(p_pc, p_web, p_objs, set(p_abis), p_abis + ['frame_wasm_physics_plan_v1'], set(p_abis))
 
     def test_u7a_hash_plan_and_file_policy_link_proof(self):
         hp_pc = {'frame::hash::plan::validateHashDocumentPlan',
@@ -1254,7 +1260,7 @@ class InventoryTests(unittest.TestCase):
                   'frame::hash::plan::diffFileIndexes',
                   'frame::hash::plan::planExportSubset'}
         hp_objs = {'hash_plan.cpp', 'hash_codec.cpp', 'frame_ai_tools.cpp'}
-        hp_abis = ['frame_wasm_hash_validate_plan_v1',
+        hp_abis = ['frame_wasm_hash_validate_plan_v2', 'frame_wasm_hash_mesh_v1',
                    'frame_wasm_hash_index_diff_v1',
                    'frame_wasm_export_subset_plan_v1',
                    'frame_wasm_share_link_v1']
@@ -1329,7 +1335,7 @@ class InventoryTests(unittest.TestCase):
 
     def test_u8a_view_origin_render_and_diagnostics_link_proof(self):
         vs_objs = {'view_state.cpp', 'frame_ai_views.cpp', 'scene_instances.cpp', 'viewport_bounds.cpp'}
-        vs_abis = ['frame_wasm_shading_flags', 'frame_wasm_view_camera_math_v1',
+        vs_abis = ['frame_wasm_shading_flags', 'frame_wasm_view_camera_math_v1', 'frame_wasm_view_volume_v1', 'frame_wasm_navigation_index_v1',
                    'frame_wasm_needs_rebase', 'frame_wasm_view_tools', 'frame_wasm_open_view', 'frame_wasm_close_view', 'frame_wasm_doc_session_exec_v1']
         self.assertEqual(
             require_view_state_links(set(), set(), vs_objs, set(vs_abis), vs_abis, set(vs_abis))['wasmExports'],

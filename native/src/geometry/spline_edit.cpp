@@ -282,7 +282,7 @@ std::span<const fast_patch::EdgeArcSample> SplineDisplay::segment(u32 edge) cons
     if (s.a >= cage.vertices.size() || s.b >= cage.vertices.size()) return {};
     const Vec3d a = cage.vertices[s.a].pos, b = cage.vertices[s.b].pos;
     const auto& [refined, organic] = plan;
-    const u32 n = organic ? organic : (edge < refined.size() ? refined[edge] : 0u);
+    const u32 n = plan.resolve(edge < refined.size() ? refined[edge] : 0u, organic).count;
     if (n <= 1 && (n == 1 || spline_sampling::isStraightCubic(a, b, s.ha, s.hb))) {
         if (!cache.curves.empty()) cache.curves.erase(edge);
         cache.line = {{{0., 0., a}, {1., 1., b}}};
@@ -291,14 +291,10 @@ std::span<const fast_patch::EdgeArcSample> SplineDisplay::segment(u32 edge) cons
     const f64 angle = organic ? 0. : spline_sampling::segmentAngle(cage, s);
     auto& row = cache.curves[edge];
     auto& pts = row.points;
-    const auto same = [](Vec3d x, Vec3d y) {
-        using Bits = std::array<u64, 3>;
-        return std::bit_cast<Bits>(x) == std::bit_cast<Bits>(y);
-    };
-    // A drag can change controls before the next scene revision. Validate
-    // each requested row directly and retain the untouched spans.
-    if (!pts.empty() && row.count == n && row.angle == angle && row.a == s.a && row.b == s.b &&
-        same(row.ha, s.ha) && same(row.hb, s.hb) && same(pts.front().position, a) && same(pts.back().position, b))
+    // A drag can change controls before the next scene revision.
+    if (!pts.empty() && row.a == s.a && row.b == s.b &&
+        SplineDisplayControls{{a, b, s.ha, s.hb}, angle, f64(n)} ==
+        SplineDisplayControls{{pts.front().position, pts.back().position, row.ha, row.hb}, row.angle, f64(row.count)})
         return pts;
     if (n && u64(n) + 1 > pts.capacity()) {
         if (n == UINT32_MAX) return {};
@@ -314,6 +310,63 @@ std::span<const fast_patch::EdgeArcSample> SplineDisplay::segment(u32 edge) cons
     row.count = n;
     row.angle = angle;
     return pts;
+}
+
+// Exact Float32 GPU coordinates, unsigned endpoint order, both signs of
+// zero canonicalized. The same hash is consumed by the WGSL highlight pass.
+void SplineWireProbe::start(u32 mask, const Mat4d* transform) {
+    if (transform) for (size_t i = 0; i < 6; i += 3) {
+        const auto p = transform->transformPoint({std::bit_cast<f32>(words[i]),
+                                                  std::bit_cast<f32>(words[i + 1]),
+                                                  std::bit_cast<f32>(words[i + 2])});
+        words[i] = std::bit_cast<u32>(f32(p.x));
+        words[i + 1] = std::bit_cast<u32>(f32(p.y));
+        words[i + 2] = std::bit_cast<u32>(f32(p.z));
+    }
+    for (u32& x : words) if (x == 0x80000000u) x = 0;
+    if (words[3] < words[0] || (words[3] == words[0] &&
+        (words[4] < words[1] || (words[4] == words[1] && words[5] < words[2]))))
+        for (size_t i = 0; i < 3; ++i) std::swap(words[i], words[i + 3]);
+    u32 hash = 2166136261u;
+    for (u32 x : words) hash = (hash ^ x) * 16777619u;
+    slot = hash & mask;
+    first = slot + 1;
+}
+
+bool SplineWireProbe::visit(std::span<u32, 8> row, u32 mask, bool insert) {
+    if (!row[3]) {
+        if (insert) {
+            std::copy_n(words.data(), 3, row.data());
+            std::copy_n(words.data() + 3, 3, row.data() + 4);
+            row[3] = 1;
+        } else slot = UINT32_MAX;
+    } else if (!std::equal(words.begin(), words.begin() + 3, row.begin()) ||
+               !std::equal(words.begin() + 3, words.end(), row.begin() + 4)) {
+        slot = (slot + 1) & mask;
+        return slot + 1 != first;
+    }
+    first = 0;
+    return true;
+}
+
+// Fast Patch supplies (cage edge, span) pairs in the draw stream's exact
+// order. Coarser or finer tiers borrow the last available span at the rim.
+bool SplineWireProbe::linkPatch(std::span<u32> out, std::span<const u32> refs,
+                                std::span<const u32> ranges, std::span<const u32> slots, u32 mask) {
+    if (refs.size() % 2 || ranges.size() % 2 || out.size() != refs.size()/2 + 1) return false;
+    for (size_t i = 0; i < ranges.size(); i += 2)
+        if (ranges[i] > slots.size() || ranges[i+1] > slots.size()-ranges[i]) return false;
+    for (size_t i = 0; i < refs.size(); i += 2)
+        if (refs[i] >= ranges.size()/2) return false;
+    for (u32 slot : slots) if (slot > mask) return false;
+    for (size_t i = 0; i < refs.size(); i += 2) {
+        const size_t j = size_t(refs[i])*2;
+        const u32 first = ranges[j], count = ranges[j+1];
+        const u32 slot = count ? slots[first + std::min(refs[i+1],count-1)] : 0;
+        out[i/2] = slot + 1;
+    }
+    out.back() = mask;
+    return true;
 }
 
 std::span<const u8> SplineDisplay::cellEdges() const {
@@ -986,31 +1039,6 @@ u32 bevelSplineVertices(SplineCageData& cage,
     if (beveledCount == 0u) return 0;
     cage = std::move(res.data);
     return beveledCount;
-}
-
-u32 bevelSplineCageEdges(SplineCageData& cage,
-                         std::span<const u32> segIndices,
-                         f64 size,
-                         bool round) {
-    if (!std::isfinite(size) || size <= 1e-9) return 0;
-    SplineCageData work = cage;
-    ensureCanonicalCageIds(work);
-
-    frame::spline_bevel::BevelArgs args{};
-    args.curve = false;
-    args.size = size;
-    args.round = round;
-    std::unordered_set<std::string> seen;
-    for (u32 si : segIndices) {
-        if (si < work.segments.size() && seen.insert(work.segments[si].id).second) {
-            args.edges.push_back(work.segments[si].id);
-        }
-    }
-    frame::spline_bevel::BevelResult res{};
-    std::string err;
-    if (!frame::spline_bevel::bevelCage(work, args, res, &err)) return 0;
-    cage = std::move(res.data);
-    return res.report.edges;
 }
 
 bool setVertexHandles(SplineCageData& cage, std::span<const u32> vertices, TangentMode mode) {

@@ -662,6 +662,59 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     });
   }
 
+  add('mesh/local-origin','mesh',async()=>{
+    const read=(id,options={})=>call('mesh.inspect',{id,...options});
+    const source=await create('spline','Off-axis profile');
+    const x=860.123456789,y=400.234567891;
+    const data=chain([[x,y,0],[x+.5,y,0],[x+.5,y+.25,0],[x,y+.25,0]]);
+    const loop=data.sequences[0],edge='s'+data.next++;
+    loop.closed=true;loop.segments.push(edge);
+    data.segments[edge]={id:edge,a:'v5',b:'v2',sequence:loop.id,ha:[0,0,0],hb:[0,0,0]};
+    const replace=()=>call('spline.replace',{id:source.hash,data});
+    await replace();
+    const {hash:id}=await create('spline_patch','Local coordinates',{inputs:[source.hash],params:{'auto lod':false}});
+    const map=(m,p)=>[0,1,2].map(i=>p.reduce((s,v,j)=>s+v*m[i+j*m.length/4],m[i+m.length*3/4]));
+    const checkShape=async(stage,expected)=>{
+      const {worldMatrix}=await object(id),m=await read(id,{topology:true});
+      check(stage+' keeps a regular quad',m.triangleCount===2&&!m.topology.degenerate.length,m);
+      const points=m.vertices.map(v=>map(worldMatrix,v.position.map((n,k)=>n+m.localOrigin[k])));
+      check(stage+' adds the origin once before the pose',expected.every(p=>points.some(q=>closeVector(q,p,1e-5))),{points,expected});
+      const bytes=decode64((await call('scene.export',{format:'stl',includeData:true})).base64);
+      const stl=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength),xs=[];
+      for(let t=0;t<stl.getUint32(80,true);t++)for(let v=0;v<3;v++)xs.push(stl.getFloat32(96+50*t+12*v,true));
+      check(stage+' exports the same world X in STL',xs.length===6&&expected.every(p=>xs.some(q=>closeNumber(q,p[0],.0002))),xs);
+      return m;
+    };
+    const verify=async stage=>{
+      const s=await object(source.hash),expected=Object.values(data.vertices).map(p=>map(s.worldMatrix,p));
+      const center=map(s.matrix,[data.vertices.v2[0]+.25,y+.125,0]);
+      const m=await checkShape(stage,expected);
+      check(stage+' preserves the Float64 origin in mm',closeVector(m.localOrigin,center,1e-9),{origin:m.localOrigin,center});
+      m.localOrigin[0]=0;
+      const subset=await read(id,{vertices:[0,0],faces:[]});
+      check(stage+' returns independent origin and unchanged raw rows on a subset',
+        closeVector(subset.localOrigin,center,1e-9)&&subset.vertices.every(v=>closeVector(v.position,m.vertices[0].position,0)),subset);
+      return expected;
+    };
+    await verify('Original');
+    for(const p of Object.values(data.vertices))p[0]+=.012345678;
+    await replace();
+    const expected=await verify('Edited');
+    await rejected('mesh.replace',{id,...TETRA});
+    const {hash:copy}=await create('instance','Placed profile',{params:{object:id}});
+    const copyRows=await read(copy,{vertices:[]}),base=await read(id,{faces:[]});
+    check('Instance reads the source origin for an empty subset',closeVector(copyRows.localOrigin,base.localOrigin,0),copyRows);
+    await call('scene.delete',{ids:[copy]});
+    await call('scene.convert',{id});
+    const baked=await checkShape('Baked',expected);
+    check('Baking moves the origin into the owner frame',closeVector(baked.localOrigin,[0,0,0],0),baked.localOrigin);
+    await history('undo');await verify('Undo bake');
+    await history('redo');await checkShape('Redo bake',expected);
+    await call('mesh.replace',{id,vertices:baked.vertices.flatMap(v=>v.position),indices:baked.faces.flatMap(f=>f.vertices)});
+    await checkShape('Explicit replacement',expected);
+    await roundtrip();await checkShape('Reopened',expected);
+  });
+
   add('mesh/import/concave','mesh',async()=>{
     const ring=[[0,0],[60,0],[60,10],[10,10],[10,50],[60,50],[60,60],[0,60]];
     const points=ring.map(([x,y])=>x+' '+y+' 0').join('\n')+'\n';
@@ -2471,6 +2524,57 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await call('spline.replace',{id,data});
     return {id,data};
   };
+  add('animation/spline-origin','animation',async()=>{
+    // Float32 spacing here is 1 mm, wider than the entire control net.
+    const x=10000000.125;
+    const data=chain([[x,400,0],[x,400.25,0],[x+.25,400.25,0],[x+.25,400,0]]);
+    const loop=data.sequences[0],edge='s'+data.next++;
+    loop.closed=true;loop.segments.push(edge);
+    data.segments[edge]={id:edge,a:'v5',b:'v2',sequence:loop.id,ha:[0,0,0],hb:[0,0,0]};
+    const source=await create('spline','Plate profile');
+    await call('spline.replace',{id:source.hash,data});
+    const {hash:id}=await create('spline_patch','Moving plate',{inputs:[source.hash]});
+    const edit=args=>call('morph.edit',{id,...args});
+    async function verify(stage,dx){
+      const m=await call('mesh.inspect',{id,topology:true});
+      const xs=m.vertices.map(v=>v.position[0]+m.localOrigin[0]);
+      const cage=(await call('spline.inspect',{id})).data;
+      check(stage+' retains both triangles and all source distances',
+        m.triangleCount===2&&m.topology.degenerate.length===0&&
+        closeVector([Math.min(...xs),Math.max(...xs)],[x+dx,x+.25+dx],1e-7)&&
+        Object.keys(data.vertices).every(k=>closeNumber(cage.vertices[k][0],data.vertices[k][0]+dx,1e-7)),
+        {origin:m.localOrigin,xs,cage:cage.vertices});
+    }
+    await verify('Base',0);
+    await edit({action:'create'});
+    const {tag}=await edit({action:'add',name:'Carry',interpolation:'Linear'});
+    await edit({action:'set',deltas:Object.keys(data.vertices).map(v=>['v:'+v,[3000,0,0]]),values:{Carry:100}});
+    await edit({action:'mode',mode:'Solve'});
+    await verify('Solve',3000);
+    for(const [frame,value] of [[0,0],[30,100]])
+      await call('animation.key',{id,path:'tag:'+tag.uid+':Carry',frame,value,interpolation:'hard'});
+    for(const frame of [0,15,30,0]){
+      await call('animation.seek',{frame});
+      await verify('Seek '+frame,frame*100);
+    }
+    async function state(stage,mode){
+      const {tag:current,reference}=await edit({action:'inspect',reference:true});
+      check(stage+' preserves the direct pose and its reference',
+        current.params.mode===mode&&current.poses.length===1&&current.poses[0].name==='Carry'&&
+        Object.keys(data.vertices).every(k=>closeVector(reference.vertices[k],data.vertices[k],1e-7)),current);
+    }
+    await edit({action:'mode',mode:'Edit'});
+    await state('Re-enter Edit','Edit');
+    await history('undo');
+    await state('Undo Edit','Solve');
+    await rejected('morph.edit',{id,action:'mode',mode:'unknown'});
+    await history('redo');
+    await state('Redo Edit','Edit');
+    await edit({action:'mode',mode:'Solve'});
+    await call('animation.seek',{frame:30});
+    await verify('Solve after replay',3000);
+  });
+
   add('animation/expanded-morph-spline','animation',async()=>{
     const {id}=await bendSpline(),edit=options=>call('morph.edit',{id,action:'set',...options});
     await edit({action:'create'});
@@ -2529,6 +2633,40 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     check('clip Undo restores the old timeline',(await call('animation.inspect')).total===prior.total);
     await history('redo');await verify();await roundtrip();await verify();
   });
+  add('animation/morph-region-key','animation',async()=>{
+    const data=chain([[0,0,0],[20,0,0],[20,10,0],[40,0,0],[40,10,0]]),id=(await create('spline','Keyed handles')).hash;
+    await call('spline.replace',{id,data});
+    const edit=args=>call('morph.edit',{id,...args}),read=async()=> (await edit({action:'inspect'})).tag;
+    const step=1e-25,group={controls:['ha:s7'],axes:['v:v2','v:v3','v:v4'],center:[20,0,0]};
+    const region=y=>({controls:['ha:s7'],center:[0,0,0],axis:[0,0,1],angle:0,position:[0,y,0],referenceFrame:true});
+    const put=(frame,y)=>edit({action:'key',frame,regions:[region(y)],values:{Turn:frame}});
+    await edit({action:'create'});
+    await edit({action:'add',name:'Turn',interpolation:'Linear'});
+    await edit({action:'key',frame:0,min:0,max:step,regions:[],groups:[group]});
+    await put(100,10);await put(50,5);await put(51,6);
+    const verify=async(y,stage)=>{
+      const t=await read(),p=t.poses[0],d=(await call('spline.inspect',{id})).data;
+      check(stage+' preserves all four keys',(p.keyCount??p.keys?.length)===4,p);
+      if(p.keys)check(stage+' preserves exact authored positions',
+        [0,.50,.51,1].every((v,i)=>p.keys[i].q===step*v),p.keys.map(k=>k.q));
+      check(stage+' applies the named handle once',closeVector(d.segments.s7.ha,[0,y,0],1e-7),d.segments.s7);
+    };
+    await verify(6,'Insert');
+    await put(51,7);await verify(7,'Replace');
+    await history('undo');await verify(6,'Undo');
+    await rejected('morph.edit',{id,action:'key',frame:51,regions:[region(9)],groups:[{...group,axes:['v:v2','v:v2','v:v3']}]});
+    await rejected('morph.edit',{id,action:'key',frame:1,min:1,max:1+Number.EPSILON,regions:[region(9)]});
+    await verify(6,'Rejected ambiguous frame');
+    await history('redo');await verify(7,'Redo');
+    await roundtrip();await verify(7,'Reopen');
+    await put(51,8);await verify(8,'Replace after reopen');
+    for(const [frame,y] of [[0,0],[50,5],[51,8],[100,10]]){
+      await edit({action:'set',values:{Turn:frame}});
+      const handle=(await call('spline.inspect',{id})).data.segments.s7.ha;
+      check('Play adjacent key '+frame,closeVector(handle,[0,y,0],1e-7),handle);
+    }
+  });
+
   add('animation/expanded-morph-weights','animation',async()=>{
     const id=await mesh(TETRA,'Linear pose extrapolation');
     const edit=options=>call('morph.edit',{id,action:'set',...options});

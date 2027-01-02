@@ -33,6 +33,7 @@ int main(int argc, char** argv) {
     frame::JobSystem jobs(2);
     frame::SceneClipboard clipboard;
     std::vector<frame::CanonicalMesh> meshes;
+    scene.setCanonicalMeshesRef(&meshes);
     frame::editor::PluginHost plugins;
     plugins.discover(repoRoot / "plugins");
     frame::ViewportCamera camera;
@@ -57,7 +58,6 @@ int main(int argc, char** argv) {
         meshes.push_back(std::move(copy));
         return result;
     });
-    scene.setSurfaceClonerMeshes(meshes);
     scene.evaluateHierarchy(jobs);
     std::cerr << "Frame native CPU bridge: real core; DX12, UI and hardware timing unavailable\n";
     std::string line;
@@ -66,7 +66,6 @@ int main(int argc, char** argv) {
         // Same completion barrier as app_frame's --ai-pipe: settle the real
         // scene and its CPU generators before admitting the next request.
         // GPU meshlet uploads and rendering remain outside this CPU scope.
-        scene.setSurfaceClonerMeshes(meshes);
         scene.evaluateHierarchy(jobs);
         if (scene.hasCadGenerators()) {
             std::vector<frame::u32> rebuilt;

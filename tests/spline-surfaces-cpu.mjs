@@ -493,17 +493,21 @@ function splinePublicationFixture(html,core){
     const ensureFastPatchPipelines=skip,ensureSplinePipelines=skip,fastPatchSourceAccuracy=skip,FAST_EDGE_STRIDE=1;
     const makeGPUBuffer=(_gpu,d)=>({...d}),releaseGPU=skip,writeBufferChunked=skip;
     const buildFastPatchLodGPU=(_gpu,plan)=>({buffers:[],edgeSubdivs:plan.edgeSubdivs});
-    const bindFastPatchLodToMesh=(_gpu,next)=>next.triangleCount=2,fastPatchSubdivKey=()=>'',initializeCreaseSettings=skip;
+    const bindFastPatchLodToMesh=(_gpu,next)=>{
+      next.triangleCount=2;
+      let registered;
+      Object.defineProperty(next,'wireHighlightDisplay',{get:()=>registered,set(display){
+        registered=display;records.push({mesh:next,display,table:display.wireTable,data:display.data});
+      }});
+    },fastPatchSubdivKey=()=>'',initializeCreaseSettings=skip;
     const dispatchFastPatchLod=skip,writeFastPatchBounds=skip,computeFastPatchNormals=()=>true,prepareSplineMaterials=skip;
     const publishSplineMesh=(_gpu,_owner,_old,next)=>scene.meshes[0]=next;
     const disposeMesh=skip,splineLoadBatch=false,splineRecordBatch={space:scene},deferHoverMaps=skip;
     const splineDisplays=new Map(),splineSampleCache=new Map(),splineDisplayLookup=createFrameSplineDisplayLookup(splineDisplays);
     const queueReplicaDisplaySource=skip;
     let splineSampleBytes=0,splineSampleOldest=null,navigationScene=null,splineWireToken=0,sceneFrameDirty=false;
-    function applyFastPatchWireTable(_gpu,mesh,lod,display){
-      records.push({mesh,display,table:display.wireTable,data:display.data});
-      mesh.splineHighlightOffset=1;
-    }
+    let splineHighlightState=null;
+    function applyFastPatchWireTable(){throw Error('Idle display must use the C++ wire masks');}
     return {records,scene,handleScale,display:()=>splineDisplays.get('surface'),
       install:(data,prepared,displayPlan,current)=>installFastPatch(owner,data,{}, {prepared,displayPlan},current),
       bind:(data,plan)=>setSplineDisplay('surface',data,true,undefined,null,null,null,plan)};
@@ -606,26 +610,46 @@ const data=K.createSplineData({angle:15}),sequence=K.addSplineSequence(data),ids
 for(const point of [[0,0,0],[10,0,1],[10,10,0],[0,10,-1]])ids.push(K.addSplineVertex(data,point));
 for(let i=0;i<4;i++)K.addSplineSegment(data,sequence,ids[i],ids[(i+1)%4],[2,1,i*.2],[-1,-2,-i*.1]);
 const entries=Object.keys(data.segments);
-// Binary control keys remain private to the display and cell caches.
+// Cell signatures retain exact control bits and boundary order.
 {
-  const [key,cells]=Function(keySource+extractFunction(html,'computeFastPatchCellSigs')+
-    ';return [frameSplineSegmentKey,computeFastPatchCellSigs];')();
-  const d=structuredClone(data),e=d.segments[entries[0]],p=d.vertices[e.a],info={mode:'cad'};
+  const cells=Function(keySource+extractFunction(html,'computeFastPatchCellSigs')+
+    ';return computeFastPatchCellSigs;')();
+  const d=structuredClone(data),e=d.segments[entries[0]],p=d.vertices[e.a];
   const a='1:\uD800\u0000',b='2:\uDC00\u0000',r={edge:a},s={edge:b};
   d.segments[a]=d.segments[b]=e;
   const sig=(loops=[[r,s]],n=1)=>cells(d,[{loops}],new Map([[a,0],[b,1]]),[n,1])[0];
-  const base=[key(d,e,info),sig()];
+  const base=sig();
   assert.equal(p[0],0);
   for(const x of [-0,Number.MIN_VALUE,1,1+Number.EPSILON]){
     p[0]=x;
-    assert.notEqual(key(d,e,info),base[0]);assert.notEqual(sig(),base[1]);
+    assert.notEqual(sig(),base);
   }
   p[0]=0;
-  assert.deepEqual([key(d,e,info),sig()],base);
+  assert.equal(sig(),base);
   for(const other of [sig([[s,r]]),sig([[r],[s]]),sig([[{...r,reversed:true},s]]),sig(undefined,2)])
-    assert.notEqual(other,base[1]);
+    assert.notEqual(other,base);
   d.vertices[e.a]=Float64Array.from(p);
-  assert.notEqual(sig(),base[1]);
+  assert.notEqual(sig(),base);
+}
+// Exact slot layout consumed by WGSL, including signed zeros, reversed
+// duplicates, wraparound collisions and sparse lookup from another display.
+{
+  const values=Float32Array.of(-0,0,0,1,0,0, 1,0,0,0,-0,0, 2,0,0,3,0,0, 4,0,0,5,0,0);
+  const slots=new Uint32Array(4),table=frameWasm.splineWire(values,slots);
+  assert.deepEqual([...slots],[5,5,6,7]);
+  assert.deepEqual([...table.slice(40,48)],[0,0,0,1,0x3f800000,0,0,0]);
+  table[8*slots[0]+3]=7;
+  const before=table.slice(),count=4163, source=new Float32Array(6*count);
+  const world=Float64Array.of(1,0,0,0,.5,1,0,0,0,0,1,0,4,-2,1,1);
+  const indices=new Int32Array(count).fill(-2),keys=new Map();
+  for(let i=0;i<count;i++){
+    const x=(i%4)*2-5;
+    source.set([x+1,2,-1,x,2,-1],6*i);
+    if(i%7)keys.set(i,1);
+  }
+  frameWasm.splineWire(source,indices,table,world,keys);
+  for(let i=0;i<count;i++)assert.equal(indices[i],i%7?[5,6,7,-1][i%4]:-2);
+  assert.deepEqual(table,before);
 }
 // A hidden source can be sampled before its parent appears. Only live edits
 // hold an earlier edge count. A stale full-resolution row must never override it.
@@ -633,12 +657,11 @@ const entries=Object.keys(data.segments);
   const scene={meshes:[]},edge=entries[0],fp={mode:'cad',controlStamp:1,fullLod:1,
     edgeMap:new Map([[edge,0]]),lods:new Map([[1,{edgeSubdivs:[2]}]])};
   let editing=false;
-  const {info,batch,key,cache}=Function('scene','FrameSpline','FrameWasmCore',
+  const {info,batch,cache}=Function('scene','FrameSpline','FrameWasmCore',
     keySource+extractFunction(html,'displayPatchInfo')+extractFunction(html,'sampledDisplaySegments')+
-    "const frameNodeByHash=nativeHash=>({nativeHash,type:'spline_patch'}),splineSampleCache=new Map();let splineSampleBytes=0,splineSampleOldest=null;return {info:displayPatchInfo,batch:sampledDisplaySegments,key:frameSplineSegmentKey,cache:splineSampleCache};")
+    "const frameNodeByHash=nativeHash=>({nativeHash,type:'spline_patch'}),splineSampleCache=new Map();let splineSampleBytes=0,splineSampleOldest=null;return {info:displayPatchInfo,batch:sampledDisplaySegments,cache:splineSampleCache};")
     (scene,{isEditing:()=>editing,patchConfig:()=>({mode:'cad'})},globalThis.frameWasm);
-  const sample=(d,id,k,p)=>batch(d,[id],p,new Map([[id,k]]))[0].samples;
-  const get=()=>{const p=info('patch');return sample(data,edge,key(data,data.segments[edge],p),p);};
+  const get=()=>batch(data,[edge],info('patch'),null,null,false,true)[0].samples;
   const before=get(),plan={edgeMap:fp.edgeMap};
   scene.meshes.push({hashId:'patch',fastPatch:fp});
   assert.ok(before.length>3);
@@ -656,31 +679,49 @@ const entries=Object.keys(data.segments);
   assert.equal(get(),before);
   // Changes to controls and held counts produce distinct samples. Displays
   // own their Maps and can retain immutable rows after shared-cache eviction.
-  const direct=(d,id,p)=>key(d,d.segments[id],p);
-  const active=info('patch'),keys=new Map(entries.map(id=>[id,direct(data,id,active)]));
-  const mixed=batch(data,entries,active,keys);
+  const active=info('patch'),mixed=batch(data,entries,active,null,null,false,true);
   assert.equal(mixed[0].samples,before);
   assert.deepEqual(mixed.map(row=>row.id),entries);
-  const display={ranges:new Map(),samples:new Map(mixed.map(row=>[row.id,row.samples])),edgeKeys:keys};
-  const authored=batch(data,entries,null,null,null,{...display,edgeKeys:new Map()});
+  const display={ranges:new Map(mixed.map(row=>[row.id,{key:row.key}])),samples:new Map(mixed.map(row=>[row.id,row.samples]))};
+  const authored=batch(data,entries,null,null,display);
   assert.deepEqual(authored.map(row=>row.samples),entries.map(id=>K.sampleSplineSegment(data,id)));
-  assert.notEqual(authored[0].key,keys.get(edge));
-  // Keep the test light while simulating a run of large cache entries.
-  const fake=Array.from({length:100},(_,i)=>({i,length:512*1024}));
-  for(const token of fake)sample(data,edge,token,info('patch'));
-  assert.deepEqual([...cache.keys()],fake.slice(-7),'Eviction keeps the newest rows across repeated turnover');
-  const unchanged=batch(data,entries,active,null,null,display);
+  assert.notEqual(authored[0].key,mixed[0].key);
+  assert.deepEqual(batch(data,entries,active,null,display,true),[]);
+  const marker=structuredClone(data),v=marker.vertices[marker.segments[edge].a];
+  assert.ok(Object.is(v[0],0));
+  for(const x of [-0,Number.MIN_VALUE,1,1+Number.EPSILON]){
+    v[0]=x;
+    const row=batch(marker,[edge],active,null,display,true)[0];
+    assert.notEqual(row.samples,before);
+    assert.ok(Object.is(row.key.controls[0],x));
+  }
+  const original=mixed[0].key;
+  cache.set(original.tag,mixed[1].key);
+  assert.deepEqual(get(),before,'A colliding cache entry never supplies another curve');
+  cache.set(original.tag,original);
+  // Real Organic packets cross the shared cache budget and multiple scratch pages.
+  const many=structuredClone(data),ids=[],retained=[];
+  for(let i=0;i<512;i++){
+    const id='copy:'+i;
+    many.segments[id]={...many.segments[edge],id,ha:[2+i,1,0]};
+    ids.push(id);
+  }
+  const size=256;
+  for(const row of batch(many,ids,{mode:'organic',subdiv:size},null,null,false,true))retained.push(row.key);
+  const kept=Math.floor(8*1024*1024/retained[0].bytes);
+  assert.deepEqual([...cache.keys()],retained.slice(-kept).map(k=>k.tag),'Repeated turnover retains the newest rows');
+  const unchanged=batch(data,entries,active,null,display);
   for(const row of unchanged)assert.equal(row.samples,display.samples.get(row.id));
   const moved=structuredClone(data);
   moved.segments[edge].hb[1]+=.125;
-  const updated=batch(moved,[edge],active,null,null,display)[0];
+  const updated=batch(moved,[edge],active,null,display)[0];
   assert.notEqual(updated.samples,before);
   assert.equal(display.samples.get(edge),before);
   assert.deepEqual(updated.samples,globalThis.frameWasm.sampleSplineEdges(moved,[{id:edge,count:0,kind:1}])[0]);
   const twin=structuredClone(moved);
   twin.segments.copy={...twin.segments[edge],id:'copy'};
   twin.segments.copy.ha[1]+=1;
-  const pair=batch(twin,[edge,'copy'],active,null,null,display);
+  const pair=batch(twin,[edge,'copy'],active,null,display);
   assert.equal(pair[0].samples,pair[1].samples,'Identical controls in one packet share an immutable result');
   // An angular chord cuts this triangular hole. The arch itself clears it.
   const d=K.createSplineData({angle:45});
@@ -692,7 +733,7 @@ const entries=Object.keys(data.segments);
   const rim=ring([[-6,0,0],[6,0,0],[6,-4,0],[-6,-4,0]]);
   const hole=ring([[0,.3,0],[-.25,-1,0],[.25,-1,0]]),id=rim[0].edge,e=d.segments[id];
   e.ha=[4,1,0];e.hb=[-4,1,0];
-  const read=()=>{const p=info('patch');return sample(d,id,key(d,e,p),p);};
+  const read=()=>batch(d,[id],info('patch'),null,null,false,true)[0].samples;
   scene.meshes.length=0;
   const free=read();
   assert.equal(free.length,2);
@@ -762,7 +803,10 @@ const entries=Object.keys(data.segments);
     assert.equal(display,test.display());
     assert.equal(last.mesh,test.scene.meshes[0]);
     assert.equal(last.data,moved);
-    assert.equal(last.table,display.wireTable);
+    assert.equal(last.display,display);
+    assert.equal(last.table,null);
+    assert.equal(last.mesh.wireHighlightTable,null);
+    assert.equal(last.mesh.wireDisplayVersion,display.wireVersion||0);
     if(i>1)assert.equal(display,prior,'Matching controls retain the display allocation');
     const sample=display.samples.get(entries[0]);
     assert.deepEqual(sample,core.sampleSplineEdges(moved,[{id:entries[0],kind:1,count:0}])[0]);

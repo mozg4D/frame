@@ -15,6 +15,7 @@
 #include "geometry/source_accuracy.hpp"
 #include "geometry/spline_authoring.hpp"
 #include "geometry/spline_bevel.hpp"
+#include "geometry/spline_edit.hpp"
 #include "geometry/spline_generators.hpp"
 #include "geometry/spline_line_cut.hpp"
 #include "geometry/spline_outline.hpp"
@@ -36,6 +37,7 @@
 #include "io/mesh_io.hpp"
 #include "io/gltf_io.hpp"
 #include "io/radiance.hpp"
+#include "scene/morph_math.hpp"
 #include "scene/morph_physics.hpp"
 #include "scene/cloner.hpp"
 
@@ -1892,17 +1894,48 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_controls_v1(
     using namespace frame::fast_patch;
     static_assert(sizeof(ControlBounds) == 9 * sizeof(double) && sizeof(frame::Vec3d) == 3 * sizeof(double));
     static_assert(sizeof(frame::Vec4f) == 4 * sizeof(float) && alignof(frame::Vec4f) == alignof(uint32_t));
-    const bool organic = flags & 1u, sparse = flags & 2u, fit = flags & 4u;
-    const uint64_t need = 18ull + (sparse ? 11ull : 10ull) * nv + (organic ? 38ull : 22ull) * ne;
-    if (flags & ~7u || (sparse && (!nv || fit)) || words != need ||
+    const bool organic = flags & 1u, sparse = flags & 2u, fit = flags & 4u, morph = flags & 8u;
+    const uint32_t angles = fit && !organic ? ne : 0;
+    const uint64_t need = 18ull + (sparse ? 11ull : 10ull) * nv + (organic ? 38ull : 22ull) * ne + 2ull * angles;
+    if (flags & ~15u || (sparse && (!nv || fit || morph)) || words < need ||
+        morph != (words != need) || (words - need) % 8u ||
         !readableRange(p, words, sizeof(uint32_t), alignof(double))) return 0;
     auto* bounds = reinterpret_cast<ControlBounds*>(p);
-    const auto* positions = reinterpret_cast<const frame::Vec3d*>(p + 18);
+    auto* positions = reinterpret_cast<frame::Vec3d*>(p + 18);
     auto* ends = p + 18 + 6 * nv + 12 * ne;
     const uint32_t ids = sparse ? nv : 0;
+    const auto* angleRows = reinterpret_cast<const double*>(ends + 2 * ne);
+    auto* output = ends + 2 * ne + ids + 2 * angles;
+    if (morph) {
+        // Each four-double pose header is followed by its relative control deltas.
+        // Apply directly to the existing transient Float64 upload before rebasing.
+        const size_t controls = nv + 2u * ne;
+        const auto* cursor = reinterpret_cast<const double*>(output);
+        output += words - need;
+        const auto* end = reinterpret_cast<const double*>(output);
+        while (cursor < end) {
+            const double size = cursor[3];
+            if (!(size >= 0 && size <= (end - cursor) / 4 - 1 && size == std::trunc(size))) return 0;
+            const auto count = static_cast<size_t>(size);
+            bool valid = true;
+            if (!frame::morph_math::applyLinearSplinePose(cursor[0], cursor[1], cursor[2], count,
+                [&](size_t j) -> frame::morph_math::SplineDelta {
+                    const auto* row = cursor + 4 + j * 4;
+                    const double id = row[0];
+                    if (!(id >= 0 && id < controls && id == std::trunc(id))) {
+                        valid = false;
+                        return {};
+                    }
+                    return {positions + static_cast<size_t>(id), {row[1], row[2], row[3]}};
+                }) || !valid) return 0;
+            cursor += 4 + count * 4;
+        }
+        for (size_t i = 0; i < controls; ++i)
+            if (!frame::morph_math::displayPoint(positions[i], 1.)) return 0;
+    }
     const PatchControls input{{positions, nv}, {ends, 2 * ne}, {}, {positions + nv, 2 * ne},
-                              {ends + 2 * ne, ids}, organic};
-    auto* out = reinterpret_cast<frame::Vec4f*>(ends + 2 * ne + ids);
+                              {ends + 2 * ne, ids}, organic, {angleRows, angles}};
+    auto* out = reinterpret_cast<frame::Vec4f*>(output);
     if (!packControls(input, {out, nv}, {out + nv, input.edgeRows()}, bounds, fit)) return 0;
     return bounds->shifted() ? 2u : 1u;
 }
@@ -1949,17 +1982,49 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_jobs_v1(uint32_t* p, uint32_t w
 // edges the packet starts with a point count per edge. Supplied knots occupy
 // the start of each edge's own output span. A short packet returns the total
 // required point count. Its contents must be discarded before retrying.
-struct WasmSplineSampleRow {
-    frame::Vec3d points[4];
-    double angle, count;
+using DisplayControls = frame::spline_edit::SplineDisplayControls;
 
+struct WasmSplineSampleRow : DisplayControls {
+    static bool validCount(double n) { return n >= 0 && n <= UINT32_MAX && n == std::floor(n); }
     bool valid() const {
-        if (!std::isfinite(angle) || !(count >= 0 && count <= UINT32_MAX && count == std::floor(count))) return false;
+        if (!std::isfinite(angle) || !validCount(count)) return false;
         for (const auto& p : points)
             if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
         return true;
     }
 };
+// The browser owns sample objects. Hashes select candidates only. Every
+// candidate, even one retained after eviction, must pass the same exact
+// controls comparison as SplineDisplay::segment.
+struct WasmDisplayMatch {
+    WasmSplineSampleRow value;
+    DisplayControls prior;
+    double tag, count, kind;
+};
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_display_v1(WasmDisplayMatch* rows, uint32_t count, uint32_t kind,
+                                                        uint32_t cache, uint32_t knots) {
+    static_assert(sizeof(WasmDisplayMatch) == 31 * sizeof(double));
+    if (!count || (kind != 1 && kind != 2 && kind != 4 && kind != 5) ||
+        !readableRange(rows, count, sizeof(*rows), alignof(double))) return 0;
+    const std::span requests{rows, count};
+    for (const auto& row : requests)
+        if (!WasmSplineSampleRow::validCount(row.count) || (kind != 1 && row.count != 0) ||
+            !(cache ? row.value.valid() : WasmSplineSampleRow::validCount(row.value.count)) ||
+            (kind == 2 ? row.value.count == 0 : kind > 2 && row.value.count != 0)) return 0;
+    for (auto& row : requests) {
+        const uint32_t n = uint32_t(row.value.count);
+        const auto plan = frame::SplineDisplayPlan::resolve(kind == 1 ? n : 0, kind == 2 ? n : 0, uint32_t(row.count), knots);
+        row.kind = plan.replay ? 3. : kind;
+        row.count = plan.count;
+        if (!cache) continue;
+        if (row.tag != 0 && row.value == row.prior) { row.tag = 0; continue; }
+        uint64_t hash = 0x9e3779b97f4a7c15ULL ^ kind;
+        for (const auto word : std::bit_cast<std::array<uint64_t, 14>>(row.value))
+            hash = std::rotl(hash ^ word, 17) * 0x9e3779b185ebca87ULL;
+        row.tag = double((hash >> 12) + 1);
+    }
+    return 1;
+}
 FRAME_WASM_EXPORT uint32_t frame_wasm_spline_samples_v1(const WasmSplineSampleRow* controls, uint32_t rows,
                                                         uint32_t kind, double* output, uint32_t capacity) {
     using namespace frame::fast_patch;
@@ -2049,6 +2114,60 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_samples_v1(const WasmSplineSampleRo
         total += static_cast<uint32_t>(n);
     }
     return total;
+}
+
+// Build in a transient packet. Projected queries retain only unresolved
+// source lines and transfer their next contiguous candidate windows.
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_wire_v1(uint32_t* words, uint32_t count, uint32_t slots, uint32_t phase,
+                                                     uint32_t* cells, uint32_t width) {
+    using frame::spline_edit::SplineWireProbe;
+    if (slots < 2 || !std::has_single_bit(slots)) return 0;
+    const auto mask = slots - 1;
+    if (phase == 3) {
+        // [line count, span references, line ranges, slots] compacts in place.
+        if (!readableRange(words, 1, 4, 4)) return 0;
+        const uint32_t lines = words[0];
+        if (!readableRange(words, 1ull + 2ull*count + 2ull*width + lines, 4, 4)) return 0;
+        const auto* refs = words + 1;
+        const auto* ranges = refs + 2*count;
+        return SplineWireProbe::linkPatch({words, count+1}, {refs, 2*count}, {ranges, 2*width},
+                                          {ranges + 2*width, lines}, mask);
+    }
+    if (!count) return 0;
+    if (!phase) {
+        if (count > slots / 2 ||
+            !readableRange(words, uint64_t(count) * 6 + uint64_t(slots) * 8, 4, 4)) return 0;
+        auto* table = words + count * 6;
+        std::fill_n(table, slots * 8, 0u);
+        for (uint32_t i = 0; i < count; ++i) {
+            SplineWireProbe request;
+            std::copy_n(words + i * 6, 6, request.words.begin());
+            request.start(mask, nullptr);
+            while (request.first)
+                if (!request.visit(std::span<uint32_t, 8>(table + request.slot * 8, 8), mask, true)) return 0;
+            words[i] = request.slot;
+        }
+    } else if (phase == 1) {
+        if (!readableRange(words, 32 + uint64_t(count) * 8, 4, 8)) return 0;
+        frame::Mat4d matrix;
+        std::memcpy(matrix.m, words, sizeof(matrix.m));
+        auto* requests = reinterpret_cast<SplineWireProbe*>(words + 32);
+        for (auto& q : std::span{requests, count}) q.start(mask, &matrix);
+    } else {
+        static_assert(sizeof(SplineWireProbe) == 32);
+        if (phase != 2 || !width || width > slots ||
+            !readableRange(words, count, 32, 4) ||
+            !readableRange(cells, uint64_t(count) * width, 32, 4)) return 0;
+        const uint64_t a = reinterpret_cast<uintptr_t>(words), b = reinterpret_cast<uintptr_t>(cells);
+        if (a < b + uint64_t(count) * width * 32 && b < a + uint64_t(count) * 32) return 0;
+        for (auto& q : std::span{reinterpret_cast<SplineWireProbe*>(words), count}) {
+            if (q.slot >= slots || !q.first || q.first > slots) return 0;
+            for (uint32_t k = 0; k < width && q.first; ++k)
+                if (!q.visit(std::span<uint32_t, 8>(cells + k * 8, 8), mask, false)) return 0;
+            cells += width * 8;
+        }
+    }
+    return 1;
 }
 
 static uint32_t compilePatchPlan(const frame::fast_patch::FastPatchCageInput& cage,

@@ -83,39 +83,91 @@ inline float3 frameEquirectToDir(float2 uv) {
     return float3(cos(phi) * st, cos(theta), sin(phi) * st);
 }
 
-// --- Orthonormal Basis (Duff et al. 2017) & GGX VNDF / Cosine-Hemisphere Sampling ---
-inline void frameBuildOrthonormalBasis(float3 n, out float3 t, out float3 b) {
+// --- Orthonormal Basis (Duff et al. 2017) & GGX VNDF / Cosine-Hemisphere / Cone / Sphere Sampling ---
+struct FrameOnb {
+    float3 t;
+    float3 b;
+    float3 n;
+};
+
+inline FrameOnb frameMakeOnb(float3 n) {
     float s = (n.z >= 0.0f) ? 1.0f : -1.0f;
     float a = -1.0f / (s + n.z);
     float c = n.x * n.y * a;
-    t = float3(1.0f + s * n.x * n.x * a, s * c, -s * n.x);
-    b = float3(c, s + n.y * n.y * a, -n.y);
+    FrameOnb onb;
+    onb.t = float3(1.0f + s * n.x * n.x * a, s * c, -s * n.x);
+    onb.b = float3(c, s + n.y * n.y * a, -n.y);
+    onb.n = n;
+    return onb;
+}
+
+inline void frameBuildOrthonormalBasis(float3 n, out float3 t, out float3 b) {
+    FrameOnb onb = frameMakeOnb(n);
+    t = onb.t;
+    b = onb.b;
+}
+
+inline float3 frameSampleCosineHemisphereLocal(float u1, float u2) {
+    float r = sqrt(saturate(u1));
+    float phi = 2.0f * FRAME_PI * u2;
+    return float3(r * cos(phi), r * sin(phi), sqrt(max(0.0f, 1.0f - u1)));
 }
 
 inline float3 frameSampleCosineHemisphere(float3 N, float u1, float u2, out float pdf) {
-    float r = sqrt(saturate(u1));
-    float phi = 2.0f * FRAME_PI * u2;
-    float x = r * cos(phi);
-    float y = r * sin(phi);
-    float z = sqrt(max(0.0f, 1.0f - u1));
-    float3 T, B;
-    frameBuildOrthonormalBasis(N, T, B);
-    pdf = max(z * FRAME_INV_PI, 1e-6f);
-    return normalize(T * x + B * y + N * z);
+    float3 l = frameSampleCosineHemisphereLocal(u1, u2);
+    FrameOnb onb = frameMakeOnb(N);
+    pdf = max(l.z * FRAME_INV_PI, 1e-6f);
+    return normalize(onb.t * l.x + onb.b * l.y + N * l.z);
 }
 
-// Dupuy & Benyoub (2023) Spherical-Cap GGX VNDF microfacet normal sampling
-inline float3 frameSampleGgxVndf(float3 N, float3 V, float alpha, float u1, float u2) {
-    float3 T, B;
-    frameBuildOrthonormalBasis(N, T, B);
-    float3 Ve = float3(dot(V, T), dot(V, B), max(dot(V, N), 1e-4f));
+// Dupuy & Benyoub (2023) Spherical-Cap GGX VNDF microfacet normal sampling (local space, +Z normal)
+inline float3 frameSampleGgxVndfLocal(float3 Ve, float alpha, float u1, float u2) {
     float3 Vh = normalize(float3(alpha * Ve.x, alpha * Ve.y, Ve.z));
     float phi = 2.0f * FRAME_PI * u1;
     float z = (1.0f - u2) * (1.0f + Vh.z) - Vh.z;
     float sinTheta = sqrt(saturate(1.0f - z * z));
     float3 Nh = float3(sinTheta * cos(phi), sinTheta * sin(phi), z) + Vh;
-    float3 Ne = normalize(float3(alpha * Nh.x, alpha * Nh.y, max(1e-6f, Nh.z)));
-    return normalize(T * Ne.x + B * Ne.y + N * Ne.z);
+    return normalize(float3(alpha * Nh.x, alpha * Nh.y, max(1e-6f, Nh.z)));
+}
+
+inline float3 frameSampleGgxVndf(float3 N, float3 V, float alpha, float u1, float u2) {
+    FrameOnb onb = frameMakeOnb(N);
+    float3 Ve = float3(dot(V, onb.t), dot(V, onb.b), max(dot(V, N), 1e-4f));
+    float3 Ne = frameSampleGgxVndfLocal(Ve, alpha, u1, u2);
+    return normalize(onb.t * Ne.x + onb.b * Ne.y + N * Ne.z);
+}
+
+inline float3 frameSampleUniformSphere(float u1, float u2) {
+    float cz = 1.0f - 2.0f * u1;
+    float sz = sqrt(max(0.0f, 1.0f - cz * cz));
+    float phi = 2.0f * FRAME_PI * u2;
+    return float3(sz * cos(phi), sz * sin(phi), cz);
+}
+
+inline float3 frameSampleUniformCone(float3 axis, float cosHalfAngle, float u1, float u2) {
+    FrameOnb onb = frameMakeOnb(axis);
+    float cosTheta = lerp(cosHalfAngle, 1.0f, u1);
+    float sinTheta = sqrt(max(0.0f, 1.0f - cosTheta * cosTheta));
+    float phi = 2.0f * FRAME_PI * u2;
+    return normalize(onb.t * (cos(phi) * sinTheta) + onb.b * (sin(phi) * sinTheta) + axis * cosTheta);
+}
+
+// Ray Tracing Gems Ch. 6 integer-ULP ray origin offset.
+// unitScale = 1.0 for millimetre coordinates (Web), 0.001 for metre coordinates (DXR).
+inline float3 frameOffsetRay(float3 p, float3 n, float unitScale) {
+    int3 offset = int3(n * 256.0f);
+    float3 shifted = float3(
+        asfloat(asint(p.x) + (p.x < 0.0f ? -offset.x : offset.x)),
+        asfloat(asint(p.y) + (p.y < 0.0f ? -offset.y : offset.y)),
+        asfloat(asint(p.z) + (p.z < 0.0f ? -offset.z : offset.z))
+    );
+    float originThresh = 0.03125f * unitScale;
+    float originStep   = 1.5258789e-5f * unitScale;
+    return float3(
+        abs(p.x) < originThresh ? (p.x + originStep * n.x) : shifted.x,
+        abs(p.y) < originThresh ? (p.y + originStep * n.y) : shifted.y,
+        abs(p.z) < originThresh ? (p.z + originStep * n.z) : shifted.z
+    );
 }
 
 #include "frame_studio.h"
@@ -126,6 +178,11 @@ inline float3 frameEvalStudioDome(float3 dir, bool includeDefaultPanels) {
 }
 
 // --- GGX Microfacet BRDF + Multi-Scattering Energy Compensation ---
+inline float3 frameDielectricF0(float3 base, float metal, float ior) {
+    float r0 = (ior - 1.0f) / max(1e-4f, ior + 1.0f);
+    return lerp(float3(r0 * r0, r0 * r0, r0 * r0), base, metal);
+}
+
 inline float3 fresnelSchlick(float cosT, float3 f0) {
     float m  = saturate(1.0f - cosT);
     float m2 = m * m;
@@ -175,9 +232,63 @@ inline float evalSmartGlassFresnel(float cosT, float ior, bool frontFace, bool i
     return isThinGlass ? ((2.0f * fDiel) / max(1e-4f, 1.0f + fDiel)) : fDiel;
 }
 
+inline float3 frameSurfaceFresnel(float cosT, float3 f0, float3 base, float metal,
+                                  float ior, float transmission, bool frontFace, bool isClosed) {
+    if (transmission <= 0.0f) return fresnelSchlick(cosT, f0);
+    float fGlass = evalSmartGlassFresnel(cosT, ior, frontFace, isClosed);
+    return lerp(float3(fGlass, fGlass, fGlass), fresnelSchlick(cosT, base), metal);
+}
+
 inline float3 evalSmartGlassAbsorption(float3 baseColor, float distanceMm, float absorptionScale) {
     float3 sigma = -log(max(baseColor, float3(0.02f, 0.02f, 0.02f))) * absorptionScale;
     return exp(-sigma * max(distanceMm, 0.0f));
+}
+
+struct FrameSmartGlassTransmit {
+    float3 dir;
+    float3 tint;
+    bool   isTir;
+    bool   togglesInside;
+};
+
+inline FrameSmartGlassTransmit frameEvalSmartGlassTransmit(
+    float3 V, float3 H, float3 shadingN, float3 geoN,
+    float3 baseColor, float rough, float ior,
+    bool frontFace, bool isClosed) {
+    FrameSmartGlassTransmit r;
+    r.isTir = false;
+    r.togglesInside = false;
+    if (!isClosed) {
+        float3 L = -V;
+        if (rough >= 0.03f && ior > 1.001f) {
+            float3 cand = normalize(-V - (H - shadingN) * min(1.5f, ior - 1.0f));
+            if (dot(cand, -geoN) > 0.01f) L = cand;
+        }
+        r.dir  = L;
+        r.tint = lerp(float3(1.0f, 1.0f, 1.0f), baseColor, 0.35f);
+        return r;
+    }
+    float vh  = max(0.0f, dot(V, H));
+    float eta = frontFace ? (1.0f / ior) : ior;
+    float k   = 1.0f - eta * eta * max(0.0f, 1.0f - vh * vh);
+    if (k < 0.0f) {
+        r.dir   = normalize(reflect(-V, H));
+        r.tint  = float3(1.0f, 1.0f, 1.0f);
+        r.isTir = true;
+        return r;
+    }
+    r.dir           = normalize(-V * eta + H * (eta * vh - sqrt(k)));
+    r.tint          = float3(1.0f, 1.0f, 1.0f);
+    r.togglesInside = true;
+    return r;
+}
+
+inline float3 frameSssStepAlbedo(float3 baseColor) {
+    return lerp(float3(0.92f, 0.92f, 0.92f), sqrt(max(baseColor, float3(0.02f, 0.02f, 0.02f))), 0.35f);
+}
+
+inline float frameSssSampleFreeFlight(float u, float mfp) {
+    return -log(max(1e-4f, 1.0f - u)) * mfp;
 }
 
 // --- Smart SSS Thin Back-Scattering & Slab Attenuation ---
@@ -219,53 +330,85 @@ struct FrameMaterialParams {
     bool   isClosed;
 };
 
-inline float3 evalBrdfDirect(FrameMaterialParams m, float3 N, float3 V, float3 L) {
+struct FrameBrdfFront {
+    float3 value;
+    float  pdfSpec;
+};
+
+inline FrameBrdfFront frameEvalBrdfFront(
+    float3 base, float rough, float metal, float ior, float transmission,
+    bool frontFace, bool isClosed, float frontDiffScale,
+    float3 N, float3 V, float3 L) {
     float nv    = max(1e-4f, dot(N, V));
-    float nlRaw = dot(N, L);
-    float rough = clamp(m.rough, 0.02f, 1.0f);
-    float alpha = max(0.0004f, rough * rough);
+    float nl    = max(0.0f, dot(N, L));
+    float r     = clamp(rough, 0.02f, 1.0f);
+    float alpha = max(0.0004f, r * r);
     float a2    = alpha * alpha;
-    float r0    = (m.ior - 1.0f) / max(1e-4f, m.ior + 1.0f);
-    float3 f0   = lerp(float3(r0 * r0, r0 * r0, r0 * r0), m.base, m.metal);
-    float diffWeight = (1.0f - m.metal) * (1.0f - m.transmission);
+    float3 f0   = frameDielectricF0(base, metal, ior);
+    float diffWeight = (1.0f - metal) * (1.0f - transmission);
+
+    float3 H  = normalize(V + L);
+    float  nh = max(0.0f, dot(N, H));
+    float  vh = max(0.0f, dot(V, H));
+    float3 F  = frameSurfaceFresnel(vh, f0, base, metal, ior, transmission, frontFace, isClosed);
+    float  D  = ggxD(nh, a2);
+    float  G2 = ggxG2(nv, nl, a2);
+    float  G1v = ggxG1(nv, a2);
+    float3 multiScale = ggxMultiScatterScale(f0, r, nv);
+    float3 spec = (F * (D * G2 / max(1e-6f, 4.0f * nv * nl))) * multiScale;
+    float3 diff = (float3(1.0f, 1.0f, 1.0f) - F) * base * (diffWeight * frontDiffScale * FRAME_INV_PI);
+
+    FrameBrdfFront res;
+    res.value   = (diff + spec) * nl;
+    res.pdfSpec = (G1v * D) / max(1e-6f, 4.0f * nv);
+    return res;
+}
+
+inline float3 evalBrdfDirect(FrameMaterialParams m, float3 N, float3 V, float3 L) {
+    float nlRaw   = dot(N, L);
+    float sssThin = 0.5f * m.sss * (1.0f - m.metal);
 
     // Opposite-side Smart SSS thin scattering (foliage cards / translucent shells)
     if (nlRaw <= 0.0f) {
-        float sssThin = 0.5f * m.sss * (1.0f - m.metal);
+        float diffWeight = (1.0f - m.metal) * (1.0f - m.transmission);
         if (sssThin > 0.0f && diffWeight > 0.0f) {
+            float nv = max(1e-4f, dot(N, V));
             float nlBack = max(0.0f, -nlRaw);
-            float3 Fv = fresnelSchlick(nv, f0);
+            float3 Fv = fresnelSchlick(nv, frameDielectricF0(m.base, m.metal, m.ior));
             return (float3(1.0f, 1.0f, 1.0f) - Fv) * m.base * (diffWeight * sssThin * FRAME_INV_PI * nlBack);
         }
         return float3(0.0f, 0.0f, 0.0f);
     }
 
-    float nl = nlRaw;
-    float3 H = normalize(V + L);
-    float nh = max(0.0f, dot(N, H));
-    float vh = max(0.0f, dot(V, H));
-
-    float3 F = fresnelSchlick(vh, f0);
-    if (m.transmission > 0.0f) {
-        float fGlass = evalSmartGlassFresnel(vh, m.ior, true, m.isClosed);
-        F = lerp(float3(fGlass, fGlass, fGlass), fresnelSchlick(vh, m.base), m.metal);
-    }
-    float D  = ggxD(nh, a2);
-    float G2 = ggxG2(nv, nl, a2);
-    float3 multiScale = ggxMultiScatterScale(f0, rough, nv);
-    float3 spec = (F * (D * G2 / max(1e-6f, 4.0f * nv * nl))) * multiScale;
-
-    float sssThin = 0.5f * m.sss * (1.0f - m.metal);
     float frontDiffScale = sssThin > 0.0f ? (1.0f - sssThin) : 1.0f;
-    float3 diff = (float3(1.0f, 1.0f, 1.0f) - F) * m.base * (diffWeight * frontDiffScale * FRAME_INV_PI);
-    return (diff + spec) * nl;
+    return frameEvalBrdfFront(
+        m.base, m.rough, m.metal, m.ior, m.transmission,
+        true, m.isClosed, frontDiffScale, N, V, L).value;
+}
+
+// --- 5x5 B-Spline A-Trous Spatial Denoiser Kernel & Joint Edge-Stopping Weights ---
+inline float frameAtrousBSpline1D(int d) {
+    int ad = abs(d);
+    return ad == 0 ? 0.375f : (ad == 1 ? 0.25f : 0.0625f);
+}
+
+inline float frameAtrousBSplineWeight(int dx, int dy) {
+    return frameAtrousBSpline1D(dx) * frameAtrousBSpline1D(dy);
+}
+
+inline float frameAtrousEdgeWeight(float planeRatio,
+                                   float3 cNorm, float3 sNorm, float phiNormal,
+                                   float cRough, float sRough, float roughScale,
+                                   float cLum, float sLum, float phiLuma) {
+    float wPlane = exp(-planeRatio);
+    float wNorm  = pow(max(0.0f, dot(cNorm, sNorm)), phiNormal);
+    float wRough = exp(-abs(cRough - sRough) * roughScale);
+    float wLum   = exp(-abs(cLum - sLum) / max(phiLuma, 1e-4f));
+    return wPlane * wNorm * wRough * wLum;
 }
 
 // --- Octahedral Normal 16-bit Signed Codec ---
-inline float3 frameUnpackOctNormal16(uint packed) {
-    int ix = int(packed << 16) >> 16;
-    int iy = int(packed) >> 16;
-    float2 o = float2(float(ix), float(iy)) * (1.0f / 32767.0f);
+inline float3 frameDecodeOctNormal(float2 o) {
     float3 n = float3(o.x, o.y, 1.0f - abs(o.x) - abs(o.y));
     if (n.z < 0.0f) {
         float2 signNotZero = float2(n.x >= 0.0f ? 1.0f : -1.0f, n.y >= 0.0f ? 1.0f : -1.0f);
@@ -274,7 +417,14 @@ inline float3 frameUnpackOctNormal16(uint packed) {
     return normalize(n);
 }
 
-inline uint framePackOctNormal16(float3 n) {
+inline float3 frameUnpackOctNormal16(uint packed) {
+    int ix = asint(packed << 16u) >> 16;
+    int iy = asint(packed) >> 16;
+    float2 o = clamp(float2(float(ix), float(iy)) * (1.0f / 32767.0f), float2(-1.0f, -1.0f), float2(1.0f, 1.0f));
+    return frameDecodeOctNormal(o);
+}
+
+inline float2 frameEncodeOctNormal(float3 n) {
     float l = abs(n.x) + abs(n.y) + abs(n.z);
     float2 o = float2(0.0f, 0.0f);
     if (l > 1e-20f) {
@@ -284,6 +434,11 @@ inline uint framePackOctNormal16(float3 n) {
             o = (1.0f - abs(o.yx)) * signNotZero;
         }
     }
+    return o;
+}
+
+inline uint framePackOctNormal16(float3 n) {
+    float2 o = frameEncodeOctNormal(n);
     int ix = int(clamp(round(o.x * 32767.0f), -32767.0f, 32767.0f));
     int iy = int(clamp(round(o.y * 32767.0f), -32767.0f, 32767.0f));
     return (uint(ix) & 0xFFFFu) | ((uint(iy) & 0xFFFFu) << 16u);

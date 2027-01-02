@@ -5,6 +5,8 @@
 #include "geometry/spline_authoring.hpp"
 #include "geometry/fast_patch_topology.hpp"
 
+#include <array>
+#include <bit>
 #include <unordered_map>
 
 #include <functional>
@@ -83,6 +85,28 @@ SplineCageData makeSplineWithHole(f64 outerRadius = 1.2, f64 innerRadius = 0.55,
 // =============================================================================
 
 Vec3d evalCubic(Vec3d p0, Vec3d h0Rel, Vec3d h1Rel, Vec3d p1, f64 t);
+
+// Same identity for sampled rows in desktop picking and the browser display.
+// Compare all control bits, including the sign of zero, before reusing a span.
+struct SplineDisplayControls {
+    Vec3d points[4]; // P0, P3, relative handles
+    f64 angle, count;
+    bool operator==(const SplineDisplayControls& other) const noexcept {
+        using Bits = std::array<u64, 14>;
+        return std::bit_cast<Bits>(*this) == std::bit_cast<Bits>(other);
+    }
+};
+
+// The WebGPU table stores two vec4 words per undirected segment. Sparse
+// selection probes the retained host rows without transferring the table.
+struct SplineWireProbe {
+    std::array<u32, 6> words;
+    u32 slot, first;
+    void start(u32 mask, const Mat4d* transform);
+    bool visit(std::span<u32, 8> row, u32 mask, bool insert);
+    static bool linkPatch(std::span<u32> out, std::span<const u32> references,
+                          std::span<const u32> ranges, std::span<const u32> slots, u32 mask);
+};
 
 // Retain authored curve samples only. Straight CAD spans borrow their
 // endpoints without one heap allocation per line.
@@ -227,12 +251,6 @@ u32 bevelSplineVertices(SplineCageData& cage,
                         std::span<const u32> vertIndices,
                         f64 radius,
                         bool round = true);
-
-// Bevels 3D spline cage edges in `segIndices` (empty = all) by `size` (round = fillet arc, false = chamfer).
-u32 bevelSplineCageEdges(SplineCageData& cage,
-                         std::span<const u32> segIndices,
-                         f64 size,
-                         bool round = true);
 
 using spline_authoring::TangentMode;
 bool setVertexHandles(SplineCageData& cage, std::span<const u32> vertices, TangentMode mode);

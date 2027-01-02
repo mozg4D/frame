@@ -12,7 +12,7 @@ import {heavyPerformanceChecks, fixtureTransformChecks} from './performance-brow
 import {atomicDisplayBoundsChecks, atomicMaterialReadinessChecks} from '../plugins/atomic/tests/display-bounds.mjs';
 import {hashSaveStreamingChecks, hashParentMembershipChecks} from './hash-cpu.mjs';
 import {
-  fileHostConcurrencyChecks, filePermissionChecks, recentFileChecks,
+  fileHostConcurrencyChecks, filePermissionChecks, projectSyncChecks, recentFileChecks,
   fileHostIdleChecks, fileHostChecks, fileBridgeCPUChecks,
 } from './file-io-cpu.mjs';
 import {
@@ -179,6 +179,7 @@ try {
   report.filePermissionActivation = await runStage('filePermissionActivation', () => filePermissionActivationChecks({executablePath: process.env.FRAME_BROWSER}));
   report.fileHostConcurrency = await runStage('fileHostConcurrency', () => fileHostConcurrencyChecks());
   report.filePermissionCPU = await runStage('filePermissionCPU', () => filePermissionChecks());
+  report.projectSyncCPU = await runStage('projectSyncCPU', () => projectSyncChecks());
   report.recentFilesCPU = await runStage('recentFilesCPU', () => recentFileChecks());
   report.fileHostIdle = await runStage('fileHostIdle', () => fileHostIdleChecks());
   report.fileHostCPU = await runStage('fileHostCPU', () => fileHostChecks());

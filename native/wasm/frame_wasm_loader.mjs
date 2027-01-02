@@ -19,17 +19,16 @@ export async function createActualBrowserFrameWasmBridge(runtime=WebAssembly, ht
   const source=section(html,'const {FrameWasmCore,measureClearance}=(()=>{','// A directional solid field');
   const codec=section(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();');
   const materials=section(html,'// generated material bindings','// end material bindings');
-  const start=new Function('WebAssembly','globalThis','capture',materials+codec+
-    '\nconst hash=createFrameHashCodec();\n'+
-    'const FrameHash={...hash,attachWasm(ops){capture(ops);hash.attachWasm(ops);}};\n'+source+
+  const start=new Function('WebAssembly','globalThis',materials+codec+
+    '\nconst FrameHash=createFrameHashCodec();\n'+source+
     '\nreturn {core:FrameWasmCore,measureClearance};');
   const module=bytes instanceof WebAssembly.Module?bytes:runtime.compile(bytes??embeddedCore(html));
-  let hash, instance;
+  let instance;
   const wasm=Object.create(runtime);
   wasm.instantiate=async(...args)=>instance=await runtime.instantiate(...args);
-  const bridge=start(wasm,{frameStartupModule:module},ops=>{hash=ops;});
+  const bridge=start(wasm,{frameStartupModule:module});
   if(!await bridge.core.ready)throw Error('Frame WASM initialization failed');
-  return {...bridge,hash,exports:instance.exports};
+  return {...bridge,hash:bridge.core.hashCodec,exports:instance.exports};
 }
 
 function workerApi(html,mod) {

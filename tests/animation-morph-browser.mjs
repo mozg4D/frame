@@ -40,6 +40,50 @@ export async function morphTrajectoryChecks(page){
   await call('morph.edit',{id:ui.hash,action:'mode',mode:'Modelling'});await call('view.set',{index:2,single:true,focus:ui.hash,mode:'edge',coordinates:'world'});await call('scene.select',{ids:[ui.hash],mode:'edge'});const at=(await call('view.project',{id:ui.hash,point:[50,0,5]})).screen;await call('selection.pick',{x:at[0],y:at[1]});const shiftHandle=await page.evaluate(()=>frameEngine.gizmoState.handles.find(h=>h.part==='move0')?.suggested);if(!shiftHandle)throw Error('Missing Morph extrusion gizmo');const shiftStarted=performance.now();await page.keyboard.down('Shift');await page.mouse.move(...shiftHandle);await page.mouse.down();await page.mouse.move(shiftHandle[0]+35,shiftHandle[1],{steps:4});await page.mouse.up();await page.keyboard.up('Shift');const shiftState=await call('scene.inspect'),extruded=shiftState.objects.find(n=>n.hash===ui.hash);check('Modelling Shift drag adapts Morph to the new topology',extruded.mesh.vertices===5&&(await call('morph.edit',{id:ui.hash,action:'inspect'})).tag.vertexIds?.length===5,{mesh:extruded.mesh,selection:shiftState.selection,error:await page.locator('#frame-engine-canvas').getAttribute('data-operation-stack'),undo:await page.locator('#frame-engine-canvas').getAttribute('data-undo')});await call('edit.history',{action:'undo'});let reverted=await call('morph.edit',{id:ui.hash,action:'inspect'});check('Native geometry Undo restores Morph control mapping and topology',reverted.object.mesh.vertices===3&&(!reverted.tag.vertexIds||reverted.tag.vertexIds.length===3),reverted.tag.vertexIds);await call('edit.history',{action:'redo'});reverted=await call('morph.edit',{id:ui.hash,action:'inspect'});check('Native geometry Redo restores adapted Morph controls',reverted.object.mesh.vertices===5&&reverted.tag.vertexIds.length===5,reverted.tag.vertexIds);const shiftMs=performance.now()-shiftStarted;timings.push({name:'Morph native extrusion and history',ms:shiftMs,budget:2500});check('Morph extrusion and history complete within 2.5 s',shiftMs<2500,{ms:shiftMs});
   await call('morph.edit',{id:ui.hash,action:'add',name:'Second'});await call('morph.edit',{id:ui.hash,action:'mode',mode:'Solve'});await call('morph.edit',{id:ui.hash,action:'mode',mode:'Edit'});await page.evaluate(async id=>{const n=node(id),p=FrameMorph.tagOf(n).poses[0];await Promise.all([FrameMorph.openPose(n,p),FrameMorph.openPose(n,p)]);},ui.id);await call('animation.seek',{frame:25});check('Overlapping pose switches retain the original scene channels',await page.evaluate(()=>[...FrameMorph.sceneChannels().values()].every(tracks=>[...tracks.keys()].every(path=>!path.startsWith('pose:')))&&frameCurves.morphPose.saved.total===120));await call('morph.edit',{id:ui.hash,action:'mode',mode:'Solve'});check('Leaving a rapidly switched pose restores the scene timeline',(await call('animation.inspect')).total===120&&!(await call('animation.inspect',{id:ui.hash})).channels.some(ch=>ch.path.startsWith('pose:')));
   await page.evaluate(async id=>{const n=node(id),p=FrameMorph.tagOf(n).poses[0];await Promise.all([FrameMorph.openPose(n,p),FrameMorph.mode(n,'Solve')]);},ui.id);check('Leaving Edit during a pending pose switch keeps the requested Solve mode',await page.evaluate(id=>!frameCurves.morphPose&&FrameMorph.tagOf(node(id)).params.mode==='Solve'&&timelineTotal===120,ui.id));
+  // A menu key and a region edit share the exact pose coordinate. Moving
+  // the interval relocates track times without changing authored positions.
+  await clear();
+  const triangle=await call('mesh.create',{vertices:[0,0,10,100,0,0,0,100,0],indices:[0,1,2]});
+  const id=triangle.hash,edit=args=>call('morph.edit',{id,...args});
+  const read=async()=>(await edit({action:'inspect'})).tag.poses[0],step=1e-25;
+  await edit({action:'create'});
+  await edit({action:'add',name:'Touch',interpolation:'Linear'});
+  await edit({action:'key',frame:0,regions:[],min:0,max:step});
+  await edit({action:'mode',mode:'Edit'});
+  const pose=await read(),path='pose:'+pose.id+':0';
+  await call('scene.select',{ids:[id],mode:'vertex',components:[0]});
+  await call('animation.seek',{frame:51});
+  await page.locator('[data-id="'+triangle.id+'"] [data-tag="0"]').click();
+  await call('transform.set',{channel:'position',axis:1,value:5,coordinates:'world'});
+  await page.locator('[data-morph="'+pose.id+'"]').click({button:'right'});
+  await page.getByText('Set morph key',{exact:true}).click();
+  const track=(await call('animation.inspect',{id})).channels.find(ch=>ch.path===path)?.track;
+  check('Menu records the selected Morph point at 51 percent',track?.keys.some(([f])=>f===51),track);
+  await edit({action:'mode',mode:'Solve'});
+  const positions=async expected=>{
+    const p=await read(),q=p.keys.map(k=>k.q);
+    check('Distinct keys preserve original pose units',q.length===expected.length&&expected.every((v,i)=>q[i]===v),q);
+  };
+  const put=(frame,y)=>edit({action:'key',frame,values:{Touch:frame},regions:[
+    {controls:['0'],center:[0,0,10],axis:[0,0,1],angle:0,position:[0,y,0],referenceFrame:true}
+  ]});
+  const verify=async y=>{
+    const pos=(await call('mesh.inspect',{id,vertices:[0]})).vertices[0].position;
+    check('Curves samples the authored Morph key',Math.abs(pos[1]-y)<1e-6,pos);
+  };
+  const first=[0,step*.51],next=[...first,step*.52];
+  await positions(first);
+  await put(51,8);await positions(first);await verify(8);
+  await put(52,9);await positions(next);await verify(9);
+  await edit({action:'options',max:step*2,values:{Touch:25.5}});
+  await verify(8);
+  await call('scene.open',{name:'curve.hash',base64:(await call('scene.export',{includeData:true})).base64});
+  const frames=(await read()).curveMeta['point:0'].map(([f])=>f);
+  check('HASH keeps the fractional Morph key',frames.length===3&&frames[1]===25.5&&frames[2]===26,frames);
+  await edit({action:'mode',mode:'Edit'});
+  await call('animation.key',{id,path,frame:50,value:[0,12,10],interpolation:'hard'});
+  await edit({action:'mode',mode:'Solve'});
+  await positions([...next,step]);await verify(8);
   return {pass:true,checks,timings};
  }catch(error){await page.mouse.up();await page.screenshot({path:fileURLToPath(new URL('./results/morph-trajectories-failure.png',import.meta.url))}).catch(()=>{});return {pass:false,checks,timings,error:error.stack};}
 }
@@ -523,7 +567,16 @@ export async function physicsCancellationChecks(page) {
       const {hash:id}=await frameAI.call('scene.create',{type:'square'});
       ids.push(id);
       await frameAI.call('scene.convert',{id});
-      await frameAI.call('physics.configure',{id,defaultMass:mass,substeps:mass?70001:1,damping:0});
+      const vertex=Object.keys((await frameAI.call('spline.inspect',{id})).data.vertices)[0];
+      const applied=await frameAI.call('api.batch',{commands:[
+        {name:'physics.configure',args:{id,defaultMass:mass,substeps:mass?70001:1,damping:0,groundY:12.5}},
+        {name:'physics.setMasses',args:{id,masses:{[vertex]:mass}}},
+        {name:'physics.configure',args:{id,groundY:null}}
+      ]});
+      if(!applied.ok)throw Error('Failed to apply physics authoring batch');
+      const {config}=await frameAI.call('physics.inspect',{id});
+      if(config.groundY!==null||config.masses[vertex]!==mass||config.defaultMass!==mass||
+          config.damping!==0||config.substeps!==(mass?70001:1))throw Error('Stale physics row in batch');
     }
     return ids;
   });
@@ -542,7 +595,15 @@ export async function physicsCancellationChecks(page) {
   await page.evaluate(id=>frameAI.call('physics.reset',{id}),ids[1]);
   assert.deepEqual(await step(2),direct);
   assert.deepEqual(await snapshot(),expected);
+  assert.equal(await page.evaluate(()=>frameAI.call('physics.step',{steps:Number.MAX_SAFE_INTEGER})
+    .then(()=>null,e=>e.code)),'INVALID_ARGUMENT');
+  assert.deepEqual(await snapshot(),expected);
+  await page.evaluate(()=>frameAI.call('physics.step',{}));
+  const again=await snapshot();
+  assert.deepEqual(again.map(([tag])=>tag.step),expected.map(([tag])=>tag.step+1));
   return {pass:true,checks:[
+    {name:'Batch reads the preceding physics edit and clears only the floor',pass:true},
+    {name:'Counter overflow aborts all trials and releases every cage',pass:true},
     {name:'Escape discards the staged physics of both cages',pass:true},
     {name:'Batched substeps equal two direct steps after cancellation',pass:true}
   ]};

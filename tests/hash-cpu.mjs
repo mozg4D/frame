@@ -62,9 +62,13 @@ const id=i=>i.toString(16).padStart(32,'0'),rows=[];
 for(let i=1;i<=12000;i++)rows.push({id:id(i),type:H.T.uint32,value:new Uint32Array([i,0xffffffff-i])});
 rows.push({id:id(12001),type:H.T.float64,value:new Float64Array([0,-0,Math.PI,Number.MIN_VALUE])},{id:id(12002),type:H.T.text,value:'UTF-8: Ω русский 😀 '.repeat(100)},{id:id(12003),type:H.T.float32,value:new Float32Array([0,-0,1/3,-1e20])});
 const file=new Blob((await Promise.all(rows.map(r=>H.pack(r)))).map(r=>r.blob));let slices=0,reads=0;
+const counters=frameWasm.diagnostics().stats;
 const observed={size:file.size,arrayBuffer:()=>{reads++;return file.arrayBuffer();},slice:(...a)=>{slices++;return file.slice(...a);}},input=H.reader(observed),map=await input.index();assert.equal(map.size,rows.length);
 for(const row of rows){const value=await input.read(map.get(row.id));assert.deepEqual(value,row.value);if(ArrayBuffer.isView(value))assert.equal(value.buffer.byteLength,value.byteLength,'Metadata must not retain the whole packed file');}
 assert.equal(reads,1);assert.equal(slices,0);
+const indexed=frameWasm.diagnostics().stats;
+assert.equal(indexed.hashHeadersRead-counters.hashHeadersRead,rows.length);
+assert.ok(indexed.hashHeaderBatches-counters.hashHeaderBatches<rows.length/100,'Read headers by page');
 // Large inputs retain bounded pages. Concurrent misses must return their own bytes.
 function raw(id,type,payload){const h=new Uint8Array(26),v=new DataView(h.buffer);v.setUint16(0,type,true);h.set(Buffer.from(id,'hex'),2);v.setBigUint64(18,BigInt(payload.length),true);return [h,payload];}
 const huge=new Uint8Array(18*1024*1024+13);huge.fill(173);const tail=new Uint8Array([2,7,19,251]),large=new Blob([...raw(id(1),H.T.bytes,huge),...raw(id(2),H.T.bytes,tail)]);let largest=0;
@@ -117,6 +121,8 @@ async function hashSaveStreamingChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),source=extractFunction(html,'saveHash');
  const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
  const core=await loadActualBrowserFrameWasmCore(),pack=extractFunction(html,'packNativeRecords');
+ const H=Function(codecSource+';return createFrameHashCodec();')();
+ H.attachWasm(core);
  const id=i=>i.toString(16).padStart(32,'0'),rows=Array.from({length:4000},(_,i)=>({id:id(i+1),type:H.T.text,value:'Object '+i})),large={id:id(4001),type:H.T.bytes,value:randomBytes(5*1024*1024+7)},position={id:id(4002),type:H.T.float32,value:{gpu:true,field:'positions',mesh:{hashId:'mesh'},resource:'current',count:3}},base=new Float32Array([1,2,3]);rows.splice(2000,0,large,position);
  const checks=[],check=(name,pass)=>{assert(pass,name);checks.push({name,pass:true});};
  function harness(){
@@ -179,6 +185,60 @@ async function hashSaveStreamingChecks(){
    assert.deepEqual(entries.get(H.K.materials).value,[first,other]);
    check(keep?'Retain a referenced generated material':'Omit only the unused generated UID and keep an identical authored row',true);
  }
+ {
+  const linked=harness(),ctx=linked.context,records=ctx.scene.records,{K,T}=H;
+  const [root,child,visible,grand,light,tag]=[30,31,32,33,34,35].map(id);
+  const [shared,hidden,animated,texture,removed,env]=[40,41,42,43,44,45].map(id);
+  const plugin='ab'.repeat(16),all=[root,child,visible,grand,light],kept=[];
+  const entry=(hash,more={})=>({id:hash,nativeHash:hash,type:'instance',tags:[],...more});
+  ctx.nodes=[
+    entry(root,{fileMount:'library'}),
+    entry(child,{fileSource:'file-A',tags:[{uid:tag}]}),
+    entry(visible,{type:'cube',tags:[{kind:'material',material:0}]}),
+    entry(grand,{fileSource:'file-B',type:'mesh',pluginRecords:{[plugin]:true}}),
+    entry(light,{type:'render',params:{'environment image':env}})
+  ];
+  ctx.materials=[{uid:shared}];
+  ctx.ownedMaterials=new Set([shared,hidden,animated]);
+  ctx.ownedAssets=new Set([texture,removed,env]);
+  ctx.FrameMorph.sceneChannels=()=>new Map([['mat:'+animated,new Map()]]);
+  ctx.FrameSpline={encodeShape:s=>core.encodeSplineShape(s),decodeShape:b=>core.decodeSplineShape(b)};
+  ctx.frameCurves={};ctx.framePolygonCreaseType=()=>false;ctx.FramePlugins.owner=()=>null;
+  ctx.window.frameFiles=Function('ctx','globalThis','with(ctx){'+extractFunction(html,'frameAuthoring')+
+    ';return {serialization:'+extractFunction(html,'serialization')+'};}')(ctx,{frameWasm:core});
+  records.clear();
+  const put=(id,type,value,retain=true)=>{records.set(id,{id,type,value});if(retain)kept.push(id);};
+  put(K.all,T.ids,all);
+  put(K.version,version.type,version.value);
+  put(K.materials,T.ids,[animated,hidden,shared]);
+  put(K.assets,T.ids,[env,removed,texture]);
+  const file='lib/деталь.hash',next='../CAD/test.hash',shape=H.address(root,'spline'),params=H.address(root,'parameters');
+  put(shape,T.bytes,core.encodeSplineShape({type:'instance',params:{file}}));
+  put(params,T.value,{fileMount:'library'});
+  put(H.address(shared,'maps'),T.ids,[K.zero,texture]);
+  put(H.address(visible,'name'),T.text,'Preserved');
+  for(const [owner,fields] of [[child,['type','spline','tags']],[grand,['positions','indices',plugin]],
+      [hidden,['name','maps','parameters']],[removed,['image','path']],[tag,['faces','uv','material']]])
+    for(const field of fields)put(H.address(owner,field),T.bytes,Uint8Array.of(42),false);
+  const initial=ctx.window.frameFiles.serialization(records);
+  assert.deepEqual(initial.map(row=>row.id),kept);
+  const plain=await linked.save(),output=[],copy=[];
+  await linked.save({write:async part=>output.push(part),close:async()=>{}});
+  await linked.save({write:async part=>copy.push(part),close:async()=>{},projectPaths:[{target:()=>ctx.nodes[0],file:next}]});
+  assert.deepEqual(new Uint8Array(await new Blob(output).arrayBuffer()),new Uint8Array(await plain.arrayBuffer()));
+  for(const [blob,path] of [[plain,file],[new Blob(copy),next]]){
+    const read=H.reader(blob),idx=await read.index();
+    assert.deepEqual([...idx.keys()],[K.version,K.all,K.camera,...kept.slice(2).filter(k=>k!==params||path===file)]);
+    assert.deepEqual(await read.read(idx.get(K.all)),[root,visible,light]);
+    assert.deepEqual(await read.read(idx.get(K.materials)),[animated,shared]);
+    assert.deepEqual(await read.read(idx.get(K.assets)),[env,texture]);
+    assert.equal(core.decodeSplineShape(await read.read(idx.get(shape))).params.file,path);
+  }
+  assert.deepEqual(records.get(K.all).value,all);
+  assert.equal(records.get(params).value.fileMount,'library');
+  assert.equal(core.decodeSplineShape(records.get(shape).value.slice()).params.file,file);
+  check('Nested File saves preserve authored order, shared assets and staged Save As paths without mutating the document',true);
+ }
  const fileIndex=Function('FrameHash',extractFunction(html,'createFrameFileIndex')+';return createFrameFileIndex;')(H);
  const indexed=harness(),written=fileIndex(),chunksWithIndex=[],owner=id(51),long='\uFEFF'+'Ω'.repeat(240);
  const fields=[
@@ -231,18 +291,12 @@ const H=new Function('crypto',extractFunction(html,'createFrameHashCodec')+';ret
 const source=section('function nativePlanningYield(){','async function nativeDecodeMesh(file,o){');
 const id=n=>n.toString(16).padStart(32,'0'),row=(id,type,value)=>({id,type,value});
 const hash=async(ids,parents=new Map(),reverse=false)=>{const rows=[row(H.K.version,H.T.uint32,new Uint32Array([1])),row(H.K.all,H.T.ids,ids)];for(const uid of new Set(ids)){rows.push(row(H.address(uid,'type'),H.T.bytes,new Uint8Array([0])));if(parents.has(uid))rows.push(row(H.address(uid,'parent'),H.T.ids,parents.get(uid)));}if(reverse)rows.reverse();return new Blob((await Promise.all(rows.map(r=>H.pack(r)))).map(r=>r.blob));};
-function preflight(codec=H){return new Function('FrameHash','frameValidateAuthoring','nativeRecord','FrameSpline','FM','decodeAppearancePlan','FramePlugins','tagDefinitions','FrameAuthorData','validNativeCamera',source+';return nativeDecodePlan;')(codec,v=>{assert.equal(v,undefined);return null;},(id,type,value)=>({id,type,value}),{decodeShape:()=>{throw Error('Unexpected spline fixture');}},{},async()=>({ids:new Set(),faces:[],uvs:[]}),{owner:()=>null,prepareAuthoring:async()=>{}},{},{preflightDocument(){}},()=>true);}
-const ownersBlock=extractBetween(source,'const ids=await input.ownerIds(map);','const objects=[]');
-const AsyncFunction=Object.getPrototypeOf(async()=>{}).constructor;
-function membership(sourceIDs,{negative=false,maxReads=Infinity}={}){
- const counters={indexReads:0,setConstructions:0,hasCalls:0};
- const ids=new Proxy(sourceIDs,{get(target,key,receiver){if(typeof key==='string'&&/^\d+$/.test(key)){counters.indexReads++;if(counters.indexReads>maxReads)throw Error('Owner-array linear access budget exceeded');}return Reflect.get(target,key,receiver);}});
- class CountedSet extends Set{constructor(values){super(values);counters.setConstructions++;}has(value){counters.hasCalls++;return super.has(value);}}
- const guard=negative?'if(parent&&!ids.includes(parent[0]))throw Error("Invalid HASH object metadata");':'if(parent&&!ownerIDs.has(parent[0]))throw Error("Invalid HASH object metadata");';
- const run=new AsyncFunction('input','map','records','K','T','nativeRecord','Set',ownersBlock+';return parent=>{const type=new Uint8Array([0]),flags=undefined,name=undefined;'+guard+';return true;};');
- return {counters,create:()=>run({ownerIds:async()=>ids},new Map(),new Map(),H.K,H.T,(id,type,value)=>({id,type,value}),CountedSet)};
+function preflight(codec=H){
+ const code=section('const frameMapFields=')+section('    async function decodeAppearancePlan(','    function appearanceUVTag(')+source;
+ return new Function('FrameHash','frameValidateAuthoring','nativeRecord','FrameSpline','FramePlugins','FrameAuthorData','validNativeCamera',code+';return nativeDecodePlan;')(
+  codec,v=>{assert.equal(v,undefined);return null;},row,{decodeShape:()=>{throw Error('Unexpected spline fixture');}},
+  {owner:()=>null,prepareAuthoring:async()=>{}},{preflightDocument(){}},()=>true);
 }
-
 async function hashParentMembershipChecks(){
  const checks=[],timings=[];async function check(name,fn){await fn();checks.push({name,pass:true});}
  const A=id(1),B=id(2),C=id(3),unknown=id(99),decode=preflight();
@@ -259,13 +313,45 @@ async function hashParentMembershipChecks(){
   const blob=new Blob((await Promise.all(pieces.map(r=>H.pack(r)))).map(r=>r.blob));
   await assert.rejects(()=>decode(blob),/HASH.*(?:limit|large)|exceeds/i);
  });
- await check('Membership validation does not mutate or reorder the owner list',async()=>{const ids=Object.freeze([C,A,B]),fixture=membership(ids),validate=await fixture.create();assert(validate([B]));assert.deepEqual(ids,[C,A,B]);assert.equal(fixture.counters.indexReads,ids.length);assert.equal(fixture.counters.setConstructions,1);});
- await check('100001-owner completed membership operation has a linear access bound and latency budget',async()=>{
-  const count=100001,ids=Array.from({length:count},(_,i)=>id(i+1)),fixture=membership(ids,{maxReads:count*2}),start=performance.now(),validate=await fixture.create();assert(validate(null));for(let i=0;i<count-1;i++)assert(validate([ids.at(-1)]));const ms=performance.now()-start,budgetMs=1000;
-  assert.equal(fixture.counters.indexReads,count);assert.equal(fixture.counters.setConstructions,1);assert.equal(fixture.counters.hasCalls,count-1);assert(ms<budgetMs);timings.push({operation:'100001-owner membership build and 100000 parent validations',ms,budgetMs,...fixture.counters});
+ await check('The shared plan validates 100000 parent links without reordering the input',async()=>{
+  const count=100001,root=id(count),objects=Object.freeze(Array.from({length:count},(_,i)=>
+   i===count-1?{id:root,rawType:0,bits:1}:{id:id(i+1),parent:root,rawType:0,bits:3}));
+  const start=performance.now(),plan=frameWasm.hashValidatePlan({objects}),ms=performance.now()-start,budgetMs=1000;
+  assert.equal(plan.status,0);assert.equal(plan.resolvedTypes.length,count);
+  assert.equal(objects[0].id,A);assert.equal(objects.at(-1).id,root);
+  assert(ms<budgetMs);timings.push({operation:'100001-owner membership build and 100000 parent validations',ms,budgetMs});
  });
- await check('The original array-scan negative control violates the deterministic access bound',async()=>{
-  const count=1000,ids=Array.from({length:count},(_,i)=>id(i+1)),fixture=membership(ids,{negative:true,maxReads:count*4}),validate=await fixture.create();assert.throws(()=>{for(let i=0;i<count-1;i++)validate([ids.at(-1)]);},/Owner-array linear access budget exceeded/);
+ await check('Full HASH import preserves paths, alpha and ordered tags and rejects invalid masks, indices and UVs',async()=>{
+  const {K,T,address}=H,texture=id(4),base=id(5),skip=id(6),uv=id(7),mask=id(8);
+  const source='maps/'+'長'.repeat(18000)+'/glass #1.png';
+  const params=new Float64Array([120,90,35,200,40,10,7,15,4,3,2,1,3,55,90,-0,-1,2,1.5,2]);
+  const doc=async({path=source,bits=1,corners=[0,1,2],coords=[0,0,1,0,0,1],ref=C,position=1}={})=>{
+   const rows=[row(K.version,T.uint32,new Uint32Array([1])),row(K.all,T.ids,[A,B]),
+    row(address(A,'positions'),T.float32,new Float32Array([0,0,0,position,0,0,0,1,0])),
+    row(address(A,'indices'),T.uint32,new Uint32Array(corners)),row(address(A,'parent'),T.ids,[B]),
+    row(address(B,'type'),T.bytes,new Uint8Array([0])),row(K.materials,T.ids,[C]),row(K.assets,T.ids,[texture]),
+    row(address(C,'parameters'),T.float64,params),row(address(C,'maps'),T.ids,[texture,texture]),
+    row(address(texture,'path'),T.text,path),row(address(A,'tags'),T.ids,[base,skip,uv,mask]),
+    row(address(base,'material'),T.ids,[C]),row(address(uv,'uv'),T.float32,new Float32Array(coords)),
+    row(address(mask,'material'),T.ids,[ref]),row(address(mask,'faces'),T.bytes,new Uint8Array([bits]))];
+   const file=new Blob((await Promise.all(rows.map(r=>H.pack(r)))).map(r=>r.blob));
+   const plan=await decode(file);
+   const mesh=await new Function('FrameHash','frameDefaultCreaseAngle',section('    async function nativeDecodeMesh(file,o){','    function captureMergeAppearance(')+';return nativeDecodeMesh;')(H,44)(file,plan.objects[0]);
+   return {plan,mesh};
+  };
+  const {plan,mesh}=await doc(),value=(id,f)=>plan.records.get(address(id,f)).value;
+  assert.equal(value(texture,'path'),source);assert.equal(plan.objects[0].parent,B);
+  assert.deepEqual(value(A,'tags'),[base,uv,mask]);assert.deepEqual(value(C,'parameters'),params);
+  assert.deepEqual(value(C,'maps'),[texture,texture]);assert(plan.appearance.ids.has(address(uv,'uv')));
+  assert.deepEqual([...mesh.uv],[0,0,1,0,0,1]);assert.equal(plan.appearance.faces[0].bytes[0],1);
+  assert.equal(plan.objects[0].maskTriangles,1);assert.equal(mesh.triangleCount,1);
+  for(const path of ['',source+'\0','bLOB:x','DATA:x','JavaScript:x'])await assert.rejects(()=>doc({path}),/texture source/);
+  await assert.rejects(()=>doc({ref:B}),/material tag/);
+  await assert.rejects(()=>doc({bits:2}),/polygon selection/);
+  await assert.rejects(()=>doc({corners:[0,1,3]}),/geometry/);
+  await assert.rejects(()=>doc({coords:[0,0]}),/UV coordinates/);
+  await assert.rejects(()=>doc({coords:[0,0,1,0,0,NaN]}),/UV coordinates/);
+  await assert.rejects(()=>doc({position:Infinity}),/geometry/);
  });
  await check('Full native HASH preflight of 2000 owners keeps owner-list access linear',async()=>{
   const count=2000,ids=Array.from({length:count},(_,i)=>id(i+1)),parents=new Map(ids.slice(0,-1).map(uid=>[uid,[ids.at(-1)]])),file=await hash(ids,parents,true);let indexReads=0;
@@ -383,7 +469,7 @@ export async function hashBestEffortChecks(){
     {id:B,rawType:0,flags:3,bits:1|(owner===B?4096:0),pluginRecStart:0,pluginRecCount:owner===B?1:0}
    ],
    pluginRecords:[{key,type:7,valuesFinite:true}],
-   materialIds:[C],assetIds:[D],tagIds:[E]
+   materials:[{uid:C}],assets:[{uid:D,path:'texture.png'}],tags:[{uid:E,owner:0,refs:[C]}]
   });
   if(res.status!==0)throw Error(res.error||'Invalid HASH document');
   return true;
@@ -424,7 +510,7 @@ async function hashDocsLifecycleChecks(){
   const originalMesh={hashId:'original'},baseline={id:'baseline'},owned={id:'owned'},uv={id:'uv'},events=[],objects=[{hash:'original',matrix:[1],pivot:[2]}],originalRecords=new Map([['materials',{value:['oldmat']}],['assets',{value:[]}],['oldmat:name',{value:'Old from bytes'}],['parameters',{value:{documentation:'Current text'}}]]);
   const c={copy:structuredClone,FrameValue,$:()=>({hidden:true}),Map,Set,AggregateError,console,events,mode,objects,originalMesh,baseline,owned,uv,originalRecords,renderer:{},scene:{meshes:[originalMesh],records:new Map(originalRecords),appearanceIds:new Set(['oldmat:name']),appearanceActive:new Set(['oldmat'])},polygonResources:new Map([['old',{resource:baseline}]]),uvResources:new Map([['baseuv',{resource:baseline}]]),gpuAllocations:new Set([baseline]),activeMaterial:4,materialAnchor:5,selectedMaterials:new Set([4,5]),appearanceSignature:'old',appearanceRevision:0,objectSelection:['original'],frames:{camera:7},metaUndo:['before'],metaRedo:['redo'],nativeIOBusy:false,selectionQueue:Promise.resolve(),editSerial:Promise.resolve(),appearanceQueue:Promise.resolve(),status:{},library:'Old from bytes',window:{},
    FrameHash:{K:{materials:'materials',assets:'assets',parameters:'parameters'},T:{ids:1},address:(h,f)=>h+':'+f,newId:()=> 'b'.repeat(32)},FramePlugins:{ready:Promise.resolve(),remapAuthoring:a=>a},
-   nativeIOStart:()=>{c.nativeIOBusy=true;return ()=>{};},nativeIOEnd:()=>{c.nativeIOBusy=false;events.push('unlock');},syncMaterials:()=>{},poseObjects:()=>c.objects,snapshotFrames:()=>structuredClone(c.frames),restoreFrames:x=>{c.frames=x;},releaseGPU:r=>{assert.notEqual(r,baseline);assert.ok(c.gpuAllocations.delete(r),'release exactly once');events.push('release:'+r.id);},releaseMaterialState:()=>events.push('retire-atlas'),matchHashMaterials:()=>new Set(),appearanceLibrary:()=>c.scene.records.get('oldmat:name')?.value,frameInstallMaterialState:l=>{c.library=l;events.push('install-library');},renderMaterials:()=>{},syncMaterial:()=>{},refreshMaterialOwners:()=>{},draw:()=>{},cameraConfig:()=>null,nativeSceneStats:()=>{},disposeMesh:m=>{events.push('dispose:'+m.hashId);},validatePolygonSets:()=>{},
+   nativeIOStart:()=>{c.nativeIOBusy=true;return ()=>{};},nativeIOEnd:()=>{c.nativeIOBusy=false;events.push('unlock');},syncMaterials:()=>{},poseObjects:()=>c.objects,snapshotFrames:()=>structuredClone(c.frames),restoreFrames:x=>{c.frames=x;},releaseGPU:r=>{assert.notEqual(r,baseline);assert.ok(c.gpuAllocations.delete(r),'release exactly once');events.push('release:'+r.id);},releaseMaterialState:()=>events.push('retire-atlas'),matchHashMaterials:()=>new Set(),appearanceLibrary:()=>c.scene.records.get('oldmat:name')?.value,frameInstallMaterialState:l=>{c.library=l;events.push('install-library');},renderMaterials:()=>{},syncMaterial:()=>{},refreshMaterialOwners:()=>{},draw:()=>{},cameraConfig:()=>null,nativeSceneStats:()=>{},disposeMesh:m=>{events.push('dispose:'+m.hashId);},
    nativeDecodePlan:async()=>({objects:[{hash:'a'.repeat(32),p:1}],records:new Map([['materials',{value:['mat']}],['mat:name',{type:2,value:'Imported'}],['parameters',{value:{documentation:'Incoming'}}]]),appearance:{faces:[],uvs:[]},meshes:1}),nativeDecodeMesh:async()=>({uv:[1]}),
    uploadAndCompute:async()=>{const m={};c.created=m;return m;},uploadImportedUV:(gpu,m)=>{c.gpuAllocations.add(uv);m.uvSource={resource:uv};if(mode==='uv')throw Error('UV registration failed');},
    putAppearance:(h,f,type,value)=>{const id=h+':'+f;c.scene.records.set(id,{type,value});c.scene.appearanceIds.add(id);c.scene.appearanceActive.add(h);c.activeMaterial=9;c.materialAnchor=9;c.selectedMaterials=new Set([9]);if(mode==='pre')throw Error('appearance write failed');},rememberAppearance:(id,type,value)=>c.scene.records.set(id,{type,value}),
@@ -551,6 +637,8 @@ const header=(id,n=0n)=>{
 const started=performance.now(),past=new Blob([header(1),header(2),header(3)]);
 const rows=await codec.index(past);
 assert.equal(rows.size,1000002);
+const jump=2**45+31,tailAt=jump+26,sparse=await codec.index({size:tailAt+26},async at=>at?header(2):header(1,BigInt(jump)));
+assert.deepEqual([...sparse.values()].map(row=>row.offset),[26,tailAt+26]);
 assert.deepEqual([...rows.values()].map(row=>row.offset),[26,52,78]);
 await assert.rejects(codec.index(new Blob([header(1),header(1)])),/Duplicate HASH property/);
 await assert.rejects(codec.index(new Blob([header(1),new Uint8Array(25)])),/Truncated HASH header/);

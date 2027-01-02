@@ -4,6 +4,10 @@ Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for acceptance criteria.
 
 ## Current integration
 
+The viewport, mesh edits, quad projection and remeshing use the [median partitioner](src/geometry/spatial_index.hpp). Desktop consumes reverse-Z planes from the shared view equations. Browser screen, ray and volume queries use the [viewport index](src/editor/navigation_index.hpp). Refit only the edited paths. Keep invalid bounds in the candidate set and preserve draw order. Run the navigation bounds cases in `performance-cpu`, `EditorCoreGizmoCommandBus`, `wasm-contract-matrix` and hardware navigation.
+
+[HASH plans](src/io/hash_plan.cpp) own structural and field order, including addresses consumed by the file watcher. Keep stream reads, transferable storage and GPU leases in the host. Test the worker reader, nested file instances, copy and paste, and mixed-host history. For dynamic spline edits also test `animation/spline-origin` at 10 km and the return from Solve to Edit.
+
 - Both object browsers collect ordered visibility and enable writes. Release submits one batch to `planPropertyEdits`. Escape and focus loss discard pending writes. Test camera displacement and Undo with `objectMarqueeBrowser`.
 - [STEP import](src/io/web_io_step.cpp) uses `parseStepWeb` on both hosts. `readDocument` reads Part 21 once. `StepEvaluator` and `evaluateScene` share geometry, units and assembly resolution. Check `Wave5CoreUndoJobGeometryAndStep` and the browser import cases after changes.
 - The in-tree [planar triangulator](src/geometry/planar_triangulation.cpp) serves both builds. Verify winding, holes, component order and degenerate boundaries on the same input.

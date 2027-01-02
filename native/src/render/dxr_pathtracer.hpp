@@ -116,7 +116,6 @@ public:
 
     const PathTracerStatus& status() const { return status_; }
     const DxrAccelStats&    accelStats() const { return accel_.stats(); }
-    DxrAccelManager&        accel() { return accel_; }
 
 private:
     struct PerViewportPtState {

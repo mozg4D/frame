@@ -286,11 +286,6 @@ bool hasPrimitivePivot(ObjectType type) noexcept {
     return spec && spec->pivotPolicy == PivotPolicy::AuthoredOrigin;
 }
 
-PivotPolicy pivotPolicyFor(ObjectType type) noexcept {
-    const auto* spec = typeSpec(type);
-    return spec ? spec->pivotPolicy : PivotPolicy::Identity;
-}
-
 std::span<const DefaultParamValue> creationDefaultsForType(ObjectType type) noexcept {
     switch (type) {
     case ObjectType::Group:       return {};

@@ -55,7 +55,7 @@ async function subset(rows, ids, graph) {
   const nodes = rows.map(o=>({nativeHash:o.hash,type:'group',params:o.params || {}}));
   const index = new Map(nodes.map(n=>[n.nativeHash,n]));
   const native = {
-    nodes, scene:{records:new Map()}, materials:[], renderer:{device:{createCommandEncoder:()=>({finish:none}),queue:{submit:none}}},
+    nodes, FrameWasmCore:globalThis.frameWasm, scene:{records:new Map()}, materials:[], renderer:{device:{createCommandEncoder:()=>({finish:none}),queue:{submit:none}}},
     FramePlugins:{flush:none,referenceField:(_,field)=>field==='declared'},
     FrameMorph:{flush:none}, FrameSpline:{flush:none}, frameSyncEngineVisibility:none,
     FrameHash:{K:{all:'ids',version:'version',parameters:'root',materials:'materials'},T:{},address:(h,f)=>h+':'+f},
@@ -119,7 +119,7 @@ for (const extra of [0, 1024]) {
 // An owner has already reached the ledger when afterCopy or the final history
 // snapshot fails. The old Redo branch and both identity namespaces must survive.
 const transferSource = ['function planRowCopy(', 'async function duplicateGizmoObjects(', 'function pasteSelection(',
-  'async function publishObjectCopy(', 'async function cancelObjectCopy(', 'function sameCopyValue(', 'function copiedLinks(', 'function commitObjectCopy(', 'async function mergeFile(']
+  'async function publishObjectCopy(', 'async function cancelObjectCopy(', 'function sameCopyValue(', 'function copiedLinks(', 'function commitObjectCopy(', 'function importKind(', 'async function mergeFile(']
   .map(name=>fragment(name)).join('\n');
 async function transferFault(paste, fault, populated = false) {
   const none = () => {}, resident = {hash:e,name:'Resident',type:0,matrix:[1],pivot:[2]};

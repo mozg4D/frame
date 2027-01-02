@@ -45,7 +45,6 @@ enum class ElemMode : u8 {
     Polygon = 3,
 };
 
-bool parseMeshOp(std::string_view raw, MeshOp& out) noexcept;
 bool parseElemMode(std::string_view raw, ElemMode& out) noexcept;
 
 // Strict "u:v" unsigned-decimal edge key parser: u != v, both < vertexCount, canonical lo < hi.

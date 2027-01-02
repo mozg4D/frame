@@ -1,7 +1,5 @@
 #include "ui/text_atlas.hpp"
 
-#include <algorithm>
-#include <cmath>
 #include <cstring>
 
 namespace frame::ui {

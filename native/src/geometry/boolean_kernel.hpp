@@ -213,7 +213,6 @@ struct BooleanResult {
 
 bool partsBoundsOverlap(std::span<const RawPart> parts);
 FlatRawMesh nativeOperandParts(std::span<const RawPart> parts);
-FlatRawMesh resolveOperandParts(std::span<const RawPart> parts);
 
 bool prepareMeshFlat(const f32* positions, u32 vertexCount,
                      const u32* indices, u32 indexCount,

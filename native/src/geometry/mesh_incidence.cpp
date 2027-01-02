@@ -81,8 +81,13 @@ void OpticalVolume::add(Vec3f a, Vec3f b, Vec3f c) {
         const u64 lo = std::min(u, v), hi = std::max(u, v);
         const u64 first = detail::mixRow(lo ^ std::rotl(hi, 29));
         const u64 second = detail::mixRow(hi + std::rotl(lo, 17));
-        balance += u < v ? first : -first;
-        check   += u < v ? second : -second;
+        if (u < v) {
+            balance += first;
+            check   += second;
+        } else {
+            balance -= first;
+            check   -= second;
+        }
     };
     const auto key = [](Vec3f p) { return detail::mixRow(detail::positionKey(p)); };
     const u64 i = key(a), j = key(b), k = key(c);

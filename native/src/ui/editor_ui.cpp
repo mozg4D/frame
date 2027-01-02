@@ -114,7 +114,6 @@ void EditorUi::resetForNewScene() {
     selectedTagKind_     = SelectedTagKind::None;
     selectedTagOwner_    = EntityId::invalid();
     selectedTagChipIdx_  = 0u;
-    selectedTagMatId_    = kInvalidU32;
     closeContextMenu();
     uvView_              = {};
     uvPanning_           = false;

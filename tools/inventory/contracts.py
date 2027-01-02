@@ -776,11 +776,12 @@ def public_rows(scan, sources, registry):
             'U14a', 'shared')
     for name in ('scene.open', 'scene.merge'):
         add(name, 'portable HASH document validation and hierarchy plan',
-            locate(sources, 'io/hash_plan.cpp', 'Status validateHashDocumentPlan(') +
-            locate(sources, 'io/hash_codec.cpp', 'plan::validateHashDocumentPlan(gm, metaRows,') +
-            locate(sources, 'native/wasm/wasm_io_plan_api.cpp', 'frame_wasm_hash_validate_plan_v1(', 'validateHashDocumentPlan(') +
-            locate(sources, WEB, 'globalThis.frameWasm.hashValidatePlan({', 'ex.frame_wasm_hash_validate_plan_v1,'),
-            'Validate schema v1, owner uniqueness, balanced affine transforms, iterative hierarchy cycles and XOR plugin address collisions across both hosts.',
+            locate(sources, 'io/hash_plan.cpp', 'Status validateHashDocumentPlan(', 'const char* meshLayoutError(') +
+            locate(sources, 'io/hash_codec.cpp', 'plan::validateHashDocumentPlan(gm, metaRows,', 'plan::meshLayoutError(') +
+            locate(sources, 'native/wasm/wasm_io_plan_api.cpp', 'frame_wasm_hash_validate_plan_v2(', 'validateHashDocumentPlan(', 'frame_wasm_hash_mesh_v1(') +
+            locate(sources, WEB, 'globalThis.frameWasm.hashValidatePlan({', 'ex.frame_wasm_hash_validate_plan_v2,',
+                   'ex.frame_wasm_hash_mesh_v1(', 'FrameWasmCore.hashMesh(o,pBytes,', 'globalThis.frameWasm.hashMesh(o,p.byteLength,'),
+            'Validate schema v1, owner uniqueness, balanced affine transforms, iterative hierarchy cycles, XOR plugin collisions, appearance references, polygon masks and UV layout across both hosts.',
             'U7', 'shared')
     for name in ('scene.file.sync', 'scene.file.reload', 'scene.file.changes', 'scene.save'):
         add(name, 'portable HASH file index version and diff',
@@ -807,7 +808,7 @@ def public_rows(scan, sources, registry):
                    'ex.frame_wasm_share_link_v1('),
             'Encode and decode canonical RFC1952 gzip + base64url #scene=v1. and legacy #hash= links with duplicate-fragment and 16 MiB / 512 MiB payload bounds.',
             'U7', 'shared')
-    for name in ('scene.export', 'scene.export.read', 'scene.saveAs', 'instance.files', 'scene.file.sync', 'scene.file.reload', 'scene.file.request'):
+    for name in ('scene.export', 'scene.export.read', 'scene.save', 'scene.saveAs', 'instance.files', 'scene.file.sync', 'scene.file.reload', 'scene.file.request'):
         add(name, 'portable file containment, export and sync policy',
             locate(sources, 'io/file_policy.cpp', 'FileError normalizeContainedRelativePath(', 'std::string computeDependencyDigest(',
                    'FileError validateExportRequest(', 'FileError validateExportReadRange(', 'FileError validateFileRequest(',
@@ -817,7 +818,8 @@ def public_rows(scan, sources, registry):
                    'io::policy::validateFileRequest(', 'io::policy::evaluateProjectSync(') +
             locate(sources, 'native/wasm/wasm_io_plan_api.cpp', 'frame_wasm_file_policy_v1(') +
             locate(sources, WEB, "globalThis.frameWasm.filePolicy('normalizePath',", "globalThis.frameWasm.filePolicy('validateExport',",
-                   "globalThis.frameWasm.filePolicy('validateExportRead',", 'ex.frame_wasm_file_policy_v1('),
+                   "globalThis.frameWasm.filePolicy('validateExportRead',", "globalThis.frameWasm.filePolicy('evaluateSync',",
+                   'review(current,snapshot,dirty(),options)', 'review(expected,remote,true)', 'ex.frame_wasm_file_policy_v1('),
             'Share path containment and DOS reserved-name rejection, dependency digests, export/chunk range checks and project sync conflict rules.',
             'U7', 'shared')
     add('scene.export', 'portable Player assets declaration parser',
@@ -978,7 +980,7 @@ def public_rows(scan, sources, registry):
             'Sample Step, hard and cubic intervals with relative handle times and proportional clamping.', 'U6', 'shared')
     for op, native_call, web_call, residual in (
             ('animation.seek', 'scene.animation().evaluateIntoScene(scene, clock.currentFrame);',
-             'function frameEvaluateAnimation(', 'host timeline mutation and evaluation order'),
+             'function frameEvaluateAnimation(', 'host playhead installation, Morph/physics evaluation order and publication'),
             ('animation.trajectory', 'evaluateTimedRead(scene, host, {&id, 1}, req, traj)',
              'function motionInfo(', 'host key selection and drawing')):
         add(op, residual,
@@ -1074,31 +1076,70 @@ def public_rows(scan, sources, registry):
         locate(sources, 'ui/editor_ui_fields.cpp', 'bool EditorUi::getCurvesStateForApi('),
         'Keep axis binding, channel sources and Time mode independent of dependency triangulation.', 'U6')
     add('morph.edit', 'portable Morph validation, planning and pose track sync',
-        locate(sources, 'editor/morph_edit.cpp', 'Status planMorphEdit(', 'bool syncMorphPoseTracks(') +
-        locate(sources, 'editor/frame_ai_materials.cpp', 'morph_edit::validateMorphLimits(', 'morph_edit::validateMorphGroups(') +
-        locate(sources, 'native/wasm/wasm_morph_api.cpp', 'frame_wasm_morph_plan_v1(', 'frame_wasm_morph_sync_tracks_v1(') +
+        locate(sources, 'editor/morph_edit.cpp', 'Status planMorphEdit(', 'Status prepareKeyEdit(', 'bool syncMorphPoseTracks(') +
+        locate(sources, 'editor/frame_ai_materials.cpp', 'morph_edit::validateMorphLimits(', 'morph_edit::prepareKeyEdit(') +
+        locate(sources, 'scene/morph_math.cpp', 'PoseTracksResult buildPoseTracks(', 'InverseResult solveInverse(') +
+        locate(sources, 'scene/morph_math.hpp', 'inline f64 poseTrackFrame(', 'bool applyLinearSplinePose(') +
+        locate(sources, 'scene/morph_physics.cpp', 'morph_math::applyLinearSplinePose(') +
+        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame::morph_math::applyLinearSplinePose(') +
+        locate(sources, 'native/wasm/wasm_morph_api.cpp', 'frame_wasm_morph_plan_v1(', 'frame_wasm_morph_sync_tracks_v1(',
+               'frame_wasm_morph_pose_tracks(', 'frame_wasm_morph_evaluate(', 'frame_wasm_morph_inverse(') +
         locate(sources, WEB, 'FrameWasmCore.morphPlan(', 'globalThis.frameWasm.morphSyncTracks(',
-               'ex.frame_wasm_morph_plan_v1,', 'ex.frame_wasm_morph_sync_tracks_v1,'),
-        'Validate Morph limits/deltas/regions/groups in canonical mm, plan Morph Edit sessions and fold edited 0..100 pose tracks.', 'U6', 'shared')
+               'globalThis.frameWasm.morphPoseTracks(', 'globalThis.frameWasm.morphEvaluate(', 'globalThis.frameWasm.morphInverse(',
+               'ex.frame_wasm_morph_plan_v1,', 'ex.frame_wasm_morph_sync_tracks_v1,', 'ex.frame_wasm_morph_pose_tracks,',
+               'ex.frame_wasm_morph_evaluate,', 'ex.frame_wasm_morph_inverse,'),
+        'Prepare region and group keys, validate Morph inputs, share pose weights for solving and direct spline edits, and sync exact Curves key positions.', 'U6', 'shared')
     add('morph.importSkeleton', 'portable Morph skeleton track planning',
         locate(sources, 'editor/morph_edit.cpp', 'Status planSkeletonImportTracks(') +
         locate(sources, 'io/gltf_io.cpp', 'editor::morph_edit::planSkeletonImportTracks(') +
         locate(sources, 'native/wasm/wasm_morph_api.cpp', 'frame_wasm_morph_skeleton_plan_v1(') +
         locate(sources, WEB, 'FrameWasmCore.morphSkeletonPlan(', 'ex.frame_wasm_morph_skeleton_plan_v1,'),
         'Generate deduplicated pose names, tent keyframes and expanded timeline total identically on both hosts.', 'U6', 'shared')
-    for op in ('physics.configure', 'physics.setMasses', 'physics.step', 'physics.inspect', 'physics.reset'):
-        add(op, 'portable spline physics planning and topology',
-            locate(sources, 'editor/physics_edit.cpp', 'Status planPhysicsConfigure(', 'Status planPhysicsSetMasses(',
-                   'bool buildPhysicsTopology(', 'Status planPhysicsStep(', 'PhysicsMassSummary summarizePhysicsCounts(') +
-            locate(sources, 'editor/command_bus.cpp', 'physics_edit::planPhysicsConfigure(') +
-            locate(sources, 'editor/frame_ai_materials.cpp', 'physics_edit::planPhysicsSetMasses(', 'physics_edit::planPhysicsStep(',
-                   'physics_edit::summarizePhysicsCounts(') +
-            locate(sources, 'scene/morph_physics.cpp', 'editor::physics_edit::buildPhysicsTopology(', 'PhysicsSolve::advance(', 'PhysicsSolve::commit(') +
-            locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_physics_plan_v1(', 'frame_wasm_physics_create(') +
-            locate(sources, WEB, 'FrameWasmCore.physicsPlan(', 'globalThis.frameWasm.createPhysicsCage(',
-                   "globalThis.frameWasm.physicsPlan('counts',",
-                   'ex.frame_wasm_physics_plan_v1,', 'ex.frame_wasm_physics_create(', 'ex.frame_wasm_physics_run(', 'ex.frame_wasm_physics_end('),
-            'Validate physics config/masses/steps with NoOp detection, compute identical dynamic/pinned counts and build identical stretch/2-ring bend/CSR/starPair topology.', 'U6', 'shared')
+    physics = 'portable spline physics planning and topology'
+    physics_wasm = 'native/wasm/wasm_pure_anim_api.cpp'
+    physics_commands = 'editor/frame_ai_materials.cpp'
+    physics_tag = 'scene/morph_physics.cpp'
+    for op, path, planner in (
+            ('physics.configure', 'editor/command_bus.cpp', 'planPhysicsConfigure'),
+            ('physics.setMasses', physics_commands, 'planPhysicsSetMasses')):
+        add(op, physics,
+            locate(sources, path, 'edit.read(*host,', 'physics_edit::' + planner + '(', 'edit.publish(*host,') +
+            locate(sources, 'editor/physics_edit.cpp', 'Status ' + planner + '(', 'Status validatePhysicsConfig(') +
+            locate(sources, physics_commands, 'PhysicsEdit::read(', 'PhysicsEdit::publish(') +
+            locate(sources, 'io/hash_codec.cpp', 'bool readPhysicsConfig(', 'static FrameValue physicsRecord(') +
+            locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_exec_v1(', 'editor::registerCoreSceneCommands(') +
+            locate(sources, WEB, 'ex.frame_wasm_doc_session_exec_v1(', 'deps.resolvePhysicsTarget(id)',
+                   'const applyPhysicsEdit =', "'" + op + "': applyPhysicsEdit"),
+            'Run one CommandBus parser and planner against the live tag. Publish only a changed configuration or removal.', 'U6', 'shared')
+    add('physics.step', physics,
+        locate(sources, 'editor/physics_edit.cpp', 'bool buildPhysicsTopology(', 'Status planPhysicsStep(') +
+        locate(sources, physics_commands, 'physics_edit::planPhysicsStep(', 'scene.stepSplinePhysics(') +
+        locate(sources, physics_tag, 'editor::physics_edit::buildPhysicsTopology(', 'PhysicsSolve::begin(',
+               'PhysicsSolve::advance(', 'PhysicsSolve::commit(') +
+        locate(sources, physics_wasm, 'frame_wasm_physics_create(', 'job.begin(p->tag,', 'job.advance(p->tag,', 'trial.commit(tag)') +
+        locate(sources, WEB, 'globalThis.frameWasm.createPhysicsCage(', 'ex.frame_wasm_physics_create(',
+               'ex.frame_wasm_physics_run(', 'for(const advance of batch.advance)'),
+        'Use one XPBD solver and topology. Prepare every browser trial before advancing or publishing any owner.', 'U6', 'shared')
+    add('physics.inspect', physics,
+        locate(sources, 'editor/physics_edit.cpp', 'PhysicsMassSummary summarizePhysicsCounts(') +
+        locate(sources, physics_commands, 'physics_edit::summarizePhysicsCounts(') +
+        locate(sources, physics_wasm, 'frame_wasm_physics_bind(', 'summarizePhysicsCounts(cfg, ids,') +
+        locate(sources, WEB, 'globalThis.frameWasm.bindPhysics(cfg,st.vIds,st.handle)', 'ex.frame_wasm_physics_bind('),
+        'Resolve named masses and compute pinned and dynamic counts in display order.', 'U6', 'shared')
+    add('physics.reset', physics,
+        locate(sources, physics_commands, 'pt->restoreToRest(sd->cage)') +
+        locate(sources, physics_tag, 'SplinePhysicsTag::restoreToRest(', 'SplinePhysicsTag::resetMotion(') +
+        locate(sources, physics_wasm, 'frame_wasm_physics_end(', 'tag.resetMotion()') +
+        locate(sources, WEB, 'globalThis.frameWasm.resetPhysicsCage(st)', 'ex.frame_wasm_physics_end(st.handle,action)'),
+        'Reset motion and counters on the core tag before the host publishes its rest cage.', 'U6', 'shared')
+    add('physics.inspect', 'host tag and telemetry access with different inspection envelopes',
+        locate(sources, physics_commands, 'Operation::PhysicsInspect,', 'auto buildPhysicsInspectResult =') +
+        locate(sources, WEB, "'physics.inspect': runPhysicsInspect", 'const runPhysicsInspect ='),
+        'Verify the live tag lookup and telemetry on both hosts after a step and after reset.', 'U6')
+    add('physics.reset', 'host cage selection and rest-pose publication',
+        locate(sources, physics_commands, 'Operation::PhysicsReset,', 'pt->restoreToRest(sd->cage)') +
+        locate(sources, WEB, "'physics.reset': runPhysicsReset", 'const runPhysicsReset ='),
+        'Check the visible cage and telemetry immediately after reset.', 'U6')
     add('spline.lineCut', 'portable projected spline cut',
         locate(sources, 'geometry/spline_line_cut.hpp', 'Proj4 projectPoint(') +
         locate(sources, cut, 'bool execute(', 'cubicBernsteinRoots(vals)',
@@ -1226,7 +1267,7 @@ def public_rows(scan, sources, registry):
         locate(sources, 'scene/scene_hierarchy.cpp', 'spline_edit::convertMeshToSplinePatch(') +
         locate(sources, 'editor/frame_ai_editing.cpp', 'scene.convertMeshEntityToSplinePatchInPlace(') +
         locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_surface_recognize(') +
-        locate(sources, WEB, 'ex.frame_wasm_surface_recognize(', 'core.surfaceRecognize(d.positions,d.indices,d.options)'),
+        locate(sources, WEB, 'ex.frame_wasm_surface_recognize(', 'core.surfaceRecognize(m.positions,m.indices,m.options)'),
         'Recognize analytic and B-spline patch faces from polygon meshes in one C++23 surface recognition engine.', 'U4', 'shared')
     add('diagnostics.softSelection', 'portable geodesic soft selection weights',
         locate(sources, 'geometry/mesh_edit.cpp', 'computeSoftSelectionWeights(') +
@@ -1293,9 +1334,11 @@ def public_rows(scan, sources, registry):
     add('Spline control drag', 'portable patch edge sampling',
         locate(sources, patch_file, 'cadEdgeKnots(Vec3d', 'EdgeArcSample CadEdgeSampler::sample(', 'void sampleCadKnots(', 'void cadEdgeSamples(Vec3d', 'void organicEdgeSamples(') +
         locate(sources, ribbon, 'bool RmfRibbonDrag::update(', 'fast_patch::cadEdgeSamples(', 'fast_patch::organicEdgeSamples(') +
-        locate(sources, wire, 'frame_wasm_spline_samples_v1(', 'cadEdgeKnots(pts[0]', 'curve.sample(knots[i]', 'organicEdgeSamples(pts[0]') +
+        locate(sources, 'geometry/spline_patch.hpp', 'static constexpr Row resolve(') +
+        locate(sources, 'geometry/spline_edit.cpp', 'SplineDisplay::segment(', 'plan.resolve(edge') +
+        locate(sources, wire, 'frame_wasm_spline_display_v1(', 'frame_wasm_spline_samples_v1(', 'cadEdgeKnots(pts[0]', 'curve.sample(knots[i]', 'organicEdgeSamples(pts[0]') +
         locate(sources, WEB, 'ex.frame_wasm_spline_samples_v1(', 'FrameWasmCore.fastPatchKnots(fp,lod,edges,first,j,out)',
-               'FrameWasmCore.sampleSplineEdges(data,work,parameters||plan?.parameters)',
+               'ex.frame_wasm_spline_display_v1(', 'FrameWasmCore.sampleSplineEdges(data,work,parameters||patchInfo?.plan?.parameters)',
                'function sampledDisplaySegments(', 'const start=row.range?row.range.line/6:at,end=parameters.indexOf(1,start)'),
         'Share compiled CAD and planar Extrude knots on first display, reuse live CAD rows for GPU updates and evaluate Organic boundaries.', 'U3', 'shared')
     add('Spline control drag', 'portable patch control origin',
@@ -1349,10 +1392,13 @@ def public_rows(scan, sources, registry):
             locate(sources, 'editor/frame_ai_views.cpp', 'view::planViewSet(', 'host->readViewState(', 'hv->openWindow(') +
             locate(sources, APP, 'viewWindows.open(pIdx, dw.viewIds)', 'viewWindows.close(dw.viewIds.root)') +
             locate(sources, 'scene/scene_instances.cpp', 'floatingOrigin_.evaluateViewportRebase(') +
+            locate(sources, 'editor/view_state.cpp', 'ViewVolume ViewVolume::fromCamera(', 'ViewVolume::Relation ViewVolume::classify(') +
+            locate(sources, 'scene/viewport_camera.cpp', 'editor::view::reverseZFrustum(') +
+            locate(sources, 'native/wasm/wasm_gizmo_gesture_api.cpp', 'frame_wasm_view_volume_v1(', 'frame_wasm_navigation_index_v1(', 'frame_wasm_spline_bounds_v1(') +
             locate(sources, 'native/wasm/wasm_u8_view_diag_api.cpp', 'frame_wasm_shading_flags(',
                    'frame_wasm_view_camera_math_v1(', 'frame_wasm_needs_rebase(', 'frame_wasm_view_tools(',
                    'frame_wasm_open_view(', 'frame_wasm_close_view(') +
-            locate(sources, WEB, 'ex.frame_wasm_shading_flags(', 'ex.frame_wasm_view_camera_math_v1(',
+            locate(sources, WEB, 'ex.frame_wasm_shading_flags(', 'ex.frame_wasm_view_camera_math_v1(', 'ex.frame_wasm_view_volume_v1(', 'ex.frame_wasm_navigation_index_v1(', 'ex.frame_wasm_spline_bounds_v1(',
                    'ex.frame_wasm_needs_rebase(', 'ex.frame_wasm_view_tools(',
                    'globalThis.frameWasm.reserveView(source)', 'globalThis.frameWasm.releaseView(r.index)',
                    'FrameWasmCore.viewTools(', 'const runViewSet = async a =>', 'req?.access === HostAccess.ViewState', 'FrameWasmCore.needsRebase('),
@@ -1407,8 +1453,8 @@ def public_rows(scan, sources, registry):
         locate(sources, 'io/hash_codec.hpp', 'bool writeOwnerIds(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'SceneStore::AuthoredOrder SceneStore::authoredOrder() const') +
         locate(sources, 'io/hash_codec.cpp', 'const auto order = scene.authoredOrder()', 'writeOwnerIds(owners, n,', 'const u32 i = order[authoredIndex]') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_owners_v1(', 'hash::writeOwnerIds(') +
-        locate(sources, WEB, 'ex.frame_wasm_hash_owners_v1(', 'function packNativeRecords(', 'FrameWasmCore.hashOwners(value)'),
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_ids_v1(', 'hash::writeOwnerIds(') +
+        locate(sources, WEB, 'ex.frame_wasm_hash_ids_v1(ptr,size,0)', 'function packNativeRecords(', 'blockCodec().hashOwners(value)'),
         'Write K.all in flat authored order. A Browser traversal can move parents ahead of children.',
         'U2.3', 'shared')
     add('scene.export', 'HASH owner fields',
@@ -1417,11 +1463,19 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'ex.frame_wasm_hash_owner_fields_v2(', 'globalThis.frameWasm.hashOwnerFields(objects,i,frames)'),
         'Share type, name, parent, flags, matrix and pivot decisions for groups. Keep explicit origins and exact offsets.',
         'U2.3', 'shared')
+    add('scene.open', 'HASH property addresses',
+        locate(sources, 'io/hash_codec.hpp', 'constexpr Guid128 address(', 'canonicalKeys =', 'constexpr std::array ownerSlots{') +
+        locate(sources, 'io/hash_plan.cpp', 'K::keySlot(rid)', 'K::ownerFields[fi]', 'overlaps(matSet, K::materialFields)') +
+        locate(sources, 'io/hash_codec.cpp', 'const Guid128 nameRecId = address(oid, K::name)') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_addresses_v1(', 'hash::address(*owner,') +
+        locate(sources, WEB, 'ex.frame_wasm_hash_addresses_v1(', 'ownerFields:fNames', 'exclude(sources,ownerFields)', 'FrameHash.addresses(ids)', 'FrameHash.addresses(objects)'),
+        'Resolve native and custom field ids with the same Guid128 operation in bounded windows.',
+        'U2.3', 'shared')
     add('scene.export', 'ordered HASH record assembly',
         locate(sources, 'io/hash_codec.hpp', 'void writeDocumentHeader(', 'void writeOwnerFields(', 'if (fields & WritePivot)') +
         locate(sources, 'io/hash_codec.cpp', 'writeDocumentHeader(writeUnits(', 'writeOwnerFields(fields,') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_layout_v1(', 'hash::writeDocumentHeader(layout & 1,', 'hash::writeOwnerFields(fields, append)') +
-        locate(sources, WEB, 'ex.frame_wasm_hash_layout_v1(', 'globalThis.frameWasm.hashLayout()', 'const columns=owners[mask]', 'FrameWasmCore.hashLayout().headers['),
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_layout_v4(', 'hash::writeDocumentHeader(layout & 1,', 'hash::writeOwnerFields(fields, append)') +
+        locate(sources, WEB, 'ex.frame_wasm_hash_layout_v4(', 'const {headers,owners}=globalThis.frameWasm.hashLayout()', 'const columns=owners[mask]', 'const {headers,tagFields,materialFields}=FrameWasmCore.hashLayout()'),
         'Use one typed sequence per header and owner mask. Bind local payloads in that sequence and stream records in authored order.',
         'U2.3', 'shared')
     for op in ('scene.open', 'scene.export'):
@@ -1448,10 +1502,22 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'ex.frame_wasm_hash_write_plan_v1(', 'FrameWasmCore.hashWritePlan(displayUnitIndex,rescaleUnitIndex,generated)'),
         'Omit units only if both labels are the document default.',
         'U2.3', 'shared')
+    add('scene.open', 'HASH headers and block layout',
+        locate(sources, 'io/hash_codec.cpp', 'const char* readHashHeader(', 'const char* readHashChunkTable(', 'const char* readHashChunk(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_headers_v1(', 'frame_wasm_hash_blocks_v1(') +
+        locate(sources, WEB, 'ex.frame_wasm_hash_headers_v1(', 'ex.frame_wasm_hash_blocks_v1(', 'blockCodec().hashHeaders(page,'),
+        'Use the same record and block parser. The PWA supplies header pages and chunk-table windows independently of payloads.',
+        'U2.3', 'shared')
+    add('scene.export', 'HASH stream prefixes',
+        locate(sources, 'io/hash_codec.cpp', 'size_t writeHashPrefix(', 'const size_t prefix = writeHashPrefix(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_prefix_v1(', 'hash::writeHashPrefix(') +
+        locate(sources, WEB, 'ex.frame_wasm_hash_prefix_v1(', 'blockCodec().hashPrefix(id,', 'FrameHash.packBlocks('),
+        'Write one header and omit the table for all-raw streams. Browser workers return block bytes separately.',
+        'U2.3', 'shared')
     add('scene.export', 'HASH metadata encoding',
         locate(sources, 'io/hash_codec.cpp', 'u16 encodeHashBlock(', 'bool appendHashRecord(', 'if (!appendHashRecord(outBytes,', 'validOutput = appendHashRecord(output,', 'writeHeader(out, static_cast<u16>(type) | flags,') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_records_v1(', 'hash::appendHashRecord(', 'hash::encodeHashBlock(') +
-        locate(sources, WEB, 'ex.frame_wasm_hash_records_v1(', 'FrameWasmCore.hashRecords(rows,bytes)', 'of packNativeRecords(records)', 'of packNativeRecords(clip.records.values())'),
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_records_v2(', 'hash::appendHashRecord(', 'hash::encodeHashBlock(') +
+        locate(sources, WEB, 'ex.frame_wasm_hash_records_v2(', 'FrameWasmCore.hashRecords(rows,bytes)', 'of packNativeRecords(records)', 'of packNativeRecords(clip.records.values())'),
         'Share typed framing and compression. The browser passes bounded metadata windows. The desktop consumes each payload before preparing the next one.',
         'U2.3', 'shared')
     add('scene.export', 'HASH generated material admission',

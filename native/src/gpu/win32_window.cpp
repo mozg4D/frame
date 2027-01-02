@@ -501,21 +501,6 @@ void Win32Window::releasePointerLock() {
     skipFirstRawWarp_ = false;
 }
 
-bool Win32Window::showOpenHashDialog(HWND owner, std::filesystem::path& outPath) {
-    wchar_t fileBuf[MAX_PATH * 4]{};
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner   = owner;
-    ofn.lpstrFilter = L"Frame Scene (*.hash)\0*.hash\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile   = fileBuf;
-    ofn.nMaxFile    = static_cast<DWORD>(_countof(fileBuf));
-    ofn.lpstrTitle  = L"Open Frame HASH Scene";
-    ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (!GetOpenFileNameW(&ofn)) return false;
-    outPath = std::filesystem::path(fileBuf);
-    return true;
-}
-
 bool Win32Window::showSaveHashDialog(HWND owner, std::filesystem::path& outPath, const std::wstring& defaultName) {
     wchar_t fileBuf[MAX_PATH * 4]{};
     wcsncpy_s(fileBuf, defaultName.c_str(), _TRUNCATE);

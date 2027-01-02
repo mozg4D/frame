@@ -1,8 +1,9 @@
 #include "io/extra_io.hpp"
 #include "io/file_policy.hpp"
+#include "io/html_player_pack.hpp"
 #include "io/polygon_import.hpp"
-#include "io/uri.hpp"
 
+#include "core/text_encoding.hpp"
 #include "core/utf8_path.hpp"
 #include "core/protocol_json.hpp"
 #include "editor/plugin_contract.hpp"
@@ -220,33 +221,6 @@ Aabb3f transformAabb(const Aabb3f& box, const Mat4d& world) {
     }
     return out;
 }
-
-#ifndef __EMSCRIPTEN__
-bool extractXmlAttr(std::string_view tag, std::string_view attrName, std::string& outVal) {
-    size_t pos = 0;
-    while (pos < tag.size()) {
-        const size_t found = tag.find(attrName, pos);
-        if (found == std::string_view::npos) return false;
-        const bool startOk = (found == 0 || std::isspace(static_cast<unsigned char>(tag[found - 1])));
-        size_t eq = found + attrName.size();
-        while (eq < tag.size() && std::isspace(static_cast<unsigned char>(tag[eq]))) ++eq;
-        if (startOk && eq < tag.size() && tag[eq] == '=') {
-            ++eq;
-            while (eq < tag.size() && std::isspace(static_cast<unsigned char>(tag[eq]))) ++eq;
-            if (eq < tag.size() && (tag[eq] == '"' || tag[eq] == '\'')) {
-                const char q = tag[eq++];
-                const size_t end = tag.find(q, eq);
-                if (end != std::string_view::npos) {
-                    outVal.assign(tag.substr(eq, end - eq));
-                    return true;
-                }
-            }
-        }
-        pos = found + 1;
-    }
-    return false;
-}
-#endif
 
 } // namespace
 
@@ -1295,90 +1269,9 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
         if (sec) canonicalSceneBase.clear();
     }
     const std::string_view source(reinterpret_cast<const char*>(templateBytes.data()), templateBytes.size());
-    const size_t head = source.find("<head");
-    const size_t startAt = head == std::string::npos ? std::string::npos : source.find('>', head);
-    const size_t headEnd = startAt == std::string::npos ? std::string::npos : source.find("</head>", startAt);
-    if (startAt == std::string::npos || headEnd == std::string::npos ||
-        source.find("<!doctype html>") == std::string::npos || source.find("</html>") == std::string::npos)
-        return fail("Incomplete or already packaged Frame application source");
-
-    // Inspect real markup only; strings inside the pristine scripts and styles
-    // are not resource tags. Remove the editor's icon/manifest links in the head.
-    std::string_view bootstrap, policy;
-    std::vector<std::pair<size_t, size_t>> removeLinks;
-    for (size_t cursor = 0; cursor < source.size();) {
-        const size_t at = source.find('<', cursor);
-        if (at == std::string::npos) break;
-        if (source.compare(at, 4, "<!--") == 0) {
-            const size_t end = source.find("-->", at + 4);
-            if (end == std::string::npos) return fail("Unterminated application HTML comment");
-            cursor = end + 3; continue;
-        }
-        size_t pos = at + 1;
-        while (pos < source.size() && (std::isalnum(static_cast<unsigned char>(source[pos])) || source[pos] == '-')) ++pos;
-        std::string tag(source.substr(at + 1, pos - at - 1));
-        for (char& ch : tag) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        char quote = 0;
-        size_t end = pos;
-        for (; end < source.size(); ++end) {
-            const char ch = source[end];
-            if (quote) { if (ch == quote) quote = 0; }
-            else if (ch == '\'' || ch == '"') quote = ch;
-            else if (ch == '>') break;
-        }
-        if (end == source.size()) return fail("Unterminated application HTML tag");
-        const std::string_view markup(source.data() + at, end - at + 1);
-        std::string rel, resource;
-        if (tag == "meta" && extractXmlAttr(markup, "name", resource) && resource == "frame-player")
-            return fail("Use the original Frame application for HTML Player export");
-        const bool removable = tag == "link" && extractXmlAttr(markup, "rel", rel) &&
-                               (rel == "icon" || rel == "manifest");
-        if (removable && at > startAt && end < headEnd) removeLinks.emplace_back(at, end + 1);
-        else if (tag == "script" || tag == "link" || tag == "img" || tag == "source" ||
-                 tag == "video" || tag == "audio" || tag == "iframe" || tag == "object" || tag == "embed") {
-            if (extractXmlAttr(markup, "src", resource) || extractXmlAttr(markup, "href", resource) ||
-                extractXmlAttr(markup, "data", resource)) {
-                if (!resource.empty() && !resource.starts_with("data:") && !resource.starts_with("blob:") && resource[0] != '#')
-                    return fail("Frame application has an external resource: " + resource);
-            }
-        }
-        cursor = end + 1;
-        if (tag == "script" || tag == "style") {
-            const size_t close = source.find("</" + tag, cursor);
-            if (close == std::string::npos) return fail("Unterminated application script or style");
-            // The matching editor template owns the single offline bootstrap.
-            // Extract it only from within its script, never from another shell.
-            if (tag == "script") {
-                const auto script = source.substr(cursor, close - cursor);
-                constexpr std::string_view begin = "/*!frame-player-start*/", endMark = "/*!frame-player-end*/";
-                constexpr std::string_view csp = "/*!frame-player-csp*/\"";
-                const auto first = script.find(begin);
-                if (first != script.npos) {
-                    const auto last = script.find(endMark, first + begin.size());
-                    const auto key = script.find(csp, last);
-                    if (!bootstrap.empty() || last == script.npos || key == script.npos)
-                        return fail("Invalid HTML Player bootstrap");
-                    bootstrap = script.substr(first + begin.size(), last - first - begin.size());
-                    const auto value = key + csp.size(), finish = script.find('"', value);
-                    if (finish == script.npos) return fail("Invalid HTML Player policy");
-                    policy = script.substr(value, finish - value);
-                }
-            }
-            cursor = source.find('>', close);
-            if (cursor == std::string::npos) return fail("Unterminated application script or style");
-            ++cursor;
-        }
-    }
-    if (!bootstrap.starts_with("function ") || !bootstrap.ends_with('}') ||
-        !policy.starts_with("default-src 'none';") || !policy.contains("connect-src blob: data:;") ||
-        policy.find_first_of("<>&\\\r\n") != policy.npos)
-        return fail("Missing or invalid HTML Player bootstrap and isolation policy");
-    std::string cleanHead;
-    size_t cursor = startAt + 1;
-    for (const auto& [begin, end] : removeLinks) {
-        cleanHead.append(source, cursor, begin - cursor); cursor = end;
-    }
-    cleanHead.append(source, cursor, headEnd - cursor);
+    html_player::TemplateInfo tpl{};
+    if (!html_player::inspectTemplate(source, tpl, outError)) return false;
+    if (!html_player::validateBootstrapAndPolicy(tpl.bootstrap, tpl.policy, outError)) return false;
 
     struct EmbeddedBlob { std::string path, mime; std::vector<u8> data; };
     std::vector<EmbeddedBlob> blobs(1);
@@ -1386,18 +1279,6 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
     if (!hash::exportSceneToHash(scene, meshes, blobs[0].data, 1000.0, true, perspectiveCamera))
         return fail("Cannot encode the HTML Player scene");
     std::unordered_map<std::string, size_t> embedded;
-    auto mimeFor = [](std::string path) -> std::string {
-        for (char& c : path) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (path.ends_with(".json")) return "application/json";
-        if (path.ends_with(".js") || path.ends_with(".mjs")) return "text/javascript";
-        if (path.ends_with(".wasm")) return "application/wasm";
-        if (path.ends_with(".hash")) return "application/x-frame-hash";
-        if (path.ends_with(".svg")) return "image/svg+xml";
-        if (path.ends_with(".png")) return "image/png";
-        if (path.ends_with(".jpg") || path.ends_with(".jpeg")) return "image/jpeg";
-        if (path.ends_with(".webp")) return "image/webp";
-        return "application/octet-stream";
-    };
     auto readResourceBytes = [&](const std::filesystem::path& relative, std::vector<u8>& outData) -> bool {
         outData.clear();
         std::error_code ec;
@@ -1426,36 +1307,21 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
         return false;
     };
     auto embed = [&](const std::string& resource) -> bool {
-        if (resource.empty() || resource.find_first_of("\\:#") != std::string::npos || resource[0] == '/' ||
-            std::any_of(resource.begin(), resource.end(), [](unsigned char ch) { return ch < 32; }))
-            return fail("Invalid application-relative Player resource: " + resource);
-        const size_t query = resource.find('?');
-        std::string decoded;
-        if (!decodeUriComponent(std::string_view(resource).substr(0, query), decoded))
-            return fail("Invalid escape in Player resource path");
-        if (std::any_of(decoded.begin(), decoded.end(), [](unsigned char ch) {
-                return ch < 32 || ch == '\\' || ch == ':' || ch == '#';
-            })) return fail("Invalid Player resource path");
-        const auto relative = pathFromUtf8(decoded).lexically_normal();
-        if (relative.empty() || relative.is_absolute() || *relative.begin() == "..") return fail("Player resource escapes application root");
-        std::string genericRel = pathToUtf8(relative);
-        for (char& ch : genericRel) if (ch == '\\') ch = '/';
-        std::string key;
-        constexpr char hexDigits[] = "0123456789ABCDEF";
-        for (unsigned char ch : genericRel) {
-            if (std::isalnum(ch) || ch == '/' || ch == '-' || ch == '_' || ch == '.' || ch == '~') key.push_back(static_cast<char>(ch));
-            else { key.push_back('%'); key.push_back(hexDigits[ch >> 4]); key.push_back(hexDigits[ch & 15]); }
-        }
-        if (query != std::string::npos) key += resource.substr(query);
+        std::string relUtf8, key;
+        if (!html_player::normalizeResourcePath(resource, relUtf8, key, outError)) return false;
         if (!embedded.emplace(key, blobs.size()).second) return true;
         std::vector<u8> bytes;
-        if (!readResourceBytes(relative, bytes)) return fail("Cannot embed Player resource: " + resource);
-        blobs.push_back({key, mimeFor(genericRel), std::move(bytes)});
+        if (!readResourceBytes(pathFromUtf8(relUtf8), bytes)) return fail("Cannot embed Player resource: " + resource);
+        blobs.push_back({std::move(key), std::string(html_player::mimeTypeForPath(relUtf8)), std::move(bytes)});
         return true;
     };
     auto addText = [&](const std::string& path, const std::string& text) {
-        embedded.emplace(path, blobs.size());
-        blobs.push_back({path, "application/json", std::vector<u8>(text.begin(), text.end())});
+        std::vector<u8> data(text.begin(), text.end());
+        if (auto [it, inserted] = embedded.emplace(path, blobs.size()); inserted) {
+            blobs.push_back({path, "application/json", std::move(data)});
+        } else {
+            blobs[it->second] = {path, "application/json", std::move(data)};
+        }
     };
     bool cjk = spline_font::usesSupplement(scene.documentation().text());
     for (u32 i=0; !cjk && i<scene.count(); ++i) {
@@ -1545,44 +1411,17 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
         sceneName.resize(sceneName.size() - std::strlen(extension)); break;
     }
     sceneName += ".hash";
-    // Script data is ordinary JSON with literal '<' escaped to prevent a
-    // document title or resource name from closing the manifest element.
-    const auto scriptJson = [](std::string_view value) {
-        auto encoded = unicode::jsonEscape(value);
-        for (auto pos = encoded.find('<'); pos != encoded.npos; pos = encoded.find('<', pos + 6))
-            encoded.replace(pos, 1, "\\u003c");
-        return encoded;
-    };
-    std::ostringstream metadata;
-    metadata << "{\"name\":" << scriptJson(sceneName)
-             << ",\"sourceURL\":\"https://frame.local/index.html\",\"links\":null,\"files\":[";
-    for (size_t i = 0; i < blobs.size(); ++i) {
-        if (i) metadata << ',';
-        metadata << "{\"path\":" << (i == 0 ? "null" : scriptJson(blobs[i].path))
-                 << ",\"type\":\"" << blobs[i].mime << "\",\"size\":" << blobs[i].data.size() << '}';
-    }
-    metadata << "]}";
 
-    std::ostringstream out;
-    out << source.substr(0, startAt + 1)
-        << "\n<meta charset=\"utf-8\">\n<meta name=\"frame-player\" content=\"1\">\n"
-        << "<meta http-equiv=\"Content-Security-Policy\" content=\"" << policy << "\">\n"
-        << "<link rel=\"icon\" href=\"data:,\">\n<script id=\"frame-player-manifest\" type=\"application/json\">"
-        << metadata.view() << "</script>\n";
-    constexpr size_t blockBytes = 192u * 1024u;
-    for (size_t i = 0; i < blobs.size(); ++i) {
-        const auto& data = blobs[i].data;
-        for (size_t offset = 0; offset < data.size(); offset += blockBytes) {
-            const size_t size = std::min(blockBytes, data.size() - offset);
-            out << "<script type=\"application/octet-stream\" data-frame-player-bytes=\"" << i << "\">"
-                << hash::encodeBase64(std::span<const u8>(data.data() + offset, size)) << "</script>\n";
-        }
+    std::vector<html_player::PackedBlobRef> blobRefs;
+    blobRefs.reserve(blobs.size());
+    for (const auto& b : blobs) {
+        blobRefs.push_back({b.path, b.mime, b.data});
     }
-    out << "<script>(" << bootstrap << ")();</script>\n" << cleanHead << source.substr(headEnd);
-    if (!out) return fail("Cannot write HTML Player output");
-    const auto result = out.view();
-    outBytes.assign(result.begin(), result.end());
-    return true;
+    html_player::PackOptions packOpts{};
+    packOpts.sceneName = std::move(sceneName);
+    packOpts.sourceURL = "https://frame.local/index.html";
+    packOpts.linksJson = "null";
+    return html_player::packDocument(source, tpl, packOpts, blobRefs, outBytes, outError);
 #if defined(__cpp_exceptions)
     } catch (const std::exception& e) { return fail(std::string("HTML Player export failed: ") + e.what()); }
 #endif

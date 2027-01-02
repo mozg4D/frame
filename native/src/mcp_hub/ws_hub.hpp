@@ -10,12 +10,12 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#include <bcrypt.h>
 
 #include "mcp_json.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -28,6 +28,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -128,30 +129,84 @@ inline std::string base64Encode(const std::uint8_t* data, std::size_t len) {
     return out;
 }
 
+inline void sha1Digest(std::span<const std::uint8_t> data, std::uint8_t out[20]) {
+    std::uint32_t h[5] = {
+        0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u
+    };
+    auto processBlock = [&](const std::uint8_t* block) {
+        std::uint32_t w[80];
+        for (std::size_t i = 0; i < 16u; ++i) {
+            w[i] = (static_cast<std::uint32_t>(block[i * 4u + 0u]) << 24) |
+                   (static_cast<std::uint32_t>(block[i * 4u + 1u]) << 16) |
+                   (static_cast<std::uint32_t>(block[i * 4u + 2u]) << 8)  |
+                   static_cast<std::uint32_t>(block[i * 4u + 3u]);
+        }
+        for (std::size_t i = 16u; i < 80u; ++i) {
+            w[i] = std::rotl(w[i - 3u] ^ w[i - 8u] ^ w[i - 14u] ^ w[i - 16u], 1);
+        }
+        std::uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (std::size_t t = 0; t < 80u; ++t) {
+            std::uint32_t f = 0, k = 0;
+            if (t < 20u) {
+                f = (b & c) | ((~b) & d);
+                k = 0x5A827999u;
+            } else if (t < 40u) {
+                f = b ^ c ^ d;
+                k = 0x6ED9EBA1u;
+            } else if (t < 60u) {
+                f = (b & c) | (b & d) | (c & d);
+                k = 0x8F1BBCDCu;
+            } else {
+                f = b ^ c ^ d;
+                k = 0xCA62C1D6u;
+            }
+            const std::uint32_t temp = std::rotl(a, 5) + f + e + k + w[t];
+            e = d;
+            d = c;
+            c = std::rotl(b, 30);
+            b = a;
+            a = temp;
+        }
+        h[0] += a;
+        h[1] += b;
+        h[2] += c;
+        h[3] += d;
+        h[4] += e;
+    };
+
+    std::size_t pos = 0;
+    while (data.size() - pos >= 64u) {
+        processBlock(data.data() + pos);
+        pos += 64u;
+    }
+
+    std::uint8_t tail[128]{};
+    const std::size_t rem = data.size() - pos;
+    if (rem > 0u) std::memcpy(tail, data.data() + pos, rem);
+    tail[rem] = 0x80u;
+    const std::size_t tailLen = (rem < 56u) ? 64u : 128u;
+    const std::uint64_t bitLen = static_cast<std::uint64_t>(data.size()) << 3;
+    for (std::size_t i = 0; i < 8u; ++i) {
+        tail[tailLen - 8u + i] = static_cast<std::uint8_t>((bitLen >> (56u - i * 8u)) & 0xFFu);
+    }
+    processBlock(tail);
+    if (tailLen == 128u) processBlock(tail + 64u);
+
+    for (std::size_t i = 0; i < 5u; ++i) {
+        out[i * 4u + 0u] = static_cast<std::uint8_t>((h[i] >> 24) & 0xFFu);
+        out[i * 4u + 1u] = static_cast<std::uint8_t>((h[i] >> 16) & 0xFFu);
+        out[i * 4u + 2u] = static_cast<std::uint8_t>((h[i] >> 8) & 0xFFu);
+        out[i * 4u + 3u] = static_cast<std::uint8_t>(h[i] & 0xFFu);
+    }
+}
+
 inline bool computeWsAcceptKey(std::string_view secKey, std::string& outAccept) {
     const std::string input = std::string(secKey) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    BCRYPT_HASH_HANDLE hash = nullptr;
     std::uint8_t digest[20]{};
-    bool ok = false;
-
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA1_ALGORITHM, nullptr, 0) == 0) {
-        DWORD objLen = 0, cbData = 0;
-        if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objLen), sizeof(objLen), &cbData, 0) == 0) {
-            std::vector<std::uint8_t> hashObj(objLen);
-            if (BCryptCreateHash(alg, &hash, hashObj.data(), objLen, nullptr, 0, 0) == 0) {
-                if (BCryptHashData(hash, reinterpret_cast<PUCHAR>(const_cast<char*>(input.data())),
-                                   static_cast<ULONG>(input.size()), 0) == 0 &&
-                    BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0) {
-                    outAccept = base64Encode(digest, sizeof(digest));
-                    ok = true;
-                }
-                BCryptDestroyHash(hash);
-            }
-        }
-        BCryptCloseAlgorithmProvider(alg, 0);
-    }
-    return ok;
+    sha1Digest(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(input.data()), input.size()), digest);
+    outAccept = base64Encode(digest, sizeof(digest));
+    return true;
 }
 
 inline bool sendAll(SOCKET sock, const void* buf, std::size_t len) {

@@ -52,7 +52,6 @@ bool appendFrameValueJson(const hash::FrameValue& value, std::string& out, bool 
 // as equal (e.g. Web wire Int(0) vs JSON Double(0.0), -0.0 == 0.0) and compares
 // Object keys independently of insertion order.
 bool sameFrameValue(const hash::FrameValue& a, const hash::FrameValue& b);
-bool sameEncodedFrameValue(std::span<const u8> a, std::span<const u8> b);
 
 // Canonical validators matching FrameAuthorData.{json,reference,record,envelope}.
 bool validateAuthorJsonValue(const hash::FrameValue& value, std::string& outError);

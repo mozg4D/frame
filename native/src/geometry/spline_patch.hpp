@@ -248,6 +248,19 @@ struct RmfRibbonLayout;
 struct SplineDisplayPlan {
     std::span<const u32> refined{};
     u32 organic = 0;
+
+    struct Row {
+        u32 count;
+        bool replay;
+    };
+    // A live edit holds its last published subdivision count. Otherwise
+    // consume the prepared CAD knots, including a single span without knots.
+    static constexpr Row resolve(u32 held, u32 organicCount, u32 prepared = 0, bool knots = false) {
+        if (organicCount) return {organicCount, false};
+        if (prepared && (!held || held == prepared) && (knots || prepared == 1))
+            return {prepared, knots};
+        return {held, false};
+    }
 };
 
 struct SplinePatchOptions {

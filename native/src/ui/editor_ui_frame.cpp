@@ -114,7 +114,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 editSelectAll_           = false;
                 editFieldMixedBlank_     = false;
                 editSessionMutated_      = false;
-                editSessionEntity_       = EntityId::invalid();
                 editSessionBeforeRoots_.clear();
                 editSessionBeforeAttr_.clear();
             }
@@ -131,7 +130,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         editSelectAll_           = false;
         editFieldMixedBlank_     = false;
         editSessionMutated_      = false;
-        editSessionEntity_       = EntityId::invalid();
         editSessionAffectsPivot_ = false;
         editSessionIsCompCoord_  = false;
         editSessionIsUvProj_     = false;
@@ -142,7 +140,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     auto snapshotNumericEditSession = [&](u32 fid, f64 curVal) {
         editSessionOrigValue_    = curVal;
         editSessionMutated_      = false;
-        editSessionEntity_       = scene.selectedEntity();
         editSessionAffectsPivot_ = gizmo.pivotEdit();
         editSessionIsUvProj_     = (uvProjActive_ && fid >= kPosX && fid <= kSclZ);
         if (editSessionIsUvProj_ && uvProjTarget_.isValid() && scene.isAlive(uvProjTarget_)) {
@@ -377,8 +374,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         if (editFieldId_ != kNumNone) commitActiveNumericField(false);
         const auto spec = numericFieldSpec(fid, scene, scene.displayUnit().perMeter());
         scrubFieldId_      = fid;
-        scrubStartMouseX_  = input.mouseX;
-        scrubStartMouseY_  = input.mouseY;
         scrubPrevMouseX_   = input.mouseX;
         scrubPrevMouseY_   = input.mouseY;
         scrubStartValue_   = getCurrentNumericValue(scene, gizmo.coordSpace(), gizmo.pivotEdit(), fid, state, meshes, compSel);
@@ -3356,7 +3351,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     sceneTexAssetIndices.push_back(ai);
                     ++cardIdx;
                 }
-                // 2. All 32 built-in textures from textures/tex-01..32.*.webp (lazily loaded via WIC!)
+                // 2. All 32 built-in textures from textures/tex-01..32.*.webp (lazily decoded via MaterialSystem)
                 if (!state.texturesRootDir.empty()) {
                     for (const char* fname : kBuiltinTextureFiles) {
                         const std::filesystem::path fullPath = state.texturesRootDir / fname;
@@ -5319,7 +5314,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         selectedTagKind_    = SelectedTagKind::Material;
         selectedTagOwner_   = tag.owner;
         selectedTagChipIdx_ = tag.chipIdx;
-        selectedTagMatId_   = tag.matId;
     };
 
     // Blur-commit active numeric field or inline text edit if user presses anywhere outside!
@@ -5445,8 +5439,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             i32 cnt = 0, startI = 0;
             if (enumCountAndCurrent(pressEnumAct, selE, cnt, startI) && cnt > 1) {
                 enumScrubAct_          = pressEnumAct;
-                enumScrubStartX_       = input.mouseX;
-                enumScrubStartY_       = input.mouseY;
                 enumScrubPrevX_        = input.mouseX;
                 enumScrubPrevY_        = input.mouseY;
                 enumScrubAccumDip_     = 0.0;

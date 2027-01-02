@@ -599,14 +599,4 @@ void StreamlineBridge::freeViewportResources(u32 viewportId) {
     if (caps_.dlssSupported)   impl_->slFreeResources(sl::kFeatureDLSS, vp);
 }
 
-u64 StreamlineBridge::estimatedDlssRRVramBytes(u32 viewportId) const {
-    if (!isReady() || !caps_.dlssRRSupported || !impl_->slDLSSDGetState) return 0;
-    sl::ViewportHandle vp(viewportId);
-    sl::DLSSDState st{};
-    if (impl_->slDLSSDGetState(vp, st) == sl::Result::eOk) {
-        return st.estimatedVRAMUsageInBytes;
-    }
-    return 0;
-}
-
 } // namespace frame::gpu

@@ -1562,11 +1562,29 @@ try{
   for(const key of ['Control+z','Control+Shift+z','Control+z']){const start=performance.now();await page.keyboard.press(key);await warm();const after=await camera(),ms=performance.now()-start;check((authored?'Single Camera':'Default view')+' '+key+' keeps navigated camera',JSON.stringify(after)===JSON.stringify(before),{before,after,ms});check('History operation completes below 2500 ms',ms<2500,{ms});}
  }
  await call('scene.new');const authoredCamera=await call('scene.create',{type:'render',params:{realtime:'off'}}),cameraBefore=(await call('scene.inspect')).objects.find(n=>n.hash===authoredCamera.hash).matrix;await call('transform.apply',{ids:[authoredCamera.hash],position:[50,30,20]});const cameraAfter=(await call('scene.inspect')).objects.find(n=>n.hash===authoredCamera.hash).matrix;await call('edit.history',{action:'undo'});check('Authored camera transforms still Undo',JSON.stringify((await call('scene.inspect')).objects.find(n=>n.hash===authoredCamera.hash).matrix)===JSON.stringify(cameraBefore));await call('edit.history',{action:'redo'});check('Authored camera transforms still Redo',JSON.stringify((await call('scene.inspect')).objects.find(n=>n.hash===authoredCamera.hash).matrix)===JSON.stringify(cameraAfter));
- await call('scene.new');await call('view.set',{index:2,single:true,shading:'solid-isoparms'});let cube=await call('scene.create',{type:'cube'});cube=await call('scene.convert',{id:cube.hash});const source=cube.sources[0],data=(await call('spline.inspect',{id:source})).data,edges=Object.keys(data.segments);
+ await call('scene.new');await call('view.set',{index:2,single:true,shading:'solid-isoparms',mode:'object'});let cube=await call('scene.create',{type:'cube'});cube=await call('scene.convert',{id:cube.hash});const source=cube.sources[0],data=(await call('spline.inspect',{id:source})).data,edges=Object.keys(data.segments);
+ const wirePublication=()=>page.evaluate(async hash=>{
+   const m=frameEngine.scene.meshes.find(m=>m.hashId===hash&&!m.replicaMatrix),d=m.gpu.device,
+     b=d.createBuffer({size:4,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+   try{
+     const e=d.createCommandEncoder();e.copyBufferToBuffer(m.splineWireEdges,0,b,0,4);d.queue.submit([e.finish()]);
+     await b.mapAsync(GPUMapMode.READ);
+     return {patch:!!m.fastPatch,active:!!m.splineHighlightActive,mask:new Uint32Array(b.getMappedRange())[0],
+       offset:m.splineHighlightOffset,table:!!m.wireHighlightTable,display:!!m.wireHighlightDisplay};
+   }finally{b.destroy();}
+ },cube.hash);
+ await warm();const cold=await wirePublication();
+ check('An idle patch draws the original classified GPU masks without a highlight table',
+   cold.patch&&cold.display&&!cold.active&&cold.mask===1&&!cold.offset&&!cold.table,cold);
  for(const shading of ['solid-isoparms','solid-wire','isoparms','wireframe'])for(const index of [0,2]){
   await call('scene.select',{ids:[source],mode:'edge',components:[]});await call('view.set',{index,single:true,shading,focus:cube.hash});await warm();const base=await capture();
   const start=performance.now();await call('scene.select',{ids:[source],mode:'edge',components:edges});await warm();const selected=await capture(),ms=performance.now()-start;
   const baselineSet=new Set(base.cyan),greenSet=new Set(selected.green);check(shading+' view '+index+' replaces cyan with green',selected.green.length>100&&selected.cyan.length===0&&(shading==='wireframe'||base.cyan.length===selected.green.length&&base.cyan.every(p=>greenSet.has(p))),{base:base.cyan.length,green:selected.green.length,cyan:selected.cyan.length,missing:base.cyan.filter(p=>!greenSet.has(p)).length,extra:selected.green.filter(p=>!baselineSet.has(p)).length,ms});
+  if(shading==='solid-isoparms'&&index===0){
+    const hot=await wirePublication();
+    check('The first selected source publishes links and the slot table before drawing',
+      hot.patch&&hot.active&&hot.mask===hot.offset&&hot.offset>1&&hot.table,hot);
+  }
   check('Selection completes below 1500 ms',ms<1500,{ms});
   const f=await call('diagnostics.frame',{frames:20});check(shading+' selected CPU/GPU budgets',f.timestampQueries&&f.frames.every(f=>f.cpuMs<50&&f.gpuMs<100),f);timings.push({shading,index,selectionMs:ms,frames:f});
  }

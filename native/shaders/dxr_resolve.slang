@@ -68,10 +68,9 @@ void csPtAtrousDenoise(uint3 dtid : SV_DispatchThreadID) {
     float tSpp       = saturate(float(gRes.accumSamples - 1u) / 22.0f);
     float sigmaColor = lerp(0.85f, 0.12f, tSpp);
     float invPlane   = 1.0f / max(cScale * lerp(0.016f, 0.006f, tSpp), 1e-5f);
-    const float kernel[3] = {3.0f / 8.0f, 1.0f / 4.0f, 1.0f / 16.0f};
     int step = int(max(gRes.stepSize, 1u));
 
-    float  centerK = kernel[0] * kernel[0];
+    float  centerK = frameAtrousBSplineWeight(0, 0);
     float3 sumCol  = cVal * centerK;
     float  sumW    = centerK;
 
@@ -90,13 +89,13 @@ void csPtAtrousDenoise(uint3 dtid : SV_DispatchThreadID) {
             float3 sVal = demodIn ? (sRaw / (sAlb + float3(0.06f, 0.06f, 0.06f))) : sRaw;
             float3 sPos = ptReconstructPosRel(sp, sDepth, invRes);
 
-            float planeDist = abs(dot(cNorm, sPos - cPos)) * invPlane;
-            float wPlane    = exp(-planeDist);
-            float wNorm     = pow(max(0.0f, dot(cNorm, sNR.xyz)), 48.0f);
-            float wRough    = exp(-abs(cRough - sNR.w) * 6.0f);
-            float wAlb      = exp(-dot(cAlb - sAlb, cAlb - sAlb) * 16.0f);
-            float wLum      = exp(-abs(cLum - frameLuminance(sVal)) / max(sigmaColor * (0.35f + cLum), 1e-4f));
-            float w         = kernel[abs(dx)] * kernel[abs(dy)] * wPlane * wNorm * wRough * wAlb * wLum;
+            float planeRatio = abs(dot(cNorm, sPos - cPos)) * invPlane;
+            float wAlb       = exp(-dot(cAlb - sAlb, cAlb - sAlb) * 16.0f);
+            float w          = frameAtrousBSplineWeight(dx, dy) *
+                               frameAtrousEdgeWeight(planeRatio, cNorm, sNR.xyz, 48.0f,
+                                                     cRough, sNR.w, 6.0f,
+                                                     cLum, frameLuminance(sVal), sigmaColor * (0.35f + cLum)) *
+                               wAlb;
 
             sumCol += sVal * w;
             sumW   += w;
@@ -203,7 +202,7 @@ void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
                     if ((v2.edgeFlags & v0.edgeFlags) == 0u) cDist.y = 2.0f;
                     if ((v0.edgeFlags & v1.edgeFlags) == 0u) cDist.z = 2.0f;
                 }
-                cageCov = saturate(2.5f - 2.0f * min(cDist.x, min(cDist.y, cDist.z)));
+                cageCov = frameWireEdgeCoverage(cDist);
             }
             if (showWire || !hasCageMask) {
                 Texture2D<float4> diffAlbTex = ResourceDescriptorHeap[gRes.diffAlbedoSrv];

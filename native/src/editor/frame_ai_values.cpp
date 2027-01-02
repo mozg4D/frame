@@ -181,16 +181,6 @@ std::optional<hash::FrameValue> pluginAuthoring(const SceneStore& scene, EntityI
     return std::move(*plugin);
 }
 
-std::optional<size_t> wellFormedUtf16Length(std::string_view text) {
-    return fields::utf16LengthUtf8(text);
-}
-
-bool authorId(std::string_view id) {
-    return id.size() == 32u && std::all_of(id.begin(), id.end(), [](char c) {
-        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-    });
-}
-
 bool commandKeys(const FrameValue& value, std::initializer_list<std::string_view> allowed) {
     if (value.kind != FrameValue::Kind::Object) return false;
     for (const auto& [key, _] : value.objectVal) {
@@ -340,52 +330,6 @@ bool resolveMaterialToken(const SceneStore& scene, const std::string& token, u32
     if (idx == kInvalidU32) return false;
     outIdx = idx;
     return true;
-}
-
-f64 pointTriangleDistSq(Vec3d p, Vec3d a, Vec3d b, Vec3d c, Vec3d& outClosest) {
-    const Vec3d ab = b - a;
-    const Vec3d ac = c - a;
-    const Vec3d ap = p - a;
-    const f64 d1 = dot(ab, ap);
-    const f64 d2 = dot(ac, ap);
-    if (d1 <= 0.0 && d2 <= 0.0) { outClosest = a; return dot(p - a, p - a); }
-
-    const Vec3d bp = p - b;
-    const f64 d3 = dot(ab, bp);
-    const f64 d4 = dot(ac, bp);
-    if (d3 >= 0.0 && d4 <= d3) { outClosest = b; return dot(p - b, p - b); }
-
-    const f64 vc = d1 * d4 - d3 * d2;
-    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
-        const f64 v = d1 / (d1 - d3);
-        outClosest = a + ab * v;
-        return dot(p - outClosest, p - outClosest);
-    }
-
-    const Vec3d cp = p - c;
-    const f64 d5 = dot(ab, cp);
-    const f64 d6 = dot(ac, cp);
-    if (d6 >= 0.0 && d5 <= d6) { outClosest = c; return dot(p - c, p - c); }
-
-    const f64 vb = d5 * d2 - d1 * d6;
-    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
-        const f64 w = d2 / (d2 - d6);
-        outClosest = a + ac * w;
-        return dot(p - outClosest, p - outClosest);
-    }
-
-    const f64 va = d3 * d6 - d5 * d4;
-    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
-        const f64 w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        outClosest = b + (c - b) * w;
-        return dot(p - outClosest, p - outClosest);
-    }
-
-    const f64 denom = 1.0 / (va + vb + vc);
-    const f64 v = vb * denom;
-    const f64 w = vc * denom;
-    outClosest = a + ab * v + ac * w;
-    return dot(p - outClosest, p - outClosest);
 }
 
 ScreenPickResult pickSceneAtScreenPx(SceneStore& scene,

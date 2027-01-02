@@ -127,10 +127,6 @@ Mat4d surfaceSampleToClonerFrame(const Mat4d& targetWorld,
     return Mat4d::mulAffine(invClonerWorld, surfaceSampleWorldFrame(targetWorld, invTargetWorld, localPos, localUnitN));
 }
 
-Mat4d clonerFamilyPivotCancel(const Mat4d& familyRootWorld, const Mat4d& familyRootPivot) {
-    return Mat4d::translation(familyRootWorld.transformPoint(familyRootPivot.translationVec()) * -1.0);
-}
-
 Mat4d clonerFamilyPivotCanceledFrame(const Mat4d& familyRootWorld, const Mat4d& familyRootPivot) {
     Mat4d out = familyRootWorld;
     const Vec3d p = familyRootPivot.translationVec();

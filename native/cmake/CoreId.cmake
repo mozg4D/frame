@@ -5,7 +5,7 @@ function(frame_core_identity)
     if(NOT CMAKE_SCRIPT_MODE_FILE)
         set(watch CONFIGURE_DEPENDS)
     endif()
-    set(inputs CMakeLists.txt cmake/CoreId.cmake cmake/pack_patch.py
+    set(inputs CMakeLists.txt cmake/CoreId.cmake
         cmake/CompileSlang.cmake shaders/spline_rmf_ribbon.slang src/core_sources.cmake
         src/platform/available_memory.cpp wasm/CMakeLists.txt)
     file(GLOB shared_slang RELATIVE "${root}" ${watch} "${root}/shaders/shared/*.slang" "${root}/shaders/shared/*.h")

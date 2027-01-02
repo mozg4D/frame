@@ -8,6 +8,7 @@
 #include "io/hash_codec.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <unordered_map>
@@ -17,64 +18,10 @@ namespace frame::hash::plan {
 
 namespace {
 
-inline constexpr std::array<Guid128, kOwnerDiffFieldCount> kOwnerFieldGuids = {
-    K::type, K::name, K::parent, K::flags, K::matrix, K::pivot, K::parameters,
-    K::spline, K::tags, K::positions, K::indices, K::projection, K::light,
-};
-
-inline constexpr std::array<std::string_view, kOwnerDiffFieldCount> kOwnerFieldNames = {
-    "type", "name", "parent", "flags", "matrix", "pivot", "parameters",
-    "spline", "tags", "positions", "indices", "projection", "light",
-};
-
-struct GlobalKeyEntry {
-    Guid128          id;
-    std::string_view name;
-};
-
-inline constexpr std::array<GlobalKeyEntry, 26> kAllCanonicalKeys = {{
-    {K::spline,     "spline"},
-    {K::version,    "version"},
-    {K::all,        "all"},
-    {K::type,       "type"},
-    {K::name,       "name"},
-    {K::parent,     "parent"},
-    {K::flags,      "flags"},
-    {K::positions,  "positions"},
-    {K::indices,    "indices"},
-    {K::camera,     "camera"},
-    {K::matrix,     "matrix"},
-    {K::pivot,      "pivot"},
-    {K::units,      "units"},
-    {K::zero,       "zero"},
-    {K::materials,  "materials"},
-    {K::assets,     "assets"},
-    {K::tags,       "tags"},
-    {K::parameters, "parameters"},
-    {K::maps,       "maps"},
-    {K::path,       "path"},
-    {K::image,      "image"},
-    {K::material,   "material"},
-    {K::faces,      "faces"},
-    {K::projection, "projection"},
-    {K::uv,         "uv"},
-    {K::light,      "light"},
-}};
+static_assert(K::ownerSlots.size() <= 32); // IndexDiffRow::fieldMask
 
 inline constexpr std::array<Guid128, 7> kNativeGlobalKeys = {
     K::version, K::all, K::parameters, K::camera, K::units, K::materials, K::assets,
-};
-
-inline constexpr std::array<Guid128, 3> kMaterialFieldGuids = {
-    K::name, K::parameters, K::maps,
-};
-
-inline constexpr std::array<Guid128, 2> kAssetFieldGuids = {
-    K::image, K::path,
-};
-
-inline constexpr std::array<Guid128, 3> kTagFieldGuids = {
-    K::material, K::faces, K::uv,
 };
 
 inline bool validInvertibleAffine(const Mat4d& m) noexcept {
@@ -166,11 +113,11 @@ const char* statusErrorCode(Status st) noexcept {
 }
 
 std::string_view ownerDiffFieldName(u32 bitIndex) noexcept {
-    return bitIndex < kOwnerDiffFieldCount ? kOwnerFieldNames[bitIndex] : std::string_view{};
+    return bitIndex < K::ownerSlots.size() ? K::canonicalKeys[K::ownerSlots[bitIndex]].name : std::string_view{};
 }
 
 std::string_view globalKeyFieldName(u8 globalIdx) noexcept {
-    return globalIdx < kAllCanonicalKeys.size() ? kAllCanonicalKeys[globalIdx].name : std::string_view{"asset or property"};
+    return globalIdx < K::canonicalKeys.size() ? K::canonicalKeys[globalIdx].name : std::string_view{"asset or property"};
 }
 
 bool validLightRecord(std::span<const f64> light, bool pointRadius) {
@@ -179,12 +126,39 @@ bool validLightRecord(std::span<const f64> light, bool pointRadius) {
            light[2] >= 0 && light[2] <= LightParams::maxRadius(pointRadius ? LightKind::Point : LightKind::Directional);
 }
 
+const char* meshLayoutError(u64 positionBytes, u64 indexBytes, i64 uvBytes,
+                            i64 maxIndex, u64 requiredTriangles) noexcept {
+    if (!positionBytes || positionBytes % 12 || !indexBytes || indexBytes % 12 || maxIndex < -1 ||
+        (maxIndex >= 0 && static_cast<u64>(maxIndex) >= positionBytes / 12))
+        return "Invalid HASH geometry";
+    if (uvBytes != -1 && (uvBytes < 0 || uvBytes % 24 || static_cast<u64>(uvBytes) / 24 != indexBytes / 12))
+        return "Invalid imported UV coordinates";
+    if (requiredTriangles > indexBytes / 12) return "HASH polygon selection exceeds its mesh";
+    return nullptr;
+}
+
+static bool validTextureSource(const AssetMeta& asset) noexcept {
+    if (asset.imageBytes) return !asset.path && *asset.imageBytes != 0;
+    if (!asset.path || asset.path->empty() || asset.path->contains('\0')) return false;
+    const auto path = *asset.path;
+    const auto starts = [&](std::string_view lower) {
+        if (path.size() < lower.size()) return false;
+        for (size_t i = 0; i < lower.size(); ++i) {
+            char c = path[i];
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if (c != lower[i]) return false;
+        }
+        return true;
+    };
+    return !starts("blob:") && !starts("javascript:") && !starts("data:");
+}
+
 Status validateHashDocumentPlan(const GlobalMeta& global,
                                 std::span<const ObjectMetaRow> objects,
                                 std::span<const PluginRecordDecl> pluginRecords,
-                                std::span<const Guid128> materialIds,
-                                std::span<const Guid128> assetIds,
-                                std::span<const Guid128> tagIds,
+                                std::span<const MaterialMeta> materials,
+                                std::span<const AssetMeta> assets,
+                                std::span<const TagMeta> tags,
                                 ValidationResult& out,
                                 std::string* outError) {
     out = {};
@@ -355,42 +329,75 @@ Status validateHashDocumentPlan(const GlobalMeta& global,
         }
     }
 
-    // XOR address overlap check across all 7 native globals and 4 native owner/field spaces.
-    if (!pluginAddresses.empty()) {
-        std::unordered_set<Guid128, Guid128Hash> matSet(materialIds.begin(), materialIds.end());
-        std::unordered_set<Guid128, Guid128Hash> assetSet(assetIds.begin(), assetIds.end());
-        std::unordered_set<Guid128, Guid128Hash> tagSet(tagIds.begin(), tagIds.end());
+    const auto badAppearance = [&](const char* reason) {
+        if (outError) *outError = reason;
+        return Status::InvalidMetadata;
+    };
+    std::unordered_set<Guid128, Guid128Hash> matSet, assetSet;
+    std::unordered_map<Guid128, u32, Guid128Hash> tagSet;
+    if (!assets.empty()) assetSet.reserve(assets.size());
+    for (const auto& asset : assets) {
+        if (!asset.id.isValid() || ownerToSlot.contains(asset.id) || !assetSet.insert(asset.id).second)
+            return badAppearance("Invalid HASH material library");
+        if (!validTextureSource(asset)) return badAppearance("Invalid HASH texture source");
+    }
+    if (!materials.empty()) matSet.reserve(materials.size());
+    for (const auto& m : materials) {
+        if (!m.id.isValid() || ownerToSlot.contains(m.id) || !matSet.insert(m.id).second)
+            return badAppearance("Invalid HASH material library");
+        if (assetSet.contains(m.id)) return badAppearance("Conflicting HASH appearance identifiers");
+        if (m.name.contains('\0') || (m.hasMaps && m.maps.size() < 2))
+            return badAppearance("Invalid HASH material parameters");
+        for (Guid128 ref : m.maps.first(std::min<size_t>(m.maps.size(), kMapSlotCount)))
+            if (ref.isValid() && !global.allowExternalMapRefs && !assetSet.contains(ref))
+                return badAppearance("Invalid HASH material parameters");
+    }
+    if (!tags.empty()) tagSet.reserve(tags.size());
+    out.tagRoles.reserve(tags.size());
+    u32 lastUv = kInvalidU32, lastOwner = 0;
+    for (const auto& t : tags) {
+        if (t.owner >= objects.size() || t.owner < lastOwner)
+            return badAppearance("Invalid HASH tag list");
+        lastOwner = t.owner;
+        if (!t.id.isValid() || ownerToSlot.contains(t.id) || matSet.contains(t.id) || assetSet.contains(t.id))
+            return badAppearance("Conflicting HASH tag identifier");
+        const auto [it, inserted] = tagSet.try_emplace(t.id, t.owner);
+        if (!inserted) return badAppearance(it->second == t.owner ? "Invalid HASH tag list" : "Conflicting HASH tag identifier");
+        const bool mesh = objects[t.owner].rawType == 1;
+        if (t.references) {
+            if (*t.references != 1 || !matSet.contains(t.material) || t.uvType ||
+                (t.maskBytes && (!mesh || !*t.maskBytes || *t.maskBytes > UINT64_MAX / 8)))
+                return badAppearance("Invalid HASH material tag");
+            if (t.maskBytes) {
+                // An all-zero final byte still occupies the first triangle of its byte.
+                const u64 needed = (*t.maskBytes - 1) * 8 + std::max<unsigned>(1, std::bit_width(t.maskTail));
+                if (out.requiredTriangles.empty()) out.requiredTriangles.resize(objects.size());
+                auto& required = out.requiredTriangles[t.owner];
+                required = std::max(required, needed);
+            }
+            out.tagRoles.push_back(t.maskBytes ? TagRole::Masked : TagRole::Material);
+        } else if (t.uvType || t.maskBytes) {
+            if (!t.uvType || *t.uvType != static_cast<u8>(RecordType::Float32) ||
+                !mesh || t.maskBytes || t.owner == lastUv)
+                return badAppearance("Invalid HASH UV tag");
+            lastUv = t.owner;
+            out.tagRoles.push_back(TagRole::UV);
+        } else {
+            out.tagRoles.push_back(TagRole::Missing);
+        }
+    }
 
+    if (!pluginAddresses.empty()) {
         for (const Guid128& addr : pluginAddresses) {
-            for (const Guid128& gk : kNativeGlobalKeys) {
-                if (addr == gk) {
-                    if (outError) *outError = "Plugin record overlaps a native property";
-                    return Status::PluginAddressOverlap;
-                }
-            }
-            for (const Guid128& fk : kOwnerFieldGuids) {
-                if (ownerToSlot.contains(addr ^ fk)) {
-                    if (outError) *outError = "Plugin record overlaps a native property";
-                    return Status::PluginAddressOverlap;
-                }
-            }
-            for (const Guid128& fk : kMaterialFieldGuids) {
-                if (matSet.contains(addr ^ fk)) {
-                    if (outError) *outError = "Plugin record overlaps a native property";
-                    return Status::PluginAddressOverlap;
-                }
-            }
-            for (const Guid128& fk : kAssetFieldGuids) {
-                if (assetSet.contains(addr ^ fk)) {
-                    if (outError) *outError = "Plugin record overlaps a native property";
-                    return Status::PluginAddressOverlap;
-                }
-            }
-            for (const Guid128& fk : kTagFieldGuids) {
-                if (tagSet.contains(addr ^ fk)) {
-                    if (outError) *outError = "Plugin record overlaps a native property";
-                    return Status::PluginAddressOverlap;
-                }
+            const auto overlaps = [&](const auto& owners, const auto& fields) {
+                for (const auto& field : fields) if (owners.contains(address(addr, field))) return true;
+                return false;
+            };
+            if (std::ranges::find(kNativeGlobalKeys, addr) != kNativeGlobalKeys.end() ||
+                overlaps(ownerToSlot, K::ownerFields) || overlaps(matSet, K::materialFields) ||
+                overlaps(assetSet, K::assetFields) || overlaps(tagSet, K::tagFields)) {
+                if (outError) *outError = "Plugin record overlaps a native property";
+                return Status::PluginAddressOverlap;
             }
         }
     }
@@ -466,8 +473,8 @@ void diffFileIndexes(std::span<const RecordSignatureRow> beforeRecs,
     auto processOwner = [&](const Guid128& owner) {
         if (!seenOwners.insert(owner).second) return;
         u32 mask = 0u;
-        for (u32 fi = 0u; fi < kOwnerDiffFieldCount; ++fi) {
-            const Guid128 addr = address(owner, kOwnerFieldGuids[fi]);
+        for (u32 fi = 0u; fi < K::ownerFields.size(); ++fi) {
+            const Guid128 addr = address(owner, K::ownerFields[fi]);
             if (changedSet.erase(addr) > 0u) mask |= (1u << fi);
         }
         const bool inNew = newOwnerSet.contains(owner);
@@ -483,14 +490,7 @@ void diffFileIndexes(std::span<const RecordSignatureRow> beforeRecs,
 
     for (const Guid128& rid : changedOrder) {
         if (!changedSet.contains(rid)) continue;
-        u8 gIdx = 255u;
-        for (size_t k = 0; k < kAllCanonicalKeys.size(); ++k) {
-            if (kAllCanonicalKeys[k].id == rid) {
-                gIdx = static_cast<u8>(k);
-                break;
-            }
-        }
-        outDiff.push_back({rid, DiffAction::Record, gIdx, 0u});
+        outDiff.push_back({rid, DiffAction::Record, K::keySlot(rid), 0u});
     }
 }
 

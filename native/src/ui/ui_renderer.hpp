@@ -67,7 +67,6 @@ public:
                 bool transitionToPresent = true);
 
     TextAtlas& textAtlas() { return textAtlas_; }
-    SvgIconAtlas&         iconAtlas() { return iconAtlas_; }
     u32 passStart() const { return passStart_; }
     const std::vector<GpuUiQuad>& quads() const { return quads_; }
 

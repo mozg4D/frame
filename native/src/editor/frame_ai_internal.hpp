@@ -3,6 +3,7 @@
 #include "editor/command_bus.hpp"
 #include "editor/component_selection.hpp"
 #include "editor/material_edit.hpp"
+#include "editor/physics_edit.hpp"
 #include "editor/uv_edit.hpp"
 #include "editor/frame_ai_bridge.hpp"
 #include "editor/host_effects.hpp"
@@ -68,10 +69,6 @@ bool integerList(const FrameValue& value, std::vector<i64>& out);
 
 std::optional<hash::FrameValue> pluginAuthoring(const SceneStore& scene, EntityId id);
 
-std::optional<size_t> wellFormedUtf16Length(std::string_view text);
-
-bool authorId(std::string_view id);
-
 bool commandKeys(const FrameValue& value, std::initializer_list<std::string_view> allowed);
 
 
@@ -89,9 +86,6 @@ u32 extractCanonicalLogicalMesh(const CanonicalMesh& cm,
 bool setPlantProperty(plants::PlantParams& p, std::string_view key, const FrameValue& value);
 
 bool resolveMaterialToken(const SceneStore& scene, const std::string& token, u32& outIdx);
-
-// Exact point-to-triangle squared distance (Ericson, Real-Time Collision Detection)
-f64 pointTriangleDistSq(Vec3d p, Vec3d a, Vec3d b, Vec3d c, Vec3d& outClosest);
 
 struct ScreenPickResult {
     bool hit = false;
@@ -755,6 +749,19 @@ inline CommandResult finishHostReply(HostEffectReply& rep, EntityId entity = Ent
     }
     return CommandResult::data(std::move(rep.data), entity);
 }
+
+// Read the live row after prior batch edits, before running the same command
+// parser and planner as a native tag. Vertex names borrow that reply.
+struct PhysicsEdit {
+    explicit PhysicsEdit(Guid128 id) : owner(id) {}
+    Guid128 owner;
+    std::optional<physics_edit::PhysicsConfigMm> before;
+    std::vector<std::string_view> vertices;
+    u32 slot = 0;
+    std::optional<CommandResult> read(HostEffectContext& host, bool withVertices);
+    CommandResult publish(HostEffectContext& host, physics_edit::Status status,
+                          const physics_edit::PhysicsConfigPlan& plan) const;
+};
 
 // Only terminal requests consume their reply here. Construct arguments once,
 // before suspension, and move the host-owned result on resume.

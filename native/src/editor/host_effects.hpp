@@ -42,6 +42,13 @@ inline const char* staticErrorCode(std::string_view sv) noexcept {
         "CONTEXT_TERMINATED",
         "DOCS_PENDING",
         "FILE_BRIDGE_REQUIRED",
+        "FILE_CONFLICT",
+        "FILE_EXISTS",
+        "FILE_HOST_ALREADY_CONNECTED",
+        "FILE_HOST_CONNECTION_FAILED",
+        "FILE_HOST_DENIED",
+        "FILE_HOST_DISCONNECTED",
+        "FILE_HOST_REJECTED",
         "FILE_PERMISSION_DENIED",
         "FILE_REQUEST_STALE",
         "FILE_TARGET_REQUIRED",
@@ -280,7 +287,8 @@ public:
         const auto op = entry.operation;
         const bool change = entry.has(command::PublishesScene) &&
             !(op == Operation::History && params.getString("action") == "status") &&
-            !(op == Operation::MorphImportSkeleton && params.getBool("inspectOnly"));
+            !(op == Operation::MorphImportSkeleton && params.getBool("inspectOnly")) &&
+            !((op == Operation::PhysicsConfigure || op == Operation::PhysicsSetMasses) && !params.findKey("config"));
         const auto access = !change ? HostAccess::Query :
             entry.has(command::ResetDocument) ? HostAccess::Reset : HostAccess::Publish;
         pendingRequests_.push_back(HostEffectEnvelope{slot, static_cast<u32>(op), access, std::move(params), std::move(blob)});

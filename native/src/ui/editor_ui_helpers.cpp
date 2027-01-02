@@ -38,16 +38,6 @@ std::string fmtExact(f64 v) {
     return s;
 }
 
-std::string fmtCount(u32 v) {
-    std::string s = std::to_string(v);
-    std::string out;
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (i > 0 && ((s.size() - i) % 3 == 0)) out.push_back(' ');
-        out.push_back(s[i]);
-    }
-    return out;
-}
-
 std::string truncStr(const std::string& s, size_t maxChars) {
     if (maxChars==0) return {};
     size_t pos=0, cut=0, columns=0;
@@ -387,25 +377,6 @@ bool buildSelectionCoordContext(const SceneStore& scene,
 
     out.basis = (space == editor::CoordSpace::World) ? Mat4d::identity() : Mat4d::polarDecomposeBasis(out.selFrame);
     out.basis.m[12] = out.basis.m[13] = out.basis.m[14] = 0.0;
-    return true;
-}
-
-bool measureSelectedTrueSizeMeters(const SceneStore& scene,
-                                   EntityId /*sel*/,
-                                   editor::CoordSpace space,
-                                   std::span<const CanonicalMesh> meshes,
-                                   const mesh_edit::ComponentSelection* compSel,
-                                   Vec3d& outSizeMeters,
-                                   f64* outRestMaxAbs,
-                                   f64* outWorldMaxAbs) {
-    SelectionCoordContext ctx{};
-    if (!buildSelectionCoordContext(scene, space, meshes, compSel, ctx)) return false;
-    Vec3d mn{}, mx{};
-    if (!measureRootsBoundsInBasis(scene, ctx.rootsSpan(), ctx.basis, ctx.symActive, ctx.symSourceToOcc,
-                                   meshes, compSel, mn, mx, outRestMaxAbs, outWorldMaxAbs)) {
-        return false;
-    }
-    outSizeMeters = {std::max(0.0, mx.x - mn.x), std::max(0.0, mx.y - mn.y), std::max(0.0, mx.z - mn.z)};
     return true;
 }
 

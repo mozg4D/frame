@@ -1,3 +1,4 @@
+#include "geometry/spatial_index.hpp"
 #include "geometry/retopology.hpp"
 
 #include "geometry/planar_triangulation.hpp"
@@ -115,40 +116,23 @@ struct SurfaceProjector {
             tris.push_back(tr);
         }
         order.resize(tris.size());
-        for (u32 i = 0; i < tris.size(); ++i) order[i] = i;
-        if (!tris.empty()) {
-            nodes.reserve(tris.size() * 2);
-            buildNode(0, static_cast<u32>(tris.size()));
-        }
-    }
-
-    u32 buildNode(u32 start, u32 count) {
-        const u32 idx = static_cast<u32>(nodes.size());
-        nodes.emplace_back();
-        Aabb3f box{};
-        for (u32 i = 0; i < count; ++i) {
-            const auto& tb = tris[order[start + i]].box;
-            box.expand(tb.min); box.expand(tb.max);
-        }
-        nodes[idx].box = box;
-        if (count <= 8) {
-            nodes[idx].first = start;
-            nodes[idx].count = count;
-            return idx;
-        }
-        const Vec3f ext = box.max - box.min;
-        int axis = (ext.y > ext.x && ext.y >= ext.z) ? 1 : (ext.z > ext.x && ext.z >= ext.y ? 2 : 0);
-        const u32 mid = start + count / 2;
-        std::nth_element(order.begin() + start, order.begin() + mid, order.begin() + start + count,
-                         [&](u32 a, u32 b) {
-                             const Vec3f ca = tris[a].box.center();
-                             const Vec3f cb = tris[b].box.center();
-                             return (axis == 0 ? ca.x < cb.x : (axis == 1 ? ca.y < cb.y : ca.z < cb.z));
-                         });
-        const u32 l = buildNode(start, mid - start);
-        const u32 r = buildNode(mid, start + count - mid);
-        nodes[idx].left = l; nodes[idx].right = r;
-        return idx;
+        nodes.resize(spatial::medianNodeCount(static_cast<u32>(tc)));
+        const auto measure = [&](u32 node, std::span<const u32> ids) {
+            auto& box = nodes[node].box;
+            for (u32 id : ids) {
+                const auto& tb = tris[id].box;
+                box.expand(tb.min);
+                box.expand(tb.max);
+            }
+            return spatial::longest(box.max - box.min);
+        };
+        spatial::buildMedian(order, measure,
+            [&](u32 t, spatial::Axis axis) { return spatial::component(tris[t].box.center(), axis); },
+            [&](u32 node, u32 first, u32 count) {
+                auto& n = nodes[node];
+                if (count) { n.first = first; n.count = count; }
+                else { n.left = first; n.right = first + 1; }
+            });
     }
 
     static f64 distanceSq(Vec3f p, Vec3f q) {

@@ -25,9 +25,6 @@ u64 initialEntropySeed(const void* selfPtr);
 
 bool mat4dAlmostEqual(const Mat4d& a, const Mat4d& b, f64 eps = 1e-11);
 
-Mat4d makeMirrorMatrix(u8 axis, f64 offset);
-
-
 // Count allocated payload, including spare capacity, rather than the active
 // elements alone. SSO bytes are already inside the owning object/variant.
 u64 stringHeapBytes(const std::string& value);
@@ -87,9 +84,6 @@ struct ScopedHistoryReplay {
 bool materialsEqualExact(const MaterialRecord& a, const MaterialRecord& b);
 
 bool materialsMatchAppearance(const SceneStore&, const MaterialRecord&, const MaterialRecord&);
-
-std::string remapGuidHexInText(std::string text,
-                               const std::unordered_map<std::string, std::string>& hexMap);
 
 bool materialBindingsEqual(const SceneStore&, const MaterialRecord&, const MaterialRecord&);
 

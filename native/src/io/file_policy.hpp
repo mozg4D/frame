@@ -28,8 +28,6 @@ enum class FileError : u32 {
     InvalidPlayerAssets  = 12,
 };
 
-const char* fileErrorCode(FileError err) noexcept;
-
 // One extension list drives the file pickers and both hosts' import and export checks.
 inline constexpr std::string_view modelExtensions[]{
     ".hash", ".stl", ".obj", ".gltf", ".glb", ".ply",
@@ -79,6 +77,7 @@ struct SyncDecision {
     u8        nextState     = 0u; // 0=unbound, 1=current, 2=updating, 3=conflict, 4=error
     bool      shouldReload  = false;
     bool      isConflict    = false;
+    bool      diskChanged   = false;
 };
 
 SyncDecision evaluateProjectSync(bool bound,

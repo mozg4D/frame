@@ -1,4 +1,5 @@
 #include "common.slang"
+#include "shared/frame_ui_math.slang"
 
 // Batched Native GPU UI + 3D Gizmo Vector Shader
 // Single instanced DrawCall supporting:
@@ -53,11 +54,6 @@ UiVertOut vsUiQuad(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     o.uv      = uv;
     o.quadIdx = qIdx;
     return o;
-}
-
-inline float sdRoundedBox(float2 p, float2 halfSize, float r) {
-    float2 q = abs(p) - halfSize + r;
-    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
 }
 
 inline float sdSegment(float2 p, float2 a, float2 b) {
@@ -178,26 +174,21 @@ struct UiPixel {
     float4 coverage : SV_Target1;
 };
 
-// The second output is a blend factor for this same render target. RGB
-// transmittance preserves the actual selection, panel or viewport beneath.
+// Shared UI SDF & LCD subpixel helpers delegated to shared/frame_ui_math.slang.
 UiPixel uiPixel(float3 rgb, float3 mask, float a) {
+    FrameUiPaint f = frameUiPixel(rgb, mask, a);
     UiPixel p;
-    p.source = float4(rgb*mask,a);
-    p.coverage = float4(mask,a);
+    p.source = f.source;
+    p.coverage = f.coverage;
     return p;
 }
 
 float3 orderedMask(float3 rgb, float gray) {
-    return gPush.stripes==1u ? rgb : gPush.stripes==2u ? rgb.bgr : gray.xxx;
+    return frameUiOrderedMask(rgb, gray, gPush.stripes);
 }
 
-// For a signed distance field the x derivative is the horizontal edge
-// normal. Offset the area ramp at the RGB centers, with a chroma guard
-// that keeps aligned edges and the integrated coverage unchanged.
 float3 edgeMask(float gray, float dx) {
-    float limit = min(gray,1.0f-gray);
-    float d = clamp(0.24f*dx,-limit,limit);
-    return orderedMask(float3(gray+d,gray,gray-d),gray);
+    return frameUiEdgeMask(gray, dx, gPush.stripes);
 }
 
 [shader("pixel")]
@@ -236,10 +227,8 @@ UiPixel psUiQuad(UiVertOut pin) {
     float2 halfSize=(q.rectPx.zw-q.rectPx.xy)*.5f;
     float radius=min(q.radiusPx,min(halfSize.x,halfSize.y));
     if(kind==0u && (q.kindAndTex&0x100u)!=0u && pin.pxPos.y>=center.y) radius=0;
-    float dist=sdRoundedBox(pin.pxPos-center,halfSize,radius);
-    float slope=ddx_fine(dist);
-    float outer=saturate(.5f-dist);
-    float3 outside=edgeMask(outer,slope);
+    FrameUiBoxSdf sdf=frameUiRoundedBoxSdf(pin.pxPos-center,halfSize,radius);
+    float outer=saturate(.5f-sdf.dist);
     if(outer==0) discard;
     float4 col=fill;
     if(kind==4u) {
@@ -260,21 +249,16 @@ UiPixel psUiQuad(UiVertOut pin) {
     }
     float4 border=unpackRgba8(q.borderRgba8);
     float width=kind==8u?0:q.borderWidthPx;
-    float inner=saturate(.5f-dist-width);
-    float3 inside=edgeMask(inner,slope);
-    float3 rim=(outside-inside)*border.a;
-    float3 mask=inside*col.a+rim;
-    float3 rgb=col.rgb*inside*col.a+border.rgb*rim;
-    float alpha=inner*col.a+(outer-inner)*border.a;
+    FrameUiPaint paint=frameUiRoundedBoxComposite(sdf,width,col,border,gPush.stripes);
     if(kind==0u && q.pad0!=0u) {
+        float3 outside=frameUiEdgeMask(outer,sdf.dx,gPush.stripes);
         float4 line=unpackRgba8(q.pad0);
         float t=saturate(max(1.f,asfloat(q.pad1))-(pin.pxPos.y-q.rectPx.y)+.5f)*line.a;
-        rgb=lerp(rgb,line.rgb*outside,t);
-        mask=lerp(mask,outside,t);
-        alpha=lerp(alpha,outer,t);
+        paint.source=float4(lerp(paint.source.rgb,line.rgb*outside,t),lerp(paint.source.a,outer,t));
+        paint.coverage=float4(lerp(paint.coverage.rgb,outside,t),paint.source.a);
     }
     UiPixel result;
-    result.source=float4(rgb,alpha);
-    result.coverage=float4(mask,alpha);
+    result.source=paint.source;
+    result.coverage=paint.coverage;
     return result;
 }

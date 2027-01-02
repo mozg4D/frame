@@ -327,9 +327,6 @@ int main(int argc, char** argv) {
         };
     }
 
-    render::Dx12QuadPatchSolver quadPatchSolver;
-    const bool quadPatchGpuReady = quadPatchSolver.init(dx12, shaderDir, deferSecondaryPsos);
-
     render::Dx12UniteEvaluator gpuUniteEval;
     const bool gpuUniteReady = gpuUniteEval.init(dx12, shaderDir, deferSecondaryPsos);
 
@@ -431,26 +428,12 @@ int main(int argc, char** argv) {
                 psoTasks.push_back([&gpuSplineGen, i]() { gpuSplineGen.compileDeferredPso(i); });
             }
         }
-        if (quadPatchGpuReady) {
-            for (u32 i = 0u; i < render::Dx12QuadPatchSolver::kDeferredPsoCount; ++i) {
-                psoTasks.push_back([&quadPatchSolver, i]() { quadPatchSolver.compileDeferredPso(i); });
-            }
-        }
         if (gpuUniteReady) {
             for (u32 i = 0u; i < render::Dx12UniteEvaluator::kDeferredPsoCount; ++i) {
                 psoTasks.push_back([&gpuUniteEval, i]() { gpuUniteEval.compileDeferredPso(i); });
             }
         }
         shaderPrecompiler.start(std::move(psoTasks));
-    }
-    cad::QuadPatchGpuSolveFn quadPatchGpuFn;
-    if (quadPatchGpuReady) {
-        quadPatchGpuFn = [&quadPatchSolver](const cad::QuadPatchGpuBvh& bvh,
-                                            const cad::QuadPatchGpuTopo& topo,
-                                            std::vector<Vec4f>& outPos,
-                                            std::vector<Vec4f>& outHandles) -> bool {
-            return quadPatchSolver.solve(bvh.generationId, bvh, topo, outPos, outHandles);
-        };
     }
 
     render::MaterialSystem materials;
@@ -1356,7 +1339,7 @@ int main(int argc, char** argv) {
                     statusBanner = imp.authorError.code ? std::move(imp.authorError.message) : "Merge failed";
                     return false;
                 }
-                scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
+                scene.publishCad(assets.canonical, &jobs);
                 syncGpuMeshes();
                 statusBanner = "Merged " + fileUtf8 + " (+" + std::to_string(imp.importedEntities) + " objs)";
             } else {
@@ -1367,7 +1350,7 @@ int main(int argc, char** argv) {
                 }
                 clearDocumentTextures();
                 installSceneMeshes(hashMeshes);
-                scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
+                scene.publishCad(assets.canonical, &jobs);
                 syncGpuMeshes();
 
                 bindOpenedDocument(payload ? std::filesystem::path{} : path);
@@ -1582,7 +1565,7 @@ int main(int argc, char** argv) {
         }
         if (r.ok) {
             scene.evaluateHierarchy(jobs);
-            scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
+            scene.publishCad(assets.canonical, &jobs);
             assets.syncAppendedFromCanonical();
             syncGpuMeshes();
             editorUi.scrollToSelected(scene);
@@ -3454,7 +3437,7 @@ int main(int argc, char** argv) {
     };
 
     auto prepareOffscreen = [&](ViewportCamera& camera, u32 width, u32 height) {
-        scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
+        scene.publishCad(assets.canonical, &jobs);
         if (assets.syncAppendedFromCanonical()) gpuMeshesDirty = true;
         if (scene.hasDirtyTransforms()) scene.evaluateHierarchy(jobs);
         syncMeshPalettes();
@@ -3621,7 +3604,7 @@ int main(int argc, char** argv) {
         }
         clearDocumentTextures();
         installSceneMeshes(hashMeshes);
-        scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
+        scene.publishCad(assets.canonical, &jobs);
         syncGpuMeshes();
         bindOpenedDocument({});
         restoreSavedViews();
@@ -4029,7 +4012,7 @@ int main(int argc, char** argv) {
         }
         scene.setSurfaceClonerMeshes(assets.canonical);
         scene.evaluateHierarchy(jobs);
-        scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
+        scene.publishCad(assets.canonical, &jobs);
         if (assets.syncAppendedFromCanonical()) gpuMeshesDirty = true;
     };
 
@@ -4459,7 +4442,7 @@ int main(int argc, char** argv) {
                 for (u32 mi : extChanged) assets.rebuildMesh(mi);
             }
         }
-        scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
+        scene.publishCad(assets.canonical, &jobs);
         syncGpuMeshes();
         if (pathTracer.isSupported()) dxrBlasDirty = true;
         scene.clearSelection();
@@ -4747,7 +4730,7 @@ int main(int argc, char** argv) {
             }
             scene.setSurfaceClonerMeshes(assets.canonical);
             scene.evaluateHierarchy(jobs);
-            scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
+            scene.publishCad(assets.canonical, &jobs);
             if (scene.hasActiveGenerators() || !scene.lastEvaluatedOccurrences().empty()) {
                 scene.syncGpuInstances(scene.gpuOrigin(), jobs, pipeInstances, pipeDirty);
             } else {
@@ -4773,7 +4756,6 @@ int main(int argc, char** argv) {
         releaseAllDetached();
         discardCameraOutput();
         gpuUniteEval.shutdown();
-        quadPatchSolver.shutdown();
         gpuSplineGen.shutdown();
         pathTracer.shutdown();
         mainTargets.destroy(dx12);
@@ -4799,7 +4781,7 @@ int main(int argc, char** argv) {
             const std::string resp = editor::executeFrameAiJson(req, cmdBus, scene);
             scene.setSurfaceClonerMeshes(assets.canonical);
             scene.evaluateHierarchy(jobs);
-            scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
+            scene.publishCad(assets.canonical, &jobs);
             assets.syncAppendedFromCanonical();
             for (u32 mi = 0; mi < static_cast<u32>(assets.canonical.size()); ++mi) {
                 assets.rebuildMesh(mi);
@@ -4822,7 +4804,6 @@ int main(int argc, char** argv) {
             releaseAllDetached();
             discardCameraOutput();
             gpuUniteEval.shutdown();
-            quadPatchSolver.shutdown();
             gpuSplineGen.shutdown();
             pathTracer.shutdown();
             mainTargets.destroy(dx12);
@@ -5724,7 +5705,7 @@ int main(int argc, char** argv) {
 
                 scene.setSurfaceClonerMeshes(assets.canonical);
                 scene.evaluateHierarchy(jobs);
-                scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
+                scene.publishCad(assets.canonical, &jobs);
                 gpuMeshesDirty = true;
                 pathTracer.resetAccumulation();
                 outOk = true;
@@ -7503,7 +7484,7 @@ int main(int argc, char** argv) {
                 }
                 if (scene.hasCadGenerators()) {
                     std::vector<u32> rebuilt;
-                    if (scene.evaluateCadGenerators(assets.canonical, rebuilt, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+                    if (scene.evaluateCadGenerators(assets.canonical, rebuilt, gpuPatchFn, {}, &jobs)) {
                         refreshPatchFaces(rebuilt);
                         publishChangedMeshes(rebuilt);
                     }
@@ -7570,7 +7551,7 @@ int main(int argc, char** argv) {
             scene.evaluateHierarchy(jobs);
             if (scene.hasCadGenerators()) {
                 std::vector<u32> rebuilt;
-                if (scene.evaluateCadGenerators(assets.canonical, rebuilt, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+                if (scene.evaluateCadGenerators(assets.canonical, rebuilt, gpuPatchFn, {}, &jobs)) {
                     refreshPatchFaces(rebuilt);
                     for (u32 mi : rebuilt) assets.rebuildMesh(mi);
                     gpuMeshesDirty = true;
@@ -11092,7 +11073,7 @@ int main(int argc, char** argv) {
         }
         if (scene.hasCadGenerators() && !splinePartialDragActive) {
             std::vector<u32> rebuiltMeshes;
-            if (scene.evaluateCadGenerators(assets.canonical, rebuiltMeshes, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+            if (scene.evaluateCadGenerators(assets.canonical, rebuiltMeshes, gpuPatchFn, {}, &jobs)) {
                 refreshPatchFaces(rebuiltMeshes);
                 publishChangedMeshes(rebuiltMeshes);
             }
@@ -11669,7 +11650,6 @@ int main(int argc, char** argv) {
     detachedToolWindows.clear();
     discardCameraOutput();
     gpuUniteEval.shutdown();
-    quadPatchSolver.shutdown();
     gpuSplineGen.shutdown();
     pathTracer.shutdown();
     mainTargets.destroy(dx12);

@@ -18,8 +18,8 @@ struct IconAtlasEntry {
 };
 
 // Rasterizes every canonical Frame SVG icon from svg_icons.hpp at native physical pixel
-// resolution using Windows Direct2D (ID2D1DeviceContext5::CreateSvgDocument) + WIC into
-// one DX12 SM 6.6 bindless RGBA8 texture atlas (zero WebView2 / zero CSS scaling).
+// resolution using the portable C++23 SVG rasterizer (geometry/ui_svg_raster.hpp) with 3x
+// horizontal LCD supersampling into one DX12 SM 6.6 bindless RGBA8 texture atlas.
 class SvgIconAtlas {
 public:
     static constexpr u32 kAtlasSize = 1024;
@@ -40,7 +40,7 @@ public:
 
     u32 atlasSrvIndex() const { return gpuAtlas_.srvIndex; }
 
-    // Standalone CPU test helper (verifies Direct2D SVG/gradient rasterization without needing DX12 upload)
+    // Standalone CPU test helper (verifies portable SVG/gradient rasterization without needing DX12 upload)
     static bool testRasterizeIconCpu(IconId id, f32 scale, u32& outNonZeroPixels, u32* outLitRgbPixels = nullptr);
 
 private:

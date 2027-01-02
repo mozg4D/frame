@@ -407,10 +407,6 @@ bool SceneStore::isInstanceLinkValid(EntityId owner, EntityId source, std::optio
     return validReplicaGraph({&owner, owner.isValid() ? 1u : 0u}, parent, source);
 }
 
-bool SceneStore::wouldReparentCreateInstanceCycle(EntityId id, EntityId newParent) const {
-    return isAlive(id) && newParent.isValid() && !validReplicaGraph({&id, 1}, newParent);
-}
-
 bool SceneStore::freezeTargetsForRemovedEntities(std::span<const EntityId> removedIds,
                                                  TransformDeltaEntry& outDelta) const {
     if (removedIds.empty() || targetParams_.empty()) return true;

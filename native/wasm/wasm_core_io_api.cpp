@@ -40,6 +40,7 @@
 #include "geometry/procedural_plants.hpp"
 #include "io/extra_io.hpp"
 #include "io/hash_codec.hpp"
+#include "io/html_player_pack.hpp"
 #include "io/mesh_io.hpp"
 
 #include <algorithm>
@@ -168,10 +169,9 @@ FRAME_WASM_EXPORT u32 frame_wasm_command_validate_v1(u32 op, u32* data, u32 coun
 
 // Command service tickets live on WasmDocumentSession::bus.service (wasm_document_api.cpp).
 
-static std::optional<Guid128> readHashId(const u8* data) {
+static std::optional<Guid128> readHashId(const u8* data, bool allowUpperCase = false) {
     const std::string_view id(reinterpret_cast<const char*>(data), 32);
-    for (const char c : id) if (c >= 'A' && c <= 'F') return std::nullopt;
-    return Guid128::fromHex(id);
+    return Guid128::fromHex(id, allowUpperCase);
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_valid_camera_v1(const uint8_t* data, uint32_t bytes) {
@@ -191,22 +191,33 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_empty_perspective_v1(uint8_t* out, uint32_
 // selects a field descriptor. Trailing zeros complete each fixed row.
 namespace {
 struct HashLayout {
-    std::array<Guid128, 10> keys{};
+    std::array<u8, 4 + hash::K::ownerFields.size() + hash::K::materialFields.size() +
+                       hash::K::assetFields.size() + hash::K::tagFields.size()> groups{};
+    std::array<u8, 10> slots{};
     std::array<u8, 10> types{};
     std::array<u8, 4 * 4 + 64 * 6> rows{};
 };
 constexpr auto kHashLayout = [] {
     HashLayout table{};
     size_t count = 0, cursor = 0;
+    const auto group = [&](const auto& fields) {
+        table.groups[cursor++] = static_cast<u8>(fields.size());
+        for (const auto& key : fields) table.groups[cursor++] = hash::K::keySlot(key);
+    };
+    group(hash::K::ownerFields);
+    group(hash::K::materialFields);
+    group(hash::K::assetFields);
+    group(hash::K::tagFields);
     const auto describe = [&](auto, Guid128 key, hash::RecordType type) {
-        table.keys[count] = key;
+        table.slots[count] = hash::K::keySlot(key);
         table.types[count++] = static_cast<u8>(type);
     };
     hash::writeDocumentHeader(true, true, describe);
     hash::writeOwnerFields(63, describe);
     const auto append = [&](auto, Guid128 key, hash::RecordType) {
         size_t i = 0;
-        while (table.keys[i] != key) ++i;
+        const u8 slot = hash::K::keySlot(key);
+        while (table.slots[i] != slot) ++i;
         table.rows[cursor++] = static_cast<u8>(i + 1);
     };
     for (u8 layout = 0; layout < 4; ++layout) {
@@ -221,19 +232,57 @@ constexpr auto kHashLayout = [] {
 }();
 } // namespace
 
-// Ten (16-byte wire key, type) descriptors followed by four possible
-// document headers and the 64 owner sequences.
-FRAME_WASM_EXPORT uint32_t frame_wasm_hash_layout_v1(uint8_t* out, uint32_t bytes) {
+// One startup query, then the key dictionary, address groups, descriptors and row plans.
+FRAME_WASM_EXPORT u32 frame_wasm_hash_layout_v4(u8* out, u32 bytes) {
     constexpr auto& table = kHashLayout;
-    constexpr size_t size = table.keys.size() * 17 + table.rows.size();
-    if (!out || bytes != size || !readableRange(out, bytes)) return 0;
-    for (size_t i = 0; i < table.keys.size(); ++i) {
-        table.keys[i].toWireBytes(out);
-        out[16] = table.types[i];
-        out += 17;
+    constexpr u32 size = [] {
+        size_t n = 2 + kHashLayout.groups.size() + kHashLayout.slots.size() * 2 + kHashLayout.rows.size();
+        for (const auto& key : hash::K::canonicalKeys) n += 1 + key.name.size() + 32;
+        return static_cast<u32>(n);
+    }();
+    if (!out && !bytes) return size;
+    if (bytes != size || !readableRange(out, bytes)) return 0;
+    *out++ = static_cast<u8>(hash::K::canonicalKeys.size());
+    *out++ = static_cast<u8>(table.slots.size());
+    for (const auto& key : hash::K::canonicalKeys) {
+        *out++ = static_cast<u8>(key.name.size());
+        std::memcpy(out, key.name.data(), key.name.size());
+        out += key.name.size();
+        key.id.toHex(std::span<char, 32>(reinterpret_cast<char*>(out), 32));
+        out += 32;
+    }
+    std::memcpy(out, table.groups.data(), table.groups.size());
+    out += table.groups.size();
+    for (size_t i = 0; i < table.slots.size(); ++i) {
+        *out++ = table.slots[i];
+        *out++ = table.types[i];
     }
     std::memcpy(out, table.rows.data(), table.rows.size());
     return bytes;
+}
+
+// A list of key slots or one explicit field id, then ASCII owner ids.
+// Expand backwards so a row cannot overwrite an unread owner.
+FRAME_WASM_EXPORT u32 frame_wasm_hash_addresses_v1(u8* data, u32 count, u32 columns) {
+    const u32 prefix = columns ? columns : 32;
+    const u32 width = columns ? columns : 1;
+    if (!count || !readableRange(data, prefix) || !readableRange(data + prefix, u64(count) * width, 32)) return 0;
+    Guid128 single;
+    if (!columns) {
+        const auto field = readHashId(data);
+        if (!field) return 0;
+        single = *field;
+    }
+    for (u32 j = 0; j < columns; ++j) if (data[j] >= hash::K::canonicalKeys.size()) return 0;
+    auto* owners = data + prefix;
+    for (u32 i = count; i-- > 0;) {
+        const auto owner = readHashId(owners + 32 * i);
+        if (!owner) return 0;
+        auto* row = reinterpret_cast<char*>(owners) + 32 * i * width;
+        for (u32 j = 0; j < width; ++j)
+            hash::address(*owner, columns ? hash::K::canonicalKeys[data[j]].id : single).toHex(std::span<char, 32>(row + 32 * j, 32));
+    }
+    return count;
 }
 
 // Optional generated material: Float64 parameters, then the UTF-8 name.
@@ -277,7 +326,97 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_owner_fields_v2(uint8_t* data, uint32
 // Metadata input is a series of uint16 type, uint16 payload size,
 // 32 ASCII ID bytes and raw typed bytes. The adapter alone owns this
 // temporary layout. Only complete HASH records reach the caller.
-FRAME_WASM_EXPORT uint32_t frame_wasm_hash_records_v1(const uint8_t* data, uint32_t bytes) {
+// Browser file offsets cross this boundary as exact JS numbers.
+constexpr u64 kExactHashOffset = (u64{1} << std::numeric_limits<f64>::digits) - 1;
+
+// One page of headers. The last payload may extend beyond this page.
+// Return numeric descriptors and a single contiguous ASCII id column.
+FRAME_WASM_EXPORT u32 frame_wasm_hash_headers_v1(const u8* data, u32 bytes, u64 remaining, f64* out) {
+    const u32 capacity = bytes / hash::kHeaderBytes;
+    if (!capacity || !readableRange(data, bytes) || !readableRange(out, capacity, 48, alignof(f64)) ||
+        remaining > kExactHashOffset) {
+        setLastError("Truncated HASH header");
+        return 0;
+    }
+    auto* ids = reinterpret_cast<char*>(out + 2 * capacity);
+    u32 count = 0;
+    std::span<const u8> page(data, bytes);
+    while (page.size() >= hash::kHeaderBytes) {
+        hash::HashHeader row;
+        if (const char* reason = hash::readHashHeader(page, remaining, row)) {
+            setLastError(reason);
+            return 0;
+        }
+        out[count * 2] = static_cast<f64>(row.length);
+        out[count * 2 + 1] = row.encoding | (static_cast<u32>(row.unsupported) << 16);
+        row.id.toHex(std::span<char, 32>(ids + count * 32, 32));
+        ++count;
+        const u64 step = hash::kHeaderBytes + row.length;
+        if (step >= page.size()) break;
+        remaining -= step;
+        page = page.subspan(static_cast<size_t>(step));
+    }
+    return count;
+}
+
+// The request starts with 32 ASCII id bytes. Optional (length, flags)
+// pairs begin at 48 so that a table can be written in place at byte 42.
+FRAME_WASM_EXPORT u32 frame_wasm_hash_prefix_v1(u8* data, u32 count, u32 encoding, u64 length, u32 blockBytes) {
+    const u64 bytes = count ? 48 + u64(count) * sizeof(hash::HashChunk) : 32;
+    if (encoding > UINT16_MAX || length > kExactHashOffset ||
+        !readableRange(data, bytes, 1, alignof(hash::HashChunk))) return 0;
+    const auto id = readHashId(data);
+    if (!id) return 0;
+    const auto* parts = count ? reinterpret_cast<const hash::HashChunk*>(data + 48) : nullptr;
+    return static_cast<u32>(hash::writeHashPrefix({data, static_cast<size_t>(bytes)}, *id, static_cast<u16>(encoding),
+                                                 length, blockBytes, {parts, count}));
+}
+
+// A probe with no entries validates the fixed table header before the host
+// requests any rows. Subsequent calls consume only the requested table window.
+FRAME_WASM_EXPORT u32 frame_wasm_hash_blocks_v1(u32 encoding, u64 length, const u8* head, u64 first,
+                                                u64 at, u32 count, f64* out) {
+    const auto fail = [](const char* message) { setLastError(message); return 0u; };
+    const auto type = static_cast<hash::RecordType>(encoding & 255u);
+    const u32 width = hash::typeWidth(type);
+    if (!width || length > kExactHashOffset || !readableRange(out, 4 + u64(count) * 5, sizeof(f64), alignof(f64)))
+        return fail("Invalid HASH block window");
+    hash::HashChunkTable table{length, hash::kChunkBytes, 0};
+    u64 total = hash::hashBlockCount(length, table.blockBytes);
+    const u8* entry = nullptr;
+    if (encoding & hash::kFlagChunked) {
+        if (!readableRange(head, sizeof(table) + u64(count) * sizeof(hash::HashChunk))) return fail("Truncated HASH chunk header");
+        if (const char* reason = hash::readHashChunkTable({head, sizeof(table)}, type, length, kExactHashOffset, table)) return fail(reason);
+        total = table.count;
+        entry = head + sizeof(table);
+        if (!first) at = table.bytes();
+    } else if (length % width) return fail("Invalid HASH typed length");
+    if (first > total || count > total - first || at > length) return fail("Invalid HASH chunk table");
+    out[0] = static_cast<f64>(table.rawBytes);
+    out[1] = table.blockBytes;
+    out[2] = static_cast<f64>(total);
+    for (u32 i = 0; i < count; ++i) {
+        const u64 rawAt = (first + i) * table.blockBytes;
+        const auto bytes = static_cast<u32>(table.rawLength(first + i));
+        hash::HashChunk chunk{bytes, 0};
+        if (entry) {
+            if (const char* reason = hash::readHashChunk(entry, type, bytes, length - at, chunk)) return fail(reason);
+            entry += sizeof(chunk);
+        }
+        auto* row = out + 4 + i * 5;
+        row[0] = static_cast<f64>(at);
+        row[1] = chunk.storedBytes;
+        row[2] = chunk.flags;
+        row[3] = static_cast<f64>(rawAt);
+        row[4] = bytes;
+        at += chunk.storedBytes;
+    }
+    if (first + count == total && at != length) return fail("Trailing HASH chunk bytes");
+    out[3] = static_cast<f64>(at);
+    return 1;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_hash_records_v2(uint8_t* data, uint32_t bytes) {
     setLastError("");
     if (!data || !bytes || !readableRange(data, bytes)) {
         setLastError("Invalid HASH metadata buffer range");
@@ -290,7 +429,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_records_v1(const uint8_t* data, uint3
         setLastError("Insufficient storage for HASH metadata");
         return 0;
     }
+    // Replace consumed input with the wire type and stored length of each row.
+    u8* meta = data;
     while (bytes) {
+        const size_t start = out.size();
         if (bytes < 36u) { setLastError("Truncated HASH metadata"); return 0; }
         u16 type, length;
         std::memcpy(&type, data, 2);
@@ -301,18 +443,35 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_records_v1(const uint8_t* data, uint3
             setLastError("Invalid HASH metadata record");
             return 0;
         }
+        const auto stored = static_cast<u16>(out.size() - start - hash::kHeaderBytes);
+        std::memcpy(meta, out.data() + start, sizeof(u16));
+        std::memcpy(meta + 2, &stored, sizeof(stored));
+        meta += 4;
         data += 36u + length;
         bytes -= 36u + length;
     }
     return storeBytesResult(std::move(out));
 }
 
-// Each ID is 32 ASCII bytes on entry. Compact the window in place. The
-// output prefix never reaches an unread ID, even for an unaligned window.
-FRAME_WASM_EXPORT uint32_t frame_wasm_hash_owners_v1(uint8_t* data, uint32_t bytes) {
-    if (!data || !bytes || bytes % 32 || !readableRange(data, bytes)) return 0;
-    const bool ok = hash::writeOwnerIds({data, bytes / 2}, bytes / 32, [&](size_t i) -> std::optional<Guid128> {
-        return readHashId(data + i * 32);
+// Mode 0 packs canonical HASH ids. Editor GUIDs (1) may contain uppercase.
+// Mode 2 expands the binary prefix into lowercase text, including digest bytes.
+// Mode 3 borrows the module's scalar scratch. No heap operation may detach
+// an outer WASM view while a host writes one GUID into a packed record.
+FRAME_WASM_EXPORT u32 frame_wasm_hash_ids_v1(u8* data, u32 bytes, u32 mode) {
+    if (mode == 3 && !data && !bytes) {
+        static u8 scalar[32];
+        return static_cast<u32>(reinterpret_cast<uintptr_t>(scalar));
+    }
+    if (!data || !bytes || !readableRange(data, bytes)) return 0;
+    if (mode == 2) {
+        if (bytes % 2) return 0;
+        for (u32 i = bytes / 2; i-- > 0;)
+            frame::detail::writeHexByte(data[i], reinterpret_cast<char*>(data + i * 2));
+        return bytes;
+    }
+    if (mode > 1 || bytes % 32) return 0;
+    const bool ok = hash::writeOwnerIds({data, bytes / 2}, bytes / 32, [&](size_t i) {
+        return readHashId(data + i * 32, mode == 1);
     });
     return ok ? bytes / 2 : 0;
 }
@@ -2607,7 +2766,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_block_layout_v1(uint32_t type, uint64
     return hash::hashBlockLayout(static_cast<hash::RecordType>(type), bytes, {prefix, n});
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_hash_decode_block(
+// A raw block returns success (1) and keeps the caller's input. Only
+// compressed blocks return a byte handle. Zero denotes failure in both cases.
+FRAME_WASM_EXPORT uint32_t frame_wasm_hash_decode_block_v2(
     const uint8_t* packedPtr, uint32_t packedLen,
     uint32_t recordType, uint32_t encodingFlags,
     uint32_t maxDecoded, uint32_t valFlags,
@@ -2627,22 +2788,22 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_decode_block(
     if ((valFlags & 2u) && outMaxPtr) checks.maximum = &high;
     std::vector<u8> out;
     std::string error;
-    if (!hash::decodeHashBlock(static_cast<hash::RecordType>(recordType), static_cast<u16>(encodingFlags),
+    if (!hash::readHashBlock(static_cast<hash::RecordType>(recordType), static_cast<u16>(encodingFlags),
                                {packedPtr, packedLen}, maxDecoded, out, checks, &error)) {
         if (error == "Non-finite Float32 in HASH geometry") error = "Invalid HASH geometry";
         setLastError(error.empty() ? "Invalid HASH block" : std::move(error));
         return 0;
     }
     if (checks.maximum) std::memcpy(outMaxPtr, &high, sizeof(high));
-    return storeBytesResult(std::move(out));
+    return encodingFlags & ~255u ? storeBytesResult(std::move(out)) : 1u;
 }
 
 // Fused HASH block encode: picks smallest among uncompressed, gzip(raw), and gzip(preparePredict(raw)).
 // Writes winning encoding flags (0, ZIP=256, or ZIP|PREDICT=768) into *outFlagsPtr.
-FRAME_WASM_EXPORT uint32_t frame_wasm_hash_encode_block(
+FRAME_WASM_EXPORT uint32_t frame_wasm_hash_encode_block_v2(
     const uint8_t* rawPtr, uint32_t rawLen, uint32_t recordType, uint32_t* outFlagsPtr) {
     setLastError("");
-    if (!readableRange(rawPtr, rawLen) || (outFlagsPtr && !readableRange(outFlagsPtr, sizeof(*outFlagsPtr)))) {
+    if (!readableRange(rawPtr, rawLen) || !outFlagsPtr || !readableRange(outFlagsPtr, sizeof(*outFlagsPtr))) {
         setLastError("Invalid HASH encode buffer range"); return 0u;
     }
     std::span<const u8> raw(rawPtr, rawLen);
@@ -2651,12 +2812,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_encode_block(
     }
     std::vector<u8> bestBytes;
     const u16 flags = hash::encodeHashBlock(static_cast<hash::RecordType>(recordType), raw, bestBytes);
-    if (!flags) bestBytes.assign(raw.begin(), raw.end());
-    if (outFlagsPtr) {
-        const uint32_t resultFlags = flags;
-        std::memcpy(outFlagsPtr, &resultFlags, sizeof(resultFlags));
-    }
-    return storeBytesResult(std::move(bestBytes));
+    const uint32_t resultFlags = flags;
+    std::memcpy(outFlagsPtr, &resultFlags, sizeof(resultFlags));
+    return flags ? storeBytesResult(std::move(bestBytes)) : 1u;
 }
 
 // ============================================================================
@@ -4988,4 +5146,121 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_write_indexed_mesh_v1(
     }
     setLastError("frame_wasm_write_indexed_mesh_v1: unknown op");
     return 0u;
+}
+
+// =============================================================================
+// Wave 2A: Shared Portable HTML Player Packager ABI (zero JSON parsing of blobs)
+// =============================================================================
+// Input packet (magic "HPL1", 8-byte header):
+//   [0..3]  char[4] "HPL1"
+//   [4]     u8      op        (0 = inspect + pack document, 1 = inspect template only)
+//   [5]     u8      flags     (reserved, must be 0)
+//   [6..7]  u16     reserved  (must be 0)
+//
+// op == 1 (Inspect only):
+//   str     sourceHtml        (u32 byteLen + UTF-8 bytes)
+//   Success output handle: "HPLO" + u32 headInsertPos + u32 headEndPos + u8 flags
+//                          (bit 0 = hasBootstrap, bit 1 = hasPolicy).
+//
+// op == 0 (Inspect + Pack):
+//   str     sourceHtml        (borrowed UTF-8 view, zero copy)
+//   str     sceneName         (UTF-8, e.g. "scene.hash")
+//   str     sourceURL         (UTF-8, empty => "https://frame.local/index.html")
+//   str     linksJson         (UTF-8 pre-encoded JSON or empty => "null")
+//   str     bootstrapOverride (UTF-8, empty => extract from sourceHtml)
+//   str     policyOverride    (UTF-8, empty => extract from sourceHtml)
+//   u32     blobCount         (>= 1; index 0 = scene HASH blob with empty path)
+//   blobCount times:
+//     str   path              (empty for index 0; relative path for index >= 1)
+//     str   mime              (optional MIME override; empty => inferred)
+//     bytes data              (u32 byteLen + raw bytes, borrowed span, zero copy)
+//   Success output handle: raw UTF-8 HTML Player document bytes.
+//
+// Failure (both ops): sets last error via setLastError and returns 0.
+FRAME_WASM_EXPORT uint32_t frame_wasm_html_player_pack_v1(const uint8_t* ptr, uint32_t bytes) {
+    using namespace frame::io::html_player;
+    setLastError({});
+    if (!ptr || bytes < 8u || !readableRange(ptr, bytes)) {
+        setLastError("Invalid HTML Player pack input");
+        return 0u;
+    }
+    U4oBinReader r{ptr, bytes, 0u};
+    uint8_t op = 0u, flags = 0u, rsv0 = 0u, rsv1 = 0u;
+    if (!r.tag("HPL1") || !r.u8v(op) || !r.u8v(flags) || !r.u8v(rsv0) || !r.u8v(rsv1) ||
+        op > 1u || flags != 0u || rsv0 != 0u || rsv1 != 0u) {
+        setLastError("Malformed HPL1 header");
+        return 0u;
+    }
+
+    std::string_view sourceHtml;
+    if (!r.strView(sourceHtml)) {
+        setLastError("Malformed HPL1 sourceHtml");
+        return 0u;
+    }
+
+    if (op == 1u) {
+        if (r.pos != r.len) {
+            setLastError("Trailing bytes in HPL1 inspect request");
+            return 0u;
+        }
+        TemplateInfo tpl{};
+        std::string err;
+        if (!inspectTemplate(sourceHtml, tpl, &err)) {
+            setLastError(err.empty() ? "Invalid HTML Player template" : std::move(err));
+            return 0u;
+        }
+        U4oBinWriter w;
+        w.data.reserve(13u);
+        w.tag("HPLO");
+        w.u32v(static_cast<uint32_t>(tpl.headInsertPos));
+        w.u32v(static_cast<uint32_t>(tpl.headEndPos));
+        w.u8v((tpl.bootstrap.empty() ? 0u : 1u) | (tpl.policy.empty() ? 0u : 2u));
+        return storeBytesResult(std::move(w.data));
+    }
+
+    PackOptions opts{};
+    if (!r.str(opts.sceneName) || !r.str(opts.sourceURL) || !r.str(opts.linksJson) ||
+        !r.str(opts.bootstrapOverride) || !r.str(opts.policyOverride)) {
+        setLastError("Malformed HPL1 options");
+        return 0u;
+    }
+    uint32_t blobCount = 0u;
+    if (!r.u32v(blobCount) || blobCount == 0u || !r.canCount(blobCount, 12u)) {
+        setLastError("Malformed HPL1 blob table");
+        return 0u;
+    }
+
+    std::vector<PackedBlobRef> blobs;
+    if (!ExpansionBudget::forRequest(static_cast<u64>(blobCount) * sizeof(PackedBlobRef)).reserve(blobs, blobCount)) {
+        setLastError("Insufficient storage for HPL1 blob table");
+        return 0u;
+    }
+    for (uint32_t i = 0u; i < blobCount; ++i) {
+        PackedBlobRef ref{};
+        uint32_t dataLen = 0u;
+        if (!r.str(ref.path) || !r.str(ref.mime) || !r.u32v(dataLen) || !r.rem(dataLen)) {
+            setLastError("Malformed HPL1 blob entry");
+            return 0u;
+        }
+        ref.bytes = std::span<const u8>(r.ptr + r.pos, dataLen);
+        r.pos += dataLen;
+        blobs.push_back(std::move(ref));
+    }
+    if (r.pos != r.len) {
+        setLastError("Trailing bytes in HPL1 pack request");
+        return 0u;
+    }
+
+    TemplateInfo tpl{};
+    std::string err;
+    if (!inspectTemplate(sourceHtml, tpl, &err)) {
+        setLastError(err.empty() ? "Invalid HTML Player template" : std::move(err));
+        return 0u;
+    }
+    std::vector<u8> outHtml;
+    if (!packDocument(sourceHtml, tpl, opts, blobs, outHtml, &err)) {
+        setLastError(err.empty() ? "HTML Player packaging failed" : std::move(err));
+        return 0u;
+    }
+    return storeBytesResult(std::move(outHtml));
 }

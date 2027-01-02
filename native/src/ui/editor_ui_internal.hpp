@@ -15,7 +15,7 @@ namespace frame::ui::ui_detail {
 
 // Strict non-overlapping Action ID ranges
 constexpr u32 kActBaseHost        = 100u;   // 100..299 -> EditorHostEvent
-constexpr u32 kActTabBase         = 400u;   // 400..406 -> PanelTab
+constexpr u32 kActTabBase         = 400u;   // 400..405 -> PanelTab
 constexpr u32 kActFileOpenMenu    = 410u;
 constexpr u32 kActFileSaveMenu    = 411u;
 constexpr u32 kActToggleControl   = 412u;
@@ -175,8 +175,6 @@ constexpr u32 kActRowTagQuadPatch     = 1000000u;
 std::string fmtCompact(f64 v, int maxDecimals = 4);
 std::string fmtExact(f64 v);
 
-std::string fmtCount(u32 v);
-
 std::string truncStr(const std::string& s, size_t maxChars);
 
 bool insideRect(f32 x, f32 y, Vec4f r);
@@ -268,16 +266,5 @@ bool buildSelectionCoordContext(const SceneStore& scene,
                                 std::span<const CanonicalMesh> meshes,
                                 const mesh_edit::ComponentSelection* compSel,
                                 SelectionCoordContext& out);
-
-// Computes true oriented (Object) or world-aligned (World) bounding box size in scene meters for selected entity/components
-bool measureSelectedTrueSizeMeters(const SceneStore& scene,
-                                   EntityId /*sel*/,
-                                   editor::CoordSpace space,
-                                   std::span<const CanonicalMesh> meshes,
-                                   const mesh_edit::ComponentSelection* compSel,
-                                   Vec3d& outSizeMeters,
-                                   f64* outRestMaxAbs = nullptr,
-                                   f64* outWorldMaxAbs = nullptr);
-
 
 } // namespace frame::ui::ui_detail

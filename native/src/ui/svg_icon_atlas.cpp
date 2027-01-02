@@ -1,135 +1,19 @@
 #include "ui/svg_icon_atlas.hpp"
 #include "geometry/ui_lcd.hpp"
-
-#include <d2d1_3.h>
-#include <objbase.h>
-#include <wincodec.h>
+#include "geometry/ui_svg_raster.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
 namespace frame::ui {
 
-namespace {
-
-bool createMemoryStreamFromUtf8(const char* utf8, gpu::ComPtr<IStream>& outStream) {
-    if (!utf8) return false;
-    const size_t len = std::strlen(utf8);
-    if (len == 0) return false;
-    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, len);
-    if (!hMem) return false;
-    void* ptr = GlobalLock(hMem);
-    if (!ptr) {
-        GlobalFree(hMem);
-        return false;
-    }
-    std::memcpy(ptr, utf8, len);
-    GlobalUnlock(hMem);
-    if (FAILED(CreateStreamOnHGlobal(hMem, TRUE, &outStream))) {
-        GlobalFree(hMem);
-        return false;
-    }
-    return true;
-}
-
-D2D1_COLOR_F rgbHex(u32 hex) {
-    return D2D1::ColorF(
-        static_cast<f32>((hex >> 16) & 0xFFu) / 255.0f,
-        static_cast<f32>((hex >> 8) & 0xFFu) / 255.0f,
-        static_cast<f32>(hex & 0xFFu) / 255.0f,
-        1.0f);
-}
-
-struct GradStopSpec {
-    f32 pos;
-    u32 hex;
-};
-
-void fillRadialSphere(ID2D1DeviceContext5* dc5,
-                      f32 cx,
-                      f32 cy,
-                      f32 radius,
-                      f32 svgCxPct,
-                      f32 svgCyPct,
-                      f32 svgRPct,
-                      const GradStopSpec* stops,
-                      size_t stopCount) {
-    std::vector<D2D1_GRADIENT_STOP> d2dStops(stopCount);
-    for (size_t i = 0; i < stopCount; ++i) {
-        d2dStops[i] = D2D1::GradientStop(stops[i].pos, rgbHex(stops[i].hex));
-    }
-    gpu::ComPtr<ID2D1GradientStopCollection> coll;
-    if (FAILED(dc5->CreateGradientStopCollection(d2dStops.data(), static_cast<UINT32>(stopCount), &coll)) || !coll) {
-        return;
-    }
-    const f32 offX = (svgCxPct - 0.5f) * 2.0f * radius;
-    const f32 offY = (svgCyPct - 0.5f) * 2.0f * radius;
-    const f32 rPx  = svgRPct * 2.0f * radius;
-    gpu::ComPtr<ID2D1RadialGradientBrush> brush;
-    if (FAILED(dc5->CreateRadialGradientBrush(
-            D2D1::RadialGradientBrushProperties(
-                D2D1::Point2F(cx, cy), D2D1::Point2F(offX, offY), rPx, rPx),
-            coll.Get(), &brush)) || !brush) {
-        return;
-    }
-    dc5->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius), brush.Get());
-}
-
-void drawIconToDc(ID2D1DeviceContext5* dc5, IconId id, ID2D1SvgDocument* svgDoc) {
-    if (id == IconId::TabPlugins) {
-        dc5->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-        if (svgDoc) dc5->DrawSvgDocument(svgDoc);
-        dc5->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        return;
-    }
-    if (id == IconId::TabMaterials) {
-        static constexpr GradStopSpec kM1[2] = {{0.0f, 0xABABABu}, {1.0f, 0x504735u}};
-        static constexpr GradStopSpec kM2[2] = {{0.0f, 0xABABABu}, {1.0f, 0x24335Cu}};
-        static constexpr GradStopSpec kM3[2] = {{0.0f, 0xABABABu}, {1.0f, 0x3D3455u}};
-        static constexpr GradStopSpec kM4[2] = {{0.0f, 0xABABABu}, {1.0f, 0x44273Bu}};
-        fillRadialSphere(dc5,  9.5f,  9.5f, 5.5f, 0.35f, 0.35f, 0.65f, kM1, 2);
-        fillRadialSphere(dc5, 22.5f,  9.5f, 5.5f, 0.35f, 0.35f, 0.65f, kM2, 2);
-        fillRadialSphere(dc5,  9.5f, 22.5f, 5.5f, 0.35f, 0.35f, 0.65f, kM3, 2);
-        fillRadialSphere(dc5, 22.5f, 22.5f, 5.5f, 0.35f, 0.35f, 0.65f, kM4, 2);
-        return;
-    }
-    if (id == IconId::TabMaterialMgr) {
-        static constexpr GradStopSpec kMM[2] = {{0.0f, 0xB5B5B5u}, {1.0f, 0x575757u}};
-        fillRadialSphere(dc5, 13.0f, 13.0f, 9.0f, 0.35f, 0.35f, 0.65f, kMM, 2);
-        gpu::ComPtr<ID2D1SolidColorBrush> strokeBrush;
-        if (SUCCEEDED(dc5->CreateSolidColorBrush(rgbHex(0xABABABu), &strokeBrush)) && strokeBrush) {
-            dc5->DrawLine(D2D1::Point2F(14.5f, 25.5f), D2D1::Point2F(28.5f, 25.5f), strokeBrush.Get(), 1.0f);
-            dc5->FillEllipse(D2D1::Ellipse(D2D1::Point2F(22.0f, 25.5f), 2.0f, 2.0f), strokeBrush.Get());
-        }
-        return;
-    }
-    if (id == IconId::ShadingSolid) {
-        static constexpr GradStopSpec kSol[2] = {{0.0f, 0x808080u}, {1.0f, 0x2C2C2Cu}};
-        fillRadialSphere(dc5, 16.0f, 16.0f, 10.5f, 0.38f, 0.33f, 0.70f, kSol, 2);
-        return;
-    }
-    if (id == IconId::ShadingRender) {
-        static constexpr GradStopSpec kRen[5] = {
-            {0.00f, 0xFFFFFFu}, {0.22f, 0xD2DCE8u}, {0.58f, 0x5D728Au},
-            {0.86f, 0x222A36u}, {1.00f, 0x48586Bu}
-        };
-        fillRadialSphere(dc5, 16.0f, 16.0f, 10.5f, 0.35f, 0.30f, 0.72f, kRen, 5);
-        return;
-    }
-    if (svgDoc) {
-        dc5->DrawSvgDocument(svgDoc);
-    }
-}
-
-} // namespace
-
 bool SvgIconAtlas::init(gpu::Dx12Context& ctx) {
     ctx_ = &ctx;
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     gpuAtlas_ = ctx.createTexture2D(
-        kAtlasSize*2, kAtlasSize, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, 1, nullptr, L"UiSvgIconAtlas");
+        kAtlasSize * 2u, kAtlasSize, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, 1, nullptr, L"UiSvgIconAtlas");
 
     gpuAtlas_.srvIndex = ctx.bindlessHeap().allocate();
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -165,53 +49,26 @@ void SvgIconAtlas::ensureScale(f32 scale) {
 }
 
 bool SvgIconAtlas::rebuildAtScale(f32 scale) {
-    gpu::ComPtr<IWICImagingFactory> wicFactory;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wicFactory)))) {
-        return false;
-    }
-
-    gpu::ComPtr<ID2D1Factory6> d2dFactory;
-    D2D1_FACTORY_OPTIONS opts{};
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory6), &opts,
-                                 reinterpret_cast<void**>(d2dFactory.GetAddressOf())))) {
-        return false;
-    }
-
-    gpu::ComPtr<IWICBitmap> wicBmp;
-    if (FAILED(wicFactory->CreateBitmap(3*kAtlasSize, kAtlasSize, GUID_WICPixelFormat32bppPBGRA,
-                                        WICBitmapCacheOnLoad, &wicBmp))) {
-        return false;
-    }
-
-    D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        96.0f, 96.0f);
-
-    gpu::ComPtr<ID2D1RenderTarget> rt;
-    if (FAILED(d2dFactory->CreateWicBitmapRenderTarget(wicBmp.Get(), &rtProps, &rt))) {
-        return false;
-    }
-
-    gpu::ComPtr<ID2D1DeviceContext5> dc5;
-    if (FAILED(rt.As(&dc5))) {
-        return false;
-    }
-
-    dc5->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    dc5->BeginDraw();
-    dc5->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    struct PlacedIcon {
+        size_t idx = 0;
+        u32    x   = 0;
+        u32    y   = 0;
+        u32    pw  = 0;
+        u32    ph  = 0;
+    };
 
     entries_.fill({});
+    constexpr size_t kTotal = static_cast<size_t>(IconId::Count);
+    std::array<PlacedIcon, kTotal> placed{};
+    size_t placedCount = 0;
+
     u32 shelfX = 2;
     u32 shelfY = 2;
     u32 shelfH = 0;
-    u32 count  = 0;
 
     const f32 invAtlas = 1.0f / static_cast<f32>(kAtlasSize);
-    const size_t total = static_cast<size_t>(IconId::Count);
 
-    for (size_t i = 0; i < total; ++i) {
+    for (size_t i = 0; i < kTotal; ++i) {
         const SvgIconSpec& spec = getSvgIconSpec(static_cast<IconId>(i));
         const u32 pw = std::max<u32>(1u, static_cast<u32>(std::ceil(static_cast<f32>(spec.widthDip) * scale)));
         const u32 ph = std::max<u32>(1u, static_cast<u32>(std::ceil(static_cast<f32>(spec.heightDip) * scale)));
@@ -223,66 +80,53 @@ bool SvgIconAtlas::rebuildAtScale(f32 scale) {
         }
         if (shelfY + ph + 2u >= kAtlasSize) break;
 
-        gpu::ComPtr<IStream> stream;
-        if (!createMemoryStreamFromUtf8(spec.svgXml, stream)) continue;
-
-        gpu::ComPtr<ID2D1SvgDocument> svgDoc;
-        const D2D1_SIZE_F vpSize = D2D1::SizeF(static_cast<f32>(spec.widthDip), static_cast<f32>(spec.heightDip));
-        if (FAILED(dc5->CreateSvgDocument(stream.Get(), vpSize, &svgDoc)) || !svgDoc) {
-            continue;
-        }
-
-        const D2D1_RECT_F clipR = D2D1::RectF(
-            static_cast<f32>(3*shelfX),
-            static_cast<f32>(shelfY),
-            static_cast<f32>(3*(shelfX + pw)),
-            static_cast<f32>(shelfY + ph));
-        dc5->PushAxisAlignedClip(clipR, D2D1_ANTIALIAS_MODE_ALIASED);
-        dc5->SetTransform(
-            D2D1::Matrix3x2F::Scale(3*scale, scale) *
-            D2D1::Matrix3x2F::Translation(static_cast<f32>(3*shelfX), static_cast<f32>(shelfY)));
-        drawIconToDc(dc5.Get(), static_cast<IconId>(i), svgDoc.Get());
-        dc5->SetTransform(D2D1::Matrix3x2F::Identity());
-        dc5->PopAxisAlignedClip();
-
-        IconAtlasEntry& e = entries_[i];
-        e.uvRect   = {
-            static_cast<f32>(shelfX) * invAtlas,
-            static_cast<f32>(shelfY) * invAtlas,
-            static_cast<f32>(shelfX + pw) * invAtlas,
-            static_cast<f32>(shelfY + ph) * invAtlas
-        };
-        e.widthPx  = static_cast<f32>(pw);
-        e.heightPx = static_cast<f32>(ph);
-        e.valid    = true;
-        ++count;
-
+        placed[placedCount++] = {i, shelfX, shelfY, pw, ph};
         shelfX += pw + 2u;
         shelfH = std::max(shelfH, ph);
     }
 
-    if (FAILED(dc5->EndDraw())) {
-        return false;
+    if (placedCount == 0u) return false;
+
+    const u32 usedRows  = std::min(kAtlasSize, shelfY + shelfH + 1u);
+    const u32 rawStride = 3u * kAtlasSize * 4u;
+    std::vector<u8> rawAtlas(static_cast<size_t>(usedRows) * rawStride, 0u);
+
+    SvgRasterScratch scratch;
+    SvgRasterOptions opts{};
+    opts.scaleX     = 3.0f * scale;
+    opts.scaleY     = scale;
+    opts.subpixel3x = true;
+    opts.format     = SvgPixelFormat::PremulBgra8;
+
+    u32 count = 0;
+    for (size_t pIdx = 0; pIdx < placedCount; ++pIdx) {
+        const PlacedIcon& p = placed[pIdx];
+        const SvgIconSpec& spec = getSvgIconSpec(static_cast<IconId>(p.idx));
+        if (!spec.svgXml) continue;
+
+        u8* dst = rawAtlas.data() + static_cast<size_t>(p.y) * rawStride + static_cast<size_t>(3u * p.x) * 4u;
+        if (!rasterizeSvg(spec.svgXml, dst, 3u * p.pw, p.ph, rawStride, scratch, opts)) {
+            continue;
+        }
+
+        IconAtlasEntry& e = entries_[p.idx];
+        e.uvRect = {
+            static_cast<f32>(p.x) * invAtlas,
+            static_cast<f32>(p.y) * invAtlas,
+            static_cast<f32>(p.x + p.pw) * invAtlas,
+            static_cast<f32>(p.y + p.ph) * invAtlas
+        };
+        e.widthPx  = static_cast<f32>(p.pw);
+        e.heightPx = static_cast<f32>(p.ph);
+        e.valid    = true;
+        ++count;
     }
 
-    const u32 usedRows=std::min(kAtlasSize,shelfY+shelfH+1);
-    WICRect lockRect{0, 0, static_cast<INT>(3*kAtlasSize), static_cast<INT>(usedRows)};
-    gpu::ComPtr<IWICBitmapLock> lock;
-    if (FAILED(wicBmp->Lock(&lockRect, WICBitmapLockRead, &lock))) {
-        return false;
-    }
+    if (count == 0u) return false;
 
-    UINT stride = 0;
-    UINT bufSz  = 0;
-    BYTE* ptr   = nullptr;
-    if (FAILED(lock->GetStride(&stride)) || FAILED(lock->GetDataPointer(&bufSz, &ptr)) || !ptr) {
-        return false;
-    }
-
-    if (stride<kAtlasSize*12 || bufSz<size_t(usedRows-1)*stride+kAtlasSize*12) return false;
-    cpuAtlas_.resize(size_t(usedRows)*kAtlasSize*8);
-    packIconRows<true>(ptr,stride,cpuAtlas_.data(),usedRows);
-    return count > 0;
+    cpuAtlas_.resize(static_cast<size_t>(usedRows) * kAtlasSize * 8u);
+    packIconRows<true>(rawAtlas.data(), rawStride, cpuAtlas_.data(), usedRows);
+    return true;
 }
 
 void SvgIconAtlas::syncToGpu(ID3D12GraphicsCommandList7* cmd, u32 frameIdx) {
@@ -290,12 +134,12 @@ void SvgIconAtlas::syncToGpu(ID3D12GraphicsCommandList7* cmd, u32 frameIdx) {
     dirty_ = false;
 
     const u32 srcRowBytes = kAtlasSize * 8u;
-    const u32 rows = u32(cpuAtlas_.size()/srcRowBytes);
+    const u32 rows        = static_cast<u32>(cpuAtlas_.size() / srcRowBytes);
     const u32 rowPitch    = alignUpU32(srcRowBytes, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
     const u64 totalBytes  = static_cast<u64>(rowPitch) * rows;
 
     auto alloc = ctx_->allocFrameUpload(frameIdx, totalBytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-    auto* dst = static_cast<u8*>(alloc.cpu);
+    auto* dst  = static_cast<u8*>(alloc.cpu);
     for (u32 y = 0; y < rows; ++y) {
         std::memcpy(dst + static_cast<size_t>(y) * rowPitch,
                     cpuAtlas_.data() + static_cast<size_t>(y) * srcRowBytes,
@@ -317,7 +161,7 @@ void SvgIconAtlas::syncToGpu(ID3D12GraphicsCommandList7* cmd, u32 frameIdx) {
     src.Type                               = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     src.PlacedFootprint.Offset             = alloc.offset;
     src.PlacedFootprint.Footprint.Format   = DXGI_FORMAT_R8G8B8A8_UNORM;
-    src.PlacedFootprint.Footprint.Width    = 2*kAtlasSize;
+    src.PlacedFootprint.Footprint.Width    = 2u * kAtlasSize;
     src.PlacedFootprint.Footprint.Height   = rows;
     src.PlacedFootprint.Footprint.Depth    = 1;
     src.PlacedFootprint.Footprint.RowPitch = rowPitch;
@@ -344,66 +188,34 @@ void SvgIconAtlas::syncToGpu(ID3D12GraphicsCommandList7* cmd, u32 frameIdx) {
 bool SvgIconAtlas::testRasterizeIconCpu(IconId id, f32 scale, u32& outNonZeroPixels, u32* outLitRgbPixels) {
     outNonZeroPixels = 0;
     if (outLitRgbPixels) *outLitRgbPixels = 0;
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     const SvgIconSpec& spec = getSvgIconSpec(id);
-    const u32 pw = std::max<u32>(1u, static_cast<u32>(std::ceil(spec.widthDip * scale)));
-    const u32 ph = std::max<u32>(1u, static_cast<u32>(std::ceil(spec.heightDip * scale)));
+    if (!spec.svgXml) return false;
 
-    gpu::ComPtr<IWICImagingFactory> wicFactory;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wicFactory)))) {
-        return false;
-    }
-    gpu::ComPtr<ID2D1Factory6> d2dFactory;
-    D2D1_FACTORY_OPTIONS opts{};
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory6), &opts,
-                                 reinterpret_cast<void**>(d2dFactory.GetAddressOf())))) {
-        return false;
-    }
-    gpu::ComPtr<IWICBitmap> wicBmp;
-    if (FAILED(wicFactory->CreateBitmap(pw, ph, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &wicBmp))) {
-        return false;
-    }
-    D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        96.0f, 96.0f);
-    gpu::ComPtr<ID2D1RenderTarget> rt;
-    if (FAILED(d2dFactory->CreateWicBitmapRenderTarget(wicBmp.Get(), &rtProps, &rt))) return false;
-    gpu::ComPtr<ID2D1DeviceContext5> dc5;
-    if (FAILED(rt.As(&dc5))) return false;
+    const u32 pw = std::max<u32>(1u, static_cast<u32>(std::ceil(static_cast<f32>(spec.widthDip) * scale)));
+    const u32 ph = std::max<u32>(1u, static_cast<u32>(std::ceil(static_cast<f32>(spec.heightDip) * scale)));
 
-    gpu::ComPtr<IStream> stream;
-    if (!createMemoryStreamFromUtf8(spec.svgXml, stream)) return false;
-    gpu::ComPtr<ID2D1SvgDocument> svgDoc;
-    if (FAILED(dc5->CreateSvgDocument(stream.Get(), D2D1::SizeF(spec.widthDip, spec.heightDip), &svgDoc)) || !svgDoc) {
+    std::vector<u8> pixels(static_cast<size_t>(pw) * ph * 4u, 0u);
+    SvgRasterOptions opts{};
+    opts.scaleX     = scale;
+    opts.scaleY     = scale;
+    opts.subpixel3x = false;
+    opts.format     = SvgPixelFormat::PremulRgba8;
+
+    if (!rasterizeSvg(spec.svgXml, pixels.data(), pw, ph, pw * 4u, opts)) {
         return false;
     }
 
-    dc5->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    dc5->BeginDraw();
-    dc5->Clear(D2D1::ColorF(0, 0, 0, 0));
-    dc5->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale));
-    drawIconToDc(dc5.Get(), id, svgDoc.Get());
-    dc5->SetTransform(D2D1::Matrix3x2F::Identity());
-    if (FAILED(dc5->EndDraw())) return false;
-
-    WICRect lockR{0, 0, static_cast<INT>(pw), static_cast<INT>(ph)};
-    gpu::ComPtr<IWICBitmapLock> lock;
-    if (FAILED(wicBmp->Lock(&lockR, WICBitmapLockRead, &lock))) return false;
-    UINT stride = 0, sz = 0;
-    BYTE* ptr = nullptr;
-    if (FAILED(lock->GetStride(&stride)) || FAILED(lock->GetDataPointer(&sz, &ptr)) || !ptr) return false;
     for (u32 y = 0; y < ph; ++y) {
-        const u8* row = ptr + static_cast<size_t>(y) * stride;
+        const u8* row = pixels.data() + static_cast<size_t>(y) * pw * 4u;
         for (u32 x = 0; x < pw; ++x) {
-            const u8 b = row[x * 4 + 0];
-            const u8 g = row[x * 4 + 1];
-            const u8 r = row[x * 4 + 2];
-            const u8 a = row[x * 4 + 3];
-            if (a > 8) {
+            const u8 r = row[x * 4u + 0u];
+            const u8 g = row[x * 4u + 1u];
+            const u8 b = row[x * 4u + 2u];
+            const u8 a = row[x * 4u + 3u];
+            if (a > 8u) {
                 ++outNonZeroPixels;
-                if (outLitRgbPixels && (r > 32 || g > 32 || b > 32)) ++(*outLitRgbPixels);
+                if (outLitRgbPixels && (r > 32u || g > 32u || b > 32u)) ++(*outLitRgbPixels);
             }
         }
     }

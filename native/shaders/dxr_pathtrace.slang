@@ -272,20 +272,9 @@ inline HitSurface resolveHitSurface(uint instIdx, uint primIdx, float2 bary, flo
                 if (hasUv) {
                     float2 duv1 = v1.uv - v0.uv;
                     float2 duv2 = v2.uv - v0.uv;
-                    float  det  = duv1.x * duv2.y - duv1.y * duv2.x;
-                    if (abs(det) > 1e-12f) {
-                        float  invDet = rcp(det);
-                        float3 tRaw   = (dp1 * duv2.y - dp2 * duv1.y) * invDet;
-                        float3 bRaw   = (dp2 * duv1.x - dp1 * duv2.x) * invDet;
-                        float3 tang   = tRaw - s.shadingN * dot(s.shadingN, tRaw);
-                        if (dot(tang, tang) > 1e-18f) {
-                            float3 T = normalize(tang);
-                            float3 B = cross(s.shadingN, T) * (dot(cross(s.shadingN, T), bRaw) > 0.0f ? 1.0f : -1.0f);
-                            float3 q = (nTex.SampleLevel(gSampLinearWrap, aUv, lod).rgb * 2.0f - 1.0f) *
-                                       float3(1.0f, gm.alphaNormalParams.w, 1.0f);
-                            pertN = normalize(T * (q.x * bumpStrength) + B * (q.y * bumpStrength) + s.shadingN * max(0.05f, q.z));
-                        }
-                    }
+                    float3 q = (nTex.SampleLevel(gSampLinearWrap, aUv, lod).rgb * 2.0f - 1.0f) *
+                               float3(1.0f, gm.alphaNormalParams.w, 1.0f);
+                    pertN = framePerturbWorldNormal(s.shadingN, dp1, dp2, duv1, duv2, q, bumpStrength);
                 } else {
                     float3 cw = cubeWeights(projN);
                     float3 projP0 = transformPointUvProj(mesh, v0.pos);
@@ -300,24 +289,9 @@ inline HitSurface resolveHitSurface(uint instIdx, uint primIdx, float2 bary, flo
                             float2 cuv0 = cubeAxisUV(projP0, projN, axis);
                             float2 duv1 = cubeAxisUV(projP1, projN, axis) - cuv0;
                             float2 duv2 = cubeAxisUV(projP2, projN, axis) - cuv0;
-                            float  det  = duv1.x * duv2.y - duv1.y * duv2.x;
                             float3 q = (nTex.SampleLevel(gSampLinearWrap, cuv, lod).rgb * 2.0f - 1.0f) *
                                        float3(1.0f, -gm.alphaNormalParams.w, 1.0f);
-                            if (abs(det) > 1e-12f) {
-                                float  invDet = rcp(det);
-                                float3 tW     = (dp1 * duv2.y - dp2 * duv1.y) * invDet;
-                                float3 bW     = (dp2 * duv1.x - dp1 * duv2.x) * invDet;
-                                float3 tang   = tW - s.shadingN * dot(s.shadingN, tW);
-                                if (dot(tang, tang) > 1e-18f) {
-                                    float3 T = normalize(tang);
-                                    float3 B = cross(s.shadingN, T) * (dot(cross(s.shadingN, T), bW) > 0.0f ? 1.0f : -1.0f);
-                                    accN += normalize(T * (q.x * bumpStrength) + B * (q.y * bumpStrength) + s.shadingN * max(0.05f, q.z)) * wa;
-                                } else {
-                                    accN += s.shadingN * wa;
-                                }
-                            } else {
-                                accN += s.shadingN * wa;
-                            }
+                            accN += framePerturbWorldNormal(s.shadingN, dp1, dp2, duv1, duv2, q, bumpStrength) * wa;
                         }
                     }
                     if (dot(accN, accN) > 1e-12f) pertN = normalize(accN);
@@ -351,17 +325,7 @@ inline HitSurface resolveHitSurface(uint instIdx, uint primIdx, float2 bary, flo
 // Match the Web ULP offset, with its millimetre constants converted to metres.
 // In particular, a fixed 0.3 mm offset must not skip the minimum 0.05 mm SSS radius.
 inline float3 ptOffsetRay(float3 p, float3 n) {
-    int3 offset = int3(n * 256.0f);
-    float3 shifted = float3(
-        asfloat(asint(p.x) + (p.x < 0.0f ? -offset.x : offset.x)),
-        asfloat(asint(p.y) + (p.y < 0.0f ? -offset.y : offset.y)),
-        asfloat(asint(p.z) + (p.z < 0.0f ? -offset.z : offset.z))
-    );
-    return float3(
-        abs(p.x) < 0.00003125f ? p.x + 1.5258789e-8f * n.x : shifted.x,
-        abs(p.y) < 0.00003125f ? p.y + 1.5258789e-8f * n.y : shifted.y,
-        abs(p.z) < 0.00003125f ? p.z + 1.5258789e-8f * n.z : shifted.z
-    );
+    return frameOffsetRay(p, n, 0.001f);
 }
 
 struct InstanceSurfaceHit {
@@ -582,12 +546,7 @@ inline float3 evalStudioNEE(RaytracingAccelerationStructure tlas, HitSurface s, 
         baseL = L2; colL = C2; pdfL = p2; halfAngle = frameStudioPanels[2].halfDegrees * (FRAME_PI / 180.0f);
     }
 
-    float3 T, B;
-    buildOrthonormalBasis(baseL, T, B);
-    float cosTheta = lerp(cos(halfAngle), 1.0f, uDisk.x);
-    float sinTheta = sqrt(max(0.0f, 1.0f - cosTheta * cosTheta));
-    float phi = 2.0f * FRAME_PI * uDisk.y;
-    float3 L = normalize(baseL * cosTheta + T * (cos(phi) * sinTheta) + B * (sin(phi) * sinTheta));
+    float3 L = frameSampleUniformCone(baseL, cos(halfAngle), uDisk.x, uDisk.y);
     float3 brdf = evalSurfaceBrdfDirect(s, V, L);
     if (max(brdf.x, max(brdf.y, brdf.z)) <= 1e-6f) return float3(0.0f, 0.0f, 0.0f);
 
@@ -872,29 +831,21 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
                     rayOrig = posFront;
                     rayDir  = normalize(R);
                     if (bounce == 0) trackSpecHit = true;
-                } else if (!surf.mat.isClosed) {
-                    // Thin open sheet (car windows / windshields): double-interface undistorted transmission!
-                    float3 Tdir = rayDir;
-                    if (surf.mat.rough >= 0.03f && surf.mat.ior > 1.001f) {
-                        float3 candidate = normalize(rayDir - (H - surf.shadingN) * min(1.5f, surf.mat.ior - 1.0f));
-                        if (dot(candidate, -surf.geoN) > 0.01f) Tdir = candidate;
-                    }
-                    throughput *= lerp(float3(1.0f, 1.0f, 1.0f), surf.mat.base, 0.35f);
-                    rayOrig = posBack;
-                    rayDir  = Tdir;
                 } else {
-                    // Closed solid glass: exact Snell refraction + TIR + Beer-Lambert absorption
-                    float eta = surf.frontFace ? (1.0f / surf.mat.ior) : surf.mat.ior;
-                    float3 Tdir = refract(-V, H, eta);
-                    if (dot(Tdir, Tdir) < 1e-6f) {
-                        // Total Internal Reflection
+                    FrameSmartGlassTransmit gt = frameEvalSmartGlassTransmit(
+                        V, H, surf.shadingN, surf.geoN, surf.mat.base, surf.mat.rough, surf.mat.ior,
+                        surf.frontFace, surf.mat.isClosed);
+                    if (gt.isTir) {
                         rayOrig = posFront;
-                        rayDir  = normalize(reflect(-V, H));
+                        rayDir  = gt.dir;
                     } else {
-                        rayOrig     = posBack;
-                        rayDir      = normalize(Tdir);
-                        insideGlass = !insideGlass;
-                        glassTint   = surf.mat.base;
+                        throughput *= gt.tint;
+                        rayOrig = posBack;
+                        rayDir  = gt.dir;
+                        if (gt.togglesInside) {
+                            insideGlass = !insideGlass;
+                            glassTint   = surf.mat.base;
+                        }
                     }
                 }
                 continue;
@@ -940,13 +891,13 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
                     float3 volumeWalkPos = ptOffsetRay(surf.posGpu, -surf.geoN);
                     float3 volumeWalkDir = sampleCosineHemisphere(-surf.shadingN, uBsdfDir.x, uBsdfDir.y, pdfIn);
                     float3 walkTint = surf.mat.base;
-                    float3 stepAlbedo = lerp(float3(0.92f, 0.92f, 0.92f), sqrt(max(surf.mat.base, float3(0.02f, 0.02f, 0.02f))), 0.35f);
+                    float3 stepAlbedo = frameSssStepAlbedo(surf.mat.base);
                     float mfpMeters = max(0.05f, surf.sssRadiusMm) * 0.001f;
                     float3 exitPos = surf.posGpu;
                     float3 exitNg = surf.geoN;
                     float3 exitN = surf.shadingN;
                     for (uint step = 0u; step < 6u; ++step) {
-                        float distance = -log(max(1e-4f, 1.0f - rand01(rng))) * mfpMeters;
+                        float distance = frameSssSampleFreeFlight(rand01(rng), mfpMeters);
                         RayDesc walkRay;
                         walkRay.Origin = volumeWalkPos;
                         walkRay.Direction = volumeWalkDir;
@@ -961,10 +912,7 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
                             break;
                         }
                         volumeWalkPos += volumeWalkDir * distance;
-                        float cz = 1.0f - 2.0f * rand01(rng);
-                        float sz = sqrt(max(0.0f, 1.0f - cz * cz));
-                        float phi = 2.0f * FRAME_PI * rand01(rng);
-                        volumeWalkDir = float3(sz * cos(phi), sz * sin(phi), cz);
+                        volumeWalkDir = frameSampleUniformSphere(rand01(rng), rand01(rng));
                         walkTint *= stepAlbedo;
                     }
                     // If the six-step budget expires, emerge at the original

@@ -141,7 +141,6 @@ bool validateParamStringUtf8(std::string_view utf8);
 bool validateParamStringUtf16(std::span<const u16> utf16);
 
 // Authoritative built-in 33-type native parameter catalog (matches index.html `definitions`).
-bool isKnownNativeType(std::string_view typeName);
 std::span<const NativeParamSpec> nativeParamsForType(std::string_view typeName);
 const NativeParamSpec* findNativeParam(std::string_view typeName, std::string_view paramKey);
 

@@ -97,6 +97,9 @@ u32 cubicExtrema(const std::array<f64, 4>& values, f64 (&roots)[2]) noexcept;
 // A selected-key subset or a discrete readout has no interpolated segments.
 void extendAxisValueBounds(const AxisKey* keys, u32 count, bool keysOnly, f64& lo, f64& hi);
 
+// Unclipped position on an interval, including extrapolated Morph keys.
+f64 relativeTime(f64 first, f64 last, f64 frame);
+
 // Fraction of a frame interval, including endpoints of opposite sign near DBL_MAX.
 f64 segmentFraction(f64 first, f64 last, f64 frame);
 

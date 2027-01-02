@@ -109,9 +109,6 @@ struct ParamSplineDesc {
     ExactMmEntry exactBoreDiameter{};
 };
 
-// Parses standard metric thread size string ("M3".."M20" or numeric) -> nominal diameter in mm
-f64 parseMetricDiameterMm(std::string_view sizeStr, f64 fallbackMm = 6.0);
-
 // Generates a CanonicalMesh for any parametric solid (Cube, Cylinder, Tube, Sphere, Capsule, Nut, Washer, Bolt)
 // with Frame's authored origins:
 // - Cube: minimum corner at (0, 0, 0)

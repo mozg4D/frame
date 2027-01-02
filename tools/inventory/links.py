@@ -1164,21 +1164,22 @@ def require_anim_edit_links(pc, web, objects, functions, exports, refs):
 
 def require_morph_links(pc, web, objects, functions, exports, refs):
     """Verify portable C++23 Morph planning, pose track sync and skeleton track planning linkage."""
-    desktop_syms = ('frame::editor::morph_edit::validateMorphGroups',
-                    'frame::editor::morph_edit::validateMorphRegions',
-                    'frame::editor::morph_edit::planSkeletonImportTracks')
-    wasm_syms = ('frame::editor::morph_edit::validateMorphRegions',)
+    shared_syms = ('frame::editor::morph_edit::prepareKeyEdit',)
+    desktop_syms = (*shared_syms, 'frame::editor::morph_edit::planSkeletonImportTracks')
     abis = ('frame_wasm_morph_plan_v1',
+            'frame_wasm_morph_pose_tracks',
+            'frame_wasm_morph_evaluate',
+            'frame_wasm_morph_inverse',
             'frame_wasm_morph_sync_tracks_v1',
             'frame_wasm_morph_skeleton_plan_v1')
-    needed_objs = {'morph_edit.cpp', 'frame_ai_materials.cpp', 'gltf_io.cpp'}
+    needed_objs = {'morph_edit.cpp', 'morph_math.cpp', 'morph_physics.cpp', 'frame_ai_materials.cpp', 'gltf_io.cpp'}
     linked = functions & set(exports) & refs
     if (needed_objs - objects
             or not set(desktop_syms) <= pc
-            or not set(wasm_syms) <= web
+            or not set(shared_syms) <= web
             or not set(abis) <= linked):
         raise ValueError('Missing portable Morph edit / pose sync / skeleton track link evidence')
-    return dict(desktop=desktop_syms[0], implementation='frame::editor::morph_edit::planMorphEdit',
+    return dict(desktop=desktop_syms[0], implementation=shared_syms[0],
                 desktopOperations=list(desktop_syms), wasmExports=list(abis),
                 desktopPlanStandalone='frame::editor::morph_edit::planMorphEdit' in pc,
                 desktopSyncStandalone='frame::editor::morph_edit::syncMorphPoseTracks' in pc,
@@ -1194,15 +1195,16 @@ def require_physics_links(pc, web, objects, functions, exports, refs):
                     'frame::editor::physics_edit::validatePhysicsConfig')
     wasm_syms = ('frame::editor::physics_edit::validatePhysicsConfig',
                  'frame::editor::physics_edit::configsEqual')
-    abis = ('frame_wasm_physics_plan_v1',
+    abis = ('frame_wasm_physics_bind',
             'frame_wasm_physics_create',
             'frame_wasm_physics_run', 'frame_wasm_physics_end')
-    needed_objs = {'physics_edit.cpp', 'morph_physics.cpp', 'command_bus.cpp', 'frame_ai_materials.cpp'}
+    needed_objs = {'physics_edit.cpp', 'morph_physics.cpp', 'command_bus.cpp', 'frame_ai_materials.cpp', 'hash_codec.cpp'}
     linked = functions & set(exports) & refs
     if (needed_objs - objects
             or not set(desktop_syms) <= pc
             or not set(wasm_syms) <= web
-            or not set(abis) <= linked):
+            or not set(abis) <= linked
+            or 'frame_wasm_physics_plan_v1' in exports):
         raise ValueError('Missing portable spline physics planning / topology link evidence')
     return dict(desktop=desktop_syms[0], implementation='frame::editor::physics_edit::planPhysicsConfigure',
                 desktopOperations=list(desktop_syms), wasmExports=list(abis),
@@ -1226,7 +1228,7 @@ def require_hash_plan_links(pc, web, objects, functions, exports, refs, wasm="")
     index_sort = re.search(r'^\d+:.*?std::.*?sort\w*.*?frame::hash::plan::computeIndexVersion\(', wasm, re.M)
     wasm_syms = ('frame::hash::plan::diffFileIndexes',
                  'frame::hash::plan::planExportSubset')
-    abis = ('frame_wasm_hash_validate_plan_v1',
+    abis = ('frame_wasm_hash_validate_plan_v2', 'frame_wasm_hash_mesh_v1',
             'frame_wasm_hash_index_diff_v1',
             'frame_wasm_export_subset_plan_v1',
             'frame_wasm_share_link_v1')
@@ -1340,7 +1342,7 @@ def require_field_descriptor_batch_links(pc, web, objects, functions, exports, r
 def require_view_state_links(pc, web, objects, functions, exports, refs):
     """Verify portable C++23 view shading, camera basis/framing, Floating Origin and view.set planner linkage."""
     abis = ('frame_wasm_shading_flags',
-            'frame_wasm_view_camera_math_v1',
+            'frame_wasm_view_camera_math_v1', 'frame_wasm_view_volume_v1', 'frame_wasm_navigation_index_v1',
             'frame_wasm_needs_rebase',
             'frame_wasm_view_tools', 'frame_wasm_open_view', 'frame_wasm_close_view', 'frame_wasm_doc_session_exec_v1')
     needed_objs = {'view_state.cpp', 'frame_ai_views.cpp', 'scene_instances.cpp', 'viewport_bounds.cpp'}

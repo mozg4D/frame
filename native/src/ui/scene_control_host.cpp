@@ -9,7 +9,6 @@
 
 #include <dwmapi.h>
 #include <objbase.h>
-#include <shlwapi.h>
 #include <system_error>
 
 #include <WebView2.h>
@@ -18,11 +17,9 @@
 #include <oleauto.h>
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>

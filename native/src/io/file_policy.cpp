@@ -1,12 +1,15 @@
 #include "io/file_policy.hpp"
+#include "io/field_reader.hpp"
 #include "scene/scene_data.hpp"
 
+#include "core/fnv1a.hpp"
 #include "core/frame_value.hpp"
+#include "core/text_encoding.hpp"
+#include "core/utf8_path.hpp"
 #include "editor/plugin_contract.hpp"
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
@@ -15,32 +18,6 @@ namespace frame::io::policy {
 
 namespace {
 
-inline std::string toLowerAscii(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (unsigned char c : s) out.push_back(static_cast<char>(std::tolower(c)));
-    return out;
-}
-
-bool isReservedWindowsDevice(std::string_view seg) noexcept {
-    while (!seg.empty() && (seg.back() == ' ' || seg.back() == '.')) seg.remove_suffix(1u);
-    if (const size_t dot = seg.find('.'); dot != std::string_view::npos) seg = seg.substr(0, dot);
-    if (seg.size() < 3u || seg.size() > 4u) return false;
-    char up[5]{};
-    for (size_t i = 0; i < seg.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(seg[i]);
-        if (c >= 0x80u) return false;
-        up[i] = static_cast<char>(std::toupper(c));
-    }
-    const std::string_view sv(up, seg.size());
-    if (sv == "CON" || sv == "PRN" || sv == "AUX" || sv == "NUL") return true;
-    if (sv.size() == 4u && (sv.starts_with("COM") || sv.starts_with("LPT")) &&
-        sv[3] >= '1' && sv[3] <= '9') {
-        return true;
-    }
-    return false;
-}
-
 bool hasControlOrBackslash(std::string_view s) noexcept {
     for (unsigned char c : s) {
         if (c < 0x20u || c == '\\') return true;
@@ -48,36 +25,7 @@ bool hasControlOrBackslash(std::string_view s) noexcept {
     return false;
 }
 
-std::string hexU64(u64 v) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out(16u, '0');
-    for (int i = 15; i >= 0; --i) {
-        out[static_cast<size_t>(i)] = kHex[v & 0xFu];
-        v >>= 4u;
-    }
-    return out;
-}
-
 } // namespace
-
-const char* fileErrorCode(FileError err) noexcept {
-    switch (err) {
-    case FileError::Ok:                   return "OK";
-    case FileError::InvalidArgument:      return "INVALID_ARGUMENT";
-    case FileError::OutsideContainment:   return "SOURCE_OUTSIDE_FOLDER";
-    case FileError::ReservedDeviceName:   return "INVALID_ARGUMENT";
-    case FileError::UnsupportedScheme:    return "INVALID_ARGUMENT";
-    case FileError::UnsupportedExtension: return "INVALID_ARGUMENT";
-    case FileError::CyclicDependency:     return "INVALID_ARGUMENT";
-    case FileError::FileTargetRequired:   return "INVALID_ARGUMENT";
-    case FileError::FileExists:           return "FILE_EXISTS";
-    case FileError::FileConflict:         return "FILE_CONFLICT";
-    case FileError::Busy:                 return "BUSY";
-    case FileError::MaterialUnresolved:   return "INVALID_STATE";
-    case FileError::InvalidPlayerAssets:  return "INVALID_ARGUMENT";
-    }
-    return "INVALID_ARGUMENT";
-}
 
 std::string_view modelParser(std::string_view filename) noexcept {
     if (filename.find('\0') != std::string_view::npos) return {};
@@ -86,10 +34,7 @@ std::string_view modelParser(std::string_view filename) noexcept {
     if (dot == std::string_view::npos) return {};
     const auto ext = filename.substr(dot);
     for (auto candidate : modelExtensions) {
-        if (ext.size() != candidate.size() ||
-            !std::equal(ext.begin(), ext.end(), candidate.begin(), [](unsigned char a, char b) {
-                return std::tolower(a) == b;
-            })) continue;
+        if (!equalsIgnoreCase(ext, candidate)) continue;
         if (candidate == ".glb") return "gltf";
         if (candidate == ".stp") return "step";
         return candidate.substr(1);
@@ -141,7 +86,7 @@ FileError normalizeContainedRelativePath(std::string_view rel,
             }
             continue;
         }
-        if (isReservedWindowsDevice(seg)) {
+        if (isReservedWindowsDeviceName(seg)) {
             if (outError) *outError = "Reserved device name in path";
             return FileError::ReservedDeviceName;
         }
@@ -171,14 +116,11 @@ std::string computeDependencyDigest(std::span<const std::pair<std::string_view, 
     std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
         return a.first != b.first ? a.first < b.first : a.second < b.second;
     });
-    u64 hash = 14695981039346656037ull;
+    u64 hash = kFnv1a64Offset;
     const auto mix = [&](std::string_view value) {
-        for (const unsigned char c : value) {
-            hash ^= c;
-            hash *= 1099511628211ull;
-        }
-        hash ^= 0u;
-        hash *= 1099511628211ull;
+        hash = fnv1a64({reinterpret_cast<const u8*>(value.data()), value.size()}, hash);
+        constexpr u8 sep = 0u;
+        hash = fnv1a64({&sep, 1u}, hash);
     };
     for (const auto& [path, sig] : sorted) {
         mix(path);
@@ -324,38 +266,24 @@ SyncDecision evaluateProjectSync(bool bound,
         }
         return d;
     }
+    d.diskChanged = externalDirty || openBaseVer != diskVer;
+    const auto conflict = [&](const char* message) {
+        d.error = FileError::FileConflict;
+        d.nextState = 3u;
+        d.isConflict = true;
+        if (outError) *outError = message;
+        return d;
+    };
     if (isReload) {
-        if (reqBaseVer != openBaseVer) {
-            d.error = FileError::FileConflict;
-            d.nextState = 3u;
-            d.isConflict = true;
-            if (outError) *outError = "CONFLICT: Stale baseVersion token; reread scene.file before reloading";
-            return d;
-        }
-        if (reqDiskVer != diskVer) {
-            d.error = FileError::FileConflict;
-            d.nextState = 3u;
-            d.isConflict = true;
-            if (outError) *outError = "CONFLICT: Stale version token; reread scene.file.changes before reloading";
-            return d;
-        }
-        d.nextState = 2u;
-        d.shouldReload = true;
-        return d;
+        if (reqBaseVer != openBaseVer)
+            return conflict("CONFLICT: Stale baseVersion token; reread scene.file before reloading");
+        if (reqDiskVer != diskVer)
+            return conflict("CONFLICT: Stale version token; reread scene.file.changes before reloading");
+    } else if (d.diskChanged && localDirty) {
+        return conflict("CONFLICT: External disk modification detected while local changes exist; reload or saveAs");
     }
-    if (externalDirty) {
-        if (localDirty) {
-            d.error = FileError::FileConflict;
-            d.nextState = 3u;
-            d.isConflict = true;
-            if (outError) *outError = "CONFLICT: External disk modification detected while local changes exist; reload or saveAs";
-            return d;
-        }
-        d.nextState = 2u;
-        d.shouldReload = true;
-        return d;
-    }
-    d.nextState = 1u;
+    d.shouldReload = d.diskChanged || (isReload && localDirty);
+    d.nextState = d.shouldReload ? 2u : 1u;
     return d;
 }
 

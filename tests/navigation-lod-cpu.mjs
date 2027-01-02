@@ -3,6 +3,7 @@ import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
 import {extractFunction} from './source-extract.mjs';
 import {isMainModule} from './test-policy.mjs';
+import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 
 // Use a manual clock so a slow test machine cannot turn a held drag into
 // released input. Actual browser presentation is covered by navigationLod.
@@ -170,6 +171,7 @@ export async function navigationLodCPU() {
   checks.push({name: 'Release staging buffers after a normals failure', pass: true});
 
   const wire = extractFunction(source, 'applyFastPatchWireTable', begin);
+  const FrameWasmCore = await loadActualBrowserFrameWasmCore();
   for (const active of [false, true]) {
     const {env, gpu} = fixture();
     const prior = {size:20, words:Uint32Array.of(1,2,5,10,1)}, next = {}, freed = [];
@@ -192,15 +194,20 @@ export async function navigationLodCPU() {
     });
     gpu.device.queue = {writeBuffer:upload, submit(){copied++}};
     Object.assign(env, {
-      splineLineStreams: new WeakMap(), makeGPUBuffer: (_, {size}) => Object.assign(next,{size,words:new Uint32Array(size/4)}),
+      FrameWasmCore, splineLineStreams: new WeakMap(), makeGPUBuffer: (_, {size}) => Object.assign(next,{size,words:new Uint32Array(size/4)}),
       GPUBufferUsage: {}, releaseGPU:b=>freed.push(b), writeBufferChunked(_, ...args){upload(...args)},
       meshRenderGroups: () => groups++, retireOrderedReplicas: () => retired++
     });
     vm.runInContext(wire, env);
     const display = {wireTable:new Uint32Array(4*8), wireSlots:[2,0,1,3],
       ranges:new Map([['a',{line:0,length:6}],['b',{line:12,length:12}]])};
+    display.wireTable[7]=97;
+    env.splineLineStreams.set(prior,lod.splineLineStream);
     env.applyFastPatchWireTable(gpu,mesh,lod,display);
+    assert.equal(env.splineLineStreams.get(prior),lod.splineLineStream,'A borrowed mask keeps its ordered stream');
+    assert.equal(env.splineLineStreams.get(next),lod.splineLineStream);
     assert.deepEqual(Array.from(next.words.subarray(0,8)),[7,2,5,10,1,3,4,3]);
+    assert.deepEqual(next.words.subarray(8),display.wireTable);
     display.wireSlots[3]=0;
     env.applyFastPatchWireTable(gpu,mesh,lod,display);
     assert.deepEqual(Array.from(next.words.subarray(0,8)),[7,2,5,10,1,3,1,3]);

@@ -19,8 +19,8 @@ struct DecodedImageRgba8 {
     std::vector<u8> pixels; // 4 * width * height RGBA8
 };
 
-// Direct DX12 SM 6.6 Bindless Material & WIC Texture System.
-// Decodes embedded HASH PNG/JPEG/WebP/BMP images via Windows Imaging Component (zero third-party deps),
+// Direct DX12 SM 6.6 Bindless Material & Texture System.
+// Decodes embedded HASH WebP (libwebp), PNG/BMP (portable io::image_decode), and JPEG (portable io::jpeg_decode) images,
 // generates full mip chains, binds directly to ResourceDescriptorHeap, and packs SceneStore::materials()
 // into a single StructuredBuffer<GpuMaterial>.
 class MaterialSystem {
@@ -30,7 +30,7 @@ public:
 
     static bool readFileBytes(const std::filesystem::path& path, std::vector<u8>& out);
     bool decodeTexture(const TextureAssetRecord& asset, const std::filesystem::path& base, DecodedImageRgba8& out) const;
-    // Standalone WIC image decoder (PNG/JPEG/BMP/WebP/TIFF/GIF from memory bytes -> RGBA8)
+    // Image decoder (WebP via libwebp, PNG/BMP via portable io::image_decode, JPEG via portable io::jpeg_decode -> RGBA8)
     static bool decodeImageBytes(std::span<const u8> encodedBytes, DecodedImageRgba8& outImage);
 
     // Exact FrameNormalMaps 32-preset multi-band derived normal map generator (shared in geometry/normal_map_kernel)

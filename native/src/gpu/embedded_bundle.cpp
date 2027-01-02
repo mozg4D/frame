@@ -1,5 +1,6 @@
 #include "gpu/embedded_bundle.hpp"
 
+#include "core/fnv1a.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/player_overlay.hpp"
 
@@ -83,7 +84,7 @@ void ensureIndexLocked() {
         pos += nameLen;
         gBundle.entries.emplace(std::move(key), BundleEntry{rawSz, gzSz, dataOff});
     }
-    const u64 digest = io::overlayFnv1a64({ptr, gBundle.size});
+    const u64 digest = fnv1a64({ptr, gBundle.size});
     wchar_t hexBuf[32]{};
     std::swprintf(hexBuf, 32, L"runtime_621_%016llx", static_cast<unsigned long long>(digest));
     gBundle.bundleTag = hexBuf;
@@ -175,12 +176,6 @@ bool extractEntryIfNeeded(const std::string& key, const BundleEntry& ent, const 
 }
 
 } // namespace
-
-bool hasEmbeddedBundle() {
-    std::lock_guard<std::mutex> lk(gBundleMutex);
-    ensureIndexLocked();
-    return gBundle.base != nullptr && !gBundle.entries.empty();
-}
 
 bool readEmbeddedFile(std::string_view key, std::vector<u8>& outBytes) {
     const u8* base = nullptr;

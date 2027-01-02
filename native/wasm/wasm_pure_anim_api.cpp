@@ -4,6 +4,7 @@
 #include "editor/animation_edit.hpp"
 #include "editor/view_state.hpp"
 #include "editor/physics_edit.hpp"
+#include "io/hash_codec.hpp"
 #include "scene/animation_eval.hpp"
 #include "scene/curves_dependency.hpp"
 
@@ -461,13 +462,6 @@ struct U6aReader {
         pos += n;
         return true;
     }
-    bool str(std::string& out) {
-        uint32_t n = 0u;
-        if (!u32v(n) || !can(n)) return false;
-        out.assign(reinterpret_cast<const char*>(p + pos), n);
-        pos += n;
-        return true;
-    }
     bool mat12(frame::Mat4d& out) noexcept {
         out = frame::Mat4d::identity();
         if (!can(96u)) return false;
@@ -486,10 +480,7 @@ struct U6aReader {
 struct U6aWriter {
     std::vector<uint8_t> buf;
     void tag(const char t[4]) { buf.insert(buf.end(), t, t + 4u); }
-    void u8v(uint8_t v) { buf.push_back(v); }
     void u32v(uint32_t v) { uint8_t b[4]; std::memcpy(b, &v, 4u); buf.insert(buf.end(), b, b + 4u); }
-    void i32v(int32_t v) { uint8_t b[4]; std::memcpy(b, &v, 4u); buf.insert(buf.end(), b, b + 4u); }
-    void u64v(uint64_t v) { uint8_t b[8]; std::memcpy(b, &v, 8u); buf.insert(buf.end(), b, b + 8u); }
     void f64v(double v) { uint8_t b[8]; std::memcpy(b, &v, 8u); buf.insert(buf.end(), b, b + 8u); }
     void raw(const void* src, size_t n) {
         if (!n) return;
@@ -502,63 +493,6 @@ struct U6aWriter {
     }
     void pad8() { while (buf.size() & 7u) buf.push_back(0u); }
 };
-
-bool readPhysicsConfigMm(U6aReader& r, frame::editor::physics_edit::PhysicsConfigMm& cfg) {
-    uint8_t fl = 0u;
-    if (!r.u32v(cfg.version) || !r.u8v(fl) ||
-        !r.f64v(cfg.defaultMass) ||
-        !r.f64v(cfg.gravityMm.x) || !r.f64v(cfg.gravityMm.y) || !r.f64v(cfg.gravityMm.z) ||
-        !r.f64v(cfg.damping) || !r.f64v(cfg.stiffness) ||
-        !r.f64v(cfg.bendStiffness) || !r.f64v(cfg.followStiffness) ||
-        !r.u32v(cfg.substeps) || !r.f64v(cfg.groundYMm)) {
-        return false;
-    }
-    cfg.enabled = (fl & 1u) != 0u;
-    cfg.hasGroundY = (fl & 2u) != 0u;
-    uint32_t colCnt = 0u;
-    if (!r.u32v(colCnt) || !r.canCount(colCnt, 57u)) return false;
-    cfg.colliders.resize(colCnt);
-    for (uint32_t i = 0u; i < colCnt; ++i) {
-        uint8_t kind = 0u;
-        if (!r.u8v(kind) ||
-            !r.f64v(cfg.colliders[i].aMm.x) || !r.f64v(cfg.colliders[i].aMm.y) || !r.f64v(cfg.colliders[i].aMm.z) ||
-            !r.f64v(cfg.colliders[i].bMm.x) || !r.f64v(cfg.colliders[i].bMm.y) || !r.f64v(cfg.colliders[i].bMm.z) ||
-            !r.f64v(cfg.colliders[i].radiusMm)) return false;
-        cfg.colliders[i].kind = (kind == 1u) ? frame::PhysicsCollider::Kind::Capsule
-                              : (kind == 0u ? frame::PhysicsCollider::Kind::Sphere
-                                            : static_cast<frame::PhysicsCollider::Kind>(kind));
-    }
-    uint32_t massCnt = 0u;
-    if (!r.u32v(massCnt) || !r.canCount(massCnt, 12u)) return false;
-    cfg.masses.resize(massCnt);
-    for (uint32_t i = 0u; i < massCnt; ++i) {
-        if (!r.str(cfg.masses[i].first) || !r.f64v(cfg.masses[i].second)) return false;
-    }
-    return true;
-}
-
-void writePhysicsConfigMm(U6aWriter& w, const frame::editor::physics_edit::PhysicsConfigMm& cfg) {
-    w.u32v(cfg.version);
-    w.u8v((cfg.enabled ? 1u : 0u) | (cfg.hasGroundY ? 2u : 0u));
-    w.f64v(cfg.defaultMass);
-    w.f64v(cfg.gravityMm.x); w.f64v(cfg.gravityMm.y); w.f64v(cfg.gravityMm.z);
-    w.f64v(cfg.damping); w.f64v(cfg.stiffness);
-    w.f64v(cfg.bendStiffness); w.f64v(cfg.followStiffness);
-    w.u32v(cfg.substeps);
-    w.f64v(cfg.groundYMm);
-    w.u32v(static_cast<uint32_t>(cfg.colliders.size()));
-    for (const auto& c : cfg.colliders) {
-        w.u8v(static_cast<uint8_t>(c.kind));
-        w.f64v(c.aMm.x); w.f64v(c.aMm.y); w.f64v(c.aMm.z);
-        w.f64v(c.bMm.x); w.f64v(c.bMm.y); w.f64v(c.bMm.z);
-        w.f64v(c.radiusMm);
-    }
-    w.u32v(static_cast<uint32_t>(cfg.masses.size()));
-    for (const auto& [k, m] : cfg.masses) {
-        w.str(k);
-        w.f64v(m);
-    }
-}
 
 } // namespace
 
@@ -1000,7 +934,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_physics_create(const frame::Vec3d* rest, u
     return nextCage;
 }
 
-// mode 0 advances a synchronous frame, 1 starts cooperative work, 2 resumes it.
+// Mode 0 advances a synchronous frame. Mode 1 only prepares a trial so a
+// multi-owner command checks every cage before advancing any of them in mode 2.
 FRAME_WASM_EXPORT uint32_t frame_wasm_physics_run(uint32_t handle, uint32_t mode, double dt,
                                                   double steps, const double* targets) {
     using frame::XpbdStatus;
@@ -1013,11 +948,17 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_physics_run(uint32_t handle, uint32_t mode
         if (p->state != XpbdStatus::Invalid) return physicsError("Physics cage is busy");
         if (targets && !readableRange(targets, p->committed.size(), sizeof(double), alignof(double)))
             return physicsError("Missing physics goals");
-        if (!job.begin(p->tag, dt, steps, true)) return physicsError("Invalid physics request");
+        std::string error;
+        if (!job.begin(p->tag, dt, steps, true, {}, &error))
+            return physicsError(error.empty() ? "Invalid physics request" : error.c_str());
         job.position = p->committed;
         if (targets) {
             job.targets.assign(targets, targets + job.position.size());
             job.followDisplay = true;
+        }
+        if (mode == 1) {
+            p->state = XpbdStatus::Pending;
+            return static_cast<uint32_t>(p->state);
         }
     }
     do {
@@ -1065,186 +1006,34 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_physics_end(uint32_t handle, uint32_t acti
     return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&p->result));
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_physics_plan_v1(const uint8_t* ptr, uint32_t bytes) {
+// Shared FrameValue configuration plus the exact display order of particle IDs.
+// Neither enters the per-frame loop. A missing vertex array validates HASH metadata.
+FRAME_WASM_EXPORT uint32_t frame_wasm_physics_bind(uint32_t handle, const uint8_t* ptr, uint32_t bytes) {
     using namespace frame::editor::physics_edit;
-    if (!ptr || bytes < 12u || !readableRange(ptr, bytes, 1u, 1u)) {
-        frame::wasm_abi::setLastError("Malformed PHPL packet");
-        return 0u;
+    frame::hash::FrameValue row;
+    if (!ptr || !readableRange(ptr, bytes, 1u) || !frame::hash::decodeFrameValue({ptr, bytes}, row))
+        return physicsError("Invalid physics binding");
+    const auto* config = row.findKey("config");
+    const auto* vertices = row.findKey("vertices");
+    if (!config || (handle && !vertices)) return physicsError("Missing physics metadata");
+    PhysicsConfigMm cfg;
+    std::string error;
+    if ((!vertices || config->kind != frame::hash::FrameValue::Kind::Null) &&
+        !frame::hash::readPhysicsConfig(*config, cfg, error)) return physicsError(error.c_str());
+    std::vector<std::string_view> ids;
+    if (vertices && !frame::hash::physicsVertexIds(vertices, ids))
+        return physicsError("Invalid physics vertex IDs");
+    auto* p = handle ? lookupCage(handle) : nullptr;
+    if (handle && (!p || p->state != frame::XpbdStatus::Invalid || ids.size() != p->tag.particleCount()))
+        return physicsError("Invalid physics binding");
+    const auto counts = summarizePhysicsCounts(cfg, ids, p ? &p->tag.vertexMasses : nullptr);
+    if (p) {
+        applyConfiguration(p->tag, std::move(cfg), 1.);
+        p->configured = true;
     }
-    U6aReader r{ptr, bytes, 0u};
-    uint32_t op = 0u, flags = 0u;
-    if (!r.tag("PHPL") || !r.u32v(op) || !r.u32v(flags)) {
-        frame::wasm_abi::setLastError("Malformed PHPL header");
-        return 0u;
-    }
-
     U6aWriter w;
-    w.tag("PHPX");
-    std::string err;
-
-    if (op == 0u) { // Configure
-        std::optional<PhysicsConfigMm> before;
-        if (flags & 1u) {
-            PhysicsConfigMm b{};
-            if (!readPhysicsConfigMm(r, b)) { frame::wasm_abi::setLastError("Truncated PHPL before config"); return 0u; }
-            before = std::move(b);
-        }
-        const bool hasCage = (flags & 2u) != 0u;
-        uint32_t patchMask = 0u;
-        if (!r.u32v(patchMask)) { frame::wasm_abi::setLastError("Truncated PHPL patchMask"); return 0u; }
-        PhysicsConfigurePatch patch{};
-        patch.remove         = (patchMask & (1u << 0)) != 0u;
-        patch.hasEnabled     = (patchMask & (1u << 1)) != 0u;
-        patch.enabled        = (patchMask & (1u << 2)) != 0u;
-        patch.hasDefaultMass = (patchMask & (1u << 3)) != 0u;
-        patch.hasGravity     = (patchMask & (1u << 4)) != 0u;
-        patch.hasDamping     = (patchMask & (1u << 5)) != 0u;
-        patch.hasStiffness   = (patchMask & (1u << 6)) != 0u;
-        patch.hasBendStiff   = (patchMask & (1u << 7)) != 0u;
-        patch.hasFollowStiff = (patchMask & (1u << 8)) != 0u;
-        patch.hasSubsteps    = (patchMask & (1u << 9)) != 0u;
-        patch.hasGroundY     = (patchMask & (1u << 10)) != 0u;
-        patch.groundYIsNull  = (patchMask & (1u << 11)) != 0u;
-        patch.hasColliders   = (patchMask & (1u << 12)) != 0u;
-        if (patch.hasDefaultMass && !r.f64v(patch.defaultMass)) { frame::wasm_abi::setLastError("Truncated PHPL defaultMass"); return 0u; }
-        if (patch.hasGravity && (!r.f64v(patch.gravityMm.x) || !r.f64v(patch.gravityMm.y) || !r.f64v(patch.gravityMm.z))) { frame::wasm_abi::setLastError("Truncated PHPL gravity"); return 0u; }
-        if (patch.hasDamping && !r.f64v(patch.damping)) { frame::wasm_abi::setLastError("Truncated PHPL damping"); return 0u; }
-        if (patch.hasStiffness && !r.f64v(patch.stiffness)) { frame::wasm_abi::setLastError("Truncated PHPL stiffness"); return 0u; }
-        if (patch.hasBendStiff && !r.f64v(patch.bendStiffness)) { frame::wasm_abi::setLastError("Truncated PHPL bendStiffness"); return 0u; }
-        if (patch.hasFollowStiff && !r.f64v(patch.followStiffness)) { frame::wasm_abi::setLastError("Truncated PHPL followStiffness"); return 0u; }
-        if (patch.hasSubsteps && !r.f64v(patch.substepsRaw)) { frame::wasm_abi::setLastError("Truncated PHPL substeps"); return 0u; }
-        if (patch.hasGroundY && !patch.groundYIsNull && !r.f64v(patch.groundYMm)) { frame::wasm_abi::setLastError("Truncated PHPL groundY"); return 0u; }
-        if (patch.hasColliders) {
-            uint32_t colCnt = 0u;
-            if (!r.u32v(colCnt) || !r.canCount(colCnt, 57u)) { frame::wasm_abi::setLastError("Truncated PHPL colliders"); return 0u; }
-            patch.colliders.resize(colCnt);
-            for (uint32_t i = 0u; i < colCnt; ++i) {
-                uint8_t kind = 0u;
-                if (!r.u8v(kind) ||
-                    !r.f64v(patch.colliders[i].aMm.x) || !r.f64v(patch.colliders[i].aMm.y) || !r.f64v(patch.colliders[i].aMm.z) ||
-                    !r.f64v(patch.colliders[i].bMm.x) || !r.f64v(patch.colliders[i].bMm.y) || !r.f64v(patch.colliders[i].bMm.z) ||
-                    !r.f64v(patch.colliders[i].radiusMm)) { frame::wasm_abi::setLastError("Truncated PHPL collider"); return 0u; }
-                patch.colliders[i].kind = (kind == 1u) ? frame::PhysicsCollider::Kind::Capsule
-                                        : (kind == 0u ? frame::PhysicsCollider::Kind::Sphere
-                                                      : static_cast<frame::PhysicsCollider::Kind>(kind));
-            }
-        }
-        if (r.pos != r.len) { frame::wasm_abi::setLastError("Trailing PHPL configure bytes"); return 0u; }
-        PhysicsConfigPlan plan{};
-        const Status st = planPhysicsConfigure(before, hasCage, patch, plan, &err);
-        w.u32v(static_cast<uint32_t>(st));
-        w.u8v(plan.removed ? 1u : 0u);
-        w.str(err);
-        if (st == Status::Ok && !plan.removed) writePhysicsConfigMm(w, plan.next);
-        return frame::wasm_abi::storeBytesResult(std::move(w.buf));
-    }
-
-    if (op == 1u) { // SetMasses
-        std::optional<PhysicsConfigMm> before;
-        if (flags & 1u) {
-            PhysicsConfigMm b{};
-            if (!readPhysicsConfigMm(r, b)) { frame::wasm_abi::setLastError("Truncated PHPL setMasses before"); return 0u; }
-            before = std::move(b);
-        }
-        uint32_t vc = 0u;
-        if (!r.u32v(vc) || !r.canCount(vc, 4u)) { frame::wasm_abi::setLastError("Truncated PHPL cageVerts"); return 0u; }
-        std::vector<std::string> cageVerts(vc);
-        std::vector<std::string_view> cageViews;
-        cageViews.reserve(vc);
-        for (uint32_t i = 0u; i < vc; ++i) {
-            if (!r.str(cageVerts[i])) { frame::wasm_abi::setLastError("Truncated PHPL cageVert"); return 0u; }
-            cageViews.push_back(cageVerts[i]);
-        }
-        PhysicsMassPatch patch{};
-        patch.replace        = (flags & 2u) != 0u;
-        patch.hasDefaultMass = (flags & 4u) != 0u;
-        if (patch.hasDefaultMass && !r.f64v(patch.defaultMass)) { frame::wasm_abi::setLastError("Truncated PHPL defaultMass"); return 0u; }
-        uint32_t mc = 0u;
-        if (!r.u32v(mc) || !r.canCount(mc, 12u)) { frame::wasm_abi::setLastError("Truncated PHPL masses"); return 0u; }
-        patch.masses.resize(mc);
-        for (uint32_t i = 0u; i < mc; ++i) {
-            if (!r.str(patch.masses[i].first) || !r.f64v(patch.masses[i].second)) { frame::wasm_abi::setLastError("Truncated PHPL mass entry"); return 0u; }
-        }
-        if (r.pos != r.len) { frame::wasm_abi::setLastError("Trailing PHPL masses bytes"); return 0u; }
-        PhysicsConfigPlan plan{};
-        const Status st = planPhysicsSetMasses(before, cageViews, patch, plan, &err);
-        w.u32v(static_cast<uint32_t>(st));
-        w.u32v(plan.dynamicCount);
-        w.u32v(plan.pinnedCount);
-        w.str(err);
-        if (st == Status::Ok) writePhysicsConfigMm(w, plan.next);
-        return frame::wasm_abi::storeBytesResult(std::move(w.buf));
-    }
-
-    if (op == 2u) { // PlanStep
-        uint64_t curStep = 0u;
-        double reqSteps = 1.0, dt = 1.0 / 60.0;
-        if (!r.u64v(curStep) || !r.f64v(reqSteps) || !r.f64v(dt) || r.pos != r.len) {
-            frame::wasm_abi::setLastError("Malformed PHPL step payload");
-            return 0u;
-        }
-        PhysicsStepPlan plan{};
-        const Status st = planPhysicsStep(curStep, (flags & 1u) != 0u, reqSteps, dt, plan, &err);
-        w.u32v(static_cast<uint32_t>(st));
-        w.u64v(plan.steps);
-        w.f64v(plan.dt);
-        w.str(err);
-        return frame::wasm_abi::storeBytesResult(std::move(w.buf));
-    }
-
-    if (op == 3u) { // ValidateConfig
-        PhysicsConfigMm cfg{};
-        if (!readPhysicsConfigMm(r, cfg) || r.pos != r.len) {
-            frame::wasm_abi::setLastError("Malformed PHPL validate payload");
-            return 0u;
-        }
-        const Status st = validatePhysicsConfig(cfg, &err);
-        w.u32v(static_cast<uint32_t>(st));
-        w.str(err);
-        return frame::wasm_abi::storeBytesResult(std::move(w.buf));
-    }
-
-    if (op == 4u) { // Ordered cage masses and counts
-        PhysicsConfigMm cfg;
-        if ((flags & 1u) && !readPhysicsConfigMm(r, cfg)) {
-            frame::wasm_abi::setLastError("Truncated PHPL counts config");
-            return 0u;
-        }
-        uint32_t vc = 0u, handle = 0;
-        if (((flags & 2u) && (!r.u32v(handle) || !handle)) || !r.u32v(vc) || !r.canCount(vc, 4u)) {
-            frame::wasm_abi::setLastError("Truncated PHPL counts vertIds");
-            return 0u;
-        }
-        std::vector<std::string> vertStrings(vc);
-        std::vector<std::string_view> vids;
-        vids.reserve(vc);
-        for (uint32_t i = 0u; i < vc; ++i) {
-            if (!r.str(vertStrings[i])) {
-                frame::wasm_abi::setLastError("Truncated PHPL counts vertId");
-                return 0u;
-            }
-            vids.push_back(vertStrings[i]);
-        }
-        if (r.pos != r.len) {
-            frame::wasm_abi::setLastError("Trailing PHPL counts bytes");
-            return 0u;
-        }
-        auto* p = handle ? lookupCage(handle) : nullptr;
-        if (handle && (!p || p->state != frame::XpbdStatus::Invalid || vc != p->tag.particleCount() ||
-                       validatePhysicsConfig(cfg) != Status::Ok))
-            return physicsError("Invalid physics binding");
-        const auto sum = summarizePhysicsCounts(cfg, vids, p ? &p->tag.vertexMasses : nullptr);
-        if (p) {
-            applyConfiguration(p->tag, std::move(cfg), 1.);
-            p->configured = true;
-        }
-        w.u32v(0u);
-        w.u32v(sum.vertexCount);
-        w.u32v(sum.dynamicVertices);
-        w.u32v(sum.pinnedVertices);
-        return frame::wasm_abi::storeBytesResult(std::move(w.buf));
-    }
-
-    frame::wasm_abi::setLastError("Invalid PHPL op");
-    return 0u;
+    w.u32v(counts.vertexCount);
+    w.u32v(counts.dynamicVertices);
+    w.u32v(counts.pinnedVertices);
+    return frame::wasm_abi::storeBytesResult(std::move(w.buf));
 }

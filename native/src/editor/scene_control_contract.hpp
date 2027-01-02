@@ -83,8 +83,6 @@ struct OverlayRect {
 
 bool parseSurfaceMode(std::string_view text, SurfaceMode& out) noexcept;
 bool parseSurfaceAnchor(std::string_view text, SurfaceAnchor& out) noexcept;
-std::string_view surfaceModeName(SurfaceMode m) noexcept;
-std::string_view surfaceAnchorName(SurfaceAnchor a) noexcept;
 
 bool isValidSurfaceId(std::string_view id) noexcept;
 bool isValidBackgroundCss(std::string_view bg) noexcept;

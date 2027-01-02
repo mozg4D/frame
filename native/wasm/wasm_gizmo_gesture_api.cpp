@@ -1,6 +1,7 @@
 #include "frame_wasm_abi.hpp"
 
 #include "editor/gesture_session.hpp"
+#include "editor/navigation_index.hpp"
 #include "editor/gizmo_math.hpp"
 
 #include <array>
@@ -91,19 +92,142 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_marquee_clip_6p_v1(uint32_t ioPtr) {
     return clipSegmentTo6Planes(a, b, planes) ? 1u : 0u;
 }
 
+// Two boxes survive a page boundary (the display and any unfinished segment).
+// Each padded [count, xyz...] row compacts in place to six doubles. A negative
+// count carries the last row over to the next page, even for very long curves.
+FRAME_WASM_EXPORT u32 frame_wasm_spline_bounds_v1(f64* page, u32 words, u32 append) {
+    view::SplineSampleBounds state;
+    static_assert(sizeof(state) == 12*sizeof(f64));
+    if (append > 1 || words < 12 || !readableRange(page, words, sizeof(f64), alignof(f64)))
+        return UINT32_MAX;
+    const auto stride = [](u32 n) { return std::max(6u, 1u + n*3u); };
+    for (u32 i = 12; i < words;) {
+        const f64 n = std::abs(page[i]);
+        if (!(n <= (words-i-1)/3 && n == std::trunc(n))) return UINT32_MAX;
+        const u32 step = stride(static_cast<u32>(n));
+        if (step > words-i || (page[i] < 0 && step != words-i)) return UINT32_MAX;
+        i += step;
+    }
+    if (append) std::memcpy(&state, page, sizeof(state));
+    u32 count = 0;
+    for (u32 i = 12; i < words;) {
+        const f64 length = page[i];
+        const u32 n = static_cast<u32>(std::abs(length));
+        const f64* p = page+i+1;
+        for (u32 j = 0; j < n; ++j, p += 3) state.include({p[0],p[1],p[2]});
+        if (length < 0) break;
+        const auto row = state.finishSegment();
+        std::memcpy(page+12+6*count++, &row, sizeof(row));
+        i += stride(n);
+    }
+    std::memcpy(page, &state, sizeof(state));
+    return count;
+}
+
+// A relocation-safe view of one contiguous allocation. The caller writes
+// the input boxes at the front and consumes the ordered row IDs at the end.
+// All internal references are indices. No allocation spans a document lifetime.
+FRAME_WASM_EXPORT u32 frame_wasm_navigation_index_v1(view::SpatialBox* boxes, u32 n, u32 op,
+                                                      f64* arg, u32 changed) {
+    using Tree = view::NavigationIndex;
+    using Box = view::SpatialBox;
+    using Projection = view::SplineProjection;
+    using Volume = view::ViewVolume;
+    static_assert(sizeof(Box) == 6*sizeof(f64) && sizeof(Projection) == 24*sizeof(f64));
+    const auto read = [&](auto& value) {
+        if (!readableRange(arg, sizeof(value), 1, alignof(f64))) return false;
+        std::memcpy(static_cast<void*>(&value), arg, sizeof(value));
+        return true;
+    };
+    if (op == 6) {
+        Projection p;
+        if (!read(p) || !readableRange(boxes, 1, sizeof(Box), alignof(Box))) return UINT32_MAX;
+        const auto r = p.project(*boxes);
+        arg[0] = r.lo.x; arg[1] = r.lo.y; arg[2] = r.hi.x; arg[3] = r.hi.y;
+        return static_cast<u32>(r.state) | (p.hit(r) ? 4u : 0u);
+    }
+    const auto nodeCount = spatial::medianNodeCount(n);
+    const u32 words = n/32 + !!(n%32);
+    const u64 bytes = u64(n)*(sizeof(Box) + 3*sizeof(u32)) + u64(nodeCount)*sizeof(Tree::Node) + u64(words)*sizeof(u32);
+    if (!op) return bytes < UINT32_MAX ? static_cast<u32>(bytes) : 0u;
+    if (!n || bytes >= UINT32_MAX || !readableRange(boxes,bytes,1,alignof(Box))) return UINT32_MAX;
+    auto* nodes = reinterpret_cast<Tree::Node*>(boxes + n);
+    auto* ids = reinterpret_cast<u32*>(nodes + nodeCount);
+    Tree index{{boxes,n},{nodes,nodeCount},{ids,n},{ids+n,n},{ids+2*n,words}};
+    std::span<u32> out{ids + 2*n + words,n};
+    switch (op) {
+    case 1:
+        index.build();
+        return 0;
+    case 2:
+        if (changed > n) return UINT32_MAX;
+        for (u32 id : out.first(changed)) if (id >= n) return UINT32_MAX;
+        index.refit(out.first(changed));
+        return 0;
+    case 3: {
+        Volume clip;
+        if (!read(clip)) return UINT32_MAX;
+        return index.query<true>(out,[&](const Box& b) { return clip.classify(b.lo,b.hi); });
+    }
+    case 4: {
+        view::PickRay ray;
+        if (!read(ray)) return UINT32_MAX;
+        return index.query<false>(out,[&](const Box& b) {
+            return ray.intersects(b) ? Volume::Partial : Volume::Outside;
+        });
+    }
+    case 5: {
+        Projection p;
+        if (!read(p)) return UINT32_MAX;
+        return index.query<false>(out,[&](const Box& b) {
+            return p.hit(p.project(b)) ? Volume::Partial : Volume::Outside;
+        });
+    }
+    default:
+        return UINT32_MAX;
+    }
+}
+
+static bool readCameraBox(const f64* in, BoundsFlashView& camera) noexcept {
+    if (!(in[0] >= 0 && in[0] <= 3 && in[0] == std::trunc(in[0])) ||
+        !(in[9] > 0 && in[13] > 0 && in[14] > 0 && in[15] > 0 && in[16] < in[17])) return false;
+    const auto kind = static_cast<u8>(in[0]);
+    camera = {
+        {view::computeViewBasis(kind, in[1], in[2], in[3]), {in[6], in[7], in[8]}, in[4], in[5],
+         1.0 / in[9], in[14], in[15], kind != 0, {in[10], in[11], in[12]}, in[13]},
+        in[16], in[17]};
+    return true;
+}
+
+// Keep a compiled camera across a synchronous traversal. A mixed set of
+// buffers, paged parts and instances supplies boxes as the GPU host binds them.
+FRAME_WASM_EXPORT uint32_t frame_wasm_view_volume_v1(uint32_t ptr, uint32_t op,
+        f64 x0, f64 y0, f64 z0, f64 x1, f64 y1, f64 z1) {
+    auto* p = reinterpret_cast<f64*>(static_cast<uintptr_t>(ptr));
+    if (!readableRange(p, 31u, sizeof(f64), alignof(f64))) return 0u;
+    static_assert(sizeof(view::ViewVolume) == 28 * sizeof(f64));
+    if (!op) {
+        BoundsFlashView viewBox;
+        if (!readCameraBox(p, viewBox)) return 0u;
+        const auto& volume = viewBox.volume;
+        std::memcpy(p, &volume, sizeof(volume));
+        const auto& forward = viewBox.projection.basis.forward;
+        p[28] = -forward.x; p[29] = -forward.y; p[30] = -forward.z;
+        return 1u;
+    }
+    if (op > 2) return 0u;
+    const auto& volume = *reinterpret_cast<const view::ViewVolume*>(p);
+    return volume.classify({x0,y0,z0}, {x1,y1,z1}, op == 2);
+}
+
 // One camera record, an optional local frame, and a contiguous array of
 // six-double boxes. Visible segments follow the input in authored order.
 FRAME_WASM_EXPORT uint32_t frame_wasm_bounds_flash_batch_v1(uint32_t ptr, uint32_t count, uint32_t framed) {
     auto* in = reinterpret_cast<f64*>(static_cast<uintptr_t>(ptr));
     const u32 head = framed ? 34u : 18u;
     if (framed > 1 || !readableRange(in, head + 54ull * count, sizeof(f64), alignof(f64))) return UINT32_MAX;
-    if (!(in[0] >= 0 && in[0] <= 3 && in[0] == std::trunc(in[0])) ||
-        !(in[9] > 0 && in[13] > 0 && in[14] > 0 && in[15] > 0 && in[16] < in[17])) return UINT32_MAX;
-    const auto kind = static_cast<u8>(in[0]);
-    const BoundsFlashView camera{
-        {view::computeViewBasis(kind, in[1], in[2], in[3]), {in[6], in[7], in[8]}, in[4], in[5],
-         1.0 / in[9], in[14], in[15], kind != 0, {in[10], in[11], in[12]}, in[13]},
-        in[16], in[17]};
+    BoundsFlashView camera;
+    if (!readCameraBox(in, camera)) return UINT32_MAX;
     Mat4d frame{};
     if (framed) std::memcpy(frame.m, in + 18, 16 * sizeof(f64));
     const auto* box = in + head;

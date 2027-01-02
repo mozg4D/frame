@@ -7,6 +7,7 @@
 #include <cstring>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 namespace frame::io {
 
@@ -23,6 +24,19 @@ T loadField(const u8* bytes, bool littleEndian = true) noexcept {
         }
     }
     return value;
+}
+
+template<class T>
+inline void appendField(std::vector<u8>& out, T value, bool littleEndian = true) {
+    if constexpr (sizeof(T) > 1) {
+        if (littleEndian != (std::endian::native == std::endian::little)) {
+            using Bits = std::conditional_t<sizeof(T) == 8, u64, std::conditional_t<sizeof(T) == 4, u32, u16>>;
+            value = std::bit_cast<T>(std::byteswap(std::bit_cast<Bits>(value)));
+        }
+    }
+    const size_t at = out.size();
+    out.resize(at + sizeof(T));
+    std::memcpy(out.data() + at, &value, sizeof(T));
 }
 
 constexpr bool isAsciiSpace(char c) {
@@ -44,11 +58,17 @@ constexpr std::string_view nextField(std::string_view& s) {
     return field;
 }
 
-constexpr char toLowerAscii(char c) {
+constexpr char toLowerAscii(char c) noexcept {
     return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
 }
 
-constexpr bool equalsIgnoreCase(std::string_view a, std::string_view b) {
+inline std::string toLowerAscii(std::string_view s) {
+    std::string out(s.size(), '\0');
+    for (size_t i = 0; i < s.size(); ++i) out[i] = toLowerAscii(s[i]);
+    return out;
+}
+
+constexpr bool equalsIgnoreCase(std::string_view a, std::string_view b) noexcept {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
         if (toLowerAscii(a[i]) != toLowerAscii(b[i])) return false;

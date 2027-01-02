@@ -88,7 +88,7 @@ class Document {
 }
 class DOMParser {parseFromString(source) {return new Document(source);}}
 const globals = {Blob, URL, TextEncoder, Uint8Array, Map, Set, atob, btoa, crypto: webcrypto, DOMParser};
-const factoryContext = vm.createContext(globals);
+const factoryContext = vm.createContext({...globals, frameWasm: await loadActualBrowserFrameWasmCore()});
 const packager = vm.runInContext(packagerSource + '\ncreateFrameHTMLPackage()', factoryContext);
 const source = '<!doctype html><html><head><meta charset="utf-8"><meta name="frame-version" content="Player test"><link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="frame.ico"><style>body{margin:0}</style><script>window.headBoot = !!window.frameHTMLPlayer;</script></head><body><script>window.appBoot = !!window.frameHTMLPlayer;</script></body></html>';
 const sourceURL = 'https://frame.example/releases/current/index.html';

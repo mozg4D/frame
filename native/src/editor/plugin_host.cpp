@@ -139,16 +139,6 @@ bool PluginHost::setEnabled(const std::string& id, bool enabled) {
     return false;
 }
 
-bool PluginHost::unregister(const std::string& id) {
-    for (auto it = plugins_.begin(); it != plugins_.end(); ++it) {
-        if (it->id == id) {
-            plugins_.erase(it);
-            return true;
-        }
-    }
-    return false;
-}
-
 const PluginManifest* PluginHost::find(const std::string& id) const {
     for (const auto& p : plugins_) if (p.id == id) return &p;
     return nullptr;

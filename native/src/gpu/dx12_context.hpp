@@ -6,8 +6,6 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
-#include <D3D12MemAlloc.h>
-
 #include <array>
 #include <filesystem>
 #include <mutex>
@@ -70,9 +68,24 @@ private:
     std::vector<u32>             freeList_;
 };
 
+struct GpuAllocation {
+    u32 poolIndex  = kInvalidU32;
+    u32 blockIndex = kInvalidU32;
+    u64 offset     = 0;
+    u64 size       = 0;
+
+    bool valid() const { return size != 0; }
+    void reset() {
+        poolIndex  = kInvalidU32;
+        blockIndex = kInvalidU32;
+        offset     = 0;
+        size       = 0;
+    }
+};
+
 struct GpuBuffer {
     ComPtr<ID3D12Resource>       resource;
-    ComPtr<D3D12MA::Allocation>  allocation;
+    GpuAllocation                allocation;
     u64                          sizeBytes = 0;
     u32                          srvIndex  = kInvalidU32;
     u32                          uavIndex  = kInvalidU32;
@@ -86,7 +99,7 @@ struct GpuBuffer {
 
 struct GpuTexture {
     ComPtr<ID3D12Resource>       resource;
-    ComPtr<D3D12MA::Allocation>  allocation;
+    GpuAllocation                allocation;
     DXGI_FORMAT                  format   = DXGI_FORMAT_UNKNOWN;
     u32                          width    = 0;
     u32                          height   = 0;
@@ -175,7 +188,6 @@ public:
     ID3D12CommandQueue*  nativeDirectQueue() const { return nativeDirectQueue_ ? nativeDirectQueue_ : directQueue_.Get(); }
     ID3D12CommandQueue*  computeQueue() const { return computeQueue_.Get(); }
     ID3D12CommandQueue*  copyQueue() const { return copyQueue_.Get(); }
-    D3D12MA::Allocator*  allocator() const { return allocator_.Get(); }
     ID3D12RootSignature* globalRootSignature() const { return globalRootSig_.Get(); }
 
     DescriptorAllocator& bindlessHeap() { return cbvSrvUavHeap_; }
@@ -268,14 +280,71 @@ public:
     u64            frameUploadOffset(u32 frameIdx) const;
 
 private:
+    class GpuHeapAllocator {
+    public:
+        static constexpr u64 kBlockSizeBytes     = 64ull * 1024ull * 1024ull;
+        static constexpr u64 kDedicatedThreshold = 16ull * 1024ull * 1024ull;
+
+        enum PoolIndex : u32 {
+            kPoolDefaultBuffers  = 0,
+            kPoolUploadBuffers   = 1,
+            kPoolReadbackBuffers = 2,
+            kPoolDefaultTextures = 3,
+            kPoolDefaultRtDsTex  = 4,
+            kPoolCount           = 5,
+        };
+
+        void init(ID3D12Device10* device);
+        void shutdown();
+
+        HRESULT createResource(D3D12_HEAP_TYPE heapType,
+                               const D3D12_RESOURCE_DESC1& desc,
+                               D3D12_BARRIER_LAYOUT initialLayout,
+                               const D3D12_CLEAR_VALUE* clearValue,
+                               ComPtr<ID3D12Resource>& outResource,
+                               GpuAllocation& outAllocation);
+
+        void free(const GpuAllocation& alloc);
+
+    private:
+        struct FreeRange {
+            u64 offset = 0;
+            u64 size   = 0;
+        };
+
+        struct HeapBlock {
+            ComPtr<ID3D12Heap>     heap;
+            u64                    capacity  = 0;
+            u64                    freeBytes = 0;
+            std::vector<FreeRange> freeRanges;
+
+            bool active() const { return heap != nullptr; }
+            bool isEmpty() const { return heap != nullptr && freeBytes == capacity; }
+        };
+
+        struct Pool {
+            D3D12_HEAP_TYPE        heapType  = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_HEAP_FLAGS       heapFlags = D3D12_HEAP_FLAG_NONE;
+            const wchar_t*         debugName = nullptr;
+            std::vector<HeapBlock> blocks;
+        };
+
+        static u32 selectPool(D3D12_HEAP_TYPE heapType, bool isBuffer, bool isRtDs);
+        bool trySuballocate(u32 poolIndex, u64 size, u64 alignment, GpuAllocation& outAlloc, ComPtr<ID3D12Heap>& outHeap);
+
+        ID3D12Device10*              device_ = nullptr;
+        std::mutex                   mutex_;
+        std::array<Pool, kPoolCount> pools_{};
+    };
+
     struct OverflowUploadPage {
         GpuBuffer buffer;
         u64       offset = 0;
     };
 
     struct RetiredItem {
-        ComPtr<ID3D12Resource>      resource;
-        ComPtr<D3D12MA::Allocation> allocation;
+        ComPtr<ID3D12Resource> resource;
+        GpuAllocation          allocation;
         void*                       mapped   = nullptr;
         u32                         srvIndex = kInvalidU32;
         u32                         uavIndex = kInvalidU32;
@@ -343,7 +412,7 @@ private:
     ID3D12CommandQueue*          nativeDirectQueue_ = nullptr; // Non-owning native queue unwrapped from SL proxy directQueue_
     ComPtr<ID3D12CommandQueue>   computeQueue_;
     ComPtr<ID3D12CommandQueue>   copyQueue_;
-    ComPtr<D3D12MA::Allocator>   allocator_;
+    GpuHeapAllocator             heapAllocator_;
     ComPtr<ID3D12RootSignature>  globalRootSig_;
 
     ComPtr<ID3D12Fence>          directFence_;

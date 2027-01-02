@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -118,3 +119,17 @@ inline std::string jsonEscape(std::string_view s) {
 }
 
 } // namespace frame::unicode
+
+namespace frame {
+
+inline std::string hexU64(std::uint64_t v) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(16u, '0');
+    for (int i = 15; i >= 0; --i) {
+        out[static_cast<std::size_t>(i)] = kHex[v & 0xFu];
+        v >>= 4u;
+    }
+    return out;
+}
+
+} // namespace frame

@@ -2037,11 +2037,12 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             })) return {false, "Face ID out of range"};
 
             using namespace reply;
-            auto result = CommandResult::data(object(15), id);
+            auto result = CommandResult::data(object(16), id);
             auto& data = *result.value;
             auto& root = data.root;
             field(root, "id", scene.guids()[scene.toDense(id)].toHex());
             field(root, "name", cm.name);
+            field(root, "localOrigin", xyz(splineMillimetres(cm.localOrigin)));
             field(root, "vertexCount", vc);
             field(root, "triangleCount", tc);
             field(root, "triangles", tc);
@@ -2347,21 +2348,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 return true;
             };
 
-            if (op == "subdivide") {
-                const size_t oldTc = cm.indices.size() / 3u;
-                CanonicalMesh out{};
-                if (!cad::subdivideMesh(cm, 1u, true, out)) return {false, "Subdivide failed"};
-                cm = std::move(out);
-                if (cm.indices.size() / 3u == oldTc * 4u) {
-                    sourceFaces.resize(oldTc * 4u);
-                    for (size_t t = 0u; t < oldTc; ++t) {
-                        for (size_t k = 0u; k < 4u; ++k) sourceFaces[t * 4u + k] = static_cast<i32>(t);
-                    }
-                    hasSourceFacesMap = true;
-                }
-            } else if (op == "smooth") {
-                cad::smoothMeshTaubin(cm, 3u);
-            } else if (op == "addpoint" || op == "add_point") {
+            if (op == "addpoint" || op == "add_point") {
                 const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
                 const u32 nVerts = topo.logicalVertexCount();
                 const u32 nTris  = static_cast<u32>(cm.indices.size() / 3u);

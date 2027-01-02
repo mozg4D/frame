@@ -309,14 +309,6 @@ std::span<const u32> SceneStore::meshMaterialPalette(u32 meshIndex) const noexce
     return {};
 }
 
-std::vector<u32>* SceneStore::meshMaterialPaletteMut(u32 meshIndex) {
-    if (canonicalMeshesMut_) {
-        return (meshIndex < canonicalMeshesMut_->size()) ? &(*canonicalMeshesMut_)[meshIndex].materialPalette : nullptr;
-    }
-    if (meshIndex >= hostMeshMeta_.size() || !hostMeshMeta_[meshIndex].valid()) return nullptr;
-    return &hostMeshPalettes_[meshIndex];
-}
-
 Guid128 SceneStore::allocateFreshGuid() {
     for (;;) {
         const u64 s = splitMix64(nextGuidSeed_++);
@@ -1319,13 +1311,6 @@ u32 SceneStore::findEnvironmentAsset(std::string_view reference) const {
     for (u32 i = 0; i < textureAssets_.size(); ++i)
         if (textureAssets_[i].path == reference) return i;
     return kInvalidU32;
-}
-
-void SceneStore::setTextureCardHidden(Guid128 guid, bool hidden) {
-    if (!guid.isValid()) return;
-    if (hidden) hiddenTextureCards_.insert(guid);
-    else hiddenTextureCards_.erase(guid);
-    ++materialRevision_;
 }
 
 u32 SceneStore::findTextureAssetByGuid(Guid128 guid) const {

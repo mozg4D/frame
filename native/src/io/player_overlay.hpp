@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/fnv1a.hpp"
 #include "core/types.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "scene/scene_store.hpp"
@@ -122,7 +123,7 @@ void setEmbeddedAssetLookup(EmbeddedAssetLookupFn fn);
 bool lookupEmbeddedAsset(std::string_view relPath, std::vector<u8>& outBytes);
 
 // Deterministic FNV-1a 64-bit checksum helper.
-u64 overlayFnv1a64(std::span<const u8> data, u64 seed = 14695981039346656037ull);
+u64 overlayFnv1a64(std::span<const u8> data, u64 seed = kFnv1a64Offset);
 
 // Computes the end of the PE image sections [0 .. peEnd) if the file starts with MZ/PE headers.
 // Returns false if the file is not a PE image (does not fail raw synthetic container tests).
@@ -150,12 +151,6 @@ bool readOverlayEntry(const std::filesystem::path& exePath,
                       std::vector<u8>& outBytes,
                       std::string_view blockName = {},
                       std::string* outError = nullptr);
-
-// Copies a complete block slice verbatim (without re-compressing) from a source FRMP overlay.
-bool readOverlayVerbatimBlock(const std::filesystem::path& exePath,
-                              std::string_view blockName,
-                              OverlayVerbatimBlock& outBlock,
-                              std::string* outError = nullptr);
 
 // Extracts all entries under `pathPrefix` (e.g. "files/") from a block into `dstDir`.
 // Existing files with matching rawSize are skipped for fast repeat launches.

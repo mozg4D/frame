@@ -28,12 +28,6 @@ namespace {
 
 constexpr f64 kF32MaxD = 3.402823466e38;
 
-std::string toLowerCopy(std::string_view s) {
-    std::string out(s.size(), '\0');
-    for (size_t i = 0; i < s.size(); ++i) out[i] = toLowerAscii(s[i]);
-    return out;
-}
-
 // Consume one SVG external-ID declaration without fetching the DTD. Internal
 // subsets, entities and subsequent declarations are outside this grammar.
 bool skipSvgDoctype(std::string_view xml, size_t& pos) {
@@ -543,7 +537,7 @@ bool parseSvgPhysicalLength(std::string_view raw, f64& outMm) {
     size_t numEnd = 0;
     f64 val = 0.0;
     if (!matchSvgNumber(s, 0, numEnd, val) || val <= 0.0) return false;
-    const std::string unit = toLowerCopy(trimAscii(s.substr(numEnd)));
+    const std::string unit = toLowerAscii(trimAscii(s.substr(numEnd)));
     f64 uScale = 0.0;
     if (!svgUnitToMm(unit, uScale)) return false;
     outMm = val * uScale;
@@ -561,7 +555,7 @@ bool parseSvgShapeLength(const XmlNode& node, std::string_view attr,
     size_t numEnd = 0;
     f64 val = 0.0;
     if (!matchSvgNumber(s, 0, numEnd, val)) return false;
-    const std::string unit = toLowerCopy(trimAscii(s.substr(numEnd)));
+    const std::string unit = toLowerAscii(trimAscii(s.substr(numEnd)));
     if (unit.empty()) {
         outUser = val;
         return std::isfinite(outUser);

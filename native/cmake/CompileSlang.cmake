@@ -15,7 +15,6 @@ function(frame_slang_command FORMAT)
         COMMAND ${CMAKE_COMMAND} -E make_directory "${OUT_DIR}"
         COMMAND "${FRAME_SLANGC}" "${ARG_SOURCE}" -target ${FORMAT} ${OPTIONS}
             -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
-            -I "${CMAKE_CURRENT_BINARY_DIR}/generated"
             -O3 -o "${OUT_FILE}"
         DEPENDS "${ARG_SOURCE}" ${ARG_DEPENDS}
         COMMENT "Slang -> ${ARG_OUTPUT_NAME}.${FORMAT} (${ARG_ENTRY})"

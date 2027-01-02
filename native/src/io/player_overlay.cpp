@@ -4,6 +4,7 @@
 #include "io/file_bytes.hpp"
 
 #include "core/expansion_budget.hpp"
+#include "core/fnv1a.hpp"
 #include "core/job_system.hpp"
 #include "core/utf8_path.hpp"
 #include "io/gzip_codec.hpp"
@@ -16,7 +17,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -32,27 +32,10 @@ namespace {
 constexpr char kFooterMagic[8] = {'F', 'R', 'M', 'P', '0', '0', '0', '1'};
 constexpr char kDirMagic[4]    = {'F', 'R', 'M', 'D'};
 constexpr size_t kCopyChunkBytes = 64u * 1024u;
-constexpr u64 kFnvOffset = 14695981039346656037ull;
 
 std::mutex            gHostOverlayMutex;
 std::filesystem::path gHostOverlayExePath;
 EmbeddedAssetLookupFn gEmbeddedAssetLookup;
-
-void wrU32LE(std::vector<u8>& out, u32 v) {
-    const size_t off = out.size();
-    out.resize(off + 4u);
-    std::memcpy(out.data() + off, &v, 4u);
-}
-void wrU64LE(std::vector<u8>& out, u64 v) {
-    const size_t off = out.size();
-    out.resize(off + 8u);
-    std::memcpy(out.data() + off, &v, 8u);
-}
-
-std::string toLowerAscii(std::string s) {
-    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
 
 std::string normalizeForwardSlashes(std::string s) {
     for (char& c : s) {
@@ -99,17 +82,6 @@ std::string buildManifestJson(const PlayerManifest& m) {
     return oss.str();
 }
 
-const hash::FrameValue* unwrapOpaqueVal(const hash::FrameValue& v) {
-    if (v.kind != hash::FrameValue::Kind::Object) return &v;
-    if (v.findKey("__frameHashImportLayout")) {
-        if (const auto* inner = v.findKey("__frameHashOpaqueAuthoring");
-            inner && inner->kind == hash::FrameValue::Kind::Object) {
-            return inner;
-        }
-    }
-    return &v;
-}
-
 // Read the already-loaded document once, retaining only safe local files.
 // As in the importers, absent optional maps and embedded data need no file.
 bool collectCompanions(std::span<const u8> bytes, const std::filesystem::path& directory,
@@ -141,7 +113,7 @@ bool collectCompanions(std::span<const u8> bytes, const std::filesystem::path& d
             const auto libraryPath = library.path;
             WavefrontReader mtl({reinterpret_cast<const char*>(library.rawBytes.data()), library.rawBytes.size()});
             while (mtl.next()) {
-                const auto key = toLowerAscii(std::string(mtl.key));
+                const auto key = toLowerAscii(mtl.key);
                 if ((key.starts_with("map_") || key == "bump" || key == "norm" || key == "disp" ||
                      key == "decal" || key == "refl") && !add(directory, {}, wavefrontAssetPath(mtl.mapPath(), libraryPath))) return false;
             }
@@ -174,9 +146,9 @@ bool copyBase(std::ifstream& src, std::ofstream& dst, u64 bytes) {
 }
 
 bool verifyRange(std::ifstream& src, u64 offset, u64 bytes, u64 expected) {
-    u64 hash = kFnvOffset;
+    u64 hash = kFnv1a64Offset;
     return visitFileRange(src, offset, bytes, [&](auto part) {
-        hash = overlayFnv1a64(part, hash);
+        hash = fnv1a64(part, hash);
         return true;
     }) && hash == expected;
 }
@@ -185,11 +157,11 @@ bool verifyRange(std::ifstream& src, u64 offset, u64 bytes, u64 expected) {
 // both the length and the checksum of the entire decoded entry.
 bool visitEntry(std::ifstream& src, u64 blockOffset, const OverlayEntryDesc& ent,
                 const GzipConsumer& consume, std::string* outError) {
-    u64 hash = kFnvOffset, remaining = ent.rawSize;
+    u64 hash = kFnv1a64Offset, remaining = ent.rawSize;
     auto deliver = [&](std::span<const u8> part) {
         if (part.size() > remaining || !consume(part)) return false;
         remaining -= part.size();
-        hash = overlayFnv1a64(part, hash);
+        hash = fnv1a64(part, hash);
         return true;
     };
     const u64 offset = blockOffset + ent.dataOffset;
@@ -246,12 +218,7 @@ bool lookupEmbeddedAsset(std::string_view relPath, std::vector<u8>& outBytes) {
 }
 
 u64 overlayFnv1a64(std::span<const u8> data, u64 seed) {
-    u64 h = seed;
-    for (u8 b : data) {
-        h ^= static_cast<u64>(b);
-        h *= 1099511628211ull;
-    }
-    return h;
+    return fnv1a64(data, seed);
 }
 
 bool OverlayInfo::hasBlock(std::string_view blockName) const {
@@ -412,11 +379,11 @@ bool inspectPlayerOverlay(const std::filesystem::path& exePath,
     }
 
     f.seekg(static_cast<std::streamoff>(basePeSize + dirOffset));
-    u64 unread = dirSize, hash = kFnvOffset;
+    u64 unread = dirSize, hash = kFnv1a64Offset;
     ExpansionBudget memory{ExpansionBudget::remainingBytes()};
     auto readDir = [&](void* dst, size_t count) {
         if (count > unread || !f.read(static_cast<char*>(dst), static_cast<std::streamsize>(count))) return false;
-        hash = overlayFnv1a64({static_cast<const u8*>(dst), count}, hash);
+        hash = fnv1a64({static_cast<const u8*>(dst), count}, hash);
         unread -= count;
         return true;
     };
@@ -586,46 +553,6 @@ bool readOverlayEntry(const std::filesystem::path& exePath,
     return ok;
 }
 
-bool readOverlayVerbatimBlock(const std::filesystem::path& exePath,
-                              std::string_view blockName,
-                              OverlayVerbatimBlock& outBlock,
-                              std::string* outError) {
-    outBlock = OverlayVerbatimBlock{};
-    OverlayInfo info{};
-    if (!inspectPlayerOverlay(exePath, info, false, outError) || !info.valid) return false;
-    const auto* blk = info.findBlock(blockName);
-    if (!blk) return false;
-
-    std::ifstream f(exePath, std::ios::binary);
-    if (!f.is_open()) {
-        if (outError) *outError = "Cannot open overlay file: " + pathToUtf8(exePath);
-        return false;
-    }
-    ExpansionBudget memory{ExpansionBudget::remainingBytes()};
-    if (blk->dataSize > outBlock.payloadSlice.max_size() || !memory.take(blk->dataSize) ||
-        !memory.take(u64(blk->entryCount) * sizeof(OverlayEntryDesc))) {
-        if (outError) *outError = "Insufficient storage for overlay block: " + blk->name;
-        return false;
-    }
-    outBlock.name       = blk->name;
-    outBlock.blockFlags = blk->blockFlags;
-    outBlock.payloadSlice.resize(static_cast<size_t>(blk->dataSize));
-    f.seekg(static_cast<std::streamoff>(info.basePeSize + blk->dataOffset), std::ios::beg);
-    if (!outBlock.payloadSlice.empty()) {
-        f.read(reinterpret_cast<char*>(outBlock.payloadSlice.data()), static_cast<std::streamsize>(outBlock.payloadSlice.size()));
-    }
-    if (!f.good()) {
-        outBlock = OverlayVerbatimBlock{};
-        if (outError) *outError = "Failed reading verbatim overlay block: " + std::string(blockName);
-        return false;
-    }
-    outBlock.entries.reserve(blk->entryCount);
-    for (u32 i = 0; i < blk->entryCount; ++i) {
-        outBlock.entries.push_back(std::move(info.entries[blk->firstEntry + i]));
-    }
-    return true;
-}
-
 bool extractOverlayEntries(const std::filesystem::path& exePath,
                            std::string_view blockName,
                            std::string_view pathPrefix,
@@ -769,7 +696,7 @@ bool writeExecutableWithOverlay(const std::filesystem::path& srcBaseExePath,
     }
 
     // 2. Stream block payload slices after basePeSize while accumulating FNV-1a payloadChecksum
-    u64 payloadHash = kFnvOffset;
+    u64 payloadHash = kFnv1a64Offset;
     u64 relCursor = 0;
     outBlocks.reserve(blockCount);
     outEntries.reserve(entryCount);
@@ -788,7 +715,7 @@ bool writeExecutableWithOverlay(const std::filesystem::path& srcBaseExePath,
             ed.path        = normalizeForwardSlashes(we.path);
             ed.dataOffset  = blkRel;
             ed.rawSize     = we.rawBytes.size();
-            ed.contentHash = overlayFnv1a64(we.rawBytes);
+            ed.contentHash = fnv1a64(we.rawBytes);
 
             std::vector<u8> gz;
             std::span<const u8> stored = we.rawBytes;
@@ -797,7 +724,7 @@ bool writeExecutableWithOverlay(const std::filesystem::path& srcBaseExePath,
                 stored = gz;
             }
             ed.storedSize = stored.size();
-            payloadHash = overlayFnv1a64(stored, payloadHash);
+            payloadHash = fnv1a64(stored, payloadHash);
             if (!writeFileBytes(out, stored)) {
                 out.close();
                 std::filesystem::remove(tmpDst, ec);
@@ -819,7 +746,7 @@ bool writeExecutableWithOverlay(const std::filesystem::path& srcBaseExePath,
         bd.dataSize   = vb.payloadSlice.size();
         bd.firstEntry = static_cast<u32>(outEntries.size());
         bd.entryCount = static_cast<u32>(vb.entries.size());
-        payloadHash = overlayFnv1a64(vb.payloadSlice, payloadHash);
+        payloadHash = fnv1a64(vb.payloadSlice, payloadHash);
         if (!writeFileBytes(out, vb.payloadSlice)) {
             out.close();
             std::filesystem::remove(tmpDst, ec);
@@ -834,10 +761,10 @@ bool writeExecutableWithOverlay(const std::filesystem::path& srcBaseExePath,
     const u64 dirOffset = relCursor;
     std::vector<u8> dirBuf;
     dirBuf.reserve(kOverlayFooterSize);
-    u64 dirChecksum = kFnvOffset, dirSize = 0;
+    u64 dirChecksum = kFnv1a64Offset, dirSize = 0;
     auto writeDir = [&](std::span<const u8> part) {
-        dirChecksum = overlayFnv1a64(part, dirChecksum);
-        payloadHash = overlayFnv1a64(part, payloadHash);
+        dirChecksum = fnv1a64(part, dirChecksum);
+        payloadHash = fnv1a64(part, payloadHash);
         dirSize += part.size();
         writeFileBytes(out, part);
     };
@@ -847,29 +774,29 @@ bool writeExecutableWithOverlay(const std::filesystem::path& srcBaseExePath,
         if (!name.empty()) writeDir({reinterpret_cast<const u8*>(name.data()), name.size()});
     };
     dirBuf.insert(dirBuf.end(), kDirMagic, kDirMagic + 4u);
-    wrU32LE(dirBuf, kOverlayVersion);
-    wrU32LE(dirBuf, overlayFlags);
-    wrU32LE(dirBuf, static_cast<u32>(outBlocks.size()));
-    wrU32LE(dirBuf, static_cast<u32>(outEntries.size()));
-    wrU32LE(dirBuf, 0u);
+    appendField<u32>(dirBuf, kOverlayVersion);
+    appendField<u32>(dirBuf, overlayFlags);
+    appendField<u32>(dirBuf, static_cast<u32>(outBlocks.size()));
+    appendField<u32>(dirBuf, static_cast<u32>(outEntries.size()));
+    appendField<u32>(dirBuf, 0u);
     finishRow();
 
     for (const auto& b : outBlocks) {
-        wrU32LE(dirBuf, static_cast<u32>(b.name.size()));
-        wrU32LE(dirBuf, b.blockFlags);
-        wrU64LE(dirBuf, b.dataOffset);
-        wrU64LE(dirBuf, b.dataSize);
-        wrU32LE(dirBuf, b.firstEntry);
-        wrU32LE(dirBuf, b.entryCount);
+        appendField<u32>(dirBuf, static_cast<u32>(b.name.size()));
+        appendField<u32>(dirBuf, b.blockFlags);
+        appendField<u64>(dirBuf, b.dataOffset);
+        appendField<u64>(dirBuf, b.dataSize);
+        appendField<u32>(dirBuf, b.firstEntry);
+        appendField<u32>(dirBuf, b.entryCount);
         finishRow(b.name);
     }
     for (const auto& e : outEntries) {
-        wrU32LE(dirBuf, static_cast<u32>(e.path.size()));
-        wrU32LE(dirBuf, e.entryFlags);
-        wrU64LE(dirBuf, e.dataOffset);
-        wrU64LE(dirBuf, e.storedSize);
-        wrU64LE(dirBuf, e.rawSize);
-        wrU64LE(dirBuf, e.contentHash);
+        appendField<u32>(dirBuf, static_cast<u32>(e.path.size()));
+        appendField<u32>(dirBuf, e.entryFlags);
+        appendField<u64>(dirBuf, e.dataOffset);
+        appendField<u64>(dirBuf, e.storedSize);
+        appendField<u64>(dirBuf, e.rawSize);
+        appendField<u64>(dirBuf, e.contentHash);
         finishRow(e.path);
     }
 
@@ -877,15 +804,15 @@ bool writeExecutableWithOverlay(const std::filesystem::path& srcBaseExePath,
     const u64 overlaySize = dirOffset + dirSize + kOverlayFooterSize;
     auto& footer = dirBuf;
     footer.insert(footer.end(), kFooterMagic, kFooterMagic + 8u);
-    wrU64LE(footer, basePeSize);
-    wrU64LE(footer, overlaySize);
-    wrU64LE(footer, dirOffset);
-    wrU64LE(footer, dirSize);
-    wrU32LE(footer, overlayFlags);
-    wrU32LE(footer, kOverlayVersion);
-    payloadHash = overlayFnv1a64(footer, payloadHash);
-    wrU64LE(footer, payloadHash);
-    wrU64LE(footer, dirChecksum);
+    appendField<u64>(footer, basePeSize);
+    appendField<u64>(footer, overlaySize);
+    appendField<u64>(footer, dirOffset);
+    appendField<u64>(footer, dirSize);
+    appendField<u32>(footer, overlayFlags);
+    appendField<u32>(footer, kOverlayVersion);
+    payloadHash = fnv1a64(footer, payloadHash);
+    appendField<u64>(footer, payloadHash);
+    appendField<u64>(footer, dirChecksum);
     writeFileBytes(out, footer);
     out.flush();
     const bool good = out.good();
@@ -934,7 +861,7 @@ bool analyzeSceneAssetUsage(const SceneStore& scene,
             if (!hash::decodeFrameValue(*opaque, val)) {
                 return fail("Invalid retained object authoring");
             }
-            const hash::FrameValue* unwrapped = unwrapOpaqueVal(val);
+            const hash::FrameValue* unwrapped = hash::unwrapOpaqueAuthoring(val);
             if (const auto* plug = unwrapped->findKey("plugin")) {
                 std::string pid;
                 if (plug->kind == hash::FrameValue::Kind::Object) {
@@ -1252,6 +1179,46 @@ bool buildAtomicBlockFromDisk(const std::filesystem::path& appRootDir,
     return true;
 }
 
+bool readOverlayVerbatimBlock(const std::filesystem::path& exePath,
+                              std::string_view blockName,
+                              OverlayVerbatimBlock& outBlock,
+                              std::string* outError = nullptr) {
+    outBlock = OverlayVerbatimBlock{};
+    OverlayInfo info{};
+    if (!inspectPlayerOverlay(exePath, info, false, outError) || !info.valid) return false;
+    const auto* blk = info.findBlock(blockName);
+    if (!blk) return false;
+
+    std::ifstream f(exePath, std::ios::binary);
+    if (!f.is_open()) {
+        if (outError) *outError = "Cannot open overlay file: " + pathToUtf8(exePath);
+        return false;
+    }
+    ExpansionBudget memory{ExpansionBudget::remainingBytes()};
+    if (blk->dataSize > outBlock.payloadSlice.max_size() || !memory.take(blk->dataSize) ||
+        !memory.take(u64(blk->entryCount) * sizeof(OverlayEntryDesc))) {
+        if (outError) *outError = "Insufficient storage for overlay block: " + blk->name;
+        return false;
+    }
+    outBlock.name       = blk->name;
+    outBlock.blockFlags = blk->blockFlags;
+    outBlock.payloadSlice.resize(static_cast<size_t>(blk->dataSize));
+    f.seekg(static_cast<std::streamoff>(info.basePeSize + blk->dataOffset), std::ios::beg);
+    if (!outBlock.payloadSlice.empty()) {
+        f.read(reinterpret_cast<char*>(outBlock.payloadSlice.data()), static_cast<std::streamsize>(outBlock.payloadSlice.size()));
+    }
+    if (!f.good()) {
+        outBlock = OverlayVerbatimBlock{};
+        if (outError) *outError = "Failed reading verbatim overlay block: " + std::string(blockName);
+        return false;
+    }
+    outBlock.entries.reserve(blk->entryCount);
+    for (u32 i = 0; i < blk->entryCount; ++i) {
+        outBlock.entries.push_back(std::move(info.entries[blk->firstEntry + i]));
+    }
+    return true;
+}
+
 } // namespace
 
 bool exportSceneToExePlayerFile(const SceneStore& scene,
@@ -1360,7 +1327,7 @@ bool exportSceneToExePlayerBytes(const SceneStore& scene,
     outBytes.clear();
     static std::atomic<u64> gTmpSeq{1ull};
     const u64 stamp = static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
-                      (gTmpSeq.fetch_add(1ull, std::memory_order_relaxed) * 1099511628211ull);
+                      (gTmpSeq.fetch_add(1ull, std::memory_order_relaxed) * kFnv1a64Prime);
     std::error_code ec;
     const auto tmpPath = std::filesystem::temp_directory_path(ec) /
                          ("frame_exe_export_" + std::to_string(stamp) + ".exe");

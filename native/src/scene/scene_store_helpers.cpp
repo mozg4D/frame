@@ -36,15 +36,6 @@ bool mat4dAlmostEqual(const Mat4d& a, const Mat4d& b, f64 eps) {
     return true;
 }
 
-Mat4d makeMirrorMatrix(u8 axis, f64 offset) {
-    Vec3d t{0.0, 0.0, 0.0};
-    Vec3d s{1.0, 1.0, 1.0};
-    if (axis == 0) { s.x = -1.0; t.x = offset; }
-    else if (axis == 1) { s.y = -1.0; t.y = offset; }
-    else { s.z = -1.0; t.z = offset; }
-    return Mat4d::mulAffine(Mat4d::translation(t), Mat4d::mulAffine(Mat4d::scale(s), Mat4d::translation(-t)));
-}
-
 u64 stringHeapBytes(const std::string& value) {
     const auto data = reinterpret_cast<std::uintptr_t>(value.data());
     const auto object = reinterpret_cast<std::uintptr_t>(&value);
@@ -188,20 +179,6 @@ bool materialsEqualExact(const MaterialRecord& a, const MaterialRecord& b) {
 
 bool materialsMatchAppearance(const SceneStore& scene, const MaterialRecord& a, const MaterialRecord& b) {
     return material_aliases::same(a.toParamsArray(), b.toParamsArray()) && materialBindingsEqual(scene, a, b);
-}
-
-std::string remapGuidHexInText(std::string text,
-                               const std::unordered_map<std::string, std::string>& hexMap) {
-    if (hexMap.empty() || text.size() < 32u) return text;
-    for (const auto& [oldHex, newHex] : hexMap) {
-        if (oldHex.size() != 32u || newHex.size() != 32u) continue;
-        size_t pos = 0;
-        while ((pos = text.find(oldHex, pos)) != std::string::npos) {
-            text.replace(pos, 32u, newHex);
-            pos += 32u;
-        }
-    }
-    return text;
 }
 
 bool materialBindingsEqual(const SceneStore& scene, const MaterialRecord& a, const MaterialRecord& b) {

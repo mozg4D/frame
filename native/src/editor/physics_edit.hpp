@@ -90,8 +90,6 @@ struct PhysicsMassPatch {
 struct PhysicsConfigPlan {
     bool            removed      = false;
     PhysicsConfigMm next{};
-    u32             dynamicCount = 0u;
-    u32             pinnedCount  = 0u;
 };
 
 struct PhysicsStepPlan {
@@ -99,6 +97,7 @@ struct PhysicsStepPlan {
     f64 dt    = 1.0 / 60.0;
 };
 
+PhysicsConfigMm controls(const SplinePhysicsTag& tag, f64 sceneToMm);
 PhysicsConfigMm configuration(const SplinePhysicsTag& tag, std::span<const std::string_view> ids = {});
 bool applyConfiguration(SplinePhysicsTag& tag, PhysicsConfigMm&& cfg, f64 unitsPerMm);
 bool configsEqual(const PhysicsConfigMm& a, const PhysicsConfigMm& b) noexcept;

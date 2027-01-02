@@ -40,8 +40,9 @@ inline auto lcdFilter(T a,T b,T c,T d,T e) {
 
 // Decode vector assets at three samples per output pixel. Store straight
 // color/gray in the left half and filtered component coverage on the right.
-// WIC supplies premultiplied BGRA and browsers supply straight RGBA. A row
-// fits in small local storage, allowing in-place compaction in WASM.
+// The portable SVG rasterizer supplies premultiplied BGRA (PremulBgra8) and
+// browsers supply straight RGBA. A row fits in small local storage, allowing
+// in-place compaction in WASM.
 template<bool premultipliedBgra>
 inline void packIconRows(const u8* src,u32 stride,u8* dst,u32 rows) {
     constexpr u32 width=1024;

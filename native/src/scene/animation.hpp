@@ -163,7 +163,6 @@ public:
 
     // High-level SceneStore Undo-aware authoring (preserves current playhead on Undo/Redo per Frame contract!)
     bool setEntityPsrKeysWithUndo(SceneStore& scene, EntityId id, f64 frame, InterpMode interp = InterpMode::CubicBezier);
-    bool setEntitiesPsrKeysWithUndo(SceneStore& scene, std::span<const EntityId> ids, f64 frame, InterpMode interp = InterpMode::CubicBezier);
     bool setSingleChannelKeyWithUndo(SceneStore& scene, Guid128 target, AnimChannelKind ch, f64 frame, f64 value, std::string_view propertyPath = {});
     bool insertChannelKeyDeCasteljauWithUndo(SceneStore& scene, Guid128 target, AnimChannelKind ch, f64 frame, std::optional<f64> overrideVal = std::nullopt, std::string_view propertyPath = {});
     bool deleteSingleChannelKeyWithUndo(SceneStore& scene, Guid128 target, AnimChannelKind ch, f64 frame, std::string_view propertyPath = {});

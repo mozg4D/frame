@@ -195,7 +195,6 @@ private:
     bool setDistance(f64 value) { return setScale(value, value * std::tan(fovYRad_ * 0.5)); }
     bool setHalfHeight(f64 value) { return setScale(value / std::tan(fovYRad_ * 0.5), value); }
     void recomputePose();
-    void extractFrustumPlanes();
 
     ViewKind viewKind_ = ViewKind::Perspective;
 

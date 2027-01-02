@@ -349,7 +349,6 @@ public:
     }
 
     // Adaptive grid step matching viewport scale (shared by Orthographic quantize & world-grid snapping)
-    static f64 computeAdaptiveStep(const ViewportCamera& cam);
     static f64 computeSnapGuideStep(Vec3d pivot, const ViewportCamera& cam, u32 viewH);
     f64        computeQuantStep(const ViewportCamera& cam, u32 viewH, std::optional<Vec3d> pivotWorld = std::nullopt) const;
 

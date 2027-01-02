@@ -1,6 +1,6 @@
 import {isMainModule, runCPUSuite, createCapturedConsole, finalizeCapturedScript} from "./test-policy.mjs";
 import vm, {runInNewContext} from "node:vm";
-import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
+import {freshBrowserCore,loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 import {extractCommandCatalog, extractBetween, hasCode, extractFunction} from "./source-extract.mjs";
 import {request as httpRequest, createServer} from "node:http";
 import assert from "node:assert/strict";
@@ -17,7 +17,8 @@ import {EventEmitter} from "node:events";
 
 // Project file fixture
   // Transport and permission tests stream arbitrary bytes. The browser tests cover actual HASH records.
-export function installProjectFileFixture(context, source) {
+export async function installProjectFileFixture(context, source) {
+  context.frameWasm??=await loadActualBrowserFrameWasmCore();
   vm.runInContext(extractBetween(source,'const frameHistoryBudget =','window.frameUIUndoBytes='),context);
   const index={version:'test document',records:new Map(),owners:[]};
   context.createFrameFileIndex=()=>({read:async()=>index,written:async()=>index,record:async()=>{}});
@@ -31,6 +32,101 @@ export function installProjectFileFixture(context, source) {
   context.setInterval=()=>1;
   context.clearInterval=()=>{};
   vm.runInContext(extractBetween(source,'const FrameProjectFile=(()=>{','function frameHostFileHandle('),context);
+}
+
+// Real document policy, history and project controller with in-memory handles.
+export async function projectSyncChecks(){
+ const source=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
+ const test=async(label,fn)=>{await fn();checks.push(label);};
+ let loads=0,writes=0,aborts=0,beforeClose,beforeRead;
+ function handle(name,version){
+  return {name,version,stamp:1,update(v){this.version=v;this.stamp++;},
+   async getFile(){
+    const pause=beforeRead;beforeRead=null;await pause?.();
+    if(!this.version)throw new DOMException('Missing file','NotFoundError');
+    return {size:10,lastModified:this.stamp,version:this.version};
+   },
+   async createWritable({mode}){
+    assert.equal(mode,'exclusive');
+    return {write:async()=>{},abort:async()=>{aborts++;},close:async()=>{writes++;this.update('saved');}};
+   }};
+ }
+ const engine={canDetachView:()=>true,restoreProjectCamera(){},loadFile:async()=>{loads++;},
+  saveHash:async sink=>{await sink.write(new Uint8Array([1]));await beforeClose?.();await sink.close();}};
+ const c=vm.createContext({document:{},window:{frameEngine:engine},frameWasm:await freshBrowserCore(),
+  clearTimeout(){},setTimeout:()=>1,sceneFileHandle:null,frameSetSceneFileName(){},
+  frameUITransaction:null,numericSession:null,treeGesture:null,FrameViewWindows:{},selected:new Set(),nodes:[],
+  anchorId:null,focusId:null,frameSelectEngineObjects:async()=>{},refreshSelection(){},FrameAuthorData:{},
+  frameLastHistorySerial:0,displayUnitIndex:2,rescaleUnitIndex:2,frameCurves:{},timelineFrame:1,timelineTotal:120,
+  cameraNavigationRevisions:new Map()});
+ await installProjectFileFixture(c,source);
+ c.createFrameFileIndex=()=>({read:async file=>file,written:async()=>({version:'saved'}),record:()=>{}});
+ const getter=extractBetween(source,'      get fileEditStamp() {','      restoreProjectCamera(');
+ vm.runInContext(extractBetween(source,'function frameSessionHistory(','function frameLastUiLeaseSnapshot(')+
+  "Object.defineProperty(window.frameEngine,'fileEditStamp',Object.getOwnPropertyDescriptor({"+getter+"},'fileEditStamp'))",c);
+ const project=vm.runInContext('FrameProjectFile',c),f=handle('a.hash','a'),other=handle('b.hash','b');
+ const reload=(baseVersion,version)=>project.sync({reload:true,baseVersion,version});
+ const busy=e=>e.code==='BUSY',conflict=e=>e.code==='FILE_CONFLICT';
+ await project.open(f);
+ await test('Clean unchanged files stay open and stale reload tokens cannot discard a draft',async()=>{
+  await reload('a','a');assert.equal(loads,1);
+  await assert.rejects(()=>reload('old','a'),conflict);assert.equal(project.status().state,'current');
+  c.timelineFrame++;await reload('a','a');assert.equal(loads,2);assert(!project.status().dirty);
+ });
+ await test('Undo and redo keep uncommitted history through conflict and repeated sync',async()=>{
+  const h=c.frameSessionHistory;
+  const lease=h(3,{kind:1,approxBytes:200,uiBytes:200,flags:2,label:'Name'}).leaseId;
+  assert(lease);assert(project.status().dirty);
+  f.update('a2');const first=await project.sync();assert.equal(first.state,'conflict');
+  for(const isUndo of [true,false]){
+   assert.equal(h(12,{isUndo}).lease.leaseId,lease);assert.equal(h(13,{hostOk:true}).kind,1);
+   const state=h(2);assert.equal(state.redoDepth,isUndo?1:0);assert.equal(state.undoDepth,isUndo?0:1);
+   const change=await project.sync({verify:true});assert.equal(change.cursor,first.cursor);assert(change.dirty);
+  }
+  await assert.rejects(()=>reload('a','old'),conflict);
+  beforeRead=()=>{c.timelineFrame++;};await assert.rejects(()=>reload('a','a2'),busy);
+  await reload('a','a2');assert.equal(loads,3);assert(!project.status().dirty);
+ });
+ await test('An external write while saving aborts the losing stream without replacing the open document',async()=>{
+  const started=Promise.withResolvers(),resume=Promise.withResolvers();
+  beforeClose=()=>{started.resolve();return resume.promise;};
+  const saving=project.save(f);await started.promise;f.update('a3');resume.resolve();
+  await assert.rejects(saving,conflict);beforeClose=null;
+  assert.equal(writes,0);assert.equal(aborts,1);assert.equal(project.status().diskVersion,'a3');
+  assert.equal(project.status().baseVersion,'a2');assert.equal(f.version,'a3');
+  await project.sync({verify:true});assert.equal(project.status().baseVersion,'a3');
+ });
+ await test('Missing or switched handles cannot publish a stale save or reload',async()=>{
+  f.update(null);await assert.rejects(()=>project.sync(),{name:'NotFoundError'});
+  await assert.rejects(()=>project.save(f),{name:'NotFoundError'});assert.equal(aborts,2);
+  f.update('a4');
+  beforeRead=()=>project.open(other);
+  await project.sync({verify:true});assert.equal(project.status().baseVersion,'b');
+  beforeClose=()=>project.open(f);await assert.rejects(()=>project.save(other),busy);
+  assert.equal(writes,0);assert.equal(aborts,3);assert.equal(project.status().baseVersion,'a4');
+  beforeClose=null;await project.save(f);assert.equal(writes,1);assert.equal(project.status().baseVersion,'saved');
+ });
+ await test('The file host detects changes between version check and commit and can recover',async()=>{
+  const host=handle('host.hash','base'),read=host.getFile;
+  host.frameHostPath='/memory/host.hash';
+  host.stat=async()=>({version:String(host.stamp)});
+  host.getFile=async()=>{const file=await read.call(host);host.lastReceipt=await host.stat();return file;};
+  host.createWritable=async expected=>{
+   assert.equal(expected,String(host.stamp));
+   return {write:async()=>{},abort:async()=>{aborts++;},close:async()=>{
+    if(expected!==String(host.stamp))throw Object.assign(Error('Changed'),{code:'FILE_CONFLICT'});
+    writes++;host.update('saved');host.lastReceipt=await host.stat();
+   }};
+  };
+  await project.open(host);host.update('base');
+  beforeClose=()=>host.update('external');await assert.rejects(()=>project.save(host),conflict);
+  assert.equal(host.version,'external');assert.equal(project.status().diskVersion,'external');
+  assert.equal(project.status().baseVersion,'base');assert.equal(writes,1);assert.equal(aborts,4);
+  beforeClose=null;host.update('base');await project.sync({verify:true});
+  assert.equal(project.status().state,'current');
+  await project.save(host);assert.equal(host.version,'saved');assert.equal(writes,2);
+ });
+ return {pass:true,checks};
 }
 
 // Run inside the test page. Repeated saves must be able to read the bytes previously written.
@@ -171,7 +267,7 @@ const {filePermissionChecks} = await (async (setImmediate) => {
  const source=await readFile(new URL('../index.html',import.meta.url),'utf8'),start=performance.now(),checks=[],listeners=new Map(),status={hidden:true,textContent:''},activation={isActive:false};
  const check=(name,pass)=>{assert.ok(pass,name);checks.push(name);};
  const c=vm.createContext({document:{title:"Frame"},Blob,File,DOMException,console,Error,crypto,sceneFileName:'current.hash',sceneFileHandle:null,lastSavedFormat:'hash',FrameAuthorData:{epoch:'one'},FrameViewWindows:{onWindow:(type,fn)=>listeners.set(type,fn)},window:{navigator:{userActivation:activation}},$:()=>status,rememberSceneFile:async()=>{},fileOperationError:()=>{},frameNativeFileTask:async(run,{prepare}={})=>{await prepare?.();return run();}});
- installProjectFileFixture(c,source);
+ await installProjectFileFixture(c,source);
  vm.runInContext(extractBetween(source,'function frameFileInfo(','let frameNativeFileTask=')+'\n'+extractBetween(source,'let frameFilePermissionRequest=','const recentFilesDB='),c);
  const evalc=s=>vm.runInContext(s,c),request=a=>{c.args=a;return evalc('frameRequestFileAccess(args)');},info=()=>evalc('frameFileInfo()'),resume=()=>evalc('frameFilePermissionStart()'),cancel=()=>evalc('frameCancelFileRequest()');
  for(const name of ['scenes/current.hash','C:\\projects\\current.hash']){c.filename=name;evalc('frameSetSceneFileName(filename)');check('Document title uses only the filename from '+name,c.document.title==='Frame - current.hash'&&info().name==='current.hash');}
@@ -212,7 +308,7 @@ try{
  let transfer=await bridge.call({op:'beginWrite',path});await bridge.call({op:'write',id:transfer.id,base64:Buffer.from('aborted').toString('base64')});await bridge.call({op:'abort',id:transfer.id});check((await readFile(path,'utf8'))==='original','abort preserves previous file');
  const bytes=new Uint8Array(17*1024*1024+123);for(let i=0;i<bytes.length;i++)bytes[i]=(i*31)%251;
  const context=vm.createContext({document:{title:"Frame"},Blob,File,Uint8Array,atob,btoa,Error,window:{__frameFileHost:a=>bridge.call(a)},sceneFileName:'scene.hash',sceneFileHandle:null,lastSavedFormat:'hash',rememberSceneFile:async()=>{}});
- installProjectFileFixture(context,source);
+ await installProjectFileFixture(context,source);
  vm.runInContext(extractBetween(source,'function frameHostFileHandle(','let frameNativeFileTask='),context);
  context.path=path;context.other=other;context.bytes=bytes;
  // Execute the actual shipped browser handle against the actual disk host.
@@ -280,6 +376,7 @@ export const fileIoCpuStages = [
   {id: "fileHostConcurrency", run: fileHostConcurrencyChecks},
   {id: "fileHostIdle", run: fileHostIdleChecks},
   {id: "filePermissionCPU", run: filePermissionChecks},
+  {id: "projectSyncCPU", run: projectSyncChecks},
   {id: "fileBridgeCPU", run: fileBridgeCPUChecks},
   {id: "fileBridgeBoundary", run: fileBridgeBoundaryChecks},
   {id: "recentFilesCPU", run: recentFileChecks},

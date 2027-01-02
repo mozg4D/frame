@@ -293,7 +293,7 @@ public:
                        u32 cursorY,
                        PickResultCpu& outPick);
 
-    // Saves RGBA8 buffer to a lossless PNG file via Windows WIC (zero external libraries!)
+    // Encodes an RGBA8 buffer to a lossless PNG via portable io::encodeRgbaPng (writing to `file` or `bytes`).
     static bool encodePng(u32 width, u32 height, std::span<const u8> rgba,
                           const std::filesystem::path& file, std::vector<u8>* bytes = nullptr);
     static bool saveRgbaToPngFile(const std::filesystem::path& path, u32 w, u32 h, std::span<const u8> rgba) {

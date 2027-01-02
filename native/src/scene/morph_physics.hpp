@@ -105,7 +105,6 @@ struct MorphTag {
     u32 poseForTrack(std::string_view path) const;
     bool weightsRepresentable(u32 selected = kInvalidU32, f64 weight = 0.) const;
     bool setPoseWeight(u32 poseIdx, f64 weightPct);
-    bool setPoseWeightByName(const std::string& name, f64 weightPct);
     bool setPoseInterp(u32 poseIdx, MorphInterp interp);
 
     // MorphMode::Edit: writes sculpted deltas directly into poses[activePoseIndex]
@@ -175,7 +174,7 @@ struct PhysicsSolve {
     bool followDisplay = false;
 
     bool begin(const SplinePhysicsTag& tag, f64 dtSec, f64 steps, bool inMm,
-               std::span<const BoundPhysicsSphere> spheres = {});
+               std::span<const BoundPhysicsSphere> spheres = {}, std::string* error = nullptr);
     XpbdStatus advance(const SplinePhysicsTag& tag, bool cooperative,
                        PhysicsProgress* progress = nullptr,
                        std::span<clearance::SurfaceProjector> surfaces = {});

@@ -191,6 +191,20 @@ struct OrbitProjection {
     }
 };
 
+// The viewport and independent visibility queries use inward-facing planes.
+// Orbit-space boxes retain the center subtraction before any multiplication.
+std::array<Vec4f,6> reverseZFrustum(const f32* viewProjection) noexcept;
+struct ClipPlane { f64 x, y, z, w; };
+struct ViewVolume {
+    std::array<ClipPlane,6> planes;
+    Vec3d centerMm;
+    f64 scale;
+
+    enum Relation : u32 { Outside, Partial, Inside };
+    static ViewVolume fromCamera(const OrbitProjection& projection, f64 nearP, f64 farP) noexcept;
+    Relation classify(Vec3d lo, Vec3d hi, bool containment = true) const noexcept;
+};
+
 enum class CameraAngles : u8 { View, Scene };
 CameraBasis computeViewBasis(u8 webKind, f64 yawRad, f64 pitchRad, f64 rollRad,
                              CameraAngles angles = CameraAngles::View) noexcept;

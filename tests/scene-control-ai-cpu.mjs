@@ -72,6 +72,70 @@ async function collaborationChecks(){
  const join=async(e,name='Chat',ttlSeconds=1800)=>(await e.call('collab.join',{name,ttlSeconds})).participant.id;
  const run=(e,session,id,name='scene.update',args={id:A,name:id},extra={})=>e.call('collab.run',{session,requestId:id,name,args,...extra});
 
+ await check('Session receives local mesh bounds once, follows edited poses and retires deleted slots',async()=>{
+  const core=await freshBrowserCore(), h=core.editorSession(), bodies=[], updates=[];
+  const wasm={...core, editorSessionHost(h,op,opts,fv) {
+    if(op===10) bodies.push(opts);
+    return core.editorSessionHost(h,op,opts,fv);
+  },editorSessionMeshMeta(h,op,packets){
+    if(op===0)updates.push(...packets);
+    return core.editorSessionMeshMeta(h,op,packets);
+  }};
+  const scene={records:new Map(),meshes:[]}, nodes=[A,B].map(nativeHash=>({nativeHash,type:'mesh',tags:[]}));
+  const records=new Map(nodes.map(n=>[n.nativeHash,{hash:n.nativeHash}]));
+  const origin=[10_000_000.125,-124,564];
+  const m={hashId:A,vertexCount:3,triangleCount:1,localOrigin:origin,
+   localBoundsMin:[-5,-3,1],localBoundsMax:[6,8,7],boundsMin:[10000001,123,11],boundsMax:[10000007,141,17]};
+  scene.meshes=[{hashId:A,frameSourceHidden:true},m,{...m,localOrigin:null,hashId:B}];
+  const make=Function('FrameWasmCore','FrameValue','scene','nodes','records',`
+   const framePolygonCreaseAngle=()=>44, importedUV=m=>m.uvSource||m.replicaSource?.uvSource;
+   const ${extractBetween(aiSource,'meshOf=',';')};
+   const replicaPublicationIndex=()=>({meshes:Map.groupBy(scene.meshes,m=>m.hashId)});
+   const poseObjects=()=>null, poseIndex=()=>records;
+   ${extractFunction(html,'authoredPolygon')}
+   ${extractFunction(html,'createFrameSessionBridge')}
+   ${extractStatement(aiSource,'const HostMeshMetaFlags=')}
+   return createFrameSessionBridge({
+     commandCatalog:{},hostOps:{},nodeByRef:id=>nodes.find(n=>n.nativeHash===id),
+     onApplyLocalTransforms:slots=>{for(const s of slots)records.get(s.guid).matrix=s.local;},
+     ${extractBetween(aiSource,'getNodes: () => nodes,','getViewState: () => {')}
+   })`);
+  const session=make(wasm,nativeCodec.values,scene,nodes,records);
+  const sync=(extra={})=>session.syncWebToSession(h,{entities:true,...extra});
+  sync();assert.equal(bodies.length,1);assert.equal(updates.length,2);
+  assert.deepEqual(updates[0].localOrigin,origin.map(x=>x*.001));
+  assert.deepEqual(updates[0].localBounds,[-5,-3,1,6,8,7].map(x=>x*.001));
+  assert.equal(updates[0].vertexCount,3);
+  const first=bodies[0].entities[0].meshIndex;
+  const command=core.editorSessionExec(h,0,{name:'transform.setLiveBatch',args:{items:[{id:A,position:[1029,336,533]}]}},nativeCodec.values);
+  assert.equal(command.ok,true);
+  await session.applyDocumentDirtyDiff(h,command.diff,command.postEffects,'transform.setLiveBatch');
+  assert.deepEqual([...records.get(A).matrix].slice(9),[1029,336,533]);
+  m.boundsMax=[50,30,17];m.boundsMin=[40,25,11];
+  sync();assert.equal(bodies.length,1);assert.equal(updates.length,2);
+  records.get(A).matrix=records.get(A).matrix.slice();
+  sync();assert.equal(bodies.length,1);
+  records.get(A).matrix=records.get(A).matrix.with(9,1.125);
+  sync();assert.equal(bodies[1].entities.length,1);
+  assert.equal(core.editorSessionHost(h,9,{flags:1,slots:[],domainMask:0},nativeCodec.values).slots.find(s=>s.guid===A).local[9],1.125);
+  origin[0]+=.25;
+  sync();assert.equal(updates.length,3);assert.equal(updates[2].localOrigin[0],origin[0]*.001);
+  nodes.shift();scene.meshes=scene.meshes.slice(2);records.delete(A);
+  sync({deferDeletes:true});session.flushDeferredDeletes(h);
+  assert.deepEqual(bodies.at(-1).deletedGuids,[A]);
+  nodes.push({type:'mesh',nativeHash:C,tags:[]});
+  records.set(C,{hash:C});scene.meshes.push({...m,hashId:C});sync();
+  assert.equal(bodies.at(-1).entities[0].meshIndex,first);
+  assert.equal(updates.at(-1).meshIndex,first);
+  assert.equal(core.editorSessionViews(h).entityCount,2);
+  const copy=scene.meshes.at(-1);
+  copy.uvSource={};nodes[1].tags.push({kind:'uv'});
+  sync();assert.ok(updates.at(-1).flags & 2);
+  nodes[1].tags.length=0;delete copy.uvSource;
+  sync();assert.equal(updates.at(-1).flags & 2,0);
+  copy.replicaSource={uvSource:{}};
+  sync();assert.ok(updates.at(-1).flags & 2);
+ });
  await check('FrameValue request bytes match the native command decoder and preserve dictionary order',async()=>{
   const input={'\u{10000}':-0,'\ue000':'op',a:[1,1.25,Number.MIN_VALUE]};
   const bytes=v=>nativeCodec.values.encode(['op',v,null,undefined],null,true);
@@ -502,6 +566,7 @@ function environment(wasm=globalThis.frameWasm){
  ${fragment('async function frameApplyUiLease(')}
  ${uiHistorySource(html)}
  ${fragment('function nativeRecord(id,type,value){')}
+ ${fragment('function poseIndex(){')}
  ${fragment('function nativePut(map,id,field,type,value){')}
  ${fragment('function installNativeRecords(','    function deformationRevision(')}
  const version='test',tools=new Map();let tail=Promise.resolve(),sequence=0,nativeIOBusy=false,undoBusy=false,treeGesture=null;const api={ready:Promise.resolve(),transforming:false},heldPointers=new Set(),boxDrag=null,drag=null,copy=v=>structuredClone(v);
@@ -897,6 +962,7 @@ function env(){
  const publishTopology=()=>{},notifyObjects=()=>{nodes.splice(0,nodes.length,...objects.map(o=>({nativeHash:o.hash,name:o.name,visible:true,type:'group',params:{},...o.authoring?.authorData?{authorData:o.authoring.authorData}:{}})));},syncReplicas=()=>{},objectDescendants=h=>[h],selectObjects=async()=>{},draw=()=>{};
  ${fragment('const FrameAuthorData=','const FrameDocumentation=')}
  ${fragment('function nativeRecord(id,type,value){')}
+ ${fragment('function poseIndex(){')}
  ${fragment('function nativePut(map,id,field,type,value){')}
  ${fragment('function installNativeRecords(','    function deformationRevision(')}
  ${fragment('async function restoreStructure(objects,selection,','    async function duplicateGizmoObjects(')}
@@ -952,6 +1018,7 @@ function env(){const body=`
  ${fragment('const FrameAuthorData=','const FrameDocumentation=')}
  ${fragment('function sceneFromMeshes(gpu,meshes){','    async function createPagedPicking(')}
  ${fragment('function nativeRecord(id,type,value){')}
+ ${fragment('function poseIndex(){')}
  ${fragment('function nativePut(map,id,field,type,value){')}
  ${fragment('function installNativeRecords(','    function deformationRevision(')}
  ${fragment('      FrameAuthorData.attach(')}

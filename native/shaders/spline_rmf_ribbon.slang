@@ -32,45 +32,17 @@ ConstantBuffer<RmfPush> gPush : register(b0);
 // Shared pure math delegated to shared/frame_patch_math.slang (dual-compiled to DXIL & WGSL).
 inline float3 safeUnit(float3 v) { return fpSafeUnit(v); }
 inline float3 safeNorm(float3 v) { return fpSafeNorm(v); }
-
-inline float3 perpVec(float3 v, float3 axis) {
-    return v - axis * dot(v, axis);
-}
-
+inline float3 perpVec(float3 v, float3 axis) { return fpPerpVec(v, axis); }
 inline float  s5(float t) { return fpS5(t); }
 inline float3 bezEval(float3 p0, float3 p1, float3 p2, float3 p3, float t) { return fpBezEval(p0, p1, p2, p3, t); }
 inline float3 bezDeriv(float3 p0, float3 p1, float3 p2, float3 p3, float t) { return fpBezDeriv(p0, p1, p2, p3, t); }
 inline float3 bezTangent(float3 p0, float3 p1, float3 p2, float3 p3, float t) { return fpBezTangent(p0, p1, p2, p3, t); }
 inline float3 hermiteEval(float3 A, float3 B, float3 dA, float3 dB, float s) { return fpHermiteEval(A, B, dA, dB, s); }
 inline float  idealSpeed(float3 chord, float3 dir) { return fpIdealSpeed(chord, dir); }
-
-inline float3 slerpDir(float3 a, float3 b, float t, float3 fallbackMid) {
-    float dp = clamp(dot(a, b), -1.0f, 1.0f);
-    if (dp > 0.99999f) return safeUnit(lerp(a, b, t));
-    if (dp < -0.99999f) {
-        float3 mid = perpVec(fallbackMid, a);
-        if (length(mid) < 1e-6f) {
-            float3 ax = (abs(a.x) < 0.8f) ? float3(1.0f, 0.0f, 0.0f) : float3(0.0f, 1.0f, 0.0f);
-            mid = perpVec(ax, a);
-        }
-        mid = safeUnit(mid);
-        float ang = RMF_PI * t;
-        return safeUnit(a * cos(ang) + mid * sin(ang));
-    }
-    float ang  = acos(dp);
-    float invS = 1.0f / max(1e-12f, sin(ang));
-    return safeUnit(a * (sin((1.0f - t) * ang) * invS) + b * (sin(t * ang) * invS));
-}
-
-inline float3 angularBlend(float3 a, float3 b, float w) {
-    return slerpDir(a, b, w, a + b);
-}
-
-inline bool isCanonicalEdge(float3 p0, float3 p3) {
-    if (p0.x != p3.x) return p0.x < p3.x;
-    if (p0.y != p3.y) return p0.y < p3.y;
-    return p0.z <= p3.z;
-}
+inline float3 slerpDir(float3 a, float3 b, float t, float3 fallbackMid) { return fpSlerpDir(a, b, t, fallbackMid); }
+inline float3 angularBlend(float3 a, float3 b, float w) { return fpAngularBlendDir(a, b, w); }
+inline bool   isCanonicalEdge(float3 p0, float3 p3) { return fpIsCanonicalEdge(p0, p3); }
+inline FpCubic toFpCubic(float3 cp[4]) { FpCubic c = { cp[0], cp[1], cp[2], cp[3] }; return c; }
 
 struct RMFQuery    { float3 t; float3 r; float3 s; float f; };
 struct CrossSample { float3 d; float3 R; float3 T; float f; };
@@ -365,22 +337,11 @@ inline CrossBuild buildCrossParamsSrv(StructuredBuffer<float4> edgeTables, uint 
 }
 
 inline float4 lineWeights(float3 cp[4]) {
-    float3 d = cp[3] - cp[0];
-    float l2 = dot(d, d);
-    if (l2 <= 1e-20f) return float4(-1, -1, -1, -1);
-    float w1 = dot(cp[1] - cp[0], d) / l2;
-    float w2 = dot(cp[2] - cp[0], d) / l2;
-    if (w1 < -1e-5f || w2 > 1.0f + 1e-5f || w2 < w1 - 1e-5f) return float4(-1, -1, -1, -1);
-    float tol = 1e-4f * sqrt(l2);
-    if (length((cp[1] - cp[0]) - d * w1) > tol || length((cp[2] - cp[0]) - d * w2) > tol) return float4(-1, -1, -1, -1);
-    return float4(1.0f, w1, w2, 0.0f);
+    return fpLineWeights(toFpCubic(cp));
 }
 
 inline float3 aimInPlane(float3 cVec, float3 T, float3 R) {
-    float cT = dot(cVec, T);
-    float cR = dot(cVec, R);
-    float m  = sqrt(cT * cT + cR * cR);
-    return (m > 1e-6f) ? (T * (cT / m) + R * (cR / m)) : R;
+    return fpAimInPlane(cVec, T, R);
 }
 
 // =============================================================================
@@ -389,7 +350,11 @@ inline float3 aimInPlane(float3 cVec, float3 T, float3 R) {
 
 inline bool prepareRevolution(RWStructuredBuffer<float4> cellPackets, uint base, float signFlip,
                                uint side, float3 a[4], float3 arc[4], float3 b[4], float3 back[4]) {
-#include "frame_revolution.slang"
+    FpRevolution rev = fpDetectRevolution(signFlip, side, toFpCubic(a), toFpCubic(arc), toFpCubic(b), toFpCubic(back));
+    if (!rev.ok) return false;
+    cellPackets[base]      = rev.hdr;
+    cellPackets[base + 1u] = rev.axis;
+    return true;
 }
 
 [shader("compute")]
@@ -698,14 +663,7 @@ inline float3 evalQuadRibbonDir(StructuredBuffer<float4> edgeTables, StructuredB
     return hermiteEval(pts[0], pts[1], dirs[0] * mA, -dirs[1] * mB, s);
 }
 
-// WGSL select has the condition last. These overloads keep both scalar
-// and component-wise selections explicit in the generated Slang code.
-inline uint wgChoose(uint a, uint b, bool c) { return c ? b : a; }
-inline float wgChoose(float a, float b, bool c) { return c ? b : a; }
-inline float2 wgChoose(float2 a, float2 b, bool2 c) {
-    return float2(c.x ? b.x : a.x, c.y ? b.y : a.y);
-}
-// Organic edge loaders & density inversion (used by orgGridTriangleSrv in frame_grid.slang & csOrganicEval).
+// Organic edge loaders & density inversion (used by orgGridTriangleSrv & csOrganicEval).
 inline FpCubic loadCageEdgeCubicOrg(StructuredBuffer<float4> cageVerts, StructuredBuffer<float4> cageEdges,
                                     uint packed) {
     uint ei = packed >> 1u;
@@ -742,10 +700,122 @@ inline float orgBezierTSrv(StructuredBuffer<float4> cageEdges, uint edgeCount, u
                               fraction, (pack & 1u) != 0u);
 }
 
-#include "frame_grid.slang"
+inline float3 gridStartSrv(StructuredBuffer<float4> edgeTables, uint pack) {
+    float3 e[4];
+    loadEdgePtsSrv(edgeTables, pack, e);
+    return safeNorm(e[1] - e[0]);
+}
+
+inline float edgeFractionSrv(StructuredBuffer<float4> edgeTables, StructuredBuffer<uint4> aliasTasks,
+                             uint pack, float q) {
+    uint id = pack >> 1u;
+    uint4 edgeInfo = aliasTasks[gPush.aliasCount + id / 2u];
+    uint k = (id & 1u) * 2u;
+    uint n = edgeInfo[k + 1u];
+    if (n <= 1u || q <= 0.0f || q >= 1.0f) return q;
+    bool rev = (pack & 1u) != 0u;
+    float z = (rev ? (1.0f - q) : q) * float(n);
+    uint j = min(uint(z), n - 1u);
+    uint offset = edgeInfo[k] + j;
+    float a = (j > 0u) ? asfloat(aliasTasks[(offset - 1u) / 4u][(offset - 1u) % 4u]) : 0.0f;
+    float b = (j + 1u < n) ? asfloat(aliasTasks[offset / 4u][offset % 4u]) : 1.0f;
+    float t = fpEdgeKnotBlend(a, b, z, j);
+    uint eb = id * EDGE_STRIDE;
+    if (edgeTables[eb + 2u].w > 0.5f) return rev ? (1.0f - t) : t;
+    bool flipped = edgeTables[eb + 1u].w > 0.5f;
+    float x = (flipped ? (1.0f - t) : t) * float(RMF_N);
+    uint i = min(uint(x), RMF_N - 1u);
+    return fpRmfArcFromTable(edgeTables[eb + 4u + i].w, edgeTables[eb + 5u + i].w, x - float(i), rev, flipped);
+}
+
+inline float2 gridTriangleSrv(StructuredBuffer<float4> edgeTables, StructuredBuffer<uint4> aliasTasks,
+                              uint3 edges, float u, float v) {
+    float3 b = float3(1.0f - u - v, u, v);
+    float3 mid = float3(edgeFractionSrv(edgeTables, aliasTasks, edges.x, 0.5f),
+                        edgeFractionSrv(edgeTables, aliasTasks, edges.y, 0.5f),
+                        edgeFractionSrv(edgeTables, aliasTasks, edges.z, 0.5f));
+    FpTriCorner corner = fpGridTriCorner(mid);
+    float3 result = b;
+    if (corner.strength < 1.0f) {
+        float3 q = fpGridTriSymQ(b);
+        float3 f = float3(edgeFractionSrv(edgeTables, aliasTasks, edges.x, q.x),
+                          edgeFractionSrv(edgeTables, aliasTasks, edges.y, q.y),
+                          edgeFractionSrv(edgeTables, aliasTasks, edges.z, q.z));
+        result = fpGridTriSymBlend(b, q, f);
+    }
+    if (corner.strength > 0.0f) {
+        float r = b[corner.left] + b[corner.right];
+        float q = edgeFractionSrv(edgeTables, aliasTasks, edges[corner.left], b[corner.right] / max(r, 1e-8f));
+        float fK = edgeFractionSrv(edgeTables, aliasTasks, edges[corner.k], r);
+        float fR = edgeFractionSrv(edgeTables, aliasTasks, edges[corner.right], 1.0f - r);
+        float3 row = fpGridTriRailRow(corner.k, q, fK, fR,
+                                      gridStartSrv(edgeTables, edges[corner.k]),
+                                      gridStartSrv(edgeTables, edges[corner.right] ^ 1u));
+        result = lerp(result, row, corner.strength);
+    }
+    return result.yz;
+}
+
+inline float2 orgGridTriangleSrv(StructuredBuffer<float4> cageVerts, StructuredBuffer<float4> cageEdges,
+                                 uint edgeCount, uint3 edges, float u, float v) {
+    float3 b = float3(1.0f - u - v, u, v);
+    float3 mid = float3(orgBezierTSrv(cageEdges, edgeCount, edges.x, 0.5f),
+                        orgBezierTSrv(cageEdges, edgeCount, edges.y, 0.5f),
+                        orgBezierTSrv(cageEdges, edgeCount, edges.z, 0.5f));
+    FpTriCorner corner = fpGridTriCorner(mid);
+    float3 result = b;
+    if (corner.strength < 1.0f) {
+        float3 q = fpGridTriSymQ(b);
+        float3 f = float3(orgBezierTSrv(cageEdges, edgeCount, edges.x, q.x),
+                          orgBezierTSrv(cageEdges, edgeCount, edges.y, q.y),
+                          orgBezierTSrv(cageEdges, edgeCount, edges.z, q.z));
+        result = fpGridTriSymBlend(b, q, f);
+    }
+    if (corner.strength > 0.0f) {
+        float r = b[corner.left] + b[corner.right];
+        float q = orgBezierTSrv(cageEdges, edgeCount, edges[corner.left], b[corner.right] / max(r, 1e-8f));
+        float fK = orgBezierTSrv(cageEdges, edgeCount, edges[corner.k], r);
+        float fR = orgBezierTSrv(cageEdges, edgeCount, edges[corner.right], 1.0f - r);
+        float3 row = fpGridTriRailRow(corner.k, q, fK, fR,
+                                      orgGridStartSrv(cageVerts, cageEdges, edges[corner.k]),
+                                      orgGridStartSrv(cageVerts, cageEdges, edges[corner.right] ^ 1u));
+        result = lerp(result, row, corner.strength);
+    }
+    return result.yz;
+}
+
+inline float2 gradePatchGrid(StructuredBuffer<float4> edgeTables, StructuredBuffer<uint4> aliasTasks,
+                             StructuredBuffer<uint4> cellDefs, uint ci, uint4 def0, float u, float v) {
+    uint sides = def0.x;
+    float2 uv = float2(u, v);
+    if ((def0.y & 2u) != 0u && u > 0.0f && v > 0.0f) {
+        uint4 d0 = def0;
+        uint4 d1 = cellDefs[ci * 2u + 1u];
+        if (sides == 4u && u < 1.0f && v < 1.0f) {
+            if ((d0.y & 4u) != 0u) {
+                uint2 rails = fpSparseQuadRails(d0.y, uint4(d0.z, d0.w, d1.x, d1.y));
+                float2 knots = float2(edgeFractionSrv(edgeTables, aliasTasks, rails.x, u),
+                                      edgeFractionSrv(edgeTables, aliasTasks, rails.y, v));
+                uv = fpGradeSparseQuad(d0.y, uv, knots);
+            } else {
+                uv.x = lerp(edgeFractionSrv(edgeTables, aliasTasks, d0.z, u),
+                            1.0f - edgeFractionSrv(edgeTables, aliasTasks, d1.x, 1.0f - u), v);
+                uv.y = lerp(1.0f - edgeFractionSrv(edgeTables, aliasTasks, d1.y, 1.0f - v),
+                            edgeFractionSrv(edgeTables, aliasTasks, d0.w, v), u);
+            }
+        } else if (sides == 3u && u + v < 1.0f) {
+            uv = gridTriangleSrv(edgeTables, aliasTasks, uint3(d0.z, d0.w, d1.x), u, v);
+        }
+    }
+    return uv;
+}
 
 inline float3 evalEdgeExactSrv(StructuredBuffer<float4> edgeTables, uint pack, float sArc) {
-#include "frame_edge_exact.slang"
+    float3 e[4];
+    loadEdgePtsSrv(edgeTables, pack, e);
+    if (sArc <= 1e-6f) return e[0];
+    if (sArc >= 1.0f - 1e-6f) return e[3];
+    return bezEval(e[0], e[1], e[2], e[3], arcToBezSrv(edgeTables, pack, sArc));
 }
 
 inline float3 evalQuadPos(StructuredBuffer<float4> edgeTables, StructuredBuffer<uint4> cellDefs,
@@ -770,7 +840,25 @@ inline float3 evalQuadPos(StructuredBuffer<float4> edgeTables, StructuredBuffer<
              + (bezEval(e1[0], e1[1], e1[2], e1[3], arcToBezSrv(edgeTables, pack1, v))
              - cellPackets[base + 1u].xyz);
     }
-#include "frame_quad.slang"
+    if (mode == 3u || mode == 4u) {
+        uint r = mode - 3u;
+        float s = (r == 1u) ? v : u;
+        float t = (r == 1u) ? (1.0f - u) : v;
+        float3 a = evalEdgeExactSrv(edgeTables, cellEdgeSrv(cellDefs, ci, r), s);
+        float3 b = evalEdgeExactSrv(edgeTables, cellEdgeSrv(cellDefs, ci, r + 2u), 1.0f - s);
+        return fpEvalRevolutionSpan(a, b, cellPackets[base + 1u].xyz, hdr.z, hdr.w,
+                                    arcToBezSrv(edgeTables, cellEdgeSrv(cellDefs, ci, r + 1u), t));
+    }
+    if (mode == 5u) {
+        float3 a[4], b[4];
+        loadEdgePtsSrv(edgeTables, cellEdgeSrv(cellDefs, ci, 0u), a);
+        loadEdgePtsSrv(edgeTables, cellEdgeSrv(cellDefs, ci, 2u), b);
+        float3 bottom = evalEdgeExactSrv(edgeTables, cellEdgeSrv(cellDefs, ci, 0u), u);
+        float3 top    = evalEdgeExactSrv(edgeTables, cellEdgeSrv(cellDefs, ci, 2u), 1.0f - u);
+        float3 left   = evalEdgeExactSrv(edgeTables, cellEdgeSrv(cellDefs, ci, 3u), 1.0f - v);
+        float3 right  = evalEdgeExactSrv(edgeTables, cellEdgeSrv(cellDefs, ci, 1u), v);
+        return fpEvalCoonsQuad(a[0], a[3], b[3], b[0], bottom, top, left, right, u, v);
+    }
     if (mode == 2u) {
         uint rb   = uint(hdr.z + 0.5f);
         float w1  = cellPackets[base + 1u].x;
@@ -892,12 +980,7 @@ inline float3 evalDigonPos(StructuredBuffer<float4> edgeTables, StructuredBuffer
 }
 
 inline float3 lagrange5(float3 P0, float3 P1, float3 P2, float3 P3, float3 P4, float s) {
-    float x  = 4.0f * s;
-    float w1 = -x * (x - 2.0f) * (x - 3.0f) * (x - 4.0f) * (1.0f / 6.0f);
-    float w2 =  x * (x - 1.0f) * (x - 3.0f) * (x - 4.0f) * 0.25f;
-    float w3 = -x * (x - 1.0f) * (x - 2.0f) * (x - 4.0f) * (1.0f / 6.0f);
-    float w4 =  x * (x - 1.0f) * (x - 2.0f) * (x - 3.0f) * (1.0f / 24.0f);
-    return P0 + (P1 - P0) * w1 + (P2 - P0) * w2 + (P3 - P0) * w3 + (P4 - P0) * w4;
+    return fpLagrange5(P0, P1, P2, P3, P4, s);
 }
 
 inline float3 evalPentPos(StructuredBuffer<float4> edgeTables, StructuredBuffer<uint4> cellDefs,

@@ -254,19 +254,7 @@ inline bool lineIncidentVis(uint2 candVis,
     float3 x = vertices[lineMesh.vertexBase + i0].pos;
     float3 y = vertices[lineMesh.vertexBase + i1].pos;
     float3 z = vertices[lineMesh.vertexBase + i2].pos;
-    bool atA = all(aLocal == x) || all(aLocal == y) || all(aLocal == z);
-    bool atB = all(bLocal == x) || all(bLocal == y) || all(bLocal == z);
-    if (atA && atB) return true;
-    if (!fan || (!atA && !atB)) return false;
-    float3 origin    = atA ? aLocal : bLocal;
-    float3 direction = (atA ? bLocal : aLocal) - origin;
-    float3 u = x - origin;
-    float3 v = y - origin;
-    if (all(u == float3(0.0f, 0.0f, 0.0f))) u = z - origin;
-    else if (all(v == float3(0.0f, 0.0f, 0.0f))) v = z - origin;
-    float3 terms = abs(u.yzx * v.zxy) + abs(u.zxy * v.yzx);
-    float  err   = dot(abs(direction), terms) * (8.0f / 8388608.0f);
-    return abs(dot(direction, cross(u, v))) <= err;
+    return frameLineIncidentTriangle(x, y, z, aLocal, bLocal, fan);
 }
 
 // Exact port of index.html foreignVisible + contactVisible (ZERO Z-bias!):
@@ -307,23 +295,16 @@ inline bool lineForeignVisible(uint2 occVis,
         return lineZ > depthBuf.Load(int3(px, 0));
     }
     float3 N = rawN * rsqrt(nLen2);
-    float  d = -dot(N, t0);
-    float  side = dot(N, linePosRel) + d;
-    float  err  = (dot(abs(N), abs(linePosRel)) + abs(d)) * (8.0f / 8388608.0f);
-    if (abs(side) > err) {
-        // Perspective camera is at camera-relative (0,0,0) -> plane(eye) = d.
-        // Orthographic camera is at +infinity along -forward = gFrame.viewCameraRel[2].xyz.
-        float camSide = isOrthoCamera() ? dot(N, gFrame.viewCameraRel[2].xyz) : d;
-        return (side * camSide) > 0.0f;
-    }
+    float4 plane = float4(N, -dot(N, t0));
+    // Perspective camera is at camera-relative (0,0,0) -> plane(eye) = d.
+    // Orthographic camera is at +infinity along -forward = gFrame.viewCameraRel[2].xyz.
+    float camSide = isOrthoCamera() ? dot(N, gFrame.viewCameraRel[2].xyz) : plane.w;
+    int sideStatus = frameLinePlaneSide(plane, linePosRel, camSide);
+    if (sideStatus != 0) return sideStatus > 0;
     // Coplanar contact: both line endpoints must lie on the visible occluding plane within Float32 roundoff.
     float3 pARel = transformPointGpuOrigin(lineInstData, aLocal) - gFrame.cameraOffsetGpuOrigin.xyz;
     float3 pBRel = transformPointGpuOrigin(lineInstData, bLocal) - gFrame.cameraOffsetGpuOrigin.xyz;
-    float da = dot(N, pARel) + d;
-    float db = dot(N, pBRel) + d;
-    float ea = (dot(abs(N), abs(pARel)) + abs(d)) * (8.0f / 8388608.0f);
-    float eb = (dot(abs(N), abs(pBRel)) + abs(d)) * (8.0f / 8388608.0f);
-    return abs(da) <= ea && abs(db) <= eb;
+    return frameLineEndpointsOnPlane(plane, pARel, pBRel);
 }
 
 [shader("pixel")]

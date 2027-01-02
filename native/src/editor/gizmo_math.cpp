@@ -774,6 +774,7 @@ ArrowNudgeResult computeArrowKeyDelta(const ArrowNudgeInput& in) noexcept {
 
 u32 clipProjectedBoundsFlash(const BoundsFlashView& view, Vec3d lo, Vec3d hi,
                              BoundsFlashEdges& out, const Mat4d* frame) noexcept {
+    if (!frame && view.volume.classify(lo, hi, false) == editor::view::ViewVolume::Outside) return 0;
     const auto& camera = view.projection;
     const auto rectW = camera.width, rectH = camera.height;
     const auto rectX0 = view.origin.x, rectY0 = view.origin.y;
@@ -791,7 +792,6 @@ u32 clipProjectedBoundsFlash(const BoundsFlashView& view, Vec3d lo, Vec3d hi,
         outP[5] = farP - p.z;
     };
     f64 planes[8][6];
-    u32 outside = 63;
     for (u32 i = 0; i < 8; ++i) {
         const Vec3d p{(i & 1) ? hi.x : lo.x, (i & 2) ? hi.y : lo.y, (i & 4) ? hi.z : lo.z};
         const auto v = camera.coordinates(frame ? frame->transformPoint(p) : p);
@@ -799,11 +799,7 @@ u32 clipProjectedBoundsFlash(const BoundsFlashView& view, Vec3d lo, Vec3d hi,
         c = {v.x * invX, v.y * invY, v.z, camera.ortho ? 1.0 : v.z};
         if (!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z)) return 0;
         evalPlanes(c, planes[i]);
-        for (u32 k = 0; k < 6 && outside; ++k) {
-            if (planes[i][k] >= 0.0) outside &= ~(1u << k);
-        }
     }
-    if (outside) return 0;
 
     constexpr u32 kEdges[12][2] = {
         {0,1},{0,2},{0,4},{1,3},{1,5},{2,3},

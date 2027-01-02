@@ -155,12 +155,6 @@ struct WireWriter {
         std::memcpy(buf.data() + pos, &v, 4u);
     }
 
-    void writeI32(int32_t v) {
-        const size_t pos = buf.size();
-        buf.resize(pos + 4u);
-        std::memcpy(buf.data() + pos, &v, 4u);
-    }
-
     void writeF64(double v) {
         const size_t pos = buf.size();
         buf.resize(pos + 8u);
@@ -364,7 +358,7 @@ void writeKey(WireWriter& w, const MorphKey& k) {
 
 MorphCurveKeyMeta readCurveKeyMeta(WireReader& r) {
     MorphCurveKeyMeta km{};
-    km.frame = r.readI32();
+    km.frame = r.readF64();
     const uint16_t fl = r.readU16();
     km.hasAxes      = (fl & (1u << 0)) != 0u;
     km.hasInterp    = (fl & (1u << 1)) != 0u;
@@ -398,6 +392,21 @@ MorphCurveKeyMeta readCurveKeyMeta(WireReader& r) {
     return km;
 }
 
+void readCurveMeta(WireReader& r, std::vector<MorphCurveMetaEntry>& out) {
+    const uint32_t cmc = r.readU32();
+    if (!r.canReadCount(cmc, 8u)) return;
+    out.reserve(cmc);
+    for (uint32_t i = 0u; i < cmc && r.ok; ++i) {
+        MorphCurveMetaEntry e{};
+        e.path = r.readString();
+        const uint32_t ekc = r.readU32();
+        if (!r.canReadCount(ekc, 10u)) return;
+        e.keys.reserve(ekc);
+        for (uint32_t j = 0u; j < ekc && r.ok; ++j) e.keys.push_back(readCurveKeyMeta(r));
+        out.push_back(std::move(e));
+    }
+}
+
 MorphChannel readChannel(WireReader& r) {
     MorphChannel ch{};
     ch.id = r.readString();
@@ -413,6 +422,11 @@ MorphChannel readChannel(WireReader& r) {
     ch.nativeCurves = (fl & 1u) != 0u;
     ch.directDeltas = (fl & 2u) != 0u;
     ch.relativeHandles = (fl & 4u) != 0u;
+    if (fl & 8u) {
+        // Authored percentages arrive as fractions in editor snapshots.
+        // Explicit channel values in the public math API are already in pose units.
+        ch.value = poseAmount(ch.minVal, ch.maxVal, ch.value);
+    }
 
     const uint32_t dc = r.readU32();
     if (!r.canReadCount(dc, 28u)) return ch;
@@ -428,19 +442,7 @@ MorphChannel readChannel(WireReader& r) {
     ch.keys.reserve(kc);
     for (uint32_t i = 0u; i < kc && r.ok; ++i) ch.keys.push_back(readKey(r));
 
-    const uint32_t cmc = r.readU32();
-    if (!r.canReadCount(cmc, 8u)) return ch;
-    ch.curveMeta.reserve(cmc);
-    for (uint32_t i = 0u; i < cmc && r.ok; ++i) {
-        MorphCurveMetaEntry e{};
-        e.path = r.readString();
-        const uint32_t ekc = r.readU32();
-        if (!r.canReadCount(ekc, 6u)) return ch;
-        e.keys.reserve(ekc);
-        for (uint32_t j = 0u; j < ekc && r.ok; ++j) e.keys.push_back(readCurveKeyMeta(r));
-        ch.curveMeta.push_back(std::move(e));
-    }
-
+    readCurveMeta(r, ch.curveMeta);
     const uint32_t tgc = r.readU32();
     if (!r.canReadCount(tgc, 20u)) return ch;
     ch.transformGroups.reserve(tgc);
@@ -470,64 +472,6 @@ MorphModel readModel(WireReader& r) {
 // =============================================================================
 // Exported C-ABI Morph Functions
 // =============================================================================
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_morph_anchor(const uint8_t* ptr, uint32_t len) {
-    if (!ptr || !readableRange(ptr, len, 1u)) {
-        setLastError("morph_anchor input out of bounds");
-        return 0u;
-    }
-    WireReader r(ptr, len);
-    if (!r.expectTag("MRAN")) { setLastError("morph_anchor invalid header"); return 0u; }
-    const PointMap pm = readPointMap(r);
-    const Vec3d center = r.readVec3d();
-    const std::vector<std::string> preferred = r.readStringList();
-    if (!r.ok) { setLastError("morph_anchor truncated input"); return 0u; }
-
-    MorphAnchor out{};
-    std::string err;
-    if (!computeAnchor(pm, center, preferred, out, &err)) {
-        setLastError(err.empty() ? "Morph needs control points" : err);
-        return 0u;
-    }
-    WireWriter w;
-    w.writeTag("MRAO");
-    writeAnchor(w, out);
-    return storeBytesResult(std::move(w.buf));
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_morph_region(const uint8_t* ptr, uint32_t len) {
-    if (!ptr || !readableRange(ptr, len, 1u)) {
-        setLastError("morph_region input out of bounds");
-        return 0u;
-    }
-    WireReader r(ptr, len);
-    if (!r.expectTag("MRRG")) { setLastError("morph_region invalid header"); return 0u; }
-    const PointMap pm = readPointMap(r);
-    const std::vector<std::string> ids = r.readStringList();
-    RegionTransformInput tr{};
-    const uint8_t tfl = r.readU8();
-    tr.hasCenter      = (tfl & 1u) != 0u;
-    tr.referenceFrame = (tfl & 2u) != 0u;
-    tr.center   = r.readVec3d();
-    tr.axis     = r.readVec3d();
-    tr.angleDeg = r.readF64();
-    tr.position = r.readVec3d();
-    tr.scale    = r.readVec3d();
-    const bool hasAllIds = r.readU8() != 0u;
-    const std::vector<std::string> allIds = hasAllIds ? r.readStringList() : std::vector<std::string>{};
-    if (!r.ok) { setLastError("morph_region truncated input"); return 0u; }
-
-    MorphRegion out{};
-    std::string err;
-    if (!buildRegion(pm, ids, tr, allIds, out, &err)) {
-        setLastError(err.empty() ? "Empty Morph selection" : err);
-        return 0u;
-    }
-    WireWriter w;
-    w.writeTag("MRRO");
-    writeRegion(w, out);
-    return storeBytesResult(std::move(w.buf));
-}
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_morph_capture(const uint8_t* ptr, uint32_t len) {
     if (!ptr || !readableRange(ptr, len, 1u)) {
@@ -683,7 +627,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_inverse(const uint8_t* ptr, uint32_t
     opts.tolerance  = r.readF64();
     opts.damping    = r.readF64();
     opts.iterations = r.readU32();
-    opts.restart    = r.readU8() != 0u;
+    const uint8_t flags = r.readU8();
+    opts.restart = (flags & 1u) != 0u;
     if (!r.ok) { setLastError("morph_inverse truncated options"); return 0u; }
 
     const InverseResult res = solveInverse(model, targets, opts);
@@ -698,6 +643,17 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_inverse(const uint8_t* ptr, uint32_t
     w.writeU32(res.active);
     w.writeU8(res.hasRestarts ? 1u : 0u);
     w.writeU32(res.restarts);
+    if (flags & 2u) {
+        if (res.values.size() != model.morphs.size()) { setLastError("Invalid Morph solution"); return 0u; }
+        for (size_t i = 0; i < res.values.size(); ++i) {
+            const auto pct = solvedPercentage(model.morphs[i], res.values[i]);
+            w.writeU8(pct.has_value());
+            if (pct) {
+                if (!std::isfinite(*pct)) { setLastError("Invalid Morph result"); return 0u; }
+                w.writeF64(*pct);
+            }
+        }
+    }
     return storeBytesResult(std::move(w.buf));
 }
 
@@ -713,6 +669,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_pose_tracks(const uint8_t* ptr, uint
     if (!r.ok) { setLastError("morph_pose_tracks truncated input"); return 0u; }
 
     const PoseTracksResult res = buildPoseTracks(ref, ch);
+    if (res.failure) { setLastError(res.failure); return 0u; }
     WireWriter w;
     w.writeTag("MRTO");
     w.writeU32(static_cast<uint32_t>(res.tracks.size()));
@@ -721,7 +678,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_pose_tracks(const uint8_t* ptr, uint
         w.writeVec3d(tr.base);
         w.writeU32(static_cast<uint32_t>(tr.keys.size()));
         for (const auto& k : tr.keys) {
-            w.writeI32(k.frame);
+            w.writeF64(k.frame);
             w.writeVec3d(k.v);
             w.writeU8(static_cast<uint8_t>(k.axes.size()));
             for (u8 ax : k.axes) w.writeU8(ax);
@@ -908,7 +865,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_bake_skeleton(const uint8_t* ptr, ui
 namespace {
 
 void writeCurveKeyMeta(WireWriter& w, const MorphCurveKeyMeta& km) {
-    w.writeI32(km.frame);
+    w.writeF64(km.frame);
     uint16_t fl = 0u;
     if (km.hasAxes)      fl |= (1u << 0);
     if (km.hasInterp)    fl |= (1u << 1);
@@ -941,6 +898,15 @@ void writeCurveKeyMeta(WireWriter& w, const MorphCurveKeyMeta& km) {
     writeOpt3(km.hasHout, km.houtMask, km.hout);
 }
 
+void writeCurveMeta(WireWriter& w, std::span<const MorphCurveMetaEntry> outMeta) {
+    w.writeU32(static_cast<uint32_t>(outMeta.size()));
+    for (const auto& me : outMeta) {
+        w.writeString(me.path);
+        w.writeU32(static_cast<uint32_t>(me.keys.size()));
+        for (const auto& km : me.keys) writeCurveKeyMeta(w, km);
+    }
+}
+
 } // namespace
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_morph_plan_v1(const uint8_t* ptr, uint32_t len) {
@@ -952,7 +918,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_plan_v1(const uint8_t* ptr, uint32_t
     WireReader r(ptr, len);
     if (!r.expectTag("MRPL")) { setLastError("morph_plan_v1 invalid header"); return 0u; }
 
-    const uint32_t subOp = r.readU32(); // 0=PlanMorphEdit, 1=ValidateKeys, 2=ValidateRegionsOnly
+    const uint32_t subOp = r.readU32(); // 0=PlanMorphEdit, 1=ValidateKeys
     WireWriter w;
     w.writeTag("MRPX");
     std::string err;
@@ -965,34 +931,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_plan_v1(const uint8_t* ptr, uint32_t
         for (uint32_t i = 0u; i < kc && r.ok; ++i) keys.push_back(readKey(r));
         if (!r.ok || r.off != r.size) { setLastError("morph_plan_v1 malformed keys"); return 0u; }
         const Status st = validateMorphKeys(keys, &err);
-        w.writeU32(static_cast<uint32_t>(st));
-        w.writeU32(0u);
-        w.writeU32(kInvalidU32);
-        w.writeString(err);
-        return storeBytesResult(std::move(w.buf));
-    }
-
-    if (subOp == 2u) {
-        const uint32_t rc = r.readU32();
-        if (!r.canReadCount(rc, 61u)) { setLastError("morph_plan_v1 truncated regions"); return 0u; }
-        std::vector<RawRegionInput> regs;
-        regs.reserve(rc);
-        for (uint32_t i = 0u; i < rc && r.ok; ++i) {
-            RawRegionInput rg{};
-            rg.controls = r.readStringList();
-            rg.centerMm = r.readVec3d();
-            rg.axis     = r.readVec3d();
-            rg.angleDeg = r.readF64();
-            const uint8_t rf = r.readU8();
-            rg.hasPosition    = (rf & 1u) != 0u;
-            rg.hasScale       = (rf & 2u) != 0u;
-            rg.referenceFrame = (rf & 4u) != 0u;
-            if (rg.hasPosition) rg.positionMm = r.readVec3d();
-            if (rg.hasScale)    rg.scale      = r.readVec3d();
-            regs.push_back(std::move(rg));
-        }
-        if (!r.ok || r.off != r.size) { setLastError("morph_plan_v1 malformed regions"); return 0u; }
-        const Status st = validateMorphRegions(nullptr, regs, &err);
         w.writeU32(static_cast<uint32_t>(st));
         w.writeU32(0u);
         w.writeU32(kInvalidU32);
@@ -1037,7 +975,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_plan_v1(const uint8_t* ptr, uint32_t
     req.hasDeltas       = (rfl & (1u << 10)) != 0u;
     req.hasGroups       = (rfl & (1u << 11)) != 0u;
     const bool hasKeySet = (rfl & (1u << 12)) != 0u;
-    const bool hasPtsMap = (rfl & (1u << 13)) != 0u;
+    const bool hasReference = (rfl & (1u << 13)) != 0u;
+    const bool hasMeta = (rfl & (1u << 14)) != 0u;
     req.reqMode = r.readU8();
     const uint8_t interpByte = r.readU8();
     if (actCode > 9u || (req.hasInterp && interpByte > 2u)) {
@@ -1077,6 +1016,19 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_plan_v1(const uint8_t* ptr, uint32_t
             d.key = r.readString();
             d.deltaMm = r.readVec3d();
             req.deltas.push_back(std::move(d));
+        }
+    }
+    if (req.hasRegions) req.frame = r.readF64();
+    if (req.hasRegions || hasMeta) {
+        for (auto& pose : snap.poses) {
+            const auto count = r.readU32();
+            if (!r.canReadCount(count, sizeof(double))) {
+                setLastError("morph_plan_v1 truncated key positions");
+                return 0u;
+            }
+            pose.keyPositions.reserve(count);
+            for (uint32_t i = 0; i < count; ++i) pose.keyPositions.push_back(r.readF64());
+            if (hasMeta) readCurveMeta(r, pose.curveMeta);
         }
     }
     if (req.hasRegions) {
@@ -1122,11 +1074,20 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_plan_v1(const uint8_t* ptr, uint32_t
         for (const auto& s : keyStrings) keySet.insert(s);
     }
     PointMap pts;
-    if (hasPtsMap) pts = readPointMap(r);
+    if (hasReference) pts = extractPoints(readReferenceData(r));
     if (!r.ok || r.off != r.size) { setLastError("morph_plan_v1 malformed input"); return 0u; }
 
     MorphEditPlan plan{};
-    const Status st = planMorphEdit(snap, req, hasKeySet ? &keySet : nullptr, hasPtsMap ? &pts : nullptr, plan, &err);
+    Status st = planMorphEdit(snap, req, hasKeySet ? &keySet : nullptr, hasReference ? &pts : nullptr, plan, &err);
+    MorphPoseSummary* edited = nullptr;
+    if (st == Status::Ok && hasMeta && plan.resolvedPoseIdx < snap.poses.size()) {
+        auto& src = snap.poses[plan.resolvedPoseIdx];
+        if (!src.curveMeta.empty()) {
+            edited = &src;
+            st = updatePoseTracks(src.minVal, src.maxVal, plan.resolvedMin, plan.resolvedMax,
+                                  src.keyPositions, src.curveMeta, req.hasRegions ? &plan.authored.key : nullptr, &err);
+        }
+    }
     w.writeU32(static_cast<uint32_t>(st));
     w.writeU32(static_cast<uint32_t>(plan.sessionOp));
     w.writeU32(plan.resolvedPoseIdx);
@@ -1137,6 +1098,22 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_plan_v1(const uint8_t* ptr, uint32_t
     for (const auto& [pi, pct] : plan.resolvedWeights) {
         w.writeU32(pi);
         w.writeF64(pct);
+    }
+    if (st == Status::Ok && hasMeta) {
+        w.writeU8(edited != nullptr);
+        if (edited) writeCurveMeta(w, edited->curveMeta);
+    }
+    if (st == Status::Ok && req.hasRegions) {
+        writeKey(w, plan.authored.key);
+        w.writeU32(static_cast<uint32_t>(plan.authored.order.size()));
+        for (const auto i : plan.authored.order) w.writeU32(i);
+    }
+    if (st == Status::Ok && req.hasGroups) {
+        w.writeU32(static_cast<uint32_t>(plan.authored.groups.size()));
+        for (const auto& g : plan.authored.groups) {
+            w.writeStringList(g.ids);
+            writeFrame(w, g.frame);
+        }
     }
     return storeBytesResult(std::move(w.buf));
 }
@@ -1160,11 +1137,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_sync_tracks_v1(const uint8_t* ptr, u
         tr.path = r.readString();
         tr.base = r.readVec3d();
         const uint32_t kc = r.readU32();
-        if (!r.canReadCount(kc, 30u)) { setLastError("morph_sync_tracks_v1 truncated keys"); return 0u; }
+        if (!r.canReadCount(kc, 39u)) { setLastError("morph_sync_tracks_v1 truncated keys"); return 0u; }
         tr.keys.reserve(kc);
         for (uint32_t j = 0u; j < kc && r.ok; ++j) {
             PoseCurveKey k{};
-            k.frame = r.readI32();
+            k.frame = r.readF64();
             k.v     = r.readVec3d();
             const uint8_t ac = r.readU8();
             if (ac > 3u) { r.ok = false; break; }
@@ -1204,12 +1181,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_sync_tracks_v1(const uint8_t* ptr, u
     w.writeTag("MRSX");
     w.writeU32(static_cast<uint32_t>(outKeys.size()));
     for (const auto& k : outKeys) writeKey(w, k);
-    w.writeU32(static_cast<uint32_t>(outMeta.size()));
-    for (const auto& me : outMeta) {
-        w.writeString(me.path);
-        w.writeU32(static_cast<uint32_t>(me.keys.size()));
-        for (const auto& km : me.keys) writeCurveKeyMeta(w, km);
-    }
+    writeCurveMeta(w, outMeta);
     return storeBytesResult(std::move(w.buf));
 }
 

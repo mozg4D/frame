@@ -1,3 +1,4 @@
+#include "geometry/spatial_index.hpp"
 #include "geometry/planar_triangulation.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "core/pure_math.hpp"
@@ -792,20 +793,12 @@ struct LocalTriBvh {
         const u32 triCount = static_cast<u32>(indices.size() / 3u);
         order.resize(triCount);
         nodes.clear();
-        if (triCount == 0u) return;
-        for (u32 i = 0; i < triCount; ++i) order[i] = i;
-        nodes.reserve(triCount * 2u);
-
-        struct BuildTask { u32 nodeIdx; u32 start; u32 count; };
-        nodes.push_back({});
-        std::vector<BuildTask> stack{{0u, 0u, triCount}};
-        while (!stack.empty()) {
-            const BuildTask task = stack.back();
-            stack.pop_back();
+        nodes.reserve(spatial::medianNodeCount(triCount));
+        if (triCount) nodes.emplace_back();
+        const auto measure = [&](u32 node, std::span<const u32> ids) {
             Vec3d bmin{1e300, 1e300, 1e300}, bmax{-1e300, -1e300, -1e300};
             Vec3d cmin{1e300, 1e300, 1e300}, cmax{-1e300, -1e300, -1e300};
-            for (u32 i = 0; i < task.count; ++i) {
-                const u32 f = order[task.start + i];
+            for (u32 f : ids) {
                 const Vec3d a = vertex(indices[static_cast<size_t>(f) * 3u + 0u]);
                 const Vec3d b = vertex(indices[static_cast<size_t>(f) * 3u + 1u]);
                 const Vec3d c = vertex(indices[static_cast<size_t>(f) * 3u + 2u]);
@@ -815,33 +808,21 @@ struct LocalTriBvh {
                 cmin = {std::min(cmin.x, ctr.x), std::min(cmin.y, ctr.y), std::min(cmin.z, ctr.z)};
                 cmax = {std::max(cmax.x, ctr.x), std::max(cmax.y, ctr.y), std::max(cmax.z, ctr.z)};
             }
-            nodes[task.nodeIdx].bmin = bmin;
-            nodes[task.nodeIdx].bmax = bmax;
-            const Vec3d ext{cmax.x - cmin.x, cmax.y - cmin.y, cmax.z - cmin.z};
-            const int axis = (ext.y > ext.x && ext.y >= ext.z) ? 1 : (ext.z > ext.x ? 2 : 0);
-            const f64 span = axis == 0 ? ext.x : (axis == 1 ? ext.y : ext.z);
-            if (task.count <= 8u || span <= 1e-12) {
-                nodes[task.nodeIdx].leftOrFirst = task.start;
-                nodes[task.nodeIdx].count       = task.count;
-                continue;
-            }
-            const u32 mid = task.start + task.count / 2u;
-            auto coord = [&](u32 f) -> f64 {
-                const Vec3d a = vertex(indices[static_cast<size_t>(f) * 3u + 0u]);
-                const Vec3d b = vertex(indices[static_cast<size_t>(f) * 3u + 1u]);
-                const Vec3d c = vertex(indices[static_cast<size_t>(f) * 3u + 2u]);
-                return axis == 0 ? (a.x + b.x + c.x) : (axis == 1 ? (a.y + b.y + c.y) : (a.z + b.z + c.z));
-            };
-            std::nth_element(order.begin() + task.start, order.begin() + mid, order.begin() + task.start + task.count,
-                             [&](u32 lhs, u32 rhs) { return coord(lhs) < coord(rhs); });
-            const u32 leftIdx = static_cast<u32>(nodes.size());
-            nodes.push_back({});
-            nodes.push_back({});
-            nodes[task.nodeIdx].leftOrFirst = leftIdx;
-            nodes[task.nodeIdx].count       = 0u;
-            stack.push_back({leftIdx + 1u, mid, task.start + task.count - mid});
-            stack.push_back({leftIdx, task.start, mid - task.start});
-        }
+            nodes[node].bmin = bmin;
+            nodes[node].bmax = bmax;
+            const Vec3d ext = cmax - cmin;
+            const auto axis = spatial::longest(ext);
+            return spatial::component(ext, axis) <= 1e-12 ? spatial::Leaf : axis;
+        };
+        const auto coord = [&](u32 f, spatial::Axis axis) {
+            const auto* v = indices.data() + static_cast<size_t>(f) * 3u;
+            return spatial::component(vertex(v[0]) + vertex(v[1]) + vertex(v[2]), axis);
+        };
+        spatial::buildMedian(order, measure, coord, [&](u32 node, u32 first, u32 count) {
+            nodes[node].leftOrFirst = first;
+            nodes[node].count = count;
+            if (!count) nodes.resize(nodes.size() + 2u);
+        });
     }
 
     static bool intersectAabb(const Vec3d& bmin, const Vec3d& bmax, const Vec3d& ro, const Vec3d& invRd, f64 minT, f64 maxT) {

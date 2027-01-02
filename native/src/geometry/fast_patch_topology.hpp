@@ -90,6 +90,7 @@ struct PatchControls {
     std::span<const Vec3d> handles;
     std::span<const u32> vertexIds; // Compact edits in sorted global order.
     bool organic = false;
+    std::span<const f64> edgeAngles{}; // Dynamic CAD controls without a settled plan.
     size_t edgeRows() const {
         return endpoints.size() / 2 * (organic ? (2u + kFastRmfSteps / 4) : 2u);
     }

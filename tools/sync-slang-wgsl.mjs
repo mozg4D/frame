@@ -147,6 +147,15 @@ function findByPrefix(decls, kind, prefix) {
 
 const TARGETS = [
   {
+    id: 'pathtracer-common',
+    entry: 'csSyncPtCommon',
+    sources: ['shared/frame_pbr.slang', 'shared/frame_studio.h', 'shared/wgsl_sync_exports.slang'],
+    wrap(decls) {
+      const lum = findByPrefix(decls, 'fn', 'frameLuminance').name;
+      return `fn luminance(c: vec3f) -> f32 { return ${lum}(c); }`;
+    },
+  },
+  {
     id: 'pathtracer-viewport-triplanar',
     entry: 'csSyncPtViewport',
     sources: ['shared/frame_sampling.h', 'shared/frame_viewport_math.slang', 'shared/frame_color.h', 'shared/wgsl_sync_exports.slang'],
@@ -170,44 +179,101 @@ const TARGETS = [
   {
     id: 'pathtracer-pbr-brdf',
     entry: 'csSyncPtBrdf',
+    dedupeFrom: 'pathtracer-common',
     sources: ['shared/frame_pbr.slang', 'shared/frame_studio.h', 'shared/wgsl_sync_exports.slang'],
     wrap(decls) {
       const d2e = findByPrefix(decls, 'fn', 'frameDirToEquirect').name;
       const e2d = findByPrefix(decls, 'fn', 'frameEquirectToDir').name;
+      const df0 = findByPrefix(decls, 'fn', 'frameDielectricF0').name;
       const fs = findByPrefix(decls, 'fn', 'fresnelSchlick').name;
+      const sf = findByPrefix(decls, 'fn', 'frameSurfaceFresnel').name;
       const gd = findByPrefix(decls, 'fn', 'ggxD').name;
       const g1 = findByPrefix(decls, 'fn', 'ggxG1').name;
       const g2 = findByPrefix(decls, 'fn', 'ggxG2').name;
       const ms = findByPrefix(decls, 'fn', 'ggxMultiScatterScale').name;
+      const bfFn = findByPrefix(decls, 'fn', 'frameEvalBrdfFront').name;
+      const bfSt = findByPrefix(decls, 'struct', 'FrameBrdfFront');
+      const bfFields = parseStructFields(bfSt.text);
+      if (bfFields.length !== 2) throw new Error(`Unexpected FrameBrdfFront fields: ${JSON.stringify(bfFields)}`);
       const gf = findByPrefix(decls, 'fn', 'evalSmartGlassFresnel').name;
+      const ga = findByPrefix(decls, 'fn', 'evalSmartGlassAbsorption').name;
+      const gtFn = findByPrefix(decls, 'fn', 'frameEvalSmartGlassTransmit').name;
+      const gtSt = findByPrefix(decls, 'struct', 'FrameSmartGlassTransmit');
+      const gtFields = parseStructFields(gtSt.text);
+      if (gtFields.length !== 4) throw new Error(`Unexpected FrameSmartGlassTransmit fields: ${JSON.stringify(gtFields)}`);
       const sssFn = findByPrefix(decls, 'fn', 'evalSmartSssSlab').name;
       const sssSt = findByPrefix(decls, 'struct', 'SmartSssResult');
       const sssFields = parseStructFields(sssSt.text);
       if (sssFields.length !== 2) throw new Error(`Unexpected SmartSssResult fields: ${JSON.stringify(sssFields)}`);
+      const ssa = findByPrefix(decls, 'fn', 'frameSssStepAlbedo').name;
+      const ssf = findByPrefix(decls, 'fn', 'frameSssSampleFreeFlight').name;
+      const onbFn = findByPrefix(decls, 'fn', 'frameMakeOnb').name;
+      const onbSt = findByPrefix(decls, 'struct', 'FrameOnb');
+      const onbFields = parseStructFields(onbSt.text);
+      if (onbFields.length !== 3) throw new Error(`Unexpected FrameOnb fields: ${JSON.stringify(onbFields)}`);
+      const vndf = findByPrefix(decls, 'fn', 'frameSampleGgxVndfLocal').name;
+      const cosH = findByPrefix(decls, 'fn', 'frameSampleCosineHemisphereLocal').name;
+      const sph = findByPrefix(decls, 'fn', 'frameSampleUniformSphere').name;
+      const cone = findByPrefix(decls, 'fn', 'frameSampleUniformCone').name;
+      const oct = findByPrefix(decls, 'fn', 'frameUnpackOctNormal16').name;
+      const off = findByPrefix(decls, 'fn', 'frameOffsetRay').name;
       return [
+        `fn offsetRay(p: vec3f, n: vec3f) -> vec3f { return ${off}(p, n, 1.0); }`,
+        `fn decodeOct(bits: u32) -> vec3f { return ${oct}(bits); }`,
+        `fn makeONB(n: vec3f) -> mat3x3f { let o = ${onbFn}(n); return mat3x3f(o.${onbFields[0].name}, o.${onbFields[1].name}, o.${onbFields[2].name}); }`,
+        `fn sampleGGXVNDF(ve: vec3f, alpha: f32, u: vec2f) -> vec3f { return ${vndf}(ve, alpha, u.x, u.y); }`,
+        `fn sampleCosHemisphere(u: vec2f) -> vec3f { return ${cosH}(u.x, u.y); }`,
+        `fn sampleUniformSphere(u: vec2f) -> vec3f { return ${sph}(u.x, u.y); }`,
+        `fn sampleUniformCone(axis: vec3f, cosHalfAngle: f32, u: vec2f) -> vec3f { return ${cone}(axis, cosHalfAngle, u.x, u.y); }`,
         `fn dirToEquirect(d: vec3f) -> vec2f { return ${d2e}(d); }`,
         `fn equirectToDir(uv: vec2f) -> vec3f { return ${e2d}(uv); }`,
+        `fn dielectricF0(base: vec3f, metal: f32, ior: f32) -> vec3f { return ${df0}(base, metal, ior); }`,
         `fn fresnelSchlick(cosT: f32, f0: vec3f) -> vec3f { return ${fs}(cosT, f0); }`,
+        `fn evalSurfaceFresnel(cosT: f32, f0: vec3f, base: vec3f, metal: f32, ior: f32, transmission: f32, frontFace: bool, isClosed: bool) -> vec3f { return ${sf}(cosT, f0, base, metal, ior, transmission, frontFace, isClosed); }`,
         `fn ggxD(nh: f32, a2: f32) -> f32 { return ${gd}(nh, a2); }`,
         `fn ggxG1(cosT: f32, a2: f32) -> f32 { return ${g1}(cosT, a2); }`,
         `fn ggxG2(nv: f32, nl: f32, a2: f32) -> f32 { return ${g2}(nv, nl, a2); }`,
         `fn ggxMultiScatterScale(f0: vec3f, rough: f32, nv: f32) -> vec3f { return ${ms}(f0, rough, nv); }`,
+        `struct BrdfFront { value: vec3f, pdfSpec: f32 };`,
+        `fn evalBrdfFront(base: vec3f, rough: f32, metal: f32, ior: f32, transmission: f32, frontFace: bool, isClosed: bool, frontDiffScale: f32, N: vec3f, V: vec3f, L: vec3f) -> BrdfFront { let r = ${bfFn}(base, rough, metal, ior, transmission, frontFace, isClosed, frontDiffScale, N, V, L); return BrdfFront(r.${bfFields[0].name}, r.${bfFields[1].name}); }`,
         `fn evalSmartGlassFresnel(cosT: f32, ior: f32, frontFace: bool, isClosed: bool) -> f32 { return ${gf}(cosT, ior, frontFace, isClosed); }`,
+        `fn evalSmartGlassAbsorption(baseColor: vec3f, distanceMm: f32, absorptionScale: f32) -> vec3f { return ${ga}(baseColor, distanceMm, absorptionScale); }`,
+        `struct SmartGlassTransmit { dir: vec3f, tint: vec3f, isTir: bool, togglesInside: bool };`,
+        `fn evalSmartGlassTransmit(V: vec3f, H: vec3f, shadingN: vec3f, geoN: vec3f, baseColor: vec3f, rough: f32, ior: f32, frontFace: bool, isClosed: bool) -> SmartGlassTransmit { let r = ${gtFn}(V, H, shadingN, geoN, baseColor, rough, ior, frontFace, isClosed); return SmartGlassTransmit(r.${gtFields[0].name}, r.${gtFields[1].name}, r.${gtFields[2].name}, r.${gtFields[3].name}); }`,
         `struct SmartSssSlab { thinWeight: f32, thinTint: vec3f };`,
         `fn evalSmartSssSlab(baseColor: vec3f, sss: f32, metal: f32, wallDistMm: f32, sssRadiusMm: f32, isThinOrOpen: bool) -> SmartSssSlab { let r = ${sssFn}(baseColor, sss, metal, wallDistMm, sssRadiusMm, isThinOrOpen); return SmartSssSlab(r.${sssFields[0].name}, r.${sssFields[1].name}); }`,
+        `fn sssStepAlbedo(baseColor: vec3f) -> vec3f { return ${ssa}(baseColor); }`,
+        `fn sssSampleFreeFlight(u: f32, mfp: f32) -> f32 { return ${ssf}(u, mfp); }`,
+      ].join('\n');
+    },
+  },
+  {
+    id: 'pathtracer-atrous',
+    entry: 'csSyncPtAtrous',
+    dedupeFrom: 'pathtracer-common',
+    sources: ['shared/frame_pbr.slang', 'shared/frame_studio.h', 'shared/wgsl_sync_exports.slang'],
+    wrap(decls) {
+      const bw = findByPrefix(decls, 'fn', 'frameAtrousBSplineWeight').name;
+      const ew = findByPrefix(decls, 'fn', 'frameAtrousEdgeWeight').name;
+      return [
+        `fn atrousBSplineWeight(dx: i32, dy: i32) -> f32 { return ${bw}(dx, dy); }`,
+        `fn atrousEdgeWeight(planeRatio: f32, cNorm: vec3f, sNorm: vec3f, phiNormal: f32, cRough: f32, sRough: f32, roughScale: f32, cLum: f32, sLum: f32, phiLuma: f32) -> f32 { return ${ew}(planeRatio, cNorm, sNorm, phiNormal, cRough, sRough, roughScale, cLum, sLum, phiLuma); }`,
       ].join('\n');
     },
   },
   {
     id: 'pathtracer-tonemap',
     entry: 'csSyncPtTonemap',
-    sources: ['shared/frame_pbr.slang', 'shared/frame_studio.h', 'shared/wgsl_sync_exports.slang'],
+    dedupeFrom: 'pathtracer-common',
+    sources: ['shared/frame_pbr.slang', 'shared/frame_studio.h', 'shared/frame_viewport_math.slang', 'shared/frame_color.h', 'shared/wgsl_sync_exports.slang'],
     wrap(decls) {
       const tm = findByPrefix(decls, 'fn', 'agxToneMap').name;
       const sr = findByPrefix(decls, 'fn', 'frameLinearToSRGB').name;
+      const di = findByPrefix(decls, 'fn', 'frameApplyDisplayDither8').name;
       return [
         `fn agxTonemap(color: vec3f) -> vec3f { return ${tm}(color); }`,
         `fn linearToSRGB(c: vec3f) -> vec3f { return ${sr}(c); }`,
+        `fn applyDisplayDither8(col: vec3f, px: vec2u) -> vec3f { return ${di}(col, px); }`,
       ].join('\n');
     },
   },
@@ -219,22 +285,99 @@ const TARGETS = [
       const cw = findByPrefix(decls, 'fn', 'frameCubeWeights').name;
       const uv = findByPrefix(decls, 'fn', 'frameCubeAxisUV').name;
       const mc = findByPrefix(decls, 'fn', 'frameMapChannel').name;
+      const pn = findByPrefix(decls, 'fn', 'framePerturbWorldNormal').name;
       return [
         `fn cubeWeights(n: vec3f) -> vec3f { return ${cw}(n); }`,
         `fn cubeAxisUV(p: vec3f, n: vec3f, axis: u32) -> vec2f { return ${uv}(p, n, axis); }`,
         `fn mapChannel(sample: vec4f, ch: f32) -> f32 { return ${mc}(sample, u32(ch)); }`,
+        `fn framePerturbNormal(n: vec3f, p1: vec3f, p2: vec3f, u1: vec2f, u2: vec2f, q: vec3f, strength: f32) -> vec3f { return ${pn}(n, p1, p2, u1, u2, q, strength); }`,
+      ].join('\n');
+    },
+  },
+  {
+    id: 'viewport-env-shade',
+    entry: 'csSyncVpEnvShade',
+    sources: ['shared/frame_pbr.slang', 'shared/frame_studio.h', 'shared/frame_viewport_math.slang', 'shared/frame_color.h', 'shared/wgsl_sync_exports.slang'],
+    wrap(decls) {
+      const df0 = findByPrefix(decls, 'fn', 'frameDielectricF0').name;
+      const eb = findByPrefix(decls, 'fn', 'frameViewportEnvBrdf').name;
+      const gs = findByPrefix(decls, 'fn', 'frameStudioGlassSpecular').name;
+      return [
+        `fn frameDielectricF0(base: vec3f, metal: f32, ior: f32) -> vec3f { return ${df0}(base, metal, ior); }`,
+        `fn frameViewportEnvBrdf(f0: vec3f, rough: f32, nv: f32) -> vec3f { return ${eb}(f0, rough, nv); }`,
+        `fn frameStudioGlassSpecular(specLin: vec3f, ao: f32) -> vec3f { return ${gs}(specLin, ao); }`,
+      ].join('\n');
+    },
+  },
+  {
+    id: 'viewport-env-bake',
+    entry: 'csSyncVpEnvBake',
+    sources: ['shared/frame_viewport_math.slang', 'shared/frame_color.h', 'shared/wgsl_sync_exports.slang'],
+    wrap(decls) {
+      const sh = findByPrefix(decls, 'fn', 'frameStudioHorizon').name;
+      const dl = findByPrefix(decls, 'fn', 'frameStudioDiffuseLobe').name;
+      const sl = findByPrefix(decls, 'fn', 'frameStudioSpecularLobe').name;
+      return [
+        `fn frameStudioHorizon(ny: f32, rough: f32, isDiffuse: bool, sss: f32) -> f32 { return ${sh}(ny, rough, isDiffuse, sss); }`,
+        `fn frameStudioDiffuseLobe(cosine: f32, sss: f32) -> f32 { return ${dl}(cosine, sss); }`,
+        `fn frameStudioSpecularLobe(cosine: f32, sharpness: f32, rough: f32) -> f32 { return ${sl}(cosine, sharpness, rough); }`,
       ].join('\n');
     },
   },
   {
     id: 'viewport-wire-stroke',
     entry: 'csSyncVpWire',
-    sources: ['shared/frame_viewport_math.slang', 'shared/frame_color.h', 'shared/wgsl_sync_exports.slang'],
+    sources: ['shared/frame_pbr.slang', 'shared/frame_studio.h', 'shared/frame_viewport_math.slang', 'shared/frame_color.h', 'shared/wgsl_sync_exports.slang'],
     wrap(decls) {
       const mw = findByPrefix(decls, 'fn', 'frameModulateWireStroke').name;
+      const ws = findByPrefix(decls, 'fn', 'frameWireStrokeStrength').name;
       const vn = findByPrefix(decls, 'fn', 'frameVisibleNormal').name;
-      return `fn frameVisibleNormal(n: vec3f, toEye: vec3f) -> vec3f { return ${vn}(n, toEye); }
-fn frameModulateWireStroke(col: vec3f, distPx: vec3f, frequency: f32, lightWire: bool, luma: f32) -> vec3f { return ${mw}(col, distPx, frequency, lightWire, luma); }`;
+      const lum = findByPrefix(decls, 'fn', 'frameLuminance').name;
+      const oct = findByPrefix(decls, 'fn', 'frameDecodeOctNormal').name;
+      return [
+        `fn frameLuminance(c: vec3f) -> f32 { return ${lum}(c); }`,
+        `fn frameVisibleNormal(n: vec3f, toEye: vec3f) -> vec3f { return ${vn}(n, toEye); }`,
+        `fn frameWireStrokeStrength(distPx: vec3f, frequency: f32) -> f32 { return ${ws}(distPx, frequency); }`,
+        `fn frameModulateWireStroke(col: vec3f, distPx: vec3f, frequency: f32, lightWire: bool, luma: f32) -> vec3f { return ${mw}(col, distPx, frequency, lightWire, luma); }`,
+        `fn decodeOct(e: vec2f) -> vec3f { return ${oct}(e); }`,
+      ].join('\n');
+    },
+  },
+  {
+    id: 'viewport-line-visibility',
+    entry: 'csSyncVpLineVis',
+    sources: ['shared/frame_viewport_math.slang', 'shared/frame_color.h', 'shared/wgsl_sync_exports.slang'],
+    wrap(decls) {
+      const inc = findByPrefix(decls, 'fn', 'frameLineIncidentTriangle').name;
+      const ep = findByPrefix(decls, 'fn', 'frameLineEndpointsOnPlane').name;
+      const ps = findByPrefix(decls, 'fn', 'frameLinePlaneSide').name;
+      return [
+        `fn frameLineIncidentTriangle(x: vec3f, y: vec3f, z: vec3f, a: vec3f, b: vec3f, fan: bool) -> bool { return ${inc}(x, y, z, a, b, fan); }`,
+        `fn frameLineEndpointsOnPlane(plane: vec4f, a: vec3f, b: vec3f) -> bool { return ${ep}(plane, a, b); }`,
+        `fn frameLinePlaneSide(plane: vec4f, p: vec3f, camSide: f32) -> i32 { return ${ps}(plane, p, camSide); }`,
+      ].join('\n');
+    },
+  },
+  {
+    id: 'ui-sdf-lcd',
+    entry: 'csSyncUiSdf',
+    sources: ['shared/frame_ui_math.slang', 'shared/wgsl_sync_exports.slang'],
+    wrap(decls) {
+      const paintSt = findByPrefix(decls, 'struct', 'FrameUiPaint');
+      const paintFields = parseStructFields(paintSt.text);
+      if (paintFields.length !== 2) throw new Error(`Unexpected FrameUiPaint fields: ${JSON.stringify(paintFields)}`);
+      const om = findByPrefix(decls, 'fn', 'frameUiOrderedMask').name;
+      const em = findByPrefix(decls, 'fn', 'frameUiEdgeMask').name;
+      const px = findByPrefix(decls, 'fn', 'frameUiPixel').name;
+      const sdf = findByPrefix(decls, 'fn', 'frameUiRoundedBoxSdf').name;
+      const box = findByPrefix(decls, 'fn', 'frameUiRoundedBoxComposite').name;
+      return [
+        `struct Paint { source: vec4f, coverage: vec4f };`,
+        `fn ordered(rgb: vec3f, gray: f32, stripes: u32) -> vec3f { return ${om}(rgb, gray, stripes); }`,
+        `fn edge(gray: f32, dx: f32, stripes: u32) -> vec3f { return ${em}(gray, dx, stripes); }`,
+        `fn ink(rgb: vec3f, mask: vec3f, a: f32) -> Paint { let p = ${px}(rgb, mask, a); return Paint(p.${paintFields[0].name}, p.${paintFields[1].name}); }`,
+        `fn roundedBoxComposite(delta: vec2f, halfSize: vec2f, radius: f32, borderWidth: f32, fill: vec4f, border: vec4f, stripes: u32) -> Paint { let p = ${box}(${sdf}(delta, halfSize, radius), borderWidth, fill, border, stripes); return Paint(p.${paintFields[0].name}, p.${paintFields[1].name}); }`,
+      ].join('\n');
     },
   },
   {
@@ -242,23 +385,72 @@ fn frameModulateWireStroke(col: vec3f, distPx: vec3f, frequency: f32, lightWire:
     entry: 'csSyncPatchCommon',
     sources: ['shared/frame_patch_math.slang', 'shared/wgsl_sync_exports.slang'],
     wrap(decls) {
+      const cubSt = findByPrefix(decls, 'struct', 'FpCubic');
+      const cubFields = parseStructFields(cubSt.text);
+      const revSt = findByPrefix(decls, 'struct', 'FpRevolution');
+      const revFields = parseStructFields(revSt.text);
+      const triSt = findByPrefix(decls, 'struct', 'FpTriCorner');
+      const triFields = parseStructFields(triSt.text);
+      if (cubFields.length !== 4 || revFields.length !== 3 || triFields.length !== 4) {
+        throw new Error(`Unexpected FastPatch common struct fields`);
+      }
       const su = findByPrefix(decls, 'fn', 'fpSafeUnit').name;
       const sn = findByPrefix(decls, 'fn', 'fpSafeNorm').name;
+      const pv = findByPrefix(decls, 'fn', 'fpPerpVec').name;
       const s5 = findByPrefix(decls, 'fn', 'fpS5').name;
       const be = findByPrefix(decls, 'fn', 'fpBezEval').name;
       const bd = findByPrefix(decls, 'fn', 'fpBezDeriv').name;
       const bt = findByPrefix(decls, 'fn', 'fpBezTangent').name;
       const he = findByPrefix(decls, 'fn', 'fpHermiteEval').name;
       const sp = findByPrefix(decls, 'fn', 'fpIdealSpeed').name;
+      const sl = findByPrefix(decls, 'fn', 'fpSlerpDir').name;
+      const ab = findByPrefix(decls, 'fn', 'fpAngularBlendDir').name;
+      const ce = findByPrefix(decls, 'fn', 'fpIsCanonicalEdge').name;
+      const lw = findByPrefix(decls, 'fn', 'fpLineWeights').name;
+      const ap = findByPrefix(decls, 'fn', 'fpAimInPlane').name;
+      const lg = findByPrefix(decls, 'fn', 'fpLagrange5').name;
+      const dr = findByPrefix(decls, 'fn', 'fpDetectRevolution').name;
+      const rs = findByPrefix(decls, 'fn', 'fpEvalRevolutionSpan').name;
+      const cq = findByPrefix(decls, 'fn', 'fpEvalCoonsQuad').name;
+      const tc = findByPrefix(decls, 'fn', 'fpGridTriCorner').name;
+      const sq = findByPrefix(decls, 'fn', 'fpGridTriSymQ').name;
+      const sb = findByPrefix(decls, 'fn', 'fpGridTriSymBlend').name;
+      const tr = findByPrefix(decls, 'fn', 'fpGridTriRailRow').name;
+      const sr = findByPrefix(decls, 'fn', 'fpSparseQuadRails').name;
+      const sg = findByPrefix(decls, 'fn', 'fpGradeSparseQuad').name;
+      const ek = findByPrefix(decls, 'fn', 'fpEdgeKnotBlend').name;
+      const ra = findByPrefix(decls, 'fn', 'fpRmfArcFromTable').name;
       return [
+        `struct Revolution { ok: bool, hdr: vec4f, axis: vec4f };`,
+        `struct TriCorner { k: u32, left: u32, right: u32, strength: f32 };`,
+        `fn toFpCubic(c: array<vec3f, 4>) -> ${cubSt.name} { return ${cubSt.name}(c[0], c[1], c[2], c[3]); }`,
+        `fn fromFpCubic(c: ${cubSt.name}) -> array<vec3f, 4> { return array<vec3f, 4>(c.${cubFields[0].name}, c.${cubFields[1].name}, c.${cubFields[2].name}, c.${cubFields[3].name}); }`,
         `fn safeUnit(v: vec3f) -> vec3f { return ${su}(v); }`,
         `fn safeNorm(v: vec3f) -> vec3f { return ${sn}(v); }`,
+        `fn perpVec(v: vec3f, axis: vec3f) -> vec3f { return ${pv}(v, axis); }`,
         `fn s5(t: f32) -> f32 { return ${s5}(t); }`,
         `fn bezEval(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, t: f32) -> vec3f { return ${be}(p0, p1, p2, p3, t); }`,
         `fn bezDeriv(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, t: f32) -> vec3f { return ${bd}(p0, p1, p2, p3, t); }`,
         `fn bezTangent(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, t: f32) -> vec3f { return ${bt}(p0, p1, p2, p3, t); }`,
         `fn hermiteEval(A: vec3f, B: vec3f, dA: vec3f, dB: vec3f, s: f32) -> vec3f { return ${he}(A, B, dA, dB, s); }`,
         `fn idealSpeed(chord: vec3f, dir: vec3f) -> f32 { return ${sp}(chord, dir); }`,
+        `fn slerpDir(a: vec3f, b: vec3f, t: f32, fallbackMid: vec3f) -> vec3f { return ${sl}(a, b, t, fallbackMid); }`,
+        `fn angularBlend(a: vec3f, b: vec3f, w: f32) -> vec3f { return ${ab}(a, b, w); }`,
+        `fn isCanonicalEdge(p0: vec3f, p3: vec3f) -> bool { return ${ce}(p0, p3); }`,
+        `fn lineWeights(cp: array<vec3f, 4>) -> vec4f { return ${lw}(toFpCubic(cp)); }`,
+        `fn aimInPlane(cVec: vec3f, T: vec3f, R: vec3f) -> vec3f { return ${ap}(cVec, T, R); }`,
+        `fn lagrange5(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, p4: vec3f, t: f32) -> vec3f { return ${lg}(p0, p1, p2, p3, p4, t); }`,
+        `fn detectRevolution(signFlip: f32, side: u32, a: array<vec3f, 4>, arc: array<vec3f, 4>, b: array<vec3f, 4>, back: array<vec3f, 4>) -> Revolution { let r = ${dr}(signFlip, side, toFpCubic(a), toFpCubic(arc), toFpCubic(b), toFpCubic(back)); return Revolution(r.${revFields[0].name}, r.${revFields[1].name}, r.${revFields[2].name}); }`,
+        `fn evalRevolutionSpan(a: vec3f, b: vec3f, axis: vec3f, w: f32, m: f32, tBez: f32) -> vec3f { return ${rs}(a, b, axis, w, m, tBez); }`,
+        `fn evalCoonsQuad(c00: vec3f, c10: vec3f, c01: vec3f, c11: vec3f, bottom: vec3f, top: vec3f, left: vec3f, right: vec3f, u: f32, v: f32) -> vec3f { return ${cq}(c00, c10, c01, c11, bottom, top, left, right, u, v); }`,
+        `fn gridTriCorner(midFrac: vec3f) -> TriCorner { let r = ${tc}(midFrac); return TriCorner(r.${triFields[0].name}, r.${triFields[1].name}, r.${triFields[2].name}, r.${triFields[3].name}); }`,
+        `fn gridTriSymQ(b: vec3f) -> vec3f { return ${sq}(b); }`,
+        `fn gridTriSymBlend(b: vec3f, q: vec3f, f: vec3f) -> vec3f { return ${sb}(b, q, f); }`,
+        `fn gridTriRailRow(k: u32, q: f32, fK: f32, fRight: f32, first: vec3f, last: vec3f) -> vec3f { return ${tr}(k, q, fK, fRight, first, last); }`,
+        `fn sparseQuadRails(flags: u32, cellEdges: vec4u) -> vec2u { return ${sr}(flags, cellEdges); }`,
+        `fn gradeSparseQuad(flags: u32, uv: vec2f, knots: vec2f) -> vec2f { return ${sg}(flags, uv, knots); }`,
+        `fn edgeKnotBlend(a: f32, b: f32, z: f32, j: u32) -> f32 { return ${ek}(a, b, z, j); }`,
+        `fn rmfArcFromTable(w0: f32, w1: f32, frac: f32, rev: bool, flipped: bool) -> f32 { return ${ra}(w0, w1, frac, rev, flipped); }`,
       ].join('\n');
     },
   },
@@ -268,13 +460,11 @@ fn frameModulateWireStroke(col: vec3f, distPx: vec3f, frequency: f32, lightWire:
     dedupeFrom: 'fast-patch-common',
     sources: ['shared/frame_patch_math.slang', 'shared/wgsl_sync_exports.slang'],
     wrap(decls) {
-      const cubSt = findByPrefix(decls, 'struct', 'FpCubic');
-      const cubFields = parseStructFields(cubSt.text);
       const cdSt = findByPrefix(decls, 'struct', 'FpOrgEdgeCD');
       const cdFields = parseStructFields(cdSt.text);
       const qcSt = findByPrefix(decls, 'struct', 'FpOrgQuadCore');
       const qcFields = parseStructFields(qcSt.text);
-      if (cubFields.length !== 4 || cdFields.length !== 2 || qcFields.length !== 3) {
+      if (cdFields.length !== 2 || qcFields.length !== 3) {
         throw new Error(`Unexpected FastPatch struct fields`);
       }
       const sd = findByPrefix(decls, 'fn', 'fpSampleOrgDensity').name;
@@ -282,14 +472,11 @@ fn frameModulateWireStroke(col: vec3f, distPx: vec3f, frequency: f32, lightWire:
       const b0 = findByPrefix(decls, 'fn', 'fpOrgLoadB0').name;
       const b3 = findByPrefix(decls, 'fn', 'fpOrgLoadB3').name;
       const cd = findByPrefix(decls, 'fn', 'fpOrgEdgeCD').name;
-      const lag = findByPrefix(decls, 'fn', 'fpLagrange5').name;
       const tri = findByPrefix(decls, 'fn', 'fpEvalOrgTriPosRaw').name;
       const quad = findByPrefix(decls, 'fn', 'fpEvalOrgQuadCore').name;
       return [
         `struct OrgEdgeCD { d0: vec3f, d1: vec3f };`,
         `struct OrgQuadCore { pos: vec3f, du: vec3f, dv: vec3f };`,
-        `fn toFpCubic(c: array<vec3f, 4>) -> ${cubSt.name} { return ${cubSt.name}(c[0], c[1], c[2], c[3]); }`,
-        `fn fromFpCubic(c: ${cubSt.name}) -> array<vec3f, 4> { return array<vec3f, 4>(c.${cubFields[0].name}, c.${cubFields[1].name}, c.${cubFields[2].name}, c.${cubFields[3].name}); }`,
         `fn toFpEdgeCD(cd: OrgEdgeCD) -> ${cdSt.name} { return ${cdSt.name}(cd.d0, cd.d1); }`,
         `fn fromFpEdgeCD(cd: ${cdSt.name}) -> OrgEdgeCD { return OrgEdgeCD(cd.${cdFields[0].name}, cd.${cdFields[1].name}); }`,
         `fn orgSampleDensity(d0: vec4f, d1: vec4f, d2: vec4f, d3: vec4f, fraction: f32, reversed: bool) -> f32 { return ${sd}(d0, d1, d2, d3, fraction, reversed); }`,
@@ -297,7 +484,6 @@ fn frameModulateWireStroke(col: vec3f, distPx: vec3f, frequency: f32, lightWire:
         `fn orgLoadB0(cPrev: array<vec3f, 4>, cCur: array<vec3f, 4>) -> vec3f { return ${b0}(toFpCubic(cPrev), toFpCubic(cCur)); }`,
         `fn orgLoadB3(cCur: array<vec3f, 4>, cNext: array<vec3f, 4>) -> vec3f { return ${b3}(toFpCubic(cCur), toFpCubic(cNext)); }`,
         `fn orgEdgeCD(cPrev: array<vec3f, 4>, cCur: array<vec3f, 4>, cNext: array<vec3f, 4>) -> OrgEdgeCD { return fromFpEdgeCD(${cd}(toFpCubic(cPrev), toFpCubic(cCur), toFpCubic(cNext))); }`,
-        `fn orgLagrange5(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, p4: vec3f, t: f32) -> vec3f { return ${lag}(p0, p1, p2, p3, p4, t); }`,
         `fn evalOrgTriPosRaw(c0: array<vec3f, 4>, c1: array<vec3f, 4>, c2: array<vec3f, 4>, cd0: OrgEdgeCD, cd1: OrgEdgeCD, cd2: OrgEdgeCD, w1: f32, w2: f32) -> vec3f { return ${tri}(toFpCubic(c0), toFpCubic(c1), toFpCubic(c2), toFpEdgeCD(cd0), toFpEdgeCD(cd1), toFpEdgeCD(cd2), w1, w2); }`,
         `fn evalOrgQuadCore(c0: array<vec3f, 4>, c1: array<vec3f, 4>, c2: array<vec3f, 4>, c3: array<vec3f, 4>, uIn: f32, vIn: f32) -> OrgQuadCore { let r = ${quad}(toFpCubic(c0), toFpCubic(c1), toFpCubic(c2), toFpCubic(c3), uIn, vIn); return OrgQuadCore(r.${qcFields[0].name}, r.${qcFields[1].name}, r.${qcFields[2].name}); }`,
       ].join('\n');
@@ -427,10 +613,10 @@ function compileModuleTargetWgsl(slangc, target) {
 
   const body = kept.join('\n\n').trim();
   checkWgslHygiene(body, target.id);
-  return { body, emittedFnSigs: new Map() };
+  return { body, emittedFnSigs: new Map(), emittedStructs: new Map() };
 }
 
-function compileTargetWgsl(slangc, target, priorFnSigs) {
+function compileTargetWgsl(slangc, target, prior) {
   if (target.kind === 'module') return compileModuleTargetWgsl(slangc, target);
   const raw = execFileSync(slangc, [
     EXPORTS_SLANG,
@@ -443,7 +629,11 @@ function compileTargetWgsl(slangc, target, priorFnSigs) {
   const allDecls = splitTopLevelDecls(raw);
   const kept = [];
   const emittedFnSigs = new Map();
-  const wrappers = target.wrap(allDecls);
+  const emittedStructs = new Map();
+  const priorFnSigs = prior?.emittedFnSigs || null;
+  const priorStructs = prior?.emittedStructs || null;
+  const structFieldRenames = new Map();
+  let wrappers = target.wrap(allDecls);
   // Slang can emit unused helpers such as generated struct constructors.
   // Follow calls from the public wrappers, preserving the original declaration order.
   const helpers = new Map(allDecls.filter(d => d.kind === 'fn').map(d => [d.name, d.text]));
@@ -456,10 +646,35 @@ function compileTargetWgsl(slangc, target, priorFnSigs) {
     }
   }
   visitCalls(wrappers);
+  const otherStructFieldNames = new Set();
+  for (const d of allDecls) {
+    if (d.kind !== 'struct' || /^Sync/.test(d.name)) continue;
+    if (priorStructs && priorStructs.has(d.name)) continue;
+    for (const f of parseStructFields(d.text)) otherStructFieldNames.add(f.name);
+  }
   for (const d of allDecls) {
     if (d.kind === 'var') continue;
     if (d.kind === 'struct' && /^Sync/.test(d.name)) continue;
     if (d.kind === 'fn' && !used.has(d.name)) continue;
+    if (d.kind === 'struct' && priorStructs && priorStructs.has(d.name)) {
+      const got = parseStructFields(d.text);
+      const exp = priorStructs.get(d.name);
+      const sameLayout = got.length === exp.length && got.every((f, i) =>
+        f.type === exp[i].type && f.name.replace(/_\d+$/, '') === exp[i].name.replace(/_\d+$/, '')
+      );
+      if (!sameLayout) {
+        throw new Error(`Deduplicated struct mismatch for ${d.name} in ${target.id}: ${JSON.stringify(got)} vs ${JSON.stringify(exp)}`);
+      }
+      for (let i = 0; i < got.length; i++) {
+        if (got[i].name !== exp[i].name) {
+          if (otherStructFieldNames.has(got[i].name)) {
+            throw new Error(`Ambiguous deduplicated struct field rename ${got[i].name} -> ${exp[i].name} in ${target.id}`);
+          }
+          structFieldRenames.set(got[i].name, exp[i].name);
+        }
+      }
+      continue;
+    }
     if (d.kind === 'fn' && priorFnSigs && priorFnSigs.has(d.name)) {
       const got = fnTypeSig(d.text);
       const exp = priorFnSigs.get(d.name);
@@ -468,13 +683,18 @@ function compileTargetWgsl(slangc, target, priorFnSigs) {
       }
       continue;
     }
+    if (d.kind === 'struct') emittedStructs.set(d.name, parseStructFields(d.text));
     if (d.kind === 'fn') emittedFnSigs.set(d.name, fnTypeSig(d.text));
     kept.push(compactWgslDecl(d.text));
   }
 
-  const body = [...kept, wrappers].join('\n\n').trim();
+  let body = [...kept, wrappers].join('\n\n').trim();
+  if (structFieldRenames.size > 0) {
+    const pattern = new RegExp(`\\.(${[...structFieldRenames.keys()].join('|')})\\b`, 'g');
+    body = body.replace(pattern, (_, name) => '.' + structFieldRenames.get(name));
+  }
   checkWgslHygiene(body, target.id);
-  return { body, emittedFnSigs };
+  return { body, emittedFnSigs, emittedStructs };
 }
 
 function checkWgslHygiene(body, label) {
@@ -549,7 +769,7 @@ export function syncSlangWgsl({ write = false, requireCompiler = false } = {}) {
   const htmlRaw = readFileSync(HTML_PATH, 'utf8');
   const eol = htmlRaw.includes('\r\n') ? '\r\n' : '\n';
   let nextHtml = htmlRaw;
-  const fnSigsByTarget = new Map();
+  const emittedByTarget = new Map();
   const blocks = [];
   const drifts = [];
 
@@ -559,9 +779,9 @@ export function syncSlangWgsl({ write = false, requireCompiler = false } = {}) {
     checkWgslHygiene(existing.body, target.id);
 
     if (slangc) {
-      const priorSigs = target.dedupeFrom ? fnSigsByTarget.get(target.dedupeFrom) : null;
-      const { body, emittedFnSigs } = compileTargetWgsl(slangc, target, priorSigs);
-      fnSigsByTarget.set(target.id, emittedFnSigs);
+      const prior = target.dedupeFrom ? emittedByTarget.get(target.dedupeFrom) : null;
+      const { body, emittedFnSigs, emittedStructs } = compileTargetWgsl(slangc, target, prior);
+      emittedByTarget.set(target.id, { emittedFnSigs, emittedStructs });
       const rendered = renderMarkedBlock(target.id, slangHash, body, eol);
       const currentSlice = nextHtml.slice(existing.start, existing.end);
       const drifted = currentSlice !== rendered;

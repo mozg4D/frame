@@ -143,6 +143,345 @@ void GpuProfiler::readCompleted(u32 frameIdx) {
 }
 
 // =============================================================================
+// Dx12Context::GpuHeapAllocator
+// =============================================================================
+
+void Dx12Context::GpuHeapAllocator::init(ID3D12Device10* device) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& pool : pools_) {
+        for (auto& block : pool.blocks) {
+            block.heap.Reset();
+            block.capacity  = 0;
+            block.freeBytes = 0;
+            block.freeRanges.clear();
+        }
+        pool.blocks.clear();
+    }
+    device_ = device;
+
+    pools_[kPoolDefaultBuffers] = {
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+        L"FrameHeap_DefaultBuffers",
+        {}
+    };
+    pools_[kPoolUploadBuffers] = {
+        D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+        L"FrameHeap_UploadBuffers",
+        {}
+    };
+    pools_[kPoolReadbackBuffers] = {
+        D3D12_HEAP_TYPE_READBACK,
+        D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+        L"FrameHeap_ReadbackBuffers",
+        {}
+    };
+    pools_[kPoolDefaultTextures] = {
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+        L"FrameHeap_DefaultTextures",
+        {}
+    };
+    pools_[kPoolDefaultRtDsTex] = {
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+        L"FrameHeap_DefaultRtDsTex",
+        {}
+    };
+}
+
+void Dx12Context::GpuHeapAllocator::shutdown() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& pool : pools_) {
+        for (auto& block : pool.blocks) {
+            block.heap.Reset();
+            block.capacity  = 0;
+            block.freeBytes = 0;
+            block.freeRanges.clear();
+        }
+        pool.blocks.clear();
+    }
+    device_ = nullptr;
+}
+
+u32 Dx12Context::GpuHeapAllocator::selectPool(D3D12_HEAP_TYPE heapType, bool isBuffer, bool isRtDs) {
+    if (isBuffer) {
+        switch (heapType) {
+            case D3D12_HEAP_TYPE_DEFAULT:  return kPoolDefaultBuffers;
+            case D3D12_HEAP_TYPE_UPLOAD:   return kPoolUploadBuffers;
+            case D3D12_HEAP_TYPE_READBACK: return kPoolReadbackBuffers;
+            default:                       return kInvalidU32;
+        }
+    }
+    if (heapType == D3D12_HEAP_TYPE_DEFAULT) {
+        return isRtDs ? kPoolDefaultRtDsTex : kPoolDefaultTextures;
+    }
+    return kInvalidU32;
+}
+
+bool Dx12Context::GpuHeapAllocator::trySuballocate(u32 poolIndex,
+                                                   u64 size,
+                                                   u64 alignment,
+                                                   GpuAllocation& outAlloc,
+                                                   ComPtr<ID3D12Heap>& outHeap) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!device_ || poolIndex >= kPoolCount) return false;
+    Pool& pool = pools_[poolIndex];
+
+    // Best-fit search across active blocks in this pool (preferring smallest fitting range / exact fit).
+    u32    bestBlockIdx      = kInvalidU32;
+    size_t bestRangeIdx      = 0;
+    u64    bestRangeSize     = UINT64_MAX;
+    u64    bestAlignedOffset = 0;
+    u64    bestPadding       = 0;
+
+    for (u32 b = 0; b < static_cast<u32>(pool.blocks.size()); ++b) {
+        const HeapBlock& block = pool.blocks[b];
+        if (!block.active() || block.freeBytes < size) continue;
+        for (size_t r = 0; r < block.freeRanges.size(); ++r) {
+            const FreeRange& fr = block.freeRanges[r];
+            if (fr.size < size) continue;
+            const u64 rem     = fr.offset & (alignment - 1ull);
+            const u64 padding = (rem == 0ull) ? 0ull : (alignment - rem);
+            if (padding > fr.size || (fr.size - padding) < size) continue;
+            if (fr.size < bestRangeSize) {
+                bestBlockIdx      = b;
+                bestRangeIdx      = r;
+                bestRangeSize     = fr.size;
+                bestAlignedOffset = fr.offset + padding;
+                bestPadding       = padding;
+                if (padding == 0ull && fr.size == size) break;
+            }
+        }
+        if (bestBlockIdx != kInvalidU32 && bestPadding == 0ull && bestRangeSize == size) break;
+    }
+
+    if (bestBlockIdx == kInvalidU32) {
+        D3D12_HEAP_DESC hd{};
+        hd.SizeInBytes                     = kBlockSizeBytes;
+        hd.Properties.Type                 = pool.heapType;
+        hd.Properties.CPUPageProperty      = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+        hd.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+        hd.Properties.CreationNodeMask     = 1;
+        hd.Properties.VisibleNodeMask      = 1;
+        hd.Alignment                       = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        hd.Flags                           = pool.heapFlags;
+
+        ComPtr<ID3D12Heap> newHeap;
+        if (FAILED(device_->CreateHeap(&hd, IID_PPV_ARGS(&newHeap))) || !newHeap) {
+            return false;
+        }
+        if (pool.debugName) newHeap->SetName(pool.debugName);
+
+        // Reuse an inactive block slot if previously reclaimed so live blockIndex handles stay stable.
+        u32 slotIdx = kInvalidU32;
+        for (u32 b = 0; b < static_cast<u32>(pool.blocks.size()); ++b) {
+            if (!pool.blocks[b].active()) {
+                slotIdx = b;
+                break;
+            }
+        }
+        if (slotIdx == kInvalidU32) {
+            FRAME_ASSERT(pool.blocks.size() < static_cast<size_t>(kInvalidU32));
+            slotIdx = static_cast<u32>(pool.blocks.size());
+            pool.blocks.emplace_back();
+        }
+
+        HeapBlock& newBlock = pool.blocks[slotIdx];
+        newBlock.heap       = std::move(newHeap);
+        newBlock.capacity   = kBlockSizeBytes;
+        newBlock.freeBytes  = kBlockSizeBytes;
+        newBlock.freeRanges.clear();
+        newBlock.freeRanges.push_back(FreeRange{0ull, kBlockSizeBytes});
+
+        bestBlockIdx      = slotIdx;
+        bestRangeIdx      = 0;
+        bestAlignedOffset = 0ull;
+        bestPadding       = 0ull;
+    }
+
+    HeapBlock& block   = pool.blocks[bestBlockIdx];
+    FreeRange& fr      = block.freeRanges[bestRangeIdx];
+    const u64 trailing = fr.size - bestPadding - size;
+
+    if (bestPadding == 0ull && trailing == 0ull) {
+        block.freeRanges.erase(block.freeRanges.begin() + static_cast<std::ptrdiff_t>(bestRangeIdx));
+    } else if (bestPadding == 0ull) {
+        fr.offset = bestAlignedOffset + size;
+        fr.size   = trailing;
+    } else if (trailing == 0ull) {
+        fr.size = bestPadding;
+    } else {
+        fr.size = bestPadding;
+        block.freeRanges.insert(
+            block.freeRanges.begin() + static_cast<std::ptrdiff_t>(bestRangeIdx + 1),
+            FreeRange{bestAlignedOffset + size, trailing});
+    }
+
+    block.freeBytes -= size;
+
+    outAlloc.poolIndex  = poolIndex;
+    outAlloc.blockIndex = bestBlockIdx;
+    outAlloc.offset     = bestAlignedOffset;
+    outAlloc.size       = size;
+    outHeap             = block.heap;
+    return true;
+}
+
+HRESULT Dx12Context::GpuHeapAllocator::createResource(D3D12_HEAP_TYPE heapType,
+                                                      const D3D12_RESOURCE_DESC1& desc,
+                                                      D3D12_BARRIER_LAYOUT initialLayout,
+                                                      const D3D12_CLEAR_VALUE* clearValue,
+                                                      ComPtr<ID3D12Resource>& outResource,
+                                                      GpuAllocation& outAllocation) {
+    outResource.Reset();
+    outAllocation.reset();
+    if (!device_) return E_FAIL;
+
+    auto createCommitted = [&]() -> HRESULT {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type                 = heapType;
+        hp.CPUPageProperty      = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+        hp.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+        hp.CreationNodeMask     = 1;
+        hp.VisibleNodeMask      = 1;
+        return device_->CreateCommittedResource3(
+            &hp,
+            D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+            &desc,
+            initialLayout,
+            clearValue,
+            nullptr,
+            0,
+            nullptr,
+            IID_PPV_ARGS(&outResource));
+    };
+
+    const bool isBuffer = (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+    const bool isRtDs   = !isBuffer &&
+        ((desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0);
+
+    // RT/DS textures always use committed allocations so viewport resize immediately returns VRAM to the OS.
+    if (isRtDs) {
+        return createCommitted();
+    }
+
+    const u32 poolIndex = selectPool(heapType, isBuffer, isRtDs);
+    if (poolIndex == kInvalidU32) {
+        return createCommitted();
+    }
+
+    D3D12_RESOURCE_ALLOCATION_INFO1 allocInfo1{};
+    const D3D12_RESOURCE_ALLOCATION_INFO allocInfo =
+        device_->GetResourceAllocationInfo2(0, 1, &desc, &allocInfo1);
+    if (allocInfo.SizeInBytes == UINT64_MAX || allocInfo.SizeInBytes == 0) {
+        return createCommitted();
+    }
+
+    const u64 alignment = (allocInfo.Alignment != 0)
+        ? allocInfo.Alignment
+        : static_cast<u64>(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+    const bool pow2Align = (alignment & (alignment - 1ull)) == 0ull;
+
+    if (allocInfo.SizeInBytes >= kDedicatedThreshold ||
+        !pow2Align ||
+        alignment > static_cast<u64>(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)) {
+        return createCommitted();
+    }
+
+    GpuAllocation alloc{};
+    ComPtr<ID3D12Heap> heap;
+    if (!trySuballocate(poolIndex, allocInfo.SizeInBytes, alignment, alloc, heap)) {
+        return createCommitted();
+    }
+
+    const HRESULT hr = device_->CreatePlacedResource2(
+        heap.Get(),
+        alloc.offset,
+        &desc,
+        initialLayout,
+        clearValue,
+        0,
+        nullptr,
+        IID_PPV_ARGS(&outResource));
+    if (FAILED(hr)) {
+        heap.Reset();
+        free(alloc);
+        return createCommitted();
+    }
+
+    outAllocation = alloc;
+    return S_OK;
+}
+
+void Dx12Context::GpuHeapAllocator::free(const GpuAllocation& alloc) {
+    if (!alloc.valid()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (alloc.poolIndex >= kPoolCount) return;
+    Pool& pool = pools_[alloc.poolIndex];
+    if (alloc.blockIndex >= pool.blocks.size()) return;
+    HeapBlock& block = pool.blocks[alloc.blockIndex];
+    if (!block.active()) return;
+
+    FRAME_ASSERT(alloc.offset <= block.capacity && alloc.size <= block.capacity - alloc.offset);
+    const u64 begin = alloc.offset;
+    const u64 end   = alloc.offset + alloc.size;
+
+    auto it = std::lower_bound(
+        block.freeRanges.begin(),
+        block.freeRanges.end(),
+        begin,
+        [](const FreeRange& r, u64 off) { return r.offset < off; });
+
+    if (it != block.freeRanges.begin()) {
+        const auto prev = it - 1;
+        FRAME_ASSERT_MSG(prev->offset + prev->size <= begin, "GpuHeapAllocator double-free or overlap (prev)");
+    }
+    if (it != block.freeRanges.end()) {
+        FRAME_ASSERT_MSG(end <= it->offset, "GpuHeapAllocator double-free or overlap (next)");
+    }
+
+    const bool mergePrev = (it != block.freeRanges.begin()) && ((it - 1)->offset + (it - 1)->size == begin);
+    const bool mergeNext = (it != block.freeRanges.end()) && (end == it->offset);
+
+    if (mergePrev && mergeNext) {
+        (it - 1)->size += alloc.size + it->size;
+        block.freeRanges.erase(it);
+    } else if (mergePrev) {
+        (it - 1)->size += alloc.size;
+    } else if (mergeNext) {
+        it->offset = begin;
+        it->size  += alloc.size;
+    } else {
+        block.freeRanges.insert(it, FreeRange{begin, alloc.size});
+    }
+
+    block.freeBytes += alloc.size;
+    FRAME_ASSERT(block.freeBytes <= block.capacity);
+
+    // Reclaim empty blocks when another empty block exists (at most 1 empty warm block per pool)
+    // or another block already has >= kDedicatedThreshold free space, returning peak VRAM to Windows.
+    if (block.isEmpty()) {
+        bool releaseThisBlock = false;
+        for (u32 i = 0; i < static_cast<u32>(pool.blocks.size()); ++i) {
+            if (i == alloc.blockIndex) continue;
+            const HeapBlock& other = pool.blocks[i];
+            if (other.active() && (other.isEmpty() || other.freeBytes >= kDedicatedThreshold)) {
+                releaseThisBlock = true;
+                break;
+            }
+        }
+        if (releaseThisBlock) {
+            block.heap.Reset();
+            block.capacity  = 0;
+            block.freeBytes = 0;
+            block.freeRanges.clear();
+        }
+    }
+}
+
+// =============================================================================
 // Dx12Context
 // =============================================================================
 
@@ -336,7 +675,7 @@ bool Dx12Context::init(const Dx12InitOptions& opts) {
         }
     }
 
-    // Attach NVIDIA Streamline (Manual Hooking: keep native device for D3D12MA/barriers, proxy only queue/swapchain hooks)
+    // Attach NVIDIA Streamline (Manual Hooking: keep native device for heap allocation/barriers, proxy only queue/swapchain hooks)
     streamline_ = opts.streamline;
     if (streamline_ && streamline_->caps().initialized) {
         if (streamline_->attachDevice(adapter_.Get(), device_.Get())) {
@@ -378,12 +717,8 @@ bool Dx12Context::init(const Dx12InitOptions& opts) {
     makeQueue(D3D12_COMMAND_LIST_TYPE_COMPUTE, L"FrameComputeQueue", computeQueue_, false);
     makeQueue(D3D12_COMMAND_LIST_TYPE_COPY,    L"FrameCopyQueue",    copyQueue_,    false);
 
-    // Create D3D12MA allocator
-    D3D12MA::ALLOCATOR_DESC allocDesc{};
-    allocDesc.pDevice  = device_.Get();
-    allocDesc.pAdapter = adapter_.Get();
-    allocDesc.Flags    = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
-    DX_CHECK(D3D12MA::CreateAllocator(&allocDesc, &allocator_));
+    // Initialize custom DX12 ID3D12Heap sub-allocator
+    heapAllocator_.init(device_.Get());
 
     // Unified Descriptor Heaps (SM 6.6 Bindless)
     cbvSrvUavHeap_.init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 65536, true);
@@ -515,7 +850,7 @@ void Dx12Context::shutdown() {
     rtvHeap_.shutdown();
     cbvSrvUavHeap_.shutdown();
 
-    allocator_.Reset();
+    heapAllocator_.shutdown();
     copyQueue_.Reset();
     computeQueue_.Reset();
     nativeDirectQueue_ = nullptr;
@@ -689,7 +1024,8 @@ void Dx12Context::releaseBufferImmediate(GpuBuffer& buf) {
         buf.uavIndex = kInvalidU32;
     }
     buf.resource.Reset();
-    buf.allocation.Reset();
+    heapAllocator_.free(buf.allocation);
+    buf.allocation.reset();
     buf.sizeBytes = 0;
 }
 
@@ -703,7 +1039,8 @@ void Dx12Context::releaseTextureImmediate(GpuTexture& tex) {
     tex.mipSrvIndices.clear();
     tex.mipUavIndices.clear();
     tex.resource.Reset();
-    tex.allocation.Reset();
+    heapAllocator_.free(tex.allocation);
+    tex.allocation.reset();
     tex.width = tex.height = 0;
 }
 
@@ -719,7 +1056,8 @@ void Dx12Context::releaseRetiredItemImmediate(RetiredItem& item) {
     for (u32 idx : item.extraCbvSrvUavIndices) cbvSrvUavHeap_.free(idx);
     item.extraCbvSrvUavIndices.clear();
     item.resource.Reset();
-    item.allocation.Reset();
+    heapAllocator_.free(item.allocation);
+    item.allocation.reset();
 }
 
 void Dx12Context::computeRetirementFencesLocked(u64& outDirect, u64& outCompute, u64& outCopy) const {
@@ -822,9 +1160,6 @@ GpuBuffer Dx12Context::createBuffer(u64 sizeBytes, D3D12_HEAP_TYPE heapType, D3D
         out.sizeBytes = alignUp(out.sizeBytes, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT);
     }
 
-    D3D12MA::ALLOCATION_DESC allocDesc{};
-    allocDesc.HeapType = heapType;
-
     D3D12_RESOURCE_DESC1 rd{};
     rd.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
     rd.Alignment        = 0;
@@ -837,15 +1172,13 @@ GpuBuffer Dx12Context::createBuffer(u64 sizeBytes, D3D12_HEAP_TYPE heapType, D3D
     rd.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     rd.Flags            = flags;
 
-    DX_CHECK(allocator_->CreateResource3(
-        &allocDesc,
-        &rd,
+    DX_CHECK(heapAllocator_.createResource(
+        heapType,
+        rd,
         D3D12_BARRIER_LAYOUT_UNDEFINED,
         nullptr,
-        0,
-        nullptr,
-        &out.allocation,
-        IID_PPV_ARGS(&out.resource)));
+        out.resource,
+        out.allocation));
 
     if (debugName) out.resource->SetName(debugName);
 
@@ -905,7 +1238,7 @@ u32 Dx12Context::createRaytracingAsSrv(D3D12_GPU_VIRTUAL_ADDRESS location, u32 e
 }
 
 void Dx12Context::destroyBuffer(GpuBuffer& buf) {
-    if (!buf.resource && !buf.allocation && buf.srvIndex == kInvalidU32 && buf.uavIndex == kInvalidU32) {
+    if (!buf.resource && !buf.allocation.valid() && buf.srvIndex == kInvalidU32 && buf.uavIndex == kInvalidU32) {
         buf.mapped    = nullptr;
         buf.sizeBytes = 0;
         return;
@@ -920,7 +1253,8 @@ void Dx12Context::destroyBuffer(GpuBuffer& buf) {
     }
     RetiredItem item{};
     item.resource     = std::move(buf.resource);
-    item.allocation   = std::move(buf.allocation);
+    item.allocation   = buf.allocation;
+    buf.allocation.reset();
     item.mapped       = buf.mapped;
     item.srvIndex     = buf.srvIndex;
     item.uavIndex     = buf.uavIndex;
@@ -949,9 +1283,6 @@ GpuTexture Dx12Context::createTexture2D(u32 width,
     out.height    = height;
     out.mipLevels = mipLevels;
 
-    D3D12MA::ALLOCATION_DESC allocDesc{};
-    allocDesc.HeapType = D3D12_HEAP_TYPE_DEFAULT;
-
     D3D12_RESOURCE_DESC1 rd{};
     rd.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     rd.Width            = width;
@@ -970,22 +1301,20 @@ GpuTexture Dx12Context::createTexture2D(u32 width,
         initialLayout = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
     }
 
-    DX_CHECK(allocator_->CreateResource3(
-        &allocDesc,
-        &rd,
+    DX_CHECK(heapAllocator_.createResource(
+        D3D12_HEAP_TYPE_DEFAULT,
+        rd,
         initialLayout,
         clearValue,
-        0,
-        nullptr,
-        &out.allocation,
-        IID_PPV_ARGS(&out.resource)));
+        out.resource,
+        out.allocation));
 
     if (debugName) out.resource->SetName(debugName);
     return out;
 }
 
 void Dx12Context::destroyTexture(GpuTexture& tex) {
-    if (!tex.resource && !tex.allocation &&
+    if (!tex.resource && !tex.allocation.valid() &&
         tex.srvIndex == kInvalidU32 && tex.uavIndex == kInvalidU32 &&
         tex.rtvIndex == kInvalidU32 && tex.dsvIndex == kInvalidU32 &&
         tex.mipSrvIndices.empty() && tex.mipUavIndices.empty()) {
@@ -1002,7 +1331,8 @@ void Dx12Context::destroyTexture(GpuTexture& tex) {
     }
     RetiredItem item{};
     item.resource   = std::move(tex.resource);
-    item.allocation = std::move(tex.allocation);
+    item.allocation = tex.allocation;
+    tex.allocation.reset();
     item.srvIndex   = tex.srvIndex;
     item.uavIndex   = tex.uavIndex;
     item.rtvIndex   = tex.rtvIndex;

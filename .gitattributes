@@ -64,4 +64,3 @@ tests/scenes/spline-sample-cache-cages.value -text -diff
 tests/scenes/step/*.step -text -diff
 tests/scenes/step/*.stp -text -diff
 tests/scenes/svg/*.svg -text -diff
-tests/scenes/ведьма.obj filter=lfs diff=lfs merge=lfs -text

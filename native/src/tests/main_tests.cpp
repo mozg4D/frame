@@ -38,6 +38,7 @@
 #include "editor/plugin_host.hpp"
 #include "editor/scene_control_contract.hpp"
 #include "editor/view_state.hpp"
+#include "editor/navigation_index.hpp"
 #include "editor/render_diagnostics.hpp"
 #include "editor/selection_tools.hpp"
 #include "editor/transform_gizmo.hpp"
@@ -106,7 +107,6 @@
 #include "render/dxr_pathtracer.hpp"
 #endif
 #if !defined(FRAME_TEST_CPU_ONLY)
-#include "render/gpu_quad_patch.hpp"
 #include "render/gpu_spline_patch.hpp"
 #include "render/gpu_unite.hpp"
 #endif
@@ -2200,6 +2200,57 @@ static void testPhase4WorklistPaging(JobSystem& jobs, const std::filesystem::pat
 
 static void testEditorCoreGizmoCommandBus(JobSystem& jobs) {
     std::printf("[Test] Stage 2 Editor Core: CommandBus, Polar Decomposition, Gizmo, Click-Stack & Expr Parser ...\n");
+
+    // Exercise the packed viewport index independently of the Win32 and web adapters.
+    {
+        using namespace editor::view;
+        constexpr u32 n = 8193;
+        std::vector<SpatialBox> boxes(n);
+        std::vector<NavigationIndex::Node> nodes(spatial::medianNodeCount(n));
+        std::vector<u32> order(n), leaf(n), bits((n+31)/32), out(n);
+        NavigationIndex tree{boxes,nodes,order,leaf,bits};
+        for (u32 i=0; i<n; ++i) {
+            const Vec3d p{10000000.125 + (i % 53), static_cast<f64>(i % 17), 0};
+            boxes[i] = {p,p};
+        }
+        boxes.back().lo.x = std::numeric_limits<double>::quiet_NaN();
+        tree.build();
+        u32 maxDepth=0, maxLeaf=0, total=0;
+        for (u32 i=0; i<nodes.size(); ++i) {
+            const auto& cell=nodes[i];
+            total+=cell.count;
+            maxLeaf=std::max(maxLeaf,cell.count);
+            u32 depth=0;
+            for (u32 j=i; j; j=nodes[j].parent) ++depth;
+            maxDepth=std::max(maxDepth,depth);
+        }
+        CHECK(maxLeaf<=8 && maxDepth<=11 && total==n, "Median tree is balanced with ties and a nonfinite bound");
+        PickRay ray{{0,0,3.2},{0,0,-1},{10000000.125,0,0},1,0,10};
+        const auto hits = [&] {
+            return tree.query<true>(out,[&](const SpatialBox& box) {
+                return ray.intersects(box) ? ViewVolume::Partial : ViewVolume::Outside;
+            });
+        };
+        u32 count = hits(), seen = 0;
+        for (u32 i=0; i<n; ++i) {
+            if (i==n-1 || (i%53==0 && i%17==0)) {
+                CHECK(seen<count && out[seen]==i,"Ordered near-ray hits include uncertain leaves");
+                ++seen;
+            }
+        }
+        CHECK(seen==count, "No extra hits after precision-sensitive rejection");
+        boxes[0]=boxes[n-1]=boxes[1];
+        tree.refit(std::array{0u,n-1});
+        CHECK(hits()+2==count && nodes[0].box.finite(), "Refit removes invalid bounds and the previous winner");
+        SplineProjection p{Mat4d{},0,0,1,1,{},8,1};
+        p.frame.m[12]=-10000000.125;
+        CHECK(p.hit(p.project(boxes[1])), "Projected spline box includes floating-origin cancellation");
+        for (f64 v : {0.,-0.,SplineProjection::tiny,-SplineProjection::tiny,-1.,1.,1e-300,-1e20,std::numeric_limits<f64>::max(),-std::numeric_limits<f64>::max()}) {
+            const auto inf=std::numeric_limits<f64>::infinity();
+            CHECK(SplineProjection::up(v)>=std::nextafter(v,inf) &&
+                  SplineProjection::down(v)<=std::nextafter(v,-inf), "Outward rounding encloses the adjacent number");
+        }
+    }
 
     // 1. Finite arithmetic expression parser (Unicode minus, decimal comma, precedence, error rejection)
     f64 v = 0.0;
@@ -5480,11 +5531,11 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                         // C-124: mesh.edit rejects ParamSolid & Morph-Solve meshes, and adapts MorphTag in Modelling mode with Undo
                         const std::string tubeHex = scM.guids()[scM.toDense(tubeId)].toHex();
                         const std::string badMeshEditParam = editor::executeFrameAiJson(
-                            "{\"op\":\"call\",\"tool\":\"mesh.edit\",\"args\":{\"id\":\"" + tubeHex + "\",\"op\":\"subdivide\"}}",
+                            "{\"op\":\"call\",\"tool\":\"mesh.edit\",\"args\":{\"id\":\"" + tubeHex + "\",\"op\":\"addPoint\",\"edge\":\"0:1\",\"t\":0.5}}",
                             busM, scM);
                         if (MorphTag* mtS = scM.morphTag(eM)) mtS->mode = MorphMode::Solve;
                         const std::string badMeshEditSolve = editor::executeFrameAiJson(
-                            "{\"op\":\"call\",\"tool\":\"mesh.edit\",\"args\":{\"id\":\"" + eMH + "\",\"op\":\"subdivide\"}}",
+                            "{\"op\":\"call\",\"tool\":\"mesh.edit\",\"args\":{\"id\":\"" + eMH + "\",\"op\":\"addPoint\",\"edge\":\"0:1\",\"t\":0.5}}",
                             busM, scM);
                         if (MorphTag* mtMod = scM.morphTag(eM)) mtMod->mode = MorphMode::Modelling;
                         const size_t preModV = msM[scM.meshIndices()[scM.toDense(eM)]].positions.size();
@@ -6308,7 +6359,7 @@ static void testCoreIoAndCamerasAndGizmo(JobSystem& jobs) {
 
 #if !defined(FRAME_TEST_CPU_ONLY)
 static void testCoreDx12OrthoWireLightsAndPng(JobSystem& jobs, const std::filesystem::path& shaderDir) {
-    std::printf("[Test] Core Application DX12: Ortho Views, Wireframe-Only, Dynamic Lights, Generators in VisBuf/DXR & WIC PNG ...\n");
+    std::printf("[Test] Core Application DX12: Ortho Views, Wireframe-Only, Dynamic Lights, Generators in VisBuf/DXR & PNG Export ...\n");
 
     gpu::Dx12Context dx12;
     gpu::Dx12InitOptions opts{};
@@ -6430,10 +6481,10 @@ static void testCoreDx12OrthoWireLightsAndPng(JobSystem& jobs, const std::filesy
         CHECK(dxrRedPx > 1000, "DXR Path Tracer rendered Ortho Top + Symmetry TLAS + Dynamic Red Point Light NEE");
     }
 
-    // 4. WIC Lossless PNG Export verification
+    // 4. Lossless PNG Export verification (portable io::encodeRgbaPng)
     const auto pngPath = std::filesystem::temp_directory_path() / "frame_native_core_test.png";
     CHECK(render::VisBufRenderer::saveRgbaToPngFile(pngPath, tPane.width, tPane.height, rgbaRed),
-          "WIC saveRgbaToPngFile wrote PNG");
+          "saveRgbaToPngFile wrote PNG");
     {
         std::ifstream f(pngPath, std::ios::binary);
         u8 sig[8]{};
@@ -6444,7 +6495,7 @@ static void testCoreDx12OrthoWireLightsAndPng(JobSystem& jobs, const std::filesy
     std::error_code ec;
     std::filesystem::remove(pngPath, ec);
 
-    std::printf("  Core DX12 verified: OrthoTop+RedLight px=%u, WireOnly px=%u, QuadCopy & WIC PNG OK\n", redLitPx, wirePx);
+    std::printf("  Core DX12 verified: OrthoTop+RedLight px=%u, WireOnly px=%u, QuadCopy & PNG OK\n", redLitPx, wirePx);
 
     tPane.destroy(dx12);
     tComposite.destroy(dx12);
@@ -9439,7 +9490,7 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
 
 static void testStage39HtmlUiParity(JobSystem& jobs, const std::filesystem::path& repoRoot) {
     (void)jobs; (void)repoRoot;
-    std::printf("[Test] Stage 3.9 HTML UI Parity (Direct2D SVG Atlas, WebP Decode, DisplayUnits, ViewportRect, HTML Gizmo, VTK Export) ...\n");
+    std::printf("[Test] Stage 3.9 HTML UI Parity (Portable SVG Atlas, WebP Decode, DisplayUnits, ViewportRect, HTML Gizmo, VTK Export) ...\n");
 
 #if !defined(FRAME_TEST_CPU_ONLY)
     // 0. Native WebP decoder (libwebp) decodes built-in textures/tex-01.*.webp on all Windows machines
@@ -9458,7 +9509,7 @@ static void testStage39HtmlUiParity(JobSystem& jobs, const std::filesystem::path
         }
     }
 
-    // 1. Direct2D SVG rasterizer produces crisp non-zero pixels at native 1x and 2x DPI across HTML icon families
+    // 1. Portable SVG rasterizer produces crisp non-zero pixels at native 1x and 2x DPI across HTML icon families
     {
         const ui::IconId sampleIcons[] = {
             ui::IconId::NewFile,
@@ -9475,9 +9526,9 @@ static void testStage39HtmlUiParity(JobSystem& jobs, const std::filesystem::path
         for (ui::IconId id : sampleIcons) {
             u32 nz1 = 0, nz2 = 0;
             CHECK(ui::SvgIconAtlas::testRasterizeIconCpu(id, 1.0f, nz1) && nz1 > 8,
-                  "Direct2D SVG icon rasterized non-empty pixels at 1x DPI");
+                  "Portable SVG icon rasterized non-empty pixels at 1x DPI");
             CHECK(ui::SvgIconAtlas::testRasterizeIconCpu(id, 2.0f, nz2) && nz2 >= nz1 * 2u,
-                  "Direct2D SVG icon scaled crisply at 2x DPI");
+                  "Portable SVG icon scaled crisply at 2x DPI");
         }
         CHECK(ui::kBuiltinTextureFiles.size() == 32u, "All 32 built-in HTML textures cataloged");
         CHECK(ui::kMaterialPaletteHsl.size() == 21u, "Exact 7x3 HTML Material Palette cataloged");
@@ -9505,7 +9556,7 @@ static void testStage39HtmlUiParity(JobSystem& jobs, const std::filesystem::path
     }
 
 #else
-    reportUnavailable("Stage39: Windows WIC/WebP, Direct2D SVG atlas, native UI layout");
+    reportUnavailable("Stage39: Windows image/WebP decode, portable SVG atlas, native UI layout");
 #endif
     // 3. HTML Gizmo Screen-Plane Move & Uniform Center Scale hit-testing
     {
@@ -9553,7 +9604,7 @@ static void testStage39HtmlUiParity(JobSystem& jobs, const std::filesystem::path
               "VTK export->import preserved exact triangle count");
     }
 
-    std::printf("  Stage 3.9 HTML UI Parity verified (Direct2D SVG Atlas, 7 DisplayUnits, ViewportRect, HTML Gizmo, VTK Export)\n");
+    std::printf("  Stage 3.9 HTML UI Parity verified (Portable SVG Atlas, 7 DisplayUnits, ViewportRect, HTML Gizmo, VTK Export)\n");
 }
 
 static void testStage310FullCoreParity(JobSystem& jobs) {
@@ -12125,12 +12176,21 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
                 MaterialFaceTag mft{}; mft.tagUid = scG.allocateFreshGuid(); mft.materialId = blueId;
                 for (u32 f = 0; f < 12u; ++f) mft.faceIndices.push_back(f);
                 scG.setMaterialTags(m1, {mft});
-                CHECK(busG.dispatch("mesh.edit", {{"id", m1}, {"op", std::string("subdivide")}}).ok,
-                      "C-62 mesh.edit subdivide succeeds");
+                CHECK(busG.dispatch("mesh.edit", {{"id", m1}, {"op", std::string("addPoint")}, {"face", static_cast<i64>(0)},
+                                                  {"barycentric", Vec3d{0.25, 0.35, 0.4}}}).ok,
+                      "C-62 mesh.edit addPoint succeeds");
                 CHECK(scG.meshIndices()[scG.toDense(m1)] != sharedMi &&
                       mG[scG.meshIndices()[scG.toDense(m2)]].indices.size() / 3u == 12u &&
-                      scG.materialTags(m1) && scG.materialTags(m1)->front().faceIndices.size() == 48u,
-                      "C-62 shared slot COW isolates M2 and subdivide remaps all 48 face tags");
+                      scG.materialTags(m1) && scG.materialTags(m1)->front().faceIndices.size() == 14u,
+                      "C-62 shared slot COW isolates M2 and addPoint remaps all 14 face tags");
+                {
+                    CanonicalMesh subMesh{};
+                    CHECK(cad::subdivideMesh(cMesh, 1u, true, subMesh) && subMesh.indices.size() / 3u == 48u,
+                          "C-62 direct cad::subdivideMesh produces 48 triangles");
+                    const u32 m1Mi = scG.meshIndices()[scG.toDense(m1)];
+                    mG[m1Mi] = std::move(subMesh);
+                    scG.setMeshIndex(m1, m1Mi, mG[m1Mi].sphere);
+                }
                 CHECK(busG.dispatch("mesh.edit", {{"id", m2}, {"op", std::string("delete")},
                                                    {"faces", std::string("[0,1,2,3,4,5,6,7,8,9,10,11]")}}).ok,
                       "C-62 delete all faces succeeds");
@@ -13633,7 +13693,7 @@ static void testWave5UiIconsMaterialParity(JobSystem& jobs) {
         for (ui::IconId id : wave5Icons) {
             u32 nz = 0;
             CHECK(ui::SvgIconAtlas::testRasterizeIconCpu(id, 1.0f, nz) && nz > 8u,
-                  "Direct2D SVG rasterizes non-empty pixels for radial gradients, plugins & shader icons");
+                  "Portable SVG rasterizes non-empty pixels for radial gradients, plugins & shader icons");
         }
     }
 
@@ -13671,7 +13731,7 @@ static void testWave5UiIconsMaterialParity(JobSystem& jobs) {
               "EditorUiState & EditorHostEvent expose Wave 5 UV/LineCut modes");
     }
 #else
-    reportUnavailable("Wave5UiIconsMaterialParity: Windows Frame glyph atlas & Direct2D UI checks");
+    reportUnavailable("Wave5UiIconsMaterialParity: Windows Frame glyph atlas & native UI checks");
 #endif
 }
 
@@ -14738,18 +14798,15 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
             render::VisBufRenderer visBuf;
             render::DxrPathTracer  pt;
             render::Dx12SplinePatchGenerator gpuSpline;
-            render::Dx12QuadPatchSolver      gpuQuad;
 
             CHECK(visBuf.init(dx12, shaderDir, true), "W5.2 VisBufRenderer init with deferSecondaryPsos=true");
             const bool ptOk = pt.init(dx12, shaderDir, true);
             CHECK(gpuSpline.init(dx12, shaderDir, true), "W5.2 Dx12SplinePatchGenerator init with deferPsos=true");
-            CHECK(gpuQuad.init(dx12, shaderDir, true), "W5.2 Dx12QuadPatchSolver init with deferPsos=true");
 
             const u32 totalStages =
                 render::VisBufRenderer::kDeferredPsoCount +
                 (ptOk ? render::DxrPathTracer::kDeferredPsoCount : 0u) +
-                render::Dx12SplinePatchGenerator::kDeferredPsoCount +
-                render::Dx12QuadPatchSolver::kDeferredPsoCount;
+                render::Dx12SplinePatchGenerator::kDeferredPsoCount;
             u32 completed = 0u;
             i32 lastPct = -1;
             bool monotonic = true;
@@ -14768,8 +14825,6 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
             }
             for (u32 i = 0; i < render::Dx12SplinePatchGenerator::kDeferredPsoCount; ++i)
                 advanceStage([&]{ gpuSpline.compileDeferredPso(i); });
-            for (u32 i = 0; i < render::Dx12QuadPatchSolver::kDeferredPsoCount; ++i)
-                advanceStage([&]{ gpuQuad.compileDeferredPso(i); });
 
             CHECK(completed == totalStages && lastPct == 100 && monotonic,
                   "W5.2 idle DX12 shader precompiler compiles all deferred PSOs monotonically 0%->100%");
@@ -14783,7 +14838,6 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                   "W5.2 EditorUiState carries top-left shader precompile %");
 
             dx12.waitIdle();
-            gpuQuad.shutdown();
             gpuSpline.shutdown();
             pt.shutdown();
             visBuf.shutdown();
@@ -17726,6 +17780,16 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
                   "W6.3 OP-09.02 projected cubic refinement returns the midpoint at 45 degrees");
             CHECK(first.size() > 2 && first.data() == display.segment(0).data(),
                   "Unchanged hover and pick share the display samples");
+            const auto held = SplineDisplayPlan::resolve(6, 0, 7, true);
+            const auto replay = SplineDisplayPlan::resolve(0, 0, 7, true);
+            CHECK(held.count == 6 && !held.replay && replay.count == 7 && replay.replay &&
+                  SplineDisplayPlan::resolve(0, 0, 1).count == 1 &&
+                  SplineDisplayPlan::resolve(0, 0, 7).count == 0 &&
+                  SplineDisplayPlan::resolve(6, 9, 6, true).count == 9,
+                  "Held rows override stale CAD knots and Organic retains its own count");
+            spline_edit::SplineDisplayControls positive{}, negative{};
+            negative.points[0].x = -0.;
+            CHECK(positive == positive && !(positive == negative), "Display controls keep signed zero");
             const size_t expectedSize = first.size();
             const auto keep = circ.segments[0];
             circ.segments[0].ha = circ.segments[0].hb = {};
@@ -19517,7 +19581,7 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
                 }
                 const auto chkPngPath = std::filesystem::temp_directory_path() / "frame_w65_checker.png";
                 CHECK(render::VisBufRenderer::saveRgbaToPngFile(chkPngPath, 64u, 64u, chkRgba),
-                      "OP-13.06 Encode 64x64 checker PNG via WIC");
+                      "OP-13.06 Encode 64x64 checker PNG via io::encodeRgbaPng");
                 TextureAssetRecord chk{};
                 chk.path = chkPngPath.string();
                 chk.width = 64u; chk.height = 64u;
@@ -20100,6 +20164,28 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
             "{\"op\":\"call\",\"tool\":\"physics.inspect\",\"args\":{\"id\":\"" + spHex + "\"}}", bus, sc);
         CHECK(pInspJson.find("\"ok\":true") != std::string::npos,
               "OP-15.04 frameAI physics.inspect JSON call succeeds");
+
+        const auto config = editor::physics_edit::configuration(*sc.physicsTag(spId));
+        const auto record = hash::physicsConfig(config);
+        editor::physics_edit::PhysicsConfigMm decoded;
+        std::string error;
+        CHECK(hash::readPhysicsConfig(record, decoded, error) && editor::physics_edit::configsEqual(config, decoded),
+              "Physics editor records preserve named masses, units and analytic colliders");
+        const auto nativeRecord = hash::physicsConfig(sc, spId, *sc.physicsTag(spId), 1000.);
+        CHECK(hash::readPhysicsConfig(nativeRecord, decoded, error) && editor::physics_edit::configsEqual(config, decoded),
+              "Desktop HASH and editor records describe the same physics configuration");
+        auto masses = hash::FrameValue::makeObject();
+        masses.set(v0Key, hash::FrameValue::makeInt(2));
+        const auto editMass = [&] { return bus.dispatch("physics.setMasses", {{"id", spId}, {"masses", std::ref(masses)}}); };
+        CHECK(editMass().ok && sc.physicsTag(spId)->vertexMasses[0] == 2.,
+              "Physics commands accept typed integer masses");
+        CHECK(sc.undo() && sc.physicsTag(spId)->vertexMasses[0] == 0. && sc.redoDepth() == 1,
+              "Mass Undo restores the pin and preserves Redo");
+        masses.set(v0Key, hash::FrameValue::makeNumber(0.));
+        CHECK(editMass().ok && sc.redoDepth() == 1, "Repeated pin is an exact no-op");
+        masses.set("unknown-vertex", hash::FrameValue::makeNumber(1.));
+        CHECK(!editMass().ok && sc.redoDepth() == 1 && sc.redo() && sc.physicsTag(spId)->vertexMasses[0] == 2.,
+              "Unknown vertex fails before mutation and the previous physics command remains redoable");
     }
 
     // -------------------------------------------------------------------------
@@ -25997,6 +26083,10 @@ static void testU7aHashPlanAndFilePolicy(JobSystem& jobs) {
     // 1. validateHashDocumentPlan: valid doc, schema v2 reject, singular transform, 20k chain + cycle, XOR overlap, unknown object type
     {
         const Guid128 idA = mkGuid(1), idB = mkGuid(2), matId = mkGuid(3), assetId = mkGuid(4), tagId = mkGuid(5);
+        const std::array materials{MaterialMeta{matId}};
+        const std::string path = std::string(20000, 'p') + "/long file.png";
+        const std::array assets{AssetMeta{assetId, path}};
+        const std::array tags{TagMeta{tagId}};
         GlobalMeta gm{};
         gm.hasSchemaVersion = true;
         gm.schemaVersion = 1u;
@@ -26010,10 +26100,34 @@ static void testU7aHashPlanAndFilePolicy(JobSystem& jobs) {
         r1.matrixMm = Mat4d::identity();
         ValidationResult vr{};
         std::string err;
-        CHECK(validateHashDocumentPlan(gm, std::array{r0, r1}, {}, std::array{matId}, std::array{assetId}, std::array{tagId}, vr, &err) == Status::Ok &&
+        CHECK(validateHashDocumentPlan(gm, std::array{r0, r1}, {}, materials, assets, tags, vr, &err) == Status::Ok &&
               vr.resolvedTypes.size() == 2u && vr.resolvedTypes[0] == 1u && vr.resolvedTypes[1] == 0u &&
               vr.ignoredFeatures.size() == 1u && vr.ignoredFeatures[0].kind == IgnoredFeatureKind::ObjectType,
               "U7a validateHashDocumentPlan accepts valid hierarchy and records unknown object type");
+
+        const std::array detachedIds{assetId, Guid128{}};
+        const std::array detached{MaterialMeta{matId, {}, detachedIds, true}};
+        GlobalMeta external = gm;
+        external.allowExternalMapRefs = true;
+        CHECK(validateHashDocumentPlan(gm, std::array{r0}, {}, detached, {}, {}, vr, &err) == Status::InvalidMetadata &&
+              validateHashDocumentPlan(external, std::array{r0}, {}, detached, {}, {}, vr, &err) == Status::Ok,
+              "Only material stores that retain unresolved texture GUIDs may admit external map references");
+        const auto uvType = static_cast<u8>(hash::RecordType::Float32);
+        std::array rows{TagMeta{tagId, 0, matId, 1, 2, 5}, TagMeta{mkGuid(6)}, TagMeta{mkGuid(7)}};
+        rows[1].uvType = uvType;
+        CHECK(validateHashDocumentPlan(gm, std::array{r0, r1}, {}, materials, assets, rows, vr, &err) == Status::Ok &&
+              vr.tagRoles.size() == 3 && vr.tagRoles[0] == TagRole::Masked && vr.tagRoles[1] == TagRole::UV &&
+              vr.tagRoles[2] == TagRole::Missing && vr.requiredTriangles[0] == 11 && !vr.requiredTriangles[1],
+              "HASH plan retains ordered tags and computes exact mask coverage per mesh");
+        CHECK(!meshLayoutError(36, 132, 264, 2, 11) && meshLayoutError(36, 120, -1, 2, 11) &&
+              meshLayoutError(36, 132, 260, 2, 11) && meshLayoutError(36, 132, -1, 3, 11),
+              "HASH layout rejects mask overflow, wrong corner UV count and invalid indices");
+        rows[2].uvType = uvType;
+        CHECK(validateHashDocumentPlan(gm, std::array{r0}, {}, materials, assets, rows, vr, &err) == Status::InvalidMetadata,
+              "HASH rejects two UV layers on one owner");
+        const auto badPath = path + '\0';
+        CHECK(validateHashDocumentPlan(gm, std::array{r0}, {}, {}, std::array{AssetMeta{assetId, badPath}}, {}, vr, &err)
+                  == Status::InvalidMetadata, "HASH checks the full texture source beyond 16K");
 
         ObjectMetaRow light{};
         light.id = idA;
@@ -26070,11 +26184,17 @@ static void testU7aHashPlanAndFilePolicy(JobSystem& jobs) {
         withPr.pluginRecStart = 0u;
         withPr.pluginRecCount = 1u;
         PluginRecordDecl prObj{hash::K::type, 0u, true}; // idA ^ K::type overlaps native type slot!
-        CHECK(validateHashDocumentPlan(gm, std::array{withPr}, std::array{prObj}, std::array{matId}, {}, {}, vr, &err) == Status::PluginAddressOverlap,
+        CHECK(validateHashDocumentPlan(gm, std::array{withPr}, std::array{prObj}, materials, {}, {}, vr, &err) == Status::PluginAddressOverlap,
               "U7a validateHashDocumentPlan rejects plugin record colliding with native object field");
         PluginRecordDecl prMat{idA ^ (matId ^ hash::K::maps), 0u, true}; // idA ^ prMat.key == matId ^ K::maps!
-        CHECK(validateHashDocumentPlan(gm, std::array{withPr}, std::array{prMat}, std::array{matId}, {}, {}, vr, &err) == Status::PluginAddressOverlap,
+        CHECK(validateHashDocumentPlan(gm, std::array{withPr}, std::array{prMat}, materials, {}, {}, vr, &err) == Status::PluginAddressOverlap,
               "U7a validateHashDocumentPlan rejects plugin record colliding with native material field");
+        for (const auto& key : {assetId ^ hash::K::path, tagId ^ hash::K::uv, hash::K::version}) {
+            PluginRecordDecl overlap{idA ^ key, 0u, true};
+            CHECK(validateHashDocumentPlan(gm, std::array{withPr}, std::array{overlap}, {},
+                                          assets, tags, vr, &err) == Status::PluginAddressOverlap,
+                  "U7a file, tag and global addresses reserve their respective property names");
+        }
         PluginRecordDecl prNonFinite{mkGuid(99), 0u, false};
         CHECK(validateHashDocumentPlan(gm, std::array{withPr}, std::array{prNonFinite}, {}, {}, {}, vr, &err) == Status::InvalidMetadata,
               "U7a validateHashDocumentPlan rejects non-finite plugin record values");
@@ -26108,6 +26228,17 @@ static void testU7aHashPlanAndFilePolicy(JobSystem& jobs) {
             if (d.id == hash::K::camera && d.action == DiffAction::Record && globalKeyFieldName(d.globalFieldIdx) == "camera") sawCam = true;
         }
         CHECK(sawModA && sawAddB && sawCam, "U7a diffFileIndexes reports exact owner field mask, added owner and global camera record");
+
+        const std::vector<RecordSignatureRow> mixed = {
+            {hash::K::spline, "key"}, {idA ^ hash::K::spline, "owner"},
+            {idA ^ hash::K::light, "owner light"}, {idB, "asset"},
+        };
+        diffFileIndexes({}, std::array{idA}, mixed, std::array{idA}, diff);
+        CHECK(diff.size() == 3u && diff[0].id == idA && diff[0].fieldMask == ((1u << 7) | (1u << 12)) &&
+              ownerDiffFieldName(7) == "spline" && ownerDiffFieldName(12) == "light" &&
+              diff[1].id == hash::K::spline && diff[1].globalFieldIdx == 0 && globalKeyFieldName(0) == "spline" &&
+              diff[2].id == idB && globalKeyFieldName(diff[2].globalFieldIdx) == "asset or property",
+              "U7a global key slots and owner field bits remain distinct");
     }
 
     // 3. planExportSubset: transitive dependencies, promoted root + inherited material, BFS visitOrder vs authored keptSlots, AuthorClosure + retired tombstones
@@ -26227,10 +26358,17 @@ static void testU7aHashPlanAndFilePolicy(JobSystem& jobs) {
               validateFileRequest("delete", &err) == FileError::InvalidArgument,
               "U7a export, export.read and file.request policies enforce exact bounds");
 
-        const auto syncConflict = evaluateProjectSync(true, true, true, false, "v1", "v2", "", "", &err);
+        const auto syncConflict = evaluateProjectSync(true, true, false, false, "v1", "v2", "", "", &err);
+        const auto unbound = evaluateProjectSync(false, false, false, true, {}, {}, {}, {}, &err);
+        const auto reviewed = evaluateProjectSync(true, false, false, true, "v1", "v1", "v1", "v1", &err);
+        const auto discard = evaluateProjectSync(true, true, false, true, "v1", "v1", "v1", "v1", &err);
+        const auto external = evaluateProjectSync(true, false, true, false, {}, {}, {}, {}, &err);
+        CHECK(unbound.error == FileError::FileTargetRequired && !reviewed.shouldReload &&
+              !discard.diskChanged && discard.shouldReload && external.diskChanged && external.shouldReload,
+              "File sync distinguishes missing bindings, clean reload, local discard and a host change notification");
         const auto syncReloadBad = evaluateProjectSync(true, false, true, true, "v1", "v2", "stale", "v2", &err);
         const auto syncReloadOk = evaluateProjectSync(true, false, true, true, "v1", "v2", "v1", "v2", &err);
-        CHECK(syncConflict.error == FileError::FileConflict && syncConflict.isConflict &&
+        CHECK(syncConflict.error == FileError::FileConflict && syncConflict.isConflict && syncConflict.diskChanged &&
               syncReloadBad.error == FileError::FileConflict &&
               syncReloadOk.error == FileError::Ok && syncReloadOk.shouldReload,
               "U7a evaluateProjectSync enforces conflict and CAS reload tokens");
@@ -30585,7 +30723,13 @@ static void testSharedPwaCore(JobSystem& jobs) {
             km100.hasTin = true; km100.tinMask = 7u; km100.tin = {100.0/3.0, 100.0/3.0, 100.0/3.0};
             km100.hasHin = true; km100.hinMask = 7u; km100.hin = {0.0, 0.0, 0.0};
             cme.keys = {km0, km100};
-            mp.curveMeta = {cme};
+            MorphCurveMetaEntry external;
+            external.path = "point:" + (mt.polygonVertexIds.empty() ? std::string("1") : mt.polygonVertexIds[1]);
+            for (const f64 f : {-.125, 25.125, 25.125000001, 4294967297.5}) {
+                auto& key = external.keys.emplace_back();
+                key.frame = f;
+            }
+            mp.curveMeta = {cme, external};
             mt.poses.push_back(std::move(mp));
 
             std::vector<u8> hashBlob;
@@ -30604,10 +30748,30 @@ static void testSharedPwaCore(JobSystem& jobs) {
                   !mt2->poses[0].curveMeta.empty() &&
                   std::abs(mt2->poses[0].curveMeta[0].keys[0].hout[1] - 0.08) < 1e-12,
                   "Phase 5a HASH round-trip preserves curveMeta hout meter<->mm scaling");
+            const auto& metadata = mt2->poses[0].curveMeta;
+            CHECK(metadata.size() == 2 && metadata[1].keys.size() == external.keys.size() &&
+                  std::equal(external.keys.begin(), external.keys.end(), metadata[1].keys.begin(),
+                             [](const auto& a, const auto& b) { return a.frame == b.frame; }),
+                  "HASH preserves exact Morph frame positions, including external and adjacent keys");
             const u32 mi2 = mSc2.meshIndices()[mSc2.toDense(me2)];
             CHECK(mi2 < mMs2.size() && mt2->evaluatePolygon(mMs2[mi2]) &&
                   mMs2[mi2].positions.size() == 3u && std::abs(mMs2[mi2].positions[0].y - 0.08f) < 1e-5f,
                   "Phase 5a nativeCurves evaluated midpoint equals 0.08 m (80 mm) after HASH reload");
+
+            auto& trajectory = mt2->poses[0];
+            const f64 amounts[] = {trajectory.keys[0].q, trajectory.keys[1].q};
+            CHECK(editor::morph_edit::updatePoseTracks(0., 100., 0., 200., amounts, trajectory.curveMeta,
+                                                       nullptr, &hErr) == editor::morph_edit::Status::Ok,
+                  "Changing the Morph interval preserves authored positions");
+            trajectory.maxWeight = 200.;
+            trajectory.weight = 25.;
+            CHECK(trajectory.curveMeta[0].keys[1].frame == 50. &&
+                  trajectory.curveMeta[0].keys[0].tout[1] == 50. / 3. &&
+                  trajectory.curveMeta[1].keys[0].frame == -.0625 &&
+                  trajectory.curveMeta[1].keys[3].frame == 2147483648.75 &&
+                  mt2->evaluatePolygon(mMs2[mi2]) &&
+                  std::abs(mMs2[mi2].positions[0].y - .08f) < 1e-5f,
+                  "Remapped horizontal handles preserve the edited cubic and external frame positions");
 
             // 3. bakeSkeletonPoses spline polar handle rotation
             SkeletonBakeInput sbi{};
@@ -33068,6 +33232,35 @@ static void testPortableUngroup(JobSystem& jobs) {
         CHECK(!cam.fromHashCameraArray(placeholder), "Unframed stock data still requests bounds fitting");
         CHECK(cam.fromHashCameraArray(placeholder, 0.001, false) &&
               length(cam.positionWorld()) == 0, "An explicit view can put the eye at the pivot");
+    }
+    {
+        // A raw first block plus a short tail stays a single wire payload.
+        constexpr auto id = Guid128::fromHexLiteral("000000000000000000000000000001ff");
+        constexpr auto upper = "000000000000000000000000000001FF";
+        static_assert(Guid128::fromHex(upper) == id && !Guid128::fromHex(upper, false));
+        CHECK(id.toHex() == "000000000000000000000000000001ff", "HASH id order and leading zeros");
+        std::vector<u8> raw(hash::kChunkBytes + 64), bytes;
+        u32 seed = 13;
+        for (u32 i = 0; i < hash::kChunkBytes; ++i) {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            raw[i] = static_cast<u8>(seed);
+        }
+        hash::HashHeader header{};
+        CHECK(hash::appendHashRecord(bytes, id, hash::RecordType::Bytes, raw, true) &&
+              !hash::readHashHeader(bytes, bytes.size(), header) && header.id == id && !header.encoding &&
+              header.length == raw.size() && bytes.size() == hash::kHeaderBytes + raw.size() &&
+              std::equal(raw.begin(), raw.end(), bytes.begin() + hash::kHeaderBytes),
+              "A raw HASH stream needs no chunk table");
+        std::fill(raw.begin(), raw.end(), u8{0});
+        bytes.clear();
+        hash::HashChunkTable table{};
+        hash::HashChunk tail{};
+        CHECK(hash::appendHashRecord(bytes, id, hash::RecordType::Bytes, raw, true) &&
+              !hash::readHashHeader(bytes, bytes.size(), header) && header.encoding == hash::kFlagChunked &&
+              !hash::readHashChunkTable(std::span(bytes).subspan(hash::kHeaderBytes), header.type, header.length, raw.size(), table) &&
+              table.count == 2 && table.rawLength(1) == 64 &&
+              !hash::readHashChunk(bytes.data()+hash::kHeaderBytes+sizeof(table)+sizeof(tail), header.type, 64, 64, tail) &&
+              tail.flags == 0 && tail.storedBytes == 64, "A short HASH tail stays raw in a mixed table");
     }
     {
         // Include two full blocks and a short raw tail. A later owner

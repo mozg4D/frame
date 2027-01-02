@@ -1,20 +1,21 @@
 #include "io/file_instance.hpp"
 
+#include "core/fnv1a.hpp"
+#include "core/text_encoding.hpp"
 #include "core/utf8_path.hpp"
 #include "editor/author_contract.hpp"
 #include "editor/command_reply.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "io/extra_io.hpp"
+#include "io/field_reader.hpp"
 #include "io/file_bytes.hpp"
 #include "io/file_policy.hpp"
 #include "io/gltf_io.hpp"
 #include "io/hash_codec.hpp"
 #include "io/mesh_io.hpp"
-#include "io/player_overlay.hpp"
 #include "io/step_io.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -30,9 +31,7 @@ namespace frame::io {
 namespace {
 
 std::string lowerExt(const std::filesystem::path& p) {
-    std::string e = pathToUtf8(p.extension());
-    for (char& c : e) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return e;
+    return toLowerAscii(pathToUtf8(p.extension()));
 }
 
 std::filesystem::path resolvedFilePath(const std::filesystem::path& path) {
@@ -53,16 +52,6 @@ void recordDependency(DependencySignatures& dependencies, const std::filesystem:
     const auto resolved = resolvedFilePath(path);
     const auto key = pathToUtf8(resolved);
     if (!dependencies.contains(key)) dependencies.emplace(key, computeFileContentSig(resolved));
-}
-
-std::string hexSignature(u64 hash) {
-    static constexpr char hexDigits[] = "0123456789abcdef";
-    std::string result(16, '0');
-    for (int i = 15; i >= 0; --i) {
-        result[static_cast<size_t>(i)] = hexDigits[hash & 0xFu];
-        hash >>= 4;
-    }
-    return result;
 }
 
 std::string dependencyVersion(const DependencySignatures& dependencies) {
@@ -88,16 +77,6 @@ std::string dependencyVersion(const std::vector<std::filesystem::path>& paths,
         else recordDependency(signatures, path);
     }
     return dependencyVersion(signatures);
-}
-
-bool isPathContainedIn(const std::filesystem::path& candidateCanon,
-                       const std::filesystem::path& rootCanon) {
-    const auto rel = candidateCanon.lexically_relative(rootCanon);
-    if (rel.empty() || rel == "." || rel.is_absolute()) return false;
-    for (const auto& part : rel) {
-        if (part == "..") return false;
-    }
-    return true;
 }
 
 bool resolveContainedRelativePath(const std::filesystem::path& parentDir,
@@ -232,7 +211,7 @@ bool loadExternalScene(const std::filesystem::path& path, SceneStore& tmpScene,
         // sidecar. Remember a missing file too, so its appearance invalidates the cache.
         observe = [&](const std::filesystem::path& source, std::span<const u8> bytes, bool loaded) {
             const auto key = pathToUtf8(resolvedFilePath(source));
-            (*dependencies)[key] = loaded ? std::to_string(bytes.size()) + ":" + hexSignature(overlayFnv1a64(bytes))
+            (*dependencies)[key] = loaded ? std::to_string(bytes.size()) + ":" + hexU64(fnv1a64(bytes))
                                           : std::string{};
         };
     }
@@ -708,18 +687,18 @@ std::string computeFileContentSig(const std::filesystem::path& p) {
     if (ec) return {};
     std::ifstream f(p, std::ios::binary);
     if (!f) return {};
-    u64 h = 14695981039346656037ull;
+    u64 h = kFnv1a64Offset;
     std::uintmax_t readSize = 0;
     char buf[8192];
     while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
         const std::streamsize n = f.gcount();
         readSize += static_cast<std::uintmax_t>(n);
-        h = overlayFnv1a64({reinterpret_cast<const u8*>(buf), static_cast<size_t>(n)}, h);
+        h = fnv1a64({reinterpret_cast<const u8*>(buf), static_cast<size_t>(n)}, h);
     }
     // Stream every size with bounded memory. Size/mtime cannot detect an in-place
     // replacement, and an interrupted read must never become an accepted version.
     if (f.bad() || readSize != sz) return {};
-    return std::to_string(sz) + ":" + hexSignature(h);
+    return std::to_string(sz) + ":" + hexU64(h);
 }
 
 } // namespace
@@ -902,10 +881,6 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
 
 namespace {
 
-std::string computeFileStamp(const std::filesystem::path& p) {
-    return computeFileContentSig(p);
-}
-
 u64 computeLocalAuthoringRev(const SceneStore& scene) {
     return scene.structureRevision() +
            scene.transformRevision() +
@@ -974,7 +949,7 @@ void FileInstanceManager::noteRootDocumentEvent(const std::filesystem::path& roo
     rootScenePath_ = rootPath;
     const std::string prev = rootDiskSignature_;
     rootWatchPath_         = pathToUtf8(rootPath);
-    rootBaseSignature_     = computeFileStamp(rootPath);
+    rootBaseSignature_     = computeFileContentSig(rootPath);
     rootDiskSignature_     = rootBaseSignature_;
     rootExternalDirty_     = false;
     hasRootSavedRev_       = !rootWatchPath_.empty();
@@ -1020,7 +995,7 @@ u64 FileInstanceManager::pollProjectChanges(const SceneStore& scene, const std::
 
     // 1. Check root project file
     if (!rootPath.empty()) {
-        const std::string curSig = computeFileStamp(rootPath);
+        const std::string curSig = computeFileContentSig(rootPath);
         if (!curSig.empty() && curSig != rootDiskSignature_) {
             const std::string prev = rootDiskSignature_;
             rootDiskSignature_ = curSig;

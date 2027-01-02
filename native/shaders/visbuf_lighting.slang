@@ -69,19 +69,10 @@ inline float3 sampleBindlessNormal(uint srvIdx, float3 worldN, bool hasUv,
     return len2 > 1e-12f ? (res * rsqrt(len2)) : worldN;
 }
 
-// Match the two adjacent roughness levels of the Solid cubemap analytically.
-// The visibility buffer already has a world-space normal and the active lobes.
-inline float studioReflection(float cosine, float sharpness, float rough) {
-    float spread = rough * rough;
-    float sharp = rcp(rcp(sharpness) + spread * spread * 2.0f);
-    float q = max(0.0f, sharp * (1.0f - cosine));
-    float flat2 = (q * 0.9064025f) * (q * 0.9064025f);
-    return lerp(exp(-flat2 * flat2), exp(-q), smoothstep(0.0f, 0.7f, rough)) * sharp * 0.15915494f;
-}
-
+// Match the two adjacent roughness levels of the Solid cubemap analytically
+// via shared studio lighting math in shared/frame_viewport_math.slang.
 inline float3 evalViewportColor(FrameMaterialParams mat, float3 posGpu, float3 N, float3 V, float ao, float3 emissive) {
-    float r0 = (mat.ior - 1.0f) / max(1e-4f, mat.ior + 1.0f);
-    float3 F0 = lerp(float3(r0 * r0, r0 * r0, r0 * r0), mat.base, mat.metal);
+    float3 F0 = frameDielectricF0(mat.base, mat.metal, mat.ior);
     float3 R = reflect(-V, N);
     float NdotV = max(dot(N, V), 0.001f);
     uint envWord = gFrame.bindless4.w;
@@ -90,8 +81,8 @@ inline float3 evalViewportColor(FrameMaterialParams mat, float3 posGpu, float3 N
     float3 specular = float3(0.0f);
     float mip = mat.rough * 8.0f;
     if (studio) {
-        diffuse = float3(0.1475f + 0.1125f * N.y * 0.65f * (1.0f - mat.sss));
-        specular = float3(0.1475f + 0.1125f * R.y * (1.0f - mat.rough * 0.5f));
+        diffuse  = float3(frameStudioHorizon(N.y, mat.rough, true, mat.sss));
+        specular = float3(frameStudioHorizon(R.y, mat.rough, false, 0.0f));
     }
 
     float3 total = float3(0.0f, 0.0f, 0.0f);
@@ -109,10 +100,10 @@ inline float3 evalViewportColor(FrameMaterialParams mat, float3 posGpu, float3 N
                     float cosine = dot(N, L);
                     float reflection = dot(R, L);
                     float3 energy = gl.colorAndIntensity.rgb * gl.params.z;
-                    diffuse += energy * ((cosine * (1.0f - mat.sss) + sqrt(cosine * cosine + 0.0025f)) * 0.15915494f);
+                    diffuse += energy * frameStudioDiffuseLobe(cosine, mat.sss);
                     float lo = floor(mip) * 0.125f;
-                    specular += energy * lerp(studioReflection(reflection, gl.params.y, lo),
-                                              studioReflection(reflection, gl.params.y, lo + 0.125f), frac(mip));
+                    specular += energy * lerp(frameStudioSpecularLobe(reflection, gl.params.y, lo),
+                                              frameStudioSpecularLobe(reflection, gl.params.y, lo + 0.125f), frac(mip));
                     continue;
                 }
                 // Incorporate Sunlight angular size (degrees in gl.params.x) into effective specular roughness
@@ -130,13 +121,10 @@ inline float3 evalViewportColor(FrameMaterialParams mat, float3 posGpu, float3 N
         }
     }
     if (studio) {
-        float4 fit = mat.rough * float4(-1.0f, -0.0275f, -0.572f, 0.022f) + float4(1.0f, 0.0425f, 1.04f, -0.04f);
-        float a = min(fit.x * fit.x, exp2(-9.28f * saturate(dot(N, V)))) * fit.x + fit.y;
-        float2 ab = float2(-1.04f, 1.04f) * a + fit.zw;
-        float3 spec = specular * max(float3(0.0f), F0 * ab.x + ab.y);
+        float3 spec = specular * frameViewportEnvBrdf(F0, mat.rough, dot(N, V));
         float3 color = sqrt(max(float3(0.0f), total + mat.base * diffuse * (1.0f - mat.metal) + spec)) * ao + emissive;
         if (mat.transmission > 0.0f)
-            color = lerp(color, sqrt(spec * ao + 0.04f) - 0.2f, mat.transmission);
+            color = lerp(color, frameStudioGlassSpecular(spec, ao), mat.transmission);
         return color;
     }
 
@@ -149,8 +137,8 @@ inline float3 evalViewportColor(FrameMaterialParams mat, float3 posGpu, float3 N
         envTex.GetDimensions(0, envW, envH, envMips);
         float maxSpecMip = max(float(envMips) - 2.0f, 1.0f);
         float irrMip     = max(float(envMips) - 1.0f, 0.0f);
-        float2 uvD = float2(atan2(N.z, N.x) * (0.5f / FRAME_PI) + 0.5f, acos(clamp(N.y, -1.0f, 1.0f)) * FRAME_INV_PI);
-        float2 uvS = float2(atan2(R.z, R.x) * (0.5f / FRAME_PI) + 0.5f, acos(clamp(R.y, -1.0f, 1.0f)) * FRAME_INV_PI);
+        float2 uvD = frameDirToEquirect(N);
+        float2 uvS = frameDirToEquirect(R);
         envDiff = envTex.SampleLevel(gSampLinearWrap, uvD, irrMip).rgb * 0.72f * ao;
         envSpec = envTex.SampleLevel(gSampLinearWrap, uvS, saturate(mat.rough) * maxSpecMip).rgb * (0.45f + 0.55f * ao);
     }

@@ -149,6 +149,21 @@ function checkSkeleton(wasm) {
   const target=[{id:'0',position:[.125,0,0]}], options={tolerance:1e-6};
   const fit=wasm.morphInverse(rig,target,options);
   assert.ok(Math.abs(fit.values[0]-.499936010238)<1e-9&&Math.abs(fit.error-1.599744e-5)<1e-9);
+  const posed={reference:{vertices:{a:[3,0,0],b:[-4,0,0]},segments:{},freeHandles:{}},
+    morphs:[{name:'Lift',_fraction:.25,min:-2,max:6,interpolation:'Linear',directDeltas:true,deltas:[['a',[4,0,0]]]},
+            {name:'Rest',_fraction:1/3,min:-.3,max:1.1,interpolation:'Linear',directDeltas:true,deltas:[['b',[1,0,0]]]}]};
+  const updates={Rest:1/3*100};
+  const pointsAtRest=wasm.morphEvaluate(posed);
+  assert.deepEqual(pointsAtRest.a,[3,0,0]);
+  const changed=wasm.morphInverse(posed,[{id:'a',position:[7,0,0]}],{tolerance:1e-6},updates);
+  assert.ok(Math.abs(changed.values[0]-1)<1e-6&&Math.abs(updates.Lift-37.5)<1e-5);
+  assert.equal(updates.Rest,1/3*100,'An inactive pose retains its original percentage bit-for-bit');
+  assert.deepEqual(wasm.morphEvaluate(posed,[1,0]).a,[7,0,0],'Explicit external values remain in pose units');
+  const first=posed.morphs[0];
+  Object.assign(first,{_fraction:.5,min:-Number.MAX_VALUE,max:Number.MAX_VALUE});
+  assert.deepEqual(wasm.morphEvaluate(posed).a,[3,0,0]);
+  first._fraction=2;
+  assert.throws(()=>wasm.morphEvaluate(posed),/Float32/);
   // Wide, nearly collinear pose sets must not allocate a square of the pose count.
   const channels=2001;
   rig.morphs=Array.from({length:channels},(_,i)=>({...rig.morphs[0],

@@ -87,11 +87,6 @@ bool parseStrictU32(std::string_view text, u32& out) noexcept {
     return true;
 }
 
-std::string_view stripMorphVertexPrefix(std::string_view token) noexcept {
-    if (token.size() > 2u && token[0] == 'v' && token[1] == ':') return token.substr(2u);
-    return token;
-}
-
 ParsedSplineToken parseSplineToken(std::string_view token, Mode mode) noexcept {
     ParsedSplineToken out{};
     if (token.empty() || mode == Mode::Object) return out;

@@ -116,7 +116,6 @@ public:
     bool  rightClickedEmpty() const { return rightClickedEmpty_; }
     bool  wantsMouse() const { return mouseOverUi_; }
     bool  blocksViewportAt(f32 x, f32 y) const;
-    f32   scale() const { return scale_; }
 
     Vec4f nodeRectPx(u32 nodeIdx) const { return nodeIdx < nodes_.size() ? nodes_[nodeIdx].resolvedRect : Vec4f{}; }
     bool  isNodeHovered(u32 nodeIdx) const { return nodeIdx < nodes_.size() && nodes_[nodeIdx].hovered; }

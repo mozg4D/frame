@@ -569,7 +569,39 @@ export async function replicaFeedbackChecks(page){
  }catch(e){return {pass:false,checks,error:e.stack};}
 }
 
-// Witch
+const HIGH_DETAIL_TORUS_U=256,HIGH_DETAIL_TORUS_V=128,HIGH_DETAIL_TRIANGLES=2*HIGH_DETAIL_TORUS_U*HIGH_DETAIL_TORUS_V;
+async function createHighDetailClosedMesh(page,name='High-detail closed torus'){
+  return page.evaluate(async({U,V,name})=>{
+    const vertices=new Array(U*V*3),indices=new Array(U*V*6),twoPi=Math.PI*2;
+    let vi=0;
+    for(let i=0;i<U;i++){
+      const u=(twoPi*i)/U,cu=Math.cos(u),su=Math.sin(u);
+      for(let j=0;j<V;j++){
+        const v=(twoPi*j)/V,cv=Math.cos(v),sv=Math.sin(v);
+        const r=26+3.5*Math.sin(3*u)*Math.cos(2*v)+2*Math.cos(5*u-3*v),rho=60+r*cv;
+        vertices[vi++]=rho*cu;vertices[vi++]=r*sv;vertices[vi++]=rho*su;
+      }
+    }
+    let ii=0;
+    for(let i=0;i<U;i++){
+      const i1=(i+1)%U,row0=i*V,row1=i1*V;
+      for(let j=0;j<V;j++){
+        const j1=(j+1)%V,a=row0+j,b=row1+j,c=row0+j1,d=row1+j1;
+        indices[ii++]=a;indices[ii++]=c;indices[ii++]=b;
+        indices[ii++]=b;indices[ii++]=c;indices[ii++]=d;
+      }
+    }
+    const topo=FrameWasmCore.meshTopology(new Float32Array(vertices),new Uint32Array(indices),44,null);
+    const created=await frameAI.call('mesh.create',{name,vertices,indices});
+    return {
+      created,
+      watertight:topo.boundary.length===0&&topo.nonmanifold.length===0&&topo.orientationWarnings===0&&topo.degenerate.length===0&&topo.signedVolume>0,
+      topology:{boundary:topo.boundary.length,nonmanifold:topo.nonmanifold.length,orientationWarnings:topo.orientationWarnings,degenerate:topo.degenerate.length,signedVolume:topo.signedVolume},
+    };
+  },{U:HIGH_DETAIL_TORUS_U,V:HIGH_DETAIL_TORUS_V,name});
+}
+
+// High-detail watertight mesh (Boolean + 1000-copy Cloner)
 export async function witchChecks(pool) {
   return (async () => {
     const {launch, ready, root} = pool;
@@ -581,19 +613,22 @@ const call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),
 page.on('pageerror',e=>report.errors.push(e.message));page.on('console',m=>{if(m.type()==='error')report.errors.push(m.text());});
 try{
  await ready(page);await page.evaluate(()=>{window._witchGPU=[];frameEngine.renderer.device.addEventListener('uncapturederror',e=>_witchGPU.push(e.error.message));});
- await call('scene.open',{url:'tests/scenes/'+encodeURIComponent('ведьма.obj')});const witch=(await call('scene.inspect')).objects.find(n=>n.mesh),original=await call('diagnostics.mesh',{id:witch.hash,geometry:true});check('Supplied witch loads at full resolution',witch.mesh.triangles===1129448,witch.mesh);console.log('Witch loaded');
+ await call('scene.new');
+ const {watertight,topology}=await createHighDetailClosedMesh(page);
+ const witch=(await call('scene.inspect')).objects.find(n=>n.mesh),original=await call('diagnostics.mesh',{id:witch.hash,geometry:true});
+ check('High-detail mesh created at full resolution and watertight',witch.mesh.triangles===HIGH_DETAIL_TRIANGLES&&watertight&&original.finite&&original.indicesValid&&original.signedVolume>0,{mesh:witch.mesh,topology,original});console.log('High-detail mesh created');
  const size=Math.max(...witch.bounds.max.map((v,i)=>v-witch.bounds.min[i]))*.45,cube=await call('scene.create',{type:'cube',params:{'size x':size,'size y':size,'size z':size}});await call('scene.select',{ids:[cube.hash]});for(let axis=0;axis<3;axis++)await call('transform.set',{channel:'position',axis,value:witch.bounds.center[axis]-size*.5+(axis===0?(witch.bounds.max[0]-witch.bounds.min[0])*.3:0)});
  const boolean=await call('scene.create',{type:'boolean',inputs:[witch.hash,cube.hash],params:{op:'subtract'}});
- report.booleans=[];for(const op of ['subtract','union','intersect']){const start=performance.now(),result=op==='subtract'?boolean:await call('scene.update',{id:boolean.hash,params:{op}});check('Witch / cube '+op+' is a closed validated surface',!result.buildError&&result.mesh?.triangles>0&&result.evaluation?.report.trusted&&result.evaluation.report.watertight,{error:result.buildError,report:result.evaluation?.report});report.booleans.push({op,ms:performance.now()-start,triangles:result.mesh.triangles,workerMs:result.evaluation.report.workerTotalMilliseconds});console.log(op,JSON.stringify(report.booleans.at(-1)));}
- const after=await call('diagnostics.mesh',{id:witch.hash,geometry:true});check('Boolean preserves original witch buffers',original.positionsSHA256===after.positionsSHA256&&original.indicesSHA256===after.indicesSHA256);
- await call('scene.update',{id:witch.hash,parent:''});await call('scene.delete',{ids:[boolean.hash]});const cloner=await call('scene.create',{type:'cloner',inputs:[witch.hash],params:{'count x':10,'count y':10,'count z':10,'spacing x':300,'spacing y':300,'spacing z':300}});await call('view.set',{index:0,single:true,mode:'object',shading:'solid',focus:cloner.hash});await call('scene.select',{ids:[]});report.frames=await call('diagnostics.frame',{frames:16});const resources=await call('diagnostics.replicas',{id:cloner.hash,limit:0});check('1000 full witch copies share one geometry and mask',resources.count===1000&&resources.resources.positions===1&&resources.resources.indices===1&&resources.resources.normals===1&&resources.resources.selectionMasks===1,resources.resources);check('1000 witches draw in one instanced call',resources.resources.batchedDraws?.instances===1000&&resources.resources.batchedDraws.calls===1,resources.resources);
- report.gpu=await page.evaluate(()=>_witchGPU);check('No WebGPU errors on supplied witch',!report.gpu.length,report.gpu);report.pass=!report.errors.length;
-}catch(e){report.error=e.stack;report.pass=false;}finally{await session.close();report.indexSHA256After=createHash('sha256').update(await readFile(join(root,'index.html'))).digest('hex');if(report.indexSHA256After!==report.indexSHA256){report.pass=false;report.errors.push('index.html changed during verification');}await writeFile(join(root,'tests/results/witch-final.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));process.exitCode=report.pass?0:1;}
+ report.booleans=[];for(const op of ['subtract','union','intersect']){const start=performance.now(),result=op==='subtract'?boolean:await call('scene.update',{id:boolean.hash,params:{op}});check('High-detail mesh / cube '+op+' is a closed validated surface',!result.buildError&&result.mesh?.triangles>0&&result.evaluation?.report.trusted&&result.evaluation.report.watertight,{error:result.buildError,report:result.evaluation?.report});report.booleans.push({op,ms:performance.now()-start,triangles:result.mesh.triangles,workerMs:result.evaluation.report.workerTotalMilliseconds});console.log(op,JSON.stringify(report.booleans.at(-1)));}
+ const after=await call('diagnostics.mesh',{id:witch.hash,geometry:true});check('Boolean preserves original high-detail mesh buffers',original.positionsSHA256===after.positionsSHA256&&original.indicesSHA256===after.indicesSHA256);
+ await call('scene.update',{id:witch.hash,parent:''});await call('scene.delete',{ids:[boolean.hash]});const cloner=await call('scene.create',{type:'cloner',inputs:[witch.hash],params:{'count x':10,'count y':10,'count z':10,'spacing x':300,'spacing y':300,'spacing z':300}});await call('view.set',{index:0,single:true,mode:'object',shading:'solid',focus:cloner.hash});await call('scene.select',{ids:[]});report.frames=await call('diagnostics.frame',{frames:16});const resources=await call('diagnostics.replicas',{id:cloner.hash,limit:0});check('1000 high-detail mesh copies share one geometry and mask',resources.count===1000&&resources.resources.positions===1&&resources.resources.indices===1&&resources.resources.normals===1&&resources.resources.selectionMasks===1,resources.resources);check('1000 high-detail meshes draw in one instanced call',resources.resources.batchedDraws?.instances===1000&&resources.resources.batchedDraws.calls===1,resources.resources);
+ report.gpu=await page.evaluate(()=>_witchGPU);check('No WebGPU errors on high-detail mesh',!report.gpu.length,report.gpu);report.pass=!report.errors.length;
+}catch(e){report.error=e.stack;report.pass=false;}finally{await session.close();report.indexSHA256After=createHash('sha256').update(await readFile(join(root,'index.html'))).digest('hex');if(report.indexSHA256After!==report.indexSHA256){report.pass=false;report.errors.push('index.html changed during verification');}await mkdir(join(root,'tests/results'),{recursive:true});await writeFile(join(root,'tests/results/witch-final.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));process.exitCode=report.pass?0:1;}
     return finalizeCapturedScript("witch", _logs, _exitCode);
   })();
 }
 
-// Object cloner witch
+// Object cloner high-detail mesh
 export async function objectClonerWitchChecks(pool) {
   return (async () => {
     const {launch, ready, root} = pool;
@@ -606,11 +641,14 @@ const call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),
 page.on('pageerror',e=>report.errors.push(e.message));page.on('console',m=>{if(m.type()==='error')report.errors.push(m.text());});
 try{
  await ready(page);await page.evaluate(()=>{window._clonerGPU=[];frameEngine.renderer.device.addEventListener('uncapturederror',e=>_clonerGPU.push(e.error.message));});
- await call('scene.open',{url:'tests/scenes/'+encodeURIComponent('ведьма.obj')});const witch=(await call('scene.inspect')).objects.find(n=>n.mesh);check('Original witch loaded at full resolution',witch.mesh.triangles===1129448,witch.mesh);
- const sphere=await call('scene.create',{type:'sphere',params:{diameter:10}}),start=performance.now(),cloner=await call('scene.create',{type:'cloner',inputs:[sphere.hash],params:{type:'object',object:witch.hash,count:100}});let copies=await call('diagnostics.replicas',{id:cloner.hash,limit:1000});report.prepareMs=performance.now()-start;check('100 spheres placed on full witch',copies.count===100&&copies.distribution.preparations===1,{count:copies.count,distribution:copies.distribution});
+ await call('scene.new');
+ const {watertight,topology}=await createHighDetailClosedMesh(page);
+ const witch=(await call('scene.inspect')).objects.find(n=>n.mesh);
+ check('High-detail mesh created at full resolution and watertight',witch.mesh.triangles===HIGH_DETAIL_TRIANGLES&&watertight,{mesh:witch.mesh,topology});
+ const sphere=await call('scene.create',{type:'sphere',params:{diameter:10}}),start=performance.now(),cloner=await call('scene.create',{type:'cloner',inputs:[sphere.hash],params:{type:'object',object:witch.hash,count:100}});let copies=await call('diagnostics.replicas',{id:cloner.hash,limit:1000});report.prepareMs=performance.now()-start;check('100 spheres placed on high-detail mesh',copies.count===100&&copies.distribution.preparations===1,{count:copies.count,distribution:copies.distribution});
  for(const count of [200,1000,50]){const previous=copies.copies.map(c=>c.matrix),started=performance.now();await call('scene.update',{id:cloner.hash,params:{count}});const updateMs=performance.now()-started;copies=await call('diagnostics.replicas',{id:cloner.hash,limit:1000});check('Count '+count+' updates copies and preserves sample prefix',copies.count===count&&copies.copies.slice(0,Math.min(previous.length,count)).every((c,i)=>same(c.matrix,previous[i])),{count,updateMs,distribution:copies.distribution});report.counts.push({count,updateMs,distribution:copies.distribution});}
  check('All count changes reuse one surface preparation',copies.distribution.preparations===1&&copies.distribution.requests===4,copies.distribution);
- const before=copies.copies.map(c=>c.matrix);await call('scene.select',{ids:[sphere.hash]});await call('transform.set',{channel:'position',axis:0,value:200});copies=await call('diagnostics.replicas',{id:cloner.hash,limit:1000});check('Moving sphere leaves witch distribution unchanged',copies.copies.every((c,i)=>same(c.matrix,before[i])));
+ const before=copies.copies.map(c=>c.matrix);await call('scene.select',{ids:[sphere.hash]});await call('transform.set',{channel:'position',axis:0,value:200});copies=await call('diagnostics.replicas',{id:cloner.hash,limit:1000});check('Moving sphere leaves high-detail mesh distribution unchanged',copies.copies.every((c,i)=>same(c.matrix,before[i])));
  const pivot=await page.evaluate(()=>frameEngine.transformState.position);await call('view.set',{pivot:true});await call('transform.set',{channel:'position',axis:0,value:pivot[0]+20});copies=await call('diagnostics.replicas',{id:cloner.hash,limit:1000});check('Sphere pivot shifts geometry inside every clone',copies.copies.every((c,i)=>Math.abs(Math.hypot(...c.matrix.slice(12,15).map((v,k)=>v-before[i][k+12]))-20)<1e-4));
  await call('scene.new');
  const cylinder=await call('scene.create',{type:'cylinder',params:{diameter:100,height:100}});

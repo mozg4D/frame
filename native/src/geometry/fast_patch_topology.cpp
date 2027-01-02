@@ -380,6 +380,8 @@ bool packControls(const PatchControls& in, std::span<Vec4f> positions, std::span
     if (nv > UINT32_MAX || ne > UINT32_MAX || in.endpoints.size() % 2 ||
         in.edges.size() > ne || (!in.handles.empty() && in.handles.size() != 2 * ne) ||
         positions.size() != nv || edges.size() != in.edgeRows() ||
+        (!in.edgeAngles.empty() && (in.edgeAngles.size() != ne || in.handles.empty() ||
+         !chooseOrigin || !bounds || in.organic)) ||
         (sparse && (in.vertexIds.size() != nv || chooseOrigin))) return false;
 
     const auto finite = [](Vec3d p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); };
@@ -399,6 +401,7 @@ bool packControls(const PatchControls& in, std::span<Vec4f> positions, std::span
         positions[i] = packControl(p - origin);
         if (bounds) box.expand(chooseOrigin ? p : p - origin);
     }
+    ControlPrecision precision;
     // Density uses compact Float32 vertex rows. Shaders receive global IDs.
     for (size_t k = 0; k < 2 * ne; ++k) {
         const u32 id = in.endpoints[k];
@@ -412,6 +415,11 @@ bool packControls(const PatchControls& in, std::span<Vec4f> positions, std::span
         if (!in.handles.empty()) h = in.handles[k];
         else if (k / 2 < in.edges.size()) h = (k & 1u) ? in.edges[k / 2].hb : in.edges[k / 2].ha;
         if (!finite(h)) return false;
+        if ((k & 1) && !in.edgeAngles.empty()) {
+            const f64 angle = in.edgeAngles[k / 2];
+            if (!std::isfinite(angle)) return false;
+            precision.edge(in.vertices[in.endpoints[k - 1]], in.vertices[i], in.handles[k - 1], h, angle);
+        }
         edges[k] = packControl(h, in.organic ? static_cast<u32>(i) : id);
         if (bounds) box.expand((chooseOrigin ? in.vertices[i] : in.vertices[i] - origin) + h);
     }
@@ -419,9 +427,8 @@ bool packControls(const PatchControls& in, std::span<Vec4f> positions, std::span
     if (bounds) {
         if (chooseOrigin) {
             Vec3d next{};
-            const bool shifted = controlOrigin(box.min, box.max, next);
-            const Vec3d d = next - origin;
-            if (shifted != bounds->shifted() || std::max({std::abs(d.x), std::abs(d.y), std::abs(d.z)}) > 1e-3) {
+            precision.choose(box, next, 1.);
+            if (next.x != origin.x || next.y != origin.y || next.z != origin.z) {
                 bounds->origin = origin = next;
                 for (size_t i = 0; i < nv; ++i) positions[i] = packControl(in.vertices[i] - origin);
             }

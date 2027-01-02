@@ -128,13 +128,6 @@ f64 TransformGizmo::computeQuantStep(const ViewportCamera& cam, u32 viewH, std::
     return gizmo_math::computePerspQuantStep(dist, static_cast<f64>(cam.fovYRad()), hCss);
 }
 
-f64 TransformGizmo::computeAdaptiveStep(const ViewportCamera& cam) {
-    if (cam.isOrtho()) {
-        return gizmo_math::computeOrthoGridMinorStep(cam.orthoHalfHeight() * 2.0 / 720.0);
-    }
-    return 0.001; // 1 displayed unit (mm default)
-}
-
 Vec3d TransformGizmo::orthographicGridCandidate(Vec3d pivotWorld,
                                                 std::span<const Vec3d> axes,
                                                 Vec3d target,

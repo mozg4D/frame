@@ -98,31 +98,6 @@ bool parseSurfaceAnchor(std::string_view text, SurfaceAnchor& out) noexcept {
     return false;
 }
 
-std::string_view surfaceModeName(SurfaceMode m) noexcept {
-    switch (m) {
-    case SurfaceMode::Auto:    return "auto";
-    case SurfaceMode::Overlay: return "overlay";
-    case SurfaceMode::Window:  return "window";
-    }
-    return "auto";
-}
-
-std::string_view surfaceAnchorName(SurfaceAnchor a) noexcept {
-    switch (a) {
-    case SurfaceAnchor::TopLeft:      return "top-left";
-    case SurfaceAnchor::TopCenter:    return "top-center";
-    case SurfaceAnchor::TopRight:     return "top-right";
-    case SurfaceAnchor::CenterLeft:   return "center-left";
-    case SurfaceAnchor::Center:       return "center";
-    case SurfaceAnchor::CenterRight:  return "center-right";
-    case SurfaceAnchor::BottomLeft:   return "bottom-left";
-    case SurfaceAnchor::BottomCenter: return "bottom-center";
-    case SurfaceAnchor::BottomRight:  return "bottom-right";
-    case SurfaceAnchor::Stretch:      return "stretch";
-    }
-    return "top-left";
-}
-
 bool isValidSurfaceId(std::string_view id) noexcept {
     if (id.empty()) return false;
     for (char c : id) {

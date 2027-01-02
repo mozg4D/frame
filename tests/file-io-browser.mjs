@@ -272,7 +272,20 @@ export async function filePlaybackChecks(page){
   await menu();const labels=await page.locator('#menu button').allTextContents();
   check('Save menu lists HASH, HTML player and Incremental before the mesh formats',labels.length===8&&labels[0]==='Frame scene (.hash)'&&labels[1]==='HTML player (.html)'&&labels[2]==='Save incremental (+1)',labels);
   const current=page.locator('#menu button[aria-current=true]');
-  check('Save hover highlights its actual HASH format',await current.count()===1&&await current.textContent()==='Frame scene (.hash)'&&await current.evaluate(e=>getComputedStyle(e).backgroundColor==='rgb(58, 58, 58)'));
+  const menuPng=await page.locator('#menu').screenshot({scale:'css'});
+  const highlight=await page.locator('#menu').evaluate(async(el,image)=>{
+    const bitmap=await createImageBitmap(new Blob([Uint8Array.from(image)],{type:'image/png'}));
+    const {width,height}=bitmap,ctx=new OffscreenCanvas(width,height).getContext('2d');
+    ctx.drawImage(bitmap,0,0);bitmap.close();
+    const bytes=ctx.getImageData(0,0,width,height).data;
+    const pixel=(x,y)=>Array.from(bytes.slice((y*width+x)*4,(y*width+x+1)*4));
+    const box=el.getBoundingClientRect(),rows=[...el.querySelectorAll('button')].slice(0,2).map(b=>{
+      const r=b.getBoundingClientRect(),y=Math.floor(r.top-box.top+r.height/2);
+      return pixel(4,y);
+    });
+    return {current:rows[0],other:rows[1]};
+  },Array.from(menuPng));
+  check('Save hover highlights its actual HASH format',await current.count()===1&&await current.textContent()==='Frame scene (.hash)'&&highlight.current.slice(0,3).join(',')==='58,58,58'&&highlight.other.slice(0,3).join(',')==='38,38,38',highlight);
   await page.keyboard.press('Escape');await page.locator('#btnSave').focus();for(let i=0;i<=labels.indexOf('Save incremental (+1)');i++)await page.keyboard.press('ArrowDown');
   check('Incremental menu remains keyboard accessible',await page.evaluate(()=>document.activeElement.textContent==='Save incremental (+1)'));await page.keyboard.press('Escape');
   await page.evaluate(installTestSavePicker);
@@ -516,24 +529,28 @@ try{
 // Import performance feedback
 const {releaseFixtureExpectation, importPerformanceChecks} = (() => {
   const releaseFixtures={
- 'task5-b01ddb1d-10026344':{sha256:'b01ddb1dd9a2bf78241ec689179e2e1a5e99221a9376489be727aeb5b9c4365d',triangles:10026344},
- 'migrated-74c23020':{sha256:'74c23020d18f86c84ce1d885d5c4c2221d239109ac66578aeb745307c5250fd8',triangles:10010890,
-  // The migrated file centers the sphere within the corner-origin cube. The CAD surface and both GPU digests were independently verified against 2e159ae.
-  boolean:{vertices:364,triangles:744,volume:209819.0640424044,positions:'fbcccf97e8dbca2db33b836637f35fbba2e885dcc97aad199fd70e468613c6af',indices:'f5bbc778ae796f62b5091365957b678d90f80d4911cf52501164495b8455780d'}},
+ 'task5-b01ddb1d-10026344':{sha256:'b01ddb1dd9a2bf78241ec689179e2e1a5e99221a9376489be727aeb5b9c4365d',triangles:10026344,finger:548},
+ 'migrated-74c23020':{sha256:'74c23020d18f86c84ce1d885d5c4c2221d239109ac66578aeb745307c5250fd8',triangles:10005308,finger:308,
+  // The migrated file centers the sphere within the corner-origin cube. Counts and digests reflect CAD ruled-cell stitching and revolved surface evaluation (37242552+).
+  boolean:{vertices:364,triangles:744,volume:209824.2061741426,positions:'7b7bf6f9ae551fd08534ba48c1031c8c2b5cfb5832b15a327d2fb3c07c27a5a9',indices:'9432569ad4a5f6c73d6b5a378af3381b1b5d47912fd591b617bcb23e9f42fdfc'}},
 };
 function releaseFixtureExpectation(profile,input,check){
  const expected=releaseFixtures[profile];
  check('Release fixture profile is supported',profile==='legacy-10019216'||!!expected,profile);
  if(!expected)return 10013268;
- const matches=v=>v.sha256===expected.sha256&&v.objects===1000&&v.triangles===expected.triangles&&v.finger===548;
+ const matches=v=>v.sha256===expected.sha256&&v.objects===1000&&v.triangles===expected.triangles&&v.finger===expected.finger;
  check('Frozen release fixture identity and topology',matches(input),input);
  for(const [key,value]of [['sha256','0'],['objects',999],['triangles',10010270],['finger',250]])check('Fixture rejects incorrect '+key,!matches({...input,[key]:value}));
  return expected.triangles;
 }
 async function importPerformanceChecks(page){
- const checks=[],timings=[],call=(n,a={})=>page.evaluate(async([n,a])=>{const result=await frameAI.call(n,a);return n==='scene.open'?frameAI.call('scene.inspect'):result;},[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const t=performance.now(),value=await fn(),ms=performance.now()-t;timings.push({name,ms,limit});check(name+' latency budget',ms<limit,{ms,limit});return value;};
+ const checks=[],timings=[],expectedConsoleErrors=[],call=(n,a={})=>page.evaluate(async([n,a])=>{const result=await frameAI.call(n,a);return n==='scene.open'?frameAI.call('scene.inspect'):result;},[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const t=performance.now(),value=await fn(),ms=performance.now()-t;timings.push({name,ms,limit});check(name+' latency budget',ms<limit,{ms,limit});return value;};
  try{
-  const vase=await measure('vase OBJ import',5000,()=>call('scene.open',{url:'tests/scenes/vase.obj'}));check('User vase opens as one finite 229682 triangle mesh',vase.objects.length===1&&vase.stats.triangles===229682&&!(vase.objects[0].buildError),vase.stats);
+  const vaseMtlUrl=new URL('tests/scenes/%3F%3F%3F%3F%20%3F%3F%3F%3F%3F%3F.mtl',page.url()).href;
+  const vaseMtlResponse=page.waitForResponse(r=>r.url()===vaseMtlUrl&&r.request().method()==='GET',{timeout:8000});
+  const [vase,vaseMtl]=await Promise.all([measure('vase OBJ import',5000,()=>call('scene.open',{url:'tests/scenes/vase.obj'})),vaseMtlResponse]);
+  if(vaseMtl.status()===404)expectedConsoleErrors.push({text:'Failed to load resource: the server responded with a status of 404 (Not Found)',url:vaseMtl.url(),count:1});
+  check('User vase opens as one finite 229682 triangle mesh',vase.objects.length===1&&vase.stats.triangles===229682&&!(vase.objects[0].buildError),vase.stats);
   const helmet=await measure('helmet import',3000,()=>call('scene.open',{url:'tests/scenes/DamagedHelmet/DamagedHelmet.gltf'})),n=helmet.objects[0],m=helmet.materials[0],uv=await call('diagnostics.appearance',{id:n.hash,corners:[0,1,2,300]});check('Helmet separates emissive and metal/rough maps from scalar emission',m.emm===0&&m.colorAsset&&m.emissionAsset&&m.metalRoughAsset,m);
   const fresh=await measure('material creation after image import',1000,()=>call('material.create',{name:'Fresh scalar material',params:{h:180,s:50,l:50}})),freshMaterial=(await call('scene.inspect')).materials.find(m=>m.uid===fresh.uid);check('New scalar material does not inherit imported emission or metal/rough images',!freshMaterial.emissionAsset&&!freshMaterial.metalRoughAsset,freshMaterial);
   await page.locator('#tabMaterialMgr').click();const tab=await page.evaluate(()=>activeTab);await measure('UV tag click',500,()=>page.locator(`[data-id="${n.id}"] .ob-tag.uv`).click());check('UV tag leaves current manager tab open',await page.evaluate(()=>activeTab)===tab);
@@ -575,8 +592,9 @@ async function importPerformanceChecks(page){
   // The original low Bush and sedan contributed 3000 and 754 triangles.
   const triangles=state.stats.triangles-tree.mesh.triangles-car.mesh.triangles+3000+754;
   const expectedTriangles=releaseFixtureExpectation(fixtureProfile,{sha256,objects:state.objects.length,triangles,finger:curvedFinger?.mesh?.triangles},check);
+  const expectedFinger=releaseFixtures[fixtureProfile]?.finger??548;
   check('Stress scene retains 1000 objects and rebuilds the curved finger from its cage',
-    state.objects.length===1000&&triangles===expectedTriangles&&curvedFinger?.mesh?.triangles===548,state.stats);
+    state.objects.length===1000&&triangles===expectedTriangles&&curvedFinger?.mesh?.triangles===expectedFinger,state.stats);
   const expectedBoolean=releaseFixtures[fixtureProfile]?.boolean??{vertices:64,triangles:124,volume:888781.2351014476};
   const cornerBoolean=state.objects.find(n=>n.type==='boolean'&&n.params.op==='subtract'),cornerCube=state.objects.find(n=>n.type==='cube'&&n.parent===cornerBoolean?.hash),cornerOrigin=cornerCube?.worldMatrix.slice(12,15),booleanReport=cornerBoolean?.evaluation?.report;
   check('Stress Boolean uses the current corner-origin Cube contract',cornerCube?.bounds.min.every((v,k)=>Math.abs(v-cornerOrigin[k])<1e-8)&&cornerCube.bounds.max.every((v,k)=>Math.abs(v-cornerOrigin[k]-100)<1e-8)&&cornerBoolean.mesh.triangles===expectedBoolean.triangles&&booleanReport?.topologyValid&&booleanReport.watertight&&!booleanReport.newDefectCount,{cube:cornerCube?.bounds,triangles:cornerBoolean?.mesh?.triangles,topologyValid:booleanReport?.topologyValid,watertight:booleanReport?.watertight,defects:booleanReport?.newDefectCount});
@@ -590,8 +608,8 @@ async function importPerformanceChecks(page){
   await call('scene.select',{ids:[target.hash]});const box=await page.locator('#frame-gizmo [data-part="move0"]').boundingBox(),x=box.x+box.width*.6,y=box.y+box.height*.5;await page.mouse.move(x,y);await page.mouse.down();const steps=[];for(let i=0;i<20;i++){const t=performance.now();await page.mouse.move(x+8+i*2,y);await page.evaluate(()=>frameEngine.draw(false));steps.push(performance.now()-t);}const frames=await call('diagnostics.frame',{frames:4});await page.mouse.up();await call('scene.inspect');check('1000 object continuous movement avoids visible stalls',steps.slice(2).every(ms=>ms<100)&&steps.reduce((s,v)=>s+v,0)<1500,{steps,frames});await call('edit.history',{action:'undo'});
   await call('view.set',{mode:'vertex'});const r=await page.locator('#frame-engine-canvas').boundingBox();await page.mouse.move(r.x+r.width*.25,r.y+r.height*.25);await page.mouse.down({button:'right'});await page.mouse.move(r.x+r.width*.25+40,r.y+r.height*.25+20,{steps:4});await page.waitForTimeout(600);await page.mouse.up({button:'right'});await page.waitForTimeout(30);check('Finishing right-button navigation opens no context menu',await page.locator('#menu:visible').count()===0);
   const camera=await measure('Camera add in 1000 object scene',1800,()=>call('scene.create',{type:'render',params:{'resolution x':640,'resolution y':360}}));check('Camera is available in the heavy scene',camera.type==='render'&&camera.enabled&&!camera.buildError,camera);const rendered=await measure('1000 object render to completed image',60000,()=>call('render.export',{kind:'image',download:false}));check('1000 objects render without GPU or preparation errors',rendered.bytes>0&&rendered.width===640&&rendered.height===360,rendered);await call('render.stop');
-  return {pass:true,checks,timings};
- }catch(e){return {pass:false,checks,timings,error:e.stack};}
+  return {pass:true,checks,timings,expectedConsoleErrors};
+ }catch(e){return {pass:false,checks,timings,expectedConsoleErrors,error:e.stack};}
 }
   return {releaseFixtureExpectation, importPerformanceChecks};
 })();

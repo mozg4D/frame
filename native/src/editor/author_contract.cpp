@@ -415,14 +415,6 @@ bool sameFrameValue(const FV& lhs, const FV& rhs) {
     return true;
 }
 
-bool sameEncodedFrameValue(std::span<const u8> a, std::span<const u8> b) {
-    if (a.size() == b.size() && (a.empty() || std::equal(a.begin(), a.end(), b.begin()))) return true;
-    if (a.empty() || b.empty()) return false;
-    FV va{}, vb{};
-    if (!hash::decodeFrameValue(a, va) || !hash::decodeFrameValue(b, vb)) return false;
-    return sameFrameValue(va, vb);
-}
-
 bool validateAuthorJsonValue(const FV& value, std::string& outError) {
     std::vector<const FV*> pending{&value};
     while (!pending.empty()) {

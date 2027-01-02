@@ -7,12 +7,16 @@
 
 namespace frame::anim {
 
+f64 relativeTime(f64 first, f64 last, f64 frame) {
+    if (!(last > first)) return 0.;
+    const f64 duration = last - first, offset = frame - first;
+    if (std::isfinite(duration) && std::isfinite(offset)) return offset / duration;
+    // Half-scale both differences only when subtracting would overflow.
+    return (frame * .5 - first * .5) / (last * .5 - first * .5);
+}
+
 f64 segmentFraction(f64 first, f64 last, f64 frame) {
-    const f64 duration = last - first;
-    if (!(duration > 0.0)) return 0.0;
-    const f64 scale = std::isfinite(duration) ? 1.0 : 0.5;
-    return std::clamp((frame * scale - first * scale) /
-                      (last * scale - first * scale), 0.0, 1.0);
+    return std::clamp(relativeTime(first, last, frame), 0., 1.);
 }
 
 namespace {

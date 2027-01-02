@@ -783,22 +783,6 @@ struct SolidCageBuilder {
 
 } // namespace
 
-f64 parseMetricDiameterMm(std::string_view sizeStr, f64 fallbackMm) {
-    if (sizeStr.empty()) return fallbackMm;
-    size_t start = 0;
-    if (const size_t slash = sizeStr.find('/'); slash != std::string_view::npos) {
-        start = slash + 1u;
-    }
-    for (size_t k = start; k < sizeStr.size(); ++k) {
-        if (sizeStr[k] == 'M' || sizeStr[k] == 'm') { start = k + 1u; break; }
-    }
-    size_t i = start;
-    while (i < sizeStr.size() && !std::isdigit(static_cast<unsigned char>(sizeStr[i])) && sizeStr[i] != '.') ++i;
-    if (i >= sizeStr.size()) return fallbackMm;
-    const f64 v = std::atof(std::string(sizeStr.substr(i)).c_str());
-    return (std::isfinite(v) && v > 0.5 && v <= 120.0) ? v : fallbackMm;
-}
-
 bool isParamSolidType(SplineShapeType t) {
     switch (t) {
     case SplineShapeType::Cube:

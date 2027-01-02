@@ -12,7 +12,6 @@ public:
     void shutdown();
     void syncToGpu(ID3D12GraphicsCommandList7* cmd, u32 frameIdx);
     u32 srv(u32 page);
-    u32 atlasSrvIndex() const { return textures_.front().gpu.srvIndex; }
 private:
     struct Texture {
         gpu::GpuTexture gpu;
