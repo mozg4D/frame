@@ -444,7 +444,7 @@ async function revisionChecks(page) {
         visual.colors[2][0] > 0.99 && visual.colors[1][1] > 0.01,
       visual.colors
     );
-    await page.locator('#obInner .ob-row[data-type="atomic_element"] .ob-name').filter({ hasText: 'C' }).click();
+    await page.locator('#obInner .ob-row[data-type="atomic_element"] .ob-name[aria-label="C"]').click();
     check('Click element opens native Material Editor', await page.locator('#matEditorPanel').isVisible());
 
     await c('select-atoms', { ids: [1, 3] });

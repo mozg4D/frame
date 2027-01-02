@@ -342,6 +342,155 @@ static CommandResult patchCommand(SceneStore& scene, EntityId id, const CommandA
     publishUvStats(result.value->root, stats);
     return result;
 }
+
+static bool readFiniteDouble(const FrameValue& v, f64& out) noexcept {
+    if (v.kind == FrameValue::Kind::Double) {
+        if (!std::isfinite(v.dblVal)) return false;
+        out = v.dblVal;
+        return true;
+    }
+    if (v.kind == FrameValue::Kind::Int) {
+        out = static_cast<f64>(v.intVal);
+        return true;
+    }
+    return false;
+}
+
+static bool readExactNonNegU32(const FrameValue& v, u32& out) noexcept {
+    if (v.kind == FrameValue::Kind::Int) {
+        if (v.intVal < 0 || v.intVal > static_cast<i64>(UINT32_MAX)) return false;
+        out = static_cast<u32>(v.intVal);
+        return true;
+    }
+    if (v.kind == FrameValue::Kind::Double) {
+        if (!std::isfinite(v.dblVal) || v.dblVal < 0.0 ||
+            v.dblVal > static_cast<f64>(UINT32_MAX) || std::trunc(v.dblVal) != v.dblVal) {
+            return false;
+        }
+        out = static_cast<u32>(v.dblVal);
+        return true;
+    }
+    return false;
+}
+
+static bool readU32ArrayArg(const CommandArgs& args, const char* key, std::vector<u32>& out) {
+    out.clear();
+    const ValueArgument arg{args, key};
+    if (!arg || !arg.value().isArray()) return false;
+    const auto& arr = arg.value().arrayVal;
+    out.reserve(arr.size());
+    for (const auto& item : arr) {
+        u32 idx = 0u;
+        if (!readExactNonNegU32(item, idx)) return false;
+        out.push_back(idx);
+    }
+    return true;
+}
+
+static std::string_view canonicalUnwrapMethod(uv_tools::UnwrapMethod method) noexcept {
+    switch (method) {
+    case uv_tools::UnwrapMethod::Atlas:       return "atlas";
+    case uv_tools::UnwrapMethod::Box:         return "box";
+    case uv_tools::UnwrapMethod::Planar:      return "planar";
+    case uv_tools::UnwrapMethod::Cylindrical: return "cylindrical";
+    case uv_tools::UnwrapMethod::Spherical:   return "spherical";
+    case uv_tools::UnwrapMethod::Grid:        return "grid";
+    }
+    return "atlas";
+}
+
+static std::string_view canonicalUnwrapAxis(u32 axis) noexcept {
+    switch (axis) {
+    case 0u: return "x";
+    case 1u: return "y";
+    case 2u: return "z";
+    default: return "y";
+    }
+}
+
+static bool resolveHostAnimTarget(const SceneStore& scene,
+                                  const CommandArgs& args,
+                                  bool allowEmpty,
+                                  bool allowDecimalHandle,
+                                  EntityId& outEntity,
+                                  std::string& outToken,
+                                  bool& outIsMaterial,
+                                  bool& outProvided,
+                                  std::string& outErr,
+                                  const char*& outCode) {
+    outEntity = EntityId::invalid();
+    outToken.clear();
+    outIsMaterial = false;
+    outProvided = false;
+    outErr.clear();
+    outCode = "INVALID_ARGUMENT";
+
+    const auto it = args.find("id");
+    if (it == args.end() || std::holds_alternative<std::monostate>(it->second)) {
+        if (allowEmpty) return true;
+        outErr = "id is required";
+        return false;
+    }
+    if (const auto* eid = std::get_if<EntityId>(&it->second)) {
+        if (!eid->isValid() || !scene.isAlive(*eid)) {
+            outErr = "Entity not alive";
+            outCode = "NOT_FOUND";
+            return false;
+        }
+        outEntity = *eid;
+        outToken = scene.guids()[scene.toDense(*eid)].toHex();
+        outProvided = true;
+        return true;
+    }
+    if (const auto* iRaw = std::get_if<i64>(&it->second)) {
+        if (*iRaw < 0 || *iRaw > static_cast<i64>(UINT32_MAX)) {
+            outErr = "Entity not alive";
+            outCode = "NOT_FOUND";
+            return false;
+        }
+        const EntityId eid{static_cast<u32>(*iRaw)};
+        if (!eid.isValid() || !scene.isAlive(eid)) {
+            outErr = "Entity not alive";
+            outCode = "NOT_FOUND";
+            return false;
+        }
+        outEntity = eid;
+        outToken = scene.guids()[scene.toDense(eid)].toHex();
+        outProvided = true;
+        return true;
+    }
+    if (const auto* sid = std::get_if<std::string>(&it->second)) {
+        if (sid->empty()) {
+            if (allowEmpty) return true;
+            outErr = "id is required";
+            return false;
+        }
+        if (sid->starts_with("mat:")) {
+            const auto mg = Guid128::fromHex(sid->substr(4));
+            if (!mg || !mg->isValid()) {
+                outErr = "Address an editable material";
+                outCode = "INVALID_ARGUMENT";
+                return false;
+            }
+            outToken = "mat:" + mg->toHex();
+            outIsMaterial = true;
+            outProvided = true;
+            return true;
+        }
+        const EntityId eid = resolveArgumentOwner(scene, *sid, allowDecimalHandle);
+        if (!eid.isValid() || !scene.isAlive(eid)) {
+            outErr = "Object not found: " + *sid;
+            outCode = "NOT_FOUND";
+            return false;
+        }
+        outEntity = eid;
+        outToken = scene.guids()[scene.toDense(eid)].toHex();
+        outProvided = true;
+        return true;
+    }
+    outErr = "Invalid id";
+    return false;
+}
 } // namespace
 
 void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
@@ -355,7 +504,45 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     bus.registerCommand(Operation::AnimationCapture,
         [&scene, meshes, state, resolveEntity](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                EntityId targetId = EntityId::invalid();
+                std::optional<std::string> targetHex;
+                if (args.contains("id")) {
+                    const auto* eid = CommandBus::getArg<EntityId>(args, "id");
+                    if (!eid || !eid->isValid() || !scene.isAlive(*eid)) {
+                        return {false, "Entity not alive", {}, "NOT_FOUND"};
+                    }
+                    targetId = *eid;
+                    targetHex = scene.guids()[scene.toDense(*eid)].toHex();
+                }
+                std::optional<std::vector<u32>> vertices;
+                if (args.contains("vertices")) {
+                    std::vector<u32> parsed;
+                    if (!readU32ArrayArg(args, "vertices", parsed)) {
+                        return {false, "Invalid vertex index", {}, "INVALID_ARGUMENT"};
+                    }
+                    vertices = std::move(parsed);
+                }
+                auto* fx = state->effects;
+                const u32 rSlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(rSlot)) {
+                    if (!rep->ok) return finishHostReply(*rep);
+                    if (!rep->data.isObject()) {
+                        return {false, "Invalid animation capture reply", {}, "INVALID_ARGUMENT"};
+                    }
+                    const auto* frameV = rep->data.findKey("frame");
+                    const auto* chV = rep->data.findKey("channels");
+                    f64 frameVal = 0.0;
+                    if (!frameV || !readFiniteDouble(*frameV, frameVal) || !chV || !chV->isArray()) {
+                        return {false, "Invalid animation capture reply", {}, "INVALID_ARGUMENT"};
+                    }
+                    ++state->timelineRevision;
+                    return finishHostReply(*rep, targetId);
+                }
+                auto req = reply::record({{"phase", "apply"}});
+                if (targetHex) reply::field(req, "id", *targetHex);
+                if (vertices) reply::field(req, "vertices", reply::list(*vertices));
+                fx->queueRequest(rSlot, std::move(req));
+                return CommandResult::suspendForHostEffects();
             }
             const EntityId id = resolveEntity(args, "id");
             if (!scene.isAlive(id)) return {false, "Select an entity to keyframe"};
@@ -367,7 +554,61 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     bus.registerCommand(Operation::AnimationInspect,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                EntityId filterEntity = EntityId::invalid();
+                std::string filterToken;
+                bool isMatTarget = false;
+                bool hasFilter = false;
+                std::string targetErr;
+                const char* targetCode = "INVALID_ARGUMENT";
+                if (!resolveHostAnimTarget(scene, args, true, false, filterEntity, filterToken,
+                                           isMatTarget, hasFilter, targetErr, targetCode)) {
+                    return {false, targetErr, {}, targetCode};
+                }
+                auto* fx = state->effects;
+                const u32 rSlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(rSlot)) {
+                    if (!rep->ok) return finishHostReply(*rep);
+                    if (!rep->data.isObject()) {
+                        return {false, "Invalid animation inspect reply", {}, "INVALID_ARGUMENT"};
+                    }
+                    f64 frame = 0.0, total = 0.0, fps = 60.0, speed = 1.0;
+                    const auto* frameV = rep->data.findKey("frame");
+                    const auto* totalV = rep->data.findKey("total");
+                    if (!frameV || !readFiniteDouble(*frameV, frame) ||
+                        !totalV || !readFiniteDouble(*totalV, total)) {
+                        return {false, "Invalid animation inspect reply", {}, "INVALID_ARGUMENT"};
+                    }
+                    if (const auto* fpsV = rep->data.findKey("fps")) {
+                        if (!readFiniteDouble(*fpsV, fps) || !(fps > 0.0)) {
+                            return {false, "Invalid animation inspect reply", {}, "INVALID_ARGUMENT"};
+                        }
+                    }
+                    if (const auto* speedV = rep->data.findKey("speed")) {
+                        if (!readFiniteDouble(*speedV, speed)) {
+                            return {false, "Invalid animation inspect reply", {}, "INVALID_ARGUMENT"};
+                        }
+                    }
+                    auto* channelsMut = rep->data.findKeyMut("channels");
+                    if (!channelsMut || !channelsMut->isArray()) {
+                        return {false, "Invalid animation inspect reply", {}, "INVALID_ARGUMENT"};
+                    }
+                    const bool playing = rep->data.getBool("playing", false);
+                    const bool loop = rep->data.getBool("loop", false);
+                    auto out = reply::record({
+                        {"frame", frame},
+                        {"total", total},
+                        {"fps", fps},
+                        {"playing", playing},
+                        {"speed", speed},
+                        {"loop", loop},
+                        {"channels", std::move(*channelsMut)},
+                    });
+                    return CommandResult::data(std::move(out), filterEntity);
+                }
+                auto req = reply::record({{"phase", "query"}});
+                if (hasFilter) reply::field(req, "id", filterToken);
+                fx->queueRequest(rSlot, std::move(req));
+                return CommandResult::suspendForHostEffects();
             }
             const auto& tl = scene.animation().timeline();
             Guid128 filterGuid{};
@@ -397,7 +638,109 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     bus.registerCommand(Operation::AnimationKey,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                EntityId id = EntityId::invalid();
+                std::string targetToken;
+                bool isMatTarget = false;
+                bool hasTarget = false;
+                std::string targetErr;
+                const char* targetCode = "INVALID_ARGUMENT";
+                if (!resolveHostAnimTarget(scene, args, false, true, id, targetToken,
+                                           isMatTarget, hasTarget, targetErr, targetCode)) {
+                    return {false, targetErr, {}, targetCode};
+                }
+                const std::string& path = *CommandBus::getArg<std::string>(args, "path");
+                if (path.empty()) {
+                    return {false, "Unknown attribute or wrong key dimensions", {}, "INVALID_ARGUMENT"};
+                }
+                const i64 fInt = *CommandBus::getArg<i64>(args, "frame");
+                const f64 frame = static_cast<f64>(fInt);
+                if (!anim_edit::isExactFrame(frame)) {
+                    return {false, "Frame must be an exact nonnegative integer", {}, "INVALID_ARGUMENT"};
+                }
+                std::optional<std::string> normInterp;
+                if (const auto* is = CommandBus::getArg<std::string>(args, "interpolation"); is && !is->empty()) {
+                    const std::string il = toLowerCopy(*is);
+                    if (il == "hard" || il == "linear") normInterp = "hard";
+                    else if (il == "soft" || il == "cubic" || il == "bezier") normInterp = "soft";
+                    else if (il == "step") normInterp = "step";
+                    else return {false, "Invalid interpolation mode: " + *is, {}, "INVALID_ARGUMENT"};
+                }
+                bool valueIsArray = false;
+                std::vector<f64> vals;
+                if (const auto* d = CommandBus::getArg<f64>(args, "value")) {
+                    if (!std::isfinite(*d)) return {false, "Keyframe value must be finite", {}, "INVALID_ARGUMENT"};
+                    vals.push_back(*d);
+                } else if (const auto* iv = CommandBus::getArg<i64>(args, "value")) {
+                    vals.push_back(static_cast<f64>(*iv));
+                } else if (const auto* v3 = CommandBus::getArg<Vec3d>(args, "value")) {
+                    if (!std::isfinite(v3->x) || !std::isfinite(v3->y) || !std::isfinite(v3->z)) {
+                        return {false, "Keyframe value must be finite", {}, "INVALID_ARGUMENT"};
+                    }
+                    valueIsArray = true;
+                    vals = {v3->x, v3->y, v3->z};
+                } else if (const ValueArgument s{args, "value"}) {
+                    if (!s.value().isArray()) {
+                        return {false, "Keyframe value must be a finite number or numeric array", {}, "INVALID_ARGUMENT"};
+                    }
+                    const auto& arr = s.value().arrayVal;
+                    if (arr.empty() || arr.size() > 3u) {
+                        return {false, "Invalid animation track dimensions", {}, "INVALID_ARGUMENT"};
+                    }
+                    valueIsArray = true;
+                    vals.reserve(arr.size());
+                    for (const auto& item : arr) {
+                        f64 v = 0.0;
+                        if (!readFiniteDouble(item, v)) {
+                            return {false, "Keyframe value must be finite", {}, "INVALID_ARGUMENT"};
+                        }
+                        vals.push_back(v);
+                    }
+                }
+                if (vals.empty()) {
+                    return {false, "value is required", {}, "INVALID_ARGUMENT"};
+                }
+                const bool isPsr = !isMatTarget && (path == "position" || path == "rotation" || path == "scale");
+                const bool isPla = !isMatTarget && path.starts_with("pla:");
+                const bool isPose = !isMatTarget && path.starts_with("pose:");
+                if (isMatTarget) {
+                    if (!path.starts_with("material:") || valueIsArray || vals.size() != 1u) {
+                        return {false, "Unknown attribute or wrong key dimensions", {}, "INVALID_ARGUMENT"};
+                    }
+                } else if (isPsr) {
+                    if (!valueIsArray || vals.size() != 3u) {
+                        return {false, "Unknown attribute or wrong key dimensions", {}, "INVALID_ARGUMENT"};
+                    }
+                    if (path == "scale") {
+                        for (f64 v : vals) {
+                            if (v < 1e-9) {
+                                return {false, "Animated scale must be at least 1e-9", {}, "INVALID_ARGUMENT"};
+                            }
+                        }
+                    }
+                } else if (isPla || isPose) {
+                    if (!valueIsArray || vals.size() != 3u) {
+                        return {false, "Unknown attribute or wrong key dimensions", {}, "INVALID_ARGUMENT"};
+                    }
+                }
+
+                auto* fx = state->effects;
+                const u32 rSlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(rSlot)) {
+                    if (!rep->ok) return finishHostReply(*rep);
+                    ++state->timelineRevision;
+                    return finishHostReply(*rep, id);
+                }
+                auto req = reply::record({
+                    {"phase", "apply"},
+                    {"id", targetToken},
+                    {"path", path},
+                    {"frame", frame},
+                });
+                if (valueIsArray) reply::field(req, "value", reply::list(vals));
+                else reply::field(req, "value", vals[0]);
+                if (normInterp) reply::field(req, "interpolation", *normInterp);
+                fx->queueRequest(rSlot, std::move(req));
+                return CommandResult::suspendForHostEffects();
             }
             EntityId id = EntityId::invalid();
             Guid128 g{};
@@ -655,7 +998,36 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     bus.registerCommand(Operation::AnimationSeek,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                const i64 fInt = *CommandBus::getArg<i64>(args, "frame");
+                const f64 frame = static_cast<f64>(fInt);
+                if (!anim_edit::isExactFrame(frame)) {
+                    return {false, "Frame must be an exact nonnegative integer", {}, "INVALID_ARGUMENT"};
+                }
+                std::optional<f64> fromOpt;
+                if (const auto* fromF = CommandBus::getArg<i64>(args, "fromFrame")) {
+                    const f64 ff = static_cast<f64>(*fromF);
+                    if (!anim_edit::isExactFrame(ff)) {
+                        return {false, "Frame must be an exact nonnegative integer", {}, "INVALID_ARGUMENT"};
+                    }
+                    fromOpt = ff;
+                }
+                const bool includeObjects = CommandBus::getArg<bool>(args, "includeObjects")
+                    ? *CommandBus::getArg<bool>(args, "includeObjects") : true;
+                auto* fx = state->effects;
+                const u32 rSlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(rSlot)) {
+                    if (!rep->ok) return finishHostReply(*rep);
+                    ++state->timelineRevision;
+                    return finishHostReply(*rep);
+                }
+                auto req = reply::record({
+                    {"phase", "apply"},
+                    {"frame", frame},
+                    {"includeObjects", includeObjects},
+                });
+                if (fromOpt) reply::field(req, "fromFrame", *fromOpt);
+                fx->queueRequest(rSlot, std::move(req));
+                return CommandResult::suspendForHostEffects();
             }
             const i64 fInt = *CommandBus::getArg<i64>(args, "frame");
             auto& tl = scene.animation().timeline();
@@ -722,7 +1094,40 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     bus.registerCommand(Operation::AnimationTangent,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+                if (!id.isValid() || !scene.isAlive(id)) {
+                    return {false, "Entity not alive", {}, "NOT_FOUND"};
+                }
+                const f64 targetF = static_cast<f64>(*CommandBus::getArg<i64>(args, "frame"));
+                if (!anim_edit::isExactFrame(targetF)) {
+                    return {false, "Frame must be an exact nonnegative integer", {}, "INVALID_ARGUMENT"};
+                }
+                const std::string side = toLowerCopy(*CommandBus::getArg<std::string>(args, "side"));
+                if (side != "in" && side != "out") {
+                    return {false, "Invalid tangent side: " + side + " (expected in|out)", {}, "INVALID_ARGUMENT"};
+                }
+                const Vec3d vec = *CommandBus::getArg<Vec3d>(args, "vector");
+                if (!std::isfinite(vec.x) || !std::isfinite(vec.y) || !std::isfinite(vec.z)) {
+                    return {false, "Tangent vector must be finite", {}, "INVALID_ARGUMENT"};
+                }
+                const bool indep = CommandBus::getArg<bool>(args, "independent")
+                    ? *CommandBus::getArg<bool>(args, "independent") : false;
+                auto* fx = state->effects;
+                const u32 rSlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(rSlot)) {
+                    if (!rep->ok) return finishHostReply(*rep);
+                    ++state->timelineRevision;
+                    return finishHostReply(*rep, id);
+                }
+                fx->queueRequest(rSlot, reply::record({
+                    {"phase", "apply"},
+                    {"id", scene.guids()[scene.toDense(id)].toHex()},
+                    {"frame", targetF},
+                    {"side", side},
+                    {"vector", reply::xyz(vec)},
+                    {"independent", indep},
+                }));
+                return CommandResult::suspendForHostEffects();
             }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
@@ -875,7 +1280,136 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     bus.registerCommand(Operation::CurvesView,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                anim_edit::CurvesViewRequest cvReq{};
+                if (const auto* op = CommandBus::getArg<bool>(args, "open")) {
+                    cvReq.hasOpen = true;
+                    cvReq.open = *op;
+                }
+                if (const auto* m = CommandBus::getArg<std::string>(args, "mode")) {
+                    const std::string lm = toLowerCopy(*m);
+                    cvReq.hasMode = true;
+                    if (lm == "time") cvReq.mode = 0u;
+                    else if (lm == "2d") cvReq.mode = 1u;
+                    else if (lm == "3d") cvReq.mode = 2u;
+                    else return {false, "Invalid curves mode: " + *m + " (expected time|2d|3d)", {}, "INVALID_ARGUMENT"};
+                }
+                std::vector<u32> parsedAxes;
+                if (const ValueArgument aStr{args, "axes"}; aStr && !aStr.emptyText()) {
+                    const auto& arr = aStr.value();
+                    if (arr.kind != FrameValue::Kind::Array || arr.arrayVal.empty() || arr.arrayVal.size() > 3u) {
+                        return {false, "Choose distinct valid channel indices for axes", {}, "INVALID_ARGUMENT"};
+                    }
+                    parsedAxes.reserve(arr.arrayVal.size());
+                    for (const auto& el : arr.arrayVal) {
+                        u32 idx = 0u;
+                        if (!readExactNonNegU32(el, idx)) {
+                            return {false, "Curves axis index out of range", {}, "INVALID_ARGUMENT"};
+                        }
+                        for (u32 prev : parsedAxes) {
+                            if (prev == idx) {
+                                return {false, "Choose distinct valid channel indices for axes", {}, "INVALID_ARGUMENT"};
+                            }
+                        }
+                        parsedAxes.push_back(idx);
+                    }
+                    if (cvReq.hasMode && cvReq.mode == 1u && parsedAxes.size() != 2u) {
+                        return {false, "2d mode requires exactly 2 distinct axes", {}, "INVALID_ARGUMENT"};
+                    }
+                    if (cvReq.hasMode && cvReq.mode == 2u && parsedAxes.size() != 3u) {
+                        return {false, "3d mode requires exactly 3 distinct axes", {}, "INVALID_ARGUMENT"};
+                    }
+                    cvReq.hasAxes = true;
+                    cvReq.axes = parsedAxes;
+                }
+                cvReq.fit = CommandBus::getArg<bool>(args, "fit") ? *CommandBus::getArg<bool>(args, "fit") : false;
+
+                auto* fx = state->effects;
+                if (cvReq.hasOpen && !cvReq.open && !cvReq.hasMode && !cvReq.hasAxes) {
+                    const u32 applySlot = fx->nextRequestSlot();
+                    if (auto* aRep = fx->replyFor(applySlot)) {
+                        if (!aRep->ok) return finishHostReply(*aRep);
+                        state->curvesVisible = false;
+                        state->curvesMode = "time";
+                        state->curvesAxes.clear();
+                        ++state->viewRevision;
+                        return finishHostReply(*aRep);
+                    }
+                    fx->queueRequest(applySlot, reply::record({
+                        {"phase", "apply"},
+                        {"open", false},
+                        {"mode", "time"},
+                        {"axes", reply::array()},
+                        {"modeChanged", false},
+                        {"axesProvided", false},
+                        {"fit", false},
+                    }));
+                    return CommandResult::suspendForHostEffects();
+                }
+
+                const u32 querySlot = fx->nextRequestSlot();
+                auto* qRep = fx->replyFor(querySlot);
+                if (!qRep) {
+                    auto qReq = reply::record({{"phase", "query"}});
+                    if (cvReq.hasOpen) reply::field(qReq, "open", cvReq.open);
+                    fx->queueRequest(querySlot, std::move(qReq));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!qRep->ok) return finishHostReply(*qRep);
+                if (!qRep->data.isObject()) {
+                    return {false, "Invalid curves view query reply", {}, "INVALID_ARGUMENT"};
+                }
+                anim_edit::CurvesViewState cvState{};
+                cvState.open = qRep->data.getBool("open", false);
+                const std::string curMode = toLowerCopy(qRep->data.getString("mode"));
+                cvState.mode = (curMode == "3d") ? 2u : (curMode == "2d" ? 1u : 0u);
+                if (const auto* curAxesV = qRep->data.findKey("axes"); curAxesV && curAxesV->isArray()) {
+                    const size_t nAxes = std::min<size_t>(curAxesV->arrayVal.size(), 3u);
+                    for (size_t i = 0; i < nAxes; ++i) {
+                        u32 idx = 0u;
+                        if (readExactNonNegU32(curAxesV->arrayVal[i], idx)) {
+                            cvState.axes[cvState.depAxisCount++] = idx;
+                        }
+                    }
+                }
+                u32 openChannels = 0u;
+                const auto* chCountV = qRep->data.findKey("channelCount");
+                if (!chCountV || !readExactNonNegU32(*chCountV, openChannels)) {
+                    return {false, "Invalid curves channelCount reply", {}, "INVALID_ARGUMENT"};
+                }
+                std::string planErr;
+                const auto planSt = anim_edit::planCurvesView(cvState, openChannels, cvReq, &planErr);
+                if (planSt != anim_edit::Status::Ok && planSt != anim_edit::Status::NoOp) {
+                    return {false, planErr, {}, anim_edit::statusErrorCode(planSt)};
+                }
+                const std::string nextModeStr = (cvState.mode == 2u) ? "3d" : (cvState.mode == 1u ? "2d" : "time");
+                std::vector<u32> outAxes;
+                if (cvReq.hasAxes) {
+                    outAxes = parsedAxes;
+                } else {
+                    outAxes.reserve(cvState.depAxisCount);
+                    for (u32 i = 0; i < cvState.depAxisCount; ++i) outAxes.push_back(cvState.axes[i]);
+                }
+
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* aRep = fx->replyFor(applySlot)) {
+                    if (!aRep->ok) return finishHostReply(*aRep);
+                    state->curvesVisible = cvState.open;
+                    state->curvesMode = nextModeStr;
+                    state->curvesAxes.clear();
+                    for (u32 i = 0; i < cvState.depAxisCount; ++i) state->curvesAxes.push_back(cvState.axes[i]);
+                    ++state->viewRevision;
+                    return finishHostReply(*aRep);
+                }
+                fx->queueRequest(applySlot, reply::record({
+                    {"phase", "apply"},
+                    {"open", cvState.open},
+                    {"mode", nextModeStr},
+                    {"axes", reply::list(outAxes)},
+                    {"modeChanged", cvReq.hasMode},
+                    {"axesProvided", cvReq.hasAxes},
+                    {"fit", cvState.fit},
+                }));
+                return CommandResult::suspendForHostEffects();
             }
             anim_edit::CurvesViewState cvState{};
             cvState.open = state->curvesVisible;
@@ -936,7 +1470,46 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     bus.registerCommand(Operation::UvInspect,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+                if (!id.isValid() || !scene.isAlive(id)) {
+                    return {false, "Entity not alive", {}, "NOT_FOUND"};
+                }
+                const auto* maxItems = CommandBus::getArg<i64>(args, "maxItems");
+                if (maxItems && *maxItems < 1) {
+                    return {false, "maxItems must be positive", {}, "INVALID_ARGUMENT"};
+                }
+                const bool incCells = CommandBus::getArg<bool>(args, "includeCells")
+                    ? *CommandBus::getArg<bool>(args, "includeCells") : false;
+                const bool incTris = CommandBus::getArg<bool>(args, "includeTriangles")
+                    ? *CommandBus::getArg<bool>(args, "includeTriangles") : false;
+                const u32 slot = scene.toDense(id);
+                const bool isPatch = scene.kinds()[slot] == EntityKind::SplinePatch;
+                auto* fx = state->effects;
+                const u32 rSlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(rSlot)) {
+                    if (!rep->ok) return finishHostReply(*rep);
+                    if (!rep->data.isObject()) {
+                        return {false, "Invalid UV inspect reply", {}, "INVALID_ARGUMENT"};
+                    }
+                    const std::string dom = rep->data.getString("domain");
+                    const auto* hasUvV = rep->data.findKey("hasUV");
+                    const auto* boundsV = rep->data.findKey("bounds");
+                    if ((dom != "patch" && dom != "mesh") || !hasUvV || hasUvV->kind != FrameValue::Kind::Bool ||
+                        !boundsV || !boundsV->isObject()) {
+                        return {false, "Invalid UV inspect reply", {}, "INVALID_ARGUMENT"};
+                    }
+                    return finishHostReply(*rep, id);
+                }
+                auto req = reply::record({
+                    {"phase", "query"},
+                    {"id", scene.guids()[slot].toHex()},
+                    {"domain", isPatch ? "patch" : "mesh"},
+                    {"includeCells", incCells},
+                    {"includeTriangles", incTris},
+                });
+                if (maxItems) reply::field(req, "maxItems", static_cast<f64>(*maxItems));
+                fx->queueRequest(rSlot, std::move(req));
+                return CommandResult::suspendForHostEffects();
             }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
@@ -1020,7 +1593,60 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     bus.registerCommand(Operation::UvUnwrap,
         [&scene, meshes, state, publishUvMesh, readDouble](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+                if (!id.isValid() || !scene.isAlive(id)) {
+                    return {false, "Entity not alive", {}, "NOT_FOUND"};
+                }
+                const u32 slot = scene.toDense(id);
+                const EntityKind ek = scene.kinds()[slot];
+                const bool isPatch = (ek == EntityKind::SplinePatch);
+                if (!isPatch && ek != EntityKind::Mesh) {
+                    return {false, "uv.unwrap supports spline_patch or editable polygon mesh", {}, "UNSUPPORTED"};
+                }
+                const auto* methodArg = CommandBus::getArg<std::string>(args, "method");
+                const std::string methodIn = methodArg ? toLowerCopy(*methodArg) : "atlas";
+                const auto* axisArg = CommandBus::getArg<std::string>(args, "axis");
+                const std::string axisIn = axisArg ? toLowerCopy(*axisArg) : "y";
+                const f64 padding = readDouble(args, "padding", 0.01);
+                const f64 scale = readDouble(args, "scale", 1.0);
+                uv_tools::UvFaces parsed{};
+                std::string uErr;
+                if (uv::parseUnwrapRequest(methodIn, axisIn, padding, scale, parsed, uErr) != uv::Status::Ok) {
+                    return {false, uErr, {}, "INVALID_ARGUMENT"};
+                }
+                std::optional<std::vector<u32>> cellsVec, facesVec;
+                if (args.contains("cells")) {
+                    std::vector<u32> tmp;
+                    if (!readU32ArrayArg(args, "cells", tmp)) {
+                        return {false, "Invalid cell index", {}, "INVALID_ARGUMENT"};
+                    }
+                    cellsVec = std::move(tmp);
+                }
+                if (args.contains("faces")) {
+                    std::vector<u32> tmp;
+                    if (!readU32ArrayArg(args, "faces", tmp)) {
+                        return {false, "Invalid face index", {}, "INVALID_ARGUMENT"};
+                    }
+                    facesVec = std::move(tmp);
+                }
+                auto* fx = state->effects;
+                const u32 rSlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(rSlot)) {
+                    return finishHostReply(*rep, id);
+                }
+                auto req = reply::record({
+                    {"phase", "apply"},
+                    {"id", scene.guids()[slot].toHex()},
+                    {"domain", isPatch ? "patch" : "mesh"},
+                    {"method", canonicalUnwrapMethod(parsed.method)},
+                    {"axis", canonicalUnwrapAxis(parsed.axis)},
+                    {"padding", parsed.padding},
+                    {"scale", parsed.scale},
+                });
+                if (cellsVec) reply::field(req, "cells", reply::list(*cellsVec));
+                if (facesVec) reply::field(req, "faces", reply::list(*facesVec));
+                fx->queueRequest(rSlot, std::move(req));
+                return CommandResult::suspendForHostEffects();
             }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!scene.isAlive(id)) return {false, "Mesh not available"};
@@ -1079,7 +1705,128 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     bus.registerCommand(Operation::UvSet,
         [&scene, meshes, state, publishUvMesh](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+                if (!id.isValid() || !scene.isAlive(id)) {
+                    return {false, "Entity not alive", {}, "NOT_FOUND"};
+                }
+                const u32 slot = scene.toDense(id);
+                const EntityKind ek = scene.kinds()[slot];
+                const std::string ownerHex = scene.guids()[slot].toHex();
+                const bool hasRemove = (CommandBus::getArg<bool>(args, "remove") && *CommandBus::getArg<bool>(args, "remove"));
+                const bool hasCells = args.contains("cells");
+                const bool hasTriangles = args.contains("triangles");
+                if (hasRemove && (hasCells || hasTriangles)) {
+                    return {false, "remove cannot be combined with cells or triangles", {}, "INVALID_ARGUMENT"};
+                }
+                if (!hasRemove && !hasCells && !hasTriangles) {
+                    return {false, "Provide cells, triangles, or remove: true", {}, "INVALID_ARGUMENT"};
+                }
+                auto* fx = state->effects;
+                const u32 rSlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(rSlot)) {
+                    return finishHostReply(*rep, id);
+                }
+                if (hasRemove) {
+                    fx->queueRequest(rSlot, reply::record({
+                        {"phase", "apply"},
+                        {"id", ownerHex},
+                        {"remove", true},
+                    }));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (ek == EntityKind::SplinePatch) {
+                    if (!hasCells) {
+                        return {false, "spline_patch requires cells array", {}, "INVALID_ARGUMENT"};
+                    }
+                    const ValueArgument cellsArg{args, "cells"};
+                    if (!cellsArg || !cellsArg.value().isArray() || cellsArg.value().arrayVal.empty()) {
+                        return {false, "cells must not be empty", {}, "INVALID_ARGUMENT"};
+                    }
+                    auto validatedCells = reply::array(cellsArg.value().arrayVal.size());
+                    for (const auto& entry : cellsArg.value().arrayVal) {
+                        if (!entry.isObject()) {
+                            return {false, "Invalid spline patch cell entry", {}, "INVALID_ARGUMENT"};
+                        }
+                        const FrameValue* idxV = entry.findKey("index");
+                        const FrameValue* keyV = entry.findKey("edgeKey");
+                        u32 cellIdx = 0u;
+                        bool hasIdx = false;
+                        bool hasKey = false;
+                        if (idxV) {
+                            if (!readExactNonNegU32(*idxV, cellIdx)) {
+                                return {false, "Unknown spline patch cell", {}, "INVALID_ARGUMENT"};
+                            }
+                            hasIdx = true;
+                        } else if (keyV) {
+                            if (!keyV->isString() || keyV->strVal.empty()) {
+                                return {false, "Unknown spline patch cell", {}, "INVALID_ARGUMENT"};
+                            }
+                            hasKey = true;
+                        } else {
+                            return {false, "Unknown spline patch cell", {}, "INVALID_ARGUMENT"};
+                        }
+                        const FrameValue* uvV = entry.findKey("uv");
+                        if (!uvV || !uvV->isArray()) {
+                            return {false, "UV corner count does not match the cell", {}, "INVALID_ARGUMENT"};
+                        }
+                        auto uvArr = reply::array(uvV->arrayVal.size());
+                        for (const auto& pair : uvV->arrayVal) {
+                            if (!pair.isArray() || pair.arrayVal.size() != 2u) {
+                                return {false, "UV coordinates must be [u,v] pairs", {}, "INVALID_ARGUMENT"};
+                            }
+                            f64 u = 0.0, v = 0.0;
+                            if (!readFiniteDouble(pair.arrayVal[0], u) || !readFiniteDouble(pair.arrayVal[1], v)) {
+                                return {false, "UV coordinates must be [u,v] pairs", {}, "INVALID_ARGUMENT"};
+                            }
+                            if (!std::isfinite(static_cast<f32>(u)) || !std::isfinite(static_cast<f32>(v))) {
+                                return {false, "UV coordinates overflow finite Float32 range", {}, "INVALID_ARGUMENT"};
+                            }
+                            reply::item(uvArr, reply::numbers(u, v));
+                        }
+                        auto cellObj = reply::object(2u);
+                        if (hasIdx) reply::field(cellObj, "index", cellIdx);
+                        else if (hasKey) reply::field(cellObj, "edgeKey", keyV->strVal);
+                        reply::field(cellObj, "uv", std::move(uvArr));
+                        reply::item(validatedCells, std::move(cellObj));
+                    }
+                    fx->queueRequest(rSlot, reply::record({
+                        {"phase", "apply"},
+                        {"id", ownerHex},
+                        {"domain", "patch"},
+                        {"cells", std::move(validatedCells)},
+                    }));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (ek != EntityKind::Mesh) {
+                    return {false, "uv.set supports spline_patch or editable polygon mesh", {}, "UNSUPPORTED"};
+                }
+                if (hasCells) {
+                    return {false, "uv.set cells requires a spline_patch", {}, "INVALID_ARGUMENT"};
+                }
+                const ValueArgument triArg{args, "triangles"};
+                if (!triArg || !triArg.value().isArray()) {
+                    return {false, "Expected finite UV floats", {}, "INVALID_ARGUMENT"};
+                }
+                const auto& arr = triArg.value().arrayVal;
+                if (arr.size() % 6u != 0u) {
+                    return {false, "Expected 6 * triangleCount finite UV floats", {}, "INVALID_ARGUMENT"};
+                }
+                std::vector<u8> blob(arr.size() * sizeof(f32));
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    f64 d = 0.0;
+                    if (!readFiniteDouble(arr[i], d) || !std::isfinite(static_cast<f32>(d))) {
+                        return {false, "UV coordinates must be finite", {}, "INVALID_ARGUMENT"};
+                    }
+                    const f32 fv = static_cast<f32>(d);
+                    std::memcpy(blob.data() + i * sizeof(f32), &fv, sizeof(f32));
+                }
+                fx->queueRequest(rSlot, reply::record({
+                    {"phase", "apply"},
+                    {"id", ownerHex},
+                    {"domain", "mesh"},
+                    {"uvFloatCount", arr.size()},
+                }), std::move(blob));
+                return CommandResult::suspendForHostEffects();
             }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
@@ -1122,7 +1869,93 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     bus.registerCommand(Operation::UvTransform,
         [&scene, meshes, state, publishUvMesh, readDouble](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+                if (!id.isValid() || !scene.isAlive(id)) {
+                    return {false, "Entity not alive", {}, "NOT_FOUND"};
+                }
+                const u32 slot = scene.toDense(id);
+                const EntityKind ek = scene.kinds()[slot];
+                const bool isPatch = (ek == EntityKind::SplinePatch);
+                if (!isPatch && ek != EntityKind::Mesh) {
+                    return {false, "uv.transform supports spline_patch or editable polygon mesh", {}, "UNSUPPORTED"};
+                }
+                auto readVecArg = [&](const char* key, std::vector<f64>& storage, uv::VectorInput& out) -> bool {
+                    const ValueArgument val{args, key};
+                    if (!val || val.emptyText()) {
+                        out = std::nullopt;
+                        return true;
+                    }
+                    if (!val.value().isArray()) return false;
+                    storage.clear();
+                    storage.reserve(val.value().arrayVal.size());
+                    for (const auto& item : val.value().arrayVal) {
+                        f64 d = 0.0;
+                        if (!readFiniteDouble(item, d)) return false;
+                        storage.push_back(d);
+                    }
+                    out = std::span<const f64>(storage);
+                    return true;
+                };
+                const auto flag = [&](const char* key) {
+                    const auto* value = CommandBus::getArg<bool>(args, key);
+                    return value && *value;
+                };
+                std::vector<f64> tBuf, sBuf, pBuf;
+                uv::VectorInput tIn, sIn, pIn;
+                if (!readVecArg("translate", tBuf, tIn)) {
+                    return {false, "UV translate requires [u, v] finite numbers in Float32 range", {}, "INVALID_ARGUMENT"};
+                }
+                if (!readVecArg("scale", sBuf, sIn)) {
+                    return {false, "UV scale requires [u, v] or scalar finite number", {}, "INVALID_ARGUMENT"};
+                }
+                if (!readVecArg("pivot", pBuf, pIn)) {
+                    return {false, "UV pivot requires [u, v] finite numbers", {}, "INVALID_ARGUMENT"};
+                }
+                uv::TransformPlan plan{};
+                std::string error;
+                if (uv::validateTransformRequest(tIn, sIn, flag("flipU"), flag("flipV"),
+                        readDouble(args, "rotate", 0.0), pIn, flag("normalize"),
+                        readDouble(args, "padding", 0.01), plan, error) != uv::Status::Ok) {
+                    return {false, error, {}, "INVALID_ARGUMENT"};
+                }
+                if (!isPatch && args.contains("cells")) {
+                    return {false, "cells is only supported on spline_patch", {}, "INVALID_ARGUMENT"};
+                }
+                std::optional<std::vector<u32>> cellsVec, facesVec;
+                if (args.contains("cells")) {
+                    std::vector<u32> tmp;
+                    if (!readU32ArrayArg(args, "cells", tmp)) {
+                        return {false, "Invalid cell index", {}, "INVALID_ARGUMENT"};
+                    }
+                    cellsVec = std::move(tmp);
+                }
+                if (args.contains("faces")) {
+                    std::vector<u32> tmp;
+                    if (!readU32ArrayArg(args, "faces", tmp)) {
+                        return {false, "Invalid face index", {}, "INVALID_ARGUMENT"};
+                    }
+                    facesVec = std::move(tmp);
+                }
+                auto* fx = state->effects;
+                const u32 rSlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(rSlot)) {
+                    return finishHostReply(*rep, id);
+                }
+                auto req = reply::record({
+                    {"phase", "apply"},
+                    {"id", scene.guids()[slot].toHex()},
+                    {"domain", isPatch ? "patch" : "mesh"},
+                    {"translate", reply::numbers(plan.tx, plan.ty)},
+                    {"scale", reply::numbers(plan.sx, plan.sy)},
+                    {"rotate", plan.rotateDeg},
+                    {"normalize", plan.normalize},
+                    {"padding", plan.padding},
+                });
+                if (plan.hasPivot) reply::field(req, "pivot", reply::numbers(plan.pu, plan.pv));
+                if (cellsVec) reply::field(req, "cells", reply::list(*cellsVec));
+                if (facesVec) reply::field(req, "faces", reply::list(*facesVec));
+                fx->queueRequest(rSlot, std::move(req));
+                return CommandResult::suspendForHostEffects();
             }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
@@ -1177,7 +2010,81 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     bus.registerCommand(Operation::UvRenderTemplate,
         [&scene, meshes, state, readDouble](const CommandArgs& args) -> CommandResult {
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+                if (!id.isValid() || !scene.isAlive(id)) {
+                    return {false, "Entity not alive", {}, "NOT_FOUND"};
+                }
+                const u32 slot = scene.toDense(id);
+                const f64 w = readDouble(args, "width", 1024.0);
+                const f64 h = readDouble(args, "height", 1024.0);
+                const bool hasLineWidth = args.contains("lineWidth");
+                const f64 lineWidth = hasLineWidth ? readDouble(args, "lineWidth", 0.0) : 0.0;
+                const auto enabled = [&](const char* key) {
+                    const auto* value = CommandBus::getArg<bool>(args, key);
+                    return value && *value;
+                };
+                const bool fillIslands = enabled("fillIslands");
+                const bool includeTexture = enabled("includeTexture");
+                const bool labels = enabled("labels");
+                const auto* bgArg = CommandBus::getArg<std::string>(args, "background");
+                const auto* inkArg = CommandBus::getArg<std::string>(args, "lineColor");
+                u32 outW = 0u, outH = 0u, outBgRgba = 0u, outInkRgba = 0u;
+                std::string optErr;
+                if (uv::validateTemplateOptions(w, h, hasLineWidth, lineWidth,
+                        bgArg ? std::string_view(*bgArg) : std::string_view{},
+                        inkArg ? std::string_view(*inkArg) : std::string_view{},
+                        outW, outH, outBgRgba, outInkRgba, optErr) != uv::Status::Ok) {
+                    return {false, optErr, {}, "INVALID_ARGUMENT"};
+                }
+                const bool isPatch = (scene.kinds()[slot] == EntityKind::SplinePatch);
+                const u32 flags = (fillIslands ? 1u : 0u) | (labels ? 2u : 0u) | (isPatch ? 4u : 0u);
+                const std::string ownerHex = scene.guids()[slot].toHex();
+                auto* fx = state->effects;
+                const u32 rSlot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(rSlot)) {
+                    if (!rep->ok) return finishHostReply(*rep);
+                    if (!rep->blob.empty()) {
+                        u32 elements = 0u;
+                        if (rep->data.isObject()) {
+                            if (const auto* elV = rep->data.findKey("elements")) {
+                                if (!readExactNonNegU32(*elV, elements)) {
+                                    return {false, "Invalid UV template elements reply", {}, "INVALID_ARGUMENT"};
+                                }
+                            }
+                        }
+                        auto base64 = hash::encodeBase64(rep->blob);
+                        auto dataUrl = "data:image/png;base64," + base64;
+                        return CommandResult::fields({
+                            {"id", ownerHex},
+                            {"width", outW},
+                            {"height", outH},
+                            {"elements", elements},
+                            {"mime", "image/png"},
+                            {"bytes", rep->blob.size()},
+                            {"base64", std::move(base64)},
+                            {"dataUrl", std::move(dataUrl)},
+                        }, id);
+                    }
+                    if (!rep->data.isObject() || !rep->data.findKey("base64")) {
+                        return {false, "Invalid UV template reply", {}, "INVALID_ARGUMENT"};
+                    }
+                    return finishHostReply(*rep, id);
+                }
+                fx->queueRequest(rSlot, reply::record({
+                    {"phase", "query"},
+                    {"id", ownerHex},
+                    {"domain", isPatch ? "patch" : "mesh"},
+                    {"width", outW},
+                    {"height", outH},
+                    {"backgroundRgba", outBgRgba},
+                    {"lineColorRgba", outInkRgba},
+                    {"lineWidth", lineWidth},
+                    {"fillIslands", fillIslands},
+                    {"includeTexture", includeTexture},
+                    {"labels", labels},
+                    {"flags", flags},
+                }));
+                return CommandResult::suspendForHostEffects();
             }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!scene.isAlive(id)) return {false, "Mesh not available"};

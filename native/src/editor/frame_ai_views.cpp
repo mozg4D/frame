@@ -43,6 +43,196 @@ static CommandResult applyViewCamera(SceneStore& scene, const std::vector<f64>& 
 
 namespace frame::editor::ai_detail {
 
+namespace {
+
+bool exactNonNegU32(const FrameValue& v, u32& out) noexcept {
+    if (!v.isNumber()) return false;
+    const f64 n = v.asNumber(std::numeric_limits<f64>::quiet_NaN());
+    if (!std::isfinite(n) || std::trunc(n) != n || n < 0.0 || n > static_cast<f64>(UINT32_MAX)) return false;
+    out = static_cast<u32>(n);
+    return true;
+}
+
+bool exactNonNegI64(const FrameValue& v, i64& out) noexcept {
+    if (!v.isNumber()) return false;
+    const f64 n = v.asNumber(std::numeric_limits<f64>::quiet_NaN());
+    if (!std::isfinite(n) || std::trunc(n) != n || n < 0.0 || n > 9007199254740991.0) return false;
+    out = static_cast<i64>(n);
+    return true;
+}
+
+bool readFiniteVec3(const FrameValue* v, Vec3d& out) noexcept {
+    if (!v || !v->isArray() || v->arrayVal.size() != 3u) return false;
+    f64 tmp[3]{};
+    for (size_t i = 0u; i < 3u; ++i) {
+        if (!v->arrayVal[i].isNumber()) return false;
+        tmp[i] = v->arrayVal[i].asNumber(std::numeric_limits<f64>::quiet_NaN());
+        if (!std::isfinite(tmp[i])) return false;
+    }
+    out = {tmp[0], tmp[1], tmp[2]};
+    return true;
+}
+
+bool readTypedU32(const FrameValue* v, std::span<const u32>& outSpan, std::vector<u32>& scratch) {
+    if (!v || v->kind != FrameValue::Kind::TypedBytes || v->typedVal.arrayKind != 4u) return false;
+    const auto& bytes = v->typedVal.bytes;
+    if ((bytes.size() % sizeof(u32)) != 0u) return false;
+    const size_t count = bytes.size() / sizeof(u32);
+    if (count == 0u) {
+        outSpan = {};
+        return true;
+    }
+    if ((reinterpret_cast<uintptr_t>(bytes.data()) % alignof(u32)) == 0u) {
+        outSpan = {reinterpret_cast<const u32*>(bytes.data()), count};
+        return true;
+    }
+    scratch.resize(count);
+    std::memcpy(scratch.data(), bytes.data(), bytes.size());
+    outSpan = scratch;
+    return true;
+}
+
+bool readTypedF32(const FrameValue* v, std::span<const f32>& outSpan, std::vector<f32>& scratch) {
+    if (!v || v->kind != FrameValue::Kind::TypedBytes || v->typedVal.arrayKind != 6u) return false;
+    const auto& bytes = v->typedVal.bytes;
+    if ((bytes.size() % sizeof(f32)) != 0u) return false;
+    const size_t count = bytes.size() / sizeof(f32);
+    if (count == 0u) {
+        outSpan = {};
+        return true;
+    }
+    if ((reinterpret_cast<uintptr_t>(bytes.data()) % alignof(f32)) == 0u) {
+        outSpan = {reinterpret_cast<const f32*>(bytes.data()), count};
+        return true;
+    }
+    scratch.resize(count);
+    std::memcpy(scratch.data(), bytes.data(), bytes.size());
+    outSpan = scratch;
+    return true;
+}
+
+bool unpackPixelColors(const FrameValue& data, size_t expectedCount, std::vector<std::array<f64, 4>>& outRgba) {
+    outRgba.clear();
+    outRgba.resize(expectedCount);
+    if (const auto* rgbaVal = data.findKey("rgba"); rgbaVal && rgbaVal->kind == FrameValue::Kind::TypedBytes) {
+        const auto& bytes = rgbaVal->typedVal.bytes;
+        const u8 kind = rgbaVal->typedVal.arrayKind;
+        if (kind == 0u || kind == 8u) {
+            if (bytes.size() != expectedCount * 4u) return false;
+            for (size_t i = 0u; i < expectedCount; ++i) {
+                for (size_t c = 0u; c < 4u; ++c) outRgba[i][c] = static_cast<f64>(bytes[i * 4u + c]);
+            }
+            return true;
+        }
+        if (kind == 6u) {
+            if (bytes.size() != expectedCount * 4u * sizeof(f32)) return false;
+            for (size_t i = 0u; i < expectedCount; ++i) {
+                f32 tmp[4]{};
+                std::memcpy(tmp, bytes.data() + i * sizeof(tmp), sizeof(tmp));
+                for (size_t c = 0u; c < 4u; ++c) outRgba[i][c] = static_cast<f64>(tmp[c]);
+            }
+            return true;
+        }
+        if (kind == 7u) {
+            if (bytes.size() != expectedCount * 4u * sizeof(f64)) return false;
+            for (size_t i = 0u; i < expectedCount; ++i) {
+                std::memcpy(outRgba[i].data(), bytes.data() + i * sizeof(f64) * 4u, sizeof(f64) * 4u);
+            }
+            return true;
+        }
+        return false;
+    }
+    const auto* colorsVal = data.findKey("colors");
+    if (!colorsVal || !colorsVal->isArray() || colorsVal->arrayVal.size() != expectedCount) return false;
+    for (size_t i = 0u; i < expectedCount; ++i) {
+        const auto& row = colorsVal->arrayVal[i];
+        if (!row.isArray() || row.arrayVal.size() != 4u) return false;
+        for (size_t c = 0u; c < 4u; ++c) {
+            if (!row.arrayVal[c].isNumber()) return false;
+            outRgba[i][c] = row.arrayVal[c].asNumber(std::numeric_limits<f64>::quiet_NaN());
+        }
+    }
+    return true;
+}
+
+bool unpackU32CoordList(const FrameValue* val, size_t expectedCount, std::vector<u32>& out) {
+    if (!val) return false;
+    if (val->kind == FrameValue::Kind::TypedBytes && val->typedVal.arrayKind == 4u) {
+        if (val->typedVal.bytes.size() != expectedCount * sizeof(u32)) return false;
+        out.resize(expectedCount);
+        if (expectedCount > 0u) std::memcpy(out.data(), val->typedVal.bytes.data(), val->typedVal.bytes.size());
+        return true;
+    }
+    if (!val->isArray() || val->arrayVal.size() != expectedCount) return false;
+    out.resize(expectedCount);
+    for (size_t i = 0u; i < expectedCount; ++i) {
+        if (!exactNonNegU32(val->arrayVal[i], out[i])) return false;
+    }
+    return true;
+}
+
+bool isValidPluginId(std::string_view s) noexcept {
+    if (s.empty()) return false;
+    const unsigned char c0 = static_cast<unsigned char>(s[0]);
+    if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9'))) return false;
+    for (size_t i = 1u; i < s.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
+    }
+    return true;
+}
+
+bool isValidPluginOpId(std::string_view s) noexcept {
+    if (s.empty()) return false;
+    const unsigned char c0 = static_cast<unsigned char>(s[0]);
+    if (!(c0 >= 'a' && c0 <= 'z')) return false;
+    for (size_t i = 1u; i < s.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
+    }
+    return true;
+}
+
+CommandResult formatAppearanceReply(const material::AppearanceReport& rep,
+                                    const std::vector<u32>& reqCorners,
+                                    const std::vector<u32>& reqFaces,
+                                    EntityId id) {
+    reply::Value uvVal;
+    if (rep.hasUv) {
+        auto uvSamples = reply::array(reqCorners.size());
+        for (size_t i = 0u; i < reqCorners.size(); ++i) {
+            reply::item(uvSamples, reply::record({
+                {"corner", reqCorners[i]},
+                {"value", reply::numbers(rep.uvSamples[i][0], rep.uvSamples[i][1])}
+            }));
+        }
+        uvVal = reply::record({
+            {"corners", rep.uvCorners},
+            {"sha256", rep.uvSha256},
+            {"samples", std::move(uvSamples)}
+        });
+    }
+    auto matsArr = reply::array(rep.materials.size());
+    for (const auto& mr : rep.materials) {
+        auto fSamples = reply::array(reqFaces.size());
+        for (size_t i = 0u; i < reqFaces.size(); ++i) {
+            reply::item(fSamples, reply::record({
+                {"face", reqFaces[i]},
+                {"selected", mr.faceSamples[i] != 0u}
+            }));
+        }
+        reply::item(matsArr, reply::record({
+            {"tag", mr.tagUid},
+            {"material", mr.materialUid},
+            {"triangles", mr.triangles},
+            {"samples", std::move(fSamples)}
+        }));
+    }
+    return CommandResult::fields({{"uv", std::move(uvVal)}, {"materials", std::move(matsArr)}}, id);
+}
+
+} // namespace
+
 void registerCoreDocumentation(CommandBus& bus, SceneStore& scene,
                                const std::shared_ptr<FrameAiSessionState>& state) {
     // =========================================================================
@@ -823,7 +1013,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         [&scene, state, hostRender](const CommandArgs& args) -> CommandResult {
             const std::string& k = *CommandBus::getArg<std::string>(args, "kind");
             render_cfg::RenderExportKind ek{};
-            if (!render_cfg::parseRenderExportKind(k, true, ek)) {
+            if (!render_cfg::parseRenderExportKind(k, state->effects == nullptr, ek)) {
                 return {false, "Invalid render.export kind: " + k, {}, "INVALID_ARGUMENT"};
             }
             if (const auto* hr = hostRender(); hr && hr->exportImage) {
@@ -840,13 +1030,82 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     {"dataUrl", "data:image/png;base64," + hash::encodeBase64(exp.pngBytes)}});
             }
             if (state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                const i64* startArg = CommandBus::getArg<i64>(args, "start");
+                const i64* endArg = CommandBus::getArg<i64>(args, "end");
+                const bool* downloadArg = CommandBus::getArg<bool>(args, "download");
+                const bool download = downloadArg ? *downloadArg : true;
+                if ((startArg && *startArg < 0) || (endArg && *endArg < 0) ||
+                    (startArg && endArg && *endArg < *startArg)) {
+                    return {false, "Invalid Camera or render range", {}, "INVALID_ARGUMENT"};
+                }
+                auto* fx = state->effects;
+                const u32 querySlot = fx->nextRequestSlot();
+                auto* queryRep = fx->replyFor(querySlot);
+                if (!queryRep) {
+                    fx->queueRequest(querySlot, reply::record({{"phase", "query"}}));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!queryRep->ok) return finishHostReply(*queryRep);
+                if (!queryRep->data.isObject()) {
+                    return {false, "Invalid render.export query reply", {}, "INVALID_ARGUMENT"};
+                }
+                const bool hasCamera = queryRep->data.getBool("hasCamera", false);
+                const bool exportBusy = queryRep->data.getBool("exportBusy", false);
+                i64 timelineTotal = std::max<i64>(0, static_cast<i64>(std::llround(scene.animation().timeline().endFrame)));
+                if (const auto* ttVal = queryRep->data.findKey("timelineTotal")) {
+                    if (!exactNonNegI64(*ttVal, timelineTotal)) {
+                        return {false, "Invalid Camera or render range", {}, "INVALID_ARGUMENT"};
+                    }
+                }
+                const i64 startFrame = startArg ? *startArg : 0;
+                const i64 endFrame = endArg ? *endArg : timelineTotal;
+                if (!hasCamera || (startArg && *startArg > timelineTotal) ||
+                    (endArg && *endArg > timelineTotal) || endFrame < startFrame) {
+                    return {false, "Invalid Camera or render range", {}, "INVALID_ARGUMENT"};
+                }
+                u32 resX = 0u, resY = 0u, maxTexDim = 0u;
+                const bool hasResX = queryRep->data.findKey("resX") != nullptr;
+                const bool hasResY = queryRep->data.findKey("resY") != nullptr;
+                if (hasResX) (void)exactNonNegU32(*queryRep->data.findKey("resX"), resX);
+                if (hasResY) (void)exactNonNegU32(*queryRep->data.findKey("resY"), resY);
+                if (const auto* mt = queryRep->data.findKey("maxTexDim")) (void)exactNonNegU32(*mt, maxTexDim);
+
+                render_cfg::RenderExportPlan plan{};
+                std::string planErr;
+                const u32 checkResX = (hasResX || hasResY) ? resX : 1u;
+                const u32 checkResY = (hasResX || hasResY) ? resY : 1u;
+                const auto st = render_cfg::preflightRenderExport(
+                    ek, hasCamera, exportBusy, startFrame, endFrame, timelineTotal,
+                    checkResX, checkResY, maxTexDim, plan, planErr);
+                if (st != view::ViewStatus::Ok) {
+                    const char* code = (st == view::ViewStatus::Busy) ? "BUSY" : "INVALID_ARGUMENT";
+                    return {false, planErr.empty() ? "Invalid Camera or render range" : planErr, {}, code};
+                }
+
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* applyRep = fx->replyFor(applySlot)) {
+                    if (!applyRep->ok) return finishHostReply(*applyRep);
+                    if (!applyRep->data.isObject()) {
+                        return {false, "Invalid render.export reply", {}, "COMMAND_FAILED"};
+                    }
+                    return finishHostReply(*applyRep);
+                }
+                const std::string_view canonicalKind = (ek == render_cfg::RenderExportKind::Video) ? "video" : "image";
+                fx->queueRequest(applySlot, reply::record({
+                    {"phase", "apply"},
+                    {"kind", canonicalKind},
+                    {"start", startFrame},
+                    {"end", endFrame},
+                    {"frameCount", static_cast<u64>(plan.frameCount)},
+                    {"download", download},
+                }));
+                return CommandResult::suspendForHostEffects();
             }
             return CommandResult::fields({{"kind", k}, {"status", "queued"}});
         });
 
     bus.registerCommand(Operation::RenderPixels,
-        [&scene, state, hostRender, parsePixelPoints, buildPixelReply](const CommandArgs& args) -> CommandResult {
+        [state, hostRender, parsePixelPoints, buildPixelReply](const CommandArgs& args) -> CommandResult {
             std::vector<std::array<f64, 2>> pts;
             if (!parsePixelPoints(args, pts)) {
                 return {false, "Expected pixel coordinates", {}, "INVALID_ARGUMENT"};
@@ -856,7 +1115,65 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 return buildPixelReply(hr->readRenderPixels(pts, linear), true, linear);
             }
             if (state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                for (const auto& p : pts) {
+                    if (!std::isfinite(p[0]) || !std::isfinite(p[1]) ||
+                        p[0] < 0.0 || p[0] > 1.0 || p[1] < 0.0 || p[1] > 1.0) {
+                        return {false, "Camera coordinates must be within 0..1", {}, "INVALID_ARGUMENT"};
+                    }
+                }
+                const i64* viewArg = CommandBus::getArg<i64>(args, "view");
+                if (viewArg && (*viewArg < 0 || *viewArg > static_cast<i64>(UINT32_MAX))) {
+                    return {false, "Unknown view instance", {}, "INVALID_ARGUMENT"};
+                }
+                auto* fx = state->effects;
+                const u32 slot = fx->nextRequestSlot();
+                auto* rep = fx->replyFor(slot);
+                if (!rep) {
+                    auto ptsVal = reply::array(pts.size());
+                    for (const auto& p : pts) reply::item(ptsVal, reply::numbers(p[0], p[1]));
+                    auto req = reply::record({
+                        {"phase", "query"},
+                        {"points", std::move(ptsVal)},
+                        {"linear", linear},
+                    });
+                    if (viewArg) reply::field(req, "view", *viewArg);
+                    fx->queueRequest(slot, std::move(req));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!rep->ok) return finishHostReply(*rep);
+                if (!rep->data.isObject()) {
+                    return {false, "Invalid render.pixels reply", {}, "INVALID_ARGUMENT"};
+                }
+                HostPixelSampleResult sampleRes{};
+                sampleRes.ok = true;
+                const auto* wVal = rep->data.findKey("width");
+                const auto* hVal = rep->data.findKey("height");
+                if (!wVal || !hVal || !exactNonNegU32(*wVal, sampleRes.width) || !exactNonNegU32(*hVal, sampleRes.height) ||
+                    sampleRes.width == 0u || sampleRes.height == 0u) {
+                    return {false, "Invalid Camera output dimensions", {}, "INVALID_ARGUMENT"};
+                }
+                if (const auto* sVal = rep->data.findKey("samples")) {
+                    u32 spp = 0u;
+                    if (!exactNonNegU32(*sVal, spp)) {
+                        return {false, "Invalid Camera sample count", {}, "INVALID_ARGUMENT"};
+                    }
+                    sampleRes.samples = spp;
+                }
+                if (!unpackPixelColors(rep->data, pts.size(), sampleRes.rgba)) {
+                    return {false, "Invalid Camera pixel samples", {}, "INVALID_ARGUMENT"};
+                }
+                PixelPlan plan{sampleRes.width, sampleRes.height};
+                sampleRes.xs.resize(pts.size());
+                sampleRes.ys.resize(pts.size());
+                for (size_t i = 0u; i < pts.size(); ++i) {
+                    u32 px = 0u, py = 0u;
+                    if (!plan.place(pts[i][0], pts[i][1], true, px, py)) {
+                        return {false, "Invalid Camera pixel", {}, "INVALID_ARGUMENT"};
+                    }
+                    sampleRes.xs[i] = px;
+                    sampleRes.ys[i] = py;
+                }
+                return buildPixelReply(sampleRes, true, linear);
             }
             return CommandResult::fields({{"sampled", false}, {"pixels", reply::array()}, {"meanLuma", nullptr}});
         });
@@ -1001,9 +1318,67 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 for (size_t i = roots.size(); i-- > 0;)
                     rows[scene.toDense(roots[i])].roots[side] = static_cast<u32>(i);
             }
-            if (!clearance::groupParts(rows)) return {false, "Invalid part hierarchy"};
+            if (!clearance::groupParts(rows)) return {false, "Invalid part hierarchy", {}, "INVALID_ARGUMENT"};
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                auto* fx = state->effects;
+                const u32 slot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(slot)) {
+                    if (!rep->ok) return finishHostReply(*rep);
+                    if (!rep->data.isObject()) {
+                        return {false, "Invalid measure.gap reply", {}, "COMMAND_FAILED"};
+                    }
+                    return finishHostReply(*rep);
+                }
+                auto resolvedModeName = [](clearance::QueryMode m) -> std::string_view {
+                    switch (m) {
+                    case clearance::QueryMode::Projection: return "projection";
+                    case clearance::QueryMode::Closest:    return "closest";
+                    case clearance::QueryMode::Swept:      return "swept";
+                    case clearance::QueryMode::All:
+                    case clearance::QueryMode::Unset:
+                    default:                               return "all";
+                    }
+                };
+                auto fromArr = reply::array(fromIds.size());
+                for (EntityId eid : fromIds) reply::item(fromArr, guid(eid));
+                auto toArr = reply::array(toIds.size());
+                for (EntityId eid : toIds) reply::item(toArr, guid(eid));
+                u32 fromGroupCount = 0u, toGroupCount = 0u;
+                for (const auto& row : rows) {
+                    if (row.flags & PartRow::From) ++fromGroupCount;
+                    if (row.flags & PartRow::To) ++toGroupCount;
+                }
+                auto exIdsArr = reply::array(qPlan.excludedIds.size());
+                for (const auto& ex : qPlan.excludedIds) reply::item(exIdsArr, ex);
+                auto exPairsArr = reply::array(qPlan.excludedPairs.size());
+                for (const auto& ep : qPlan.excludedPairs) reply::item(exPairsArr, ep);
+                auto req = reply::record({
+                    {"phase", "query"},
+                    {"from", std::move(fromArr)},
+                    {"to", std::move(toArr)},
+                    {"fromCount", fromGroupCount},
+                    {"toCount", toGroupCount},
+                    {"mode", resolvedModeName(qPlan.resolvedMode)},
+                    {"hasDirection", qPlan.hasDirection},
+                    {"wantSweep", qPlan.wantSweep},
+                    {"needSurfaces", qPlan.needSurfaces},
+                    {"exclude", std::move(exIdsArr)},
+                    {"excludePairs", std::move(exPairsArr)},
+                });
+                if (qPlan.hasDirection) {
+                    reply::field(req, "direction", reply::xyz(qPlan.direction));
+                    reply::field(req, "projectionMat", reply::matrix(qPlan.projectionMat, 4));
+                }
+                if (qPlan.wantSweep) {
+                    reply::field(req, "sweep", reply::record({
+                        {"min", qPlan.travelMin},
+                        {"max", qPlan.travelMax},
+                        {"clearance", qPlan.clearanceMargin},
+                        {"tolerance", qPlan.tolerance},
+                    }));
+                }
+                fx->queueRequest(slot, std::move(req));
+                return CommandResult::suspendForHostEffects();
             }
             std::vector<EntityId> fullDetail;
             if (meshes && scene.hasReducedPatchMeshes()) {
@@ -1124,26 +1499,23 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
 
     bus.registerCommand(Operation::BeltRoute,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
+            const bool wasmHost = (!meshes && state->effects != nullptr);
             const ValueArgument rollersInput{args, "rollers"};
-            if (!rollersInput) return {false, "Missing required array 'rollers'"};
+            if (!rollersInput) return {false, "Missing required array 'rollers'", {}, "INVALID_ARGUMENT"};
             const auto& rollersJ = rollersInput.value();
             if (rollersJ.kind != FrameValue::Kind::Array) {
-                return {false, "'rollers' must be an array of roller objects"};
+                return {false, "'rollers' must be an array of roller objects", {}, "INVALID_ARGUMENT"};
             }
 
-            JobSystem jobs(1);
-            scene.evaluateHierarchy(jobs);
+            if (wasmHost) {
+                refreshTransforms(scene, *state);
+            } else {
+                JobSystem jobs(1);
+                scene.evaluateHierarchy(jobs);
+            }
 
             auto parseVec3 = [](const FrameValue* j, Vec3d& out) -> bool {
-                if (!j || j->kind != FrameValue::Kind::Array || j->arrayVal.size() != 3u) return false;
-                for (int k = 0; k < 3; ++k) {
-                    if (j->arrayVal[k].kind != FrameValue::Kind::Double || !std::isfinite(j->arrayVal[k].dblVal)) return false;
-                }
-                out = {j->arrayVal[0].dblVal, j->arrayVal[1].dblVal, j->arrayVal[2].dblVal};
-                return true;
+                return readFiniteVec3(j, out);
             };
 
             belt_routing::BeltRouteInput inp{};
@@ -1153,38 +1525,53 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
 
             if (const ValueArgument s{args, "startAttachment"}) {
                 const auto& j = s.value();
-                if (!parseVec3(&j, inp.startAttachment)) return {false, "startAttachment must be a 3-number vector (mm)"};
+                if (!parseVec3(&j, inp.startAttachment)) return {false, "startAttachment must be a 3-number vector (mm)", {}, "INVALID_ARGUMENT"};
                 inp.hasStartAttachment = true;
             }
             if (const ValueArgument s{args, "endAttachment"}) {
                 const auto& j = s.value();
-                if (!parseVec3(&j, inp.endAttachment)) return {false, "endAttachment must be a 3-number vector (mm)"};
+                if (!parseVec3(&j, inp.endAttachment)) return {false, "endAttachment must be a 3-number vector (mm)", {}, "INVALID_ARGUMENT"};
                 inp.hasEndAttachment = true;
             }
             if (const ValueArgument s{args, "section"}) {
                 const auto& j = s.value();
-                if (j.kind != FrameValue::Kind::Object) return {false, "section must be an object"};
-                if (const auto* w = j.findKey("width"); w && w->kind == FrameValue::Kind::Double && std::isfinite(w->dblVal)) inp.section.width = w->dblVal;
-                if (const auto* b = j.findKey("backingOffset"); b && b->kind == FrameValue::Kind::Double && std::isfinite(b->dblVal)) inp.section.backingOffset = b->dblVal;
-                if (const auto* t = j.findKey("tipOffset"); t && t->kind == FrameValue::Kind::Double && std::isfinite(t->dblVal)) inp.section.tipOffset = t->dblVal;
+                if (j.kind != FrameValue::Kind::Object) return {false, "section must be an object", {}, "INVALID_ARGUMENT"};
+                if (const auto* w = j.findKey("width"); w && w->isNumber()) {
+                    const f64 v = w->asNumber(std::numeric_limits<f64>::quiet_NaN());
+                    if (std::isfinite(v)) inp.section.width = v;
+                }
+                if (const auto* b = j.findKey("backingOffset"); b && b->isNumber()) {
+                    const f64 v = b->asNumber(std::numeric_limits<f64>::quiet_NaN());
+                    if (std::isfinite(v)) inp.section.backingOffset = v;
+                }
+                if (const auto* t = j.findKey("tipOffset"); t && t->isNumber()) {
+                    const f64 v = t->asNumber(std::numeric_limits<f64>::quiet_NaN());
+                    if (std::isfinite(v)) inp.section.tipOffset = v;
+                }
             }
 
+            std::vector<size_t> queryRollerIndices;
+            auto queryRollerIds = reply::array();
             inp.rollers.reserve(rollersJ.arrayVal.size());
             for (size_t i = 0; i < rollersJ.arrayVal.size(); ++i) {
                 const FrameValue& rj = rollersJ.arrayVal[i];
-                if (rj.kind != FrameValue::Kind::Object) return {false, "Each roller must be an object"};
+                if (rj.kind != FrameValue::Kind::Object) return {false, "Each roller must be an object", {}, "INVALID_ARGUMENT"};
                 belt_routing::BeltRollerInput rl{};
                 EntityId ent = EntityId::invalid();
                 if (const auto* idJ = rj.findKey("id"); idJ && idJ->kind == FrameValue::Kind::String && !idJ->strVal.empty()) {
                     rl.id = idJ->strVal;
                     ent = resolveArgumentOwner(scene, idJ->strVal);
                 }
+                const auto* prArg = rj.findKey("pitchRadius");
+                const bool hasExplicitPitchRadius = prArg && prArg->isNumber() && std::isfinite(prArg->asNumber(std::numeric_limits<f64>::quiet_NaN()));
                 if (ent.isValid() && scene.isAlive(ent)) {
                     const u32 sl = scene.toDense(ent);
                     const Mat4d& wm = scene.worldTransforms()[sl];
                     rl.id = scene.guids()[sl].toHex();
                     rl.center = wm.translationVec() * 1000.0;
-                    rl.axis = normalize(wm.transformVector({0.0, 1.0, 0.0}));
+                    const Vec3d rawAxis = wm.transformVector({0.0, 1.0, 0.0});
+                    const f64 axisLen = std::hypot(rawAxis.x, rawAxis.y, rawAxis.z);
+                    rl.axis = axisLen > 1e-12 ? (rawAxis * (1.0 / axisLen)) : Vec3d{0.0, 1.0, 0.0};
                     if (meshes && scene.meshIndices()[sl] < meshes->size()) {
                         const auto& cm = (*meshes)[scene.meshIndices()[sl]];
                         const Mat4d placedM = cm.placedFrame(wm);
@@ -1201,109 +1588,203 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     } else if (HostMeshMeta meta{}; !meshes && scene.resolveMeshMeta(scene.meshIndices()[sl], meta) &&
                                meta.localBounds.min.x <= meta.localBounds.max.x) {
                         const Mat4d placedM = scene.meshPlacedFrame(scene.meshIndices()[sl], wm);
-                        rl.center = placedM.translationVec() * 1000.0;
-                        f64 maxR = 0.0;
-                        for (int ix = 0; ix < 2; ++ix)
-                            for (int iy = 0; iy < 2; ++iy)
-                                for (int iz = 0; iz < 2; ++iz) {
-                                    const Vec3d lp{
-                                        ix ? meta.localBounds.max.x : meta.localBounds.min.x,
-                                        iy ? meta.localBounds.max.y : meta.localBounds.min.y,
-                                        iz ? meta.localBounds.max.z : meta.localBounds.min.z};
-                                    const Vec3d dp = placedM.transformPoint(lp) * 1000.0 - rl.center;
-                                    const Vec3d rad = dp - rl.axis * dot(dp, rl.axis);
-                                    maxR = std::max(maxR, std::hypot(rad.x, rad.y, rad.z));
-                                }
-                        if (maxR > 0.0) rl.pitchRadius = maxR;
+                        if (!wasmHost) {
+                            rl.center = placedM.translationVec() * 1000.0;
+                            f64 maxR = 0.0;
+                            for (int ix = 0; ix < 2; ++ix)
+                                for (int iy = 0; iy < 2; ++iy)
+                                    for (int iz = 0; iz < 2; ++iz) {
+                                        const Vec3d lp{
+                                            ix ? meta.localBounds.max.x : meta.localBounds.min.x,
+                                            iy ? meta.localBounds.max.y : meta.localBounds.min.y,
+                                            iz ? meta.localBounds.max.z : meta.localBounds.min.z};
+                                        const Vec3d dp = placedM.transformPoint(lp) * 1000.0 - rl.center;
+                                        const Vec3d rad = dp - rl.axis * dot(dp, rl.axis);
+                                        maxR = std::max(maxR, std::hypot(rad.x, rad.y, rad.z));
+                                    }
+                            if (maxR > 0.0) rl.pitchRadius = maxR;
+                        } else if (!hasExplicitPitchRadius) {
+                            Vec3d bMin{std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
+                            Vec3d bMax{-std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity()};
+                            for (int ix = 0; ix < 2; ++ix)
+                                for (int iy = 0; iy < 2; ++iy)
+                                    for (int iz = 0; iz < 2; ++iz) {
+                                        const Vec3d lp{
+                                            ix ? meta.localBounds.max.x : meta.localBounds.min.x,
+                                            iy ? meta.localBounds.max.y : meta.localBounds.min.y,
+                                            iz ? meta.localBounds.max.z : meta.localBounds.min.z};
+                                        const Vec3d wp = placedM.transformPoint(lp) * 1000.0;
+                                        bMin.x = std::min(bMin.x, wp.x); bMin.y = std::min(bMin.y, wp.y); bMin.z = std::min(bMin.z, wp.z);
+                                        bMax.x = std::max(bMax.x, wp.x); bMax.y = std::max(bMax.y, wp.y); bMax.z = std::max(bMax.z, wp.z);
+                                    }
+                            const f64 rEst = std::max((bMax.x - bMin.x) * 0.5, (bMax.z - bMin.z) * 0.5);
+                            if (std::isfinite(rEst) && rEst > 0.0) rl.pitchRadius = rEst;
+                        }
+                    } else if (wasmHost && !hasExplicitPitchRadius) {
+                        queryRollerIndices.push_back(i);
+                        reply::item(queryRollerIds, rl.id);
                     }
                 }
                 if (const auto* cJ = rj.findKey("center")) {
-                    if (!parseVec3(cJ, rl.center)) return {false, "roller.center must be a 3-number vector (mm)"};
+                    if (!parseVec3(cJ, rl.center)) return {false, "roller.center must be a 3-number vector (mm)", {}, "INVALID_ARGUMENT"};
                 } else if (!ent.isValid()) {
-                    return {false, "Each roller requires either a valid scene 'id' or explicit 'center'"};
+                    return {false, "Each roller requires either a valid scene 'id' or explicit 'center'", {}, "INVALID_ARGUMENT"};
                 }
                 if (const auto* aJ = rj.findKey("axis")) {
-                    if (!parseVec3(aJ, rl.axis)) return {false, "roller.axis must be a 3-number vector"};
+                    if (!parseVec3(aJ, rl.axis)) return {false, "roller.axis must be a 3-number vector", {}, "INVALID_ARGUMENT"};
                 }
-                if (const auto* pr = rj.findKey("pitchRadius"); pr && pr->kind == FrameValue::Kind::Double && std::isfinite(pr->dblVal)) {
-                    rl.pitchRadius = pr->dblVal;
+                if (hasExplicitPitchRadius) {
+                    rl.pitchRadius = prArg->asNumber(rl.pitchRadius);
                 }
                 if (const auto* sd = rj.findKey("side"); sd && sd->kind == FrameValue::Kind::String) {
                     if (sd->strVal == "back") rl.side = belt_routing::BeltSide::Back;
                     else if (sd->strVal == "tooth") rl.side = belt_routing::BeltSide::Tooth;
-                    else return {false, "roller.side must be 'tooth' or 'back'"};
+                    else return {false, "roller.side must be 'tooth' or 'back'", {}, "INVALID_ARGUMENT"};
                 }
-                if (const auto* ws = rj.findKey("wrapSign"); ws && ws->kind == FrameValue::Kind::Double && std::isfinite(ws->dblVal)) {
-                    rl.wrapSign = static_cast<i32>(std::llround(ws->dblVal));
+                if (const auto* ws = rj.findKey("wrapSign"); ws && ws->isNumber()) {
+                    const f64 v = ws->asNumber(std::numeric_limits<f64>::quiet_NaN());
+                    if (std::isfinite(v)) rl.wrapSign = static_cast<i32>(std::llround(v));
                 }
-                if (const auto* tw = rj.findKey("twistAfterDeg"); tw && tw->kind == FrameValue::Kind::Double && std::isfinite(tw->dblVal)) {
-                    rl.twistAfterDeg = tw->dblVal;
-                } else if (const auto* tw2 = rj.findKey("twistDeg"); tw2 && tw2->kind == FrameValue::Kind::Double && std::isfinite(tw2->dblVal)) {
-                    rl.twistAfterDeg = tw2->dblVal;
+                if (const auto* tw = rj.findKey("twistAfterDeg"); tw && tw->isNumber()) {
+                    const f64 v = tw->asNumber(std::numeric_limits<f64>::quiet_NaN());
+                    if (std::isfinite(v)) rl.twistAfterDeg = v;
+                } else if (const auto* tw2 = rj.findKey("twistDeg"); tw2 && tw2->isNumber()) {
+                    const f64 v = tw2->asNumber(std::numeric_limits<f64>::quiet_NaN());
+                    if (std::isfinite(v)) rl.twistAfterDeg = v;
                 }
                 inp.rollers.push_back(std::move(rl));
             }
 
+            if (wasmHost && !queryRollerIndices.empty()) {
+                auto* fx = state->effects;
+                const u32 querySlot = fx->nextRequestSlot();
+                auto* queryRep = fx->replyFor(querySlot);
+                if (!queryRep) {
+                    fx->queueRequest(querySlot, reply::record({
+                        {"phase", "query"},
+                        {"rollerIds", std::move(queryRollerIds)},
+                    }));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!queryRep->ok) return finishHostReply(*queryRep);
+                const auto* radiiVal = queryRep->data.isObject() ? queryRep->data.findKey("pitchRadii") : nullptr;
+                if (!radiiVal || !radiiVal->isArray() || radiiVal->arrayVal.size() != queryRollerIndices.size()) {
+                    return {false, "Invalid belt.route roller radius query reply", {}, "INVALID_ARGUMENT"};
+                }
+                for (size_t qi = 0u; qi < queryRollerIndices.size(); ++qi) {
+                    const auto& el = radiiVal->arrayVal[qi];
+                    if (el.isNumber()) {
+                        const f64 rEst = el.asNumber(0.0);
+                        if (std::isfinite(rEst) && rEst > 0.0) {
+                            inp.rollers[queryRollerIndices[qi]].pitchRadius = rEst;
+                        }
+                    }
+                }
+            }
+
             auto res = belt_routing::solveBeltRoute(inp);
-            if (!res.ok) return {false, res.error.empty() ? "Belt route solve failed" : res.error};
+            if (!res.ok) return {false, res.error.empty() ? "Belt route solve failed" : res.error, {}, "INVALID_ARGUMENT"};
 
             std::string createdHash, createdName, createdType;
             if (const ValueArgument cs{args, "create"}) {
                 const auto& cj = cs.value();
-                if (cj.kind != FrameValue::Kind::Object) return {false, "create must be an object"};
+                if (cj.kind != FrameValue::Kind::Object) return {false, "create must be an object", {}, "INVALID_ARGUMENT"};
                 std::string mode = "none";
                 if (const auto* mJ = cj.findKey("mode"); mJ && mJ->kind == FrameValue::Kind::String) mode = mJ->strVal;
                 if (mode != "none" && mode != "spline" && mode != "surface") {
-                    return {false, "create.mode must be none, spline or surface"};
+                    return {false, "create.mode must be none, spline or surface", {}, "INVALID_ARGUMENT"};
                 }
                 if (mode != "none") {
-                    SplineCageData cage{};
-                    const bool built = (mode == "spline")
-                        ? belt_routing::buildBeltPitchSplineCage(res, inp.approxAngleDeg, cage)
-                        : belt_routing::buildBeltSurfaceCage(res, inp.approxAngleDeg, cage);
-                    if (!built) return {false, "Belt geometry is degenerate or exceeds expansion storage"};
-                    // Native SceneStore coordinates are metres (mm * 0.001)
-                    rescaleSplineCage(cage, 0.001);
-
                     EntityId parentId = EntityId::invalid();
                     if (const auto* pJ = cj.findKey("parent"); pJ && pJ->kind == FrameValue::Kind::String && !pJ->strVal.empty()) {
                         parentId = resolveArgumentOwner(scene, pJ->strVal);
-                        if (!parentId.isValid()) return {false, "Unknown create.parent entity: " + pJ->strVal};
+                        if (!parentId.isValid()) return {false, "Unknown create.parent entity: " + pJ->strVal, {}, "NOT_FOUND"};
                     }
                     std::string objName = (mode == "spline") ? "Belt Pitch" : "Belt Surface";
                     if (const auto* nJ = cj.findKey("name"); nJ && nJ->kind == FrameValue::Kind::String && !nJ->strVal.empty()) objName = nJ->strVal;
-
-                    EntityCreateDesc desc{};
-                    desc.name = objName;
-                    desc.parent = parentId;
-                    desc.kind = (mode == "spline") ? EntityKind::Spline : EntityKind::SplinePatch;
+                    std::string matTok;
                     if (const auto* matJ = cj.findKey("material"); matJ && matJ->kind == FrameValue::Kind::String && !matJ->strVal.empty()) {
-                        u32 mIdx = kInvalidU32;
-                        if (!resolveMaterialToken(scene, matJ->strVal, mIdx)) {
-                            return {false, "Unknown create.material: " + matJ->strVal, {}, "NOT_FOUND"};
-                        }
-                        desc.materialId = mIdx;
+                        matTok = matJ->strVal;
                     }
-                    const EntityId created = scene.createEntityWithUndo(desc, "Belt Route");
-                    if (created.isValid()) {
-                        SplineNodeData snd{};
-                        snd.cage = std::move(cage);
-                        snd.isSurfacePatch = (mode == "surface");
-                        scene.setSplineData(created, std::move(snd), false);
-                        if (mode == "surface") {
-                            SplinePatchParams sp{};
-                            sp.mode = SplinePatchMode::Cad;
-                            sp.subdiv = 6u;
-                            scene.setSplinePatchParams(created, sp, false);
-                            if (meshes) {
-                                scene.publishCad(*meshes, &jobs);
+
+                    if (wasmHost) {
+                        auto* fx = state->effects;
+                        const u32 applySlot = fx->nextRequestSlot();
+                        if (auto* applyRep = fx->replyFor(applySlot)) {
+                            if (!applyRep->ok) return finishHostReply(*applyRep);
+                            if (!applyRep->data.isObject()) {
+                                return {false, "Invalid belt.route create reply", {}, "COMMAND_FAILED"};
                             }
+                            createdHash = applyRep->data.getString("hash");
+                            createdName = applyRep->data.getString("name", objName);
+                            createdType = applyRep->data.getString("type", mode == "spline" ? "spline" : "spline_patch");
+                        } else {
+                            SplineCageData cage{};
+                            const bool built = (mode == "spline")
+                                ? belt_routing::buildBeltPitchSplineCage(res, inp.approxAngleDeg, cage)
+                                : belt_routing::buildBeltSurfaceCage(res, inp.approxAngleDeg, cage);
+                            if (!built) return {false, "Belt geometry is degenerate or exceeds expansion storage", {}, "INVALID_ARGUMENT"};
+                            std::vector<u8> cageBlob;
+                            std::string encErr;
+                            if (!encodeSplineBlob(SplineShapeType::Spline, {}, &cage, 1.0, cageBlob, &encErr)) {
+                                return {false, encErr.empty() ? "Failed to encode belt cage" : encErr, {}, "INVALID_ARGUMENT"};
+                            }
+                            auto applyParams = reply::record({
+                                {"phase", "apply"},
+                                {"mode", mode},
+                                {"name", objName},
+                            });
+                            if (parentId.isValid()) {
+                                reply::field(applyParams, "parent", scene.guids()[scene.toDense(parentId)].toHex());
+                            }
+                            if (!matTok.empty()) {
+                                reply::field(applyParams, "material", matTok);
+                            }
+                            fx->queueRequest(applySlot, std::move(applyParams), std::move(cageBlob));
+                            return CommandResult::suspendForHostEffects();
                         }
-                        scene.refreshLastCreateUndoSnapshot(created);
-                        scene.evaluateHierarchy(jobs);
-                        createdHash = scene.guids()[scene.toDense(created)].toHex();
-                        createdName = objName;
-                        createdType = (mode == "spline") ? "spline" : "spline_patch";
+                    } else {
+                        SplineCageData cage{};
+                        const bool built = (mode == "spline")
+                            ? belt_routing::buildBeltPitchSplineCage(res, inp.approxAngleDeg, cage)
+                            : belt_routing::buildBeltSurfaceCage(res, inp.approxAngleDeg, cage);
+                        if (!built) return {false, "Belt geometry is degenerate or exceeds expansion storage", {}, "INVALID_ARGUMENT"};
+                        // Native SceneStore coordinates are metres (mm * 0.001)
+                        rescaleSplineCage(cage, 0.001);
+
+                        EntityCreateDesc desc{};
+                        desc.name = objName;
+                        desc.parent = parentId;
+                        desc.kind = (mode == "spline") ? EntityKind::Spline : EntityKind::SplinePatch;
+                        if (!matTok.empty()) {
+                            u32 mIdx = kInvalidU32;
+                            if (!resolveMaterialToken(scene, matTok, mIdx)) {
+                                return {false, "Unknown create.material: " + matTok, {}, "NOT_FOUND"};
+                            }
+                            desc.materialId = mIdx;
+                        }
+                        JobSystem jobs(1);
+                        const EntityId created = scene.createEntityWithUndo(desc, "Belt Route");
+                        if (created.isValid()) {
+                            SplineNodeData snd{};
+                            snd.cage = std::move(cage);
+                            snd.isSurfacePatch = (mode == "surface");
+                            scene.setSplineData(created, std::move(snd), false);
+                            if (mode == "surface") {
+                                SplinePatchParams sp{};
+                                sp.mode = SplinePatchMode::Cad;
+                                sp.subdiv = 6u;
+                                scene.setSplinePatchParams(created, sp, false);
+                                if (meshes) {
+                                    scene.publishCad(*meshes, &jobs);
+                                }
+                            }
+                            scene.refreshLastCreateUndoSnapshot(created);
+                            scene.evaluateHierarchy(jobs);
+                            createdHash = scene.guids()[scene.toDense(created)].toHex();
+                            createdName = objName;
+                            createdType = (mode == "spline") ? "spline" : "spline_patch";
+                        }
                     }
                 }
             }
@@ -1520,7 +2001,103 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             if (!eid.isValid() || !scene.isAlive(eid)) return {false, "Entity not alive"};
             if (!meshes) {
                 if (state->effects) {
-                    return suspendHostCommand(*state, scene, args);
+                    bool hasRequestedCorners = false;
+                    std::vector<u32> requestedCorners;
+                    if (const ValueArgument cStr{args, "corners"}; cStr && !cStr.emptyText()) {
+                        const auto& arr = cStr.value();
+                        if (arr.kind != FrameValue::Kind::Array) {
+                            return {false, "corners must be a JSON array of corner indices", {}, "INVALID_ARGUMENT"};
+                        }
+                        hasRequestedCorners = true;
+                        requestedCorners.reserve(arr.arrayVal.size());
+                        for (const auto& el : arr.arrayVal) {
+                            u32 ci = 0u;
+                            if (!exactNonNegU32(el, ci)) {
+                                return {false, "Corner is outside mesh", {}, "INVALID_ARGUMENT"};
+                            }
+                            requestedCorners.push_back(ci);
+                        }
+                    }
+                    auto* fx = state->effects;
+                    const u32 slot = fx->nextRequestSlot();
+                    auto* rep = fx->replyFor(slot);
+                    if (!rep) {
+                        auto req = reply::record({
+                            {"phase", "query"},
+                            {"id", scene.guids()[scene.toDense(eid)].toHex()},
+                        });
+                        if (hasRequestedCorners) {
+                            auto cArr = reply::array(requestedCorners.size());
+                            for (u32 c : requestedCorners) reply::item(cArr, c);
+                            reply::field(req, "corners", std::move(cArr));
+                        }
+                        fx->queueRequest(slot, std::move(req));
+                        return CommandResult::suspendForHostEffects();
+                    }
+                    if (!rep->ok) return finishHostReply(*rep);
+                    if (!rep->data.isObject()) {
+                        return {false, "Invalid diagnostics.normals query reply", {}, "INVALID_ARGUMENT"};
+                    }
+                    u32 totalNormals = 0u;
+                    const auto* tnVal = rep->data.findKey("totalNormals");
+                    if (!tnVal || !exactNonNegU32(*tnVal, totalNormals)) {
+                        return {false, "Invalid mesh normals count", {}, "INVALID_ARGUMENT"};
+                    }
+                    std::span<const u32> meshIndicesSpan;
+                    std::vector<u32> idxScratch;
+                    if (!readTypedU32(rep->data.findKey("indices"), meshIndicesSpan, idxScratch)) {
+                        return {false, "Invalid mesh indices buffer", {}, "INVALID_ARGUMENT"};
+                    }
+                    const auto* partsVal = rep->data.findKey("parts");
+                    if (!partsVal || !partsVal->isArray()) {
+                        return {false, "Invalid mesh normal parts", {}, "INVALID_ARGUMENT"};
+                    }
+                    std::vector<diag::NormalsOct16Part> octParts;
+                    std::deque<std::vector<u32>> partScratch;
+                    octParts.reserve(partsVal->arrayVal.size());
+                    for (const auto& pv : partsVal->arrayVal) {
+                        if (!pv.isObject()) {
+                            return {false, "Invalid mesh normal part", {}, "INVALID_ARGUMENT"};
+                        }
+                        diag::NormalsOct16Part part{};
+                        const auto* csV = pv.findKey("cornerStart");
+                        const auto* ccV = pv.findKey("cornerCount");
+                        const auto* ncV = pv.findKey("normalCount");
+                        if (!csV || !ccV || !ncV ||
+                            !exactNonNegU32(*csV, part.cornerStart) ||
+                            !exactNonNegU32(*ccV, part.cornerCount) ||
+                            !exactNonNegU32(*ncV, part.normalCount)) {
+                            return {false, "Invalid mesh normal part header", {}, "INVALID_ARGUMENT"};
+                        }
+                        auto& riScratch = partScratch.emplace_back();
+                        auto& nrScratch = partScratch.emplace_back();
+                        if (!readTypedU32(pv.findKey("renderIndices"), part.renderIndices, riScratch) ||
+                            !readTypedU32(pv.findKey("normalRecords"), part.normalRecords, nrScratch)) {
+                            return {false, "Invalid mesh normal part buffers", {}, "INVALID_ARGUMENT"};
+                        }
+                        octParts.push_back(part);
+                    }
+                    diag::NormalsAuditReport audit{};
+                    std::string nErr;
+                    if (diag::evaluateNormalsOct16(totalNormals, meshIndicesSpan, octParts, requestedCorners, audit, nErr) != view::ViewStatus::Ok) {
+                        return {false, nErr.empty() ? "Invalid mesh normals" : nErr, {}, "INVALID_ARGUMENT"};
+                    }
+                    auto result = CommandResult::fields({
+                        {"records", audit.records},
+                        {"corners", audit.corners},
+                        {"invalidAliases", audit.invalidAliases},
+                        {"logicalVertexMismatches", audit.logicalVertexMismatches},
+                        {"samples", reply::array()},
+                    }, eid);
+                    result.value->bind(result.value->root, "samples", std::move(audit.samples),
+                        [](const diag::NormalSample& s, reply::Value& row) {
+                            row = reply::record({
+                                {"corner", s.corner},
+                                {"vertex", s.vertex},
+                                {"normal", reply::numbers(s.normal[0], s.normal[1], s.normal[2])},
+                            });
+                        });
+                    return result;
                 }
                 return {false, "Mesh diagnostics unavailable without GPU host", {}, "UNAVAILABLE"};
             }
@@ -1588,7 +2165,95 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive", {}, "NOT_FOUND"};
             if (!meshes) {
                 if (state->effects) {
-                    return suspendHostCommand(*state, scene, args);
+                    std::vector<u32> reqCorners, reqFaces;
+                    if (ValueArgument ca{args, "corners"}; ca) {
+                        std::vector<i64> raw;
+                        if (!integerList(ca.value(), raw)) return {false, "Invalid corners array", {}, "INVALID_ARGUMENT"};
+                        reqCorners.reserve(raw.size());
+                        for (i64 v : raw) {
+                            if (v < 0 || v > static_cast<i64>(UINT32_MAX)) return {false, "Sample is outside mesh", {}, "INVALID_ARGUMENT"};
+                            reqCorners.push_back(static_cast<u32>(v));
+                        }
+                    }
+                    if (ValueArgument fa{args, "faces"}; fa) {
+                        std::vector<i64> raw;
+                        if (!integerList(fa.value(), raw)) return {false, "Invalid faces array", {}, "INVALID_ARGUMENT"};
+                        reqFaces.reserve(raw.size());
+                        for (i64 v : raw) {
+                            if (v < 0 || v > static_cast<i64>(UINT32_MAX)) return {false, "Sample is outside mesh", {}, "INVALID_ARGUMENT"};
+                            reqFaces.push_back(static_cast<u32>(v));
+                        }
+                    }
+                    auto* fx = state->effects;
+                    const u32 slot = fx->nextRequestSlot();
+                    auto* rep = fx->replyFor(slot);
+                    if (!rep) {
+                        auto req = reply::record({
+                            {"phase", "query"},
+                            {"id", scene.guids()[scene.toDense(id)].toHex()},
+                        });
+                        if (!reqCorners.empty()) {
+                            auto ca = reply::array(reqCorners.size());
+                            for (u32 c : reqCorners) reply::item(ca, c);
+                            reply::field(req, "corners", std::move(ca));
+                        }
+                        if (!reqFaces.empty()) {
+                            auto fa = reply::array(reqFaces.size());
+                            for (u32 f : reqFaces) reply::item(fa, f);
+                            reply::field(req, "faces", std::move(fa));
+                        }
+                        fx->queueRequest(slot, std::move(req));
+                        return CommandResult::suspendForHostEffects();
+                    }
+                    if (!rep->ok) return finishHostReply(*rep);
+                    if (!rep->data.isObject()) {
+                        return {false, "Invalid diagnostics.appearance query reply", {}, "INVALID_ARGUMENT"};
+                    }
+                    u32 cornerCount = 0u, triCount = 0u;
+                    const auto* ccV = rep->data.findKey("cornerCount");
+                    const auto* tcV = rep->data.findKey("triangleCount");
+                    if (!ccV || !tcV || !exactNonNegU32(*ccV, cornerCount) || !exactNonNegU32(*tcV, triCount)) {
+                        return {false, "Invalid mesh appearance counts", {}, "INVALID_ARGUMENT"};
+                    }
+                    std::span<const f32> uvSpan;
+                    std::vector<f32> uvScratch;
+                    if (const auto* uvV = rep->data.findKey("uv"); uvV &&
+                        uvV->kind != FrameValue::Kind::Null && uvV->kind != FrameValue::Kind::Undefined) {
+                        if (!readTypedF32(uvV, uvSpan, uvScratch)) {
+                            return {false, "Invalid UV buffer payload", {}, "INVALID_ARGUMENT"};
+                        }
+                    }
+                    const auto* tagsV = rep->data.findKey("tags");
+                    if (!tagsV || !tagsV->isArray()) {
+                        return {false, "Invalid material tags payload", {}, "INVALID_ARGUMENT"};
+                    }
+                    std::vector<material::AppearanceTagInput> tagInputs;
+                    std::deque<std::vector<u32>> maskScratch;
+                    tagInputs.reserve(tagsV->arrayVal.size());
+                    for (const auto& tv : tagsV->arrayVal) {
+                        if (!tv.isObject()) return {false, "Invalid material tag entry", {}, "INVALID_ARGUMENT"};
+                        const auto* tUidV = tv.findKey("tagUid");
+                        const auto* mUidV = tv.findKey("materialUid");
+                        material::AppearanceTagInput ti{};
+                        ti.tagUid = (tUidV && tUidV->isString()) ? std::string_view(tUidV->strVal) : std::string_view{};
+                        ti.materialUid = (mUidV && mUidV->isString()) ? std::string_view(mUidV->strVal) : std::string_view{};
+                        ti.hasMask = tv.getBool("hasMask", false);
+                        if (ti.hasMask) {
+                            auto& scratch = maskScratch.emplace_back();
+                            if (!readTypedU32(tv.findKey("words"), ti.maskWords, scratch)) {
+                                return {false, "Invalid material mask buffer", {}, "INVALID_ARGUMENT"};
+                            }
+                        }
+                        tagInputs.push_back(ti);
+                    }
+                    material::AppearanceReport appRep;
+                    std::string err;
+                    const auto st = material::buildAppearanceReport(
+                        cornerCount, triCount, uvSpan, reqCorners, reqFaces, tagInputs, appRep, err);
+                    if (st != material::Status::Ok) {
+                        return {false, err.empty() ? "Sample is outside mesh" : err, {}, material::statusErrorCode(st)};
+                    }
+                    return formatAppearanceReply(appRep, reqCorners, reqFaces, id);
                 }
                 return {false, "Object has no mesh", {}, "INVALID_ARGUMENT"};
             }
@@ -1695,38 +2360,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 return {false, err, {}, material::statusErrorCode(st)};
             }
 
-            reply::Value uvVal;
-            if (rep.hasUv) {
-                auto uvSamples = reply::array(reqCorners.size());
-                for (size_t i = 0; i < reqCorners.size(); ++i) {
-                    reply::item(uvSamples, reply::record({
-                        {"corner", reqCorners[i]},
-                        {"value", reply::numbers(rep.uvSamples[i][0], rep.uvSamples[i][1])}
-                    }));
-                }
-                uvVal = reply::record({
-                    {"corners", rep.uvCorners},
-                    {"sha256", std::move(rep.uvSha256)},
-                    {"samples", std::move(uvSamples)}
-                });
-            }
-            auto matsArr = reply::array(rep.materials.size());
-            for (const auto& mr : rep.materials) {
-                auto fSamples = reply::array(reqFaces.size());
-                for (size_t i = 0; i < reqFaces.size(); ++i) {
-                    reply::item(fSamples, reply::record({
-                        {"face", reqFaces[i]},
-                        {"selected", mr.faceSamples[i] != 0u}
-                    }));
-                }
-                reply::item(matsArr, reply::record({
-                    {"tag", mr.tagUid},
-                    {"material", mr.materialUid},
-                    {"triangles", mr.triangles},
-                    {"samples", std::move(fSamples)}
-                }));
-            }
-            return CommandResult::fields({{"uv", std::move(uvVal)}, {"materials", std::move(matsArr)}}, id);
+            return formatAppearanceReply(rep, reqCorners, reqFaces, id);
         });
 
     bus.registerCommand(Operation::DiagnosticsFrame,
@@ -1789,12 +2423,150 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Mesh not available"};
             const u32 sl = scene.toDense(id);
-            if (!meshes && state->effects) return suspendHostCommand(*state, scene, args);
+            const auto* geometry = CommandBus::getArg<bool>(args, "geometry");
+            const bool wantGeom = geometry && *geometry;
+            if (!meshes && state->effects) {
+                const Vec3d* volOrig = CommandBus::getArg<Vec3d>(args, "volumeOrigin");
+                if (volOrig && (!std::isfinite(volOrig->x) || !std::isfinite(volOrig->y) || !std::isfinite(volOrig->z))) {
+                    return {false, "volumeOrigin must be finite", {}, "INVALID_ARGUMENT"};
+                }
+                bool hasCells = false;
+                std::vector<u32> reqCells;
+                if (args.contains("cells")) {
+                    const ValueArgument ca{args, "cells"};
+                    std::vector<i64> raw;
+                    if (!ca || !integerList(ca.value(), raw)) {
+                        return {false, "Cells require valid general spline surface cell IDs", {}, "INVALID_ARGUMENT"};
+                    }
+                    hasCells = true;
+                    reqCells.reserve(raw.size());
+                    for (i64 v : raw) {
+                        if (v < 0 || v > static_cast<i64>(UINT32_MAX)) {
+                            return {false, "Cells require valid general spline surface cell IDs", {}, "INVALID_ARGUMENT"};
+                        }
+                        reqCells.push_back(static_cast<u32>(v));
+                    }
+                }
+                const bool needReadback = wantGeom || !reqCells.empty();
+                auto* fx = state->effects;
+                const u32 slot = fx->nextRequestSlot();
+                auto* rep = fx->replyFor(slot);
+                if (!rep) {
+                    auto req = reply::record({
+                        {"phase", "query"},
+                        {"id", scene.guids()[sl].toHex()},
+                        {"geometry", wantGeom},
+                    });
+                    if (hasCells) {
+                        auto cArr = reply::array(reqCells.size());
+                        for (u32 c : reqCells) reply::item(cArr, c);
+                        reply::field(req, "cells", std::move(cArr));
+                    }
+                    fx->queueRequest(slot, std::move(req));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!rep->ok) return finishHostReply(*rep);
+                if (!rep->data.isObject()) {
+                    return {false, "Invalid diagnostics.mesh query reply", {}, "INVALID_ARGUMENT"};
+                }
+                u32 vc = 0u, tc = 0u;
+                const auto* vcV = rep->data.findKey("vertices");
+                const auto* tcV = rep->data.findKey("triangles");
+                Vec3d bMin{}, bMax{};
+                if (!vcV || !tcV || !exactNonNegU32(*vcV, vc) || !exactNonNegU32(*tcV, tc) ||
+                    !readFiniteVec3(rep->data.findKey("boundsMin"), bMin) ||
+                    !readFiniteVec3(rep->data.findKey("boundsMax"), bMax)) {
+                    return {false, "Invalid diagnostics.mesh summary payload", {}, "INVALID_ARGUMENT"};
+                }
+                const std::string storage = rep->data.getString("storage", "buffer");
+                const bool generated = rep->data.getBool("generated", false);
+                const bool visible = rep->data.getBool("visible", true);
+
+                auto result = CommandResult::fields({
+                    {"id", scene.guids()[sl].toHex()},
+                    {"vertices", vc},
+                    {"vertexCount", vc},
+                    {"triangles", tc},
+                    {"triangleCount", tc},
+                    {"storage", storage},
+                    {"generated", generated},
+                    {"visible", visible},
+                    {"bounds", reply::record({{"min", reply::xyz(bMin)}, {"max", reply::xyz(bMax)}})},
+                }, id);
+
+                if (needReadback) {
+                    std::span<const f32> posSpan;
+                    std::span<const u32> idxSpan;
+                    std::vector<f32> posScratch;
+                    std::vector<u32> idxScratch;
+                    if (!readTypedF32(rep->data.findKey("positions"), posSpan, posScratch) ||
+                        !readTypedU32(rep->data.findKey("indices"), idxSpan, idxScratch)) {
+                        return {false, "Invalid diagnostics.mesh geometry buffers", {}, "INVALID_ARGUMENT"};
+                    }
+                    Vec3d localOriginMm{0.0, 0.0, 0.0};
+                    if (const auto* loV = rep->data.findKey("localOrigin"); loV &&
+                        loV->kind != FrameValue::Kind::Null && loV->kind != FrameValue::Kind::Undefined) {
+                        if (!readFiniteVec3(loV, localOriginMm)) {
+                            return {false, "Invalid localOrigin in diagnostics.mesh reply", {}, "INVALID_ARGUMENT"};
+                        }
+                    }
+                    std::vector<diag::MeshDiagCellRange> cellRanges;
+                    if (!reqCells.empty()) {
+                        const auto* crV = rep->data.findKey("cellRanges");
+                        if (!crV || !crV->isArray() || crV->arrayVal.size() != reqCells.size()) {
+                            return {false, "Cells require valid general spline surface cell IDs", {}, "INVALID_ARGUMENT"};
+                        }
+                        cellRanges.reserve(crV->arrayVal.size());
+                        for (const auto& item : crV->arrayVal) {
+                            if (!item.isObject()) {
+                                return {false, "Invalid cell range entry", {}, "INVALID_ARGUMENT"};
+                            }
+                            diag::MeshDiagCellRange cr{};
+                            const auto* cidV = item.findKey("id");
+                            const auto* stV = item.findKey("start");
+                            const auto* cntV = item.findKey("count");
+                            if (!cidV || !stV || !cntV ||
+                                !exactNonNegU32(*cidV, cr.id) ||
+                                !exactNonNegU32(*stV, cr.startVertex) ||
+                                !exactNonNegU32(*cntV, cr.vertexCount)) {
+                                return {false, "Invalid cell range entry", {}, "INVALID_ARGUMENT"};
+                            }
+                            cellRanges.push_back(cr);
+                        }
+                    }
+                    diag::MeshDiagReport mrep{};
+                    std::string merr;
+                    const auto mst = diag::evaluateMeshDiagnostics(
+                        posSpan, idxSpan, volOrig != nullptr, volOrig ? *volOrig : Vec3d{},
+                        localOriginMm, cellRanges, mrep, merr);
+                    if (mst != view::ViewStatus::Ok) {
+                        return {false, merr.empty() ? "Invalid mesh geometry" : merr, {}, "INVALID_ARGUMENT"};
+                    }
+                    auto& root = result.value->root;
+                    reply::field(root, "finite", mrep.finite);
+                    reply::field(root, "indicesValid", mrep.indicesValid);
+                    if (mrep.finite && mrep.indicesValid) {
+                        reply::field(root, "signedVolume", mrep.signedVolume);
+                    }
+                    reply::field(root, "positionsSHA256", mrep.positionsSHA256);
+                    reply::field(root, "indicesSHA256", mrep.indicesSHA256);
+                    if (hasCells) {
+                        auto cellsOut = reply::array(mrep.cells.size());
+                        for (const auto& c : mrep.cells) {
+                            reply::item(cellsOut, reply::record({
+                                {"id", c.id},
+                                {"vertices", c.vertices},
+                                {"positionsSHA256", c.positionsSHA256},
+                            }));
+                        }
+                        reply::field(root, "cells", std::move(cellsOut));
+                    }
+                }
+                return result;
+            }
             Mat4d placement;
             const u32 mi = inspectionMeshIndex(scene, meshes, id, &placement);
             if (mi == kInvalidU32) return {false, "Object has no mesh", {}, "UNSUPPORTED"};
-            const auto* geometry = CommandBus::getArg<bool>(args, "geometry");
-            const bool wantGeom = geometry && *geometry;
             const auto summary = [&](u32 vc, u32 tc, const Aabb3f& local) {
                 PointBounds bounds;
                 bounds.addBox(placement, local);
@@ -1844,7 +2616,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         });
 
     bus.registerCommand(Operation::DiagnosticsPixels,
-        [&scene, state, hostRender, parsePixelPoints, buildPixelReply](const CommandArgs& args) -> CommandResult {
+        [state, hostRender, parsePixelPoints, buildPixelReply](const CommandArgs& args) -> CommandResult {
             std::vector<std::array<f64, 2>> pts;
             if (!parsePixelPoints(args, pts)) {
                 return {false, "Expected pixel coordinates", {}, "INVALID_ARGUMENT"};
@@ -1853,7 +2625,86 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 return buildPixelReply(hr->readViewportPixels(pts), false, false);
             }
             if (state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                for (const auto& p : pts) {
+                    if (!std::isfinite(p[0]) || !std::isfinite(p[1])) {
+                        return {false, "Expected pixel coordinates", {}, "INVALID_ARGUMENT"};
+                    }
+                }
+                const bool presentation = CommandBus::getArg<bool>(args, "presentation") &&
+                    *CommandBus::getArg<bool>(args, "presentation");
+                auto* fx = state->effects;
+                const u32 slot = fx->nextRequestSlot();
+                auto* rep = fx->replyFor(slot);
+                if (!rep) {
+                    auto ptsVal = reply::array(pts.size());
+                    for (const auto& p : pts) reply::item(ptsVal, reply::numbers(p[0], p[1]));
+                    fx->queueRequest(slot, reply::record({
+                        {"phase", "query"},
+                        {"points", std::move(ptsVal)},
+                        {"presentation", presentation},
+                    }));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!rep->ok) return finishHostReply(*rep);
+                if (!rep->data.isObject()) {
+                    return {false, "Invalid diagnostics.pixels reply", {}, "INVALID_ARGUMENT"};
+                }
+                HostPixelSampleResult sampleRes{};
+                sampleRes.ok = true;
+                sampleRes.width = state->activeViewW;
+                sampleRes.height = state->activeViewH;
+                if (const auto* wV = rep->data.findKey("width")) {
+                    if (!exactNonNegU32(*wV, sampleRes.width)) {
+                        return {false, "Invalid viewport width", {}, "INVALID_ARGUMENT"};
+                    }
+                }
+                if (const auto* hV = rep->data.findKey("height")) {
+                    if (!exactNonNegU32(*hV, sampleRes.height)) {
+                        return {false, "Invalid viewport height", {}, "INVALID_ARGUMENT"};
+                    }
+                }
+                if (!unpackPixelColors(rep->data, pts.size(), sampleRes.rgba)) {
+                    return {false, "Invalid viewport pixel samples", {}, "INVALID_ARGUMENT"};
+                }
+                const bool hasXsYs =
+                    unpackU32CoordList(rep->data.findKey("xs"), pts.size(), sampleRes.xs) &&
+                    unpackU32CoordList(rep->data.findKey("ys"), pts.size(), sampleRes.ys);
+                if (!hasXsYs) {
+                    sampleRes.xs.resize(pts.size());
+                    sampleRes.ys.resize(pts.size());
+                    const auto* rectV = rep->data.findKey("rect");
+                    if (rectV && rectV->isArray() && rectV->arrayVal.size() == 4u &&
+                        sampleRes.width > 0u && sampleRes.height > 0u) {
+                        const f64 rLeft = rectV->arrayVal[0].asNumber(std::numeric_limits<f64>::quiet_NaN());
+                        const f64 rTop = rectV->arrayVal[1].asNumber(std::numeric_limits<f64>::quiet_NaN());
+                        const f64 rW = rectV->arrayVal[2].asNumber(std::numeric_limits<f64>::quiet_NaN());
+                        const f64 rH = rectV->arrayVal[3].asNumber(std::numeric_limits<f64>::quiet_NaN());
+                        if (!std::isfinite(rLeft) || !std::isfinite(rTop) || !(rW > 0.0) || !(rH > 0.0)) {
+                            return {false, "Invalid viewport rect", {}, "INVALID_ARGUMENT"};
+                        }
+                        PixelPlan plan{sampleRes.width, sampleRes.height};
+                        for (size_t i = 0u; i < pts.size(); ++i) {
+                            const f64 bx = (pts[i][0] - rLeft) * static_cast<f64>(sampleRes.width) / rW;
+                            const f64 by = (pts[i][1] - rTop) * static_cast<f64>(sampleRes.height) / rH;
+                            u32 px = 0u, py = 0u;
+                            if (!plan.place(bx, by, false, px, py)) {
+                                return {false, "Pixel is outside active view", {}, "INVALID_ARGUMENT"};
+                            }
+                            sampleRes.xs[i] = px;
+                            sampleRes.ys[i] = py;
+                        }
+                    } else {
+                        for (size_t i = 0u; i < pts.size(); ++i) {
+                            const f64 cx = std::max(0.0, std::floor(pts[i][0]));
+                            const f64 cy = std::max(0.0, std::floor(pts[i][1]));
+                            sampleRes.xs[i] = sampleRes.width > 0u
+                                ? std::min(static_cast<u32>(cx), sampleRes.width - 1u) : 0u;
+                            sampleRes.ys[i] = sampleRes.height > 0u
+                                ? std::min(static_cast<u32>(cy), sampleRes.height - 1u) : 0u;
+                        }
+                    }
+                }
+                return buildPixelReply(sampleRes, false, false);
             }
             return CommandResult::fields({{"available", false}, {"pixels", reply::array()}, {"nonBackgroundPixels", 0}});
         });
@@ -1976,7 +2827,78 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             std::vector<f32> outWeights;
             u32 influenced = 0u;
             if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+                HostMeshMeta meta{};
+                if (!scene.resolveMeshMeta(mi, meta)) {
+                    return {false, "Address mesh vertex IDs", {}, "INVALID_ARGUMENT"};
+                }
+                std::vector<u32> reqVerts;
+                reqVerts.reserve(arr.arrayVal.size());
+                for (const auto& el : arr.arrayVal) {
+                    u32 vi = 0u;
+                    if (!exactNonNegU32(el, vi) || vi >= meta.vertexCount) {
+                        return {false, "Address mesh vertex IDs", {}, "INVALID_ARGUMENT"};
+                    }
+                    reqVerts.push_back(vi);
+                }
+                bool repEn = state->softSelEnabled;
+                f64 repRadMm = state->softSelRadius;
+                if (!repEn) {
+                    outWeights.assign(reqVerts.size(), 0.0f);
+                } else {
+                    auto* fx = state->effects;
+                    const u32 slot = fx->nextRequestSlot();
+                    auto* rep = fx->replyFor(slot);
+                    if (!rep) {
+                        auto vArr = reply::array(reqVerts.size());
+                        for (u32 vi : reqVerts) reply::item(vArr, vi);
+                        fx->queueRequest(slot, reply::record({
+                            {"phase", "query"},
+                            {"id", scene.guids()[scene.toDense(id)].toHex()},
+                            {"vertices", std::move(vArr)},
+                        }));
+                        return CommandResult::suspendForHostEffects();
+                    }
+                    if (!rep->ok) return finishHostReply(*rep);
+                    if (!rep->data.isObject()) {
+                        return {false, "Invalid diagnostics.softSelection reply", {}, "INVALID_ARGUMENT"};
+                    }
+                    repEn = rep->data.getBool("enabled", repEn);
+                    if (const auto* infV = rep->data.findKey("influenced")) {
+                        if (!exactNonNegU32(*infV, influenced)) {
+                            return {false, "Invalid soft selection count", {}, "INVALID_ARGUMENT"};
+                        }
+                    }
+                    if (const auto* rV = rep->data.findKey("radius"); rV && rV->isNumber()) {
+                        const f64 rNum = rV->asNumber(repRadMm);
+                        if (std::isfinite(rNum)) repRadMm = rNum;
+                    }
+                    const auto* wV = rep->data.findKey("weights");
+                    if (wV && wV->kind == FrameValue::Kind::TypedBytes && wV->typedVal.arrayKind == 6u) {
+                        if (wV->typedVal.bytes.size() != reqVerts.size() * sizeof(f32)) {
+                            return {false, "Invalid soft selection weights buffer", {}, "INVALID_ARGUMENT"};
+                        }
+                        outWeights.resize(reqVerts.size());
+                        if (!reqVerts.empty()) {
+                            std::memcpy(outWeights.data(), wV->typedVal.bytes.data(), wV->typedVal.bytes.size());
+                        }
+                    } else if (wV && wV->isArray() && wV->arrayVal.size() == reqVerts.size()) {
+                        outWeights.resize(reqVerts.size());
+                        for (size_t i = 0u; i < reqVerts.size(); ++i) {
+                            if (!wV->arrayVal[i].isNumber()) {
+                                return {false, "Invalid soft selection weight", {}, "INVALID_ARGUMENT"};
+                            }
+                            outWeights[i] = static_cast<f32>(wV->arrayVal[i].asNumber(0.0));
+                        }
+                    } else {
+                        return {false, "Invalid soft selection weights payload", {}, "INVALID_ARGUMENT"};
+                    }
+                }
+                auto result = CommandResult::fields({{"id", scene.guids()[scene.toDense(id)].toHex()},
+                    {"enabled", repEn}, {"influenced", influenced}, {"radius", repRadMm},
+                    {"falloff", state->softSelFalloff}, {"weights", reply::array()}}, id);
+                result.value->bind(result.value->root, "weights", std::move(outWeights),
+                    [](f32 weight, auto& target) { reply::assign(target, weight); });
+                return result;
             }
             if (!arr.arrayVal.empty()) {
                 if (!meshes) {
@@ -2054,14 +2976,39 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
 
     bus.registerCommand(Operation::PluginsCreate,
         [&scene, state](const CommandArgs& args) -> CommandResult {
-            if (state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
             const std::string& pid = *CommandBus::getArg<std::string>(args, "plugin");
+            const auto* requested = CommandBus::getArg<std::string>(args, "type");
+            if (state->effects) {
+                if (!isValidPluginId(pid)) {
+                    return {false, "Invalid plugin ID", {}, "INVALID_ARGUMENT"};
+                }
+                auto* fx = state->effects;
+                const u32 slot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(slot)) {
+                    if (!rep->ok) return finishHostReply(*rep);
+                    EntityId createdId = EntityId::invalid();
+                    if (rep->data.isObject()) {
+                        const auto* hashV = rep->data.findKey("hash");
+                        if (!hashV || !hashV->isString()) hashV = rep->data.findKey("id");
+                        if (hashV && hashV->isString()) {
+                            if (auto g = Guid128::fromHex(hashV->strVal)) createdId = scene.findByGuid(*g);
+                        }
+                    }
+                    return finishHostReply(*rep, createdId);
+                }
+                auto req = reply::record({
+                    {"phase", "apply"},
+                    {"plugin", pid},
+                });
+                if (requested && !requested->empty()) {
+                    reply::field(req, "type", *requested);
+                }
+                fx->queueRequest(slot, std::move(req));
+                return CommandResult::suspendForHostEffects();
+            }
             const PluginManifest* manifest = state->plugins->find(pid);
             if (!manifest) return {false, "Plugin not found: " + pid};
             if (!manifest->enabled) return {false, "Plugin is disabled: " + pid};
-            const auto* requested = CommandBus::getArg<std::string>(args, "type");
             const std::string type = requested ? *requested : manifest->objects.empty() ? "" : manifest->objects.front();
             if (type.empty() || std::find(manifest->objects.begin(), manifest->objects.end(), type) == manifest->objects.end()) {
                 return {false, "Undeclared plugin object type: " + type};
@@ -2124,11 +3071,43 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
 
     bus.registerCommand(Operation::PluginsCommand,
         [&bus, &scene, state](const CommandArgs& args) -> CommandResult {
-            if (state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
             const std::string& token = *CommandBus::getArg<std::string>(args, "id");
             const std::string& operation = *CommandBus::getArg<std::string>(args, "operation");
+            if (state->effects) {
+                const EntityId targetId = resolveArgumentOwner(scene, token, true);
+                if (!targetId.isValid() || !scene.isAlive(targetId)) {
+                    return {false, "Object not found: " + token, {}, "NOT_FOUND"};
+                }
+                if (!isValidPluginOpId(operation)) {
+                    return {false, "Unknown plugin operation: " + operation, {}, "UNKNOWN_TOOL"};
+                }
+                hash::FrameValue opArgs = hash::FrameValue::makeObject();
+                if (auto it = args.find("args"); it != args.end() && !std::holds_alternative<std::monostate>(it->second)) {
+                    if (const auto* da = std::get_if<DeclaredArguments>(&it->second)) {
+                        if (da->raw) {
+                            if (!da->raw->isObject()) return {false, "Plugin args must be an object", {}, "INVALID_ARGUMENT"};
+                            opArgs = *da->raw;
+                        }
+                    } else if (const ValueArgument va{it->second}) {
+                        if (!va.value().isObject()) return {false, "Plugin args must be an object", {}, "INVALID_ARGUMENT"};
+                        opArgs = va.value();
+                    } else {
+                        return {false, "Plugin args must be an object", {}, "INVALID_ARGUMENT"};
+                    }
+                }
+                auto* fx = state->effects;
+                const u32 slot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(slot)) {
+                    return finishHostReply(*rep, targetId);
+                }
+                fx->queueRequest(slot, reply::record({
+                    {"phase", "apply"},
+                    {"id", scene.guids()[scene.toDense(targetId)].toHex()},
+                    {"operation", operation},
+                    {"args", std::move(opArgs)},
+                }));
+                return CommandResult::suspendForHostEffects();
+            }
             std::string pid = token;
             std::optional<hash::FrameValue> owner;
             if (const auto guid = Guid128::fromHex(token)) {

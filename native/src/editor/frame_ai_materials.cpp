@@ -224,6 +224,256 @@ static material::DiagnosticReport diagnoseSingleHostMaterialOwner(std::string_vi
     return material::diagnoseMaterials({&inp, 1u});
 }
 
+struct HostMaterialRow {
+    Guid128          uid{};
+    std::string_view uidHex;
+    std::string_view name;
+    bool             isDefault = false;
+    bool             hasUv     = false;
+};
+
+static bool parseHostMaterialTable(const FrameValue* matsVal,
+                                   std::vector<HostMaterialRow>& outRows,
+                                   std::vector<material::LookupRow>& outLookup) {
+    outRows.clear();
+    outLookup.clear();
+    if (!matsVal || !matsVal->isArray()) return false;
+    outRows.reserve(matsVal->arrayVal.size());
+    outLookup.reserve(matsVal->arrayVal.size());
+    for (const auto& el : matsVal->arrayVal) {
+        if (!el.isObject()) continue;
+        const auto* uV = el.findKey("uid");
+        const auto* nV = el.findKey("name");
+        if (!uV || !uV->isString() || !nV || !nV->isString()) continue;
+        HostMaterialRow row{};
+        if (auto g = Guid128::fromHex(uV->strVal)) row.uid = *g;
+        row.uidHex    = uV->strVal;
+        row.name      = nV->strVal;
+        row.isDefault = el.getBool("isDefault", false);
+        row.hasUv     = el.getBool("hasUv", false);
+        outLookup.push_back({row.uid, row.name});
+        outRows.push_back(row);
+    }
+    return true;
+}
+
+static bool readHostVec3d(const FrameValue* v, Vec3d& out) noexcept {
+    if (!v || !v->isArray() || v->arrayVal.size() != 3u) return false;
+    for (size_t i = 0; i < 3u; ++i) {
+        if (!v->arrayVal[i].isNumber()) return false;
+    }
+    const f64 x = v->arrayVal[0].asNumber(std::numeric_limits<f64>::quiet_NaN());
+    const f64 y = v->arrayVal[1].asNumber(std::numeric_limits<f64>::quiet_NaN());
+    const f64 z = v->arrayVal[2].asNumber(std::numeric_limits<f64>::quiet_NaN());
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
+    out = {x, y, z};
+    return true;
+}
+
+static bool parseHostMorphReference(const FrameValue& refVal, morph_math::ReferenceData& outRef) {
+    outRef = {};
+    if (!refVal.isObject()) return false;
+    if (const auto* verts = refVal.findKey("vertices"); verts && verts->isObject()) {
+        outRef.vertices.reserve(verts->objectVal.size());
+        for (const auto& [vid, ptVal] : verts->objectVal) {
+            Vec3d pt{};
+            if (!readHostVec3d(&ptVal, pt)) return false;
+            outRef.vertices.emplace_back(vid, pt);
+        }
+    }
+    if (const auto* segs = refVal.findKey("segments"); segs && segs->isObject()) {
+        outRef.segments.reserve(segs->objectVal.size());
+        for (const auto& [sid, segVal] : segs->objectVal) {
+            if (!segVal.isObject()) return false;
+            morph_math::SegmentDef sd{};
+            sd.id = sid;
+            sd.a  = segVal.getString("a");
+            sd.b  = segVal.getString("b");
+            if (const auto* ha = segVal.findKey("ha")) {
+                if (!readHostVec3d(ha, sd.ha)) return false;
+            }
+            if (const auto* hb = segVal.findKey("hb")) {
+                if (!readHostVec3d(hb, sd.hb)) return false;
+            }
+            outRef.segments.push_back(std::move(sd));
+        }
+    }
+    if (const auto* fhs = refVal.findKey("freeHandles"); fhs && fhs->isObject()) {
+        outRef.freeHandles.reserve(fhs->objectVal.size());
+        for (const auto& [vid, fhVal] : fhs->objectVal) {
+            if (!fhVal.isObject()) return false;
+            morph_math::FreeHandleDef fh{};
+            fh.vertexId = vid;
+            if (const auto* inV = fhVal.findKey("in"); inV && inV->kind != FrameValue::Kind::Null && inV->kind != FrameValue::Kind::Undefined) {
+                if (!readHostVec3d(inV, fh.in)) return false;
+                fh.hasIn = true;
+            }
+            if (const auto* outV = fhVal.findKey("out"); outV && outV->kind != FrameValue::Kind::Null && outV->kind != FrameValue::Kind::Undefined) {
+                if (!readHostVec3d(outV, fh.out)) return false;
+                fh.hasOut = true;
+            }
+            outRef.freeHandles.push_back(std::move(fh));
+        }
+    }
+    return true;
+}
+
+static void parseHostCurveMeta(const FrameValue* cmVal, std::vector<morph_math::MorphCurveMetaEntry>& outMeta) {
+    outMeta.clear();
+    if (!cmVal || !cmVal->isObject()) return;
+    auto readOpt3 = [](const FrameValue* arr, bool& hasField, u8& mask, std::array<f64, 3>& out) {
+        if (!arr || !arr->isArray()) return;
+        hasField = true;
+        mask = 0u;
+        out = {0.0, 0.0, 0.0};
+        for (size_t a = 0; a < 3u && a < arr->arrayVal.size(); ++a) {
+            const auto& el = arr->arrayVal[a];
+            if (el.isNumber()) {
+                const f64 v = el.asNumber(std::numeric_limits<f64>::quiet_NaN());
+                if (std::isfinite(v)) {
+                    mask |= static_cast<u8>(1u << a);
+                    out[a] = v;
+                }
+            }
+        }
+    };
+    outMeta.reserve(cmVal->objectVal.size());
+    for (const auto& [path, rowsVal] : cmVal->objectVal) {
+        if (!rowsVal.isArray()) continue;
+        morph_math::MorphCurveMetaEntry entry{};
+        entry.path = path;
+        entry.keys.reserve(rowsVal.arrayVal.size());
+        for (const auto& row : rowsVal.arrayVal) {
+            if (!row.isArray() || row.arrayVal.empty() || !row.arrayVal[0].isNumber()) continue;
+            morph_math::MorphCurveKeyMeta k{};
+            k.frame = row.arrayVal[0].asNumber(0.0);
+            if (row.arrayVal.size() >= 2u && row.arrayVal[1].isObject()) {
+                const auto& fd = row.arrayVal[1];
+                if (const auto* ax = fd.findKey("axes"); ax && ax->isArray()) {
+                    k.hasAxes = true;
+                    k.axes.reserve(ax->arrayVal.size());
+                    for (const auto& a : ax->arrayVal) {
+                        k.axes.push_back(static_cast<u8>(readHostU32(a) & 0xffu));
+                    }
+                }
+                if (const auto* iv = fd.findKey("interp"); iv && iv->isString()) {
+                    k.hasInterp = true;
+                    k.interpSoft = (iv->strVal != "hard");
+                }
+                if (const auto* mv = fd.findKey("modes"); mv && mv->isArray()) {
+                    k.hasModes = true;
+                    for (size_t a = 0; a < 3u; ++a) {
+                        const bool isHard = (a < mv->arrayVal.size() && mv->arrayVal[a].isString() &&
+                                             mv->arrayVal[a].strVal == "hard");
+                        k.modesSoft[a] = !isHard;
+                    }
+                }
+                if (const auto* av = fd.findKey("auto"); av && av->isArray()) {
+                    k.hasAuto = true;
+                    for (size_t a = 0; a < 3u && a < av->arrayVal.size(); ++a) {
+                        k.autoFlags[a] = av->arrayVal[a].isBool() && av->arrayVal[a].boolVal;
+                    }
+                }
+                readOpt3(fd.findKey("tin"), k.hasTin, k.tinMask, k.tin);
+                readOpt3(fd.findKey("tout"), k.hasTout, k.toutMask, k.tout);
+                readOpt3(fd.findKey("hin"), k.hasHin, k.hinMask, k.hin);
+                readOpt3(fd.findKey("hout"), k.hasHout, k.houtMask, k.hout);
+            }
+            entry.keys.push_back(std::move(k));
+        }
+        outMeta.push_back(std::move(entry));
+    }
+}
+
+static FrameValue serializeMorphFrameFv(const morph_math::MorphFrame& f) {
+    auto anchor = reply::record({
+        {"ids", reply::list(f.anchor.ids)},
+        {"w", reply::list(f.anchor.w)},
+    });
+    if (f.anchor.hasOffset) {
+        reply::field(anchor, "offset", reply::xyz(f.anchor.offset));
+    }
+    auto axes = reply::array(3);
+    for (size_t i = 0; i < 3u; ++i) reply::item(axes, f.axes[i]);
+    return reply::record({
+        {"anchor", std::move(anchor)},
+        {"axes", std::move(axes)},
+    });
+}
+
+static FrameValue serializeMorphKeyFv(const morph_math::MorphKey& k) {
+    auto out = reply::object(4);
+    reply::field(out, "q", k.q);
+    if (k.hasSlopeIn) reply::field(out, "slopeIn", k.slopeIn);
+    if (k.hasSlopeOut) reply::field(out, "slopeOut", k.slopeOut);
+    auto regs = reply::array(k.regions.size());
+    for (const auto& rg : k.regions) {
+        auto rObj = reply::object(rg.referenceFrame ? 6 : 5);
+        reply::field(rObj, "ids", reply::list(rg.ids));
+        reply::field(rObj, "frame", serializeMorphFrameFv(rg.frame));
+        if (rg.referenceFrame) reply::field(rObj, "referenceFrame", true);
+        auto rot = reply::array(4);
+        for (size_t i = 0; i < 4u; ++i) reply::item(rot, rg.r[i]);
+        reply::field(rObj, "r", std::move(rot));
+        reply::field(rObj, "t", reply::xyz(rg.t));
+        reply::field(rObj, "s", reply::xyz(rg.s));
+        reply::item(regs, std::move(rObj));
+    }
+    reply::field(out, "regions", std::move(regs));
+    return out;
+}
+
+static FrameValue serializeMorphGroupFv(const morph_math::MorphTransformGroup& g) {
+    return reply::record({
+        {"ids", reply::list(g.ids)},
+        {"frame", serializeMorphFrameFv(g.frame)},
+    });
+}
+
+static FrameValue serializeCurveMetaFv(const std::vector<morph_math::MorphCurveMetaEntry>& meta) {
+    auto makeOpt3 = [](u8 mask, const std::array<f64, 3>& vals) {
+        auto arr = reply::array(3);
+        for (size_t a = 0; a < 3u; ++a) {
+            if ((mask & static_cast<u8>(1u << a)) != 0u) reply::item(arr, vals[a]);
+            else reply::item(arr, nullptr);
+        }
+        return arr;
+    };
+    auto out = reply::object(meta.size());
+    for (const auto& entry : meta) {
+        auto rows = reply::array(entry.keys.size());
+        for (const auto& k : entry.keys) {
+            auto fd = reply::object(8);
+            if (k.hasAxes) {
+                auto ax = reply::array(k.axes.size());
+                for (u8 a : k.axes) reply::item(ax, static_cast<u32>(a));
+                reply::field(fd, "axes", std::move(ax));
+            }
+            if (k.hasInterp) reply::field(fd, "interp", k.interpSoft ? "soft" : "hard");
+            if (k.hasModes) {
+                auto mv = reply::array(3);
+                for (size_t a = 0; a < 3u; ++a) reply::item(mv, k.modesSoft[a] ? "soft" : "hard");
+                reply::field(fd, "modes", std::move(mv));
+            }
+            if (k.hasAuto) {
+                auto av = reply::array(3);
+                for (size_t a = 0; a < 3u; ++a) reply::item(av, k.autoFlags[a]);
+                reply::field(fd, "auto", std::move(av));
+            }
+            if (k.hasTin) reply::field(fd, "tin", makeOpt3(k.tinMask, k.tin));
+            if (k.hasTout) reply::field(fd, "tout", makeOpt3(k.toutMask, k.tout));
+            if (k.hasHin) reply::field(fd, "hin", makeOpt3(k.hinMask, k.hin));
+            if (k.hasHout) reply::field(fd, "hout", makeOpt3(k.houtMask, k.hout));
+            auto row = reply::array(2);
+            reply::item(row, k.frame);
+            reply::item(row, std::move(fd));
+            reply::item(rows, std::move(row));
+        }
+        reply::field(out, entry.path, std::move(rows));
+    }
+    return out;
+}
+
 static auto prepareMorphUndo(SceneStore& scene, EntityId id, std::vector<CanonicalMesh>* meshes,
                              bool clip = false) {
     struct MorphSnap {
@@ -472,10 +722,195 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
 
     bus.registerCommand(Operation::MaterialAssign,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+            if (!meshes && state->effects) {
+                if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive", {}, "NOT_FOUND"};
+                const std::string& matTok = *CommandBus::getArg<std::string>(args, "material");
+                if (matTok.empty()) return {false, "Material UID not found", {}, "NOT_FOUND"};
+                const bool useSel = CommandBus::getArg<bool>(args, "selection") ? *CommandBus::getArg<bool>(args, "selection") : false;
+                const ValueArgument facesStr{args, "faces"};
+                const ValueArgument cellsStr{args, "cells"};
+                const std::string* surfaceStr  = CommandBus::getArg<std::string>(args, "surface");
+                const ValueArgument surfacesStr{args, "surfaces"};
+                const bool hasFaces    = static_cast<bool>(facesStr);
+                const bool hasCells    = static_cast<bool>(cellsStr);
+                const bool hasSurfaces = ((surfaceStr && !surfaceStr->empty()) || static_cast<bool>(surfacesStr));
+                const int modeCount = (useSel ? 1 : 0) + (hasFaces ? 1 : 0) + (hasCells ? 1 : 0) + (hasSurfaces ? 1 : 0);
+                if (modeCount > 1) {
+                    return {false, "Choose at most one of selection, faces, cells, or surface/surfaces", {}, "INVALID_ARGUMENT"};
+                }
+
+                std::vector<u32> reqFaces;
+                if (hasFaces) {
+                    std::vector<i64> rawFaces;
+                    if (!integerList(facesStr.value(), rawFaces) || rawFaces.empty()) {
+                        return {false, "faces must be a non-empty array of valid triangle indices", {}, "INVALID_ARGUMENT"};
+                    }
+                    std::unordered_set<u32> seen;
+                    seen.reserve(rawFaces.size());
+                    for (i64 fi : rawFaces) {
+                        if (fi < 0 || fi > static_cast<i64>(UINT32_MAX)) {
+                            return {false, "Faces must address the current mesh", {}, "INVALID_ARGUMENT"};
+                        }
+                        const u32 ufi = static_cast<u32>(fi);
+                        if (seen.insert(ufi).second) reqFaces.push_back(ufi);
+                    }
+                    std::sort(reqFaces.begin(), reqFaces.end());
+                }
+
+                std::vector<material::CellArgItem> parsedCellItems;
+                if (hasCells) {
+                    const auto& cj = cellsStr.value();
+                    if (cj.kind != FrameValue::Kind::Array || cj.arrayVal.empty()) {
+                        return {false, "cells must be a non-empty array of cell indices or canonical cell keys", {}, "INVALID_ARGUMENT"};
+                    }
+                    parsedCellItems.reserve(cj.arrayVal.size());
+                    for (const auto& el : cj.arrayVal) {
+                        if ((el.kind == FrameValue::Kind::Int || el.kind == FrameValue::Kind::Double) &&
+                            std::isfinite(el.asNumber()) && el.asNumber() >= 0.0 &&
+                            el.asNumber() <= static_cast<f64>(UINT32_MAX) &&
+                            std::trunc(el.asNumber()) == el.asNumber()) {
+                            parsedCellItems.push_back({false, static_cast<i64>(el.asNumber()), {}});
+                        } else if (el.kind == FrameValue::Kind::String) {
+                            parsedCellItems.push_back({true, -1, el.strVal});
+                        } else {
+                            return {false, "cells elements must be integer cell indices or edge-key strings", {}, "INVALID_ARGUMENT"};
+                        }
+                    }
+                }
+
+                std::vector<std::string> surfNames;
+                bool useSurfacesArray = false;
+                if (hasSurfaces) {
+                    if (surfaceStr && !surfaceStr->empty()) {
+                        surfNames.push_back(*surfaceStr);
+                    }
+                    if (surfacesStr) {
+                        const auto& sj = surfacesStr.value();
+                        if (sj.kind != FrameValue::Kind::Array || sj.arrayVal.empty()) {
+                            return {false, "surfaces must be a non-empty array of named surface strings", {}, "INVALID_ARGUMENT"};
+                        }
+                        useSurfacesArray = true;
+                        for (const auto& el : sj.arrayVal) {
+                            if (el.kind != FrameValue::Kind::String || el.strVal.empty()) {
+                                return {false, "surfaces elements must be non-empty strings", {}, "INVALID_ARGUMENT"};
+                            }
+                            if (std::find(surfNames.begin(), surfNames.end(), el.strVal) == surfNames.end()) {
+                                surfNames.push_back(el.strVal);
+                            }
+                        }
+                    }
+                    if (surfNames.empty()) {
+                        return {false, "Provide at least one named surface", {}, "INVALID_ARGUMENT"};
+                    }
+                }
+
+                const std::string ownerHex = scene.guids()[scene.toDense(id)].toHex();
+                auto* fx = state->effects;
+                const u32 querySlot = fx->nextRequestSlot();
+                auto* queryRep = fx->replyFor(querySlot);
+                if (!queryRep) {
+                    auto qReq = reply::record({
+                        {"phase", "query"},
+                        {"id", ownerHex},
+                    });
+                    if (useSel) reply::field(qReq, "selection", true);
+                    if (hasFaces) reply::field(qReq, "needMesh", true);
+                    if (hasCells) reply::field(qReq, "needCells", true);
+                    if (hasSurfaces) reply::field(qReq, "needSurfaces", true);
+                    fx->queueRequest(querySlot, std::move(qReq));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!queryRep->ok) return finishHostReply(*queryRep);
+
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* applyRep = fx->replyFor(applySlot)) {
+                    return finishHostReply(*applyRep, id);
+                }
+
+                std::vector<HostMaterialRow> hostMats;
+                std::vector<material::LookupRow> matLookup;
+                if (!parseHostMaterialTable(queryRep->data.findKey("materials"), hostMats, matLookup)) {
+                    return {false, "Missing host material table", {}, "INVALID_ARGUMENT"};
+                }
+                const u32 mid = material::resolveMaterialToken(matLookup, matTok);
+                if (mid >= hostMats.size()) {
+                    return {false, "Material UID not found", {}, "NOT_FOUND"};
+                }
+                if (!queryRep->data.getBool("canAssign", false)) {
+                    return {false, "A mesh, native generator, group or plugin material owner is required", {}, "UNSUPPORTED"};
+                }
+                const std::string resolvedUid(hostMats[mid].uidHex);
+                std::string resolvedOwnerHex = queryRep->data.getString("ownerId");
+                if (resolvedOwnerHex.empty()) resolvedOwnerHex = ownerHex;
+
+                std::vector<u32> resolvedCells;
+                std::vector<std::string> resolvedCellKeys;
+                if (hasSurfaces) {
+                    const auto* nsVal = queryRep->data.findKey("namedSurfaces");
+                    std::unordered_set<std::string_view> knownSurfaces;
+                    if (nsVal && nsVal->isArray()) {
+                        knownSurfaces.reserve(nsVal->arrayVal.size() * 2u + 1u);
+                        for (const auto& el : nsVal->arrayVal) {
+                            if (el.isString()) {
+                                knownSurfaces.insert(el.strVal);
+                            } else if (el.isObject()) {
+                                if (const auto* nm = el.findKey("name"); nm && nm->isString()) {
+                                    knownSurfaces.insert(nm->strVal);
+                                }
+                            }
+                        }
+                    }
+                    for (const auto& sn : surfNames) {
+                        if (!knownSurfaces.contains(sn)) {
+                            return {false, "Named surface not found: " + sn, {}, "NOT_FOUND"};
+                        }
+                    }
+                } else if (hasCells) {
+                    std::vector<std::string> hostCellKeys;
+                    readHostStringArray(queryRep->data.findKey("cellKeys"), hostCellKeys);
+                    PatchCellIndex idx(std::move(hostCellKeys));
+                    std::string cellErr;
+                    const auto st = material::resolveCellsArgument(idx, parsedCellItems, resolvedCells, resolvedCellKeys, cellErr);
+                    if (st != material::Status::Ok) {
+                        return {false, cellErr, {}, material::statusErrorCode(st)};
+                    }
+                } else if (hasFaces) {
+                    const bool hasMesh = queryRep->data.getBool("hasMesh", false);
+                    const auto* tcVal = queryRep->data.findKey("triangleCount");
+                    const u32 triCount = tcVal ? readHostU32(*tcVal) : 0u;
+                    if (!hasMesh || reqFaces.back() >= triCount) {
+                        return {false, "Faces must address the current mesh", {}, "INVALID_ARGUMENT"};
+                    }
+                }
+
+                auto applyReq = reply::record({
+                    {"phase", "apply"},
+                    {"id", resolvedOwnerHex},
+                    {"uid", resolvedUid},
+                });
+                if (useSel) {
+                    reply::field(applyReq, "mode", "selection");
+                } else if (hasFaces) {
+                    reply::field(applyReq, "mode", "faces");
+                    reply::field(applyReq, "faces", reply::list(reqFaces));
+                } else if (hasCells) {
+                    reply::field(applyReq, "mode", "cells");
+                    reply::field(applyReq, "cells", reply::list(resolvedCells));
+                    reply::field(applyReq, "cellKeys", reply::list(resolvedCellKeys));
+                } else if (hasSurfaces) {
+                    reply::field(applyReq, "mode", "surfaces");
+                    if (useSurfacesArray) {
+                        reply::field(applyReq, "surfaces", reply::list(surfNames));
+                    } else {
+                        reply::field(applyReq, "surface", surfNames[0]);
+                    }
+                } else {
+                    reply::field(applyReq, "mode", "object");
+                }
+                fx->queueRequest(applySlot, std::move(applyReq));
+                return CommandResult::suspendForHostEffects();
+            }
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             u32 matId = kInvalidU32;
             if (!resolveMaterialToken(scene, *CommandBus::getArg<std::string>(args, "material"), matId) ||
@@ -1043,24 +1478,137 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
 
     bus.registerCommand(Operation::MaterialTexture,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
-            u32 mid = kInvalidU32;
-            if (!resolveMaterialToken(scene, *CommandBus::getArg<std::string>(args, "material"), mid) || mid >= scene.materials().size())
-                return {false, "Material not found", {}, "NOT_FOUND"};
-            const auto& name = *CommandBus::getArg<std::string>(args, "slot");
-            u32 slot = kInvalidU32;
-            bool numeric = false;
-            if (!material::parseTextureSlot(name, slot, numeric)) {
-                return {false, "Unsupported texture slot: " + name, {}, "INVALID_ARGUMENT"};
-            }
+            const std::string& matTok = *CommandBus::getArg<std::string>(args, "material");
+            const std::string& name = *CommandBus::getArg<std::string>(args, "slot");
             const auto* asset = CommandBus::getArg<std::string>(args, "asset");
             const auto* url = CommandBus::getArg<std::string>(args, "url");
             const auto* b64 = CommandBus::getArg<std::string>(args, "base64");
             const auto* channel = CommandBus::getArg<std::string>(args, "channel");
             const auto* rem = CommandBus::getArg<bool>(args, "remove");
             const auto* pack = CommandBus::getArg<bool>(args, "packed");
+            if (!meshes && state->effects) {
+                if (matTok.empty()) return {false, "Material UID not found", {}, "NOT_FOUND"};
+                u32 slot = kInvalidU32;
+                bool numeric = false;
+                if (!material::parseTextureSlot(name, slot, numeric) || slot == kMapMetalRough) {
+                    return {false, "Unsupported texture slot: " + name, {}, "INVALID_ARGUMENT"};
+                }
+                u32 chIdx = kInvalidU32;
+                if (channel && !material::parseTextureChannel(*channel, chIdx)) {
+                    return {false, "Unsupported texture channel", {}, "INVALID_ARGUMENT"};
+                }
+                const bool remove = rem && *rem;
+                const bool packed = pack && *pack;
+                const u32 sources = static_cast<u32>(!!asset) + static_cast<u32>(!!url) + static_cast<u32>(!!b64);
+
+                auto* fx = state->effects;
+                const u32 querySlot = fx->nextRequestSlot();
+                auto* queryRep = fx->replyFor(querySlot);
+                if (!queryRep) {
+                    auto qReq = reply::record({{"phase", "query"}});
+                    if (asset) reply::field(qReq, "asset", *asset);
+                    if (slot == kMapAo && !remove) reply::field(qReq, "needUv", true);
+                    fx->queueRequest(querySlot, std::move(qReq));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!queryRep->ok) return finishHostReply(*queryRep);
+
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* applyRep = fx->replyFor(applySlot)) {
+                    if (!applyRep->ok) return finishHostReply(*applyRep);
+                    const std::string outMat = applyRep->data.getString("material");
+                    const auto* outAssetsVal = applyRep->data.findKey("assets");
+                    if (outMat.empty() || !outAssetsVal || !outAssetsVal->isArray() ||
+                        outAssetsVal->arrayVal.size() != kMapSlotCount) {
+                        return {false, "Invalid host material texture reply", {}, "INVALID_ARGUMENT"};
+                    }
+                    auto outAssets = reply::array(kMapSlotCount);
+                    for (const auto& el : outAssetsVal->arrayVal) {
+                        if (el.isString()) reply::item(outAssets, el.strVal);
+                        else reply::item(outAssets, nullptr);
+                    }
+                    return CommandResult::fields({
+                        {"material", outMat},
+                        {"slot", name},
+                        {"assets", std::move(outAssets)},
+                    });
+                }
+
+                std::vector<HostMaterialRow> hostMats;
+                std::vector<material::LookupRow> matLookup;
+                if (!parseHostMaterialTable(queryRep->data.findKey("materials"), hostMats, matLookup)) {
+                    return {false, "Missing host material table", {}, "INVALID_ARGUMENT"};
+                }
+                const u32 mid = material::resolveMaterialToken(matLookup, matTok);
+                if (mid >= hostMats.size()) {
+                    return {false, "Material UID not found", {}, "NOT_FOUND"};
+                }
+
+                material::TextureEditRequest treq{};
+                treq.slot        = slot;
+                treq.numeric     = false;
+                treq.isDefault   = false;
+                treq.remove      = remove;
+                treq.packed      = packed;
+                treq.hasChannel  = (channel != nullptr);
+                treq.channel     = chIdx;
+                treq.sourceCount = sources;
+                treq.hasUv       = hostMats[mid].hasUv;
+                {
+                    MaterialRecord dryRun{};
+                    bool dummyChanged = false, dummyInitBump = false;
+                    std::string texErr;
+                    const auto st = material::planAndApplyTextureEdit(dryRun, treq, dummyChanged, dummyInitBump, texErr);
+                    if (st != material::Status::Ok) {
+                        return {false, texErr, {}, material::statusErrorCode(st)};
+                    }
+                }
+
+                std::vector<u8> decodedBytes;
+                if (!remove) {
+                    if (asset) {
+                        if (!queryRep->data.getBool("assetExists", false)) {
+                            return {false, "Texture asset UID not found", {}, "NOT_FOUND"};
+                        }
+                    } else if (url) {
+                        if (url->empty()) return {false, "Empty texture URL", {}, "INVALID_ARGUMENT"};
+                    } else if (b64) {
+                        if (!decodeBase64Any(*b64, decodedBytes) || decodedBytes.empty()) {
+                            return {false, "Invalid base64", {}, "INVALID_ARGUMENT"};
+                        }
+                    }
+                }
+
+                auto applyReq = reply::record({
+                    {"phase", "apply"},
+                    {"uid", std::string(hostMats[mid].uidHex)},
+                    {"slot", name},
+                    {"slotIndex", slot},
+                    {"remove", remove},
+                    {"packed", packed},
+                });
+                if (channel) reply::field(applyReq, "channel", chIdx);
+                if (asset) reply::field(applyReq, "asset", *asset);
+                if (url) reply::field(applyReq, "url", *url);
+                if (const auto* fileName = CommandBus::getArg<std::string>(args, "name"); fileName && !fileName->empty()) {
+                    reply::field(applyReq, "name", *fileName);
+                }
+                if (b64) {
+                    reply::field(applyReq, "hasBlob", true);
+                    fx->queueRequest(applySlot, std::move(applyReq), std::move(decodedBytes));
+                } else {
+                    fx->queueRequest(applySlot, std::move(applyReq));
+                }
+                return CommandResult::suspendForHostEffects();
+            }
+            u32 mid = kInvalidU32;
+            if (!resolveMaterialToken(scene, matTok, mid) || mid >= scene.materials().size())
+                return {false, "Material not found", {}, "NOT_FOUND"};
+            u32 slot = kInvalidU32;
+            bool numeric = false;
+            if (!material::parseTextureSlot(name, slot, numeric)) {
+                return {false, "Unsupported texture slot: " + name, {}, "INVALID_ARGUMENT"};
+            }
             const bool remove = rem && *rem;
             const u32 sources = static_cast<u32>(!!asset) + static_cast<u32>(!!url) + static_cast<u32>(!!b64);
             material::TextureEditRequest treq{};
@@ -1211,12 +1759,91 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
 
     bus.registerCommand(Operation::TagRead,
         [&scene, meshes, state, findPluginTagDecl, readOpaqueAuthoring, authoringBucketConst](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
-            if (ids.empty()) return {false, "ids must not be empty"};
             const std::string rawK = *CommandBus::getArg<std::string>(args, "kind");
+            if (!meshes && state->effects) {
+                if (ids.empty()) return {false, "Choose at least one object", {}, "INVALID_ARGUMENT"};
+                for (EntityId id : ids) {
+                    if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive", {}, "NOT_FOUND"};
+                }
+                if (!plugin::isValidTagKind(rawK)) {
+                    return {false, "Unknown plugin tag", {}, "INVALID_ARGUMENT"};
+                }
+                auto* fx = state->effects;
+                const u32 querySlot = fx->nextRequestSlot();
+                auto* queryRep = fx->replyFor(querySlot);
+                if (!queryRep) {
+                    auto idsArr = reply::array(ids.size());
+                    for (EntityId id : ids) reply::item(idsArr, scene.guids()[scene.toDense(id)].toHex());
+                    fx->queueRequest(querySlot, reply::record({
+                        {"phase", "query"},
+                        {"ids", std::move(idsArr)},
+                        {"kind", rawK},
+                    }));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!queryRep->ok) return finishHostReply(*queryRep);
+
+                const FrameValue* decl = queryRep->data.findKey("decl");
+                if (!decl || !decl->isObject()) {
+                    return {false, "Unknown plugin tag", {}, "INVALID_ARGUMENT"};
+                }
+                const FrameValue* objs = queryRep->data.findKey("objects");
+                if (!objs || !objs->isArray() || objs->arrayVal.size() != ids.size()) {
+                    return {false, "Missing host tag objects", {}, "INVALID_ARGUMENT"};
+                }
+                const FrameValue emptyObj = FrameValue::makeObject();
+                auto outObjects = reply::array(ids.size());
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    const auto& row = objs->arrayVal[i];
+                    if (!row.isObject()) {
+                        return {false, "Invalid host tag object row", {}, "INVALID_ARGUMENT"};
+                    }
+                    const std::string fallbackHex = scene.guids()[scene.toDense(ids[i])].toHex();
+                    auto outTags = reply::array();
+                    if (const auto* tagsVal = row.findKey("tags"); tagsVal && tagsVal->isArray()) {
+                        for (const auto& t : tagsVal->arrayVal) {
+                            if (!t.isObject()) {
+                                return {false, "Invalid plugin tag entry", {}, "INVALID_ARGUMENT"};
+                            }
+                            const FrameValue* tp = t.findKey("params");
+                            if (tp && tp->kind != FrameValue::Kind::Undefined && !tp->isObject()) {
+                                return {false, "Invalid plugin tag parameters", {}, "INVALID_ARGUMENT"};
+                            }
+                            const FrameValue& inParams = (tp && tp->isObject()) ? *tp : emptyObj;
+                            FrameValue normParams{};
+                            std::string pErr;
+                            if (plugin::validatePluginTagParams(*decl, inParams, false, normParams, pErr) !=
+                                plugin::PluginStatus::Ok) {
+                                return {false, pErr.empty() ? "Invalid plugin tag parameters" : pErr, {}, "INVALID_ARGUMENT"};
+                            }
+                            auto outTag = reply::object(3);
+                            if (const auto* uv = t.findKey("uid")) {
+                                if (uv->isString()) reply::field(outTag, "uid", uv->strVal);
+                                else if (uv->kind == FrameValue::Kind::Null) reply::field(outTag, "uid", nullptr);
+                            }
+                            reply::field(outTag, "kind", rawK);
+                            reply::field(outTag, "params", std::move(normParams));
+                            reply::item(outTags, std::move(outTag));
+                        }
+                    }
+                    auto outRow = reply::object(3);
+                    if (const auto* idV = row.findKey("id"); idV && idV->kind != FrameValue::Kind::Undefined) {
+                        reply::field(outRow, "id", *idV);
+                    } else {
+                        reply::field(outRow, "id", fallbackHex);
+                    }
+                    if (const auto* hashV = row.findKey("hash"); hashV && (hashV->isString() || hashV->kind == FrameValue::Kind::Null)) {
+                        reply::field(outRow, "hash", *hashV);
+                    } else {
+                        reply::field(outRow, "hash", fallbackHex);
+                    }
+                    reply::field(outRow, "tags", std::move(outTags));
+                    reply::item(outObjects, std::move(outRow));
+                }
+                return CommandResult::fields({{"objects", std::move(outObjects)}}, ids[0]);
+            }
+            if (ids.empty()) return {false, "ids must not be empty"};
             const std::string k = toLowerCopy(rawK);
             const bool isBuiltin = (k == "morph" || k == "physics" || k == "curvature");
             FrameValue plugDecl{};
@@ -1285,12 +1912,139 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
 
     bus.registerCommand(Operation::TagSet,
         [&scene, meshes, state, findPluginTagDecl, readOpaqueAuthoring, authoringBucket, authoringBucketConst](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
-            if (ids.empty()) return {false, "ids must not be empty"};
             const std::string rawK = *CommandBus::getArg<std::string>(args, "kind");
+            if (!meshes && state->effects) {
+                if (ids.empty()) return {false, "Choose at least one object", {}, "INVALID_ARGUMENT"};
+                for (EntityId id : ids) {
+                    if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive", {}, "NOT_FOUND"};
+                }
+                if (!plugin::isValidTagKind(rawK)) {
+                    return {false, "Unknown plugin tag", {}, "INVALID_ARGUMENT"};
+                }
+                const bool en = *CommandBus::getArg<bool>(args, "enabled");
+                const ValueArgument pStr{args, "params"};
+                const bool hasParams = (pStr && !pStr.emptyText());
+                if (hasParams && !pStr.value().isObject()) {
+                    return {false, "params must be an object", {}, "INVALID_ARGUMENT"};
+                }
+                if (!en && hasParams) {
+                    return {false, "Removing a tag cannot set parameters", {}, "INVALID_ARGUMENT"};
+                }
+                const auto* uidArg = CommandBus::getArg<std::string>(args, "uid");
+                if (uidArg && !plugin::isValidHex32(*uidArg)) {
+                    return {false, "Invalid plugin tag UID", {}, "INVALID_ARGUMENT"};
+                }
+                const bool addFlag = CommandBus::getArg<bool>(args, "add") ? *CommandBus::getArg<bool>(args, "add") : false;
+                if (addFlag && (!en || uidArg != nullptr)) {
+                    return {false, "Adding another tag instance requires a multiple-instance tag", {}, "INVALID_ARGUMENT"};
+                }
+                std::vector<EntityId> uniqueIds;
+                uniqueIds.reserve(ids.size());
+                for (EntityId id : ids) {
+                    if (std::find(uniqueIds.begin(), uniqueIds.end(), id) == uniqueIds.end()) uniqueIds.push_back(id);
+                }
+
+                auto* fx = state->effects;
+                const u32 querySlot = fx->nextRequestSlot();
+                auto* queryRep = fx->replyFor(querySlot);
+                if (!queryRep) {
+                    auto uniqArr = reply::array(uniqueIds.size());
+                    for (EntityId id : uniqueIds) reply::item(uniqArr, scene.guids()[scene.toDense(id)].toHex());
+                    fx->queueRequest(querySlot, reply::record({
+                        {"phase", "queryAsync"},
+                        {"ids", std::move(uniqArr)},
+                        {"kind", rawK},
+                    }));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!queryRep->ok) return finishHostReply(*queryRep);
+
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* applyRep = fx->replyFor(applySlot)) {
+                    return finishHostReply(*applyRep, uniqueIds[0]);
+                }
+
+                const FrameValue* decl = queryRep->data.findKey("decl");
+                if (!decl || !decl->isObject()) {
+                    return {false, "Unknown plugin tag", {}, "INVALID_ARGUMENT"};
+                }
+                const FrameValue* targetsVal = queryRep->data.findKey("targets");
+                if (!targetsVal || !targetsVal->isArray() || targetsVal->arrayVal.size() != uniqueIds.size()) {
+                    return {false, "Missing host tag targets", {}, "INVALID_ARGUMENT"};
+                }
+                std::vector<plugin::ExistingTagSummary> existing;
+                for (u32 ti = 0u; ti < static_cast<u32>(uniqueIds.size()); ++ti) {
+                    const auto& row = targetsVal->arrayVal[ti];
+                    if (!row.isObject()) {
+                        return {false, "Invalid host tag target", {}, "INVALID_ARGUMENT"};
+                    }
+                    const FrameValue* tags = row.findKey("tags");
+                    if (!tags || !tags->isArray()) continue;
+                    for (const auto& t : tags->arrayVal) {
+                        if (!t.isObject()) continue;
+                        const FrameValue* tk = t.findKey("kind");
+                        const FrameValue* tu = t.findKey("uid");
+                        if (!tk || !tk->isString()) continue;
+                        plugin::ExistingTagSummary s{};
+                        s.targetIndex = ti;
+                        s.kind = tk->strVal;
+                        if (tu && tu->isString()) s.uid = tu->strVal;
+                        s.params = t.findKey("params");
+                        existing.push_back(s);
+                    }
+                }
+
+                plugin::TagSetPlan plan;
+                std::string planErr;
+                const auto st = plugin::planPluginTagSet(
+                    *decl, rawK, static_cast<u32>(uniqueIds.size()), en, addFlag,
+                    uidArg ? std::optional<std::string_view>(*uidArg) : std::nullopt,
+                    hasParams ? &pStr.value() : nullptr, existing, plan, planErr);
+                if (st != plugin::PluginStatus::Ok) {
+                    return {false, planErr.empty() ? "Invalid plugin tag parameters" : planErr, {},
+                            st == plugin::PluginStatus::TagNotFound ? "NOT_FOUND" : "INVALID_ARGUMENT"};
+                }
+
+                auto stepsArr = reply::array();
+                bool anyChanged = false;
+                for (u32 ti = 0u; ti < static_cast<u32>(uniqueIds.size()); ++ti) {
+                    const auto& step = plan.targets[ti];
+                    if (step.action == plugin::TagPlanAction::Noop) continue;
+                    anyChanged = true;
+                    auto row = reply::object(4);
+                    reply::field(row, "id", scene.guids()[scene.toDense(uniqueIds[ti])].toHex());
+                    if (step.action == plugin::TagPlanAction::Add) {
+                        reply::field(row, "action", "add");
+                        reply::field(row, "params", plan.params(step));
+                    } else if (step.action == plugin::TagPlanAction::Update) {
+                        reply::field(row, "action", "update");
+                        if (step.matchedTag < existing.size() && !existing[step.matchedTag].uid.empty()) {
+                            reply::field(row, "uid", existing[step.matchedTag].uid);
+                        }
+                        reply::field(row, "params", plan.params(step));
+                    } else if (step.action == plugin::TagPlanAction::Remove) {
+                        reply::field(row, "action", "remove");
+                        if (uidArg) {
+                            reply::field(row, "uid", *uidArg);
+                        }
+                    }
+                    reply::item(stepsArr, std::move(row));
+                }
+
+                auto origIdsArr = reply::array(ids.size());
+                for (EntityId id : ids) reply::item(origIdsArr, scene.guids()[scene.toDense(id)].toHex());
+                fx->queueRequest(applySlot, reply::record({
+                    {"phase", "apply"},
+                    {"ids", std::move(origIdsArr)},
+                    {"kind", rawK},
+                    {"enabled", en},
+                    {"changed", anyChanged},
+                    {"steps", std::move(stepsArr)},
+                }));
+                return CommandResult::suspendForHostEffects();
+            }
+            if (ids.empty()) return {false, "ids must not be empty"};
             const std::string k = toLowerCopy(rawK);
             const bool isBuiltin = (k == "morph" || k == "physics" || k == "curvature");
             FrameValue plugDecl{};
@@ -1676,10 +2430,466 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
     // =========================================================================
     bus.registerCommand(Operation::MorphEdit,
         [&scene, meshes, state, readDouble](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+            if (!meshes && state->effects) {
+                if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive", {}, "NOT_FOUND"};
+                const u32 sl = scene.toDense(id);
+                const EntityKind ek = scene.kinds()[sl];
+                if (ek != EntityKind::Mesh && ek != EntityKind::Spline && ek != EntityKind::SplinePatch) {
+                    return {false, "Convert to editable geometry before Morph", {}, "UNSUPPORTED"};
+                }
+                const std::string& rawAct = *CommandBus::getArg<std::string>(args, "action");
+                morph_edit::Action parsedAct = morph_edit::Action::Inspect;
+                if (rawAct == "create") parsedAct = morph_edit::Action::Create;
+                else if (rawAct == "add") parsedAct = morph_edit::Action::Add;
+                else if (rawAct == "capture") parsedAct = morph_edit::Action::Capture;
+                else if (rawAct == "mode") parsedAct = morph_edit::Action::Mode;
+                else if (rawAct == "set") parsedAct = morph_edit::Action::Set;
+                else if (rawAct == "solve") parsedAct = morph_edit::Action::Solve;
+                else if (rawAct == "key") parsedAct = morph_edit::Action::Key;
+                else if (rawAct == "options") parsedAct = morph_edit::Action::Options;
+                else if (rawAct == "inspect") parsedAct = morph_edit::Action::Inspect;
+                else if (rawAct == "remove") parsedAct = morph_edit::Action::Remove;
+                else return {false, "Unknown morph.edit action: " + rawAct, {}, "INVALID_ARGUMENT"};
+
+                const std::string ownerHex = scene.guids()[sl].toHex();
+                auto* fx = state->effects;
+                const auto* refFlag = CommandBus::getArg<bool>(args, "reference");
+                const bool showReference = refFlag && *refFlag;
+
+                if (parsedAct == morph_edit::Action::Inspect) {
+                    const u32 qSlot = fx->nextRequestSlot();
+                    if (auto* qRep = fx->replyFor(qSlot)) {
+                        return finishHostReply(*qRep, id);
+                    }
+                    fx->queueRequest(qSlot, reply::record({
+                        {"phase", showReference ? "queryAsync" : "query"},
+                        {"id", ownerHex},
+                        {"action", "inspect"},
+                        {"reference", showReference},
+                    }));
+                    return CommandResult::suspendForHostEffects();
+                }
+
+                morph_edit::MorphEditRequest mreq{};
+                mreq.action = parsedAct;
+                mreq.supportedOwner = true;
+
+                const auto* modeArg = CommandBus::getArg<std::string>(args, "mode");
+                if (modeArg) {
+                    if (!morph_edit::parseMode(*modeArg, mreq.reqMode)) {
+                        return {false, "Unknown Morph mode: " + *modeArg, {}, "INVALID_ARGUMENT"};
+                    }
+                    mreq.hasMode = true;
+                }
+                if (parsedAct == morph_edit::Action::Mode && !mreq.hasMode) {
+                    return {false, "mode is required", {}, "INVALID_ARGUMENT"};
+                }
+
+                if (const auto* nameArg = CommandBus::getArg<std::string>(args, "name")) {
+                    mreq.hasName = true;
+                    mreq.name = *nameArg;
+                }
+                if (const auto* poseArg = CommandBus::getArg<std::string>(args, "pose")) {
+                    mreq.hasPoseToken = true;
+                    mreq.poseToken = *poseArg;
+                }
+                if (args.contains("min")) {
+                    const f64 mn = readDouble(args, "min", std::numeric_limits<f64>::quiet_NaN());
+                    if (!std::isfinite(mn)) return {false, "Invalid Morph limits", {}, "INVALID_ARGUMENT"};
+                    mreq.hasMin = true;
+                    mreq.minVal = mn;
+                }
+                if (args.contains("max")) {
+                    const f64 mx = readDouble(args, "max", std::numeric_limits<f64>::quiet_NaN());
+                    if (!std::isfinite(mx)) return {false, "Invalid Morph limits", {}, "INVALID_ARGUMENT"};
+                    mreq.hasMax = true;
+                    mreq.maxVal = mx;
+                }
+                if (mreq.hasMin && mreq.hasMax) {
+                    std::string limErr;
+                    if (morph_edit::validateMorphLimits(mreq.minVal, mreq.maxVal, &limErr) != morph_edit::Status::Ok) {
+                        return {false, limErr, {}, "INVALID_ARGUMENT"};
+                    }
+                } else if (parsedAct == morph_edit::Action::Add && (mreq.hasMin || mreq.hasMax)) {
+                    std::string limErr;
+                    if (morph_edit::validateMorphLimits(mreq.hasMin ? mreq.minVal : 0.0,
+                                                        mreq.hasMax ? mreq.maxVal : 1.0, &limErr) != morph_edit::Status::Ok) {
+                        return {false, limErr, {}, "INVALID_ARGUMENT"};
+                    }
+                }
+
+                const auto* interpArg = CommandBus::getArg<std::string>(args, "interpolation");
+                if (interpArg) {
+                    if (!morph_edit::parseInterp(*interpArg, mreq.interp)) {
+                        return {false, "Unknown Morph interpolation: " + *interpArg, {}, "INVALID_ARGUMENT"};
+                    }
+                    mreq.hasInterp = true;
+                }
+                if (const auto* ncArg = CommandBus::getArg<bool>(args, "nativeCurves")) {
+                    mreq.hasNativeCurves = true;
+                    mreq.nativeCurves = *ncArg;
+                }
+                if (args.contains("frame")) {
+                    const f64 fr = readDouble(args, "frame", std::numeric_limits<f64>::quiet_NaN());
+                    if (!std::isfinite(fr) || fr < 0.0 || fr > 100.0 || std::floor(fr) != fr) {
+                        return {false, "Invalid Morph frame", {}, "INVALID_ARGUMENT"};
+                    }
+                    mreq.frame = fr;
+                }
+
+                const ValueArgument valsArg{args, "values"};
+                if (valsArg && !valsArg.emptyText()) {
+                    const auto& obj = valsArg.value();
+                    if (!obj.isObject()) {
+                        return {false, "Unknown Morph or invalid percentage", {}, "INVALID_ARGUMENT"};
+                    }
+                    mreq.valueUpdates.reserve(obj.objectVal.size());
+                    for (const auto& [pk, pv] : obj.objectVal) {
+                        if (!pv.isNumber()) {
+                            return {false, "Unknown Morph or invalid percentage", {}, "INVALID_ARGUMENT"};
+                        }
+                        const f64 v = pv.asNumber(std::numeric_limits<f64>::quiet_NaN());
+                        if (!std::isfinite(v)) {
+                            return {false, "Unknown Morph or invalid percentage", {}, "INVALID_ARGUMENT"};
+                        }
+                        mreq.valueUpdates.emplace_back(pk, v);
+                    }
+                }
+
+                const ValueArgument deltasArg{args, "deltas"};
+                const ValueArgument regionsArg{args, "regions"};
+                const ValueArgument groupsArg{args, "groups"};
+                const bool hasDeltasArg  = (deltasArg && !deltasArg.emptyText());
+                const bool hasRegionsArg = (regionsArg && !regionsArg.emptyText());
+                const bool hasGroupsArg  = (groupsArg && !groupsArg.emptyText());
+                if (hasRegionsArg && hasDeltasArg) {
+                    return {false, "Choose region keys or sparse deltas", {}, "INVALID_ARGUMENT"};
+                }
+
+                if (hasDeltasArg) {
+                    const auto& arr = deltasArg.value();
+                    if (!arr.isArray()) return {false, "Invalid sparse delta", {}, "INVALID_ARGUMENT"};
+                    mreq.hasDeltas = true;
+                    mreq.deltas.reserve(arr.arrayVal.size());
+                    for (const auto& row : arr.arrayVal) {
+                        Vec3d dv{};
+                        if (!row.isArray() || row.arrayVal.size() != 2u || !row.arrayVal[0].isString() ||
+                            !readHostVec3d(&row.arrayVal[1], dv)) {
+                            return {false, "Invalid sparse delta", {}, "INVALID_ARGUMENT"};
+                        }
+                        mreq.deltas.push_back({row.arrayVal[0].strVal, dv});
+                    }
+                }
+
+                if (hasRegionsArg) {
+                    const auto& arr = regionsArg.value();
+                    if (!arr.isArray()) return {false, "Invalid Morph regions", {}, "INVALID_ARGUMENT"};
+                    mreq.hasRegions = true;
+                    mreq.regions.reserve(arr.arrayVal.size());
+                    for (const auto& rj : arr.arrayVal) {
+                        if (!rj.isObject() ||
+                            !commandKeys(rj, {"controls", "center", "axis", "angle", "position", "scale", "referenceFrame"})) {
+                            return {false, "Invalid Morph region", {}, "INVALID_ARGUMENT"};
+                        }
+                        const auto* ctrls = rj.findKey("controls");
+                        const auto* cen = rj.findKey("center");
+                        const auto* ax = rj.findKey("axis");
+                        const auto* ang = rj.findKey("angle");
+                        morph_edit::RawRegionInput rr{};
+                        if (!ctrls || !ctrls->isArray() || !readHostVec3d(cen, rr.centerMm) ||
+                            !readHostVec3d(ax, rr.axis) || !ang || !ang->isNumber()) {
+                            return {false, "Invalid Morph region", {}, "INVALID_ARGUMENT"};
+                        }
+                        rr.angleDeg = ang->asNumber(std::numeric_limits<f64>::quiet_NaN());
+                        if (!std::isfinite(rr.angleDeg)) {
+                            return {false, "Invalid Morph region", {}, "INVALID_ARGUMENT"};
+                        }
+                        rr.controls.reserve(ctrls->arrayVal.size());
+                        for (const auto& cv : ctrls->arrayVal) {
+                            if (!cv.isString()) return {false, "Invalid Morph region", {}, "INVALID_ARGUMENT"};
+                            rr.controls.push_back(cv.strVal);
+                        }
+                        if (const auto* pos = rj.findKey("position"); pos && pos->kind != FrameValue::Kind::Undefined) {
+                            if (!readHostVec3d(pos, rr.positionMm)) {
+                                return {false, "Invalid Morph region", {}, "INVALID_ARGUMENT"};
+                            }
+                            rr.hasPosition = true;
+                        }
+                        if (const auto* scl = rj.findKey("scale"); scl && scl->kind != FrameValue::Kind::Undefined) {
+                            if (!readHostVec3d(scl, rr.scale)) {
+                                return {false, "Invalid Morph region", {}, "INVALID_ARGUMENT"};
+                            }
+                            rr.hasScale = true;
+                        }
+                        if (const auto* rf = rj.findKey("referenceFrame"); rf && rf->kind != FrameValue::Kind::Undefined) {
+                            if (!rf->isBool()) return {false, "Invalid Morph region", {}, "INVALID_ARGUMENT"};
+                            rr.referenceFrame = rf->boolVal;
+                        }
+                        mreq.regions.push_back(std::move(rr));
+                    }
+                }
+
+                if (hasGroupsArg) {
+                    const auto& arr = groupsArg.value();
+                    if (!arr.isArray()) return {false, "Invalid Morph transform group", {}, "INVALID_ARGUMENT"};
+                    mreq.hasGroups = true;
+                    mreq.groups.reserve(arr.arrayVal.size());
+                    for (const auto& gj : arr.arrayVal) {
+                        if (!gj.isObject()) return {false, "Invalid Morph transform group", {}, "INVALID_ARGUMENT"};
+                        const auto* ctrls = gj.findKey("controls");
+                        const auto* axes = gj.findKey("axes");
+                        if (!ctrls || !ctrls->isArray() || !axes || !axes->isArray() || axes->arrayVal.size() != 3u) {
+                            return {false, "Invalid Morph transform group", {}, "INVALID_ARGUMENT"};
+                        }
+                        morph_edit::RawGroupInput rg{};
+                        rg.controls.reserve(ctrls->arrayVal.size());
+                        for (const auto& cv : ctrls->arrayVal) {
+                            if (!cv.isString()) return {false, "Invalid Morph transform group", {}, "INVALID_ARGUMENT"};
+                            rg.controls.push_back(cv.strVal);
+                        }
+                        for (size_t a = 0; a < 3u; ++a) {
+                            if (!axes->arrayVal[a].isString()) return {false, "Invalid Morph transform group", {}, "INVALID_ARGUMENT"};
+                            rg.axes[a] = axes->arrayVal[a].strVal;
+                        }
+                        if (const auto* cv = gj.findKey("center"); cv && cv->kind != FrameValue::Kind::Undefined) {
+                            if (!readHostVec3d(cv, rg.centerMm)) {
+                                return {false, "Invalid Morph transform group", {}, "INVALID_ARGUMENT"};
+                            }
+                            rg.hasCenter = true;
+                        }
+                        mreq.groups.push_back(std::move(rg));
+                    }
+                }
+
+                const bool needRef = mreq.hasRegions || mreq.hasDeltas || mreq.hasGroups;
+                const bool needSyncTracks = mreq.hasRegions || mreq.hasMin || mreq.hasMax;
+                const bool needCurveMeta = !mreq.hasDeltas && parsedAct != morph_edit::Action::Add && needSyncTracks;
+
+                const u32 querySlot = fx->nextRequestSlot();
+                auto* queryRep = fx->replyFor(querySlot);
+                if (!queryRep) {
+                    auto qReq = reply::record({
+                        {"phase", needRef ? "queryAsync" : "query"},
+                        {"id", ownerHex},
+                        {"action", rawAct},
+                    });
+                    if (needRef) reply::field(qReq, "needReference", true);
+                    if (needSyncTracks) reply::field(qReq, "syncTracks", true);
+                    if (needCurveMeta) reply::field(qReq, "needCurveMeta", true);
+                    fx->queueRequest(querySlot, std::move(qReq));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!queryRep->ok) return finishHostReply(*queryRep);
+
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* applyRep = fx->replyFor(applySlot)) {
+                    return finishHostReply(*applyRep, id);
+                }
+
+                morph_edit::MorphTagSnapshot snap{};
+                snap.exists = queryRep->data.getBool("exists", false);
+                snap.isSpline = queryRep->data.getBool("isSpline", false);
+                if (const auto* mv = queryRep->data.findKey("mode"); mv && mv->isString()) {
+                    u8 parsedMode = 1u;
+                    if (morph_edit::parseMode(mv->strVal, parsedMode)) snap.mode = parsedMode;
+                }
+                snap.activeId = queryRep->data.getString("activeId");
+                const bool morphPoseOpen = queryRep->data.getBool("morphPoseOpen", false);
+
+                struct HostPoseMeta {
+                    std::string interpolation;
+                    bool        nativeCurves = false;
+                };
+                std::vector<HostPoseMeta> poseMeta;
+                if (const auto* posesVal = queryRep->data.findKey("poses"); posesVal && posesVal->isArray()) {
+                    snap.poses.reserve(posesVal->arrayVal.size());
+                    poseMeta.reserve(posesVal->arrayVal.size());
+                    for (const auto& pv : posesVal->arrayVal) {
+                        if (!pv.isObject()) continue;
+                        morph_edit::MorphPoseSummary ps{};
+                        ps.id = pv.getString("id");
+                        ps.name = pv.getString("name");
+                        ps.minVal = pv.getNumber("min", 0.0);
+                        ps.maxVal = pv.getNumber("max", 1.0);
+                        ps.weightPct = pv.getNumber("weight", 0.0);
+                        if (const auto* kps = pv.findKey("keyPositions"); kps && kps->isArray()) {
+                            ps.keyPositions.reserve(kps->arrayVal.size());
+                            for (const auto& qv : kps->arrayVal) {
+                                ps.keyPositions.push_back(qv.asNumber(std::numeric_limits<f64>::quiet_NaN()));
+                            }
+                        }
+                        if (needCurveMeta) {
+                            parseHostCurveMeta(pv.findKey("curveMeta"), ps.curveMeta);
+                        }
+                        snap.poses.push_back(std::move(ps));
+                        poseMeta.push_back({pv.getString("interpolation"), pv.getBool("nativeCurves", false)});
+                    }
+                }
+
+                morph_math::ReferenceData refData{};
+                morph_math::PointMap refPts{};
+                bool hasRefPts = false;
+                std::vector<std::string> validKeyStorage;
+                std::unordered_set<std::string_view> validKeys;
+                bool hasValidKeys = false;
+                if (needRef && snap.exists) {
+                    const auto* refVal = queryRep->data.findKey("reference");
+                    if (!refVal || !parseHostMorphReference(*refVal, refData)) {
+                        return {false, "Missing host Morph reference geometry", {}, "INVALID_ARGUMENT"};
+                    }
+                    refPts = morph_math::extractPoints(refData);
+                    hasRefPts = true;
+                    if (mreq.hasDeltas) {
+                        validKeyStorage.reserve(refData.vertices.size() + refData.segments.size() * 2u +
+                                                refData.freeHandles.size() * 2u);
+                        for (const auto& [vid, _] : refData.vertices) {
+                            validKeyStorage.push_back(snap.isSpline ? ("v:" + vid) : vid);
+                        }
+                        if (snap.isSpline) {
+                            for (const auto& seg : refData.segments) {
+                                validKeyStorage.push_back("ha:" + seg.id);
+                                validKeyStorage.push_back("hb:" + seg.id);
+                            }
+                            for (const auto& fh : refData.freeHandles) {
+                                if (fh.hasIn) validKeyStorage.push_back("fi:" + fh.vertexId);
+                                if (fh.hasOut) validKeyStorage.push_back("fo:" + fh.vertexId);
+                            }
+                        }
+                        validKeys.reserve(validKeyStorage.size() * 2u + 1u);
+                        for (const auto& s : validKeyStorage) validKeys.insert(s);
+                        hasValidKeys = true;
+                    }
+                }
+
+                morph_edit::MorphEditPlan plan{};
+                std::string planErr;
+                morph_edit::Status st = morph_edit::planMorphEdit(
+                    snap, mreq,
+                    hasValidKeys ? &validKeys : nullptr,
+                    hasRefPts ? &refPts : nullptr,
+                    plan, &planErr);
+                if (st != morph_edit::Status::Ok && st != morph_edit::Status::NoOp) {
+                    return {false, planErr.empty() ? "Invalid Morph edit" : planErr, {}, morph_edit::statusErrorCode(st)};
+                }
+                if (parsedAct == morph_edit::Action::Add && snap.exists && (!mreq.hasName || mreq.name.empty())) {
+                    const std::string defName = "Morph " + std::to_string(snap.poses.size() + 1u);
+                    for (const auto& p : snap.poses) {
+                        if (p.name == defName) {
+                            return {false, "Morph name already exists", {}, "INVALID_ARGUMENT"};
+                        }
+                    }
+                }
+
+                const auto interpLabel = [](morph_math::InterpKind ik) -> const char* {
+                    return ik == morph_math::InterpKind::Linear ? "Linear"
+                         : (ik == morph_math::InterpKind::Spline ? "Spline" : "Arc");
+                };
+
+                bool isNoOp = (st == morph_edit::Status::NoOp && snap.exists);
+                if (!isNoOp && parsedAct == morph_edit::Action::Set && snap.exists && snap.mode == 0u &&
+                    !morphPoseOpen && !mreq.hasDeltas && !mreq.hasRegions && !mreq.hasGroups) {
+                    const bool hasActive = plan.resolvedPoseIdx < snap.poses.size();
+                    const bool poseSame = !mreq.hasPoseToken ||
+                                          (hasActive && snap.activeId == snap.poses[plan.resolvedPoseIdx].id);
+                    const bool minSame = !mreq.hasMin ||
+                                         (hasActive && mreq.minVal == snap.poses[plan.resolvedPoseIdx].minVal);
+                    const bool maxSame = !mreq.hasMax ||
+                                         (hasActive && mreq.maxVal == snap.poses[plan.resolvedPoseIdx].maxVal);
+                    const bool interpSame = !mreq.hasInterp ||
+                                            (hasActive && poseMeta[plan.resolvedPoseIdx].interpolation == interpLabel(mreq.interp));
+                    const bool ncSame = !mreq.hasNativeCurves ||
+                                        (hasActive && poseMeta[plan.resolvedPoseIdx].nativeCurves == mreq.nativeCurves);
+                    bool weightsSame = true;
+                    for (const auto& [pi, pct] : plan.resolvedWeights) {
+                        if (pi >= snap.poses.size() || snap.poses[pi].weightPct != pct) {
+                            weightsSame = false;
+                            break;
+                        }
+                    }
+                    if (poseSame && minSame && maxSame && interpSame && ncSame && weightsSame) {
+                        isNoOp = true;
+                    }
+                }
+
+                if (isNoOp) {
+                    const auto* objV = queryRep->data.findKey("object");
+                    const auto* tagV = queryRep->data.findKey("tag");
+                    if (objV && objV->isObject() && tagV && tagV->isObject()) {
+                        return CommandResult::fields({{"object", *objV}, {"tag", *tagV}}, id);
+                    }
+                }
+
+                const std::vector<morph_math::MorphCurveMetaEntry>* updatedCurveMeta = nullptr;
+                if (!isNoOp && needCurveMeta && plan.resolvedPoseIdx < snap.poses.size()) {
+                    auto& src = snap.poses[plan.resolvedPoseIdx];
+                    if (!src.curveMeta.empty()) {
+                        const auto trSt = morph_edit::updatePoseTracks(
+                            src.minVal, src.maxVal, plan.resolvedMin, plan.resolvedMax,
+                            src.keyPositions, src.curveMeta,
+                            mreq.hasRegions ? &plan.authored.key : nullptr, &planErr);
+                        if (trSt != morph_edit::Status::Ok) {
+                            return {false, planErr.empty() ? "Invalid Morph track timing" : planErr, {},
+                                    morph_edit::statusErrorCode(trSt)};
+                        }
+                        updatedCurveMeta = &src.curveMeta;
+                    }
+                }
+
+                auto applyReq = reply::record({
+                    {"phase", "apply"},
+                    {"id", ownerHex},
+                    {"action", rawAct},
+                });
+                if (isNoOp) reply::field(applyReq, "noop", true);
+                if (mreq.hasName) reply::field(applyReq, "name", mreq.name);
+                if (mreq.hasMode) {
+                    const char* modeLabel = mreq.reqMode == 0u ? "Solve" : (mreq.reqMode == 2u ? "Edit" : "Modelling");
+                    reply::field(applyReq, "mode", modeLabel);
+                }
+                if (mreq.hasPoseToken) reply::field(applyReq, "pose", mreq.poseToken);
+                if (plan.resolvedPoseIdx != kInvalidU32) {
+                    reply::field(applyReq, "resolvedPoseIdx", plan.resolvedPoseIdx);
+                }
+                if (mreq.hasMin) reply::field(applyReq, "min", plan.resolvedMin);
+                if (mreq.hasMax) reply::field(applyReq, "max", plan.resolvedMax);
+                if (mreq.hasInterp) reply::field(applyReq, "interpolation", interpLabel(mreq.interp));
+                if (mreq.hasNativeCurves) reply::field(applyReq, "nativeCurves", mreq.nativeCurves);
+                if (!plan.resolvedWeights.empty()) {
+                    auto wObj = reply::object(plan.resolvedWeights.size());
+                    for (const auto& [pi, pct] : plan.resolvedWeights) {
+                        if (pi < snap.poses.size()) reply::field(wObj, snap.poses[pi].name, pct);
+                    }
+                    reply::field(applyReq, "values", std::move(wObj));
+                }
+                if (mreq.hasDeltas) {
+                    auto dArr = reply::array(mreq.deltas.size());
+                    for (const auto& rd : mreq.deltas) {
+                        auto pair = reply::array(2);
+                        reply::item(pair, rd.key);
+                        reply::item(pair, reply::xyz(rd.deltaMm));
+                        reply::item(dArr, std::move(pair));
+                    }
+                    reply::field(applyReq, "deltas", std::move(dArr));
+                }
+                if (mreq.hasRegions) {
+                    reply::field(applyReq, "frame", mreq.frame);
+                    reply::field(applyReq, "key", serializeMorphKeyFv(plan.authored.key));
+                    reply::field(applyReq, "keyOrder", reply::list(plan.authored.order));
+                }
+                if (mreq.hasGroups) {
+                    auto gArr = reply::array(plan.authored.groups.size());
+                    for (const auto& g : plan.authored.groups) {
+                        reply::item(gArr, serializeMorphGroupFv(g));
+                    }
+                    reply::field(applyReq, "groups", std::move(gArr));
+                }
+                if (updatedCurveMeta) {
+                    reply::field(applyReq, "curveMeta", serializeCurveMetaFv(*updatedCurveMeta));
+                }
+                fx->queueRequest(applySlot, std::move(applyReq));
+                return CommandResult::suspendForHostEffects();
+            }
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             const std::string act = toLowerCopy(*CommandBus::getArg<std::string>(args, "action"));
 
@@ -2373,7 +3583,102 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 return {false, "Provide exactly one of url or base64", {}, "INVALID_ARGUMENT"};
             if (args.contains("id") && (!id || !scene.isAlive(*id))) return {false, "Skeleton target not found", {}, "NOT_FOUND"};
             if (!meshes && state->effects && !(inspect && *inspect)) {
-                return suspendHostCommand(*state, scene, args);
+                auto* fx = state->effects;
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* applyRep = fx->replyFor(applySlot)) {
+                    return finishHostReply(*applyRep, id ? *id : EntityId::invalid());
+                }
+                if (id) {
+                    const EntityKind ek = scene.kinds()[scene.toDense(*id)];
+                    if (ek != EntityKind::Mesh && ek != EntityKind::Spline && ek != EntityKind::SplinePatch) {
+                        return {false, "Morph requires an editable spline or polygon mesh", {}, "UNSUPPORTED"};
+                    }
+                    if (scene.quadPatchTag(*id)) {
+                        return {false, "Morph requires an editable source mesh", {}, "UNSUPPORTED"};
+                    }
+                }
+                if (mode && *mode != "keyframes" && *mode != "poses") {
+                    return {false, "mode must be 'keyframes' or 'poses'", {}, "INVALID_ARGUMENT"};
+                }
+                const bool keyframesMode = !mode || *mode == "keyframes";
+                const f64 skin = readDouble(args, "skin", 0.0);
+                const f64 clip = readDouble(args, "animation", 0.0);
+                if (!(std::isfinite(skin) && skin >= 0.0 && skin <= static_cast<f64>(UINT32_MAX) && std::floor(skin) == skin &&
+                      std::isfinite(clip) && clip >= 0.0 && clip <= static_cast<f64>(UINT32_MAX) && std::floor(clip) == clip)) {
+                    return {false, "Invalid skeleton skin or animation index", {}, "INVALID_ARGUMENT"};
+                }
+                const f64 fps = readDouble(args, "fps", 60.0);
+                const f64 frameStart = readDouble(args, "frameStart", 0.0);
+                const f64 frameEnd = args.contains("frameEnd") ? readDouble(args, "frameEnd", -1.0) : -1.0;
+                const auto validFrame = [](f64 v) {
+                    return std::isfinite(v) && v >= 0.0 && v <= TimelineState::maxExactFrame && std::floor(v) == v;
+                };
+                if (!(std::isfinite(fps) && fps > 0.0) || !validFrame(frameStart) ||
+                    (frameEnd != -1.0 && (!validFrame(frameEnd) || frameEnd < frameStart))) {
+                    return {false, "Invalid skeleton timing", {}, "INVALID_ARGUMENT"};
+                }
+                std::vector<f64> parsedTimes;
+                bool hasTimes = false;
+                if (const ValueArgument times{args, "times"}; times) {
+                    const auto& ta = times.value();
+                    if (!ta.isArray()) {
+                        return {false, "Invalid skeleton sample times", {}, "INVALID_ARGUMENT"};
+                    }
+                    hasTimes = true;
+                    parsedTimes.reserve(ta.arrayVal.size());
+                    for (const auto& tv : ta.arrayVal) {
+                        if (!tv.isNumber()) {
+                            return {false, "Invalid skeleton sample time", {}, "INVALID_ARGUMENT"};
+                        }
+                        const f64 t = tv.asNumber(-1.0);
+                        if (!(std::isfinite(t) && t >= 0.0)) {
+                            return {false, "Invalid skeleton sample time", {}, "INVALID_ARGUMENT"};
+                        }
+                        parsedTimes.push_back(t);
+                    }
+                }
+                const bool hasSamples = args.contains("samples");
+                const f64 reqSamples = hasSamples ? readDouble(args, "samples", 0.0) : 0.0;
+                if (hasSamples && !(std::isfinite(reqSamples) && reqSamples >= 1.0 &&
+                                    reqSamples <= static_cast<f64>(UINT32_MAX) && std::floor(reqSamples) == reqSamples)) {
+                    return {false, "Invalid skeleton sample count", {}, "INVALID_ARGUMENT"};
+                }
+                const f64 knownSamples = !parsedTimes.empty() ? static_cast<f64>(parsedTimes.size()) : reqSamples;
+                if (keyframesMode && knownSamples >= 1.0) {
+                    if ((frameEnd >= 0.0 && (frameEnd - frameStart) < (knownSamples - 1.0)) ||
+                        ((knownSamples - 1.0) > (TimelineState::maxExactFrame - frameStart))) {
+                        return {false, "Skeleton samples require distinct representable key frames", {}, "INVALID_ARGUMENT"};
+                    }
+                }
+                std::vector<u8> decodedBytes;
+                if (b64) {
+                    if (!decodeBase64Any(*b64, decodedBytes) || decodedBytes.empty()) {
+                        return {false, "Invalid base64 glTF/GLB payload", {}, "INVALID_ARGUMENT"};
+                    }
+                }
+
+                auto applyReq = reply::record({
+                    {"phase", "apply"},
+                    {"mode", keyframesMode ? "keyframes" : "poses"},
+                    {"skin", static_cast<u32>(skin)},
+                    {"animation", static_cast<u32>(clip)},
+                    {"fps", fps},
+                    {"frameStart", frameStart},
+                    {"clearExisting", clear && *clear},
+                });
+                if (hasSamples) reply::field(applyReq, "samples", static_cast<u32>(reqSamples));
+                if (frameEnd >= 0.0) reply::field(applyReq, "frameEnd", frameEnd);
+                if (hasTimes) reply::field(applyReq, "times", reply::list(parsedTimes));
+                if (name && !name->empty()) reply::field(applyReq, "name", *name);
+                if (id) reply::field(applyReq, "id", scene.guids()[scene.toDense(*id)].toHex());
+                if (url) {
+                    reply::field(applyReq, "url", *url);
+                    fx->queueRequest(applySlot, std::move(applyReq));
+                } else {
+                    reply::field(applyReq, "hasBlob", true);
+                    fx->queueRequest(applySlot, std::move(applyReq), std::move(decodedBytes));
+                }
+                return CommandResult::suspendForHostEffects();
             }
 
             io::ParsedGltfScene data{};
