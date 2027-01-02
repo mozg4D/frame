@@ -2473,9 +2473,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     // Web-canonical scene.select (object|vertex|edge|polygon + full component validation, BUG-P031)
     bus.registerCommand(Operation::Select,
         [&scene, meshes, state, resolveEditableSpline](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
+            auto* host = meshes ? nullptr : state->effects;
             const auto& list = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             std::string mode = "object";
             if (const auto* m = CommandBus::getArg<std::string>(args, "mode")) mode = *m;
@@ -2483,16 +2481,275 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (!comp_sel::parseMode(mode, modeEnum)) {
                 return {false, "Invalid selection mode: " + mode + " (expected object|vertex|edge|polygon)"};
             }
+
+            const ValueArgument compStr{args, "components"};
+            const bool hasComponentsArg = compStr && !compStr.emptyText();
+            if (hasComponentsArg && compStr.value().kind != FrameValue::Kind::Array) {
+                return {false, "components must be a JSON array"};
+            }
+
+            if (host) {
+                if (!hasComponentsArg) {
+                    const u32 applySlot = host->nextRequestSlot();
+                    if (auto* reply = host->replyFor(applySlot)) return finishHostReply(*reply);
+
+                    for (EntityId eid : list) {
+                        if (!eid.isValid() || !scene.isAlive(eid)) return {false, "Selected entity is not alive"};
+                    }
+                    std::vector<EntityId> orderedList;
+                    EntityId primary = EntityId::invalid();
+                    if (modeEnum == comp_sel::Mode::Object) {
+                        std::vector<editor::SelectionRow> rows;
+                        rows.reserve(list.size());
+                        for (EntityId eid : list) {
+                            rows.push_back({scene.toDense(eid), scene.siblingOrderOf(eid)});
+                        }
+                        const auto plan = editor::orderSelection(rows, false);
+                        orderedList.reserve(plan.count);
+                        for (u32 i = 0u; i < plan.count; ++i) {
+                            orderedList.push_back(scene.entityIds()[rows[i].slot]);
+                        }
+                        if (plan.count > 0u) primary = scene.entityIds()[plan.primary];
+                    } else {
+                        orderedList.reserve(list.size());
+                        std::unordered_set<u32> seen;
+                        seen.reserve(list.size());
+                        for (EntityId eid : list) {
+                            if (seen.insert(eid.raw).second) orderedList.push_back(eid);
+                        }
+                        if (!list.empty()) primary = list.front();
+                    }
+
+                    auto applyParams = reply::object(6);
+                    reply::field(applyParams, "phase", "apply");
+                    reply::field(applyParams, "validated", true);
+                    auto idsArr = reply::array(orderedList.size());
+                    for (EntityId eid : orderedList) {
+                        reply::item(idsArr, scene.guids()[scene.toDense(eid)].toHex());
+                    }
+                    reply::field(applyParams, "ids", std::move(idsArr));
+                    if (primary.isValid() && scene.isAlive(primary)) {
+                        reply::field(applyParams, "primary", scene.guids()[scene.toDense(primary)].toHex());
+                    } else {
+                        reply::field(applyParams, "primary", nullptr);
+                    }
+                    reply::field(applyParams, "mode", mode);
+                    reply::field(applyParams, "scope", "objects");
+                    host->queueRequest(applySlot, std::move(applyParams));
+                    return CommandResult::suspendForHostEffects();
+                }
+
+                for (EntityId eid : list) {
+                    if (!eid.isValid() || !scene.isAlive(eid)) return {false, "Selected entity is not alive"};
+                }
+                const auto& components = compStr.value();
+
+                std::vector<EntityId> orderedList;
+                EntityId primary = EntityId::invalid();
+                u32 ownerCount = 0u;
+                EntityId singleEid = EntityId::invalid();
+                if (modeEnum == comp_sel::Mode::Object) {
+                    std::vector<editor::SelectionRow> rows;
+                    rows.reserve(list.size());
+                    for (EntityId eid : list) {
+                        rows.push_back({scene.toDense(eid), scene.siblingOrderOf(eid)});
+                    }
+                    const auto plan = editor::orderSelection(rows, false);
+                    orderedList.reserve(plan.count);
+                    for (u32 i = 0u; i < plan.count; ++i) {
+                        orderedList.push_back(scene.entityIds()[rows[i].slot]);
+                    }
+                    if (plan.count > 0u) primary = scene.entityIds()[plan.primary];
+                    ownerCount = static_cast<u32>(orderedList.size());
+                    if (ownerCount == 1u) singleEid = orderedList[0];
+                } else {
+                    ownerCount = static_cast<u32>(list.size());
+                    if (ownerCount == 1u) {
+                        singleEid = list[0];
+                        orderedList.push_back(singleEid);
+                        primary = singleEid;
+                    }
+                }
+
+                const u32 singleSl = singleEid.isValid() ? scene.toDense(singleEid) : kInvalidU32;
+                const EntityKind singleRawKind = (singleSl != kInvalidU32) ? scene.kinds()[singleSl] : EntityKind::Unknown;
+                const bool needsSplineRead = (ownerCount == 1u) &&
+                    (singleRawKind == EntityKind::Spline || singleRawKind == EntityKind::SplinePatch);
+
+                const HostEffectReply* splineRead = nullptr;
+                if (needsSplineRead) {
+                    const u32 readSlot = host->nextRequestSlot();
+                    auto* read = host->replyFor(readSlot);
+                    if (!read) {
+                        host->readOwnerFields(readSlot, scene.guids()[singleSl]);
+                        return CommandResult::suspendForHostEffects();
+                    }
+                    if (!read->ok) return finishHostReply(*read);
+                    splineRead = read;
+                }
+
+                const u32 applySlot = host->nextRequestSlot();
+                if (auto* reply = host->replyFor(applySlot)) return finishHostReply(*reply);
+
+                comp_sel::TargetKind singleKind = comp_sel::TargetKind::None;
+                u32 meshIdx = kInvalidU32;
+                std::string splineSourceId;
+                if (ownerCount == 1u) {
+                    if (needsSplineRead) {
+                        if (splineRead->data.getBool("editable")) {
+                            singleKind = (singleRawKind == EntityKind::SplinePatch)
+                                ? comp_sel::TargetKind::SplinePatch
+                                : comp_sel::TargetKind::Spline;
+                            splineSourceId = splineRead->data.getString("sourceId");
+                        }
+                    } else if (singleRawKind == EntityKind::Mesh) {
+                        singleKind = comp_sel::TargetKind::Mesh;
+                        meshIdx = scene.meshIndices()[singleSl];
+                    }
+                }
+
+                const comp_sel::Status reqSt = comp_sel::validateSelectRequest(
+                    modeEnum, ownerCount, singleKind, true,
+                    static_cast<u32>(components.arrayVal.size()));
+                if (reqSt != comp_sel::Status::Ok) {
+                    return {false, std::string(comp_sel::statusMessage(reqSt))};
+                }
+
+                HostMeshMeta selMeshMeta{};
+                if (singleKind == comp_sel::TargetKind::Mesh && !scene.resolveMeshMeta(meshIdx, selMeshMeta)) {
+                    return {false, "Object has no mesh"};
+                }
+
+                FrameValue validatedComps = reply::array(components.arrayVal.size());
+                if (!components.arrayVal.empty()) {
+                    if (singleKind == comp_sel::TargetKind::Spline || singleKind == comp_sel::TargetKind::SplinePatch) {
+                        std::vector<std::string_view> reqToks;
+                        reqToks.reserve(components.arrayVal.size());
+                        for (const auto& component : components.arrayVal) {
+                            if (component.kind != FrameValue::Kind::String) {
+                                return {false, "Expected spline component IDs"};
+                            }
+                            reqToks.emplace_back(component.strVal);
+                        }
+                        u32 cellCount = 0u;
+                        if (modeEnum == comp_sel::Mode::Polygon) {
+                            if (!splineRead->data.getBool("cellsOk", true)) {
+                                return {false, "Cannot resolve spline cells"};
+                            }
+                            const f64 cc = splineRead->data.getNumber("cellCount", 0.0);
+                            if (!std::isfinite(cc) || cc < 0.0 || cc > static_cast<f64>(UINT32_MAX) || std::trunc(cc) != cc) {
+                                return {false, "Cannot resolve spline cells"};
+                            }
+                            cellCount = static_cast<u32>(cc);
+                        }
+                        std::vector<std::string_view> vIds;
+                        std::unordered_map<std::string_view, u32> vMap;
+                        if (const auto* va = splineRead->data.findKey("vertices"); va && va->kind == FrameValue::Kind::Array) {
+                            vIds.reserve(va->arrayVal.size());
+                            vMap.reserve(va->arrayVal.size());
+                            for (const auto& item : va->arrayVal) {
+                                if (item.kind == FrameValue::Kind::String) {
+                                    const u32 idx = static_cast<u32>(vIds.size());
+                                    vIds.emplace_back(item.strVal);
+                                    if (!item.strVal.empty()) vMap.emplace(vIds.back(), idx);
+                                }
+                            }
+                        }
+                        std::vector<std::string_view> sIds;
+                        if (const auto* sa = splineRead->data.findKey("segments"); sa && sa->kind == FrameValue::Kind::Array) {
+                            sIds.reserve(sa->arrayVal.size());
+                            for (const auto& item : sa->arrayVal) {
+                                if (item.kind == FrameValue::Kind::String) sIds.emplace_back(item.strVal);
+                            }
+                        }
+                        std::vector<u32> freeHandleVerts;
+                        if (const auto* fa = splineRead->data.findKey("freeHandles"); fa && fa->kind == FrameValue::Kind::Array) {
+                            freeHandleVerts.reserve(fa->arrayVal.size());
+                            for (const auto& item : fa->arrayVal) {
+                                if (item.kind == FrameValue::Kind::String) {
+                                    if (const auto it = vMap.find(item.strVal); it != vMap.end()) {
+                                        freeHandleVerts.push_back(it->second);
+                                    }
+                                }
+                            }
+                        }
+                        comp_sel::SplineCageTopologyView topo{};
+                        topo.vertexCount     = static_cast<u32>(vIds.size());
+                        topo.segmentCount    = static_cast<u32>(sIds.size());
+                        topo.vertexIds       = vIds;
+                        topo.segmentIds      = sIds;
+                        topo.freeHandleVerts = freeHandleVerts;
+                        topo.cellCount       = cellCount;
+
+                        std::vector<comp_sel::ResolvedSplineComp> resolved;
+                        u32 badIdx = kInvalidU32;
+                        const comp_sel::Status st = comp_sel::validateSplineSelectionBatch(
+                            modeEnum, topo, reqToks, resolved, &badIdx);
+                        if (st != comp_sel::Status::Ok) {
+                            const std::string bad = (badIdx < reqToks.size()) ? std::string(reqToks[badIdx]) : std::string{};
+                            return {false, "Invalid spline component: " + bad};
+                        }
+                        validatedComps = reply::array(resolved.size());
+                        for (const auto& r : resolved) {
+                            switch (r.kind) {
+                            case comp_sel::SplineTokenKind::Vertex:     reply::item(validatedComps, vIds[r.index]); break;
+                            case comp_sel::SplineTokenKind::Segment:    reply::item(validatedComps, sIds[r.index]); break;
+                            case comp_sel::SplineTokenKind::SegHandleA: reply::item(validatedComps, "h:" + std::string(sIds[r.index]) + ":ha"); break;
+                            case comp_sel::SplineTokenKind::SegHandleB: reply::item(validatedComps, "h:" + std::string(sIds[r.index]) + ":hb"); break;
+                            case comp_sel::SplineTokenKind::FreeIn:     reply::item(validatedComps, "free:" + std::string(vIds[r.index]) + ":in"); break;
+                            case comp_sel::SplineTokenKind::FreeOut:    reply::item(validatedComps, "free:" + std::string(vIds[r.index]) + ":out"); break;
+                            case comp_sel::SplineTokenKind::Cell:       reply::item(validatedComps, "cell:" + std::to_string(r.index)); break;
+                            case comp_sel::SplineTokenKind::Invalid:    break;
+                            }
+                        }
+                    } else {
+                        std::vector<i64> ints;
+                        if (!integerList(components, ints) || ints.empty()) {
+                            return {false, "Invalid mesh component index"};
+                        }
+                        std::vector<u32> resolved;
+                        const comp_sel::Status st = comp_sel::validateMeshSelectionBatch(
+                            modeEnum, selMeshMeta.vertexCount, selMeshMeta.triCount, ints, resolved);
+                        if (st != comp_sel::Status::Ok) {
+                            return {false, "Invalid mesh component index"};
+                        }
+                        validatedComps = reply::array(resolved.size());
+                        for (u32 idx : resolved) reply::item(validatedComps, idx);
+                    }
+                }
+
+                const std::string_view tkStr =
+                    (singleKind == comp_sel::TargetKind::Mesh) ? "mesh"
+                    : (singleKind == comp_sel::TargetKind::SplinePatch) ? "spline_patch"
+                    : "spline";
+                const std::string_view scopeStr = !validatedComps.arrayVal.empty() ? "components" : "objects";
+                auto applyParams = reply::object(splineSourceId.empty() ? 8 : 9);
+                reply::field(applyParams, "phase", "apply");
+                reply::field(applyParams, "validated", true);
+                auto idsArr = reply::array(orderedList.size());
+                for (EntityId eid : orderedList) {
+                    reply::item(idsArr, scene.guids()[scene.toDense(eid)].toHex());
+                }
+                reply::field(applyParams, "ids", std::move(idsArr));
+                reply::field(applyParams, "primary", scene.guids()[scene.toDense(primary)].toHex());
+                reply::field(applyParams, "mode", mode);
+                reply::field(applyParams, "scope", scopeStr);
+                reply::field(applyParams, "targetKind", tkStr);
+                if (!splineSourceId.empty()) {
+                    reply::field(applyParams, "sourceId", splineSourceId);
+                }
+                reply::field(applyParams, "components", std::move(validatedComps));
+                host->queueRequest(applySlot, std::move(applyParams));
+                return CommandResult::suspendForHostEffects();
+            }
+
             for (EntityId eid : list) {
                 if (!eid.isValid() || !scene.isAlive(eid)) return {false, "Selected entity is not alive"};
             }
 
             std::vector<std::string> parsedComps;
-            const ValueArgument compStr{args, "components"};
-            const bool hasComponentsArg = compStr && !compStr.emptyText();
             if (hasComponentsArg) {
                 const auto& components = compStr.value();
-                if (components.kind != FrameValue::Kind::Array) return {false, "components must be a JSON array"};
 
                 comp_sel::TargetKind singleKind = comp_sel::TargetKind::None;
                 const SplineNodeData* sd = nullptr;

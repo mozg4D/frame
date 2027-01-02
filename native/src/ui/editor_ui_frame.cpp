@@ -4107,6 +4107,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         if (activeTab_ == PanelTab::Attributes || activeTab_ == PanelTab::MatEditor) {
             lastPanelMaxScrollDip_ = maxScDip;
             panelScrollDip_        = std::clamp(panelScrollDip_, 0.0f, maxScDip);
+        } else if (activeTab_ == PanelTab::Materials) {
+            lastMatListMaxScrollDip_ = maxScDip;
+            matListScrollDip_        = std::clamp(matListScrollDip_, 0.0f, maxScDip);
+        } else if (activeTab_ == PanelTab::Textures) {
+            lastTexGridMaxScrollDip_ = maxScDip;
+            texGridScrollDip_        = std::clamp(texGridScrollDip_, 0.0f, maxScDip);
         }
     }
     for (u32 s = 0; s < kMapSlotCount; ++s) {

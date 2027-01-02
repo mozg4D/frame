@@ -355,10 +355,17 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
     // =========================================================================
     bus.registerCommand(Operation::History,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
             const auto& act = *CommandBus::getArg<std::string>(args, "action");
+            if (act == "inspect" || act == "status") {
+                return CommandResult::fields({{"undoDepth", scene.undoDepth()}, {"redoDepth", scene.redoDepth()},
+                    {"historyBytes", scene.historyBytes()}, {"lastUndo", scene.lastUndoLabel()}, {"lastRedo", scene.lastRedoLabel()}});
+            }
+            if (act != "undo" && act != "redo" && act != "clear") {
+                return {false, "Invalid edit.history action: " + act};
+            }
+            if (!meshes && state->effects) {
+                return suspendForHostEffect(*state, reply::record({{"action", act}}));
+            }
             if (act == "undo" || act == "redo") {
                 const bool back = act == "undo";
                 const bool pending = (back ? scene.undoDepth() : scene.redoDepth()) != 0;
@@ -379,12 +386,9 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 if (mode == "object") return {true, {}};
                 return CommandResult::data(liveSelectionValue(scene, mode, state->selectionScope, state->selectedComponents, changed));
             }
-            if (act == "inspect" || act == "status" || act == "clear") {
-                if (act == "clear") scene.clearHistory();
-                return CommandResult::fields({{"undoDepth", scene.undoDepth()}, {"redoDepth", scene.redoDepth()},
-                    {"historyBytes", scene.historyBytes()}, {"lastUndo", scene.lastUndoLabel()}, {"lastRedo", scene.lastRedoLabel()}});
-            }
-            return {false, "Invalid edit.history action: " + act};
+            scene.clearHistory();
+            return CommandResult::fields({{"undoDepth", scene.undoDepth()}, {"redoDepth", scene.redoDepth()},
+                {"historyBytes", scene.historyBytes()}, {"lastUndo", scene.lastUndoLabel()}, {"lastRedo", scene.lastRedoLabel()}});
         });
 
     bus.registerCommand(Operation::SelectionInvert,

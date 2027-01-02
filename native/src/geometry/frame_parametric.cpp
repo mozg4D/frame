@@ -3,18 +3,15 @@
 #include "geometry/frame_parametric.hpp"
 
 #include "geometry/cage_resolver.hpp"
-#include "geometry/spline_edit.hpp"
 #include "geometry/spline_generators.hpp"
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cstddef>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
-#include <unordered_map>
 #include <vector>
 
 namespace frame::parametric {

@@ -8726,12 +8726,16 @@ static void testFullCoreDx12Sync009OrganicIsoparmsAndGlass(JobSystem& jobs, cons
         EntityCreateDesc pd{};
         pd.name = "ThinPlate"; pd.kind = EntityKind::Mesh; pd.meshIndex = 0;
         pd.materialId = pMatId; pd.localSphere = plate.sphere;
-        pSc.createEntity(pd);
+        const EntityId plateId = pSc.createEntity(pd);
         pSc.evaluateHierarchy(jobs);
         render::MaterialSystem pMatSys;
         pMatSys.init(ctx);
         pMatSys.syncFromScene(pSc);
         CHECK(!pMatSys.isMaterialTransparent(pMatId), "ThinPlate material is strictly opaque");
+        const auto expIsoRgb = color::framePartTint({pMat.h, pMat.s, pMat.l}, (plateId.raw + 1u) * 2654435761u);
+        const int expIsoR = static_cast<int>(std::lround(expIsoRgb.x * 255.0));
+        const int expIsoG = static_cast<int>(std::lround(expIsoRgb.y * 255.0));
+        const int expIsoB = static_cast<int>(std::lround(expIsoRgb.z * 255.0));
 
         auto checkNoBleed = [&](bool ortho, u32 fi) {
             ViewportCamera pCam;
@@ -8753,22 +8757,24 @@ static void testFullCoreDx12Sync009OrganicIsoparmsAndGlass(JobSystem& jobs, cons
             ctx.submitFrameCommands(fi);
             ctx.waitIdle();
             const auto px = visBuf.readbackColorRgbaSync(vt);
-            u32 interiorCyan = 0u, totalCyan = 0u;
+            u32 interiorIso = 0u, totalIso = 0u;
             for (u32 y = 0; y < 240u; ++y) {
                 for (u32 x = 0; x < 320u; ++x) {
                     const size_t o = (size_t(y) * 320u + x) * 4u;
                     const int r = px[o], g = px[o + 1], b = px[o + 2];
-                    const bool isIsoCyan = (b > r + 20 && g > r + 12 && r < 110);
-                    if (isIsoCyan) {
-                        ++totalCyan;
+                    const bool isIsoTint = (std::abs(r - expIsoR) <= 10 &&
+                                            std::abs(g - expIsoG) <= 10 &&
+                                            std::abs(b - expIsoB) <= 10);
+                    if (isIsoTint) {
+                        ++totalIso;
                         if (x >= 130u && x <= 190u && y >= 95u && y <= 145u) {
-                            if (interiorCyan < 5u) std::printf("    [bleed %s] (%u,%u) rgb=(%d,%d,%d)\n", ortho ? "ortho" : "persp", x, y, r, g, b);
-                            ++interiorCyan;
+                            if (interiorIso < 5u) std::printf("    [bleed %s] (%u,%u) rgb=(%d,%d,%d)\n", ortho ? "ortho" : "persp", x, y, r, g, b);
+                            ++interiorIso;
                         }
                     }
                 }
             }
-            return std::pair<u32, u32>{interiorCyan, totalCyan};
+            return std::pair<u32, u32>{interiorIso, totalIso};
         };
         const auto [perspBleed, perspTotal] = checkNoBleed(false, 0u);
         const auto [orthoBleed, orthoTotal] = checkNoBleed(true, 1u);
@@ -15783,6 +15789,11 @@ static void testWave6Cat1To3Parity(JobSystem& jobs,
 
         // OP-01.04 & OP-01.05 & OP-01.06: All 5 tabs + Cursors (SizeNESW, IBeam, Hand, SizeAll MMB pan)
         {
+            for (u32 mi = 0u; mi < 24u; ++mi) {
+                MaterialRecord extra{};
+                extra.name = "ScrollMat" + std::to_string(mi);
+                sc.addMaterial(extra);
+            }
             editorUi.setActiveTab(ui::PanelTab::Materials);
             pumpUi(1440u, 860u, 1.0f, idleIn);
             const Vec4f pnR = editorUi.lastPanelsRectPx();

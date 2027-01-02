@@ -74,15 +74,15 @@ struct BeltSpanResult {
 
 struct BeltRouteResult {
     bool                          ok            = false;
-    std::string                   error;
+    std::string                   error{};
     bool                          closed        = false;
     f64                           pitchLengthMm = 0.0;
     f64                           totalWrapDeg  = 0.0;
     f64                           totalArcMm    = 0.0;
     f64                           totalSpanMm   = 0.0;
     BeltSectionSpec               section{};
-    std::vector<BeltRollerResult> rollers;
-    std::vector<BeltSpanResult>   spans;
+    std::vector<BeltRollerResult> rollers{};
+    std::vector<BeltSpanResult>   spans{};
 };
 
 // Solves exact common tangents (external/internal + 3D skew/stepped heights) and pulley wrap arcs.

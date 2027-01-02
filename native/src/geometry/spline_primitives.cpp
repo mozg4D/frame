@@ -6,7 +6,6 @@
 #include "geometry/spline_font_pack.hpp"
 #include "geometry/spline_font.hpp"
 #include <atomic>
-#include "geometry/spline_sampling.hpp"
 #include "io/gzip_codec.hpp"
 
 #include <algorithm>

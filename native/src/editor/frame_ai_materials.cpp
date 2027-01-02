@@ -45,6 +45,185 @@ static CommandResult materialReport(std::vector<MaterialDiagnosticWarning> warni
     return result;
 }
 
+static u32 readHostU32(const FrameValue& v, u32 def = 0u) noexcept {
+    if (v.kind == FrameValue::Kind::Int && v.intVal >= 0 && v.intVal <= static_cast<i64>(UINT32_MAX)) {
+        return static_cast<u32>(v.intVal);
+    }
+    if (v.kind == FrameValue::Kind::Double && std::isfinite(v.dblVal) &&
+        v.dblVal >= 0.0 && v.dblVal <= static_cast<f64>(UINT32_MAX)) {
+        return static_cast<u32>(v.dblVal);
+    }
+    return def;
+}
+
+static void readHostStringArray(const FrameValue* arr, std::vector<std::string>& out) {
+    out.clear();
+    if (!arr || !arr->isArray()) return;
+    out.reserve(arr->arrayVal.size());
+    for (const auto& el : arr->arrayVal) {
+        if (el.isString()) out.push_back(el.strVal);
+    }
+}
+
+static void readHostU32Array(const FrameValue* arr, std::vector<u32>& out) {
+    out.clear();
+    if (!arr || !arr->isArray()) return;
+    out.reserve(arr->arrayVal.size());
+    for (const auto& el : arr->arrayVal) {
+        if (el.isNumber()) out.push_back(readHostU32(el));
+    }
+}
+
+static void readHostNamedSurfaces(const FrameValue* arr, std::vector<NamedSurfaceDef>& out) {
+    out.clear();
+    if (!arr || !arr->isArray()) return;
+    out.reserve(arr->arrayVal.size());
+    for (const auto& el : arr->arrayVal) {
+        if (!el.isObject()) continue;
+        const auto* nm = el.findKey("name");
+        if (!nm || !nm->isString()) continue;
+        NamedSurfaceDef def{};
+        def.name = nm->strVal;
+        readHostU32Array(el.findKey("cells"), def.cellIndices);
+        readHostStringArray(el.findKey("cellKeys"), def.cellKeys);
+        out.push_back(std::move(def));
+    }
+}
+
+struct HostMaterialDiagStorage {
+    struct OwnedTag {
+        std::string              uid;
+        bool                     validMaterial      = true;
+        bool                     hasPersistentCells = false;
+        bool                     hasFaceMask        = false;
+        bool                     stalePatch         = false;
+        bool                     anyFaceOob         = false;
+        u32                      maskActualBytes    = 0u;
+        u32                      maskTriangleCount  = 0u;
+        std::string              surface;
+        std::vector<std::string> surfaces;
+        std::vector<u32>         cells;
+        std::vector<std::string> cellKeys;
+    };
+
+    std::string                                     hash;
+    std::string                                     name;
+    bool                                            hasMesh       = false;
+    u32                                             triangleCount = 0u;
+    std::optional<PatchCellIndex>                   index;
+    std::vector<NamedSurfaceDef>                    ownedSurfaces;
+    std::vector<std::vector<std::string_view>>      surfKeyViews;
+    std::vector<material::NamedSurfaceSpec>         surfSpecs;
+    std::vector<OwnedTag>                           ownedTags;
+    std::vector<std::vector<std::string_view>>      tagSurfViews;
+    std::vector<std::vector<std::string_view>>      tagKeyViews;
+    std::vector<material::DiagnosticTagInput>       tagSpecs;
+
+    void populate(const FrameValue& obj, std::string_view fallbackHash, std::string_view fallbackName,
+                  const char* surfacesField) {
+        const auto* hv = obj.findKey("hash");
+        const auto* nv = obj.findKey("name");
+        hash = (hv && hv->isString()) ? hv->strVal : std::string(fallbackHash);
+        name = (nv && nv->isString()) ? nv->strVal : std::string(fallbackName);
+        hasMesh = obj.getBool("hasMesh", false);
+        if (const auto* tc = obj.findKey("triangleCount")) triangleCount = readHostU32(*tc);
+
+        std::vector<std::string> keys;
+        readHostStringArray(obj.findKey("cellKeys"), keys);
+        if (!keys.empty()) index.emplace(std::move(keys));
+
+        const FrameValue* surfsVal = obj.findKey(surfacesField);
+        if (!surfsVal && std::strcmp(surfacesField, "surfaces") != 0) surfsVal = obj.findKey("surfaces");
+        readHostNamedSurfaces(surfsVal, ownedSurfaces);
+        surfKeyViews.resize(ownedSurfaces.size());
+        surfSpecs.reserve(ownedSurfaces.size());
+        for (size_t i = 0; i < ownedSurfaces.size(); ++i) {
+            surfKeyViews[i].reserve(ownedSurfaces[i].cellKeys.size());
+            for (const auto& k : ownedSurfaces[i].cellKeys) surfKeyViews[i].emplace_back(k);
+            surfSpecs.push_back({ownedSurfaces[i].name, ownedSurfaces[i].cellIndices, surfKeyViews[i]});
+        }
+
+        if (const auto* tagsVal = obj.findKey("tags"); tagsVal && tagsVal->isArray()) {
+            ownedTags.reserve(tagsVal->arrayVal.size());
+            for (const auto& el : tagsVal->arrayVal) {
+                if (!el.isObject()) continue;
+                OwnedTag t{};
+                t.uid = el.getString("uid");
+                t.validMaterial = el.getBool("validMaterial", true);
+                t.hasPersistentCells = el.getBool("hasPersistentCells", false);
+                t.hasFaceMask = el.getBool("hasFaceMask", false);
+                t.stalePatch = el.getBool("stalePatch", false);
+                t.anyFaceOob = el.getBool("anyFaceOob", false);
+                if (const auto* mb = el.findKey("maskActualBytes")) t.maskActualBytes = readHostU32(*mb);
+                if (const auto* mt = el.findKey("maskTriangleCount")) t.maskTriangleCount = readHostU32(*mt);
+                t.surface = el.getString("surface");
+                readHostStringArray(el.findKey("surfaces"), t.surfaces);
+                readHostU32Array(el.findKey("cells"), t.cells);
+                readHostStringArray(el.findKey("cellKeys"), t.cellKeys);
+                ownedTags.push_back(std::move(t));
+            }
+        }
+        tagSurfViews.resize(ownedTags.size());
+        tagKeyViews.resize(ownedTags.size());
+        tagSpecs.reserve(ownedTags.size());
+        for (size_t i = 0; i < ownedTags.size(); ++i) {
+            const auto& t = ownedTags[i];
+            tagSurfViews[i].reserve(t.surfaces.size());
+            for (const auto& s : t.surfaces) tagSurfViews[i].emplace_back(s);
+            tagKeyViews[i].reserve(t.cellKeys.size());
+            for (const auto& k : t.cellKeys) tagKeyViews[i].emplace_back(k);
+            material::DiagnosticTagInput dt{};
+            dt.tagUid             = t.uid;
+            dt.validMaterial      = t.validMaterial;
+            dt.hasPersistentCells = t.hasPersistentCells;
+            dt.surfaceName        = t.surface;
+            dt.surfaceNames       = tagSurfViews[i];
+            dt.cellIndices        = t.cells;
+            dt.cellKeys           = tagKeyViews[i];
+            dt.hasFaceMask        = t.hasFaceMask;
+            dt.stalePatch         = t.stalePatch;
+            dt.anyFaceOob         = t.anyFaceOob;
+            dt.maskActualBytes    = t.maskActualBytes;
+            dt.maskTriangleCount  = t.maskTriangleCount;
+            tagSpecs.push_back(dt);
+        }
+    }
+
+    material::DiagnosticObjectInput inputView() const noexcept {
+        material::DiagnosticObjectInput inp{};
+        inp.entityHash    = hash;
+        inp.entityName    = name;
+        inp.hasMesh       = hasMesh;
+        inp.triangleCount = triangleCount;
+        inp.cellIndex     = index ? &*index : nullptr;
+        inp.surfaces      = surfSpecs;
+        inp.tags          = tagSpecs;
+        return inp;
+    }
+};
+
+static material::DiagnosticReport diagnoseHostMaterialObjects(const FrameValue& objectsArr) {
+    std::vector<HostMaterialDiagStorage> storage;
+    storage.reserve(objectsArr.arrayVal.size());
+    for (const auto& el : objectsArr.arrayVal) {
+        if (!el.isObject()) continue;
+        storage.emplace_back().populate(el, {}, {}, "surfaces");
+    }
+    std::vector<material::DiagnosticObjectInput> inputs;
+    inputs.reserve(storage.size());
+    for (const auto& st : storage) inputs.push_back(st.inputView());
+    return material::diagnoseMaterials(inputs);
+}
+
+static material::DiagnosticReport diagnoseSingleHostMaterialOwner(std::string_view ownerHash,
+                                                                  std::string_view ownerName,
+                                                                  const FrameValue& row) {
+    HostMaterialDiagStorage st{};
+    st.populate(row, ownerHash, ownerName, "namedSurfaces");
+    const material::DiagnosticObjectInput inp = st.inputView();
+    return material::diagnoseMaterials({&inp, 1u});
+}
+
 static auto prepareMorphUndo(SceneStore& scene, EntityId id, std::vector<CanonicalMesh>* meshes,
                              bool clip = false) {
     struct MorphSnap {
@@ -198,17 +377,70 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
     // =========================================================================
     bus.registerCommand(Operation::MaterialRemove,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+            const std::string* tagArg = CommandBus::getArg<std::string>(args, "tag");
+            if (!meshes && state->effects) {
+                if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive", {}, "NOT_FOUND"};
+                std::optional<Guid128> targetUid;
+                if (tagArg && !tagArg->empty()) {
+                    targetUid = Guid128::fromHex(*tagArg);
+                    if (!targetUid) return {false, "Invalid material tag UID: " + *tagArg, {}, "INVALID_ARGUMENT"};
+                }
+                const std::string ownerHex = scene.guids()[scene.toDense(id)].toHex();
+                auto* fx = state->effects;
+                const u32 querySlot = fx->nextRequestSlot();
+                auto* queryRep = fx->replyFor(querySlot);
+                if (!queryRep) {
+                    fx->queueRequest(querySlot, reply::record({
+                        {"phase", "query"},
+                        {"id", ownerHex},
+                    }));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!queryRep->ok) return finishHostReply(*queryRep);
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* applyRep = fx->replyFor(applySlot)) {
+                    return finishHostReply(*applyRep, id);
+                }
+                const auto* tagsVal = queryRep->data.findKey("tags");
+                if (!tagsVal || !tagsVal->isArray()) {
+                    return {false, "Missing host material tags", {}, "INVALID_ARGUMENT"};
+                }
+                if (targetUid) {
+                    bool found = false;
+                    for (const auto& el : tagsVal->arrayVal) {
+                        if (!el.isString()) continue;
+                        if (auto g = Guid128::fromHex(el.strVal); g && *g == *targetUid) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) return {false, "Material tag not found: " + *tagArg, {}, "NOT_FOUND"};
+                    fx->queueRequest(applySlot, reply::record({
+                        {"phase", "apply"},
+                        {"id", ownerHex},
+                        {"tag", targetUid->toHex()},
+                    }));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (tagsVal->arrayVal.empty()) {
+                    if (const auto* obj = queryRep->data.findKey("object"); obj && obj->isObject()) {
+                        return CommandResult::data(*obj, id);
+                    }
+                    return {true, "No material assignment to remove", id};
+                }
+                fx->queueRequest(applySlot, reply::record({
+                    {"phase", "apply"},
+                    {"id", ownerHex},
+                }));
+                return CommandResult::suspendForHostEffects();
+            }
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             const u32 sl = scene.toDense(id);
             const auto* beforeTags = scene.materialTags(id);
             const bool hadNoTags = (!beforeTags || beforeTags->empty());
             u32 afterBase = scene.materialIds()[sl];
             std::vector<MaterialFaceTag> afterTags;
-            const std::string* tagArg = CommandBus::getArg<std::string>(args, "tag");
             if (tagArg && !tagArg->empty()) {
                 const auto targetUid = Guid128::fromHex(*tagArg);
                 if (!targetUid) return {false, "Invalid material tag UID: " + *tagArg};
@@ -395,17 +627,218 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
 
     bus.registerCommand(Operation::MaterialSurfaces,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
-            if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
+            if (!id.isValid() || !scene.isAlive(id)) {
+                return {false, "Entity not alive", {}, (!meshes && state->effects) ? "NOT_FOUND" : nullptr};
+            }
             const std::string action = CommandBus::getArg<std::string>(args, "action") ? *CommandBus::getArg<std::string>(args, "action") : "list";
             if (action != "list" && action != "set" && action != "delete" && action != "validate") {
-                return {false, "action must be list, set, delete or validate"};
+                return {false, "action must be list, set, delete or validate", {}, "INVALID_ARGUMENT"};
             }
             const u32 sl = scene.toDense(id);
             const std::string hashHex = scene.guids()[sl].toHex();
+            const std::string* nameP = CommandBus::getArg<std::string>(args, "name");
+            const bool useSel = CommandBus::getArg<bool>(args, "selection") ? *CommandBus::getArg<bool>(args, "selection") : false;
+            const ValueArgument cellsStr{args, "cells"};
+            std::vector<material::CellArgItem> parsedCellItems;
+            if (action == "set" || action == "delete") {
+                std::string nameErr;
+                if (!nameP || !material::validateNamedSurfaceName(*nameP, nameErr)) {
+                    return {false, nameErr.empty() ? ("name is required for action '" + action + "'") : nameErr, {}, "INVALID_ARGUMENT"};
+                }
+                if (action == "set") {
+                    if (cellsStr) {
+                        const auto& cj = cellsStr.value();
+                        if (cj.kind != FrameValue::Kind::Array || cj.arrayVal.empty()) {
+                            return {false, "cells must be a non-empty array of cell indices or cell keys", {}, "INVALID_ARGUMENT"};
+                        }
+                        parsedCellItems.reserve(cj.arrayVal.size());
+                        for (const auto& el : cj.arrayVal) {
+                            if ((el.kind == FrameValue::Kind::Int || el.kind == FrameValue::Kind::Double) &&
+                                std::isfinite(el.asNumber()) && el.asNumber() >= 0 && el.asNumber() <= UINT32_MAX &&
+                                std::trunc(el.asNumber()) == el.asNumber()) {
+                                parsedCellItems.push_back({false, static_cast<i64>(el.asNumber()), {}});
+                            } else if (el.kind == FrameValue::Kind::String) {
+                                parsedCellItems.push_back({true, -1, el.strVal});
+                            } else {
+                                return {false, "cells elements must be integer indices or edge-key strings", {}, "INVALID_ARGUMENT"};
+                            }
+                        }
+                    } else if (!useSel) {
+                        return {false, "Specify cells or selection:true when defining a named surface", {}, "INVALID_ARGUMENT"};
+                    }
+                }
+            }
+
+            if (!meshes && state->effects) {
+                auto* fx = state->effects;
+                const u32 querySlot = fx->nextRequestSlot();
+                auto* queryRep = fx->replyFor(querySlot);
+                if (!queryRep) {
+                    auto req = reply::record({
+                        {"phase", "query"},
+                        {"id", hashHex},
+                        {"action", action},
+                    });
+                    if (action == "set" && !cellsStr && useSel) {
+                        reply::field(req, "selection", true);
+                    }
+                    fx->queueRequest(querySlot, std::move(req));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!queryRep->ok) return finishHostReply(*queryRep);
+                if (action == "validate") {
+                    auto report = diagnoseSingleHostMaterialOwner(hashHex, scene.names()[sl], queryRep->data);
+                    return materialReport(std::move(report.warnings), hashHex);
+                }
+
+                struct Span { u32 first = 0, count = 0; };
+                auto parseSpans = [](const FrameValue* rv, size_t n) -> std::vector<Span> {
+                    std::vector<Span> spans(n);
+                    if (rv && rv->isArray()) {
+                        for (size_t i = 0; i < n && i < rv->arrayVal.size(); ++i) {
+                            const auto& pair = rv->arrayVal[i];
+                            if (pair.isArray() && pair.arrayVal.size() >= 2u) {
+                                spans[i].first = readHostU32(pair.arrayVal[0]);
+                                spans[i].count = readHostU32(pair.arrayVal[1]);
+                            }
+                        }
+                    }
+                    return spans;
+                };
+                auto emitHostList = [&](std::vector<std::string> keys, std::vector<Span> spans,
+                                        const std::vector<NamedSurfaceDef>& defs) -> CommandResult {
+                    PatchCellIndex idx(std::move(keys));
+                    std::vector<std::vector<std::string_view>> surfKeyViews(defs.size());
+                    std::vector<material::NamedSurfaceSpec> surfSpecs;
+                    surfSpecs.reserve(defs.size());
+                    for (size_t i = 0; i < defs.size(); ++i) {
+                        surfKeyViews[i].reserve(defs[i].cellKeys.size());
+                        for (const auto& k : defs[i].cellKeys) surfKeyViews[i].emplace_back(k);
+                        surfSpecs.push_back({defs[i].name, defs[i].cellIndices, surfKeyViews[i]});
+                    }
+                    auto surfaces = reply::array(defs.size());
+                    for (const auto& d : defs) {
+                        material::ResolvedTagCells resolved;
+                        material::resolveTagCells(idx, surfSpecs, d.name, {}, {}, {}, resolved);
+                        reply::item(surfaces, reply::record({
+                            {"name", d.name},
+                            {"cells", reply::list(d.cellIndices)},
+                            {"cellKeys", reply::list(d.cellKeys)},
+                            {"resolvedCount", resolved.cellIndices.size()},
+                            {"unresolvedKeys", reply::list(resolved.missingKeys)},
+                            {"valid", resolved.missingKeys.empty() && resolved.outOfRangeCells.empty()}
+                        }));
+                    }
+                    auto result = CommandResult::fields({
+                        {"id", hashHex},
+                        {"cellCount", idx.keys.size()},
+                        {"cells", reply::array()},
+                        {"surfaces", std::move(surfaces)}
+                    });
+                    const size_t count = spans.size();
+                    result.value->view("cells", count, [keysOut = std::move(idx.keys), spansOut = std::move(spans)](size_t i, auto& row) {
+                        row = reply::record({
+                            {"index", i},
+                            {"key", keysOut[i]},
+                            {"triStart", spansOut[i].first},
+                            {"triCount", spansOut[i].count}
+                        });
+                    });
+                    return result;
+                };
+
+                std::vector<std::string> hostCellKeys;
+                readHostStringArray(queryRep->data.findKey("cellKeys"), hostCellKeys);
+                std::vector<Span> hostSpans = parseSpans(queryRep->data.findKey("ranges"), hostCellKeys.size());
+                std::vector<NamedSurfaceDef> hostSurfaces;
+                readHostNamedSurfaces(queryRep->data.findKey("namedSurfaces"), hostSurfaces);
+
+                if (action == "list") {
+                    return emitHostList(std::move(hostCellKeys), std::move(hostSpans), hostSurfaces);
+                }
+
+                NamedSurfaceDef setDef{};
+                if (action == "delete") {
+                    const size_t prevSz = hostSurfaces.size();
+                    std::erase_if(hostSurfaces, [&](const NamedSurfaceDef& d) { return d.name == *nameP; });
+                    if (hostSurfaces.size() == prevSz) {
+                        return {false, "Named surface not found: " + *nameP, {}, "NOT_FOUND"};
+                    }
+                } else {
+                    setDef.name = *nameP;
+                    if (cellsStr) {
+                        PatchCellIndex idx(hostCellKeys);
+                        std::string cellErr;
+                        const auto st = material::resolveCellsArgument(idx, parsedCellItems, setDef.cellIndices, setDef.cellKeys, cellErr);
+                        if (st != material::Status::Ok) {
+                            return {false, cellErr, {}, material::statusErrorCode(st)};
+                        }
+                    } else {
+                        if (!queryRep->data.getBool("hasEditableCells", false) || hostCellKeys.empty()) {
+                            return {false, "Target object has no editable Spline Patch cells", {}, "UNSUPPORTED"};
+                        }
+                        std::vector<u32> rawSel;
+                        readHostU32Array(queryRep->data.findKey("selectedPatchCells"), rawSel);
+                        std::unordered_set<u32> seen;
+                        for (u32 ci : rawSel) {
+                            if (ci < hostCellKeys.size() && seen.insert(ci).second) {
+                                setDef.cellIndices.push_back(ci);
+                            }
+                        }
+                        if (setDef.cellIndices.empty()) {
+                            return {false, "No valid patch cells selected", {}, "INVALID_ARGUMENT"};
+                        }
+                        std::sort(setDef.cellIndices.begin(), setDef.cellIndices.end());
+                        for (u32 ci : setDef.cellIndices) {
+                            if (!hostCellKeys[ci].empty()) setDef.cellKeys.push_back(hostCellKeys[ci]);
+                        }
+                    }
+                    bool replaced = false;
+                    for (auto& existing : hostSurfaces) {
+                        if (existing.name == setDef.name) {
+                            existing = setDef;
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) hostSurfaces.push_back(setDef);
+                }
+
+                const u32 applySlot = fx->nextRequestSlot();
+                if (auto* applyRep = fx->replyFor(applySlot)) {
+                    if (!applyRep->ok) return finishHostReply(*applyRep);
+                    if (applyRep->data.isObject() && applyRep->data.findKey("namedSurfaces")) {
+                        std::vector<std::string> postKeys;
+                        readHostStringArray(applyRep->data.findKey("cellKeys"), postKeys);
+                        std::vector<Span> postSpans = parseSpans(applyRep->data.findKey("ranges"), postKeys.size());
+                        std::vector<NamedSurfaceDef> postSurfaces;
+                        readHostNamedSurfaces(applyRep->data.findKey("namedSurfaces"), postSurfaces);
+                        return emitHostList(std::move(postKeys), std::move(postSpans), postSurfaces);
+                    }
+                    return emitHostList(std::move(hostCellKeys), std::move(hostSpans), hostSurfaces);
+                }
+
+                if (action == "delete") {
+                    fx->queueRequest(applySlot, reply::record({
+                        {"phase", "apply"},
+                        {"id", hashHex},
+                        {"action", "delete"},
+                        {"name", *nameP},
+                    }));
+                } else {
+                    fx->queueRequest(applySlot, reply::record({
+                        {"phase", "apply"},
+                        {"id", hashHex},
+                        {"action", "set"},
+                        {"name", setDef.name},
+                        {"cells", reply::list(setDef.cellIndices)},
+                        {"cellKeys", reply::list(setDef.cellKeys)},
+                    }));
+                }
+                return CommandResult::suspendForHostEffects();
+            }
+
             PatchCellIndex index(scene.patchCellKeysForEntity(id));
             auto& cellKeys = index.keys;
             const u32 mi = scene.meshIndices()[sl];
@@ -453,12 +886,6 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             }
             if (action == "validate") return materialReport(scene.validateMaterials(meshes, id), hashHex);
 
-            const std::string* nameP = CommandBus::getArg<std::string>(args, "name");
-            std::string nameErr;
-            if (!nameP || !material::validateNamedSurfaceName(*nameP, nameErr)) {
-                return {false, nameErr.empty() ? ("name is required for action '" + action + "'") : nameErr, {}, "INVALID_ARGUMENT"};
-            }
-
             std::vector<NamedSurfaceDef> before;
             if (const auto* cur = scene.namedSurfaces(id)) before = *cur;
             std::vector<NamedSurfaceDef> after = before;
@@ -471,28 +898,9 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 // action == "set"
                 NamedSurfaceDef def{};
                 def.name = *nameP;
-                const bool useSel = CommandBus::getArg<bool>(args, "selection") ? *CommandBus::getArg<bool>(args, "selection") : false;
-                const ValueArgument cellsStr{args, "cells"};
                 if (cellsStr) {
-                    const auto& cj = cellsStr.value();
-                    if (cj.kind != FrameValue::Kind::Array || cj.arrayVal.empty()) {
-                        return {false, "cells must be a non-empty array of cell indices or cell keys", {}, "INVALID_ARGUMENT"};
-                    }
-                    std::vector<material::CellArgItem> items;
-                    items.reserve(cj.arrayVal.size());
-                    for (const auto& el : cj.arrayVal) {
-                        if ((el.kind == FrameValue::Kind::Int || el.kind == FrameValue::Kind::Double) &&
-                            std::isfinite(el.asNumber()) && el.asNumber() >= 0 && el.asNumber() <= UINT32_MAX &&
-                            std::trunc(el.asNumber()) == el.asNumber()) {
-                            items.push_back({false, static_cast<i64>(el.asNumber()), {}});
-                        } else if (el.kind == FrameValue::Kind::String) {
-                            items.push_back({true, -1, el.strVal});
-                        } else {
-                            return {false, "cells elements must be integer indices or edge-key strings", {}, "INVALID_ARGUMENT"};
-                        }
-                    }
                     std::string cellErr;
-                    const auto st = material::resolveCellsArgument(index, items, def.cellIndices, def.cellKeys, cellErr);
+                    const auto st = material::resolveCellsArgument(index, parsedCellItems, def.cellIndices, def.cellKeys, cellErr);
                     if (st != material::Status::Ok) {
                         return {false, cellErr, {}, material::statusErrorCode(st)};
                     }
@@ -594,13 +1002,33 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
 
     bus.registerCommand(Operation::DiagnosticsMaterials,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
             EntityId filter = EntityId::invalid();
             if (const auto* idp = CommandBus::getArg<EntityId>(args, "id"); idp && idp->isValid()) {
-                if (!scene.isAlive(*idp)) return {false, "Entity not alive"};
+                if (!scene.isAlive(*idp)) {
+                    return {false, "Entity not alive", {}, (!meshes && state->effects) ? "NOT_FOUND" : nullptr};
+                }
                 filter = *idp;
+            }
+            if (!meshes && state->effects) {
+                auto* fx = state->effects;
+                const u32 slot = fx->nextRequestSlot();
+                auto* rep = fx->replyFor(slot);
+                if (!rep) {
+                    auto req = reply::record({{"phase", "query"}});
+                    if (filter.isValid()) {
+                        reply::field(req, "id", scene.guids()[scene.toDense(filter)].toHex());
+                    }
+                    fx->queueRequest(slot, std::move(req));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!rep->ok) return finishHostReply(*rep);
+                const auto* objectsVal = rep->data.findKey("objects");
+                if (!objectsVal || !objectsVal->isArray()) {
+                    return {false, "Missing host material diagnostic objects", {}, "INVALID_ARGUMENT"};
+                }
+                auto report = diagnoseHostMaterialObjects(*objectsVal);
+                return materialReport(std::move(report.warnings), {},
+                                      report.checkedObjects, report.checkedTags, report.checkedSurfaces);
             }
             size_t checkedObjects = 0, checkedTags = 0, checkedSurfaces = 0;
             for (u32 i = 0; i < scene.count(); ++i) {
@@ -2057,7 +2485,27 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 {"poses", std::move(poses)}, {"frames", reply::list(req.frames)}}, req.target);
         });
 
-    auto buildPhysicsInspectResult = [&scene](EntityId id, const SplinePhysicsTag& pt) -> CommandResult {
+    auto formatPhysicsInspect = [](EntityId id, std::string_view guidHex,
+                                   const physics_edit::PhysicsConfigMm& cfg,
+                                   reply::Value configVal,
+                                   const physics_edit::PhysicsMassSummary& counts,
+                                   bool initialized, size_t particles, u64 simStep,
+                                   f64 kineticMm, f64 maxDispMm, size_t colliderCount) -> CommandResult {
+        reply::Value ground;
+        if (cfg.hasGroundY) reply::assign(ground, cfg.groundYMm);
+        return CommandResult::fields({{"id", guidHex},
+            {"config", std::move(configVal)},
+            {"version", cfg.version}, {"enabled", cfg.enabled}, {"initialized", initialized},
+            {"particles", particles}, {"vertexCount", counts.vertexCount}, {"dynamicVertices", counts.dynamicVertices},
+            {"pinnedVertices", counts.pinnedVertices}, {"step", simStep}, {"kineticEnergy", kineticMm},
+            {"maxDisplacement", maxDispMm}, {"substeps", cfg.substeps},
+            {"defaultMass", cfg.defaultMass}, {"damping", cfg.damping}, {"stiffness", cfg.stiffness},
+            {"bendStiffness", cfg.bendStiffness}, {"followStiffness", cfg.followStiffness}, {"groundY", std::move(ground)},
+            {"colliders", colliderCount},
+            {"gravity", reply::xyz(cfg.gravityMm)}}, id);
+    };
+
+    auto buildPhysicsInspectResult = [&scene, formatPhysicsInspect](EntityId id, const SplinePhysicsTag& pt) -> CommandResult {
         const EntityId splineSrc = scene.resolveSplineSource(id);
         const auto* sd = splineSrc.isValid() ? scene.splineData(splineSrc) : nullptr;
         std::vector<std::string> fallback;
@@ -2065,37 +2513,125 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
         nativePhysicsIds(sd, sd ? sd->cage.vertices.size() : pt.particleCount(), vertIds, fallback);
         const auto cfg = physics_edit::configuration(pt, vertIds);
         const auto counts = physics_edit::summarizePhysicsCounts(cfg, vertIds);
-        reply::Value ground;
-        if (pt.hasGroundY) reply::assign(ground, pt.groundY * 1000.0);
-        return CommandResult::fields({{"id", scene.guids()[scene.toDense(id)].toHex()},
-            {"config", hash::physicsConfig(scene, id, pt, 1000.0)},
-            {"version", pt.version}, {"enabled", pt.enabled}, {"initialized", pt.initialized},
-            {"particles", pt.particleCount()}, {"vertexCount", counts.vertexCount}, {"dynamicVertices", counts.dynamicVertices},
-            {"pinnedVertices", counts.pinnedVertices}, {"step", pt.simStep}, {"kineticEnergy", pt.lastKinetic * 1e6},
-            {"maxDisplacement", pt.lastMaxDisp * 1000.0}, {"substeps", pt.iterations},
-            {"defaultMass", pt.vertexMass}, {"damping", pt.damping}, {"stiffness", pt.stretchStiff},
-            {"bendStiffness", pt.bendStiff}, {"followStiffness", pt.followStiff}, {"groundY", std::move(ground)},
-            {"colliders", pt.colliders.size() + pt.colliderEntityGuids.size()},
-            {"gravity", reply::xyz(pt.gravity * 1000.0)}}, id);
+        return formatPhysicsInspect(id, scene.guids()[scene.toDense(id)].toHex(), cfg,
+                                    hash::physicsConfig(scene, id, pt, 1000.0), counts,
+                                    pt.initialized, pt.particleCount(), pt.simStep,
+                                    pt.lastKinetic * 1e6, pt.lastMaxDisp * 1000.0,
+                                    pt.colliders.size() + pt.colliderEntityGuids.size());
+    };
+
+    auto buildHostPhysicsInspectResult = [formatPhysicsInspect](EntityId id, std::string_view guidHex,
+                                                                const FrameValue& data) -> CommandResult {
+        const auto* cfgVal = data.findKey("config");
+        if (!cfgVal) return {false, "Missing physics metadata", {}, "INVALID_ARGUMENT"};
+        std::optional<physics_edit::PhysicsConfigMm> cfgOpt;
+        if (cfgVal->kind != FrameValue::Kind::Null && cfgVal->kind != FrameValue::Kind::Undefined) {
+            std::string err;
+            if (!hash::readPhysicsConfig(*cfgVal, cfgOpt.emplace(), err)) {
+                return {false, err, {}, "INVALID_ARGUMENT"};
+            }
+        }
+        std::vector<std::string_view> vertIds;
+        if (!hash::physicsVertexIds(data.findKey("vertices"), vertIds)) {
+            return {false, "Missing physics vertex IDs", {}, "INVALID_ARGUMENT"};
+        }
+        const bool initialized = cfgOpt.has_value() && data.getBool("initialized", false);
+        const f64 partRaw = data.getNumber("particles", 0.0);
+        const size_t particles = (cfgOpt.has_value() && std::isfinite(partRaw) && partRaw >= 0.0)
+            ? static_cast<size_t>(partRaw) : 0u;
+        const f64 stepRaw = data.getNumber("step", 0.0);
+        const u64 simStep = (cfgOpt.has_value() && std::isfinite(stepRaw) && stepRaw >= 0.0)
+            ? static_cast<u64>(stepRaw) : 0ull;
+        const f64 kinetic = cfgOpt.has_value() ? data.getNumber("kineticEnergy", 0.0) : 0.0;
+        const f64 maxDisp = cfgOpt.has_value() ? data.getNumber("maxDisplacement", 0.0) : 0.0;
+        if (cfgOpt) {
+            const auto counts = physics_edit::summarizePhysicsCounts(*cfgOpt, vertIds);
+            return formatPhysicsInspect(id, guidHex, *cfgOpt, hash::physicsConfig(*cfgOpt), counts,
+                                        initialized, particles, simStep, kinetic, maxDisp, cfgOpt->colliders.size());
+        }
+        physics_edit::PhysicsConfigMm def{};
+        def.enabled = false;
+        const auto counts = physics_edit::summarizePhysicsCounts(def, vertIds);
+        return formatPhysicsInspect(id, guidHex, def, FrameValue::makeNull(), counts,
+                                    false, 0u, 0ull, 0.0, 0.0, 0u);
     };
 
     bus.registerCommand(Operation::PhysicsInspect,
-        [&scene, meshes, state, buildPhysicsInspectResult](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
+        [&scene, meshes, state, buildPhysicsInspectResult, buildHostPhysicsInspectResult](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+            if (!meshes && state->effects) {
+                if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive", {}, "NOT_FOUND"};
+                const u32 sl = scene.toDense(id);
+                const EntityKind ek = scene.kinds()[sl];
+                if (ek != EntityKind::Spline && ek != EntityKind::SplinePatch) {
+                    return {false, "Physics requires an editable spline or spline_patch", {}, "UNSUPPORTED"};
+                }
+                const std::string ownerHex = scene.guids()[sl].toHex();
+                auto* fx = state->effects;
+                const u32 slot = fx->nextRequestSlot();
+                auto* rep = fx->replyFor(slot);
+                if (!rep) {
+                    fx->queueRequest(slot, reply::record({
+                        {"phase", "query"},
+                        {"id", ownerHex},
+                    }));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!rep->ok) return finishHostReply(*rep);
+                return buildHostPhysicsInspectResult(id, ownerHex, rep->data);
+            }
             const auto* pt = (id.isValid() && scene.isAlive(id)) ? scene.physicsTag(id) : nullptr;
             if (!pt) return {false, "Entity has no SplinePhysicsTag"};
             return buildPhysicsInspectResult(id, *pt);
         });
 
     bus.registerCommand(Operation::PhysicsReset,
-        [&scene, meshes, state, buildPhysicsInspectResult](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
+        [&scene, meshes, state, buildPhysicsInspectResult, buildHostPhysicsInspectResult](const CommandArgs& args) -> CommandResult {
             const auto* idArg = CommandBus::getArg<EntityId>(args, "id");
+            if (!meshes && state->effects) {
+                auto* fx = state->effects;
+                if (idArg && idArg->isValid()) {
+                    const EntityId id = *idArg;
+                    if (!scene.isAlive(id)) return {false, "Entity not alive", {}, "NOT_FOUND"};
+                    const u32 sl = scene.toDense(id);
+                    const EntityKind ek = scene.kinds()[sl];
+                    if (ek != EntityKind::Spline && ek != EntityKind::SplinePatch) {
+                        return {false, "Physics requires an editable spline or spline_patch", {}, "UNSUPPORTED"};
+                    }
+                    const std::string ownerHex = scene.guids()[sl].toHex();
+                    const u32 slot = fx->nextRequestSlot();
+                    auto* rep = fx->replyFor(slot);
+                    if (!rep) {
+                        fx->queueRequest(slot, reply::record({
+                            {"phase", "apply"},
+                            {"id", ownerHex},
+                        }));
+                        return CommandResult::suspendForHostEffects();
+                    }
+                    if (!rep->ok) return finishHostReply(*rep);
+                    auto res = buildHostPhysicsInspectResult(id, ownerHex, rep->data);
+                    if (res.ok) res.message = "Physics reset to rest cage";
+                    return res;
+                }
+                const u32 slot = fx->nextRequestSlot();
+                auto* rep = fx->replyFor(slot);
+                if (!rep) {
+                    fx->queueRequest(slot, reply::record({{"phase", "apply"}}));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!rep->ok) return finishHostReply(*rep);
+                const auto* resetVal = rep->data.findKey("reset");
+                if (!resetVal || !resetVal->isArray()) {
+                    return {false, "Missing physics reset list", {}, "INVALID_ARGUMENT"};
+                }
+                auto resetIds = reply::array(resetVal->arrayVal.size());
+                for (const auto& el : resetVal->arrayVal) {
+                    if (el.isString()) reply::item(resetIds, el.strVal);
+                }
+                auto res = CommandResult::fields({{"reset", std::move(resetIds)}});
+                res.message = "Physics reset to rest cage";
+                return res;
+            }
             if (!idArg || !idArg->isValid()) {
                 auto resetIds = reply::array();
                 for (u32 sl = 0u; sl < scene.count(); ++sl) {

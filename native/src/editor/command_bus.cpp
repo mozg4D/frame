@@ -338,16 +338,78 @@ void registerCoreSceneCommands(CommandBus& bus,
 
     bus.registerCommand(Operation::MaterialRename,
         [&scene, meshes, sharedState](const CommandArgs& args) -> CommandResult {
-            if (!meshes && sharedState && sharedState->effects) {
-                return ai_detail::suspendHostCommand(*sharedState, scene, args);
+            const std::string& matTok = *CommandBus::getArg<std::string>(args, "material");
+            const std::string& nm = *CommandBus::getArg<std::string>(args, "name");
+            if (matTok.empty()) return {false, "Material UID not found", {}, "NOT_FOUND"};
+            if (auto* host = (!meshes && sharedState) ? sharedState->effects : nullptr) {
+                const u32 querySlot = host->nextRequestSlot();
+                auto* queryRep = host->replyFor(querySlot);
+                if (!queryRep) {
+                    host->queueRequest(querySlot, reply::record({{"phase", "query"}}));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!queryRep->ok) return ai_detail::finishHostReply(*queryRep);
+                const auto* matsVal = queryRep->data.findKey("materials");
+                if (!matsVal || !matsVal->isArray()) {
+                    return {false, "Missing host material table", {}, "INVALID_ARGUMENT"};
+                }
+                struct HostMatRow {
+                    Guid128          uid{};
+                    std::string_view uidHex;
+                    std::string_view name;
+                    bool             isDefault = false;
+                };
+                std::vector<HostMatRow> hostMats;
+                std::vector<material::LookupRow> rows;
+                hostMats.reserve(matsVal->arrayVal.size());
+                rows.reserve(matsVal->arrayVal.size());
+                for (const auto& el : matsVal->arrayVal) {
+                    if (!el.isObject()) continue;
+                    const auto* uV = el.findKey("uid");
+                    const auto* nV = el.findKey("name");
+                    if (!uV || !uV->isString() || !nV || !nV->isString()) continue;
+                    HostMatRow row{};
+                    if (auto g = Guid128::fromHex(uV->strVal)) row.uid = *g;
+                    row.uidHex = uV->strVal;
+                    row.name = nV->strVal;
+                    row.isDefault = el.getBool("isDefault", false);
+                    rows.push_back({row.uid, row.name});
+                    hostMats.push_back(row);
+                }
+                const u32 mid = material::resolveMaterialToken(rows, matTok);
+                if (mid >= hostMats.size()) return {false, "Material UID not found", {}, "NOT_FOUND"};
+                std::string trimmed, err;
+                const auto st = material::validateRename(nm, hostMats[mid].isDefault, trimmed, err);
+                if (st != material::Status::Ok) {
+                    return {false, err, {}, material::statusErrorCode(st)};
+                }
+                const std::string resolvedUid(hostMats[mid].uidHex);
+                if (hostMats[mid].name == trimmed) {
+                    return CommandResult::fields({{"uid", resolvedUid}, {"name", trimmed}});
+                }
+                const u32 applySlot = host->nextRequestSlot();
+                if (auto* applyRep = host->replyFor(applySlot)) {
+                    if (!applyRep->ok) return ai_detail::finishHostReply(*applyRep);
+                    const std::string outUid = applyRep->data.getString("uid");
+                    const std::string outName = applyRep->data.getString("name");
+                    return CommandResult::fields({
+                        {"uid", outUid.empty() ? resolvedUid : outUid},
+                        {"name", outName.empty() ? trimmed : outName},
+                    });
+                }
+                host->queueRequest(applySlot, reply::record({
+                    {"phase", "apply"},
+                    {"uid", resolvedUid},
+                    {"name", trimmed},
+                }));
+                return CommandResult::suspendForHostEffects();
             }
             const auto& mats = scene.materials();
             std::vector<material::LookupRow> rows;
             rows.reserve(mats.size());
             for (const auto& m : mats) rows.push_back({m.uid, m.name});
-            const u32 mid = material::resolveMaterialToken(rows, *CommandBus::getArg<std::string>(args, "material"));
+            const u32 mid = material::resolveMaterialToken(rows, matTok);
             if (mid >= mats.size()) return {false, "Material UID not found", {}, "NOT_FOUND"};
-            const std::string& nm = *CommandBus::getArg<std::string>(args, "name");
             std::string trimmed, err;
             const auto st = material::validateRename(nm, scene.isDefaultMaterial(mid), trimmed, err);
             if (st != material::Status::Ok) {
@@ -468,9 +530,6 @@ void registerCoreSceneCommands(CommandBus& bus,
 
     bus.registerCommand(Operation::MaterialCreate,
         [&scene, meshes, sharedState](const CommandArgs& args) -> CommandResult {
-            if (!meshes && sharedState && sharedState->effects) {
-                return ai_detail::suspendHostCommand(*sharedState, scene, args);
-            }
             const auto* nameArg = CommandBus::getArg<std::string>(args, "name");
             std::optional<std::string_view> rawName;
             if (nameArg) rawName = *nameArg;
@@ -481,6 +540,28 @@ void registerCoreSceneCommands(CommandBus& bus,
             const auto st = material::validateCreate(paramsPtr, rawName, false, static_cast<u32>(scene.materials().size()), m, err);
             if (st != material::Status::Ok) {
                 return {false, err, {}, material::statusErrorCode(st)};
+            }
+            if (auto* host = (!meshes && sharedState) ? sharedState->effects : nullptr) {
+                const u32 applySlot = host->nextRequestSlot();
+                if (auto* rep = host->replyFor(applySlot)) {
+                    if (!rep->ok) return ai_detail::finishHostReply(*rep);
+                    std::string uidHex = rep->data.getString("uid");
+                    if (uidHex.empty()) uidHex = rep->data.getString("material");
+                    if (uidHex.empty()) return {false, "Missing created material UID", {}, "COMMAND_FAILED"};
+                    const auto* nameVal = rep->data.findKey("name");
+                    const std::string outName = (nameVal && nameVal->isString()) ? nameVal->strVal : m.name;
+                    const f64 idNum = rep->data.getNumber("id", 0.0);
+                    const u32 idx = (std::isfinite(idNum) && idNum >= 0.0 && idNum <= static_cast<f64>(UINT32_MAX))
+                        ? static_cast<u32>(idNum) : 0u;
+                    return CommandResult::fields({{"id", idx}, {"uid", uidHex}, {"material", uidHex}, {"name", outName}});
+                }
+                const auto values = m.toParamsArray();
+                host->queueRequest(applySlot, reply::record({
+                    {"phase", "apply"},
+                    {"name", m.name},
+                    {"values", reply::list(values)},
+                }));
+                return CommandResult::suspendForHostEffects();
             }
             m.uid = scene.allocateFreshGuid();
             const u32 idx = scene.addMaterialWithUndo(std::move(m));

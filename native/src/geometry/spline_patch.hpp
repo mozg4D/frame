@@ -76,7 +76,7 @@ struct SplineSegment {
     bool        soft        = false;
     bool        hasBoundary = false;
     bool        boundary    = false;
-    std::optional<f64> approxAngle;
+    std::optional<f64> approxAngle{};
 };
 
 // A closed loop consumes one sequence ID and a vertex/segment ID pair

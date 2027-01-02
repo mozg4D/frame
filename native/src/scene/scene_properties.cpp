@@ -1,7 +1,6 @@
 #include "scene_store_internal.hpp"
 #include "editor/component_selection.hpp"
 #include "editor/mesh_ops_edit.hpp"
-#include "editor/selection.hpp"
 #include "geometry/patch_mask.hpp"
 
 namespace frame {

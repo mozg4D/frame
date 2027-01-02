@@ -231,10 +231,10 @@ struct ResolvedSplineSummary {
     u32 cells    = 0;
     u32 activeLod = 0; // Zero means full detail.
     patch_lod::Profile lod{};
-    std::weak_ptr<const RmfRibbonLayout> layout;
+    std::weak_ptr<const RmfRibbonLayout> layout{};
     SplineCageData::Bounds controls{}; // Display handles in the authored local frame.
     u32 requestedLod = activeLod; // The displayed tier changes only after successful evaluation.
-    std::vector<u32> refinedEdges;
+    std::vector<u32> refinedEdges{};
     f32 lodScale() const { return requestedLod ? static_cast<f32>(requestedLod) / static_cast<f32>(lod.full) : 1.0f; }
 };
 
@@ -512,21 +512,21 @@ struct StashedPlantMaterial {
 
 struct HistoryEntityCreateOp {
     EntitySnapshot                    snap;
-    std::vector<StashedPlantMaterial> prunedPlantMaterials;
+    std::vector<StashedPlantMaterial> prunedPlantMaterials{};
     bool                              hasStashedPlantBinding = false;
     PlantMaterialBinding              stashedPlantBinding{};
     Guid128                           stashedBarkMatGuid{};
     Guid128                           stashedFoliageMatGuid{};
-    std::vector<Guid128>              stashedMeshPaletteGuids;
-    FaceMaterialSlots                 stashedMeshTriMats;
+    std::vector<Guid128>              stashedMeshPaletteGuids{};
+    FaceMaterialSlots                 stashedMeshTriMats{};
 };
 
 struct HistoryEntityDeleteOp {
     EntitySnapshot       snap;
-    std::vector<Guid128> detachedChildren;
+    std::vector<Guid128> detachedChildren{};
     // Saving only child GUIDs requires inverse(parentWorld)*world on Undo, which
     // loses authored Float64 bits (and shear fidelity after repeated replay).
-    std::vector<SceneFrame> detachedChildLocals;
+    std::vector<SceneFrame> detachedChildLocals{};
 };
 
 struct HistoryPositionOp {
@@ -788,7 +788,7 @@ struct TransferStepResult {
     enum class Kind : u8 { Empty = 0, Done = 1, NeedHostLease = 2, Conflict = 3, BudgetExceeded = 4 };
     Kind                            kind       = Kind::Empty;
     HistoryHostLeaseOp              lease{};
-    std::vector<HistoryHostLeaseOp> groupLeases;
+    std::vector<HistoryHostLeaseOp> groupLeases{};
     bool                            isUndo     = true;
     bool                            isRollback = false;
     bool                            isRecovery = false;
@@ -796,7 +796,7 @@ struct TransferStepResult {
     u64                             serial     = 0u;
     u32                             stepIndex  = 0u;
     u32                             totalSteps = 0u;
-    std::string                     error;
+    std::string                     error{};
 };
 
 using HistoryOp = std::variant<
@@ -826,7 +826,7 @@ using HistoryOp = std::variant<
 struct HistoryEntry {
     std::string            label;
     std::vector<HistoryOp> ops;
-    std::vector<Guid128>   textureLeases; // One reference per distinct image per contributing command.
+    std::vector<Guid128>   textureLeases{}; // One reference per distinct image per contributing command.
     u64                    seq = 0u;      // Monotonic publish sequence for eviction-proof coalescing.
     bool                   hasAuthor = false;
     u64 storageBytes() const;
@@ -1537,9 +1537,6 @@ public:
     }
     const std::vector<HostMeshMeta>&       hostMeshMetas() const noexcept { return hostMeshMeta_; }
     bool                                   resolveMeshMeta(u32 meshIndex, HostMeshMeta& out) const noexcept;
-    u32                                    meshSlotCount() const noexcept {
-        return canonicalMeshesMut_ ? static_cast<u32>(canonicalMeshesMut_->size()) : static_cast<u32>(hostMeshMeta_.size());
-    }
     u32                                    allocHostMeshSlot(const HostMeshMeta& meta,
                                                              std::span<const u32> palette = {},
                                                              const Vec3d* localOrigin = nullptr);
@@ -1573,8 +1570,6 @@ public:
     void configureHistoryBudget(const HistoryBudgetConfig& cfg);
     const HistoryBudgetConfig& historyBudgetConfig() const noexcept { return historyBudget_; }
     void setHostReservations(u64 reservedBytes, u64 externalBytes);
-    u64  hostReservedBytes() const noexcept { return hostReservedBytes_; }
-    u64  hostExternalBytes() const noexcept { return hostExternalBytes_; }
     u64  historyUiBytes() const noexcept { return historyUiBytes_; }
     u64  historyLastSerial() const noexcept { return history_.mark() > 0u ? history_.mark() - 1u : 0u; }
     size_t historyPendingCount() const noexcept { return history_.recording() ? history_.pending().size() : 0u; }
@@ -1817,10 +1812,6 @@ public:
     Vec3d gpuOrigin() const { return gpuOrigin_; }
     void  setGpuOrigin(Vec3d origin) noexcept { gpuOrigin_ = origin; }
     const editor::view::FloatingOriginState& floatingOrigin() const { return floatingOrigin_; }
-    void  recordPathTracerOriginMm(Vec3d ptOriginMm) {
-        Vec3d delta{};
-        floatingOrigin_.evaluatePathTracerRebase(ptOriginMm, delta);
-    }
     u64   structureRevision() const { return structureRevision_; }
     u64   transformRevision() const { return transformRevision_; }
     bool  hasDirtyTransforms() const { return allTransformsDirty_ || !dirtyTransformList_.empty(); }

@@ -7,8 +7,6 @@
 #include "editor/rescale.hpp"
 #include "editor/ungroup.hpp"
 
-#include <cstring>
-
 namespace frame {
 
 using namespace store_detail;

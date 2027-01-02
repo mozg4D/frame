@@ -2,7 +2,6 @@
 #include "geometry/boolean_kernel.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <limits>
 #include <span>

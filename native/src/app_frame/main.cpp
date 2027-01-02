@@ -2,7 +2,6 @@
 #include "editor/animation_edit.hpp"
 #include "viewport_tools.hpp"
 #include "mcp_bridge_client.hpp"
-#include "../mcp_hub/mcp_json.hpp"
 #include "editor/scene_creation.hpp"
 #include "editor/selection_tools.hpp"
 #include "editor/component_selection.hpp"
@@ -10,7 +9,6 @@
 #include "geometry/cage_resolver.hpp"
 #include "geometry/spline_font.hpp"
 #include "editor/spline_ops_edit.hpp"
-#include "editor/author_contract.hpp"
 #include "editor/scene_control_contract.hpp"
 #include "render/sample_count.hpp"
 #include <charconv>

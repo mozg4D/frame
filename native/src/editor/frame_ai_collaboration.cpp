@@ -591,11 +591,27 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         return false;
     };
 
+    struct HostParamSpec {
+        std::string             key;
+        std::string             unit;
+        fields::ValueKind       kind      = fields::ValueKind::Number;
+        bool                    readWrite = false;
+        bool                    unitKnown = false;
+        bool                    hasMin    = false;
+        bool                    hasMax    = false;
+        bool                    isInteger = false;
+        f64                     minVal    = 0.0;
+        f64                     maxVal    = 0.0;
+        std::vector<FrameValue> choices;
+    };
+
     struct FieldObservation {
-        fields::FieldClassification cls{};
-        std::string_view availability;
-        FrameValue rawValue{};
-        std::vector<std::string> choices;
+        fields::FieldClassification  cls{};
+        std::string_view             availability;
+        FrameValue                   rawValue{};
+        std::vector<std::string>     choices;
+        bool                         runtimeLoaded = true;
+        std::optional<HostParamSpec> hostSpec;
     };
     // Preflight and reference inspection only need the observed state.
     auto observeField = [&scene, meshes, isFieldAnimated, valueMatchesEnum](
@@ -648,8 +664,10 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         }
         return row;
     };
-    auto describeFields = [state](u64 generation, f64 observedFrame) {
-        return [epoch = state->collabDocEpoch, generation, observedFrame](const FieldRow& row, FrameValue& out) {
+    auto describeFields = [state](u64 generation, f64 observedFrame,
+                                  std::optional<std::string> epochOverride = std::nullopt) {
+        std::string epoch = epochOverride ? std::move(*epochOverride) : state->collabDocEpoch;
+        return [epoch = std::move(epoch), generation, observedFrame](const FieldRow& row, FrameValue& out) {
             using reply::field;
             const auto& obs = row.observed;
             const auto& cls = obs.cls;
@@ -658,13 +676,27 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             else if (obs.availability == "ambiguous-owner") obsIn.flags |= fields::kObsOwnerAmbiguous;
             if (cls.supported) obsIn.flags |= fields::kObsSupported;
             if (cls.isMetadata) obsIn.flags |= fields::kObsIsMetadata;
-            if (cls.spec) {
+            if (obs.hostSpec) {
+                const auto& hs = *obs.hostSpec;
+                obsIn.valueKind = static_cast<u32>(hs.kind);
+                obsIn.minVal = hs.minVal;
+                obsIn.maxVal = hs.maxVal;
+                if (hs.readWrite) obsIn.flags |= fields::kObsDeclaredRW;
+                if (cls.isAnimated) obsIn.flags |= fields::kObsAnimated;
+                if (obs.runtimeLoaded) obsIn.flags |= fields::kObsRuntimeLoaded;
+                if (hs.unitKnown) obsIn.flags |= fields::kObsUnitKnown;
+                if (hs.hasMin) obsIn.flags |= fields::kObsHasMin;
+                if (hs.hasMax) obsIn.flags |= fields::kObsHasMax;
+                if (hs.isInteger) obsIn.flags |= fields::kObsIsInteger;
+                if (obs.availability != "missing-value") obsIn.flags |= fields::kObsValuePresent;
+                if (obs.availability == "available") obsIn.flags |= fields::kObsValueValid;
+            } else if (cls.spec) {
                 obsIn.valueKind = static_cast<u32>(cls.spec->kind);
                 obsIn.minVal = cls.spec->minVal;
                 obsIn.maxVal = cls.spec->maxVal;
                 if (cls.spec->flags & fields::kFieldReadWrite) obsIn.flags |= fields::kObsDeclaredRW;
                 if (cls.isAnimated) obsIn.flags |= fields::kObsAnimated;
-                obsIn.flags |= fields::kObsRuntimeLoaded;
+                if (obs.runtimeLoaded) obsIn.flags |= fields::kObsRuntimeLoaded;
                 if (cls.spec->flags & fields::kFieldHasUnit) obsIn.flags |= fields::kObsUnitKnown;
                 if (cls.spec->flags & fields::kFieldHasMin) obsIn.flags |= fields::kObsHasMin;
                 if (cls.spec->flags & fields::kFieldHasMax) obsIn.flags |= fields::kObsHasMax;
@@ -678,7 +710,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const auto avail = static_cast<fields::FieldAvailability>(desc.availability);
             out.kind = FrameValue::Kind::Object;
             out.objectVal.clear();
-            out.objectVal.reserve(20);
+            out.objectVal.reserve(21);
             field(out, "owner", row.owner);
             field(out, "field", row.id);
             if (!desc.schemaAvailable) {
@@ -703,16 +735,34 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 field(out, "epoch", epoch);
                 field(out, "revision", generation);
             } else {
-                const auto& spec = *cls.spec;
-                field(out, "label", spec.key);
-                field(out, "type", spec.kind == fields::ValueKind::Boolean ? "boolean" :
-                                   spec.kind == fields::ValueKind::Number ? "number" : "string");
-                if (!obs.choices.empty()) {
-                    auto& choices = field(out, "enum", reply::array(obs.choices.size()));
-                    for (const auto& choice : obs.choices) reply::item(choices, choice);
+                const std::string_view label = obs.hostSpec ? std::string_view(obs.hostSpec->key) : cls.spec->key;
+                const std::string_view unit  = obs.hostSpec ? std::string_view(obs.hostSpec->unit) : cls.spec->unit;
+                field(out, "label", label);
+                if (obs.hostSpec && !obs.hostSpec->choices.empty()) {
+                    std::vector<std::string_view> tNames;
+                    for (const auto& c : obs.hostSpec->choices) {
+                        const std::string_view tn = (c.kind == FrameValue::Kind::String) ? "string" : "number";
+                        if (std::find(tNames.begin(), tNames.end(), tn) == tNames.end()) tNames.push_back(tn);
+                    }
+                    if (tNames.size() == 1u) {
+                        field(out, "type", tNames[0]);
+                    } else {
+                        auto& arr = field(out, "type", reply::array(tNames.size()));
+                        for (const auto tn : tNames) reply::item(arr, tn);
+                    }
+                    auto& choices = field(out, "enum", reply::array(obs.hostSpec->choices.size()));
+                    for (const auto& choice : obs.hostSpec->choices) reply::item(choices, choice);
+                } else {
+                    const auto vk = obs.hostSpec ? obs.hostSpec->kind : cls.spec->kind;
+                    field(out, "type", vk == fields::ValueKind::Boolean ? "boolean" :
+                                       vk == fields::ValueKind::Number  ? "number" : "string");
+                    if (!obs.choices.empty()) {
+                        auto& choices = field(out, "enum", reply::array(obs.choices.size()));
+                        for (const auto& choice : obs.choices) reply::item(choices, choice);
+                    }
                 }
                 const bool known = desc.unitKnown != 0u;
-                if (known) field(out, "unit", spec.unit);
+                if (known) field(out, "unit", unit);
                 else field(out, "unit", nullptr);
                 field(out, "unitKnown", known);
                 field(out, "access", fields::accessName(static_cast<fields::FieldAccess>(desc.access)));
@@ -734,20 +784,340 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         };
     };
 
-    bus.registerCommand(Operation::FieldsList,
-        [&scene, meshes, state, syncCollab, fieldGeneration, fieldRow, describeFields](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
+    auto valueMatchesHostChoices = [](const FrameValue& v, const std::vector<FrameValue>& choices) -> bool {
+        for (const auto& c : choices) {
+            if (v.kind != c.kind) continue;
+            if (v.kind == FrameValue::Kind::String && v.strVal == c.strVal) return true;
+            if (v.kind == FrameValue::Kind::Double && v.dblVal == c.dblVal) return true;
+        }
+        return false;
+    };
+
+    auto parseHostParamSpec = [](const FrameValue& entry, HostParamSpec& out) -> bool {
+        if (entry.kind != FrameValue::Kind::Object) return false;
+        const auto* keyV = entry.findKey("key");
+        const auto* kindV = entry.findKey("valueKind");
+        if (!keyV || keyV->kind != FrameValue::Kind::String || keyV->strVal.empty() || keyV->strVal == "object")
+            return false;
+        if (!fields::validateFieldIdUtf8("param:" + keyV->strVal)) return false;
+        if (!kindV || kindV->kind != FrameValue::Kind::String) return false;
+
+        HostParamSpec spec{};
+        spec.key = keyV->strVal;
+        if (kindV->strVal == "number") spec.kind = fields::ValueKind::Number;
+        else if (kindV->strVal == "boolean") spec.kind = fields::ValueKind::Boolean;
+        else if (kindV->strVal == "string") spec.kind = fields::ValueKind::String;
+        else if (kindV->strVal == "enum") spec.kind = fields::ValueKind::Enum;
+        else return false;
+
+        if (spec.kind == fields::ValueKind::Enum) {
+            const auto* enumV = entry.findKey("enum");
+            if (!enumV || enumV->kind != FrameValue::Kind::Array || enumV->arrayVal.empty()) return false;
+            spec.choices.reserve(enumV->arrayVal.size());
+            for (const auto& c : enumV->arrayVal) {
+                if (c.kind == FrameValue::Kind::String) {
+                    if (!fields::validateParamStringUtf8(c.strVal)) return false;
+                    spec.choices.push_back(c);
+                } else if (c.isNumber()) {
+                    const f64 n = c.asNumber();
+                    if (!std::isfinite(n)) return false;
+                    spec.choices.push_back(FrameValue::makeNumber(n));
+                } else {
+                    return false;
+                }
             }
+        }
+        spec.readWrite = entry.getBool("readWrite", false);
+        if (const auto* unitV = entry.findKey("unit"); unitV && unitV->kind == FrameValue::Kind::String) {
+            if (!fields::validateParamStringUtf8(unitV->strVal)) return false;
+            spec.unitKnown = entry.getBool("unitKnown", true);
+            if (spec.unitKnown) spec.unit = unitV->strVal;
+        }
+        if (const auto* minV = entry.findKey("minimum"); minV && minV->isNumber()) {
+            const f64 n = minV->asNumber();
+            if (!std::isfinite(n)) return false;
+            spec.hasMin = true;
+            spec.minVal = n;
+        }
+        if (const auto* maxV = entry.findKey("maximum"); maxV && maxV->isNumber()) {
+            const f64 n = maxV->asNumber();
+            if (!std::isfinite(n)) return false;
+            spec.hasMax = true;
+            spec.maxVal = n;
+        }
+        spec.isInteger = entry.getBool("integer", false);
+        out = std::move(spec);
+        return true;
+    };
+
+    auto parseHostFieldsHeader = [&scene, state, fieldGeneration](
+                                     const FrameValue& data, std::string& outEpoch, u64& outRev, f64& outObsFrame) -> bool {
+        if (data.kind != FrameValue::Kind::Object) return false;
+        if (const auto* epV = data.findKey("epoch")) {
+            if (epV->kind != FrameValue::Kind::String) return false;
+            outEpoch = epV->strVal;
+        } else {
+            outEpoch = state->collabDocEpoch;
+        }
+        if (const auto* revV = data.findKey("revision")) {
+            if (!revV->isNumber()) return false;
+            const f64 rv = revV->asNumber();
+            if (!std::isfinite(rv) || std::trunc(rv) != rv || rv < 0.0 || rv > 9007199254740990.0) return false;
+            outRev = static_cast<u64>(rv);
+        } else {
+            outRev = fieldGeneration();
+        }
+        if (const auto* frmV = data.findKey("observedFrame")) {
+            if (!frmV->isNumber()) return false;
+            const f64 fv = frmV->asNumber();
+            if (!std::isfinite(fv)) return false;
+            outObsFrame = fv;
+        } else {
+            outObsFrame = scene.animation().timeline().currentFrame;
+        }
+        return true;
+    };
+
+    auto hostFieldRow = [&scene, valueMatchesEnum, valueMatchesHostChoices, parseHostParamSpec](
+                            const FrameValue& ownerObj, EntityId fallbackEid,
+                            const std::string& ownerHex, std::string id) -> FieldRow {
+        FieldRow row{ownerHex, std::move(id), {}};
+        auto& obs = row.observed;
+        if (ownerObj.kind != FrameValue::Kind::Object) {
+            obs.availability = "missing-owner";
+            return row;
+        }
+        const std::string status = ownerObj.getString("status");
+        if (status == "ambiguous") {
+            obs.availability = "ambiguous-owner";
+            return row;
+        }
+        if (status != "ok") {
+            obs.availability = "missing-owner";
+            return row;
+        }
+        if (row.id == "name" || row.id == "visible") {
+            obs.cls = fields::classifyField("", row.id, false, false, false);
+            obs.availability = "available";
+            if (row.id == "name") {
+                if (const auto* nv = ownerObj.findKey("name"); nv && nv->kind == FrameValue::Kind::String) {
+                    obs.rawValue = *nv;
+                } else if (fallbackEid.isValid() && scene.isAlive(fallbackEid)) {
+                    reply::assign(obs.rawValue, scene.names()[scene.toDense(fallbackEid)]);
+                } else {
+                    reply::assign(obs.rawValue, "");
+                }
+            } else {
+                if (const auto* vv = ownerObj.findKey("visible"); vv && vv->kind == FrameValue::Kind::Bool) {
+                    obs.rawValue = *vv;
+                } else if (fallbackEid.isValid() && scene.isAlive(fallbackEid)) {
+                    reply::assign(obs.rawValue, (scene.flags()[scene.toDense(fallbackEid)] & kEntityVisible) != 0u);
+                } else {
+                    reply::assign(obs.rawValue, true);
+                }
+            }
+            return row;
+        }
+        if (!row.id.starts_with("param:") || !fields::validateFieldIdUtf8(row.id)) {
+            obs.availability = "unsupported-field";
+            return row;
+        }
+        const std::string_view paramKey = std::string_view(row.id).substr(6);
+        if (paramKey.empty() || paramKey == "object" || ownerObj.getBool("ignoredPlugin", false)) {
+            obs.availability = "unsupported-field";
+            return row;
+        }
+        const bool isPlugin = ownerObj.getBool("isPlugin", false);
+        obs.runtimeLoaded = ownerObj.getBool("runtimeLoaded", !isPlugin);
+        bool isAnim = false;
+        if (const auto* animV = ownerObj.findKey("animated"); animV && animV->kind == FrameValue::Kind::Array) {
+            for (const auto& el : animV->arrayVal) {
+                if (el.kind == FrameValue::Kind::String && el.strVal == row.id) {
+                    isAnim = true;
+                    break;
+                }
+            }
+        }
+        const auto readParamScalar = [&](std::string_view key, FrameValue& dst, bool& present) -> bool {
+            present = false;
+            const auto* paramsV = ownerObj.findKey("params");
+            if (!paramsV || paramsV->kind != FrameValue::Kind::Object) return false;
+            const auto* valV = paramsV->findKey(key);
+            if (!valV) return false;
+            present = true;
+            if (valV->kind == FrameValue::Kind::Null || valV->kind == FrameValue::Kind::Undefined) return false;
+            if (valV->kind == FrameValue::Kind::Int) {
+                dst = FrameValue::makeNumber(static_cast<f64>(valV->intVal));
+                return true;
+            }
+            if (valV->kind == FrameValue::Kind::Bool ||
+                valV->kind == FrameValue::Kind::Double ||
+                valV->kind == FrameValue::Kind::String) {
+                dst = *valV;
+                return true;
+            }
+            return false;
+        };
+
+        if (const auto* schemaV = ownerObj.findKey("schema"); schemaV && schemaV->kind == FrameValue::Kind::Array) {
+            HostParamSpec hspec{};
+            bool found = false;
+            for (const auto& entry : schemaV->arrayVal) {
+                if (entry.kind == FrameValue::Kind::Object && entry.getString("key") == paramKey &&
+                    parseHostParamSpec(entry, hspec)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                obs.availability = "unsupported-field";
+                return row;
+            }
+            const bool writable = hspec.readWrite && !isAnim;
+            obs.cls.supported = true;
+            obs.cls.isMetadata = false;
+            obs.cls.isAnimated = isAnim;
+            obs.cls.isReadWrite = writable;
+            obs.cls.schemaAvail = true;
+            obs.cls.access = writable ? fields::FieldAccess::ReadWrite : fields::FieldAccess::ReadOnly;
+            obs.cls.phase = writable ? fields::FieldPhase::Authoring : fields::FieldPhase::Current;
+            obs.cls.kind = hspec.kind;
+            if (hspec.readWrite && isAnim) obs.cls.unavailableReason = "animated-field";
+
+            bool present = false;
+            const bool gotScalar = readParamScalar(hspec.key, obs.rawValue, present);
+            if (!present) {
+                obs.availability = "missing-value";
+            } else if (!gotScalar) {
+                obs.availability = "invalid-value";
+            } else {
+                const bool validType = !hspec.choices.empty()
+                    ? valueMatchesHostChoices(obs.rawValue, hspec.choices)
+                    : (hspec.kind == fields::ValueKind::Boolean ? obs.rawValue.kind == FrameValue::Kind::Bool
+                     : hspec.kind == fields::ValueKind::Number  ? (obs.rawValue.kind == FrameValue::Kind::Double && std::isfinite(obs.rawValue.dblVal))
+                     : (obs.rawValue.kind == FrameValue::Kind::String && fields::validateParamStringUtf8(obs.rawValue.strVal)));
+                obs.availability = validType ? "available" : "invalid-value";
+            }
+            obs.hostSpec = std::move(hspec);
+            return row;
+        }
+
+        const std::string typeName = ownerObj.getString("type");
+        obs.cls = fields::classifyField(typeName, row.id, false, isAnim, false);
+        if (!obs.cls.supported) {
+            obs.availability = "unsupported-field";
+            return row;
+        }
+        const auto& spec = *obs.cls.spec;
+        std::string hwType;
+        if (spec.flags & fields::kFieldDynHwSize) {
+            SplineShapeType st = SplineShapeType::Nut;
+            if (typeName == "washer") st = SplineShapeType::Washer;
+            else if (typeName == "bolt") st = SplineShapeType::Bolt;
+            std::string_view rawType;
+            if (const auto* htV = ownerObj.findKey("hardwareType"); htV && htV->kind == FrameValue::Kind::String) {
+                rawType = htV->strVal;
+            } else if (const auto* paramsV = ownerObj.findKey("params"); paramsV && paramsV->kind == FrameValue::Kind::Object) {
+                if (const auto* tv = paramsV->findKey("type"); tv && tv->kind == FrameValue::Kind::String) {
+                    rawType = tv->strVal;
+                }
+            }
+            if (!rawType.empty()) {
+                const auto validTypes = parametric::hardwareTypesForShape(st);
+                if (std::find(validTypes.begin(), validTypes.end(), rawType) != validTypes.end()) {
+                    hwType = std::string(rawType);
+                }
+            }
+        }
+        const bool hasChoices = fields::resolveParamChoices(typeName, spec, hwType, obs.choices);
+        bool present = false;
+        const bool gotScalar = readParamScalar(spec.key, obs.rawValue, present);
+        if (!present) {
+            obs.availability = "missing-value";
+        } else if (!gotScalar) {
+            obs.availability = "invalid-value";
+        } else {
+            const bool validType = hasChoices
+                ? valueMatchesEnum(obs.rawValue, obs.choices)
+                : (spec.kind == fields::ValueKind::Boolean ? obs.rawValue.kind == FrameValue::Kind::Bool
+                 : spec.kind == fields::ValueKind::Number  ? (obs.rawValue.kind == FrameValue::Kind::Double && std::isfinite(obs.rawValue.dblVal))
+                 : (obs.rawValue.kind == FrameValue::Kind::String && fields::validateParamStringUtf8(obs.rawValue.strVal)));
+            obs.availability = validType ? "available" : "invalid-value";
+        }
+        return row;
+    };
+
+    bus.registerCommand(Operation::FieldsList,
+        [&scene, meshes, state, syncCollab, fieldGeneration, fieldRow, describeFields,
+         parseHostFieldsHeader, hostFieldRow](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const auto* owner = CommandBus::getArg<std::string>(args, "owner");
-            if (!author_rules::isValidHex32(*owner)) {
+            if (!owner || !author_rules::isValidHex32(*owner)) {
                 return {false, "Canonical native owner hash required", {}, "INVALID_ARGUMENT"};
             }
             const auto guid = Guid128::fromHex(*owner);
             const EntityId id = guid ? scene.findByGuid(*guid) : EntityId::invalid();
             if (!id.isValid() || !scene.isAlive(id)) {
                 return {false, "Native owner is missing", {}, "NOT_FOUND"};
+            }
+            if (!meshes && state->effects) {
+                auto* fx = state->effects;
+                const u32 rSlot = fx->nextRequestSlot();
+                auto* rep = fx->replyFor(rSlot);
+                if (!rep) {
+                    auto ownersReq = reply::array(1);
+                    reply::item(ownersReq, *owner);
+                    fx->queueRequest(rSlot, reply::record({
+                        {"phase", "query"},
+                        {"owners", std::move(ownersReq)},
+                        {"allFields", true},
+                        {"fields", reply::array()}
+                    }));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!rep->ok) return finishHostReply(*rep);
+                std::string liveEpoch;
+                u64 liveRev = 0u;
+                f64 liveObsFrame = 0.0;
+                if (!parseHostFieldsHeader(rep->data, liveEpoch, liveRev, liveObsFrame)) {
+                    return {false, "Invalid fields query reply", {}, "INVALID_ARGUMENT"};
+                }
+                const auto* ownersV = rep->data.findKey("owners");
+                if (!ownersV || ownersV->kind != FrameValue::Kind::Array || ownersV->arrayVal.size() != 1u ||
+                    ownersV->arrayVal[0].kind != FrameValue::Kind::Object) {
+                    return {false, "Invalid fields query owners reply", {}, "INVALID_ARGUMENT"};
+                }
+                const auto& ownerObj = ownersV->arrayVal[0];
+                const std::string status = ownerObj.getString("status");
+                if (status == "missing") return {false, "Native owner is missing", {}, "NOT_FOUND"};
+                if (status == "ambiguous") return {false, "Ambiguous native owner", {}, "NOT_FOUND"};
+                if (status != "ok") return {false, "Invalid fields query owner status", {}, "INVALID_ARGUMENT"};
+
+                auto out = reply::object(2);
+                reply::field(out, "owner", *owner);
+                auto& fieldsOut = reply::field(out, "fields", reply::array());
+                const auto describe = describeFields(liveRev, liveObsFrame, std::move(liveEpoch));
+                auto appendHost = [&](std::string fid) {
+                    const auto row = hostFieldRow(ownerObj, id, *owner, std::move(fid));
+                    if (row.observed.cls.supported) describe(row, fieldsOut.arrayVal.emplace_back());
+                };
+                appendHost("name");
+                appendHost("visible");
+                if (!ownerObj.getBool("ignoredPlugin", false)) {
+                    if (const auto* schemaV = ownerObj.findKey("schema"); schemaV && schemaV->kind == FrameValue::Kind::Array) {
+                        for (const auto& entry : schemaV->arrayVal) {
+                            if (entry.kind != FrameValue::Kind::Object) continue;
+                            const auto* keyV = entry.findKey("key");
+                            if (!keyV || keyV->kind != FrameValue::Kind::String || keyV->strVal.empty()) continue;
+                            appendHost("param:" + keyV->strVal);
+                        }
+                    } else {
+                        const std::string typeName = ownerObj.getString("type");
+                        for (const auto& spec : fields::nativeParamsForType(typeName))
+                            appendHost("param:" + std::string(spec.key));
+                    }
+                }
+                return CommandResult::data(std::move(out));
             }
             const u64 curRev = fieldGeneration();
             const f64 obsFrame = scene.animation().timeline().currentFrame;
@@ -772,10 +1142,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(Operation::FieldsRead,
-        [&scene, meshes, state, syncCollab, fieldGeneration, fieldRow, describeFields](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
+        [&scene, meshes, state, syncCollab, fieldGeneration, fieldRow, describeFields,
+         parseHostFieldsHeader, hostFieldRow](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const auto* owner = CommandBus::getArg<std::string>(args, "owner");
             const auto* field = CommandBus::getArg<std::string>(args, "field");
@@ -790,6 +1158,47 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (!eid.isValid() || !scene.isAlive(eid)) {
                 return {false, "Native owner is missing", {}, "NOT_FOUND"};
             }
+            if (!meshes && state->effects) {
+                auto* fx = state->effects;
+                const u32 rSlot = fx->nextRequestSlot();
+                auto* rep = fx->replyFor(rSlot);
+                if (!rep) {
+                    auto ownersReq = reply::array(1);
+                    reply::item(ownersReq, *owner);
+                    auto fieldsReq = reply::array(1);
+                    reply::item(fieldsReq, *field);
+                    fx->queueRequest(rSlot, reply::record({
+                        {"phase", "query"},
+                        {"owners", std::move(ownersReq)},
+                        {"allFields", false},
+                        {"fields", std::move(fieldsReq)}
+                    }));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!rep->ok) return finishHostReply(*rep);
+                std::string liveEpoch;
+                u64 liveRev = 0u;
+                f64 liveObsFrame = 0.0;
+                if (!parseHostFieldsHeader(rep->data, liveEpoch, liveRev, liveObsFrame)) {
+                    return {false, "Invalid fields query reply", {}, "INVALID_ARGUMENT"};
+                }
+                const auto* ownersV = rep->data.findKey("owners");
+                if (!ownersV || ownersV->kind != FrameValue::Kind::Array || ownersV->arrayVal.size() != 1u ||
+                    ownersV->arrayVal[0].kind != FrameValue::Kind::Object) {
+                    return {false, "Invalid fields query owners reply", {}, "INVALID_ARGUMENT"};
+                }
+                const auto& ownerObj = ownersV->arrayVal[0];
+                const std::string status = ownerObj.getString("status");
+                if (status == "missing") return {false, "Native owner is missing", {}, "NOT_FOUND"};
+                if (status == "ambiguous") return {false, "Ambiguous native owner", {}, "NOT_FOUND"};
+                if (status != "ok") return {false, "Invalid fields query owner status", {}, "INVALID_ARGUMENT"};
+
+                const auto row = hostFieldRow(ownerObj, eid, *owner, *field);
+                if (!row.observed.cls.supported) return {false, "Unsupported native field", {}, "UNSUPPORTED"};
+                FrameValue out;
+                describeFields(liveRev, liveObsFrame, std::move(liveEpoch))(row, out);
+                return CommandResult::data(std::move(out));
+            }
             const u64 curRev = fieldGeneration();
             const f64 obsFrame = scene.animation().timeline().currentFrame;
             const auto row = fieldRow(eid, *owner, *field);
@@ -800,10 +1209,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         });
 
     bus.registerCommand(Operation::FieldsReadBatch,
-        [&scene, meshes, state, syncCollab, fieldGeneration, fieldRow, describeFields](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
+        [&scene, meshes, state, syncCollab, fieldGeneration, fieldRow, describeFields,
+         parseHostFieldsHeader, hostFieldRow](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const ValueArgument readsInput{args, "reads"};
             if (!readsInput) return {false, "Invalid field batch", {}, "INVALID_ARGUMENT"};
@@ -823,7 +1230,83 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     return {false, "Invalid field batch item", {}, "INVALID_ARGUMENT"};
                 }
             }
-            if (const auto* ep = CommandBus::getArg<std::string>(args, "epoch"); ep && *ep != state->collabDocEpoch) {
+            const auto* ep = CommandBus::getArg<std::string>(args, "epoch");
+            if (!meshes && state->effects) {
+                std::unordered_map<std::string_view, size_t> ownerSlots;
+                ownerSlots.reserve(arr.arrayVal.size());
+                std::vector<EntityId> queriedEids;
+                queriedEids.reserve(arr.arrayVal.size());
+                auto ownersReq = reply::array();
+                std::unordered_set<std::string_view> seenFields;
+                seenFields.reserve(arr.arrayVal.size());
+                auto fieldsReq = reply::array();
+
+                for (const auto& item : arr.arrayVal) {
+                    const std::string& ow = item.findKey("owner")->strVal;
+                    const std::string& fld = item.findKey("field")->strVal;
+                    if (seenFields.insert(fld).second) reply::item(fieldsReq, fld);
+                    if (ownerSlots.contains(ow)) continue;
+                    const auto guid = Guid128::fromHex(ow);
+                    const EntityId eid = guid ? scene.findByGuid(*guid) : EntityId::invalid();
+                    if (eid.isValid() && scene.isAlive(eid)) {
+                        ownerSlots.emplace(ow, queriedEids.size());
+                        queriedEids.push_back(eid);
+                        reply::item(ownersReq, ow);
+                    }
+                }
+                auto* fx = state->effects;
+                const u32 rSlot = fx->nextRequestSlot();
+                auto* rep = fx->replyFor(rSlot);
+                if (!rep) {
+                    auto req = reply::record({
+                        {"phase", "query"},
+                        {"owners", std::move(ownersReq)},
+                        {"allFields", false},
+                        {"fields", std::move(fieldsReq)}
+                    });
+                    if (ep) reply::field(req, "epoch", *ep);
+                    fx->queueRequest(rSlot, std::move(req));
+                    return CommandResult::suspendForHostEffects();
+                }
+                if (!rep->ok) return finishHostReply(*rep);
+                std::string liveEpoch;
+                u64 liveRev = 0u;
+                f64 liveObsFrame = 0.0;
+                if (!parseHostFieldsHeader(rep->data, liveEpoch, liveRev, liveObsFrame)) {
+                    return {false, "Invalid fields query reply", {}, "INVALID_ARGUMENT"};
+                }
+                if (ep && *ep != liveEpoch) {
+                    return {false, "Field observation epoch changed", {}, "CONFLICT"};
+                }
+                const auto* ownersV = rep->data.findKey("owners");
+                if (!ownersV || ownersV->kind != FrameValue::Kind::Array ||
+                    ownersV->arrayVal.size() != queriedEids.size()) {
+                    return {false, "Invalid fields query owners reply", {}, "INVALID_ARGUMENT"};
+                }
+                auto out = reply::object(3);
+                reply::field(out, "epoch", liveEpoch);
+                reply::field(out, "observedFrame", liveObsFrame);
+                reply::field(out, "items", reply::array());
+                std::vector<FieldRow> rows;
+                rows.reserve(arr.arrayVal.size());
+                for (const auto& item : arr.arrayVal) {
+                    const std::string& ow = item.findKey("owner")->strVal;
+                    const std::string& fld = item.findKey("field")->strVal;
+                    const auto it = ownerSlots.find(ow);
+                    if (it == ownerSlots.end()) {
+                        FieldRow missingRow{ow, fld, {}};
+                        missingRow.observed.availability = "missing-owner";
+                        rows.push_back(std::move(missingRow));
+                    } else {
+                        rows.push_back(hostFieldRow(ownersV->arrayVal[it->second], queriedEids[it->second], ow, fld));
+                    }
+                }
+                auto result = CommandResult::data(std::move(out));
+                result.value->bind(result.value->root, "items", std::move(rows),
+                                   describeFields(liveRev, liveObsFrame, std::move(liveEpoch)));
+                return result;
+            }
+            if (ep && *ep != state->collabDocEpoch) {
                 return {false, "Field observation epoch changed", {}, "CONFLICT"};
             }
             const u64 curRev = fieldGeneration();

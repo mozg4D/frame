@@ -1334,9 +1334,6 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
 
     bus.registerCommand(Operation::StockAudit,
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
-            if (!meshes && state->effects) {
-                return suspendHostCommand(*state, scene, args);
-            }
             refreshTransforms(scene, *state);
 
             const f64 cutterAllow = CommandBus::getArg<f64>(args, "cutterAllowance")
@@ -1345,29 +1342,42 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 ? *CommandBus::getArg<f64>(args, "edgeAllowance") : 0.0;
             const bool checkEdge = CommandBus::getArg<bool>(args, "checkSheetEdge")
                 ? *CommandBus::getArg<bool>(args, "checkSheetEdge") : false;
+            if (!std::isfinite(cutterAllow) || cutterAllow < 0.0 ||
+                !std::isfinite(edgeAllow) || edgeAllow < 0.0) {
+                return {false, "cutterAllowance and edgeAllowance must be finite and nonnegative", {}, "INVALID_ARGUMENT"};
+            }
             std::vector<u32> roots;
             bool discover = true;
             const auto addSheetCandidate = [&](EntityId root) { roots.push_back(scene.toDense(root)); };
             if (auto it = args.find("sheets"); it != args.end() && !std::holds_alternative<std::monostate>(it->second)) {
                 discover = false;
                 if (const auto* eid = std::get_if<EntityId>(&it->second)) {
+                    if (!eid->isValid() || !scene.isAlive(*eid))
+                        return {false, "Unknown stock sheet entity", {}, "NOT_FOUND"};
                     addSheetCandidate(*eid);
                 } else if (const auto* list = std::get_if<std::vector<EntityId>>(&it->second)) {
-                    for (EntityId e : *list) addSheetCandidate(e);
+                    for (EntityId e : *list) {
+                        if (!e.isValid() || !scene.isAlive(e))
+                            return {false, "Unknown stock sheet entity", {}, "NOT_FOUND"};
+                        addSheetCandidate(e);
+                    }
                 } else if (const ValueArgument input{it->second}) {
                     const auto& j = input.value();
                     if (j.kind == FrameValue::Kind::Array) {
                         for (const auto& el : j.arrayVal) {
-                            if (el.kind != FrameValue::Kind::String) return {false, "sheets elements must be strings"};
+                            if (el.kind != FrameValue::Kind::String)
+                                return {false, "sheets elements must be strings", {}, "INVALID_ARGUMENT"};
                             const EntityId e = resolveArgumentOwner(scene, el.strVal);
-                            if (!e.isValid()) return {false, "Unknown stock sheet entity: " + el.strVal};
+                            if (!e.isValid())
+                                return {false, "Unknown stock sheet entity: " + el.strVal, {}, "NOT_FOUND"};
                             addSheetCandidate(e);
                         }
                     } else {
                         const auto* s = input.literal();
-                        if (!s) return {false, "Invalid sheets"};
+                        if (!s) return {false, "Invalid sheets", {}, "INVALID_ARGUMENT"};
                         const EntityId e = resolveArgumentOwner(scene, *s);
-                        if (!e.isValid()) return {false, "Unknown stock sheet entity: " + *s};
+                        if (!e.isValid())
+                            return {false, "Unknown stock sheet entity: " + *s, {}, "NOT_FOUND"};
                         addSheetCandidate(e);
                     }
                 }
@@ -1379,16 +1389,62 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 const auto id = scene.entityIds()[i];
                 tree[i] = {scene.parentSlots()[i], scene.siblingOrderOf(id), 0};
                 const auto* ref = scene.kinds()[i] == EntityKind::Instance ? scene.instanceParams(id) : nullptr;
-                const u32 source = ref && ref->sourceGuid.isValid() ? scene.toDense(scene.findByGuid(ref->sourceGuid)) : kInvalidU32;
+                const EntityId srcId = ref && ref->sourceGuid.isValid() ? scene.findByGuid(ref->sourceGuid) : EntityId::invalid();
+                const u32 source = (srcId.isValid() && scene.isAlive(srcId)) ? scene.toDense(srcId) : kInvalidU32;
                 stock[i] = stockRow(scene.kinds()[i], (scene.flags()[i] & kEntityEnabled) != 0, source);
             }
             StockLayout layout;
             if (!layout.project(tree, stock, roots, discover))
                 return {false, "Invalid stock hierarchy", {}, "INVALID_ARGUMENT"};
+
+            const bool wasmHost = (!meshes && state->effects != nullptr);
+            const FrameValue* hostCages = nullptr;
+            const FrameValue* hostOccs = nullptr;
+            if (wasmHost) {
+                auto cageIds = reply::array();
+                auto occurrenceIds = reply::array();
+                for (const auto [slot, fields] : layout.reads()) {
+                    if (fields & StockRead::Cage)
+                        reply::item(cageIds, scene.guids()[slot].toHex());
+                    if (fields & StockRead::Occurrences)
+                        reply::item(occurrenceIds, scene.guids()[slot].toHex());
+                }
+                if (!cageIds.arrayVal.empty() || !occurrenceIds.arrayVal.empty()) {
+                    auto* fx = state->effects;
+                    const u32 rSlot = fx->nextRequestSlot();
+                    auto* rep = fx->replyFor(rSlot);
+                    if (!rep) {
+                        fx->queueRequest(rSlot, reply::record({
+                            {"phase", "query"},
+                            {"cageIds", std::move(cageIds)},
+                            {"occurrenceIds", std::move(occurrenceIds)}
+                        }));
+                        return CommandResult::suspendForHostEffects();
+                    }
+                    if (!rep->ok) return finishHostReply(*rep);
+                    if (rep->data.kind != FrameValue::Kind::Object)
+                        return {false, "Invalid stock audit query reply", {}, "INVALID_ARGUMENT"};
+                    if (!cageIds.arrayVal.empty()) {
+                        hostCages = rep->data.findKey("cages");
+                        if (!hostCages || hostCages->kind != FrameValue::Kind::Array ||
+                            hostCages->arrayVal.size() != cageIds.arrayVal.size())
+                            return {false, "Invalid stock audit cages reply", {}, "INVALID_ARGUMENT"};
+                    }
+                    if (!occurrenceIds.arrayVal.empty()) {
+                        hostOccs = rep->data.findKey("occurrences");
+                        if (!hostOccs || hostOccs->kind != FrameValue::Kind::Array ||
+                            hostOccs->arrayVal.size() != occurrenceIds.arrayVal.size())
+                            return {false, "Invalid stock audit occurrences reply", {}, "INVALID_ARGUMENT"};
+                    }
+                }
+            }
+
             std::vector<StockData> data(layout.reads().size());
             std::vector<u32> counts;
             std::deque<SplineCageData> generated;
             size_t index = 0;
+            size_t cageIdx = 0;
+            size_t occIdx = 0;
             for (const auto [slot, fields] : layout.reads()) {
                 auto& item = data[index++];
                 const auto owner = scene.entityIds()[slot];
@@ -1399,24 +1455,63 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 }
                 if (fields & StockRead::Pivot) item.pivot = scene.pivotFrames()[slot].millimetres();
                 if (fields & StockRead::Occurrences) {
-                    if (counts.empty()) {
-                        std::vector<EvaluatedOccurrence> occurrences;
-                        scene.collectEvaluatedOccurrences(occurrences, false);
-                        counts.resize(scene.count());
-                        for (const auto& occ : occurrences)
-                            if (const auto source = scene.toDense(occ.sourceId); source < counts.size()) ++counts[source];
+                    if (wasmHost) {
+                        const auto& el = hostOccs->arrayVal[occIdx++];
+                        const f64 num = el.asNumber(-1.0);
+                        if (!el.isNumber() || !std::isfinite(num) || std::trunc(num) != num ||
+                            num < 0.0 || num > static_cast<f64>(std::numeric_limits<u32>::max()))
+                            return {false, "Invalid stock occurrence count", {}, "INVALID_ARGUMENT"};
+                        item.occurrences = static_cast<u32>(num);
+                    } else {
+                        if (counts.empty()) {
+                            std::vector<EvaluatedOccurrence> occurrences;
+                            scene.collectEvaluatedOccurrences(occurrences, false);
+                            counts.resize(scene.count());
+                            for (const auto& occ : occurrences)
+                                if (const auto source = scene.toDense(occ.sourceId); source < counts.size()) ++counts[source];
+                        }
+                        item.occurrences = counts[slot];
                     }
-                    item.occurrences = counts[slot];
                 }
                 if (fields & StockRead::Cage) {
-                    if (const auto* ps = scene.paramSplineDesc(owner)) {
+                    if (wasmHost) {
+                        const auto& el = hostCages->arrayVal[cageIdx++];
+                        if (el.kind == FrameValue::Kind::Null || el.kind == FrameValue::Kind::Undefined) {
+                            item.cage = nullptr;
+                        } else if (el.kind == FrameValue::Kind::TypedBytes && el.typedVal.arrayKind == 0u) {
+                            if (el.typedVal.bytes.empty()) {
+                                item.cage = nullptr;
+                            } else {
+                                SplineAuthoringBlob blob{};
+                                std::string decErr;
+                                if (!decodeSplineBlob(el.typedVal.bytes, blob, &decErr)) {
+                                    return {false, decErr.empty() ? "Invalid stock cage data" : decErr, {}, "INVALID_ARGUMENT"};
+                                }
+                                if (blob.data) {
+                                    generated.push_back(std::move(*blob.data));
+                                    item.cage = &generated.back();
+                                } else if (parametric::isParamSplineType(blob.type)) {
+                                    const auto ps = parametric::paramSplineFromSplineBlob(blob, 1.0);
+                                    auto& cage = generated.emplace_back();
+                                    parametric::generateParamSpline(ps, cage);
+                                    item.cage = &cage;
+                                } else {
+                                    item.cage = nullptr;
+                                }
+                            }
+                        } else {
+                            return {false, "Invalid stock cage payload", {}, "INVALID_ARGUMENT"};
+                        }
+                    } else if (const auto* ps = scene.paramSplineDesc(owner)) {
                         auto& cage = generated.emplace_back();
                         parametric::generateParamSpline(*ps, cage);
                         item.cage = &cage;
-                    } else if (const auto* sd = scene.splineData(owner)) item.cage = &sd->cage;
+                    } else if (const auto* sd = scene.splineData(owner)) {
+                        item.cage = &sd->cage;
+                    }
                 }
             }
-            return layout.audit(data, 1000.0, cutterAllow, edgeAllow, checkEdge);
+            return layout.audit(data, wasmHost ? 1.0 : 1000.0, cutterAllow, edgeAllow, checkEdge);
         });
 
     bus.registerCommand(Operation::DiagnosticsNormals,

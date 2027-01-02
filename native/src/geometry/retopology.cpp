@@ -331,7 +331,7 @@ void reduceProxy(std::span<const Vec3f> p, std::vector<u32>& indices, u32 target
             }
             // A triangulated disk needs at least B - 2 faces for B boundary
             // vertices. Lock them whenever the requested patch permits it.
-            keepBorder = !display && std::count(boundary.begin(), boundary.end(), u8{1}) <= target + 2;
+            keepBorder = !display && static_cast<u64>(std::count(boundary.begin(), boundary.end(), u8{1})) <= static_cast<u64>(target) + 2u;
             first = false;
         }
         candidates.clear();

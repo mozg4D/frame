@@ -279,7 +279,7 @@ struct InverseOptions {
 };
 
 struct InverseResult {
-    std::vector<f64> values;
+    std::vector<f64> values{};
     u32              iterations = 0u;
     f64              error      = 0.0;
     bool             converged  = false;
@@ -417,8 +417,8 @@ struct SkeletonBakedPose {
 };
 
 struct SkeletonBakeResult {
-    std::vector<SkeletonBakedPose> poses;
-    std::vector<f64> frames;
+    std::vector<SkeletonBakedPose> poses{};
+    std::vector<f64> frames{};
     const char* error = nullptr;
 
     // Piecewise-linear tent with explicit clip endpoints. Each key is
