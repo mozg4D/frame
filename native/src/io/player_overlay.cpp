@@ -217,10 +217,6 @@ bool lookupEmbeddedAsset(std::string_view relPath, std::vector<u8>& outBytes) {
     return false;
 }
 
-u64 overlayFnv1a64(std::span<const u8> data, u64 seed) {
-    return fnv1a64(data, seed);
-}
-
 bool OverlayInfo::hasBlock(std::string_view blockName) const {
     return findBlock(blockName) != nullptr;
 }

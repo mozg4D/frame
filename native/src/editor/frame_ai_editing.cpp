@@ -1085,6 +1085,36 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             comp_sel::SetOp opEnum = comp_sel::SetOp::Replace;
             if (!comp_sel::parseSetOp(opStr, opEnum))
                 return {false, std::string(comp_sel::statusMessage(comp_sel::Status::InvalidOp)), {}, "INVALID_ARGUMENT"};
+            if (!meshes && state->effects) {
+                bool hasView = false;
+                i64 viewIdx = 0;
+                if (const auto* vp = CommandBus::getArg<i64>(args, "view")) {
+                    hasView = true;
+                    viewIdx = *vp;
+                } else if (const auto* vu = CommandBus::getArg<u32>(args, "view")) {
+                    hasView = true;
+                    viewIdx = static_cast<i64>(*vu);
+                } else if (args.contains("view")) {
+                    return {false, "Unknown view instance", {}, "INVALID_ARGUMENT"};
+                }
+                if (hasView && viewIdx < 0) {
+                    return {false, "Unknown view instance", {}, "INVALID_ARGUMENT"};
+                }
+                const char* opName = opEnum == comp_sel::SetOp::Add ? "add"
+                                   : opEnum == comp_sel::SetOp::Toggle ? "toggle"
+                                   : "replace";
+                return requestHost(*state, [&] {
+                    auto params = reply::record({
+                        {"phase", "apply"},
+                        {"x", x},
+                        {"y", y},
+                        {"operation", opName},
+                        {"connected", connected},
+                    });
+                    if (hasView) reply::field(params, "view", viewIdx);
+                    return params;
+                });
+            }
             const auto componentPick = [&](EntityId owner, std::vector<std::string> picked) {
                 pullLiveComponentSelection(scene, state);
                 const bool hit = owner.isValid();
@@ -1112,15 +1142,6 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
 
             auto [cam, vw, vh] = activePane(*state);
             cam.updateMatrices(static_cast<f32>(vw) / static_cast<f32>(vh), {});
-
-            if (!meshes && state->effects) {
-                return requestHost(*state, [&] {
-                    auto params = commandArgsToFrameValue(scene, args);
-                    params.set("operation", hash::FrameValue::makeString(opStr));
-                    params.set("connected", hash::FrameValue::makeBool(connected));
-                    return params;
-                });
-            }
             // Component mode picking on active editable Mesh or Spline
             if (modeEnum != comp_sel::Mode::Object) {
                 EntityId target = scene.selectedEntity();
@@ -1360,23 +1381,30 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             if (!comp_sel::parseSetOp(opStr, opEnum)) {
                 return {false, std::string(comp_sel::statusMessage(comp_sel::Status::InvalidOp)), {}, "INVALID_ARGUMENT"};
             }
-
-            JobSystem jobs(1);
-            scene.evaluateHierarchy(jobs);
-
-            auto [cam, vw, vh] = activePane(*state);
             if (!meshes && state->effects) {
                 if (!std::isfinite(nums[0]) || !std::isfinite(nums[1]) ||
                     !std::isfinite(nums[2]) || !std::isfinite(nums[3]) ||
                     nums[0] == nums[2] || nums[1] == nums[3]) {
                     return {false, "Selection rectangle must be finite and non-empty", {}, "INVALID_ARGUMENT"};
                 }
+                const char* opName = opEnum == comp_sel::SetOp::Add ? "add"
+                                   : opEnum == comp_sel::SetOp::Toggle ? "toggle"
+                                   : "replace";
                 return requestHost(*state, [&] {
-                    auto params = commandArgsToFrameValue(scene, args);
-                    params.set("operation", hash::FrameValue::makeString(opStr));
-                    return params;
+                    auto rect = reply::array(4);
+                    for (f64 v : nums) reply::item(rect, v);
+                    return reply::record({
+                        {"phase", "apply"},
+                        {"rect", std::move(rect)},
+                        {"operation", opName},
+                    });
                 });
             }
+
+            JobSystem jobs(1);
+            scene.evaluateHierarchy(jobs);
+
+            auto [cam, vw, vh] = activePane(*state);
             const comp_sel::Status rectSt = comp_sel::validateSelectionRect(
                 nums[0], nums[1], nums[2], nums[3], 0.0, 0.0, static_cast<f64>(vw), static_cast<f64>(vh));
             if (rectSt != comp_sel::Status::Ok) {
@@ -1672,6 +1700,11 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
 
     const auto numericTransform = [&scene, meshes, state, readDouble, resolveEditableSpline,
                                    captureCompSel, commitMeshUndo](const CommandArgs& args) -> CommandResult {
+        auto* fx = meshes ? nullptr : state->effects;
+        const u32 slot = fx ? fx->nextRequestSlot() : 0u;
+        if (fx) {
+            if (auto* rep = fx->replyFor(slot)) return finishHostReply(*rep);
+        }
         const auto* reqChannel = CommandBus::getArg<std::string>(args, "channel");
         const bool apply = !reqChannel;
         const Vec3d* reqPos = CommandBus::getArg<Vec3d>(args, "position");
@@ -1721,13 +1754,29 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
 
         // WebGPU owns the live selection bounds and the transaction that publishes
         // vertices. Its numeric controls use the same transform_edit delta builders.
-        if (!meshes && state->effects) {
-            return requestHost(*state, [&] {
-                auto plan = commandArgsToFrameValue(scene, args);
-                plan.set("coordinates", hash::FrameValue::makeString(worldSpace ? "world" : "object"));
-                if (!apply) plan.set("channel", hash::FrameValue::makeString(ch));
-                return plan;
+        if (fx) {
+            auto plan = reply::record({
+                {"phase", "apply"},
+                {"coordinates", worldSpace ? "world" : "object"},
             });
+            if (explicitIds) {
+                auto idsArr = reply::array(explicitIds->size());
+                for (EntityId eid : *explicitIds) {
+                    reply::item(idsArr, scene.guids()[scene.toDense(eid)].toHex());
+                }
+                reply::field(plan, "ids", std::move(idsArr));
+            }
+            if (!apply) {
+                reply::field(plan, "channel", ch);
+                reply::field(plan, "axis", axis);
+                reply::field(plan, "value", val);
+            } else {
+                if (reqPos) reply::field(plan, "position", reply::numbers(reqPos->x, reqPos->y, reqPos->z));
+                if (reqRot) reply::field(plan, "rotation", reply::numbers(reqRot->x, reqRot->y, reqRot->z));
+                if (reqSz)  reply::field(plan, "size",     reply::numbers(reqSz->x,  reqSz->y,  reqSz->z));
+            }
+            fx->queueRequest(slot, std::move(plan));
+            return CommandResult::suspendForHostEffects();
         }
         JobSystem jobs(1);
         scene.evaluateHierarchy(jobs);
@@ -3217,18 +3266,287 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const std::string& rawOp = *CommandBus::getArg<std::string>(args, "op");
             const std::string op = toLowerCopy(rawOp);
             if (!meshes) {
-                if (state->effects) {
-                    const std::string canonicalOp =
-                        (op == "addpoint") ? "addPoint" :
-                        (op == "linecut")  ? "lineCut" :
-                        (op == "closehole") ? "closeHole" : op;
-                    return requestHost(*state, [&] {
-                        auto params = commandArgsToFrameValue(scene, args);
-                        params.set("op", hash::FrameValue::makeString(canonicalOp));
-                        return params;
-                    });
+                auto* fx = state->effects;
+                if (!fx) return {false, "Mesh not available"};
+                const u32 slot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(slot)) return finishHostReply(*rep, id);
+
+                HostMeshMeta meta{};
+                if (!scene.resolveMeshMeta(origMi, meta)) return {false, "Object has no mesh"};
+                const u32 nVerts = meta.vertexCount;
+                const u32 nTris  = meta.triCount;
+
+                mesh_ops::MeshOp meshOp = mesh_ops::MeshOp::Delete;
+                const char* canonicalOp = nullptr;
+                if (op == "addpoint" || op == "add_point") {
+                    meshOp = mesh_ops::MeshOp::AddPoint;
+                    canonicalOp = "addPoint";
+                } else if (op == "linecut" || op == "line_cut") {
+                    meshOp = mesh_ops::MeshOp::LineCut;
+                    canonicalOp = "lineCut";
+                } else if (op == "bridge") {
+                    meshOp = mesh_ops::MeshOp::Bridge;
+                    canonicalOp = "bridge";
+                } else if (op == "closehole" || op == "close_hole" || op == "fillhole") {
+                    meshOp = mesh_ops::MeshOp::CloseHole;
+                    canonicalOp = "closeHole";
+                } else if (op == "delete") {
+                    meshOp = mesh_ops::MeshOp::Delete;
+                    canonicalOp = "delete";
+                } else {
+                    return {false, "Unsupported mesh.edit op: " + op, {}, "INVALID_ARGUMENT"};
                 }
-                return {false, "Mesh not available"};
+
+                const bool useSel = CommandBus::getArg<bool>(args, "useSelection")
+                    ? *CommandBus::getArg<bool>(args, "useSelection") : true;
+                mesh_ops::MeshEditPlanRequest mreq{};
+                mreq.op            = meshOp;
+                mreq.isMesh        = true;
+                mreq.hasQuadPatch  = false;
+                mreq.morphLocked   = false;
+                mreq.ownerSelected = (scene.flags()[entSlot] & kEntitySelected) != 0u;
+                mreq.useSelection  = useSel;
+                mesh_ops::parseElemMode(getLiveSelectionMode(state), mreq.elemMode);
+                mreq.vertexCount   = nVerts;
+                mreq.triangleCount = nTris;
+
+                auto readExactI64Arg = [&](const std::string& key, i64& outVal) -> int {
+                    if (const auto* p = CommandBus::getArg<i64>(args, key)) { outVal = *p; return 1; }
+                    if (const auto* u = CommandBus::getArg<u32>(args, key)) { outVal = static_cast<i64>(*u); return 1; }
+                    return args.contains(key) ? -1 : 0;
+                };
+                auto readExactInt = [](const FrameValue& v, i64& out) -> bool {
+                    if (v.kind == FrameValue::Kind::Int) { out = v.intVal; return true; }
+                    return exactIndex(v, out);
+                };
+                auto readFiniteNum = [](const FrameValue& v, f64& out) -> bool {
+                    if (v.kind == FrameValue::Kind::Double) { out = v.dblVal; return std::isfinite(out); }
+                    if (v.kind == FrameValue::Kind::Int) { out = static_cast<f64>(v.intVal); return true; }
+                    return false;
+                };
+                auto readI64List = [&](const ValueArgument& va, std::vector<i64>& out) -> bool {
+                    const auto& arr = va.value();
+                    if (arr.kind != FrameValue::Kind::Array) return false;
+                    out.clear();
+                    out.reserve(arr.arrayVal.size());
+                    for (const auto& el : arr.arrayVal) {
+                        i64 iv = -1;
+                        if (!readExactInt(el, iv)) return false;
+                        out.push_back(iv);
+                    }
+                    return true;
+                };
+                auto readEdgeTokens = [&](const ValueArgument& va, std::vector<std::string>& storage,
+                                          std::vector<std::string_view>& views) -> bool {
+                    const auto& arr = va.value();
+                    if (arr.kind != FrameValue::Kind::Array) return false;
+                    storage.clear();
+                    views.clear();
+                    storage.reserve(arr.arrayVal.size());
+                    for (const auto& el : arr.arrayVal) {
+                        if (el.kind == FrameValue::Kind::String) {
+                            storage.push_back(el.strVal);
+                        } else if (el.kind == FrameValue::Kind::Array && el.arrayVal.size() == 2u) {
+                            i64 vaIdx = -1, vbIdx = -1;
+                            if (!readExactInt(el.arrayVal[0], vaIdx) || !readExactInt(el.arrayVal[1], vbIdx) ||
+                                vaIdx < 0 || vbIdx < 0) return false;
+                            storage.push_back(std::to_string(vaIdx) + ":" + std::to_string(vbIdx));
+                        } else {
+                            return false;
+                        }
+                    }
+                    views.reserve(storage.size());
+                    for (const auto& s : storage) views.emplace_back(s);
+                    return true;
+                };
+
+                std::vector<i64> rawVerts, rawFaces;
+                std::vector<std::string> rawEdgeStorage;
+                std::vector<std::string_view> rawEdgeViews;
+                std::vector<Vec2d> linePts;
+                bool visOnly = false;
+
+                if (meshOp == mesh_ops::MeshOp::AddPoint) {
+                    if (const auto* edgeStr = CommandBus::getArg<std::string>(args, "edge"); edgeStr && !edgeStr->empty()) {
+                        mreq.hasEdgeArg = true;
+                        mreq.edgeArg = *edgeStr;
+                        mreq.hasTArg = args.contains("t");
+                        mreq.tArg = readDouble(args, "t", 0.5);
+                    }
+                    i64 faceVal = -1;
+                    const int faceSt = readExactI64Arg("face", faceVal);
+                    if (faceSt < 0) return {false, "Invalid face index", {}, "INVALID_ARGUMENT"};
+                    if (faceSt > 0) {
+                        mreq.hasFaceArg = true;
+                        mreq.faceArg = faceVal;
+                        if (const auto* bv = CommandBus::getArg<Vec3d>(args, "barycentric")) {
+                            mreq.hasBaryArg = true;
+                            mreq.baryArg = {bv->x, bv->y, bv->z};
+                        }
+                    }
+                } else if (meshOp == mesh_ops::MeshOp::LineCut) {
+                    const ValueArgument lineStr{args, "line"};
+                    if (!lineStr || lineStr.emptyText()) {
+                        return {false, "lineCut requires at least 2 screen points", {}, "INVALID_ARGUMENT"};
+                    }
+                    const auto& lArr = lineStr.value();
+                    if (lArr.kind == FrameValue::Kind::Array && lArr.arrayVal.size() >= 2u &&
+                        lArr.arrayVal[0].kind == FrameValue::Kind::Array) {
+                        linePts.reserve(lArr.arrayVal.size());
+                        for (const auto& pt : lArr.arrayVal) {
+                            f64 px = 0.0, py = 0.0;
+                            if (pt.kind != FrameValue::Kind::Array || pt.arrayVal.size() != 2u ||
+                                !readFiniteNum(pt.arrayVal[0], px) || !readFiniteNum(pt.arrayVal[1], py)) {
+                                return {false, "lineCut requires finite [x, y] screen points", {}, "INVALID_ARGUMENT"};
+                            }
+                            linePts.push_back({px, py});
+                        }
+                    } else {
+                        const auto nums = lineStr.numbers();
+                        if (nums.size() < 4u || (nums.size() % 2u) != 0u) {
+                            return {false, "lineCut requires at least 2 screen points", {}, "INVALID_ARGUMENT"};
+                        }
+                        linePts.reserve(nums.size() / 2u);
+                        for (size_t pi = 0; pi < nums.size(); pi += 2u) {
+                            if (!std::isfinite(nums[pi]) || !std::isfinite(nums[pi + 1u])) {
+                                return {false, "lineCut requires finite [x, y] screen points", {}, "INVALID_ARGUMENT"};
+                            }
+                            linePts.push_back({nums[pi], nums[pi + 1u]});
+                        }
+                    }
+                    visOnly = CommandBus::getArg<bool>(args, "visibleOnly")
+                        ? *CommandBus::getArg<bool>(args, "visibleOnly") : false;
+                    if (const ValueArgument fStr{args, "faces"}; fStr && !fStr.emptyText()) {
+                        if (!readI64List(fStr, rawFaces)) {
+                            return {false, "Invalid Line Cut selection", {}, "INVALID_ARGUMENT"};
+                        }
+                        mreq.hasExplicitFaces = true;
+                        mreq.explicitFaces = rawFaces;
+                    }
+                    if (const ValueArgument eStr{args, "edges"}; eStr && !eStr.emptyText()) {
+                        if (!readEdgeTokens(eStr, rawEdgeStorage, rawEdgeViews)) {
+                            return {false, "Invalid Line Cut selection", {}, "INVALID_ARGUMENT"};
+                        }
+                        mreq.hasExplicitEdges = true;
+                        mreq.explicitEdges = rawEdgeViews;
+                    }
+                } else if (meshOp == mesh_ops::MeshOp::Bridge) {
+                    if (const ValueArgument eStr{args, "edges"}; eStr && !eStr.emptyText()) {
+                        if (!readEdgeTokens(eStr, rawEdgeStorage, rawEdgeViews)) {
+                            return {false, "Invalid bridge edge token", {}, "INVALID_ARGUMENT"};
+                        }
+                        mreq.hasExplicitEdges = true;
+                        mreq.explicitEdges = rawEdgeViews;
+                    }
+                } else if (meshOp == mesh_ops::MeshOp::CloseHole) {
+                    if (const auto* edgeStr = CommandBus::getArg<std::string>(args, "edge"); edgeStr && !edgeStr->empty()) {
+                        mreq.hasEdgeArg = true;
+                        mreq.edgeArg = *edgeStr;
+                    }
+                    i64 vertVal = -1;
+                    const int vertSt = readExactI64Arg("vertex", vertVal);
+                    if (vertSt < 0) return {false, "Vertex index out of range", {}, "INVALID_ARGUMENT"};
+                    if (vertSt > 0) {
+                        mreq.hasVertexArg = true;
+                        mreq.vertexArg = vertVal;
+                    }
+                } else if (meshOp == mesh_ops::MeshOp::Delete) {
+                    if (const auto* modeArg = CommandBus::getArg<std::string>(args, "mode"); modeArg && !modeArg->empty()) {
+                        const std::string modeLo = toLowerCopy(*modeArg);
+                        if (!mesh_ops::parseElemMode(modeLo, mreq.deleteMode)) {
+                            return {false, "Invalid polygon deletion selection", {}, "INVALID_ARGUMENT"};
+                        }
+                        mreq.hasDeleteMode = true;
+                    }
+                    if (const ValueArgument vStr{args, "vertices"}; vStr && !vStr.emptyText()) {
+                        if (!readI64List(vStr, rawVerts)) {
+                            return {false, "Invalid polygon deletion selection", {}, "INVALID_ARGUMENT"};
+                        }
+                        mreq.hasExplicitVerts = true;
+                        mreq.explicitVerts = rawVerts;
+                    }
+                    if (const ValueArgument eStr{args, "edges"}; eStr && !eStr.emptyText()) {
+                        if (!readEdgeTokens(eStr, rawEdgeStorage, rawEdgeViews)) {
+                            return {false, "Invalid polygon deletion selection", {}, "INVALID_ARGUMENT"};
+                        }
+                        mreq.hasExplicitEdges = true;
+                        mreq.explicitEdges = rawEdgeViews;
+                    }
+                    if (const ValueArgument fStr{args, "faces"}; fStr && !fStr.emptyText()) {
+                        if (!readI64List(fStr, rawFaces)) {
+                            return {false, "Invalid polygon deletion selection", {}, "INVALID_ARGUMENT"};
+                        }
+                        mreq.hasExplicitFaces = true;
+                        mreq.explicitFaces = rawFaces;
+                    }
+                }
+
+                mesh_ops::MeshEditPlan mplan{};
+                std::string planErr;
+                const auto mst = mesh_ops::planMeshEdit(mreq, mplan, &planErr);
+                if (mst != mesh_ops::Status::Ok) {
+                    return {false, planErr, {}, mesh_ops::statusErrorCode(mst)};
+                }
+
+                auto fmtEdge = [](const std::array<u32, 2>& e) {
+                    return std::to_string(e[0]) + ":" + std::to_string(e[1]);
+                };
+                auto makeEdgesArr = [&](const std::vector<std::array<u32, 2>>& edges) {
+                    auto arr = reply::array(edges.size());
+                    for (const auto& e : edges) reply::item(arr, fmtEdge(e));
+                    return arr;
+                };
+                auto makeU32Arr = [](const std::vector<u32>& vals) {
+                    auto arr = reply::array(vals.size());
+                    for (u32 v : vals) reply::item(arr, v);
+                    return arr;
+                };
+
+                auto params = reply::record({
+                    {"phase", "apply"},
+                    {"id", scene.guids()[entSlot].toHex()},
+                    {"op", canonicalOp},
+                });
+                if (meshOp == mesh_ops::MeshOp::AddPoint) {
+                    if (mplan.hasEdge) {
+                        reply::field(params, "edge", fmtEdge(mplan.edge));
+                        reply::field(params, "t", mplan.t);
+                    } else if (mplan.hasFace) {
+                        reply::field(params, "face", mplan.face);
+                        reply::field(params, "barycentric", reply::numbers(mplan.bary[0], mplan.bary[1], mplan.bary[2]));
+                    }
+                } else if (meshOp == mesh_ops::MeshOp::LineCut) {
+                    auto lineArr = reply::array(linePts.size());
+                    for (const auto& pt : linePts) {
+                        auto pair = reply::array(2);
+                        reply::item(pair, pt.x);
+                        reply::item(pair, pt.y);
+                        reply::item(lineArr, std::move(pair));
+                    }
+                    reply::field(params, "line", std::move(lineArr));
+                    reply::field(params, "visibleOnly", visOnly);
+                    reply::field(params, "useSelection", useSel);
+                    if (!mplan.faces.empty()) reply::field(params, "faces", makeU32Arr(mplan.faces));
+                    if (!mplan.edges.empty()) reply::field(params, "edges", makeEdgesArr(mplan.edges));
+                } else if (meshOp == mesh_ops::MeshOp::Bridge) {
+                    reply::field(params, "useSelection", useSel);
+                    if (!mplan.edges.empty()) reply::field(params, "edges", makeEdgesArr(mplan.edges));
+                } else if (meshOp == mesh_ops::MeshOp::CloseHole) {
+                    reply::field(params, "useSelection", useSel);
+                    if (mplan.hasEdge) reply::field(params, "edge", fmtEdge(mplan.edge));
+                    if (mplan.hasVertex) reply::field(params, "vertex", mplan.vertex);
+                } else if (meshOp == mesh_ops::MeshOp::Delete) {
+                    const char* modeName = mplan.effectiveDeleteMode == mesh_ops::ElemMode::Vertex ? "vertex"
+                                         : mplan.effectiveDeleteMode == mesh_ops::ElemMode::Edge   ? "edge"
+                                         : "polygon";
+                    reply::field(params, "mode", modeName);
+                    reply::field(params, "useSelection", useSel);
+                    if (!mplan.vertices.empty()) reply::field(params, "vertices", makeU32Arr(mplan.vertices));
+                    if (!mplan.edges.empty())    reply::field(params, "edges",    makeEdgesArr(mplan.edges));
+                    if (!mplan.faces.empty())    reply::field(params, "faces",    makeU32Arr(mplan.faces));
+                }
+                fx->queueRequest(slot, std::move(params));
+                return CommandResult::suspendForHostEffects();
             }
             if (origMi >= meshes->size()) return {false, "Entity has no polygon mesh"};
             // Copy-on-write if another live entity or history entry shares this mesh slot (C-62 / C-124).

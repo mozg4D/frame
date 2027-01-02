@@ -33,14 +33,6 @@ export async function checkDataWriteRoute(environment, core, owner, source, oper
         return refusal ?? result;
       }
       return result;
-    }},
-    preflightFieldWrites: {value(...args) {
-      const result = core.preflightFieldWrites(...args);
-      if (!author) {
-        calls.push(result);
-        return refusal ?? result;
-      }
-      return result;
     }}
   });
   const editor = environment(probe);

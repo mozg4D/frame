@@ -1,6 +1,7 @@
 #include "editor/command_service.hpp"
 #include "editor/view_state.hpp"
 #include "io/hash_codec.hpp"
+#include "core/base64.hpp"
 #include "core/utf8_path.hpp"
 #include "core/expansion_budget.hpp"
 #include "editor/author_contract.hpp"
@@ -5912,49 +5913,12 @@ bool exportSceneToHash(const SceneStore& scene,
     return true;
 }
 
-static std::string encodeBase64Bytes(std::span<const u8> bytes, bool url, std::string_view prefix = {}) {
-    const char* kAlpha = url ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-                             : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    const size_t tail = bytes.size() % 3;
-    const size_t tailChars = tail ? (url ? tail + 1 : 4) : 0;
-    const u64 capacity = url ? std::min<u64>(out.max_size(), ExpansionBudget::remainingBytes()) : out.max_size();
-    if (tailChars > capacity || prefix.size() > capacity - tailChars ||
-        bytes.size() / 3 > (capacity - tailChars - prefix.size()) / 4) return {};
-    out.reserve(prefix.size() + bytes.size() / 3 * 4 + tailChars);
-    out.append(prefix);
-    size_t i = 0;
-    while (i + 3u <= bytes.size()) {
-        const u32 v = (static_cast<u32>(bytes[i]) << 16) |
-                      (static_cast<u32>(bytes[i + 1]) << 8) |
-                       static_cast<u32>(bytes[i + 2]);
-        out.push_back(kAlpha[(v >> 18) & 63u]);
-        out.push_back(kAlpha[(v >> 12) & 63u]);
-        out.push_back(kAlpha[(v >>  6) & 63u]);
-        out.push_back(kAlpha[ v        & 63u]);
-        i += 3u;
-    }
-    const size_t rem = bytes.size() - i;
-    if (rem == 1u) {
-        const u32 v = static_cast<u32>(bytes[i]) << 16;
-        out.push_back(kAlpha[(v >> 18) & 63u]);
-        out.push_back(kAlpha[(v >> 12) & 63u]);
-    } else if (rem == 2u) {
-        const u32 v = (static_cast<u32>(bytes[i]) << 16) | (static_cast<u32>(bytes[i + 1]) << 8);
-        out.push_back(kAlpha[(v >> 18) & 63u]);
-        out.push_back(kAlpha[(v >> 12) & 63u]);
-        out.push_back(kAlpha[(v >>  6) & 63u]);
-    }
-    if (!url && rem) out.append(3 - rem, '=');
-    return out;
-}
-
 std::string encodeBase64(std::span<const u8> bytes) {
-    return encodeBase64Bytes(bytes, false);
+    return frame::encodeBase64(bytes);
 }
 
 std::string encodeBase64Url(std::span<const u8> bytes, std::string_view prefix) {
-    return encodeBase64Bytes(bytes, true, prefix);
+    return frame::encodeBase64(bytes, true, prefix, ExpansionBudget::remainingBytes());
 }
 
 bool encodeSceneToShareUrl(const SceneStore& scene,

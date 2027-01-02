@@ -1,6 +1,5 @@
 #include "frame_wasm_abi.hpp"
 #include "core/expansion_budget.hpp"
-#include "geometry/belt_routing.hpp"
 #include "geometry/cage_resolver.hpp"
 #include "editor/clearance_measurement.hpp"
 #include "geometry/fast_patch_topology.hpp"
@@ -28,7 +27,6 @@
 #include "geometry/spline_sampling.hpp"
 #include "editor/creation_edit.hpp"
 #include "io/hash_codec.hpp"
-#include "editor/stock_layout.hpp"
 #include "editor/command_bus.hpp"
 #include "editor/spline_ops_edit.hpp"
 #include "geometry/surface_builder.hpp"
@@ -57,13 +55,6 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-
-#ifdef __EMSCRIPTEN__
-#include <emscripten/emscripten.h>
-#define FRAME_WASM_EXPORT extern "C" EMSCRIPTEN_KEEPALIVE
-#else
-#define FRAME_WASM_EXPORT extern "C"
-#endif
 
 namespace frame::wasm_abi {
 
@@ -718,6 +709,451 @@ FRAME_WASM_EXPORT const WasmTlasHeader* frame_wasm_bvh_tlas_header(uint32_t hand
 
 FRAME_WASM_EXPORT void frame_wasm_bvh_tlas_free(uint32_t handle) {
     gTlas.erase(handle);
+}
+
+// =============================================================================
+// 2b. Path Tracer Scene Kernels (mode 0=emissive, 1=tlas_refit, 2=blas_refit_order)
+// =============================================================================
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_pathtracer_scene_v1(
+    uint32_t mode, uint8_t* data, uint32_t bytes) {
+    setLastError("");
+    auto subrangeOk = [bytes](uint32_t off, uint64_t count, size_t elemBytes, size_t align) noexcept -> bool {
+        if (align > 1u && (off % align) != 0u) return false;
+        if (off > bytes) return false;
+        if (count == 0u) return true;
+        return count <= static_cast<uint64_t>(bytes - off) / elemBytes;
+    };
+
+    if (mode == 0u) {
+        // Mode 0: Emissive triangle CDF & total power (matches rebuildEmissiveTris 1:1)
+        if (!data || bytes < sizeof(PtEmissiveHeader) ||
+            !readableRange(data, bytes, 1u, alignof(double))) {
+            setLastError("Invalid pathtracer emissive input buffer");
+            return 0u;
+        }
+        PtEmissiveHeader hdr{};
+        std::memcpy(&hdr, data, sizeof(hdr));
+        if (hdr.magic != 0x4D455450u || hdr.flags != 0u || hdr.matStride < 4u ||
+            (hdr.triGeomCount % 12u) != 0u || (hdr.triShadingCount % 4u) != 0u ||
+            !subrangeOk(hdr.matOffset, static_cast<uint64_t>(hdr.matCount) * hdr.matStride, sizeof(float), alignof(float)) ||
+            !subrangeOk(hdr.meshTableOffset, hdr.meshCount, sizeof(PtEmissiveMeshDesc), alignof(PtEmissiveMeshDesc)) ||
+            !subrangeOk(hdr.occTableOffset, hdr.occCount, sizeof(PtEmissiveOccDesc), alignof(PtEmissiveOccDesc)) ||
+            !subrangeOk(hdr.triGeomOffset, hdr.triGeomCount, sizeof(float), alignof(float)) ||
+            !subrangeOk(hdr.triShadingOffset, hdr.triShadingCount, sizeof(uint32_t), alignof(uint32_t)) ||
+            !subrangeOk(hdr.faceMatOffset, hdr.faceMatWordCount, sizeof(uint32_t), alignof(uint32_t))) {
+            setLastError("Malformed pathtracer emissive packet");
+            return 0u;
+        }
+
+        const auto* matData = reinterpret_cast<const float*>(data + hdr.matOffset);
+        const auto* meshes = reinterpret_cast<const PtEmissiveMeshDesc*>(data + hdr.meshTableOffset);
+        const auto* occs = reinterpret_cast<const PtEmissiveOccDesc*>(data + hdr.occTableOffset);
+        const auto* triGeomPool = reinterpret_cast<const float*>(data + hdr.triGeomOffset);
+        const auto* triShadingPool = reinterpret_cast<const uint32_t*>(data + hdr.triShadingOffset);
+        const auto* faceMatPool = reinterpret_cast<const uint32_t*>(data + hdr.faceMatOffset);
+        const uint32_t totalTgTris = hdr.triGeomCount / 12u;
+        const uint32_t totalTsTris = hdr.triShadingCount / 4u;
+
+        for (uint32_t mi = 0u; mi < hdr.meshCount; ++mi) {
+            const auto& md = meshes[mi];
+            if (md.reserved != 0u ||
+                md.triGeomStart > totalTgTris || md.triCount > totalTgTris - md.triGeomStart ||
+                md.triShadingStart > totalTsTris || md.triCount > totalTsTris - md.triShadingStart) {
+                setLastError("Invalid pathtracer emissive mesh descriptor");
+                return 0u;
+            }
+        }
+        uint64_t upperTris = 0u;
+        for (uint32_t oi = 0u; oi < hdr.occCount; ++oi) {
+            const auto& od = occs[oi];
+            if (od.reserved != 0u || (od.flags & ~3u) != 0u || od.meshIndex >= hdr.meshCount) {
+                setLastError("Invalid pathtracer emissive occurrence descriptor");
+                return 0u;
+            }
+            if ((od.flags & 1u) != 0u &&
+                (od.faceMatStart > hdr.faceMatWordCount || od.faceMatWords > hdr.faceMatWordCount - od.faceMatStart)) {
+                setLastError("Invalid pathtracer face material range");
+                return 0u;
+            }
+            upperTris += meshes[od.meshIndex].triCount;
+        }
+
+        if (upperTris == 0u) {
+            std::vector<uint8_t> empty(16u, 0u);
+            return storeBytesResult(std::move(empty));
+        }
+
+        struct EmissiveRec {
+            uint32_t slot;
+            uint32_t tri;
+            double   power;
+        };
+        static_assert(sizeof(EmissiveRec) == 16);
+
+        frame::ExpansionBudget budget{frame::ExpansionBudget::remainingBytes()};
+        std::vector<EmissiveRec> recs;
+        double total = 0.0;
+
+        for (uint32_t oi = 0u; oi < hdr.occCount; ++oi) {
+            const auto& occ = occs[oi];
+            const auto& mesh = meshes[occ.meshIndex];
+            const float* tgBase = triGeomPool + static_cast<size_t>(mesh.triGeomStart) * 12u;
+            const uint32_t* tsBase = triShadingPool + static_cast<size_t>(mesh.triShadingStart) * 4u;
+            const bool hasFm = (occ.flags & 1u) != 0u;
+            const bool wideFm = (occ.flags & 2u) != 0u;
+            const uint32_t* fmWords = hasFm ? (faceMatPool + occ.faceMatStart) : nullptr;
+            const double* w = occ.worldMat;
+
+            for (uint32_t t = 0u; t < mesh.triCount; ++t) {
+                uint32_t mid = occ.baseMat;
+                if (hasFm) {
+                    const uint32_t face = tsBase[static_cast<size_t>(t) * 4u + 3u];
+                    if (wideFm) {
+                        if (face >= occ.faceMatWords) {
+                            setLastError("Pathtracer face material index out of bounds");
+                            return 0u;
+                        }
+                        mid = fmWords[face];
+                    } else {
+                        const uint32_t wi = face >> 1u;
+                        if (wi >= occ.faceMatWords) {
+                            setLastError("Pathtracer face material index out of bounds");
+                            return 0u;
+                        }
+                        mid = (fmWords[wi] >> ((face & 1u) * 16u)) & 0xffffu;
+                    }
+                }
+                if (mid >= hdr.matCount) continue;
+                const size_t k = static_cast<size_t>(mid) * hdr.matStride;
+                const double lum = (0.2126 * static_cast<double>(matData[k]) +
+                                    0.7152 * static_cast<double>(matData[k + 1u]) +
+                                    0.0722 * static_cast<double>(matData[k + 2u])) *
+                                   static_cast<double>(matData[k + 3u]);
+                if (!(lum > 1e-5)) continue;
+
+                const size_t g = static_cast<size_t>(t) * 12u;
+                const double x = static_cast<double>(tgBase[g + 4u]);
+                const double y = static_cast<double>(tgBase[g + 5u]);
+                const double z = static_cast<double>(tgBase[g + 6u]);
+                const double u = static_cast<double>(tgBase[g + 8u]);
+                const double v = static_cast<double>(tgBase[g + 9u]);
+                const double d = static_cast<double>(tgBase[g + 10u]);
+                const double ax = w[0] * x + w[4] * y + w[8] * z;
+                const double ay = w[1] * x + w[5] * y + w[9] * z;
+                const double az = w[2] * x + w[6] * y + w[10] * z;
+                const double bx = w[0] * u + w[4] * v + w[8] * d;
+                const double by = w[1] * u + w[5] * v + w[9] * d;
+                const double bz = w[2] * u + w[6] * v + w[10] * d;
+                const double nx = ay * bz - az * by;
+                const double ny = az * bx - ax * bz;
+                const double nz = ax * by - ay * bx;
+                const double area = 0.5 * std::sqrt(nx * nx + ny * ny + nz * nz);
+                if (!(area > 1e-10)) continue;
+
+                if (hdr.maxEmissiveTris > 0u && recs.size() >= hdr.maxEmissiveTris) {
+                    setLastError("Emissive triangles exceed the GPU buffer size");
+                    return 0u;
+                }
+                if (recs.size() == recs.capacity()) {
+                    const size_t nextCap = std::max<size_t>(256u, recs.capacity() * 2u);
+                    if (nextCap > recs.max_size() ||
+                        !budget.take(static_cast<uint64_t>(nextCap - recs.capacity()) * sizeof(EmissiveRec))) {
+                        setLastError("Emissive triangles exceed the GPU buffer size");
+                        return 0u;
+                    }
+                    recs.reserve(nextCap);
+                }
+                const double power = area * lum;
+                recs.push_back({occ.slot, occ.triOffset + t, power});
+                total += power;
+            }
+        }
+
+        const uint32_t count = static_cast<uint32_t>(recs.size());
+        const uint64_t outBytes = 16ull + static_cast<uint64_t>(count) * 16ull;
+        if (outBytes > UINT32_MAX || outBytes > std::vector<uint8_t>{}.max_size() || !budget.take(outBytes)) {
+            setLastError("Emissive triangles exceed the GPU buffer size");
+            return 0u;
+        }
+        std::vector<uint8_t> out(static_cast<size_t>(outBytes), 0u);
+        std::memcpy(out.data() + 0u, &total, 8u);
+        std::memcpy(out.data() + 8u, &count, 4u);
+        double sum = 0.0;
+        for (uint32_t i = 0u; i < count; ++i) {
+            const double p = recs[i].power;
+            sum += p;
+            const float prob = static_cast<float>(p / total);
+            const float cdf = (i == count - 1u) ? 1.0f : static_cast<float>(sum / total);
+            uint8_t* dst = out.data() + 16u + static_cast<size_t>(i) * 16u;
+            std::memcpy(dst + 0u,  &recs[i].slot, 4u);
+            std::memcpy(dst + 4u,  &recs[i].tri,  4u);
+            std::memcpy(dst + 8u,  &prob,         4u);
+            std::memcpy(dst + 12u, &cdf,          4u);
+        }
+        return storeBytesResult(std::move(out));
+    }
+
+    if (mode == 1u) {
+        // Mode 1: Bottom-up O(moved) binary TLAS AABB refit (matches updateInstancesAndTLAS 1:1)
+        if (!data || bytes < sizeof(PtTlasRefitHeader) ||
+            !readableRange(data, bytes, 1u, alignof(uint32_t))) {
+            setLastError("Invalid pathtracer TLAS refit input buffer");
+            return 0u;
+        }
+        PtTlasRefitHeader hdr{};
+        std::memcpy(&hdr, data, sizeof(hdr));
+        if (hdr.magic != 0x52545450u || (hdr.flags & ~1u) != 0u || hdr.reserved != 0u ||
+            hdr.nodeCount == 0u || hdr.instanceCount == 0u) {
+            setLastError("Malformed pathtracer TLAS refit header");
+            return 0u;
+        }
+        const bool byNodeIds = (hdr.flags & 1u) != 0u;
+        const uint64_t nodesBytes = static_cast<uint64_t>(hdr.nodeCount) * 64ull;
+        const uint64_t orderBytes = static_cast<uint64_t>(hdr.instanceCount) * 4ull;
+        const uint64_t parentsBytes = static_cast<uint64_t>(hdr.nodeCount) * 4ull;
+        const uint64_t leafNodeBytes = byNodeIds ? 0ull : static_cast<uint64_t>(hdr.instanceCount) * 4ull;
+        const uint64_t dirtyBytes = byNodeIds ? static_cast<uint64_t>(hdr.dirtyCount) * 4ull : static_cast<uint64_t>(hdr.instanceCount);
+        const uint64_t boundsBytes = static_cast<uint64_t>(hdr.instanceCount) * 24ull;
+
+        if (!subrangeOk(hdr.nodesOffset, static_cast<uint64_t>(hdr.nodeCount) * 16u, sizeof(float), alignof(float)) ||
+            !subrangeOk(hdr.orderOffset, hdr.instanceCount, sizeof(uint32_t), alignof(uint32_t)) ||
+            !subrangeOk(hdr.parentsOffset, hdr.nodeCount, sizeof(int32_t), alignof(int32_t)) ||
+            (!byNodeIds && !subrangeOk(hdr.leafNodeOffset, hdr.instanceCount, sizeof(int32_t), alignof(int32_t))) ||
+            (byNodeIds
+                ? !subrangeOk(hdr.dirtyOffset, hdr.dirtyCount, sizeof(uint32_t), alignof(uint32_t))
+                : !subrangeOk(hdr.dirtyOffset, hdr.instanceCount, sizeof(uint8_t), 1u)) ||
+            !subrangeOk(hdr.boundsOffset, static_cast<uint64_t>(hdr.instanceCount) * 6u, sizeof(float), alignof(float))) {
+            setLastError("Malformed pathtracer TLAS refit subranges");
+            return 0u;
+        }
+        auto disjoint = [](uint64_t a0, uint64_t aLen, uint64_t b0, uint64_t bLen) noexcept -> bool {
+            if (aLen == 0u || bLen == 0u) return true;
+            return a0 + aLen <= b0 || b0 + bLen <= a0;
+        };
+        if (!disjoint(hdr.nodesOffset, nodesBytes, 0u, sizeof(PtTlasRefitHeader)) ||
+            !disjoint(hdr.nodesOffset, nodesBytes, hdr.orderOffset, orderBytes) ||
+            !disjoint(hdr.nodesOffset, nodesBytes, hdr.parentsOffset, parentsBytes) ||
+            !disjoint(hdr.nodesOffset, nodesBytes, hdr.leafNodeOffset, leafNodeBytes) ||
+            !disjoint(hdr.nodesOffset, nodesBytes, hdr.dirtyOffset, dirtyBytes) ||
+            !disjoint(hdr.nodesOffset, nodesBytes, hdr.boundsOffset, boundsBytes)) {
+            setLastError("Overlapping pathtracer TLAS refit buffers");
+            return 0u;
+        }
+
+        frame::ExpansionBudget budget{frame::ExpansionBudget::remainingBytes()};
+        if (!budget.take(static_cast<uint64_t>(hdr.nodeCount) * 5ull + 4ull)) {
+            setLastError("TLAS refit scratch exceeds available memory");
+            return 0u;
+        }
+
+        auto* nodes = reinterpret_cast<float*>(data + hdr.nodesOffset);
+        const auto* order = reinterpret_cast<const uint32_t*>(data + hdr.orderOffset);
+        const auto* parents = reinterpret_cast<const int32_t*>(data + hdr.parentsOffset);
+        const auto* bounds = reinterpret_cast<const float*>(data + hdr.boundsOffset);
+        const float* minX = bounds;
+        const float* minY = bounds + hdr.instanceCount;
+        const float* minZ = bounds + static_cast<size_t>(hdr.instanceCount) * 2u;
+        const float* maxX = bounds + static_cast<size_t>(hdr.instanceCount) * 3u;
+        const float* maxY = bounds + static_cast<size_t>(hdr.instanceCount) * 4u;
+        const float* maxZ = bounds + static_cast<size_t>(hdr.instanceCount) * 5u;
+
+        std::vector<uint8_t> visited(hdr.nodeCount, 0u);
+        std::vector<uint32_t> toUpdate;
+
+        if (byNodeIds) {
+            const auto* dirtyIds = reinterpret_cast<const uint32_t*>(data + hdr.dirtyOffset);
+            for (uint32_t i = 0u; i < hdr.dirtyCount; ++i) {
+                const uint32_t nd = dirtyIds[i];
+                if (nd >= hdr.nodeCount) {
+                    setLastError("Invalid TLAS dirty node index");
+                    return 0u;
+                }
+                if (!visited[nd]) {
+                    visited[nd] = 1u;
+                    toUpdate.push_back(nd);
+                }
+            }
+        } else {
+            const auto* leafNode = reinterpret_cast<const int32_t*>(data + hdr.leafNodeOffset);
+            const uint8_t* dirtyFlags = data + hdr.dirtyOffset;
+            for (uint32_t k = 0u; k < hdr.instanceCount; ++k) {
+                if (dirtyFlags[k] == 0u) continue;
+                const int32_t nd = leafNode[k];
+                if (nd < 0 || static_cast<uint32_t>(nd) >= hdr.nodeCount) {
+                    setLastError("Invalid TLAS leaf node index");
+                    return 0u;
+                }
+                const uint32_t uNd = static_cast<uint32_t>(nd);
+                if (!visited[uNd]) {
+                    visited[uNd] = 1u;
+                    toUpdate.push_back(uNd);
+                }
+            }
+        }
+
+        const size_t seedCount = toUpdate.size();
+        for (size_t si = 0u; si < seedCount; ++si) {
+            int32_t p = parents[toUpdate[si]];
+            uint32_t hops = 0u;
+            while (p >= 0) {
+                if (static_cast<uint32_t>(p) >= hdr.nodeCount || ++hops > hdr.nodeCount) {
+                    setLastError("Invalid TLAS parent link");
+                    return 0u;
+                }
+                const uint32_t up = static_cast<uint32_t>(p);
+                if (visited[up]) break;
+                visited[up] = 1u;
+                toUpdate.push_back(up);
+                p = parents[up];
+            }
+        }
+
+        std::sort(toUpdate.begin(), toUpdate.end(), std::greater<uint32_t>{});
+        const float kInf = std::numeric_limits<float>::infinity();
+        for (const uint32_t nIdx : toUpdate) {
+            const size_t off = static_cast<size_t>(nIdx) * 16u;
+            for (uint32_t side = 0u; side < 2u; ++side) {
+                const size_t sOff = off + static_cast<size_t>(side) * 8u;
+                uint32_t child = 0u, cnt = 0u;
+                std::memcpy(&child, nodes + sOff + 3u, 4u);
+                std::memcpy(&cnt, nodes + sOff + 7u, 4u);
+                if (cnt == 0xffffffffu) continue;
+                float x0 = kInf, y0 = kInf, z0 = kInf, x1 = -kInf, y1 = -kInf, z1 = -kInf;
+                if (cnt > 0u) {
+                    if (child > hdr.instanceCount || cnt > hdr.instanceCount - child) {
+                        setLastError("Invalid TLAS leaf instance range");
+                        return 0u;
+                    }
+                    for (uint32_t k = child; k < child + cnt; ++k) {
+                        const uint32_t id = order[k];
+                        if (id >= hdr.instanceCount) {
+                            setLastError("Invalid TLAS order index");
+                            return 0u;
+                        }
+                        if (minX[id] < x0) x0 = minX[id];
+                        if (minY[id] < y0) y0 = minY[id];
+                        if (minZ[id] < z0) z0 = minZ[id];
+                        if (maxX[id] > x1) x1 = maxX[id];
+                        if (maxY[id] > y1) y1 = maxY[id];
+                        if (maxZ[id] > z1) z1 = maxZ[id];
+                    }
+                } else {
+                    if (child >= hdr.nodeCount) {
+                        setLastError("Invalid TLAS child node index");
+                        return 0u;
+                    }
+                    const size_t cOff = static_cast<size_t>(child) * 16u;
+                    uint32_t cCnt0 = 0u, cCnt1 = 0u;
+                    std::memcpy(&cCnt0, nodes + cOff + 7u, 4u);
+                    std::memcpy(&cCnt1, nodes + cOff + 15u, 4u);
+                    if (cCnt0 != 0xffffffffu) {
+                        x0 = nodes[cOff + 0u]; y0 = nodes[cOff + 1u]; z0 = nodes[cOff + 2u];
+                        x1 = nodes[cOff + 4u]; y1 = nodes[cOff + 5u]; z1 = nodes[cOff + 6u];
+                    }
+                    if (cCnt1 != 0xffffffffu) {
+                        if (nodes[cOff + 8u]  < x0) x0 = nodes[cOff + 8u];
+                        if (nodes[cOff + 9u]  < y0) y0 = nodes[cOff + 9u];
+                        if (nodes[cOff + 10u] < z0) z0 = nodes[cOff + 10u];
+                        if (nodes[cOff + 12u] > x1) x1 = nodes[cOff + 12u];
+                        if (nodes[cOff + 13u] > y1) y1 = nodes[cOff + 13u];
+                        if (nodes[cOff + 14u] > z1) z1 = nodes[cOff + 14u];
+                    }
+                }
+                nodes[sOff + 0u] = x0; nodes[sOff + 1u] = y0; nodes[sOff + 2u] = z0;
+                nodes[sOff + 4u] = x1; nodes[sOff + 5u] = y1; nodes[sOff + 6u] = z1;
+            }
+        }
+
+        const uint32_t updatedCount = static_cast<uint32_t>(toUpdate.size());
+        std::vector<uint8_t> out(4u + static_cast<size_t>(updatedCount) * 4u);
+        std::memcpy(out.data(), &updatedCount, 4u);
+        if (updatedCount > 0u) {
+            std::memcpy(out.data() + 4u, toUpdate.data(), static_cast<size_t>(updatedCount) * 4u);
+        }
+        return storeBytesResult(std::move(out));
+    }
+
+    if (mode == 2u) {
+        // Mode 2: BFS bottom-up BLAS refit order & level ranges (matches prepareBlasRefitData 1:1)
+        if (!data || bytes < 64u || (bytes % 64u) != 0u ||
+            !readableRange(data, bytes, 1u, alignof(uint32_t))) {
+            setLastError("Invalid pathtracer BLAS nodes buffer");
+            return 0u;
+        }
+        const uint32_t nCount = bytes / 64u;
+        frame::ExpansionBudget budget{frame::ExpansionBudget::remainingBytes()};
+        if (!budget.take(static_cast<uint64_t>(nCount) * 17ull + 8ull)) {
+            setLastError("BLAS refit order exceeds available memory");
+            return 0u;
+        }
+
+        const auto* words = reinterpret_cast<const uint32_t*>(data);
+        std::vector<uint8_t> seen(nCount, 0u);
+        std::vector<uint32_t> bfs;
+        bfs.reserve(nCount);
+        struct LevelSpan {
+            uint32_t start;
+            uint32_t count;
+        };
+        std::vector<LevelSpan> levels;
+
+        bfs.push_back(0u);
+        seen[0u] = 1u;
+        uint32_t levelStart = 0u;
+        while (levelStart < static_cast<uint32_t>(bfs.size())) {
+            const uint32_t levelEnd = static_cast<uint32_t>(bfs.size());
+            levels.push_back({levelStart, levelEnd - levelStart});
+            for (uint32_t idx = levelStart; idx < levelEnd; ++idx) {
+                const uint32_t ni = bfs[idx];
+                const size_t off = static_cast<size_t>(ni) * 16u;
+                if (words[off + 7u] == 0u) {
+                    const uint32_t c = words[off + 3u];
+                    if (c >= nCount || seen[c]) {
+                        setLastError("Invalid BLAS child node index");
+                        return 0u;
+                    }
+                    seen[c] = 1u;
+                    bfs.push_back(c);
+                }
+                if (words[off + 15u] == 0u) {
+                    const uint32_t c = words[off + 11u];
+                    if (c >= nCount || seen[c]) {
+                        setLastError("Invalid BLAS child node index");
+                        return 0u;
+                    }
+                    seen[c] = 1u;
+                    bfs.push_back(c);
+                }
+            }
+            levelStart = levelEnd;
+        }
+
+        const uint32_t levelCount = static_cast<uint32_t>(levels.size());
+        const uint64_t outBytes = 8ull + static_cast<uint64_t>(nCount) * 4ull + static_cast<uint64_t>(levelCount) * 8ull;
+        if (outBytes > UINT32_MAX || outBytes > std::vector<uint8_t>{}.max_size()) {
+            setLastError("BLAS refit order exceeds addressable storage");
+            return 0u;
+        }
+        std::vector<uint8_t> out(static_cast<size_t>(outBytes), 0u);
+        std::memcpy(out.data() + 0u, &nCount, 4u);
+        std::memcpy(out.data() + 4u, &levelCount, 4u);
+        uint8_t* orderOut = out.data() + 8u;
+        uint8_t* rangesOut = out.data() + 8u + static_cast<size_t>(nCount) * 4u;
+        uint32_t at = 0u;
+        for (uint32_t ri = 0u; ri < levelCount; ++ri) {
+            const auto& lv = levels[levelCount - 1u - ri];
+            std::memcpy(rangesOut + static_cast<size_t>(ri) * 8u + 0u, &at, 4u);
+            std::memcpy(rangesOut + static_cast<size_t>(ri) * 8u + 4u, &lv.count, 4u);
+            std::memcpy(orderOut + static_cast<size_t>(at) * 4u, bfs.data() + lv.start,
+                        static_cast<size_t>(lv.count) * 4u);
+            at += lv.count;
+        }
+        return storeBytesResult(std::move(out));
+    }
+
+    setLastError("Unknown pathtracer scene mode");
+    return 0u;
 }
 
 // =============================================================================
@@ -4831,16 +5267,6 @@ void writeSplineCellReport(WireBufWriter& w, const frame::surface_builder::Splin
     w.u8v(fl);
 }
 
-void writeTopologyPlane(WireBufWriter& w, const frame::spline_authoring::TopologyPlane& pl) {
-    w.f64v(pl.origin.x); w.f64v(pl.origin.y); w.f64v(pl.origin.z);
-    w.f64v(pl.normal.x); w.f64v(pl.normal.y); w.f64v(pl.normal.z);
-    w.f64v(pl.u.x); w.f64v(pl.u.y); w.f64v(pl.u.z);
-    w.f64v(pl.v.x); w.f64v(pl.v.y); w.f64v(pl.v.z);
-    w.f64v(pl.maxError);
-    w.f64v(pl.tolerance);
-    w.u8v(pl.planar ? 1u : 0u);
-}
-
 bool readEdgeSamplesMap(WireBufReader& r,
                         uint32_t segCount,
                         std::unordered_map<uint32_t, std::vector<frame::surface_builder::EdgeSamplePoint>>& out) {
@@ -5261,60 +5687,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_set_sequence(const uint8_t* inPtr, 
     return storeBytesResult(std::move(w.data));
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_spline_resolve_topology(const uint8_t* inPtr, uint32_t inLen) {
-    setLastError("");
-    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
-        setLastError("Invalid resolveSplineTopology input");
-        return 0u;
-    }
-    WireBufReader r{inPtr, inLen, 0u};
-    if (!r.tag("STO1")) { setLastError("Malformed STO1 header"); return 0u; }
-    frame::SplineCageData cage;
-    if (!readCage(r, cage)) { setLastError("Malformed STO1 cage"); return 0u; }
-
-    const auto res = frame::spline_authoring::resolveSplineTopology(cage);
-    WireBufWriter w;
-    w.tag("STOO");
-    w.u32v(static_cast<uint32_t>(res.components.size()));
-    for (const auto& c : res.components) {
-        w.u32v(static_cast<uint32_t>(c.vertices.size()));
-        for (const auto& v : c.vertices) w.str(v);
-        w.u32v(static_cast<uint32_t>(c.edges.size()));
-        for (const auto& e : c.edges) w.str(e);
-    }
-    auto writeEdgeRef = [&](const frame::spline_authoring::TopologyEdgeRef& e) {
-        w.str(e.id); w.str(e.from); w.str(e.to); w.u8v(e.reversed ? 1u : 0u);
-    };
-    w.u32v(static_cast<uint32_t>(res.contours.size()));
-    for (const auto& c : res.contours) {
-        w.str(c.id);
-        w.u32v(static_cast<uint32_t>(c.vertices.size()));
-        for (const auto& v : c.vertices) w.str(v);
-        w.u32v(static_cast<uint32_t>(c.edges.size()));
-        for (const auto& e : c.edges) writeEdgeRef(e);
-        w.u8v((c.planar ? 1u : 0u) | (c.hasPlane ? 2u : 0u));
-        if (c.hasPlane) writeTopologyPlane(w, c.plane);
-    }
-    w.u32v(static_cast<uint32_t>(res.patchCells.size()));
-    for (const auto& pc : res.patchCells) {
-        w.str(pc.id);
-        w.u32v(static_cast<uint32_t>(pc.vertices.size()));
-        for (const auto& v : pc.vertices) w.str(v);
-        w.u32v(static_cast<uint32_t>(pc.edges.size()));
-        for (const auto& e : pc.edges) writeEdgeRef(e);
-        w.u32v(static_cast<uint32_t>(pc.loops.size()));
-        for (const auto& lp : pc.loops) {
-            w.u32v(static_cast<uint32_t>(lp.size()));
-            for (const auto& e : lp) writeEdgeRef(e);
-        }
-        w.u8v((pc.planar ? 1u : 0u) | (pc.hasPlane ? 2u : 0u));
-        if (pc.hasPlane) writeTopologyPlane(w, pc.plane);
-    }
-    w.u32v(static_cast<uint32_t>(res.warnings.size()));
-    for (const auto& warn : res.warnings) w.str(warn);
-    return storeBytesResult(std::move(w.data));
-}
-
 FRAME_WASM_EXPORT uint32_t frame_wasm_spline_validate(const uint8_t* inPtr, uint32_t inLen) {
     setLastError("");
     if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
@@ -5391,14 +5763,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_validate(const uint8_t* inPtr, uint
 }
 
 // =============================================================================
-// Shared Clearance (Closest Points & Swept Travel), Belt Routing, Stock Audit
+// Shared Clearance (Closest Points & Swept Travel)
 // =============================================================================
 
 namespace {
-
-void writeVec3d(WireBufWriter& w, const frame::Vec3d& v) {
-    w.f64v(v.x); w.f64v(v.y); w.f64v(v.z);
-}
 
 bool readVec3d(WireBufReader& r, frame::Vec3d& v) {
     return r.f64v(v.x) && r.f64v(v.y) && r.f64v(v.z);
@@ -5499,189 +5867,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_measure_v1(uint32_t handle, cons
         return 0;
     }
     return storeBytesResult(std::move(result.fields));
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_belt_route(const uint8_t* inPtr, uint32_t inLen) {
-    setLastError("");
-    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
-        setLastError("Invalid beltRoute input");
-        return 0u;
-    }
-    WireBufReader r{inPtr, inLen, 0u};
-    if (!r.tag("BLT1")) { setLastError("Malformed BLT1 header"); return 0u; }
-    uint8_t flags = 0u, buildMode = 0u;
-    frame::belt_routing::BeltRouteInput inp{};
-    if (!r.u8v(flags) || !r.u8v(buildMode)) { setLastError("Malformed BLT1 flags"); return 0u; }
-    inp.closed             = (flags & 1u) != 0u;
-    inp.hasStartAttachment = (flags & 2u) != 0u;
-    inp.hasEndAttachment   = (flags & 4u) != 0u;
-    if (inp.hasStartAttachment && !readVec3d(r, inp.startAttachment)) { setLastError("Malformed BLT1 start"); return 0u; }
-    if (inp.hasEndAttachment && !readVec3d(r, inp.endAttachment)) { setLastError("Malformed BLT1 end"); return 0u; }
-    if (!r.f64v(inp.section.width) || !r.f64v(inp.section.backingOffset) || !r.f64v(inp.section.tipOffset) ||
-        !r.f64v(inp.initialTwistDeg) || !r.f64v(inp.approxAngleDeg)) {
-        setLastError("Malformed BLT1 section");
-        return 0u;
-    }
-    uint32_t rCount = 0u;
-    if (!r.u32v(rCount) || !r.canReadCount(rCount, 73u)) { setLastError("Malformed BLT1 roller count"); return 0u; }
-    inp.rollers.resize(rCount);
-    for (uint32_t i = 0; i < rCount; ++i) {
-        auto& rl = inp.rollers[i];
-        uint8_t side = 0u;
-        int32_t ws = 0;
-        if (!r.str(rl.id) || !readVec3d(r, rl.center) || !readVec3d(r, rl.axis) ||
-            !r.f64v(rl.pitchRadius) || !r.u8v(side) || !r.i32v(ws) || !r.f64v(rl.twistAfterDeg)) {
-            setLastError("Malformed BLT1 roller");
-            return 0u;
-        }
-        rl.side = (side == 1u) ? frame::belt_routing::BeltSide::Back : frame::belt_routing::BeltSide::Tooth;
-        rl.wrapSign = ws;
-    }
-
-    auto res = frame::belt_routing::solveBeltRoute(inp);
-    frame::SplineCageData cage{};
-    bool hasCage = false;
-    if (res.ok && buildMode == 1u) {
-        hasCage = frame::belt_routing::buildBeltPitchSplineCage(res, inp.approxAngleDeg, cage);
-    } else if (res.ok && buildMode == 2u) {
-        hasCage = frame::belt_routing::buildBeltSurfaceCage(res, inp.approxAngleDeg, cage);
-    }
-
-    if (res.ok && buildMode && !hasCage) {
-        res.ok = false;
-        res.error = "Belt geometry is degenerate or exceeds expansion storage";
-    }
-    WireBufWriter w;
-    w.tag("BLTO");
-    w.u8v((res.ok ? 1u : 0u) | (res.closed ? 2u : 0u) | (hasCage ? 4u : 0u));
-    w.str(res.error);
-    w.f64v(res.pitchLengthMm);
-    w.f64v(res.totalWrapDeg);
-    w.f64v(res.totalArcMm);
-    w.f64v(res.totalSpanMm);
-    w.f64v(res.section.width);
-    w.f64v(res.section.backingOffset);
-    w.f64v(res.section.tipOffset);
-
-    w.u32v(static_cast<uint32_t>(res.rollers.size()));
-    for (const auto& rl : res.rollers) {
-        w.str(rl.id);
-        writeVec3d(w, rl.center);
-        writeVec3d(w, rl.axis);
-        w.f64v(rl.pitchRadius);
-        w.u8v(rl.side == frame::belt_routing::BeltSide::Back ? 1u : 0u);
-        w.i32v(rl.wrapSign);
-        writeVec3d(w, rl.entryPoint);
-        writeVec3d(w, rl.exitPoint);
-        writeVec3d(w, rl.entryRadial);
-        writeVec3d(w, rl.exitRadial);
-        w.f64v(rl.wrapAngleDeg);
-        w.f64v(rl.arcLengthMm);
-    }
-
-    w.u32v(static_cast<uint32_t>(res.spans.size()));
-    for (const auto& sp : res.spans) {
-        w.str(sp.fromId);
-        w.str(sp.toId);
-        writeVec3d(w, sp.startPoint);
-        writeVec3d(w, sp.endPoint);
-        writeVec3d(w, sp.direction);
-        w.f64v(sp.lengthMm);
-        w.f64v(sp.twistDeg);
-        w.u8v(sp.crossed ? 1u : 0u);
-        writeVec3d(w, sp.startToothDir);
-        writeVec3d(w, sp.endToothDir);
-        writeVec3d(w, sp.startWidthDir);
-        writeVec3d(w, sp.endWidthDir);
-    }
-
-    if (hasCage) {
-        writeCage(w, cage);
-        writeCageCells(w, cage, true);
-    }
-    return storeBytesResult(std::move(w.data));
-}
-
-// Parent, entity kind plus disable bit, direct source. Return the exact
-// fields to read, retaining all placement and consumer links on the handle.
-FRAME_WASM_EXPORT uint32_t frame_wasm_stock_plan_v1(const uint32_t* nodes, uint32_t count, uint32_t roots) {
-    using namespace frame;
-    using namespace frame::editor;
-    setLastError("");
-    const u32 size = roots == kInvalidU32 ? 0 : roots;
-    const u64 words = u64(count) * 3 + size;
-    if (!nodes || words > UINT32_MAX / 4 || (reinterpret_cast<uintptr_t>(nodes) % alignof(u32)) ||
-        !readableRange(nodes, static_cast<u32>(words), 4)) {
-        setLastError("Invalid stock layout");
-        return 0;
-    }
-    std::vector<BrowserNode> tree;
-    std::vector<StockRow> stock;
-    ExpansionBudget budget{ExpansionBudget::remainingBytes()};
-    if (!budget.reserve(tree, count) || !budget.reserve(stock, count) ||
-        !budget.take(u64(count) * sizeof(BrowserRow))) {
-        setLastError("Insufficient memory for stock layout");
-        return 0;
-    }
-    for (u32 i = 0; i < count; ++i) {
-        const auto* p = nodes + 3 * i;
-        if (p[1] & ~511u) { setLastError("Invalid stock flags"); return 0; }
-        tree.push_back({p[0], static_cast<i32>(i), 0});
-        stock.push_back(stockRow(static_cast<EntityKind>(p[1] & 255u), !(p[1] & 256u), p[2]));
-    }
-    auto layout = std::make_unique<StockLayout>();
-    if (!layout->project(tree, stock, {nodes + 3 * count, size}, roots == kInvalidU32)) {
-        setLastError("Invalid stock hierarchy");
-        return 0;
-    }
-    static_assert(sizeof(StockRead) == 8);
-    const auto wanted = layout->reads();
-    std::vector<u8> bytes(wanted.size_bytes());
-    if (!bytes.empty()) std::memcpy(bytes.data(), wanted.data(), bytes.size());
-    const u32 handle = storeBytesResult(std::move(bytes));
-    *stockLayoutSlot(handle) = std::move(layout);
-    return handle;
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_stock_audit_v1(uint32_t handle, const uint8_t* data, uint32_t len,
-                                                     double cutter, double edge, uint32_t checkEdge) {
-    using namespace frame;
-    using namespace frame::editor;
-    setLastError("");
-    auto* slot = stockLayoutSlot(handle);
-    if (!slot || !*slot) { setLastError("Missing stock plan"); return 0; }
-    auto layout = std::move(*slot);
-    auto invalid = [] { setLastError("Invalid stock data"); return 0u; };
-    if (!data || !readableRange(data, len) || checkEdge > 1) return invalid();
-    WireBufReader r{data, len};
-    const auto matrix = [&](Mat4d& out) {
-        double packed[12];
-        for (double& v : packed) if (!r.f64v(v) || !std::isfinite(v)) return false;
-        out = Mat4d::unpackAffine(packed);
-        return true;
-    };
-    std::deque<SplineCageData> cages;
-    std::vector<StockData> items;
-    ExpansionBudget budget{ExpansionBudget::remainingBytes()};
-    if (!budget.reserve(items, layout->reads().size())) return invalid();
-    for (const auto& read : layout->reads()) {
-        auto& item = items.emplace_back();
-        const auto f = read.fields;
-        if ((f & StockRead::Identity) && !r.str(item.id, &budget)) return invalid();
-        if ((f & StockRead::Placement) && (!r.str(item.name, &budget) || !matrix(item.world))) return invalid();
-        if ((f & StockRead::Pivot) && !matrix(item.pivot)) return invalid();
-        if ((f & StockRead::Occurrences) && !r.u32v(item.occurrences)) return invalid();
-        if (f & StockRead::Cage) {
-            if (!readCage(r, cages.emplace_back())) return invalid();
-            item.cage = &cages.back();
-        }
-    }
-    if (r.pos != len) return invalid();
-    const auto result = layout->audit(items, 1.0, cutter, edge, checkEdge != 0);
-    if (!result.ok) { setLastError(result.message); return 0; }
-    std::vector<u8> tape;
-    if (!hash::flattenFrameValueToTape(result.value->root, tape, result.value->lists)) return invalid();
-    return storeBytesResult(std::move(tape));
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_spline_extrude_v1(const uint8_t* inPtr, uint32_t inLen) {

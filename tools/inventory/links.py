@@ -524,7 +524,7 @@ def require_stock_links(pc, web, objects, functions, exports, refs):
     # Require the shared audit, placement consumers and geometry in deployed code.
     pc_ops = {'frame::editor::projectStock', 'frame::stock_audit::auditStockSheet', 'frame::editor::StockLayout::audit'}
     kernels = {'frame::editor::projectBrowser', 'frame::stock_audit::(anonymous namespace)::shapeToShapeDistance', 'frame::editor::StockLayout::audit'}
-    abi = {'frame_wasm_stock_plan_v1', 'frame_wasm_stock_audit_v1'}
+    abi = {'frame_wasm_doc_session_exec_v1'}
     if ({'ungroup.cpp', 'stock_audit.cpp', 'stock_layout.cpp', 'frame_ai_views.cpp'} - objects or
             pc_ops - pc or kernels - web or abi - (functions & set(exports) & refs)):
         raise ValueError('Missing stock layout, geometry or consumer')
@@ -818,7 +818,7 @@ def require_convert_links(pc, web, objects, functions, exports, refs):
 def require_fields_links(pc, web, objects, functions, exports, refs):
     """Verify shared portable C++23 fields contract linkage across Desktop and WASM."""
     abis = ('frame_wasm_field_validate_text_v1',
-            'frame_wasm_field_write_preflight_v1',
+            'frame_wasm_doc_session_exec_v1',
             'frame_wasm_field_native_options_v2',
             'frame_wasm_field_validate_number_v1')
     consumer = 'frame::editor::ai_detail::registerCollaborationAndData'
@@ -991,7 +991,7 @@ def require_component_selection_links(pc, web, objects, functions, exports, refs
     """Verify portable C++23 component selection, mode switching and viewport/gizmo FSM linkage."""
     desktop_syms = ('frame::editor::comp_sel::validateSplineSelectionBatch',
                     'frame::editor::comp_sel::traverseSplineConnected')
-    abis = ('frame_wasm_comp_validate_v1',
+    abis = ('frame_wasm_doc_session_exec_v1',
             'frame_wasm_comp_mode_switch_v1',
             'frame_wasm_comp_set_op_v1',
             'frame_wasm_viewport_sel_policy_v1')
@@ -1023,7 +1023,7 @@ def require_material_edit_links(pc, web, objects, functions, exports, refs):
             'frame_wasm_material_select_v1',
             'frame_wasm_material_shortcut_v1',
             'frame_wasm_material_insert_v1',
-            'frame_wasm_appearance_report_v1',
+            'frame_wasm_doc_session_exec_v1',
             'frame_wasm_normal_map_settings_v1')
     needed_objs = {'material_edit.cpp', 'normal_map_kernel.cpp', 'scene_properties.cpp',
                    'frame_ai_materials.cpp', 'frame_ai_views.cpp', 'command_bus.cpp'}
@@ -1047,7 +1047,7 @@ def require_uv_edit_links(pc, web, objects, functions, exports, refs):
     desktop_syms = ('frame::editor::uv::parseUnwrapRequest',
                     'frame::editor::uv::validateTransformRequest',
                     'frame::editor::uv::parseCssColorRgba8')
-    abis = ('frame_wasm_uv_patch', 'frame_wasm_uv_template_options', 'frame_wasm_uv_unwrap', 'frame_wasm_uv_transform', 'frame_wasm_uv_template')
+    abis = ('frame_wasm_uv_patch', 'frame_wasm_doc_session_exec_v1', 'frame_wasm_uv_unwrap', 'frame_wasm_uv_transform', 'frame_wasm_uv_template')
     needed_objs = {'uv_edit.cpp', 'uv_tools.cpp', 'frame_ai_animation.cpp'}
     linked = functions & set(exports) & refs
     if (needed_objs - objects
@@ -1362,7 +1362,7 @@ def require_view_state_links(pc, web, objects, functions, exports, refs):
 def require_render_diagnostics_links(pc, web, objects, functions, exports, refs):
     """Verify portable C++23 render settings/phase/export preflight and normals/pixel diagnostics linkage."""
     abis = ('frame_wasm_render_settings_v1',
-            'frame_wasm_diagnostics_view_v1')
+            'frame_wasm_doc_session_exec_v1')
     needed_objs = {'render_diagnostics.cpp', 'frame_ai_views.cpp'}
     linked = functions & set(exports) & refs
     if (needed_objs - objects or not set(abis) <= linked):
@@ -1483,7 +1483,7 @@ def require_journal_links(native, wasm, functions, exports, refs):
 def require_belt_routing_links(pc, web, objects, functions, exports, refs):
     """Verify portable belt pitch-line routing solver linkage across Desktop and WASM."""
     needed_objs = {'belt_routing.cpp', 'frame_ai_views.cpp'}
-    abi = 'frame_wasm_belt_route'
+    abi = 'frame_wasm_doc_session_exec_v1'
     if (needed_objs - objects or abi not in (functions & set(exports) & refs)):
         raise ValueError('Missing portable belt routing link evidence')
     return dict(desktop='frame::belt_routing::solveBeltRoute',
@@ -1495,7 +1495,7 @@ def require_belt_routing_links(pc, web, objects, functions, exports, refs):
 def require_mesh_inspect_links(pc, web, objects, functions, exports, refs):
     """Verify portable polygon mesh topology inspection linkage across Desktop and WASM."""
     needed_objs = {'mesh_edit.cpp', 'frame_ai_editing.cpp'}
-    abi = 'frame_wasm_mesh_topology_v1'
+    abi = 'frame_wasm_doc_session_exec_v1'
     if (needed_objs - objects or abi not in (functions & set(exports) & refs)):
         raise ValueError('Missing portable mesh topology inspection link evidence')
     return dict(desktop='frame::mesh_edit::LogicalMeshTopology::build',
@@ -1686,6 +1686,8 @@ def link_report(registry, sources, desktop, wasm_dir):
         web.add('frame::io::(anonymous namespace)::scanlines')
     if re.search(r'^\d+:frame::stock_audit::\(anonymous namespace\)::shapeToShapeDistance\(', wasm, re.M):
         web.add('frame::stock_audit::(anonymous namespace)::shapeToShapeDistance')
+    if re.search(r'frame::editor::StockLayout::audit\(', wasm):
+        web.add('frame::editor::StockLayout::audit')
     if re.search(r'^\d+:frame::anim::\(anonymous namespace\)::solveUnitTime\(double, double, double\)', wasm, re.M):
         web.add('frame::anim::(anonymous namespace)::solveUnitTime')
     exports = sorted(n for n in registry['exports'] if n.startswith('frame_wasm_'))

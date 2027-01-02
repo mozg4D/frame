@@ -1,25 +1,17 @@
 #include "editor/view_state.hpp"
 
+#include "core/text_encoding.hpp"
 #include "editor/command_service.hpp"
 #include "editor/component_selection.hpp"
 #include "scene/viewport_camera.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <limits>
 #include <numbers>
 
 namespace frame::editor::view {
 namespace {
-
-std::string toLowerAscii(std::string_view s) {
-    std::string out(s.size(), '\0');
-    for (size_t i = 0u; i < s.size(); ++i) {
-        out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
-    }
-    return out;
-}
 
 bool finiteVec(const Vec3d& v) noexcept {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);

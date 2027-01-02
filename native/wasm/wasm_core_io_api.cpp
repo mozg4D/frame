@@ -54,14 +54,6 @@
 #include <type_traits>
 #include <vector>
 
-#ifdef __EMSCRIPTEN__
-#include <emscripten/emscripten.h>
-#include <emscripten/heap.h>
-#define FRAME_WASM_EXPORT extern "C" EMSCRIPTEN_KEEPALIVE
-#else
-#define FRAME_WASM_EXPORT extern "C"
-#endif
-
 using namespace frame;
 using namespace frame::wasm_abi;
 
@@ -939,31 +931,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_field_validate_number_v1(uint32_t flags, d
                                                        (flags & kFieldIsInteger) != 0, value));
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_field_write_preflight_v1(const void* rowsPtr,
-                                                               uint32_t count,
-                                                               uint32_t* outFailedIndex) {
-    using Row = editor::fields::FieldWriteCheckRow;
-    static_assert(sizeof(Row) == 32u && alignof(Row) == 8u);
-    if (outFailedIndex && ((reinterpret_cast<uintptr_t>(outFailedIndex) % alignof(uint32_t)) != 0u ||
-                           !readableRange(outFailedIndex, sizeof(uint32_t)))) {
-        return static_cast<uint32_t>(editor::fields::FieldStatus::InvalidArgument);
-    }
-    if (count == 0u || count > UINT32_MAX / sizeof(Row)) {
-        if (outFailedIndex) *outFailedIndex = 0u;
-        return static_cast<uint32_t>(editor::fields::FieldStatus::BatchLimitExceeded);
-    }
-    if (!rowsPtr || (reinterpret_cast<uintptr_t>(rowsPtr) % alignof(Row)) != 0u ||
-        !readableRange(rowsPtr, count, sizeof(Row))) {
-        if (outFailedIndex) *outFailedIndex = 0u;
-        return static_cast<uint32_t>(editor::fields::FieldStatus::InvalidArgument);
-    }
-    const auto* rows = reinterpret_cast<const Row*>(rowsPtr);
-    uint32_t failedIdx = 0u;
-    const auto status = editor::fields::validateWriteBatch({rows, count}, failedIdx);
-    if (outFailedIndex) *outFailedIndex = failedIdx;
-    return static_cast<uint32_t>(status);
-}
-
 FRAME_WASM_EXPORT const uint32_t* frame_wasm_field_native_options_v2() {
     using namespace editor::fields;
     static_assert(sizeof(NativeFieldOption) == 16 && offsetof(NativeParamSpec, flags) == 18 &&
@@ -1445,40 +1412,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_write_selection_v1(Guid128* record, uint32
     if (!editor::writeSelection({{record + 1, count}, *record}, std::span(slots, count), primary, kInvalidU32,
                                 [&](Guid128, u32 i) { return slots[i] < capacity ? slots[i] : kInvalidU32; })) return 0;
     return count ? primary + 1 : UINT32_MAX;
-}
-
-// Float32 positions, Uint32 triangle indices and optional patch edge pairs.
-// The response contains six counts, two Float64 measurements, then the
-// boundary, non-manifold, crease and degenerate lists in encounter order.
-FRAME_WASM_EXPORT u32 frame_wasm_mesh_topology_v1(const Vec3f* points, u32 vertices, u32 corners,
-                                                  u32 hardWords, f64 angle, u32 patch) {
-    static_assert(sizeof(Vec3f) == 12 && sizeof(geometry::Topology::Crease) == 24);
-    const u64 words = u64{vertices} * 3 + corners + hardWords;
-    if (!points || reinterpret_cast<uintptr_t>(points) % alignof(u32) || corners % 3 || hardWords % 2 ||
-        patch > 1 || (!patch && hardWords) || !(angle >= 0 && angle <= 180) ||
-        words > UINT32_MAX / 4 || !readableRange(points, words * 4)) return 0;
-    const auto* ids = reinterpret_cast<const u32*>(points + vertices);
-    for (u32 i = 0; i < corners + hardWords; ++i) if (ids[i] >= vertices) return 0;
-    std::optional<std::span<const u32>> hard;
-    if (patch) hard.emplace(ids + corners, hardWords);
-    const auto t = geometry::inspectTopology({points, vertices}, {ids, corners}, angle, hard, true);
-    const u32 counts[] = {t.uniqueVertices, t.edges, t.orientationWarnings, static_cast<u32>(t.boundary.size()),
-                          static_cast<u32>(t.nonmanifold.size()), static_cast<u32>(t.creases.size())};
-    const f64 measures[] = {t.maxAngle, t.signedVolume};
-    const u64 size = sizeof(counts) + sizeof(measures) + u64{8} * (t.boundary.size() + t.nonmanifold.size())
-                   + u64{24} * t.creases.size() + u64{4} * t.degenerate.size();
-    if (size > UINT32_MAX) return 0;
-    std::vector<u8> out;
-    out.reserve(static_cast<size_t>(size));
-    auto append = [&](const auto& list) {
-        const auto bytes = std::as_bytes(std::span{list});
-        if (bytes.empty()) return;
-        const auto* ptr = reinterpret_cast<const u8*>(bytes.data());
-        out.insert(out.end(), ptr, ptr + bytes.size());
-    };
-    append(counts); append(measures);
-    append(t.boundary); append(t.nonmanifold); append(t.creases); append(t.degenerate);
-    return storeBytesResult(std::move(out));
 }
 
 // The first roots rows are direct children. Remaining rows are referenced
@@ -2821,134 +2754,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_encode_block_v2(
 // Stage U4m: Unified Component Selection & Viewport/Gizmo Selection FSM ABI
 // ============================================================================
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_comp_validate_v1(const uint8_t* data, u32 bytes) {
-    setLastError("");
-    using namespace editor::comp_sel;
-    if (!data || bytes < 40u || !readableRange(data, bytes)) {
-        setLastError("Invalid component selection packet");
-        return 0u;
-    }
-    auto readU32 = [&](size_t& cur, u32& out) -> bool {
-        if (cur > bytes || bytes - cur < 4u) return false;
-        std::memcpy(&out, data + cur, 4u);
-        cur += 4u;
-        return true;
-    };
-    auto appendU32 = [](std::vector<u8>& buf, u32 v) {
-        const size_t at = buf.size();
-        buf.resize(at + 4u);
-        std::memcpy(buf.data() + at, &v, 4u);
-    };
-
-    size_t cur = 0u;
-    u32 magic = 0, modeRaw = 0, kindRaw = 0, ownerCount = 0, hasComp = 0;
-    u32 reqCount = 0, vCount = 0, sCount = 0, fhCount = 0, cellCount = 0;
-    if (!readU32(cur, magic) || !readU32(cur, modeRaw) || !readU32(cur, kindRaw) ||
-        !readU32(cur, ownerCount) || !readU32(cur, hasComp) || !readU32(cur, reqCount) ||
-        !readU32(cur, vCount) || !readU32(cur, sCount) || !readU32(cur, fhCount) || !readU32(cur, cellCount)) {
-        setLastError("Invalid component selection packet");
-        return 0u;
-    }
-    if (magic != 0x564C5343u || modeRaw > 3u || kindRaw > 3u || hasComp > 1u) {
-        setLastError("Invalid component selection packet");
-        return 0u;
-    }
-    const auto mode = static_cast<Mode>(modeRaw);
-    const auto kind = static_cast<TargetKind>(kindRaw);
-    const Status reqStatus = validateSelectRequest(mode, ownerCount, kind, hasComp != 0u, reqCount);
-    if (reqStatus != Status::Ok) {
-        std::vector<u8> out;
-        out.reserve(12u);
-        appendU32(out, static_cast<u32>(reqStatus));
-        appendU32(out, 0u);
-        appendU32(out, kInvalidU32);
-        return storeBytesResult(std::move(out));
-    }
-    if (!hasComp || reqCount == 0u) {
-        if (bytes != 40u) {
-            setLastError("Invalid component selection packet");
-            return 0u;
-        }
-        std::vector<u8> out;
-        out.reserve(12u);
-        appendU32(out, static_cast<u32>(Status::Ok));
-        appendU32(out, 0u);
-        appendU32(out, kInvalidU32);
-        return storeBytesResult(std::move(out));
-    }
-
-    if (kind == TargetKind::Mesh) {
-        u32 meshV = 0, meshT = 0;
-        if (!readU32(cur, meshV) || !readU32(cur, meshT)) {
-            setLastError("Invalid mesh selection packet");
-            return 0u;
-        }
-        const u64 need = static_cast<u64>(reqCount) * sizeof(i64);
-        if (need != static_cast<u64>(bytes - cur)) {
-            setLastError("Invalid mesh selection packet");
-            return 0u;
-        }
-        std::vector<i64> req(reqCount);
-        std::memcpy(req.data(), data + cur, static_cast<size_t>(need));
-        std::vector<u32> resolved;
-        u32 badIdx = kInvalidU32;
-        const Status st = validateMeshSelectionBatch(mode, meshV, meshT, req, resolved, &badIdx);
-        std::vector<u8> out;
-        out.reserve(12u + resolved.size() * 4u);
-        appendU32(out, static_cast<u32>(st));
-        appendU32(out, static_cast<u32>(resolved.size()));
-        appendU32(out, badIdx);
-        for (u32 idx : resolved) appendU32(out, idx);
-        return storeBytesResult(std::move(out));
-    }
-
-    // Spline / SplinePatch packed topology + request strings
-    if (static_cast<u64>(fhCount) * 4u > static_cast<u64>(bytes - cur)) {
-        setLastError("Invalid spline selection packet");
-        return 0u;
-    }
-    std::vector<u32> fhVerts(fhCount);
-    if (fhCount) {
-        std::memcpy(fhVerts.data(), data + cur, static_cast<size_t>(fhCount) * 4u);
-        cur += static_cast<size_t>(fhCount) * 4u;
-    }
-    auto readStrings = [&](u32 count, std::vector<std::string_view>& dest) -> bool {
-        // Each string needs at least its 4-byte length prefix
-        if (static_cast<u64>(count) * 4u > static_cast<u64>(bytes - cur)) return false;
-        dest.reserve(count);
-        for (u32 i = 0; i < count; ++i) {
-            u32 len = 0;
-            if (!readU32(cur, len) || static_cast<u64>(len) > static_cast<u64>(bytes - cur)) return false;
-            dest.emplace_back(reinterpret_cast<const char*>(data + cur), len);
-            cur += len;
-        }
-        return true;
-    };
-    std::vector<std::string_view> vIds, sIds, reqToks;
-    if (!readStrings(vCount, vIds) || !readStrings(sCount, sIds) || !readStrings(reqCount, reqToks) || cur != bytes) {
-        setLastError("Invalid spline selection packet");
-        return 0u;
-    }
-    SplineCageTopologyView topo{};
-    topo.vertexIds       = vIds;
-    topo.segmentIds      = sIds;
-    topo.freeHandleVerts = fhVerts;
-    topo.cellCount       = cellCount;
-    std::vector<ResolvedSplineComp> resolved;
-    u32 badIdx = kInvalidU32;
-    const Status st = validateSplineSelectionBatch(mode, topo, reqToks, resolved, &badIdx);
-    std::vector<u8> out;
-    out.reserve(12u + resolved.size() * 8u);
-    appendU32(out, static_cast<u32>(st));
-    appendU32(out, static_cast<u32>(resolved.size()));
-    appendU32(out, badIdx);
-    for (const auto& r : resolved) {
-        appendU32(out, static_cast<u32>(r.kind));
-        appendU32(out, r.index);
-    }
-    return storeBytesResult(std::move(out));
-}
-
 FRAME_WASM_EXPORT uint32_t frame_wasm_comp_mode_switch_v1(const uint8_t* data, u32 bytes) {
     setLastError("");
     using namespace editor::comp_sel;
@@ -3243,13 +3048,6 @@ inline bool readU32Packet(const uint8_t* p, size_t total, size_t& off, uint32_t&
     return true;
 }
 
-inline bool readI64Packet(const uint8_t* p, size_t total, size_t& off, int64_t& out) noexcept {
-    if (total < off || total - off < 8u) return false;
-    std::memcpy(&out, p + off, 8u);
-    off += 8u;
-    return true;
-}
-
 inline bool readF64Packet(const uint8_t* p, size_t total, size_t& off, double& out) noexcept {
     if (total < off || total - off < 8u) return false;
     std::memcpy(&out, p + off, 8u);
@@ -3275,12 +3073,6 @@ inline void appendF64Le(std::vector<uint8_t>& out, double v) {
     const size_t at = out.size();
     out.resize(at + 8u);
     std::memcpy(out.data() + at, &v, 8u);
-}
-
-inline void appendF32Le(std::vector<uint8_t>& out, float v) {
-    const size_t at = out.size();
-    out.resize(at + 4u);
-    std::memcpy(out.data() + at, &v, 4u);
 }
 
 inline void appendStrPacket(std::vector<uint8_t>& out, std::string_view s) {
@@ -3326,51 +3118,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_material_validate_v1(uint32_t op, uint8_t*
         appendF64Le(out, opt.max);
         appendF64Le(out, opt.minStep);
         appendF64Le(out, opt.stepFixed);
-        return storeBytesResult(std::move(out));
-    }
-    if (op == 1u) {
-        // validateCreate: flags(u32), existingCount(u32), nameLen(u32), paramCount(u32), nameBytes, params...
-        constexpr size_t valueBytes = sizeof(u8) + sizeof(f64);
-        size_t off = 0u;
-        uint32_t flags = 0u, existingCount = 0u, nameLen = 0u, paramCount = 0u;
-        if (!readU32Packet(data, bytes, off, flags) ||
-            !readU32Packet(data, bytes, off, existingCount) ||
-            !readU32Packet(data, bytes, off, nameLen) ||
-            !readU32Packet(data, bytes, off, paramCount) ||
-            nameLen > bytes - off || paramCount > (bytes - off - nameLen) / (sizeof(u32) + valueBytes)) {
-            setLastError("Malformed material.create packet");
-            return 0u;
-        }
-        std::optional<std::string_view> rawName;
-        if (flags & 1u) rawName = std::string_view(reinterpret_cast<const char*>(data + off), nameLen);
-        off += nameLen;
-        MaterialRecord rec{};
-        std::string err;
-        Status st = validateCreate(nullptr, rawName, (flags & 2u) != 0u, existingCount, rec, err);
-        for (uint32_t i = 0u; i < paramCount; ++i) {
-            std::string_view key;
-            if (!readStrViewPacket(data, bytes, off, key) || bytes - off < valueBytes) {
-                setLastError("Malformed material.create param");
-                return 0u;
-            }
-            const auto kind = data[off++];
-            // Check packet framing to the end, but never mutate beyond the first error.
-            if ((flags & 4u) && st == Status::Ok) {
-                f64 value = std::numeric_limits<f64>::quiet_NaN();
-                if (!kind) std::memcpy(&value, data + off, sizeof(value));
-                st = setCreateParameter(key, value, rec, err);
-            }
-            off += sizeof(f64);
-        }
-        const auto arr = rec.toParamsArray();
-        out.reserve(4 * sizeof(u32) + arr.size() * sizeof(f64) + err.size() + rec.name.size());
-        appendU32Le(out, static_cast<uint32_t>(st));
-        appendU32Le(out, static_cast<uint32_t>(err.size()));
-        appendU32Le(out, static_cast<uint32_t>(rec.name.size()));
-        appendU32Le(out, 0u);
-        for (double p : arr) appendF64Le(out, p);
-        if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
-        if (!rec.name.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(rec.name.data()), reinterpret_cast<const uint8_t*>(rec.name.data()) + rec.name.size());
         return storeBytesResult(std::move(out));
     }
     if (op == 2u) {
@@ -3434,25 +3181,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_material_validate_v1(uint32_t op, uint8_t*
         appendU32Le(out, mat.aoChannel);
         appendU32Le(out, mat.alphaMode);
         if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
-        return storeBytesResult(std::move(out));
-    }
-    if (op == 4u) {
-        // parseTextureSlot (sub=0) or parseTextureChannel (sub=1)
-        size_t off = 0u;
-        uint32_t sub = 0u;
-        std::string_view raw;
-        if (!readU32Packet(data, bytes, off, sub) || !readStrViewPacket(data, bytes, off, raw)) {
-            setLastError("Malformed slot/channel packet");
-            return 0u;
-        }
-        uint32_t val = kInvalidU32;
-        bool ok = false, isNum = false;
-        if (sub == 0u) ok = parseTextureSlot(raw, val, isNum);
-        else if (sub == 1u) ok = parseTextureChannel(raw, val);
-        out.reserve(12u);
-        appendU32Le(out, ok ? 1u : 0u);
-        appendU32Le(out, val);
-        appendU32Le(out, isNum ? 1u : 0u);
         return storeBytesResult(std::move(out));
     }
     setLastError("Unknown material validate op");
@@ -3544,47 +3272,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_material_tags_plan_v1(uint32_t op, const u
         for (const auto& s : res.missingKeys) appendStrPacket(out, s);
         appendU32Le(out, static_cast<uint32_t>(res.outOfRangeCells.size()));
         for (u32 ci : res.outOfRangeCells) appendU32Le(out, ci);
-        return storeBytesResult(std::move(out));
-    }
-    if (op == 1u) {
-        // resolveCellsArgument
-        PatchCellIndex index;
-        if (!readIndex(index)) { setLastError("Malformed cell keys"); return 0u; }
-        uint32_t itemCount = 0u;
-        if (!readU32Packet(data, bytes, off, itemCount) || (bytes - off) / 5u < itemCount ||
-            !memory.take(uint64_t(itemCount) * sizeof(CellArgItem))) { setLastError("Malformed cell arg items"); return 0u; }
-        std::vector<CellArgItem> items(itemCount);
-        for (uint32_t i = 0u; i < itemCount; ++i) {
-            if (off >= bytes) { setLastError("Truncated cell arg item"); return 0u; }
-            const uint8_t isStr = data[off++];
-            items[i].isString = (isStr != 0u);
-            if (items[i].isString) {
-                if (!readStrViewPacket(data, bytes, off, items[i].strVal)) { setLastError("Truncated cell key item"); return 0u; }
-            } else {
-                if (!readI64Packet(data, bytes, off, items[i].intVal)) { setLastError("Truncated cell index item"); return 0u; }
-            }
-        }
-        std::vector<u32> cells;
-        std::vector<std::string> keys;
-        std::string err;
-        const Status st = resolveCellsArgument(index, items, cells, keys, err);
-        appendU32Le(out, static_cast<uint32_t>(st));
-        appendU32Le(out, static_cast<uint32_t>(err.size()));
-        appendU32Le(out, static_cast<uint32_t>(cells.size()));
-        appendU32Le(out, static_cast<uint32_t>(keys.size()));
-        if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
-        for (u32 ci : cells) appendU32Le(out, ci);
-        for (const auto& k : keys) appendStrPacket(out, k);
-        return storeBytesResult(std::move(out));
-    }
-    if (op == 2u) {
-        // validateNamedSurfaceName
-        const std::string_view name = bytes ? std::string_view(reinterpret_cast<const char*>(data), bytes) : std::string_view{};
-        std::string err;
-        const bool ok = validateNamedSurfaceName(name, err);
-        appendU32Le(out, ok ? 1u : 0u);
-        appendU32Le(out, static_cast<uint32_t>(err.size()));
-        if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
         return storeBytesResult(std::move(out));
     }
     if (op == 3u) {
@@ -3831,87 +3518,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_material_shelf_plan_v1(uint32_t op, const 
     return 0u;
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_appearance_report_v1(const uint8_t* data, uint32_t bytes) {
-    using namespace frame;
-    using namespace frame::editor::material;
-    setLastError("");
-    if (bytes < 24u || !readableRange(data, bytes) || !data) { setLastError("Malformed appearance report header"); return 0u; }
-    size_t off = 0u;
-    uint32_t cornerCount = 0u, triCount = 0u, hasUv = 0u, reqCornerCount = 0u, reqFaceCount = 0u, tagCount = 0u;
-    if (!readU32Packet(data, bytes, off, cornerCount) ||
-        !readU32Packet(data, bytes, off, triCount) ||
-        !readU32Packet(data, bytes, off, hasUv) ||
-        !readU32Packet(data, bytes, off, reqCornerCount) ||
-        !readU32Packet(data, bytes, off, reqFaceCount) ||
-        !readU32Packet(data, bytes, off, tagCount)) {
-        setLastError("Invalid appearance report dimensions");
-        return 0u;
-    }
-    const uint64_t sampleBytes = (hasUv ? uint64_t(cornerCount) * 8u : 0u) +
-                                 (uint64_t(reqCornerCount) + reqFaceCount) * 4u;
-    ExpansionBudget memory{ExpansionBudget::remainingBytes()};
-    if (sampleBytes + uint64_t(tagCount) * 16u > bytes - off ||
-        !memory.take(sampleBytes) ||
-        !memory.take(uint64_t(tagCount) * (sizeof(std::vector<u32>) + sizeof(AppearanceTagInput) + sizeof(AppearanceTagReport))) ||
-        !memory.take(uint64_t(tagCount) * (uint64_t(reqFaceCount) * 2u + 4u)) ||
-        (hasUv && !memory.take(uint64_t(reqCornerCount) * 16u))) {
-        setLastError("Invalid appearance report size");
-        return 0u;
-    }
-    std::vector<float> uvCopy;
-    if (hasUv != 0u) {
-        const size_t uvFloats = static_cast<size_t>(cornerCount) * 2u;
-        uvCopy.resize(uvFloats);
-        if (uvFloats > 0u) { std::memcpy(uvCopy.data(), data + off, uvFloats * 4u); off += uvFloats * 4u; }
-    }
-    std::vector<uint32_t> reqCorners(reqCornerCount), reqFaces(reqFaceCount);
-    if (reqCornerCount > 0u) { std::memcpy(reqCorners.data(), data + off, static_cast<size_t>(reqCornerCount) * 4u); off += static_cast<size_t>(reqCornerCount) * 4u; }
-    if (reqFaceCount > 0u) { std::memcpy(reqFaces.data(), data + off, static_cast<size_t>(reqFaceCount) * 4u); off += static_cast<size_t>(reqFaceCount) * 4u; }
-
-    std::vector<std::vector<uint32_t>> tagWords(tagCount);
-    std::vector<AppearanceTagInput> tagInputs(tagCount);
-    for (uint32_t ti = 0u; ti < tagCount; ++ti) {
-        std::string_view tUid, mUid;
-        uint32_t hasMask = 0u, wordCount = 0u;
-        if (!readStrViewPacket(data, bytes, off, tUid) ||
-            !readStrViewPacket(data, bytes, off, mUid) ||
-            !readU32Packet(data, bytes, off, hasMask) ||
-            !readU32Packet(data, bytes, off, wordCount) ||
-            (bytes - off) / 4u < wordCount || !memory.take(uint64_t(wordCount) * 4u + tUid.size() + mUid.size())) {
-            setLastError("Malformed appearance tag payload");
-            return 0u;
-        }
-        tagWords[ti].resize(wordCount);
-        if (wordCount > 0u) { std::memcpy(tagWords[ti].data(), data + off, static_cast<size_t>(wordCount) * 4u); off += static_cast<size_t>(wordCount) * 4u; }
-        tagInputs[ti] = {tUid, mUid, hasMask != 0u, tagWords[ti]};
-    }
-
-    AppearanceReport rep;
-    std::string err;
-    const Status st = buildAppearanceReport(cornerCount, triCount, uvCopy, reqCorners, reqFaces, tagInputs, rep, err);
-    std::vector<uint8_t> out;
-    appendU32Le(out, static_cast<uint32_t>(st));
-    appendU32Le(out, static_cast<uint32_t>(err.size()));
-    appendU32Le(out, rep.hasUv ? 1u : 0u);
-    appendU32Le(out, rep.uvCorners);
-    appendU32Le(out, static_cast<uint32_t>(rep.materials.size()));
-    if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
-    if (st == Status::Ok) {
-        if (rep.hasUv) {
-            out.insert(out.end(), reinterpret_cast<const uint8_t*>(rep.uvSha256.data()), reinterpret_cast<const uint8_t*>(rep.uvSha256.data()) + 64u);
-            for (const auto& uv : rep.uvSamples) {
-                appendF32Le(out, uv[0]);
-                appendF32Le(out, uv[1]);
-            }
-        }
-        for (const auto& mr : rep.materials) {
-            appendU32Le(out, mr.triangles);
-            out.insert(out.end(), mr.faceSamples.begin(), mr.faceSamples.end());
-        }
-    }
-    return storeBytesResult(std::move(out));
-}
-
 // Mesh and patch projections consume the same validated options. The packet
 // owns an output span followed by positions and indices or patch side counts.
 FRAME_WASM_EXPORT uint32_t frame_wasm_uv_unwrap(uint8_t* data, uint32_t bytes) {
@@ -4032,31 +3638,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_uv_transform(uint8_t* data, uint32_t bytes
         return 0;
     }
     return changed ? 2u : 1u;
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_uv_template_options(uint8_t* data, uint32_t bytes) {
-    using namespace frame::editor::uv;
-    setLastError("");
-    size_t off = 0;
-    double width, height, lineWidth;
-    uint32_t hasLineWidth;
-    std::string_view bg, ink;
-    if (!readableRange(data, bytes, 1, alignof(uint32_t)) ||
-        !readF64Packet(data, bytes, off, width) || !readF64Packet(data, bytes, off, height) ||
-        !readF64Packet(data, bytes, off, lineWidth) || !readU32Packet(data, bytes, off, hasLineWidth) ||
-        !readStrViewPacket(data, bytes, off, bg) || !readStrViewPacket(data, bytes, off, ink)) {
-        setLastError("Malformed uv.renderTemplate options packet");
-        return 0;
-    }
-    uint32_t out[4]{};
-    std::string error;
-    if (validateTemplateOptions(width, height, hasLineWidth != 0, lineWidth, bg, ink,
-                                out[0], out[1], out[2], out[3], error) != Status::Ok) {
-        setLastError(std::move(error));
-        return 0;
-    }
-    std::memcpy(data, out, sizeof(out));
-    return 1;
 }
 
 // Each selected row has a 16-byte header (sides, next size, previous size,
@@ -4431,12 +4012,6 @@ struct U4oBinReader {
         return true;
     }
     bool u32v(uint32_t& v) noexcept {
-        if (!rem(4u)) return false;
-        std::memcpy(&v, ptr + pos, 4u);
-        pos += 4u;
-        return true;
-    }
-    bool i32v(int32_t& v) noexcept {
         if (!rem(4u)) return false;
         std::memcpy(&v, ptr + pos, 4u);
         pos += 4u;

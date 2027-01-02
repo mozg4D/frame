@@ -1,10 +1,10 @@
 #include "editor/uv_edit.hpp"
 #include "core/expansion_budget.hpp"
+#include "core/text_encoding.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <limits>
@@ -15,12 +15,7 @@ namespace frame::editor::uv {
 namespace {
 
 std::string toLowerTrimmed(std::string_view s) {
-    size_t b = 0, e = s.size();
-    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
-    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1u]))) --e;
-    std::string out(s.substr(b, e - b));
-    for (char& ch : out) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    return out;
+    return frame::toLowerAscii(frame::trimAscii(s));
 }
 
 bool finiteF32(f64 v) noexcept {

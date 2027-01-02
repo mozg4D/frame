@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/decimal.hpp"
+#include "core/text_encoding.hpp"
 #include "core/types.hpp"
 
 #include <bit>
@@ -39,15 +40,9 @@ inline void appendField(std::vector<u8>& out, T value, bool littleEndian = true)
     std::memcpy(out.data() + at, &value, sizeof(T));
 }
 
-constexpr bool isAsciiSpace(char c) {
-    return c == ' ' || (c >= '\t' && c <= '\r');
-}
-
-constexpr std::string_view trimAscii(std::string_view s) {
-    while (!s.empty() && isAsciiSpace(s.front())) s.remove_prefix(1);
-    while (!s.empty() && isAsciiSpace(s.back())) s.remove_suffix(1);
-    return s;
-}
+using frame::isAsciiSpace;
+using frame::trimAscii;
+using frame::toLowerAscii;
 
 constexpr std::string_view nextField(std::string_view& s) {
     while (!s.empty() && isAsciiSpace(s.front())) s.remove_prefix(1);
@@ -58,22 +53,8 @@ constexpr std::string_view nextField(std::string_view& s) {
     return field;
 }
 
-constexpr char toLowerAscii(char c) noexcept {
-    return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
-}
-
-inline std::string toLowerAscii(std::string_view s) {
-    std::string out(s.size(), '\0');
-    for (size_t i = 0; i < s.size(); ++i) out[i] = toLowerAscii(s[i]);
-    return out;
-}
-
 constexpr bool equalsIgnoreCase(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (toLowerAscii(a[i]) != toLowerAscii(b[i])) return false;
-    }
-    return true;
+    return frame::iequalsAscii(a, b);
 }
 
 // Several file formats allow a leading plus, unlike JSON.

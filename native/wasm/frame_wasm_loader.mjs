@@ -48,8 +48,8 @@ export async function loadFrameWasm(bytes) {
   return {
     ...core,...hash,exports:ex,memory:ex.memory,abiVersion:ex.frame_wasm_abi_version,
     uniteKernel(){
-      const api=section(html,'api = {\n        memory: ex.memory, malloc: ex.frame_wasm_alloc',';\n      const value = prepare(data.parts',html.indexOf('<script id="frame-unite-worker"'));
-      return unite??=new Function('ex','let api;'+api+';return api;')(ex);
+      const api=section(html,'api = {\n        memory: mem, malloc: ex.frame_wasm_alloc',';\n      const value = prepare(data.parts',html.indexOf('<script id="frame-unite-worker"'));
+      return unite??=new Function('ex','mem','err','let api;'+api+';return api;')(ex,ex.memory,()=>'');
     },
     booleanPrepareOperand:data=>boolean().prepareOperandWasm(parts(data)),
     booleanPlanar:(...args)=>boolean().runPlanarBoolean(...args),

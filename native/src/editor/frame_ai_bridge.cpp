@@ -81,8 +81,6 @@ bool validDocumentUnits(const FrameValue& root, uint32_t isolated) {
     return accepted == isolated;
 }
 
-using ai_detail::jsonEscapeStr;
-
 // Only protocol discovery needs a JSON Schema. Walk the immutable rules
 // directly into the client's output stream. Nothing is cached or re-parsed.
 std::ostream& operator<<(std::ostream& out, const Rule& rule) {
@@ -104,7 +102,7 @@ std::ostream& operator<<(std::ostream& out, const Rule& rule) {
         bool comma = false;
         for (const auto& field : rule.properties) {
             if (comma) out << ',';
-            out << jsonEscapeStr(field.name) << ':' << *field.rule;
+            out << unicode::jsonEscape(field.name) << ':' << *field.rule;
             comma = true;
         }
         out << '}';
@@ -114,7 +112,7 @@ std::ostream& operator<<(std::ostream& out, const Rule& rule) {
         for (const auto& field : rule.properties) if (field.required) {
             if (!required) { key("required"); out << '['; }
             else out << ',';
-            out << jsonEscapeStr(field.name);
+            out << unicode::jsonEscape(field.name);
             required = true;
         }
         if (required) out << ']';
@@ -125,7 +123,7 @@ std::ostream& operator<<(std::ostream& out, const Rule& rule) {
         out << '[';
         for (size_t i = 0; i < rule.tokens.size(); ++i) {
             if (i) out << ',';
-            out << jsonEscapeStr(rule.tokens[i]);
+            out << unicode::jsonEscape(rule.tokens[i]);
         }
         out << ']';
     }
@@ -883,7 +881,7 @@ std::string rejectedInput(LocalCallStatus* local, std::string_view error, const 
     }
     std::string out = R"({"ok":false)";
     if (reservationFailed) out += R"(,"atomic":true,"rolledBack":false,"completed":0)";
-    return out + ",\"code\":" + jsonEscapeStr(code) + ",\"message\":" + jsonEscapeStr(error) + ",\"results\":[]}";
+    return out + ",\"code\":" + unicode::jsonEscape(code) + ",\"message\":" + unicode::jsonEscape(error) + ",\"results\":[]}";
 }
 
 } // namespace
@@ -1276,7 +1274,7 @@ std::string ai_detail::executeCommand(const std::string& tool, FrameValue* input
     if (local) {
         if (result.ok) {
             if (result.value) return std::move(result.message);
-            return "{\"message\":" + jsonEscapeStr(result.message) + "}";
+            return "{\"message\":" + unicode::jsonEscape(result.message) + "}";
         }
         if (result.code) local->errorCode = result.code;
         local->errorMessage = std::move(result.message);
@@ -1345,15 +1343,15 @@ std::string executeFrameAiRequest(FrameValue& root, u32 isolated, CommandBus& bu
             if (!first) oss << ',';
             first = false;
             if (list) oss << '{';
-            oss << "\"name\":" << jsonEscapeStr(schema->name)
-                << ",\"description\":" << jsonEscapeStr(schema->description);
+            oss << "\"name\":" << unicode::jsonEscape(schema->name)
+                << ",\"description\":" << unicode::jsonEscape(schema->description);
             if (list) oss << ",\"annotations\":{\"readOnlyHint\":" << (spec->has(command::ReadOnly) ? "true" : "false") << '}';
             oss << ",\"inputSchema\":" << *spec->input << ",\"params\":[";
             for (size_t i = 0; i < schema->params.size(); ++i) {
                 if (i) oss << ',';
                 const auto& param = schema->params[i];
-                oss << "{\"name\":" << jsonEscapeStr(param.name)
-                    << ",\"type\":" << jsonEscapeStr(argTypeName(param.type))
+                oss << "{\"name\":" << unicode::jsonEscape(param.name)
+                    << ",\"type\":" << unicode::jsonEscape(argTypeName(param.type))
                     << ",\"required\":" << (param.required ? "true" : "false") << "}";
             }
             oss << "]}";
@@ -1375,16 +1373,16 @@ std::string executeFrameAiRequest(FrameValue& root, u32 isolated, CommandBus& bu
             << ",\"fields\":" << scene.fields().all().size()
             << ",\"programs\":" << scene.programs().all().size()
             << ",\"docRev\":" << scene.documentation().revision()
-            << ",\"doc\":" << jsonEscapeStr(scene.documentation().text())
+            << ",\"doc\":" << unicode::jsonEscape(scene.documentation().text())
             << ",\"entities\":[";
         const u32 lim = scene.count();
         for (u32 i = 0; i < lim; ++i) {
             if (i > 0) oss << ",";
             const Vec3d wp = scene.worldFrames()[i].millimetres().translationVec();
             oss << "{\"id\":" << scene.entityIds()[i].raw
-                << ",\"guid\":" << jsonEscapeStr(scene.guids()[i].toHex())
-                << ",\"name\":" << jsonEscapeStr(scene.names()[i])
-                << ",\"kind\":" << jsonEscapeStr(entityKindBadge(scene.kinds()[i]))
+                << ",\"guid\":" << unicode::jsonEscape(scene.guids()[i].toHex())
+                << ",\"name\":" << unicode::jsonEscape(scene.names()[i])
+                << ",\"kind\":" << unicode::jsonEscape(entityKindBadge(scene.kinds()[i]))
                 << ",\"visible\":" << ((scene.flags()[i] & kEntityVisible) ? "true" : "false")
                 << ",\"enabled\":" << ((scene.flags()[i] & kEntityEnabled) ? "true" : "false")
                 << ",\"selected\":" << ((scene.flags()[i] & kEntitySelected) ? "true" : "false")
@@ -1424,7 +1422,7 @@ std::string executeFrameAiRequest(FrameValue& root, u32 isolated, CommandBus& bu
         return dispatchBatch(*callsV, stopOnError, atomic, bus, scene, true, local, projection);
     }
 
-    return "{\"ok\":false,\"message\":" + jsonEscapeStr("Unsupported op: " + op) + "}";
+    return "{\"ok\":false,\"message\":" + unicode::jsonEscape("Unsupported op: " + op) + "}";
 }
 
 } // namespace frame::editor

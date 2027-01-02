@@ -50,7 +50,6 @@ public:
     GizmoPart resolveViewDragPart(bool allowScale, bool allowRotate) const;
 
     void setDisplayUnitScale(f64 s) { displayUnitScale_ = std::max(s, 1e-9); }
-    f64  displayUnitScale() const { return displayUnitScale_; }
     void setDpiScale(f32 s) { dpiScale_ = std::max(s, 0.5f); }
     f32  dpiScale() const { return dpiScale_; }
     void recordOrthoQuantStep(const ViewportCamera& cam, u32 viewH, f32 dpiScale = 1.0f);

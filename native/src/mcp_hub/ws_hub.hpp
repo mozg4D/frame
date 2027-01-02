@@ -11,6 +11,8 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
+#include "core/base64.hpp"
+#include "core/text_encoding.hpp"
 #include "mcp_json.hpp"
 
 #include <algorithm>
@@ -58,22 +60,6 @@ inline std::int64_t nowMs() {
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-inline std::string toLowerAscii(std::string_view s) {
-    std::string out(s);
-    for (char& c : out) {
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    }
-    return out;
-}
-
-inline std::string trimAscii(std::string_view s) {
-    std::size_t a = 0;
-    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
-    std::size_t b = s.size();
-    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
-    return std::string(s.substr(a, b - a));
-}
-
 inline bool isValidPort(std::string_view port) noexcept {
     if (port.empty() || port.size() > 5u || port[0] == '0') return false;
     unsigned v = 0u;
@@ -110,23 +96,6 @@ inline bool isLoopbackHost(std::string_view host) {
     return matchesHostWithOptionalPort(low, "127.0.0.1") ||
            matchesHostWithOptionalPort(low, "localhost") ||
            matchesHostWithOptionalPort(low, "[::1]");
-}
-
-inline std::string base64Encode(const std::uint8_t* data, std::size_t len) {
-    static constexpr char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(((len + 2) / 3) * 4);
-    for (std::size_t i = 0; i < len; i += 3) {
-        const std::uint32_t b0 = data[i];
-        const std::uint32_t b1 = (i + 1 < len) ? data[i + 1] : 0u;
-        const std::uint32_t b2 = (i + 2 < len) ? data[i + 2] : 0u;
-        const std::uint32_t trip = (b0 << 16) | (b1 << 8) | b2;
-        out.push_back(kTbl[(trip >> 18) & 0x3Fu]);
-        out.push_back(kTbl[(trip >> 12) & 0x3Fu]);
-        out.push_back((i + 1 < len) ? kTbl[(trip >> 6) & 0x3Fu] : '=');
-        out.push_back((i + 2 < len) ? kTbl[trip & 0x3Fu] : '=');
-    }
-    return out;
 }
 
 inline void sha1Digest(std::span<const std::uint8_t> data, std::uint8_t out[20]) {
@@ -355,7 +324,7 @@ inline bool readHttpRequest(SOCKET sock, HttpRequest& req) {
                 ? head.substr(linePos)
                 : head.substr(linePos, next - linePos);
             if (const std::size_t col = line.find(':'); col != std::string_view::npos) {
-                req.headers[toLowerAscii(trimAscii(line.substr(0, col)))] = trimAscii(line.substr(col + 1));
+                req.headers[toLowerAscii(trimAscii(line.substr(0, col)))] = std::string(trimAscii(line.substr(col + 1)));
             }
             if (next == std::string_view::npos) break;
             linePos = next + 2;
@@ -658,7 +627,7 @@ public:
                     if (better) chosen = c;
                 }
             } else {
-                const std::string q = net::toLowerAscii(targetSelector);
+                const std::string q = frame::toLowerAscii(targetSelector);
                 auto formatAmbiguous = [&](const std::vector<std::shared_ptr<TargetConn>>& matches) {
                     std::vector<std::string> ids;
                     ids.reserve(matches.size());
@@ -675,7 +644,7 @@ public:
                 };
                 // 1. Exact ID match (unique)
                 for (const auto& [id, c] : targets_) {
-                    if (net::toLowerAscii(c->info.id) == q) {
+                    if (frame::toLowerAscii(c->info.id) == q) {
                         chosen = c;
                         break;
                     }
@@ -684,7 +653,7 @@ public:
                 if (!chosen) {
                     std::vector<std::shared_ptr<TargetConn>> exactMatches;
                     for (const auto& [id, c] : targets_) {
-                        if (net::toLowerAscii(c->info.name) == q || net::toLowerAscii(c->info.file) == q) {
+                        if (frame::toLowerAscii(c->info.name) == q || frame::toLowerAscii(c->info.file) == q) {
                             exactMatches.push_back(c);
                         }
                     }
@@ -695,9 +664,9 @@ public:
                 if (!chosen) {
                     std::vector<std::shared_ptr<TargetConn>> fuzzyMatches;
                     for (const auto& [id, c] : targets_) {
-                        if (net::toLowerAscii(c->info.kind) == q ||
-                            net::toLowerAscii(c->info.name).find(q) != std::string::npos ||
-                            net::toLowerAscii(c->info.file).find(q) != std::string::npos) {
+                        if (frame::toLowerAscii(c->info.kind) == q ||
+                            frame::toLowerAscii(c->info.name).find(q) != std::string::npos ||
+                            frame::toLowerAscii(c->info.file).find(q) != std::string::npos) {
                             fuzzyMatches.push_back(c);
                         }
                     }

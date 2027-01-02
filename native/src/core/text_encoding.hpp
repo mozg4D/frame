@@ -122,6 +122,34 @@ inline std::string jsonEscape(std::string_view s) {
 
 namespace frame {
 
+constexpr bool isAsciiSpace(char c) noexcept {
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+constexpr char toLowerAscii(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+inline std::string toLowerAscii(std::string_view s) {
+    std::string out(s.size(), '\0');
+    for (std::size_t i = 0; i < s.size(); ++i) out[i] = toLowerAscii(s[i]);
+    return out;
+}
+
+constexpr std::string_view trimAscii(std::string_view s) noexcept {
+    while (!s.empty() && isAsciiSpace(s.front())) s.remove_prefix(1);
+    while (!s.empty() && isAsciiSpace(s.back())) s.remove_suffix(1);
+    return s;
+}
+
+constexpr bool iequalsAscii(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (toLowerAscii(a[i]) != toLowerAscii(b[i])) return false;
+    }
+    return true;
+}
+
 inline std::string hexU64(std::uint64_t v) {
     static constexpr char kHex[] = "0123456789abcdef";
     std::string out(16u, '0');

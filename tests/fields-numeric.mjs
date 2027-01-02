@@ -85,7 +85,7 @@ async function cpuFields() {
     commit(fn) { fn(); commits++; rt.FrameAuthorData.changed(); }
   });
   rt.FrameAuthorData.installed();
-  const fields = rt.FrameFields;
+  const fields = rt.fields;
   await checkShapeCodec(definitions, rt.FrameParameters, frameWasm);
   for (const value of [next44, 44, 44.1, 0, 180]) {
     const before = fields.read(owner, angle);

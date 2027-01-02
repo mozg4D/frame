@@ -8,12 +8,15 @@
 #include <vector>
 
 #ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
 #include <emscripten/heap.h>
+#define FRAME_WASM_EXPORT extern "C" EMSCRIPTEN_KEEPALIVE
+#else
+#define FRAME_WASM_EXPORT extern "C"
 #endif
 
 namespace frame::io { struct GltfDocument; struct PolygonInput; }
 namespace frame::clearance { struct ClearanceQueryPlan; }
-namespace frame::editor { class StockLayout; }
 
 namespace frame::wasm_abi {
 
@@ -183,13 +186,102 @@ struct alignas(8) WasmBooleanResultHeader {
 };
 static_assert(sizeof(WasmBooleanResultHeader) == 64);
 
+// Unite worker part descriptor + prepared result header (frame_wasm_unite_prepare_v1)
+struct alignas(8) WasmUnitePartDesc {
+    uint32_t vOffset;      // vertex offset into packed positions (float offset = vOffset * 3)
+    uint32_t vCount;       // vertex count in this part
+    uint32_t iOffset;      // element offset into packed indices (u32)
+    uint32_t iCount;       // index count in this part (< 3 skipped; otherwise multiple of 3)
+    double   worldMat[16]; // column-major Float64 4x4 matrix in mm
+};
+static_assert(sizeof(WasmUnitePartDesc) == 144 && alignof(WasmUnitePartDesc) == 8);
+
+struct alignas(8) WasmUnitePrepareHeader {
+    uint32_t magic;             // 0x31504E55u ("UNP1")
+    uint32_t flags;             // bit0 = needsRebase, bit1 = hasRaster, bit2 = hasVert
+    uint32_t inputFaces;        // total input triangles across parts with iCount >= 3
+    uint32_t retainedFaces;     // stats[0] when bindingBytes > 0, else inputFaces
+    uint32_t stats[13];         // unite_kernel::prepare stats[0..12]
+    int32_t  dims[3];           // RasterLayout::dims
+    int32_t  fp;                // RasterLayout::fp
+    float    gridOrigin[3];     // RasterLayout::origin
+    float    invCellSize;       // RasterLayout::inv
+    uint32_t maxDepth;          // RasterLayout::slab.depth
+    uint32_t maxHermiteRecords; // RasterLayout::slab.hermiteRecords
+    uint32_t rangeCount;        // RasterLayout::rangeCount
+    uint32_t trianglesOffset;   // byte offset to f32[retainedFaces * 9]
+    uint32_t rangesOffset;      // byte offset to u32[rangeCount] (200)
+    double   cellSize;          // unite_kernel::prepare cellSize
+    double   rebaseOrigin[3];   // Float64 Floating Origin mm [x, y, z]
+    double   bboxLo[3];         // Float64 AABB min mm
+    double   bboxHi[3];         // Float64 AABB max mm
+};
+static_assert(sizeof(WasmUnitePrepareHeader) == 200 && alignof(WasmUnitePrepareHeader) == 8);
+
+// Path Tracer scene helper binary headers (frame_wasm_pathtracer_scene_v1)
+struct alignas(8) PtEmissiveHeader {
+    uint32_t magic;            // 0x4D455450u ("PTEM")
+    uint32_t matCount;         // number of materials
+    uint32_t matStride;        // floats per material (>= 4; 32 for raw matArray.data)
+    uint32_t meshCount;        // unique BLAS meshes in mesh table
+    uint32_t occCount;         // emissive occurrences in occurrence table
+    uint32_t maxEmissiveTris;  // GPU buffer triangle cap (0 = budget only)
+    uint32_t triGeomCount;     // total f32 count in triGeom pool (multiple of 12)
+    uint32_t triShadingCount;  // total u32 count in triShading pool (multiple of 4)
+    uint32_t faceMatWordCount; // total u32 count in faceMat words pool
+    uint32_t flags;            // reserved (must be 0)
+    uint32_t matOffset;        // byte offset to f32[matCount * matStride]
+    uint32_t meshTableOffset;  // byte offset to PtEmissiveMeshDesc[meshCount]
+    uint32_t occTableOffset;   // byte offset to PtEmissiveOccDesc[occCount] (8-byte aligned)
+    uint32_t triGeomOffset;    // byte offset to f32[triGeomCount]
+    uint32_t triShadingOffset; // byte offset to u32[triShadingCount]
+    uint32_t faceMatOffset;    // byte offset to u32[faceMatWordCount]
+};
+static_assert(sizeof(PtEmissiveHeader) == 64 && alignof(PtEmissiveHeader) == 8);
+
+struct alignas(4) PtEmissiveMeshDesc {
+    uint32_t triGeomStart;    // start triangle index in triGeom pool (* 12 f32)
+    uint32_t triShadingStart; // start triangle index in triShading pool (* 4 u32)
+    uint32_t triCount;        // triangles in this BLAS
+    uint32_t reserved;        // must be 0
+};
+static_assert(sizeof(PtEmissiveMeshDesc) == 16 && alignof(PtEmissiveMeshDesc) == 4);
+
+struct alignas(8) PtEmissiveOccDesc {
+    uint32_t meshIndex;     // index into mesh table (< meshCount)
+    uint32_t slot;          // instanceMeta[i].slot
+    uint32_t triOffset;     // occ.triOffset
+    uint32_t baseMat;       // occ.baseMat
+    uint32_t faceMatStart;  // u32 word offset into faceMat pool
+    uint32_t flags;         // bit0 = hasFaceMat, bit1 = wideFaceMat
+    uint32_t faceMatWords;  // available u32 words in faceMat pool for this occurrence
+    uint32_t reserved;      // must be 0
+    double   worldMat[16];  // occ.world column-major Float64 4x4
+};
+static_assert(sizeof(PtEmissiveOccDesc) == 160 && alignof(PtEmissiveOccDesc) == 8);
+
+struct alignas(4) PtTlasRefitHeader {
+    uint32_t magic;          // 0x52545450u ("PTTR")
+    uint32_t nodeCount;      // TLAS node count (each 16 f32 = 64 bytes)
+    uint32_t instanceCount;  // TLAS instance count
+    uint32_t flags;          // bit0: 0 = u8 dirtyLeafFlags[instanceCount] + leafNode[k], 1 = u32 dirtyNodeIds[dirtyCount]
+    uint32_t dirtyCount;     // u32 count when flags & 1 (ignored when flags == 0)
+    uint32_t nodesOffset;    // byte offset to IN-OUT f32[nodeCount * 16]
+    uint32_t orderOffset;    // byte offset to u32[instanceCount]
+    uint32_t parentsOffset;  // byte offset to i32[nodeCount]
+    uint32_t leafNodeOffset; // byte offset to i32[instanceCount] (may be 0 when flags & 1)
+    uint32_t dirtyOffset;    // byte offset to dirty flags/ids
+    uint32_t boundsOffset;   // byte offset to 6 contiguous f32[instanceCount] arrays: minX..maxZ
+    uint32_t reserved;       // must be 0
+};
+static_assert(sizeof(PtTlasRefitHeader) == 48 && alignof(PtTlasRefitHeader) == 4);
+
 // Internal shared helpers between wasm_geometry_api.cpp, wasm_core_io_api.cpp, wasm_web_accel_api.cpp and wasm_boolean_api.cpp
 void setLastError(std::string msg);
 uint32_t storeBytesResult(std::vector<uint8_t>&& bytes);
 std::unique_ptr<io::GltfDocument>* gltfDocumentSlot(uint32_t handle);
 std::unique_ptr<io::PolygonInput>* polygonInputSlot(uint32_t handle);
 std::unique_ptr<clearance::ClearanceQueryPlan>* clearancePlanSlot(uint32_t handle);
-std::unique_ptr<editor::StockLayout>* stockLayoutSlot(uint32_t handle);
 
 inline bool readableRange(const void* ptr, uint64_t count, size_t width = 1u, size_t alignment = 1u) {
     if (!ptr) return count == 0u;

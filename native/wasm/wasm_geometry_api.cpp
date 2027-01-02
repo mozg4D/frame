@@ -2,11 +2,13 @@
 #include "frame_core_id.hpp"
 
 #include "core/types.hpp"
+#include "core/expansion_budget.hpp"
 #include "core/sha256.hpp"
+#include <algorithm>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 #include "geometry/clearance_kernel.hpp"
-#include "editor/stock_layout.hpp"
 #include "geometry/procedural_plants.hpp"
 #include "geometry/unite_kernel.hpp"
 #include "io/web_io.hpp"
@@ -17,13 +19,6 @@
 #include <memory>
 #include <unordered_map>
 #include <vector>
-
-#ifdef __EMSCRIPTEN__
-#include <emscripten/emscripten.h>
-#define FRAME_WASM_EXPORT extern "C" EMSCRIPTEN_KEEPALIVE
-#else
-#define FRAME_WASM_EXPORT extern "C"
-#endif
 
 namespace frame::wasm_abi {
 
@@ -37,7 +32,6 @@ struct BytesSlot {
     std::unique_ptr<io::GltfDocument> gltf;
     std::unique_ptr<io::PolygonInput> polygon;
     std::unique_ptr<clearance::ClearanceQueryPlan> clearancePlan;
-    std::unique_ptr<editor::StockLayout> stockLayout;
 };
 
 struct WebPlantSlot {
@@ -83,11 +77,6 @@ std::unique_ptr<io::PolygonInput>* polygonInputSlot(uint32_t handle) {
 std::unique_ptr<clearance::ClearanceQueryPlan>* clearancePlanSlot(uint32_t handle) {
     auto it = gBytes.find(handle);
     return it == gBytes.end() ? nullptr : &it->second.clearancePlan;
-}
-
-std::unique_ptr<editor::StockLayout>* stockLayoutSlot(uint32_t handle) {
-    auto it = gBytes.find(handle);
-    return it == gBytes.end() ? nullptr : &it->second.stockLayout;
 }
 
 } // namespace frame::wasm_abi
@@ -253,21 +242,248 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_plant_bark_pixels() {
 // Shared Unite kernel ABI
 // =============================================================================
 
-FRAME_WASM_EXPORT int frame_wasm_unite_prepare(
-    unite_kernel::V* soup, uint32_t n, uint32_t* levels, uint32_t* stats,
-    uint32_t resolution, double* cellSize) {
-    return unite_kernel::prepare(soup, n, levels, stats, resolution, cellSize);
+// Unified Unite worker prepare: Float64 AABB, Floating Origin rebase threshold,
+// reflection winding flip, Float64->Float32 soup transform, plus optional full
+// unite_kernel::prepare + unite_kernel::prepare_raster when bindingBytes > 0.
+FRAME_WASM_EXPORT uint32_t frame_wasm_unite_prepare_v1(
+    const float* positions, uint32_t posFloatCount,
+    const uint32_t* indices, uint32_t indexCount,
+    const WasmUnitePartDesc* parts, uint32_t partCount,
+    uint32_t resolution, uint32_t bindingBytes) {
+    setLastError("");
+    if ((posFloatCount % 3u) != 0u ||
+        !readableRange(positions, posFloatCount, sizeof(float), alignof(float)) ||
+        !readableRange(indices, indexCount, sizeof(uint32_t), alignof(uint32_t)) ||
+        !readableRange(parts, partCount, sizeof(WasmUnitePartDesc), alignof(WasmUnitePartDesc))) {
+        setLastError("Invalid polygon coordinates");
+        return 0u;
+    }
+
+    const uint32_t totalVerts = posFloatCount / 3u;
+    uint64_t totalFaces64 = 0u;
+    uint32_t maxPartVerts = 0u;
+    for (uint32_t pi = 0u; pi < partCount; ++pi) {
+        const auto& p = parts[pi];
+        if (p.iCount < 3u) continue;
+        if ((p.iCount % 3u) != 0u ||
+            p.vOffset > totalVerts || p.vCount > totalVerts - p.vOffset ||
+            p.iOffset > indexCount || p.iCount > indexCount - p.iOffset) {
+            setLastError("Invalid polygon coordinates");
+            return 0u;
+        }
+        totalFaces64 += p.iCount / 3u;
+        if (totalFaces64 > UINT32_MAX) {
+            setLastError("Unite exceeds grid precision, memory or GPU buffer capacity");
+            return 0u;
+        }
+        if (p.vCount > maxPartVerts) maxPartVerts = p.vCount;
+    }
+    const uint32_t inputFaces = static_cast<uint32_t>(totalFaces64);
+
+    // Pass 1: Float64 mm bounds for Floating Origin decision before narrowing to Float32.
+    double bboxLo[3] = {
+        std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::infinity(),
+    };
+    double bboxHi[3] = {
+        -std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
+    };
+    bool hasVert = false;
+    for (uint32_t pi = 0u; pi < partCount; ++pi) {
+        const auto& p = parts[pi];
+        if (p.iCount < 3u) continue;
+        const float* pos = positions + static_cast<size_t>(p.vOffset) * 3u;
+        const double* m = p.worldMat;
+        for (uint32_t vi = 0u; vi < p.vCount; ++vi) {
+            const double x = static_cast<double>(pos[static_cast<size_t>(vi) * 3u + 0u]);
+            const double y = static_cast<double>(pos[static_cast<size_t>(vi) * 3u + 1u]);
+            const double z = static_cast<double>(pos[static_cast<size_t>(vi) * 3u + 2u]);
+            for (int k = 0; k < 3; ++k) {
+                const double v = m[k] * x + m[k + 4] * y + m[k + 8] * z + m[k + 12];
+                if (!std::isfinite(v)) {
+                    setLastError("Invalid polygon coordinates");
+                    return 0u;
+                }
+                if (v < bboxLo[k]) bboxLo[k] = v;
+                if (v > bboxHi[k]) bboxHi[k] = v;
+            }
+            hasVert = true;
+        }
+    }
+
+    const double extentMm = hasVert
+        ? std::max({bboxHi[0] - bboxLo[0], bboxHi[1] - bboxLo[1], bboxHi[2] - bboxLo[2]})
+        : 0.0;
+    const double approxCellMm = resolution > 0u
+        ? (extentMm / static_cast<double>(resolution))
+        : std::numeric_limits<double>::infinity();
+    const double maxAbsMm = hasVert
+        ? std::max({std::abs(bboxLo[0]), std::abs(bboxHi[0]),
+                    std::abs(bboxLo[1]), std::abs(bboxHi[1]),
+                    std::abs(bboxLo[2]), std::abs(bboxHi[2])})
+        : 0.0;
+    const bool needsRebase = std::isfinite(approxCellMm) && approxCellMm > 0.0 &&
+        (maxAbsMm * 1.1920928955078125e-7 > approxCellMm * 1e-3);
+    const double rebaseOrigin[3] = {
+        needsRebase ? (bboxLo[0] * 0.5 + bboxHi[0] * 0.5) : 0.0,
+        needsRebase ? (bboxLo[1] * 0.5 + bboxHi[1] * 0.5) : 0.0,
+        needsRebase ? (bboxLo[2] * 0.5 + bboxHi[2] * 0.5) : 0.0,
+    };
+    if (!std::isfinite(rebaseOrigin[0]) || !std::isfinite(rebaseOrigin[1]) || !std::isfinite(rebaseOrigin[2])) {
+        setLastError("Invalid polygon coordinates");
+        return 0u;
+    }
+
+    const uint64_t soupBytes = static_cast<uint64_t>(inputFaces) * 3u * sizeof(unite_kernel::V);
+    const uint64_t levelBytes = bindingBytes > 0u ? static_cast<uint64_t>(inputFaces) * sizeof(uint32_t) : 0u;
+    const uint64_t tempVertBytes = static_cast<uint64_t>(maxPartVerts) * sizeof(unite_kernel::V);
+    if (soupBytes > std::vector<uint8_t>{}.max_size() - sizeof(WasmUnitePrepareHeader) ||
+        !ExpansionBudget{ExpansionBudget::remainingBytes()}.take(soupBytes + levelBytes + tempVertBytes)) {
+        setLastError("Unite exceeds grid precision, memory or GPU buffer capacity");
+        return 0u;
+    }
+
+    // Pass 2: Float64 vertex transform into rebased Float32 triangle soup with reflection flip.
+    std::vector<unite_kernel::V> soup(static_cast<size_t>(inputFaces) * 3u);
+    std::vector<unite_kernel::V> transformed;
+    transformed.reserve(maxPartVerts);
+    size_t outCursor = 0u;
+    for (uint32_t pi = 0u; pi < partCount; ++pi) {
+        const auto& p = parts[pi];
+        if (p.iCount < 3u) continue;
+        const double* m = p.worldMat;
+        const double det = m[0] * (m[5] * m[10] - m[6] * m[9])
+                         - m[4] * (m[1] * m[10] - m[2] * m[9])
+                         + m[8] * (m[1] * m[6]  - m[2] * m[5]);
+        const bool flipped = det < 0.0;
+        const double tx = m[12] - rebaseOrigin[0];
+        const double ty = m[13] - rebaseOrigin[1];
+        const double tz = m[14] - rebaseOrigin[2];
+        if (!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz)) {
+            setLastError("Invalid polygon coordinates");
+            return 0u;
+        }
+        const float* pos = positions + static_cast<size_t>(p.vOffset) * 3u;
+        transformed.resize(p.vCount);
+        for (uint32_t vi = 0u; vi < p.vCount; ++vi) {
+            const double x = static_cast<double>(pos[static_cast<size_t>(vi) * 3u + 0u]);
+            const double y = static_cast<double>(pos[static_cast<size_t>(vi) * 3u + 1u]);
+            const double z = static_cast<double>(pos[static_cast<size_t>(vi) * 3u + 2u]);
+            const double vx = m[0] * x + m[4] * y + m[8] * z + tx;
+            const double vy = m[1] * x + m[5] * y + m[9] * z + ty;
+            const double vz = m[2] * x + m[6] * y + m[10] * z + tz;
+            if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz)) {
+                setLastError("Invalid polygon coordinates");
+                return 0u;
+            }
+            const float fx = static_cast<float>(vx);
+            const float fy = static_cast<float>(vy);
+            const float fz = static_cast<float>(vz);
+            if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz)) {
+                setLastError("Invalid polygon coordinates");
+                return 0u;
+            }
+            transformed[vi] = {fx, fy, fz};
+        }
+        const uint32_t* idx = indices + p.iOffset;
+        for (uint32_t i = 0u; i < p.iCount; i += 3u) {
+            const uint32_t i0 = idx[i + 0u];
+            const uint32_t i1 = idx[i + (flipped ? 2u : 1u)];
+            const uint32_t i2 = idx[i + (flipped ? 1u : 2u)];
+            if (i0 >= p.vCount || i1 >= p.vCount || i2 >= p.vCount) {
+                setLastError("Invalid polygon coordinates");
+                return 0u;
+            }
+            soup[outCursor++] = transformed[i0];
+            soup[outCursor++] = transformed[i1];
+            soup[outCursor++] = transformed[i2];
+        }
+    }
+    std::vector<unite_kernel::V>().swap(transformed);
+
+    WasmUnitePrepareHeader hdr{};
+    hdr.magic = 0x31504E55u;
+    hdr.flags = (needsRebase ? 1u : 0u) | (hasVert ? 4u : 0u);
+    hdr.inputFaces = inputFaces;
+    hdr.retainedFaces = inputFaces;
+    hdr.rangesOffset = static_cast<uint32_t>(sizeof(WasmUnitePrepareHeader));
+    hdr.rebaseOrigin[0] = rebaseOrigin[0];
+    hdr.rebaseOrigin[1] = rebaseOrigin[1];
+    hdr.rebaseOrigin[2] = rebaseOrigin[2];
+    if (hasVert) {
+        for (int k = 0; k < 3; ++k) {
+            hdr.bboxLo[k] = bboxLo[k];
+            hdr.bboxHi[k] = bboxHi[k];
+        }
+    }
+
+    std::vector<uint32_t> levels;
+    if (bindingBytes > 0u) {
+        levels.assign(inputFaces, 0u);
+        unite_kernel::V dummyV{};
+        uint32_t dummyL = 0u;
+        double cellSize = 0.0;
+        const int status = unite_kernel::prepare(
+            inputFaces ? soup.data() : &dummyV, inputFaces,
+            inputFaces ? levels.data() : &dummyL,
+            hdr.stats, resolution, &cellSize);
+        if (status != 0) {
+            setLastError(status == -3 ? "Ambiguous shell nesting" : "Invalid polygon coordinates");
+            return 0u;
+        }
+        hdr.cellSize = cellSize;
+        hdr.retainedFaces = hdr.stats[0];
+        if (hdr.retainedFaces > 0u) {
+            unite_kernel::RasterLayout layout{};
+            if (!unite_kernel::prepare_raster(
+                    soup.data(), hdr.retainedFaces, levels.data(),
+                    resolution, cellSize, bindingBytes, layout)) {
+                setLastError("Unite exceeds grid precision, memory or GPU buffer capacity");
+                return 0u;
+            }
+            hdr.flags |= 2u;
+            hdr.dims[0] = layout.dims[0];
+            hdr.dims[1] = layout.dims[1];
+            hdr.dims[2] = layout.dims[2];
+            hdr.fp = layout.fp;
+            hdr.gridOrigin[0] = layout.origin[0];
+            hdr.gridOrigin[1] = layout.origin[1];
+            hdr.gridOrigin[2] = layout.origin[2];
+            hdr.invCellSize = layout.inv;
+            hdr.maxDepth = layout.slab.depth;
+            hdr.maxHermiteRecords = layout.slab.hermiteRecords;
+            hdr.rangeCount = layout.rangeCount;
+        }
+    }
+
+    const uint64_t rangesBytes = static_cast<uint64_t>(hdr.rangeCount) * sizeof(uint32_t);
+    const uint64_t triBytes = static_cast<uint64_t>(hdr.retainedFaces) * 3u * sizeof(unite_kernel::V);
+    const uint64_t totalOutBytes = static_cast<uint64_t>(sizeof(WasmUnitePrepareHeader)) + rangesBytes + triBytes;
+    if (totalOutBytes > UINT32_MAX || totalOutBytes > std::vector<uint8_t>{}.max_size() ||
+        !ExpansionBudget{ExpansionBudget::remainingBytes()}.take(totalOutBytes)) {
+        setLastError("Unite exceeds grid precision, memory or GPU buffer capacity");
+        return 0u;
+    }
+
+    hdr.trianglesOffset = static_cast<uint32_t>(sizeof(WasmUnitePrepareHeader) + rangesBytes);
+    std::vector<uint8_t> out(static_cast<size_t>(totalOutBytes));
+    std::memcpy(out.data(), &hdr, sizeof(hdr));
+    if (hdr.rangeCount > 0u) {
+        std::memcpy(out.data() + hdr.rangesOffset, levels.data(), static_cast<size_t>(rangesBytes));
+    }
+    std::vector<uint32_t>().swap(levels);
+    if (hdr.retainedFaces > 0u) {
+        std::memcpy(out.data() + hdr.trianglesOffset, soup.data(), static_cast<size_t>(triBytes));
+    }
+    return storeBytesResult(std::move(out));
 }
 
 FRAME_WASM_EXPORT int frame_wasm_unite_admit_v1(
     uint32_t resolution, double dx, double dy, double dz, uint32_t bindingBytes) {
     return unite_kernel::grid_fits(resolution, dx, dy, dz, bindingBytes);
-}
-
-FRAME_WASM_EXPORT int frame_wasm_unite_prepare_raster(
-    unite_kernel::V* soup, uint32_t n, uint32_t* levels, uint32_t resolution,
-    double cellSize, uint32_t bindingBytes, unite_kernel::RasterLayout* layout) {
-    return layout && unite_kernel::prepare_raster(soup, n, levels, resolution, cellSize, bindingBytes, *layout);
 }
 
 FRAME_WASM_EXPORT unite_kernel::Surface* frame_wasm_unite_begin_surface() {

@@ -41,7 +41,6 @@ public:
     template<class T> std::vector<T> floats(bool& finite) const;
 };
 
-std::string jsonEscapeStr(std::string_view s);
 void projectCommandData(CommandResult& result);
 // Legacy direct bus callers may still supply their plugin input as external text.
 CommandResult callDeclaredPluginText(CommandBus& bus, SceneStore& scene, const std::string& target,

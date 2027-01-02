@@ -962,8 +962,17 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     {"samples", out.samples}, {"width", out.width}, {"height", out.height}, {"dxr", out.dxr}});
             }
             if (state->effects) {
-                state->renderRunning = true;
-                return suspendForHostEffect(*state);
+                auto* fx = state->effects;
+                const u32 slot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(slot)) {
+                    if (rep->ok) {
+                        const auto* running = rep->data.findKey("running");
+                        state->renderRunning = (running && running->kind == FrameValue::Kind::Bool) ? running->boolVal : true;
+                    }
+                    return finishHostReply(*rep);
+                }
+                fx->queueRequest(slot, hash::FrameValue::makeObject());
+                return CommandResult::suspendForHostEffects();
             }
             state->renderRunning = true;
             return CommandResult::fields({{"running", true}, {"samples", state->renderSamples}});
@@ -976,8 +985,17 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 return CommandResult::fields({{"running", false}, {"visible", false}});
             }
             if (state->effects) {
-                state->renderRunning = false;
-                return suspendForHostEffect(*state);
+                auto* fx = state->effects;
+                const u32 slot = fx->nextRequestSlot();
+                if (auto* rep = fx->replyFor(slot)) {
+                    if (rep->ok) {
+                        const auto* running = rep->data.findKey("running");
+                        state->renderRunning = (running && running->kind == FrameValue::Kind::Bool) ? running->boolVal : false;
+                    }
+                    return finishHostReply(*rep);
+                }
+                fx->queueRequest(slot, hash::FrameValue::makeObject());
+                return CommandResult::suspendForHostEffects();
             }
             state->renderRunning = false;
             return CommandResult::fields({{"running", false}, {"visible", false}});

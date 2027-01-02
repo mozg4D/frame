@@ -2199,8 +2199,10 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                     ++state->viewRevision;
                     return CommandResult::data(std::move(rep->data));
                 }
-                hash::FrameValue params = commandArgsToFrameValue(scene, args);
-                params.set("action", hash::FrameValue::makeString(act));
+                hash::FrameValue params = reply::record({{"phase", "apply"}, {"action", act}});
+                if (const auto* eid = CommandBus::getArg<EntityId>(args, "id"); eid && eid->isValid() && scene.isAlive(*eid)) {
+                    reply::field(params, "id", scene.guids()[scene.toDense(*eid)].toHex());
+                }
                 fx->queueRequest(rSlot, std::move(params));
                 return CommandResult::suspendForHostEffects();
             }

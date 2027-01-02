@@ -289,9 +289,6 @@ struct TransformBatch {
 
     bool empty() const noexcept { return edits.empty(); }
     u32  summaryMask() const noexcept;
-    bool touchesLocal() const noexcept { return (summaryMask() & Local) != 0u; }
-    bool touchesPivot() const noexcept { return (summaryMask() & Pivot) != 0u; }
-    bool touchesProjection() const noexcept { return (summaryMask() & Projection) != 0u; }
     u64  heapBytes() const noexcept;
 };
 

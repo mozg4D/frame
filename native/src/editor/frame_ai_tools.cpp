@@ -255,28 +255,16 @@ std::string_view pathLeafName(std::string_view p) noexcept {
     return (slash == std::string_view::npos) ? p : p.substr(slash + 1u);
 }
 
-bool equalsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0u; i < a.size(); ++i) {
-        unsigned char ca = static_cast<unsigned char>(a[i]);
-        unsigned char cb = static_cast<unsigned char>(b[i]);
-        if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + ('a' - 'A'));
-        if (ca != cb) return false;
-    }
-    return true;
-}
-
 bool endsWithIgnoreCaseAscii(std::string_view s, std::string_view suffix) noexcept {
     return s.size() >= suffix.size() &&
-           equalsIgnoreCaseAscii(s.substr(s.size() - suffix.size()), suffix);
+           frame::iequalsAscii(s.substr(s.size() - suffix.size()), suffix);
 }
 
 bool parseLoopbackFileHostUrl(std::string_view raw, std::string& outCanonical) {
     outCanonical.clear();
     while (!raw.empty() && static_cast<unsigned char>(raw.front()) <= 0x20u) raw.remove_prefix(1u);
     while (!raw.empty() && static_cast<unsigned char>(raw.back()) <= 0x20u) raw.remove_suffix(1u);
-    if (raw.size() < 7u || !equalsIgnoreCaseAscii(raw.substr(0u, 7u), "http://")) return false;
+    if (raw.size() < 7u || !frame::iequalsAscii(raw.substr(0u, 7u), "http://")) return false;
     std::string_view rest = raw.substr(7u);
     constexpr std::string_view kHostPrefix = "127.0.0.1:";
     if (!rest.starts_with(kHostPrefix)) return false;
@@ -4647,8 +4635,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
             state->hostConnected   = true;
             state->hostEndpoint    = *CommandBus::getArg<std::string>(args, "url");
-            state->collabSessionId = *CommandBus::getArg<std::string>(args, "token");
-            ++state->collabRevision;
             return CommandResult::fields({{"connected", true}, {"url", state->hostEndpoint}});
         });
 

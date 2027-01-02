@@ -65,7 +65,7 @@ function fieldHooks(start) {
     const wasm = window.frameWasm;
     window.frameWasm = Object.create(wasm);
     undo.push(() => { window.frameWasm = wasm; });
-    for (const key of ['preflightFieldWrites', 'hashOwnerFields', 'hashLayout', 'browserRows'])
+    for (const key of ['editorSessionExec', 'hashOwnerFields', 'hashLayout', 'browserRows'])
       wrap(window.frameWasm, key, 'wasm.');
     const inner = document.getElementById('obInner');
     const html = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');

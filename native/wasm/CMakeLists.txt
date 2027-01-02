@@ -120,8 +120,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_plant_web_header
     _frame_wasm_plant_web_free
     _frame_wasm_plant_bark_pixels
-    _frame_wasm_unite_prepare
-    _frame_wasm_unite_prepare_raster
+    _frame_wasm_unite_prepare_v1
     _frame_wasm_unite_admit_v1
     _frame_wasm_unite_begin_surface
     _frame_wasm_unite_end_surface
@@ -174,7 +173,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_plan_convert_v1
     _frame_wasm_plan_connect_v1
     _frame_wasm_bake_local_origin_v1
-    _frame_wasm_comp_validate_v1
     _frame_wasm_comp_mode_switch_v1
     _frame_wasm_comp_set_op_v1
     _frame_wasm_viewport_sel_policy_v1
@@ -214,7 +212,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_numeric_scrub_step_v2
     _frame_wasm_field_validate_text_v1
     _frame_wasm_field_validate_number_v1
-    _frame_wasm_field_write_preflight_v1
     _frame_wasm_field_native_options_v2
     _frame_wasm_author_reference_status_v1
     _frame_wasm_author_validate_v1
@@ -233,7 +230,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_write_row_order_v1
     _frame_wasm_restore_slots_v1
     _frame_wasm_write_selection_v1
-    _frame_wasm_mesh_topology_v1
     _frame_wasm_profile_paths_v1
     _frame_wasm_selection_roots_v1
     _frame_wasm_browser_rows_v1
@@ -272,6 +268,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_bvh_build_tlas
     _frame_wasm_bvh_tlas_header
     _frame_wasm_bvh_tlas_free
+    _frame_wasm_pathtracer_scene_v1
     _frame_wasm_decode_rgbe
     _frame_wasm_env_pack_f16_cdf
     _frame_wasm_pt_panels
@@ -332,9 +329,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_material_select_v1
     _frame_wasm_material_shortcut_v1
     _frame_wasm_material_insert_v1
-    _frame_wasm_appearance_report_v1
     _frame_wasm_uv_patch
-    _frame_wasm_uv_template_options
     _frame_wasm_normal_map_settings_v1
     _frame_wasm_overlay_faces
     _frame_wasm_material_masks
@@ -389,8 +384,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_patch_remap_v1
     _frame_wasm_mesh_edit_plan_v1
     _frame_wasm_clearance_plan_v1
-    _frame_wasm_stock_plan_v1
-    _frame_wasm_stock_audit_v1
     _frame_wasm_quad_patch_cage_v1
     _frame_wasm_surface_recognize
     _frame_wasm_spline_surface_kinds
@@ -400,7 +393,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_spline_weld_vertices
     _frame_wasm_spline_set_soft
     _frame_wasm_spline_set_sequence
-    _frame_wasm_spline_resolve_topology
     _frame_wasm_spline_validate
     _frame_wasm_morph_capture
     _frame_wasm_morph_adapt
@@ -444,7 +436,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_author_validate_text
     _frame_wasm_clearance_parts_v1
     _frame_wasm_clearance_measure_v1
-    _frame_wasm_belt_route
     _frame_wasm_hash_validate_plan_v2
     _frame_wasm_hash_mesh_v1
     _frame_wasm_hash_index_diff_v1
@@ -463,7 +454,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_needs_rebase
     _frame_wasm_view_tools
     _frame_wasm_render_settings_v1
-    _frame_wasm_diagnostics_view_v1
     _frame_wasm_doc_session_default_v1
     _frame_wasm_doc_session_host_v1
     _frame_wasm_doc_session_history_v1

@@ -56,10 +56,6 @@ size_t Data::freeze(size_t budget) {
 
 namespace frame::editor::ai_detail {
 
-std::string jsonEscapeStr(std::string_view s) {
-    return unicode::jsonEscape(s);
-}
-
 void appendJsonNumber(std::string& out, f64 value, int precision) {
     if (value == 0.0) { out += '0'; return; }
     if (value == 1.0) { out += '1'; return; }
@@ -187,12 +183,6 @@ bool commandKeys(const FrameValue& value, std::initializer_list<std::string_view
         if (std::find(allowed.begin(), allowed.end(), key) == allowed.end()) return false;
     }
     return true;
-}
-
-std::string toLowerCopy(std::string_view s) {
-    std::string out(s);
-    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return out;
 }
 
 static bool readDecimal(std::string_view trimmed, size_t& i, f64& v) {

@@ -561,7 +561,7 @@ class InventoryTests(unittest.TestCase):
     def test_stock_links(self):
         pc = {'frame::editor::projectStock', 'frame::stock_audit::auditStockSheet', 'frame::editor::StockLayout::audit'}
         web = {'frame::editor::projectBrowser', 'frame::stock_audit::(anonymous namespace)::shapeToShapeDistance', 'frame::editor::StockLayout::audit'}
-        abi = {'frame_wasm_stock_plan_v1', 'frame_wasm_stock_audit_v1'}
+        abi = {'frame_wasm_doc_session_exec_v1'}
         args = [pc, web, {'ungroup.cpp', 'stock_audit.cpp', 'stock_layout.cpp', 'frame_ai_views.cpp'}, abi, abi, abi]
         self.assertEqual(set(require_stock_links(*args)['wasmExports']), abi)
         for i, required in enumerate(args):
@@ -785,7 +785,7 @@ class InventoryTests(unittest.TestCase):
         web = {'frame::editor::fields::validateWriteBatch'}
         objects = {'fields_contract.cpp', 'frame_ai_collaboration.cpp', 'creation_edit.cpp'}
         abis = ['frame_wasm_field_validate_text_v1',
-                'frame_wasm_field_write_preflight_v1',
+                'frame_wasm_doc_session_exec_v1',
                 'frame_wasm_field_native_options_v2',
                 'frame_wasm_field_validate_number_v1']
         proof = require_fields_links(pc, web, objects, set(abis), abis, set(abis))
@@ -1044,7 +1044,7 @@ class InventoryTests(unittest.TestCase):
                'frame::editor::comp_sel::walkSplineLoop',
                'frame::editor::comp_sel::traverseSplineConnected'}
         objs = {'component_selection.cpp', 'frame_ai_tools.cpp', 'frame_ai_editing.cpp'}
-        abis = ['frame_wasm_comp_validate_v1',
+        abis = ['frame_wasm_doc_session_exec_v1',
                 'frame_wasm_comp_mode_switch_v1',
                 'frame_wasm_comp_set_op_v1',
                 'frame_wasm_viewport_sel_policy_v1']
@@ -1080,7 +1080,7 @@ class InventoryTests(unittest.TestCase):
                     'frame_wasm_material_select_v1',
                     'frame_wasm_material_shortcut_v1',
                     'frame_wasm_material_insert_v1',
-                    'frame_wasm_appearance_report_v1',
+                    'frame_wasm_doc_session_exec_v1',
                     'frame_wasm_normal_map_settings_v1']
         proof = require_material_edit_links(mat_pc, mat_web, mat_objs, set(mat_abis), mat_abis, set(mat_abis))
         self.assertEqual(proof['wasmExports'], mat_abis)
@@ -1099,7 +1099,7 @@ class InventoryTests(unittest.TestCase):
         uv_web = {'frame::editor::uv::validateTemplateOptions',
                   'frame::editor::uv::parseCssColorRgba8'}
         uv_objs = {'uv_edit.cpp', 'uv_tools.cpp', 'frame_ai_animation.cpp'}
-        uv_abis = ['frame_wasm_uv_patch', 'frame_wasm_uv_template_options', 'frame_wasm_uv_unwrap', 'frame_wasm_uv_transform', 'frame_wasm_uv_template']
+        uv_abis = ['frame_wasm_uv_patch', 'frame_wasm_doc_session_exec_v1', 'frame_wasm_uv_unwrap', 'frame_wasm_uv_transform', 'frame_wasm_uv_template']
         uproof = require_uv_edit_links(uv_pc, uv_web, uv_objs, set(uv_abis), uv_abis, set(uv_abis))
         self.assertEqual(uproof['wasmExports'], uv_abis)
         self.assertTrue(uproof['wasmTemplateStandalone'])
@@ -1347,7 +1347,7 @@ class InventoryTests(unittest.TestCase):
             require_view_state_links(set(), set(), vs_objs - {'view_state.cpp'}, set(vs_abis), vs_abis, set(vs_abis))
 
         rd_objs = {'render_diagnostics.cpp', 'frame_ai_views.cpp'}
-        rd_abis = ['frame_wasm_render_settings_v1', 'frame_wasm_diagnostics_view_v1']
+        rd_abis = ['frame_wasm_render_settings_v1', 'frame_wasm_doc_session_exec_v1']
         self.assertEqual(
             require_render_diagnostics_links(set(), set(), rd_objs, set(rd_abis), rd_abis, set(rd_abis))['wasmExports'],
             rd_abis)
@@ -1376,8 +1376,8 @@ class InventoryTests(unittest.TestCase):
 
     def test_u11_final_parity_and_group_b_link_proofs(self):
         cases = [
-            (require_belt_routing_links, {'belt_routing.cpp', 'frame_ai_views.cpp'}, 'frame_wasm_belt_route'),
-            (require_mesh_inspect_links, {'mesh_edit.cpp', 'frame_ai_editing.cpp'}, 'frame_wasm_mesh_topology_v1'),
+            (require_belt_routing_links, {'belt_routing.cpp', 'frame_ai_views.cpp'}, 'frame_wasm_doc_session_exec_v1'),
+            (require_mesh_inspect_links, {'mesh_edit.cpp', 'frame_ai_editing.cpp'}, 'frame_wasm_doc_session_exec_v1'),
             (require_mesh_to_patch_links, {'surface_recognition.cpp', 'spline_edit.cpp', 'scene_hierarchy.cpp', 'frame_ai_editing.cpp'}, 'frame_wasm_surface_recognize'),
             (require_soft_selection_links, {'mesh_edit.cpp', 'frame_ai_views.cpp'}, 'frame_wasm_soft_selection_weights'),
         ]

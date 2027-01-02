@@ -591,8 +591,8 @@ async function createHighDetailClosedMesh(page,name='High-detail closed torus'){
         indices[ii++]=b;indices[ii++]=c;indices[ii++]=d;
       }
     }
-    const topo=FrameWasmCore.meshTopology(new Float32Array(vertices),new Uint32Array(indices),44,null);
     const created=await frameAI.call('mesh.create',{name,vertices,indices});
+    const {topology:topo}=await frameAI.call('mesh.inspect',{id:created.hash,topology:true});
     return {
       created,
       watertight:topo.boundary.length===0&&topo.nonmanifold.length===0&&topo.orientationWarnings===0&&topo.degenerate.length===0&&topo.signedVolume>0,

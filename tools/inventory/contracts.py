@@ -243,8 +243,10 @@ def public_rows(scan, sources, registry):
             locate(sources, 'editor/command_bus.cpp', 'material::validateCreate(', 'material::validateRename(') +
             locate(sources, 'editor/frame_ai_materials.cpp', 'material::parseTextureSlot(', 'material::parseTextureChannel(', 'material::planAndApplyTextureEdit(') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_material_validate_v1(') +
-            locate(sources, WEB, 'FrameWasmCore.validateMaterialCreate(', 'frameWasm.validateMaterialRename(',
-                   'FrameWasmCore.parseTextureSlot(', 'FrameWasmCore.materialTexture(', 'ex.frame_wasm_material_validate_v1('),
+            locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_exec_v1(') +
+            locate(sources, WEB, 'const runMaterialCreate =', 'frameWasm.validateMaterialRename(',
+                   'const runMaterialTexture =', 'FrameWasmCore.materialTexture(', 'ex.frame_wasm_material_validate_v1(',
+                   'ex.frame_wasm_doc_session_exec_v1('),
             'Share material creation defaults/aliases, rename trimming, Default protection, numeric ranges and texture slot/channel edits.',
             'U5', 'shared')
     for name in ('material.create', 'material.assign', 'material.remove'):
@@ -267,17 +269,19 @@ def public_rows(scan, sources, registry):
             locate(sources, 'scene/scene_properties.cpp', 'editor::material::resolveTagCells(', 'editor::material::diagnoseMaterials(') +
             locate(sources, 'editor/frame_ai_materials.cpp', 'material::resolveCellsArgument(', 'material::validateNamedSurfaceName(') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_material_tags_plan_v1(') +
+            locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_exec_v1(') +
             locate(sources, WEB, 'FrameWasmCore.canonicalPatchCellKeys(', 'FrameWasmCore.resolvePatchTagCells(',
-                   'FrameWasmCore.resolvePatchCellsArg(', 'FrameWasmCore.validateNamedSurfaceName(',
-                   'FrameWasmCore.diagnoseMaterials(', 'ex.frame_wasm_material_tags_plan_v1('),
+                   'const runMaterialAssign =', 'const runMaterialSurfaces =',
+                   'FrameWasmCore.diagnoseMaterials(', 'ex.frame_wasm_material_tags_plan_v1(',
+                   'ex.frame_wasm_doc_session_exec_v1('),
             'Share canonical cell keys, ambiguity-safe PatchCellIndex, prototype-pollution guards and all 5 material diagnostic checks.',
             'U5', 'shared')
     add('diagnostics.appearance', 'portable appearance report',
         locate(sources, 'core/sha256.cpp', 'void Sha256::update(', 'std::string Sha256::hex(') +
         locate(sources, 'editor/material_edit.cpp', 'Status buildAppearanceReport(') +
         locate(sources, 'editor/frame_ai_views.cpp', 'material::buildAppearanceReport(') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_appearance_report_v1(') +
-        locate(sources, WEB, 'FrameWasmCore.appearanceReport(', 'ex.frame_wasm_appearance_report_v1('),
+        locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_exec_v1(') +
+        locate(sources, WEB, 'const runDiagnosticsAppearance =', 'ex.frame_wasm_doc_session_exec_v1('),
         'Compute exact raw corner UV SHA-256 digests, corner samples and tail-masked face popcounts on both hosts.',
         'U5', 'shared')
     add('uv.unwrap', 'portable indexed, partial and Patch projection',
@@ -308,10 +312,10 @@ def public_rows(scan, sources, registry):
         locate(sources, 'editor/uv_edit.cpp', 'bool parseCssColorRgba8(', 'Status validateTemplateOptions(') +
         locate(sources, 'geometry/uv_tools.cpp', 'bool renderUvTemplate(') +
         locate(sources, 'editor/frame_ai_animation.cpp', 'uv::validateTemplateOptions(', 'uv_tools::renderUvTemplate(') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_uv_template_options(', 'validateTemplateOptions(width,') +
+        locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_exec_v1(') +
         locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_uv_template(', 'uv_tools::renderUvTemplate(') +
-        locate(sources, WEB, 'FrameWasmCore.uvPlanTemplate(', 'FrameWasmCore.uvTemplate(',
-               'ex.frame_wasm_uv_template_options(', 'ex.frame_wasm_uv_template('),
+        locate(sources, WEB, 'const runUvRenderTemplate =', 'FrameWasmCore.uvTemplate(',
+               'ex.frame_wasm_doc_session_exec_v1(', 'ex.frame_wasm_uv_template('),
         'Validate template dimensions and CSS colors and encode the UV layout into a PNG.', 'U5', 'shared')
     add('material.texture', 'portable normal-map range and settings',
         locate(sources, 'geometry/normal_map_kernel.cpp', 'void analyzeQuantileRange(', 'NormalMapPreset resolveNormalMapSettings(') +
@@ -326,13 +330,12 @@ def public_rows(scan, sources, registry):
         locate(sources, 'editor/stock_layout.cpp', 'StockRow stockRow(', 'projectStock(tree, stock, rows, roots, discover)',
                'CommandResult StockLayout::audit(', 'stock_audit::auditStockBatch(inputs,', 'const auto& placement = data[part.owner]') +
         locate(sources, 'editor/frame_ai_views.cpp', 'layout.project(tree, stock, roots, discover)', 'return layout.audit(data,') +
-        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_stock_plan_v1(', 'layout->project(tree, stock,',
-               'frame_wasm_stock_audit_v1(', 'layout->audit(items,') +
-        locate(sources, WEB, 'FrameWasmCore.stockAudit(nodes,roots,', 'ex.frame_wasm_stock_plan_v1(', 'ex.frame_wasm_stock_audit_v1('),
+        locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_exec_v1(') +
+        locate(sources, WEB, 'const runStockAudit = async a =>', 'FrameWasmCore.encodeSplineShape(s)', 'ex.frame_wasm_doc_session_exec_v1('),
         'Resolve individual sheet placements, pivots and consumer chains. Audit geometry and emit one ordered result.', 'U4', 'shared')
     add('stock.audit', 'host stock cage extraction',
         locate(sources, 'editor/frame_ai_views.cpp', 'for (const auto [slot, fields] : layout.reads())', 'return layout.audit(data,') +
-        locate(sources, WEB, 'const roots=a.sheets===undefined?', 'stockReadback(ex,mem,takeBytes,handle,list,read,opts){'),
+        locate(sources, WEB, 'const runStockAudit = async a =>', 'const cageIds = a.cageIds || [], occIds = a.occurrenceIds || [];', 'return { cages, occurrences };'),
         'Bind requested control nets, identifiers and transforms to the shared layout.', 'U4')
     add('measure.gap', 'portable mesh clearance',
         locate(sources, 'geometry/clearance_kernel.hpp', 'const char* setMode(std::string_view name)') +
@@ -492,31 +495,34 @@ def public_rows(scan, sources, registry):
             'Compute the cosine before narrowing and preserve the smooth tie at 90 degrees. GPU normals and alias allocation remain host operations.',
             'U3', 'shared')
     for name, entry, native in (
-        ('fields.read', 'FrameFields.read(a.owner, a.field)', 'describeFields(curRev, obsFrame)(row, out)'),
-        ('fields.list', 'FrameFields.list(a.owner)', 'auto append = [&](std::string fid)'),
-        ('fields.readBatch', 'FrameFields.readBatch(a.reads, a.epoch)', 'std::move(rows), describeFields(curRev, obsFrame)'),
+        ('fields.read', 'const runFieldsRead =', 'describeFields(curRev, obsFrame)(row, out)'),
+        ('fields.list', 'const runFieldsList =', 'auto append = [&](std::string fid)'),
+        ('fields.readBatch', 'const runFieldsReadBatch =', 'std::move(rows), describeFields(curRev, obsFrame)'),
     ):
         add(name, 'portable field validation',
             locate(sources, 'editor/fields_contract.cpp', 'bool validateParamStringUtf8(', 'bool validateParamStringUtf16(') +
             locate(sources, 'editor/frame_ai_collaboration.cpp', 'auto observeField =', 'fields::classifyField(') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_field_validate_text_v1(') +
-            locate(sources, WEB, entry, 'globalThis.frameWasm.validateFieldText(2,', 'ex.frame_wasm_field_validate_text_v1('),
+            locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_exec_v1(') +
+            locate(sources, WEB, entry, 'FrameFields.query(', 'globalThis.frameWasm.validateFieldText(2,', 'ex.frame_wasm_field_validate_text_v1(',
+                   'ex.frame_wasm_doc_session_exec_v1('),
             'Validate text and scalar values through the portable fields contract.', 'U9', 'shared')
         add(name, 'host descriptor construction',
-            locate(sources, WEB, 'function descriptor(n,field,') +
+            locate(sources, WEB, 'function descriptor(n,field,', 'function query(a) {') +
             locate(sources, 'editor/frame_ai_collaboration.cpp', 'auto fieldRow =', 'auto describeFields =', native),
             'Project captured field values and availability at the observed epoch.')
     add('fields.write', 'portable fields contract',
         locate(sources, 'editor/fields_contract.cpp', 'validateNativeNameUtf16(', 'validateWriteBatch(') +
         locate(sources, 'editor/frame_ai_collaboration.cpp', 'fields::validateWriteBatch(') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_field_validate_text_v1(', 'frame_wasm_field_write_preflight_v1(',
-               'editor::fields::validateWriteBatch(', 'frame_wasm_field_native_options_v2(') +
-        locate(sources, WEB, 'FrameFields.write(', 'globalThis.frameWasm.preflightFieldWrites(', 'ex.frame_wasm_field_validate_text_v1(',
-               'ex.frame_wasm_field_write_preflight_v1(', 'ex.frame_wasm_field_native_options_v2('),
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_field_validate_text_v1(',
+               'frame_wasm_field_native_options_v2(') +
+        locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_exec_v1(') +
+        locate(sources, WEB, 'FrameFields.query(', 'FrameFields.apply(', 'ex.frame_wasm_field_validate_text_v1(',
+               'ex.frame_wasm_field_native_options_v2(', 'ex.frame_wasm_doc_session_exec_v1('),
         'Apply shared text limits, parameter options and write preflight to host-supplied classifications and CAS flags.',
         'U9', 'shared')
     add('fields.write', 'host field classification and publication',
-        locate(sources, WEB, 'function descriptor(n,field,', 'function write(writes)', 'function checkpoint(before)', 'async function frameApplyUiLease(') +
+        locate(sources, WEB, 'function descriptor(n,field,', 'function query(a) {', 'function apply(a) {', 'function checkpoint(before)', 'async function frameApplyUiLease(') +
         locate(sources, 'editor/frame_ai_collaboration.cpp', 'fields::classifyField(', 'applyBags(scene,', 'applyBags(self,'),
         'Compare field availability, observed revisions, no-op detection, publication and replay. Preserve pending Redo on refusal.')
     add('authorData.replace', 'portable document reservation admission',
@@ -837,7 +843,7 @@ def public_rows(scan, sources, registry):
             locate(sources, 'scene/scene_data.hpp', 'doc::isWhitespaceOnlyUtf8(s)', 'doc::formatVersionToken(') +
             locate(sources, 'editor/frame_ai_views.cpp', 'scene.documentation().versionToken()') +
             locate(sources, 'native/wasm/wasm_u9_data_api.cpp', 'frame_wasm_doc_session_v1(') +
-            locate(sources, WEB, 'globalThis.frameWasm.docSession(0,text)', 'ex.frame_wasm_doc_session_v1('),
+            locate(sources, WEB, 'globalThis.frameWasm.docSession(', 'ex.frame_wasm_doc_session_v1('),
             'Share ECMAScript whitespace normalization, canonical <epoch>:<revision> tokens, flush/seal barrier transitions and O(1) disjoint local-undo OT.',
             'U9', 'shared')
     for name in ('tag.list', 'tag.read', 'tag.set', 'plugins.list', 'plugins.describe', 'plugins.create'):
@@ -1069,7 +1075,7 @@ def public_rows(scan, sources, registry):
                    'frame_wasm_curves_fit(', 'frame_wasm_curves_grid(', 'frame_wasm_curves_motion(') +
             locate(sources, WEB, 'ex.frame_wasm_curves_fit(', 'ex.frame_wasm_curves_grid(',
                    'ex.frame_wasm_curves_motion(', 'globalThis.frameWasm.curvesMotion(') +
-            locate(sources, WEB, 'FrameWasmCore.curvesView(', 'globalThis.frameWasm.curvesView(', 'ex.frame_wasm_curves_view_v1('),
+            locate(sources, WEB, 'const runCurvesView =', 'globalThis.frameWasm.curvesView(', 'ex.frame_wasm_curves_view_v1('),
             'Validate Curves axes, time and dependency gestures, view fitting, visible grid divisions and projected surfaces.', 'U6', 'shared')
     add('curves.inspect', 'host axis choices, Time mode and rendering',
         locate(sources, WEB, 'function frameCurvesDependencyData(', 'frameCurvesNormalizeDepAxes(channels,mode)') +
@@ -1084,7 +1090,7 @@ def public_rows(scan, sources, registry):
         locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame::morph_math::applyLinearSplinePose(') +
         locate(sources, 'native/wasm/wasm_morph_api.cpp', 'frame_wasm_morph_plan_v1(', 'frame_wasm_morph_sync_tracks_v1(',
                'frame_wasm_morph_pose_tracks(', 'frame_wasm_morph_evaluate(', 'frame_wasm_morph_inverse(') +
-        locate(sources, WEB, 'FrameWasmCore.morphPlan(', 'globalThis.frameWasm.morphSyncTracks(',
+        locate(sources, WEB, 'globalThis.frameWasm.morphPlan(', 'globalThis.frameWasm.morphSyncTracks(',
                'globalThis.frameWasm.morphPoseTracks(', 'globalThis.frameWasm.morphEvaluate(', 'globalThis.frameWasm.morphInverse(',
                'ex.frame_wasm_morph_plan_v1,', 'ex.frame_wasm_morph_sync_tracks_v1,', 'ex.frame_wasm_morph_pose_tracks,',
                'ex.frame_wasm_morph_evaluate,', 'ex.frame_wasm_morph_inverse,'),
@@ -1173,7 +1179,7 @@ def public_rows(scan, sources, registry):
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_spline_edit_plan_v1(', 'planSplineTangents(',
                'classifyTangentMenu(') +
         locate(sources, wire, 'frame_wasm_spline_tangent_ends(', 'frame::spline_authoring::editTangents(') +
-        locate(sources, WEB, 'FrameSpline.command(a.action, tplan.vertices, n)', 'function editSplineTangents(',
+        locate(sources, WEB, 'FrameSpline.command(a.action, a.vertices, n)', 'function editSplineTangents(',
                'ex.frame_wasm_spline_tangent_ends(', 'ex.frame_wasm_spline_set_soft,', 'ex.frame_wasm_spline_edit_plan_v1,'),
         'Validate soft|hard|equal actions, classify tangent menu stars and apply edits in cage units without clobbering selection.', 'U4', 'shared')
     add('spline.tangents', 'host tangent selection and publication',
@@ -1246,20 +1252,20 @@ def public_rows(scan, sources, registry):
     add('diagnostics.mesh', 'portable mesh geometry diagnostics and Kahan signed volume',
         locate(sources, 'editor/render_diagnostics.cpp', 'evaluateMeshDiagnostics(') +
         locate(sources, 'editor/frame_ai_views.cpp', 'diag::evaluateMeshDiagnostics(') +
-        locate(sources, 'native/wasm/wasm_u8_view_diag_api.cpp', 'frame_wasm_diagnostics_view_v1(', 'evaluateMeshDiagnostics(') +
-        locate(sources, WEB, "FrameWasmCore.diagnosticsView('DMSH',", 'ex.frame_wasm_diagnostics_view_v1('),
+        locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_exec_v1(') +
+        locate(sources, WEB, 'const runDiagnosticsMesh = async a =>', 'ex.frame_wasm_doc_session_exec_v1('),
         'Compute exact Kahan compensated signed volume, finiteness, index bounds and synchronous SHA-256 mesh/cell digests identically on both hosts.', 'U4', 'shared')
     add('belt.route', 'portable belt pitch-line routing',
         locate(sources, 'geometry/belt_routing.cpp', 'BeltRouteResult solveBeltRoute(') +
         locate(sources, 'editor/frame_ai_views.cpp', 'belt_routing::solveBeltRoute(') +
-        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_belt_route(') +
-        locate(sources, WEB, 'FrameWasmCore.beltRoute({', 'ex.frame_wasm_belt_route('),
+        locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_exec_v1(') +
+        locate(sources, WEB, 'const runBeltRoute =', 'FrameWasmCore.decodeSplineShape(blob)', 'ex.frame_wasm_doc_session_exec_v1('),
         'Solve 3D pulley wraps, tangent transitions, belt pitch length and spline/surface cages in one C++23 kernel.', 'U4', 'shared')
     add('mesh.inspect', 'portable mesh topology inspection',
         locate(sources, 'geometry/mesh_edit.cpp', 'LogicalMeshTopology LogicalMeshTopology::build(') +
         locate(sources, 'editor/frame_ai_editing.cpp', handlers['mesh.inspect']) +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_mesh_topology_v1(') +
-        locate(sources, WEB, 'frameWasm.meshTopology(', 'ex.frame_wasm_mesh_topology_v1('),
+        locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_exec_v1(') +
+        locate(sources, WEB, 'const runMeshInspect =', 'ex.frame_wasm_doc_session_exec_v1('),
         'Compute logical vertices, crease-split topology, manifold edges and boundaries from one C++23 kernel.', 'U4', 'shared')
     add('mesh.toSplinePatch', 'portable polygon-to-spline-patch surface recognition',
         locate(sources, 'geometry/surface_recognition.cpp', 'bool recognizeMesh(') +
@@ -1410,11 +1416,11 @@ def public_rows(scan, sources, registry):
                    'RenderPhaseSummary computeRenderPhase(', 'preflightRenderExport(',
                    'void oct16Decode(', 'evaluateNormalsOct16(', 'evaluateNormalsF32(', 'summarizePixelProbe(') +
             locate(sources, 'editor/frame_ai_views.cpp', 'render_cfg::computeRenderPhase(',
-                   'render_cfg::parseRenderExportKind(', 'diag::evaluateNormalsF32(', 'diag::summarizePixelProbe(') +
-            locate(sources, 'native/wasm/wasm_u8_view_diag_api.cpp', 'frame_wasm_render_settings_v1(',
-                   'frame_wasm_diagnostics_view_v1(') +
-            locate(sources, WEB, 'ex.frame_wasm_render_settings_v1(', 'ex.frame_wasm_diagnostics_view_v1(',
-                   'FrameWasmCore.renderSettings(', "FrameWasmCore.diagnosticsView('DNRM'"),
+                   'render_cfg::parseRenderExportKind(', 'diag::evaluateNormalsOct16(', 'diag::evaluateNormalsF32(', 'diag::summarizePixelProbe(') +
+            locate(sources, 'native/wasm/wasm_u8_view_diag_api.cpp', 'frame_wasm_render_settings_v1(') +
+            locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_exec_v1(') +
+            locate(sources, WEB, 'ex.frame_wasm_render_settings_v1(', 'FrameWasmCore.renderSettings(',
+                   'const runDiagnosticsNormals =', 'const runDiagnosticsPixels =', 'ex.frame_wasm_doc_session_exec_v1('),
             'Share render sample clamping, path-tracer phase/progress state machine, export range preflight, oct16/F32 normal audit and pixel probe summarization across Desktop and PWA.',
             'U8', 'shared')
     for op in ('collab.join', 'collab.update', 'collab.leave', 'collab.participants', 'collab.claims',
@@ -1562,7 +1568,7 @@ def public_rows(scan, sources, registry):
         locate(sources, 'ui/editor_ui_frame.cpp', 'scene.selectObjectRows(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_order_selection_v1(', 'frame_wasm_browser_click_v1(',
                'frame_wasm_browser_navigation_v1(', 'frame_wasm_browser_drop_zone_v1(', 'frame_wasm_browser_scroll_v1(', 'frame_wasm_browser_marquee_v1(') +
-        locate(sources, WEB, 'FrameWasmCore.orderSelection(', 'globalThis.frameWasm.browserClick(', 'frameWasm.browserMarquee(', 'frameWasm.browserScroll(', 'function selectionInfo()'),
+        locate(sources, WEB, 'globalThis.frameWasm.orderSelection(', 'globalThis.frameWasm.browserClick(', 'frameWasm.browserMarquee(', 'frameWasm.browserScroll(', 'function selectionInfo()'),
         'Order requested objects by authored row. Keep primary focus independent of that order through API and Browser clicks.',
         'U2.2', 'shared')
     add('scene.select', 'portable component selection and mode switching',
@@ -1570,8 +1576,9 @@ def public_rows(scan, sources, registry):
         locate(sources, 'editor/frame_ai_tools.cpp', 'comp_sel::validateSelectRequest(', 'comp_sel::validateSplineSelectionBatch(', 'comp_sel::validateMeshSelectionBatch(') +
         locate(sources, 'editor/frame_ai_internal.hpp', 'applyLiveModeSwitch(', 'comp_sel::planModeSwitch(') +
         locate(sources, APP, 'editor::comp_sel::planModeSwitch(', 'editor::comp_sel::convertSplineSegmentsToVertices(') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_comp_validate_v1(', 'frame_wasm_comp_mode_switch_v1(') +
-        locate(sources, WEB, 'FrameWasmCore.validateComponentSelect(', 'FrameWasmCore.planModeSwitch(', 'ex.frame_wasm_comp_validate_v1(', 'ex.frame_wasm_comp_mode_switch_v1('),
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_comp_mode_switch_v1(') +
+        locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_exec_v1(') +
+        locate(sources, WEB, 'const runSceneSelect =', 'FrameWasmCore.planModeSwitch(', 'ex.frame_wasm_comp_mode_switch_v1(', 'ex.frame_wasm_doc_session_exec_v1('),
         'Validate spline/mesh component batches (including colon IDs and empty components:[]), plan mode transitions and convert Edge->Vertex endpoints for both meshes and splines.',
         'U4m', 'shared')
     add('selection.invert', 'portable component invert and set operations',

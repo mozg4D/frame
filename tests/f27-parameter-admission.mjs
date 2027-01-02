@@ -252,7 +252,7 @@ async function cpu() {
   const owner = 'a'.repeat(32), nodes = [];
   let commits = 0;
   const plugins = {owner:()=>null,referenceField:()=>false,parameterPatch:(_,p)=>p};
-  const {FrameParameters,FrameFields,FrameAuthorData} = authorRuntime({
+  const {FrameParameters,FrameFields,FrameAuthorData,fields} = authorRuntime({
     definitions:defs,nodes,FramePlugins:plugins,
     commit:fn=>{fn();commits++;FrameAuthorData.changed();}
   });
@@ -325,7 +325,7 @@ async function cpu() {
     // Test the full authored count on a dormant tree. Activation checks the generated workload separately.
     if (key === 'trunks') n.params.growth = 0;
     const field = 'param:'+key;
-    const stamp = ()=>{const {epoch,revision}=FrameFields.read(owner,field);return {owner,epoch,revision};};
+    const stamp = ()=>{const {epoch,revision}=fields.read(owner,field);return {owner,epoch,revision};};
     assert.deepEqual(validate(type,{}),{});
     for (const [ok,values] of [[true,pass],[false,fail]]) for (const value of values) {
       const label = type+' '+key+' '+JSON.stringify(value), before = commits, s = stamp();
@@ -336,12 +336,12 @@ async function cpu() {
       }
       if (ok) {
         const expected = Number(n.params[key] !== value);
-        assert.equal(FrameFields.write([{...s,field,value}])[0].value,value,label);
-        FrameFields.write([{...stamp(),field,value}]);
+        assert.equal(fields.write([{...s,field,value}])[0].value,value,label);
+        fields.write([{...stamp(),field,value}]);
         assert.equal(commits-before,expected,label);
       } else {
         const original = structuredClone(n);
-        assert.throws(()=>FrameFields.write([{...s,field:'name',value:'Rejected'},
+        assert.throws(()=>fields.write([{...s,field:'name',value:'Rejected'},
           {...s,field:'visible',value:false},{...s,field,value}]),{code:'INVALID_ARGUMENT'},label);
         assert.deepEqual(n,original,label);
         assert.deepEqual(stamp(),s,label);
@@ -524,7 +524,7 @@ async function cpu() {
       families++;
       for (const size of sizes) {
         n.params.size = size;
-        const r = FrameFields.read(owner,field);
+        const r = fields.read(owner,field);
         assert.equal(r.availability,'available',family+' '+size);
         assert.equal(r.value,size);
         assert.equal(r.access,'read-only');
@@ -532,17 +532,17 @@ async function cpu() {
         r.enum.length = 0; // A reader must not corrupt the cached choices.
         sizesTested++;
       }
-      const row = FrameFields.list(owner).fields.find(f=>f.id===field);
+      const row = fields.list(owner).fields.find(f=>f.id===field);
       assert.deepEqual(row.enum,sizes);
       n.params.size = 'invalid';
-      assert.equal(FrameFields.readBatch([{owner,field}]).items[0].availability,'invalid-value');
+      assert.equal(fields.readBatch([{owner,field}]).items[0].availability,'invalid-value');
     }
     for (const type of ['bolt','nut','washer']) {
       const params = {size:'M6'};
       nodes[0] = {id:'test',type,nativeHash:owner,name:'Hardware',visible:true,params};
-      assert.deepEqual(FrameFields.read(owner,field).enum,kernel.catalogue(type,params).sizes);
+      assert.deepEqual(fields.read(owner,field).enum,kernel.catalogue(type,params).sizes);
       params.type = 'unknown';
-      assert.deepEqual(FrameFields.read(owner,field).enum,kernel.catalogue(type,{}).sizes);
+      assert.deepEqual(fields.read(owner,field).enum,kernel.catalogue(type,{}).sizes);
     }
   } finally {
     if (previous === undefined) delete globalThis.FrameSpline;

@@ -1,12 +1,12 @@
 #include "editor/material_edit.hpp"
 #include "core/sha256.hpp"
+#include "core/text_encoding.hpp"
 #include "editor/component_selection.hpp"
 #include "editor/ungroup.hpp"
 #include "editor/fields_contract.hpp"
 
 #include <algorithm>
 #include <bit>
-#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -49,12 +49,6 @@ std::string_view trimWhitespace(std::string_view s) noexcept {
         e -= step;
     }
     return s.substr(b, e - b);
-}
-
-std::string toLowerAscii(std::string_view s) {
-    std::string out(s);
-    for (char& ch : out) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    return out;
 }
 
 } // namespace

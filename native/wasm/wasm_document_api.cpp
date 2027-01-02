@@ -21,15 +21,7 @@
 #include <utility>
 #include <unordered_map>
 #include <unordered_set>
-#include <utility>
 #include <vector>
-
-#ifdef __EMSCRIPTEN__
-#include <emscripten/emscripten.h>
-#define FRAME_WASM_EXPORT extern "C" EMSCRIPTEN_KEEPALIVE
-#else
-#define FRAME_WASM_EXPORT extern "C"
-#endif
 
 namespace frame::editor {
 
@@ -370,15 +362,6 @@ struct HostByteReader {
         if (!rem(8u)) return false;
         std::memcpy(&out, ptr + pos, 8u);
         pos += 8u;
-        return true;
-    }
-    bool safeI64(i64& out) noexcept {
-        f64 v = 0.0;
-        if (!f64v(v)) return false;
-        if (!std::isfinite(v) || std::trunc(v) != v || v < -9007199254740991.0 || v > 9007199254740991.0) {
-            return false;
-        }
-        out = static_cast<i64>(v);
         return true;
     }
     bool str(std::string& out) {

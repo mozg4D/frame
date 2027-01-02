@@ -2491,13 +2491,33 @@ async function main() {
                 assert.throws(() => host.splinePrimitive(type, { [key]: 1e100 }), /expansion storage/i);
             const helix = host.splinePrimitive('helix', { turns: 257.25, pitch: 1 }).data;
             assert.equal(Object.keys(helix.segments).length, 1029, 'a rejected allocation leaves the next profile intact');
+            const runBelt = (args, mode = 'surface') => {
+                const h = host.editorSession();
+                let step = host.editorSessionExec(h, 0, {
+                    name: 'belt.route',
+                    args: mode ? { ...args, create: { mode } } : args
+                }, FrameHash.values);
+                let cage = null;
+                while (step.status === 1) {
+                    const req = step.requests[0];
+                    if (req.params?.phase === 'apply' && req.blob) cage = host.decodeSplineShape(req.blob).data;
+                    step = host.editorSessionExec(h, 1, {
+                        execId: step.execId,
+                        replies: step.requests.map(({ slot, kind }) => ({
+                            slot, kind, ok: true,
+                            data: { hash: 'b1'.repeat(16), name: 'Belt', type: mode === 'spline' ? 'spline' : 'spline_patch' }
+                        }))
+                    }, FrameHash.values);
+                }
+                return { ok: step.ok, data: step.data, cage };
+            };
             const line = { rollers: [], startAttachment: [0, 0, 0], endAttachment: [100, 0, 0] };
-            const wide = host.beltRoute({ ...line, section: { width: .001 }, approxAngleDeg: 90 }, 2);
+            const wide = runBelt({ ...line, section: { width: .001 }, approxAngleDeg: 90 }, 'surface');
             assert.ok(wide.ok && wide.cage);
             const coordinates = Object.values(wide.cage.vertices).map(p => p[1]);
             assert.equal(Math.max(...coordinates) - Math.min(...coordinates), .001);
-            assert.equal(host.beltRoute({ ...line, initialTwistDeg: 1e100 }, 2).ok, false);
-            assert.equal(host.beltRoute({ rollers: [{ center: [0, 0, 0], pitchRadius: 0 }] }, 0).ok, false);
+            assert.equal(runBelt({ ...line, initialTwistDeg: 1e100 }, 'surface').ok, false);
+            assert.equal(runBelt({ rollers: [{ center: [0, 0, 0], pitchRadius: 0 }] }, null).ok, false);
         }
         assert.ok(browserCore.diagnostics().stats.splinePrimitives >= primCases.length, 'browser splinePrimitives stat incremented');
         results.push({ name: 'Spline Profile Primitives (22)', jsMs: jsPrimMs, wasmMs: wasmPrimMs, maxPrimDelta });
@@ -3441,9 +3461,9 @@ async function main() {
             assert.equal(badVal.ok, false, 'splineValidate rejects NaN vertex');
             assert.ok(badVal.errors.some(e => e.includes('is not finite')), 'splineValidate reports exact non-finite vertex message');
 
-            const topo3a2 = core.splineResolveTopology(sq3a2);
-            assert.equal(topo3a2.contours.length, 1, 'splineResolveTopology finds 1 square contour');
-            assert.equal(topo3a2.planarContours.length, 1, 'splineResolveTopology finds 1 planar contour');
+            const topo3a2 = core.resolveCage(sq3a2);
+            assert.equal(topo3a2.fills.length, 1, 'resolveCage finds 1 square fill');
+            assert.equal(topo3a2.fills[0].planar, true, 'resolveCage finds 1 planar fill');
 
             const softSq = structuredClone(sq3a2);
             const editSoft = Function('globalThis',extractFunction(HTML,'editSplineTangents')+';return editSplineTangents;')({frameWasm:core});
@@ -4306,27 +4326,76 @@ async function main() {
             ]
         };
         const mkStockRect = (x0, z0, x1, z1) => ({
+            version: 2, next: 5, approximation: { angle: 10 },
             vertices: { v0: [x0, 0, z0], v1: [x1, 0, z0], v2: [x1, 0, z1], v3: [x0, 0, z1] },
             segments: {
-                e0: { a: 'v0', b: 'v1', ha: [0,0,0], hb: [0,0,0], soft: false },
-                e1: { a: 'v1', b: 'v2', ha: [0,0,0], hb: [0,0,0], soft: false },
-                e2: { a: 'v2', b: 'v3', ha: [0,0,0], hb: [0,0,0], soft: false },
-                e3: { a: 'v3', b: 'v0', ha: [0,0,0], hb: [0,0,0], soft: false }
+                e0: { id: 'e0', a: 'v0', b: 'v1', ha: [0,0,0], hb: [0,0,0], soft: false },
+                e1: { id: 'e1', a: 'v1', b: 'v2', ha: [0,0,0], hb: [0,0,0], soft: false },
+                e2: { id: 'e2', a: 'v2', b: 'v3', ha: [0,0,0], hb: [0,0,0], soft: false },
+                e3: { id: 'e3', a: 'v3', b: 'v0', ha: [0,0,0], hb: [0,0,0], soft: false }
             },
-            sequences: [{ first: 'v0', segments: ['e0', 'e1', 'e2', 'e3'], closed: true }]
+            sequences: [{ id: 'q0', first: 'v0', segments: ['e0', 'e1', 'e2', 'e3'], closed: true }],
+            freeHandles: {}
         });
+        const stockGuid = tag => {
+            let hex = '';
+            for (let i = 0; i < tag.length; i++) hex += tag.charCodeAt(i).toString(16).padStart(2, '0');
+            return hex.padEnd(32, '0').slice(0, 32);
+        };
         const stockRows = suffix => [
-            { nativeHash:'sh'+suffix, type:'spline', name:'Sheet'+suffix, cage:mkStockRect(0,0,1000,1000) },
-            { nativeHash:'c'+suffix, type:'spline', parent:'sh'+suffix, name:'Installed', cage:mkStockRect(10,10,510,510) },
-            { nativeHash:'c'+(suffix+1), type:'spline', parent:'sh'+suffix, name:'Spare', cage:mkStockRect(512,10,712,510) },
-            { nativeHash:'ext'+suffix, type:'instance', source:'c'+suffix }
+            { nativeHash: stockGuid('sh' + suffix), type: 'spline', name: 'Sheet' + suffix, cage: mkStockRect(0, 0, 1000, 1000) },
+            { nativeHash: stockGuid('c' + suffix), type: 'spline', parent: stockGuid('sh' + suffix), name: 'Installed', cage: mkStockRect(10, 10, 510, 510) },
+            { nativeHash: stockGuid('c' + (suffix + 1)), type: 'spline', parent: stockGuid('sh' + suffix), name: 'Spare', cage: mkStockRect(512, 10, 712, 510) },
+            { nativeHash: stockGuid('ext' + suffix), type: 'instance', source: stockGuid('c' + suffix), name: 'Ext' + suffix }
         ];
-        const stockIdentity = [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
         const memStockInput = stockRows(1);
-        const memStock = (rows=memStockInput,opts={})=>{
-            const owners=new Map(rows.map((r,i)=>[r.nativeHash,i]));
-            return core.stockAudit(rows,null,{slot:id=>owners.get(id),source:n=>owners.get(n.source),
-                world:()=>stockIdentity,pivot:()=>stockIdentity,cage:n=>n.cage},{cutterAllowance:3.175,...opts});
+        const sessionKinds = core.creationCatalog().sessionKinds;
+        const memBeltSession = (args, mode = 'spline') => {
+            const h = core.editorSession();
+            let step = core.editorSessionExec(h, 0, { name: 'belt.route', args: { ...args, create: { mode } } }, FrameHash.values);
+            let cage = null;
+            while (step.status === 1) {
+                const req = step.requests[0];
+                if (req.params?.phase === 'apply' && req.blob) cage = core.decodeSplineShape(req.blob).data;
+                step = core.editorSessionExec(h, 1, {
+                    execId: step.execId,
+                    replies: step.requests.map(({ slot, kind }) => ({
+                        slot, kind, ok: true,
+                        data: { hash: 'b2'.repeat(16), name: 'Belt', type: mode === 'spline' ? 'spline' : 'spline_patch' }
+                    }))
+                }, FrameHash.values);
+            }
+            return { ok: step.ok, pitchLengthMm: step.data?.pitchLengthMm, cage };
+        };
+        const memStock = (rows = memStockInput, opts = {}) => {
+            const h = core.editorSession();
+            const byHash = new Map(rows.map(r => [r.nativeHash, r]));
+            const entities = rows.map(r => ({
+                guid: r.nativeHash,
+                parentGuid: r.parent || '',
+                kind: sessionKinds.get(r.type),
+                sourceGuid: r.source || '',
+                name: r.name || ''
+            }));
+            assert.equal(core.editorSessionHost(h, 10, { sectionMask: 4, flags: 1, entities }, FrameHash.values).ok, true);
+            let step = core.editorSessionExec(h, 0, { name: 'stock.audit', args: { cutterAllowance: 3.175, ...opts } }, FrameHash.values);
+            while (step.status === 1) {
+                step = core.editorSessionExec(h, 1, {
+                    execId: step.execId,
+                    replies: step.requests.map(({ slot, kind, params }) => ({
+                        slot, kind, ok: true,
+                        data: {
+                            cages: (params?.cageIds || []).map(id => {
+                                const c = byHash.get(id)?.cage;
+                                return c ? core.encodeSplineShape({ type: 'spline', params: {}, data: c }) : null;
+                            }),
+                            occurrences: (params?.occurrenceIds || []).map(() => 0)
+                        }
+                    }))
+                }, FrameHash.values);
+            }
+            if (!step.ok) throw Error(step.message || 'Stock audit failed');
+            return step.data;
         };
         {
             const t33 = performance.now();
@@ -4334,27 +4403,27 @@ async function main() {
             assert.ok(c && !c.intersecting && Math.abs(c.distance - 4.5) < 1e-5);
             assert.equal(signedGapMm, c.distance);
             assert.ok(sw.valid && !sw.clear && sw.firstContact?.hit && Math.abs(sw.firstContact.travel - 3.5) < 1e-2);
-            const br1 = core.beltRoute(memBeltInput, 1);
-            const br2 = core.beltRoute({ ...memBeltInput, startAttachment: [300, 0, 290], endAttachment: [340, 0, 290], rollers: memBeltInput.rollers.map((r, i) => (i === 0 || i === 4) ? { ...r, center: [r.center[0], 0, 300] } : r) }, 2);
-            assert.ok(br1.ok && br2.ok && Math.abs(br1.pitchLengthMm - br2.pitchLengthMm) < 1e-6 && br1.cage && br2.cage, 'beltRoute 4-corner invariance + cages');
+            const br1 = memBeltSession(memBeltInput, 'spline');
+            const br2 = memBeltSession({ ...memBeltInput, startAttachment: [300, 0, 290], endAttachment: [340, 0, 290], rollers: memBeltInput.rollers.map((r, i) => (i === 0 || i === 4) ? { ...r, center: [r.center[0], 0, 300] } : r) }, 'surface');
+            assert.ok(br1.ok && br2.ok && Math.abs(br1.pitchLengthMm - br2.pitchLengthMm) < 1e-6 && br1.cage && br2.cage, 'belt.route 4-corner invariance + cages');
             const batch = memStock();
             assert.ok(batch.ok && batch.summary.sheetCount === 1 && batch.summary.violationCount === 1);
             const [st] = batch.sheets;
-            assert.ok(st.ok && Math.abs(st.installedYieldPct - 25) < 0.05 && Math.abs(st.spareYieldPct - 10) < 0.05 && st.clearanceViolations.length === 1, `stockAudit=${JSON.stringify(st)}`);
+            assert.ok(st.ok && Math.abs(st.installedYieldPct - 25) < 0.05 && Math.abs(st.spareYieldPct - 10) < 0.05 && st.clearanceViolations.length === 1, `stock.audit=${JSON.stringify(st)}`);
             assert.equal(st.contours[0].consumed, true);
-            assert.deepEqual(st.contours[0].consumerIds, ['ext1']);
+            assert.deepEqual(st.contours[0].consumerIds, [stockGuid('ext1')]);
             assert.equal(st.contours[1].spare, true);
-            assert.equal(batch.spares[0].id, 'c2');
+            assert.equal(batch.spares[0].id, stockGuid('c2'));
             assert.deepEqual(batch.clearanceViolations, [{ sheetId: st.id, sheetName: st.name, ...st.clearanceViolations[0] }]);
             assert.ok(Math.abs(batch.clearanceViolations[0].gapMm - 2) < 1e-5);
-            const checked = memStock([...memStockInput, {nativeHash:'ignored',type:'group'}, ...stockRows(3)],
-                {edgeAllowance:11,checkSheetEdge:true});
-            assert.deepEqual(checked.sheets.map(s => s.id), ['sh1', 'sh3']);
+            const checked = memStock([...memStockInput, { nativeHash: stockGuid('ignored'), type: 'group', name: 'Ignored' }, ...stockRows(3)],
+                { edgeAllowance: 11, checkSheetEdge: true });
+            assert.deepEqual(checked.sheets.map(s => s.id), [stockGuid('sh1'), stockGuid('sh3')]);
             assert.equal(checked.summary.totalYieldPct, st.totalYieldPct);
-            assert.deepEqual(checked.spares.map(s => s.sheetId), ['sh1', 'sh3']);
+            assert.deepEqual(checked.spares.map(s => s.sheetId), [stockGuid('sh1'), stockGuid('sh3')]);
             assert.deepEqual(checked.clearanceViolations.map(v => v.kind),
                 ['contour-edge', 'contour-edge', 'contour-contour', 'contour-edge', 'contour-edge', 'contour-contour']);
-            assert.throws(()=>memStock(memStockInput,{edgeAllowance:-1}),/nonnegative/);
+            assert.throws(() => memStock(memStockInput, { edgeAllowance: -1 }), /nonnegative/);
             const dt33 = performance.now() - t33;
             results.push({ name: 'Clearance / Belt / Stock Kernels', wasmMs: dt33 });
         }
@@ -4434,7 +4503,6 @@ async function main() {
                 core.splineWeldVertices(memPlanarSq, Object.keys(memPlanarSq.vertices)[0], Object.keys(memPlanarSq.vertices)[1]);
                 core.splineSoftRows(memPlanarSq, Object.keys(memPlanarSq.vertices));
                 core.splineSetSegmentsAsSequence(memPlanarSq, Object.keys(memPlanarSq.segments));
-                core.splineResolveTopology(memPlanarSq);
                 core.splineValidate(memPlanarSq);
                 core.polygonKernel({ op: 'extrudeFaces', vertices: box.positions, indices: box.indices, faces: [0, 1], offset: [0, 0, 2] });
                 core.polygonKernel({ op: 'extrudeEdges', vertices: box.positions, indices: box.indices, edges: ['0:1'], offset: [0, 2, 0] });
@@ -4465,7 +4533,7 @@ async function main() {
                 core.orientTargetWorldFrame(memAffMat, null, [100, 50, -25], true);
                 core.authorValidateText('owner', 'scene');
                 memGap();
-                core.beltRoute(memBeltInput, 1);
+                memBeltSession(memBeltInput, 'spline');
                 memStock();
             }
         };

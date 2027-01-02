@@ -10,6 +10,7 @@
 #include <windows.h>
 
 #include "app_frame/mcp_bridge_client.hpp"
+#include "core/base64.hpp"
 #include "mcp_hub/mcp_json.hpp"
 
 #include <algorithm>
@@ -404,20 +405,7 @@ void McpBridgeClient::pollMainThread(const RequestHandler& handler) {
 }
 
 std::string McpBridgeClient::base64Encode(const std::uint8_t* data, std::size_t len) {
-    static constexpr char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(((len + 2) / 3) * 4);
-    for (std::size_t i = 0; i < len; i += 3) {
-        const std::uint32_t b0 = data[i];
-        const std::uint32_t b1 = (i + 1 < len) ? data[i + 1] : 0u;
-        const std::uint32_t b2 = (i + 2 < len) ? data[i + 2] : 0u;
-        const std::uint32_t trip = (b0 << 16) | (b1 << 8) | b2;
-        out.push_back(kTbl[(trip >> 18) & 0x3Fu]);
-        out.push_back(kTbl[(trip >> 12) & 0x3Fu]);
-        out.push_back((i + 1 < len) ? kTbl[(trip >> 6) & 0x3Fu] : '=');
-        out.push_back((i + 2 < len) ? kTbl[trip & 0x3Fu] : '=');
-    }
-    return out;
+    return frame::base64Encode(data, len);
 }
 
 } // namespace frame::app

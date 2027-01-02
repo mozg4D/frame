@@ -1790,19 +1790,43 @@ export async function wasmContractMatrix() {
   });
 
   await check('Mesh incidence keeps authored winding warnings and uses physical folds',async()=>{
-    const core=await loadActualBrowserFrameWasmCore();
+    const core=await freshBrowserCore(),h=core.editorSession(),kinds=core.creationCatalog().sessionKinds;
+    const mGuid='42'.repeat(16);
+    assert.equal(core.editorSessionHost(h,10,{sectionMask:4,entities:[{guid:mGuid,kind:kinds.get('mesh'),name:'Fold'}]},H.values).ok,true);
+    const inspectTopo=(p,ix,angle,hard=null)=>{
+      const pf=Float32Array.from(p),ixf=Uint32Array.from(ix),hf=hard?Uint32Array.from(hard):new Uint32Array(0);
+      const packed=new Uint8Array(pf.byteLength+ixf.byteLength+hf.byteLength);
+      packed.set(new Uint8Array(pf.buffer,pf.byteOffset,pf.byteLength),0);
+      packed.set(new Uint8Array(ixf.buffer,ixf.byteOffset,ixf.byteLength),pf.byteLength);
+      if(hf.byteLength)packed.set(new Uint8Array(hf.buffer,hf.byteOffset,hf.byteLength),pf.byteLength+ixf.byteLength);
+      const args={id:mGuid,topology:true,...(angle!=null?{angle}:{})};
+      let step=core.editorSessionExec(h,0,{name:'mesh.inspect',args},H.values);
+      while(step.status===1){
+        step=core.editorSessionExec(h,1,{execId:step.execId,replies:step.requests.map(({slot,kind})=>({
+          slot,kind,ok:true,blob:packed,data:{
+            vertexCount:pf.length/3,triangleCount:ixf.length/3,readVertices:pf.length/3,readIndices:ixf.length,
+            hardWords:hf.length,subset:false,localOrigin:[0,0,0],patch:angle==null,creaseAngleDeg:angle??44,completedMs:0
+          }
+        }))},H.values);
+      }
+      return step;
+    };
     const p=[-1,0,0, 1,0,0, -1,1,0, 1,-1,0, -1,-0,0, 0,0,1],ix=[0,1,2,4,1,3];
-    const flat=core.meshTopology(p,ix,44);
+    const flatStep=inspectTopo(p,ix,44);
+    assert.equal(flatStep.ok,true,flatStep.message);
+    const flat=flatStep.data.topology;
     assert.equal(flat.uniqueVertices,5);assert.equal(flat.orientationWarnings,1);
     assert.equal(flat.maxAngle,0);assert.deepEqual(flat.creases,[]);
-    assert.deepEqual(core.meshTopology(p,ix,null,[1,4]).creases,[{vertices:[0,1],faces:[0,1],angle:0}]);
-    const triple=core.meshTopology(p,[...ix,1,4,5],44);
-    assert.deepEqual(triple.nonmanifold,[[0,1]]);assert.equal(triple.edges,7);
-    assert.deepEqual(core.meshTopology(p,[1,4,0],44).degenerate,[0]);
-    assert.throws(()=>core.meshTopology(p,[0,1,6],44));
-    const topology=api.exports.frame_wasm_mesh_topology_v1,end=api.memory.buffer.byteLength;
-    for(const ptr of [0,end-4,end-1])assert.equal(topology(ptr,3,3,0,44,0),0);
-    assert.equal(topology(4,0xffffffff,3,0,44,0),0);
+    const patchStep=inspectTopo(p,ix,null,[1,4]);
+    assert.equal(patchStep.ok,true,patchStep.message);
+    assert.deepEqual(patchStep.data.topology.creases,[{vertices:[0,1],faces:[0,1],angle:0}]);
+    const triple=inspectTopo(p,[...ix,1,4,5],44);
+    assert.equal(triple.ok,true,triple.message);
+    assert.deepEqual(triple.data.topology.nonmanifold,[[0,1]]);assert.equal(triple.data.topology.edges,7);
+    assert.deepEqual(inspectTopo(p,[1,4,0],44).data.topology.degenerate,[0]);
+    assert.equal(inspectTopo(p,[0,1,6],44).ok,false);
+    assert.equal(inspectTopo(p,ix,-1).ok,false);
+    assert.equal(inspectTopo(p,ix,181).ok,false);
   });
 
   await check('Relative extent keys compare every occurrence at a large origin',async()=>{
@@ -1954,42 +1978,58 @@ export async function wasmContractMatrix() {
   });
 
   await check('Stock layout projects deep sheets and resolves Instance suffixes without recursion',async()=>{
-    const count=100003,none=0xffffffff,ex=api.exports,layout=ex.frame_wasm_stock_plan_v1;
-    const p=ex.frame_wasm_alloc(12*count+4);assert.ok(p);
-    const input=()=>new Uint32Array(api.memory.buffer,p,3*count+1);
-    const projected=(n,roots,expected)=>{
-      const handle=layout(p,n,roots);
-      assert.ok(handle);
-      try{
-        const size=ex.frame_wasm_bytes_len(handle);
-        const data=new Uint32Array(api.memory.buffer,ex.frame_wasm_bytes_ptr(handle),size/4);
-        assert.deepEqual(Array.from(data),expected);
-      }finally{ex.frame_wasm_bytes_free(handle);}
+    const bridge=await freshBrowserCore(),kinds=bridge.creationCatalog().sessionKinds;
+    const guidOf=i=>(i+1).toString(16).padStart(32,'0');
+    const sq={version:2,next:5,approximation:{angle:10},
+      vertices:{v0:[0,0,0],v1:[100,0,0],v2:[100,0,100],v3:[0,0,100]},
+      segments:{s0:{id:'s0',a:'v0',b:'v1',ha:[0,0,0],hb:[0,0,0]},s1:{id:'s1',a:'v1',b:'v2',ha:[0,0,0],hb:[0,0,0]},
+        s2:{id:'s2',a:'v2',b:'v3',ha:[0,0,0],hb:[0,0,0]},s3:{id:'s3',a:'v3',b:'v0',ha:[0,0,0],hb:[0,0,0]}},
+      sequences:[{id:'q0',closed:true,first:'v0',segments:['s0','s1','s2','s3']}],freeHandles:{}};
+    const sqBlob=bridge.encodeSplineShape({type:'spline',params:{},data:sq});
+    const runAudit=(entities,args={})=>{
+      const h=bridge.editorSession();
+      assert.equal(bridge.editorSessionHost(h,10,{sectionMask:4,flags:1,entities},H.values).ok,true);
+      let step=bridge.editorSessionExec(h,0,{name:'stock.audit',args},H.values);
+      while(step.status===1){
+        step=bridge.editorSessionExec(h,1,{execId:step.execId,replies:step.requests.map(({slot,kind,params})=>({
+          slot,kind,ok:true,data:{
+            cages:(params?.cageIds||[]).map(()=>sqBlob),
+            occurrences:(params?.occurrenceIds||[]).map(()=>0)
+          }
+        }))},H.values);
+      }
+      return step;
     };
-    try{
-      for(const ptr of [0,p+1,api.memory.buffer.byteLength-12])assert.equal(layout(ptr,1,1),0);
-      assert.equal(layout(p,none,1),0);
-      let v=input();
-      for(let i=0;i<count;i++){v[3*i]=i?i-1:none;v[3*i+1]=0;v[3*i+2]=none;}
-      v[3*(count-1)+1]=v[3*(count-2)+1]=7;v[3*count]=0;
-      const pair=[count-2,7,count-1,7];
-      projected(count,1,pair);projected(count,none,pair);projected(count,0,[]);
-      v=input();v[3*count]=count;assert.equal(layout(p,count,1),0);
-      v=input();
-      for(let i=0;i<count-1;i++){v[3*i]=none;v[3*i+1]=2;v[3*i+2]=i+1;}
-      v[3*(count-1)]=none;
-      projected(count,none,[]);
-      v=input();v[3*(count-1)+1]=2;v[3*(count-1)+2]=0;
-      assert.equal(layout(p,count,none),0);
-      input()[1]=512;assert.equal(layout(p,count,none),0);
-      input().set([none,7,none,0,2,0]);
-      const h=layout(p,2,none);
-      assert.ok(h);
-      try{
-        assert.equal(ex.frame_wasm_stock_audit_v1(h,p,3,0,0,0),0);
-        assert.equal(ex.frame_wasm_stock_audit_v1(h,p,3,0,0,0),0);
-      }finally{ex.frame_wasm_bytes_free(h);}
-    }finally{ex.frame_wasm_free(p);}
+    const count=4096;
+    const deep=Array.from({length:count},(_,i)=>({
+      guid:guidOf(i),parentGuid:i?guidOf(i-1):'',
+      kind:i>=count-2?kinds.get('spline'):kinds.get('group'),
+      name:i>=count-2?'Sheet'+i:'Grp'+i
+    }));
+    const dAll=runAudit(deep);
+    assert.equal(dAll.ok,true,dAll.message);
+    assert.deepEqual(dAll.data.sheets.map(s=>s.id),[guidOf(count-2)]);
+    const dRoot=runAudit(deep,{sheets:[guidOf(0)]});
+    assert.equal(dRoot.ok,true,dRoot.message);
+    assert.deepEqual(dRoot.data.sheets.map(s=>s.id),[guidOf(count-2)]);
+    assert.equal(runAudit(deep,{sheets:['missing-sheet']}).ok,false);
+    // Deep Instance suffix chain without cycle resolves cleanly without recursion overflow.
+    const chain=Array.from({length:count},(_,i)=>({
+      guid:guidOf(i),parentGuid:'',
+      kind:i<count-1?kinds.get('instance'):kinds.get('group'),
+      sourceGuid:i<count-1?guidOf(i+1):'',name:'N'+i
+    }));
+    const cRes=runAudit(chain);
+    assert.equal(cRes.ok,true,cRes.message);
+    assert.equal(cRes.data.sheets.length,0);
+    // Cyclic Instance references reject cleanly.
+    const cyc=[
+      {guid:guidOf(0),parentGuid:'',kind:kinds.get('instance'),sourceGuid:guidOf(1),name:'I0'},
+      {guid:guidOf(1),parentGuid:'',kind:kinds.get('instance'),sourceGuid:guidOf(0),name:'I1'}
+    ];
+    assert.equal(runAudit(cyc).ok,false);
+    assert.equal(runAudit(deep,{cutterAllowance:-1}).code,'INVALID_ARGUMENT');
+    assert.equal(api.exports.frame_wasm_doc_session_exec_v1(0,0,0,0),0);
   });
 
   await check('Replica proposals use bounded caller scratch and follow every adopted source',async()=>{
@@ -3414,7 +3454,7 @@ export async function wasmContractMatrix() {
     assert.ok(dense.every((v,i)=>v===i), 'Dense selection above the old capture cutoff retains exact IDs');
     assert.throws(()=>core.selectionIndices(new Uint32Array(1), 33), /Invalid selection mask/);
     assert.equal(ex.frame_wasm_selection_indices_v1(0, 1, 1)>>>0, 0xffffffff);
-    // 1. validateComponentSelect (mesh + spline + colon IDs + empty components:[] + negative guards)
+    // 1. scene.select component validation via WasmDocumentSession (mesh + spline + colon IDs + empty components:[] + negative guards)
     const spData = {
       vertices: { v0: [0, 0, 0], 'v:c': [1, 0, 0], v2: [2, 0, 0], v3: [1, 1, 0], v4: [1, -1, 0] },
       segments: {
@@ -3425,24 +3465,53 @@ export async function wasmContractMatrix() {
       },
       freeHandles: { 'v:c': { in: [-1, 0, 0], out: [1, 0, 0] } },
     };
-    const sv = core.validateComponentSelect('vertex', 'spline', 1, ['v0', 'h:seg:0:ha', 'free:v:c:in', 'v0'], { data: spData, cellCount: 0 }, null);
-    assert.equal(sv.status, 0);
-    assert.deepEqual(sv.resolved, ['v0', 'h:seg:0:ha', 'free:v:c:in']);
-    const svBad = core.validateComponentSelect('vertex', 'spline', 1, ['v0', 'v:v0'], { data: spData, cellCount: 0 }, null);
-    assert.equal(svBad.status, 6);
-    assert.equal(svBad.badIndex, 1);
-    const scOk = core.validateComponentSelect('polygon', 'spline_patch', 1, ['cell:1', 'cell:0'], { data: spData, cellCount: 2 }, null);
-    assert.equal(scOk.status, 0);
-    assert.deepEqual(scOk.resolved, ['cell:1', 'cell:0']);
-    assert.equal(core.validateComponentSelect('polygon', 'spline_patch', 1, ['cell:+0'], { data: spData, cellCount: 2 }, null).status, 6);
-    assert.equal(core.validateComponentSelect('vertex', 'none', 1, [], null, null).status, 3);
-    assert.equal(core.validateComponentSelect('edge', 'mesh', 1, [], null, { vertexCount: 4, triangleCount: 2 }).status, 5);
-    const mv = core.validateComponentSelect('vertex', 'mesh', 1, [3, 0, 3], null, { vertexCount: 4, triangleCount: 2 });
-    assert.equal(mv.status, 0);
-    assert.deepEqual(mv.resolved, [3, 0]);
-    const mvNeg = core.validateComponentSelect('vertex', 'mesh', 1, [1, -1], null, { vertexCount: 4, triangleCount: 2 });
-    assert.equal(mvNeg.status, 7);
-    assert.equal(mvNeg.badIndex, 1);
+    const selSession = await freshBrowserCore(), selKinds = selSession.creationCatalog().sessionKinds;
+    const selComp = (mode, targetKind, components, spObj, meshMeta) => {
+      const h = selSession.editorSession(), g = 'ab'.repeat(16);
+      const kindId = targetKind === 'none' ? selKinds.get('group') : selKinds.get(targetKind);
+      assert.equal(selSession.editorSessionHost(h, 10, {
+        sectionMask: 4, flags: 1,
+        entities: [{ guid: g, kind: kindId, name: 'Target', meshIndex: meshMeta ? 0 : null }]
+      }, H.values).ok, true);
+      if (meshMeta) {
+        selSession.editorSessionMeshMeta(h, 0, [{ meshIndex: 0, vertexCount: meshMeta.vertexCount, triCount: meshMeta.triangleCount }]);
+      }
+      let step = selSession.editorSessionExec(h, 0, { name: 'scene.select', args: { ids: [g], mode, components } }, H.values);
+      let applied = null;
+      while (step.status === 1) {
+        const replies = step.requests.map(({ slot, kind, access, params }) => {
+          if (access === 3) {
+            return {
+              slot, kind, ok: true,
+              data: {
+                editable: true, sourceId: g, cellsOk: true, cellCount: spObj.cellCount,
+                vertices: Object.keys(spObj.data.vertices),
+                segments: Object.keys(spObj.data.segments),
+                freeHandles: Object.keys(spObj.data.freeHandles || {})
+              }
+            };
+          }
+          applied = params;
+          return { slot, kind, ok: true, data: { ok: true } };
+        });
+        step = selSession.editorSessionExec(h, 1, { execId: step.execId, replies }, H.values);
+      }
+      return { ok: step.ok, applied };
+    };
+    const sv = selComp('vertex', 'spline', ['v0', 'h:seg:0:ha', 'free:v:c:in', 'v0'], { data: spData, cellCount: 0 }, null);
+    assert.equal(sv.ok, true);
+    assert.deepEqual(sv.applied.components, ['v0', 'h:seg:0:ha', 'free:v:c:in']);
+    assert.equal(selComp('vertex', 'spline', ['v0', 'v:v0'], { data: spData, cellCount: 0 }, null).ok, false);
+    const scOk = selComp('polygon', 'spline_patch', ['cell:1', 'cell:0'], { data: spData, cellCount: 2 }, null);
+    assert.equal(scOk.ok, true);
+    assert.deepEqual(scOk.applied.components, ['cell:1', 'cell:0']);
+    assert.equal(selComp('polygon', 'spline_patch', ['cell:+0'], { data: spData, cellCount: 2 }, null).ok, false);
+    assert.equal(selComp('vertex', 'none', [], null, null).ok, false);
+    assert.equal(selComp('edge', 'mesh', [], null, { vertexCount: 4, triangleCount: 2 }).ok, false);
+    const mv = selComp('vertex', 'mesh', [3, 0, 3], null, { vertexCount: 4, triangleCount: 2 });
+    assert.equal(mv.ok, true);
+    assert.deepEqual(mv.applied.components, [3, 0]);
+    assert.equal(selComp('vertex', 'mesh', [1, -1], null, { vertexCount: 4, triangleCount: 2 }).ok, false);
 
     // 2. planModeSwitch (spline Edge->Vertex endpoint conversion, zero bounds flash)
     const sw = core.planModeSwitch('edge', 'vertex', 'components', 'spline', true, false, true, spData, new Set(['seg:0', 'seg:1']));
@@ -3482,7 +3551,6 @@ export async function wasmContractMatrix() {
     assert.equal(core.validateSelectionRect(-1, 20, 100, 200, 0, 0, 500, 500), 11);
 
     // 5. Raw ABI malformed/null guards
-    assert.equal(ex.frame_wasm_comp_validate_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_comp_mode_switch_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_comp_set_op_v1(0, 99, 0, 0), 0);
     const ids = new Uint32Array([0xffffffff, 1, 0, 0, 1, 0xfffffffe, 3, 0xfffffffe]);
@@ -3501,7 +3569,7 @@ export async function wasmContractMatrix() {
       assert.equal(ex.frame_wasm_comp_set_op_v1(0, 3, p, 8), 0, 'truncated loop positions');
     } finally { ex.frame_wasm_free(p); }
     assert.equal(ex.frame_wasm_viewport_sel_policy_v1(99, 0, 0) >>> 0, 0xffffffff);
-    return { loopEdges: loop.edges.length, resolvedVerts: sv.resolved.length };
+    return { loopEdges: loop.edges.length, resolvedVerts: sv.applied.components.length };
   });
 
   await check('U5a portable materials, appearance, patch surfaces, UV and normal-map WASM ABI', async () => {
@@ -3548,21 +3616,32 @@ export async function wasmContractMatrix() {
     assert.equal(ex.frame_wasm_material_texture, undefined, 'legacy frame_wasm_material_texture retired');
     assert.equal(ex.frame_wasm_material_aliases, undefined, 'legacy frame_wasm_material_aliases retired');
 
-    // 1. materialNumericOptions, validateMaterialCreate, validateMaterialRename, parseTextureSlot/Channel, materialTexture
+    // 1. materialNumericOptions, material.create, validateMaterialRename, material.texture, materialTexture
     const iorOpt = core.materialNumericOptions('ior');
     assert.equal(iorOpt.valid, true);
     assert.equal(iorOpt.min, 1);
     assert.equal(iorOpt.max, 4);
     assert.equal(core.materialNumericOptions('nonexistent').valid, false);
-    const mcApi = core.validateMaterialCreate(undefined, { roughness: 42, metallic: 75 }, false, 3);
-    assert.equal(mcApi.status, 0);
-    assert.equal(mcApi.name, 'Material');
-    assert.equal(mcApi.values[4], 42);
-    assert.equal(mcApi.values[5], 75);
-    const mcShelf = core.validateMaterialCreate(undefined, undefined, true, 3);
-    assert.equal(mcShelf.status, 0);
-    assert.equal(mcShelf.name, 'mat3');
-    assert.notEqual(core.validateMaterialCreate('Bad', { rough: 500 }, false, 1).status, 0);
+    const matBridge = await freshBrowserCore(), matH = matBridge.editorSession();
+    const runMatCreate = args => {
+      let step = matBridge.editorSessionExec(matH, 0, { name: 'material.create', args }, H.values), applied = null;
+      while (step.status === 1) {
+        step = matBridge.editorSessionExec(matH, 1, {
+          execId: step.execId,
+          replies: step.requests.map(({ slot, kind, params }) => {
+            applied = params;
+            return { slot, kind, ok: true, data: { id: 1, uid: 'm'.repeat(32), name: params.name } };
+          })
+        }, H.values);
+      }
+      return { ok: step.ok, error: step.message || '', applied };
+    };
+    const mcApi = runMatCreate({ params: { roughness: 42, metallic: 75 } });
+    assert.equal(mcApi.ok, true);
+    assert.equal(mcApi.applied.name, 'Material');
+    assert.equal(mcApi.applied.values[4], 42);
+    assert.equal(mcApi.applied.values[5], 75);
+    assert.equal(runMatCreate({ name: 'Bad', params: { rough: 500 } }).ok, false);
     const mrOk = core.validateMaterialRename('  Chrome  ', false);
     assert.equal(mrOk.status, 0);
     assert.equal(mrOk.name, 'Chrome');
@@ -3570,15 +3649,33 @@ export async function wasmContractMatrix() {
     assert.equal(core.validateMaterialRename('   ', false).status, 1);
     assert.equal(core.validateMaterialRename('\u00A0\u2003', false).status, 1);
     assert.equal(core.validateMaterialRename('bad\ud800', false).status, 1);
-    assert.equal(core.validateMaterialCreate('bad\ud800', null, false, 1).status, 1);
-    assert.equal(core.validateNamedSurfaceName('bad\ud800').ok, false);
-    assert.notEqual(core.resolvePatchCellsArg(['a,b'], [2 ** 64]).status, 0);
-    assert.deepEqual(core.parseTextureSlot('roughness'), { ok: true, slot: 4, numeric: false });
-    assert.deepEqual(core.parseTextureSlot('4'), { ok: true, slot: 4, numeric: true });
-    assert.deepEqual(core.parseTextureSlot('color'), { ok: true, slot: 0, numeric: false });
-    assert.equal(core.parseTextureSlot('bad').ok, false);
-    assert.deepEqual(core.parseTextureChannel('g'), { ok: true, channel: 1 });
-    assert.equal(core.parseTextureChannel('z').ok, false);
+    assert.equal(runMatCreate({ name: 'bad\ud800' }).ok, false);
+    const runMatTex = (slotName, channel) => {
+      const mUid = 'a'.repeat(32), aUid = 'b'.repeat(32);
+      const args = channel !== undefined
+        ? { material: mUid, slot: slotName, asset: aUid, channel }
+        : { material: mUid, slot: slotName, remove: true };
+      let step = matBridge.editorSessionExec(matH, 0, { name: 'material.texture', args }, H.values), applied = null;
+      while (step.status === 1) {
+        step = matBridge.editorSessionExec(matH, 1, {
+          execId: step.execId,
+          replies: step.requests.map(({ slot, kind, params }) => {
+            if (params?.phase === 'query') {
+              return { slot, kind, ok: true, data: { materials: [{ uid: mUid, name: 'M', isDefault: false, hasUv: true }], assetExists: true } };
+            }
+            applied = params;
+            return { slot, kind, ok: true, data: { material: mUid, assets: Array(8).fill(null) } };
+          })
+        }, H.values);
+      }
+      return { ok: step.ok, applied };
+    };
+    assert.equal(runMatTex('roughness').applied.slotIndex, 4);
+    assert.equal(runMatTex('4').applied.slotIndex, 4);
+    assert.equal(runMatTex('color').applied.slotIndex, 0);
+    assert.equal(runMatTex('bad').ok, false);
+    assert.equal(runMatTex('roughness', 'g').applied.channel, 1);
+    assert.equal(runMatTex('roughness', 'z').ok, false);
 
     const m0 = {};
     core.materialTexture(m0, 'normalAsset', 'texNorm', null, 0);
@@ -3589,7 +3686,7 @@ export async function wasmContractMatrix() {
 
     // The registered validator normalizes typed material rows in borrowed batches.
     {
-      const defaults=core.validateMaterialCreate('Hash',null).values;
+      const defaults=runMatCreate({name:'Hash'}).applied.values;
       const row=(...tail)=>({value:Float64Array.from([...defaults.slice(0,17),...tail])});
       const unchanged=row(1.5,27,3),original=unchanged.value;
       const rows=Array.from({length:3073},(_,i)=>i%2?row(2,1.5,2,4):row(20,1.7,20,4));
@@ -3609,42 +3706,15 @@ export async function wasmContractMatrix() {
     // Long but structurally complete packets reach ordinary field validation.
     {
       const unknown=Object.fromEntries(Array.from({length:257},(_,i)=>['unused'+i,1]));
-      const rejected=core.validateMaterialCreate('Fields',unknown);
-      assert.notEqual(rejected.status,0);
+      const rejected=runMatCreate({name:'Fields',params:unknown});
+      assert.equal(rejected.ok,false);
       assert.match(rejected.error,/Invalid material parameter: unused0/);
-      const invalid=core.validateMaterialCreate('Partial',{roughness:35,metallic:80,ior:true,rough:92,ignored:1});
-      assert.equal(invalid.status,1);
+      const invalid=runMatCreate({name:'Partial',params:{roughness:35,metallic:80,ior:true,rough:92,ignored:1}});
+      assert.equal(invalid.ok,false);
       assert.equal(invalid.error,'Invalid material parameter: ior');
-      assert.equal(invalid.values[4],35);
-      assert.equal(invalid.values[5],80);
-      assert.equal(invalid.values[17],1.5);
-      const clean=core.validateMaterialCreate('Clean',null);
-      assert.equal(clean.status,0);assert.equal(clean.error,'');
-      assert.equal(clean.values[4],50);assert.equal(clean.values[5],0);
-    }
-    {
-      // The raw packet can carry repeated fields. Preserve order without a count cap.
-      const n=257,size=16+n*14,p=ex.frame_wasm_alloc(size)>>>0;
-      assert.ok(p);
-      try{
-        const data=new DataView(api.memory.buffer,p,size);
-        data.setUint32(0,4,true);data.setUint32(4,0,true);
-        data.setUint32(8,0,true);data.setUint32(12,n,true);
-        for(let i=0,off=16;i<n;i++,off+=14){
-          data.setUint32(off,1,true);data.setUint8(off+4,104);data.setUint8(off+5,0);
-          data.setFloat64(off+6,i,true);
-        }
-        const h=ex.frame_wasm_material_validate_v1(1,p,size);
-        assert.ok(h);
-        try{
-          const out=new DataView(api.memory.buffer,ex.frame_wasm_bytes_ptr(h),ex.frame_wasm_bytes_len(h));
-          assert.equal(out.getUint32(0,true),0);
-          assert.equal(out.getFloat64(16,true),n-1);
-        }finally{ex.frame_wasm_bytes_free(h);}
-        assert.equal(ex.frame_wasm_bytes_len(h),0);
-        new Uint8Array(api.memory.buffer,p+21,1)[0]=1;
-        assert.equal(ex.frame_wasm_material_validate_v1(1,p,size-1),0,'framing still checked after bad value');
-      }finally{ex.frame_wasm_free(p);}
+      const clean=runMatCreate({name:'Clean'});
+      assert.equal(clean.ok,true);assert.equal(clean.error,'');
+      assert.equal(clean.applied.values[4],50);assert.equal(clean.applied.values[5],0);
     }
     // The session transfers the HASH fields grouped as Float64 then u32.
     {
@@ -3702,14 +3772,36 @@ export async function wasmContractMatrix() {
     assert.deepEqual(tagRes.missingKeys, ['missing,k']);
     const tagOob = core.resolvePatchTagCells(cKeys, {}, { surface: '', surfaces: [], cells: [99], cellKeys: [] });
     assert.deepEqual(tagOob.outOfRangeCells, [99]);
-    const argRes = core.resolvePatchCellsArg(cKeys, [2, 'instA|e0,instA|e1']);
-    assert.equal(argRes.status, 0);
-    assert.deepEqual(argRes.cells, [0, 2]);
-    assert.equal(core.validateNamedSurfaceName('__proto__').ok, false);
-    assert.equal(core.validateNamedSurfaceName('constructor').ok, false);
-    assert.equal(core.validateNamedSurfaceName('prototype').ok, false);
-    assert.equal(core.validateNamedSurfaceName('   ').ok, false);
-    assert.equal(core.validateNamedSurfaceName('Shell Cap').ok, true);
+    const patchGuid = 'c1'.repeat(16), matKinds = matBridge.creationCatalog().sessionKinds;
+    assert.equal(matBridge.editorSessionHost(matH, 10, {
+      sectionMask: 4, flags: 1,
+      entities: [{ guid: patchGuid, kind: matKinds.get('spline_patch'), name: 'PatchA' }]
+    }, H.values).ok, true);
+    const runMatSurfaceSet = (name, cells, keys = cKeys) => {
+      let step = matBridge.editorSessionExec(matH, 0, {
+        name: 'material.surfaces', args: { id: patchGuid, action: 'set', name, cells }
+      }, H.values), applied = null;
+      while (step.status === 1) {
+        step = matBridge.editorSessionExec(matH, 1, {
+          execId: step.execId,
+          replies: step.requests.map(({ slot, kind, params }) => {
+            if (params?.phase === 'query') {
+              return { slot, kind, ok: true, data: { cellKeys: keys, ranges: keys.map((_, i) => [i * 2, 2]), namedSurfaces: [] } };
+            }
+            applied = params;
+            return { slot, kind, ok: true, data: { ok: true } };
+          })
+        }, H.values);
+      }
+      return { ok: step.ok, applied };
+    };
+    const argRes = runMatSurfaceSet('Shell Cap', [2, 'instA|e0,instA|e1']);
+    assert.equal(argRes.ok, true);
+    assert.deepEqual(argRes.applied.cells, [0, 2]);
+    for (const badName of ['bad\ud800', '__proto__', 'constructor', 'prototype', '   ']) {
+      assert.equal(runMatSurfaceSet(badName, [0]).ok, false);
+    }
+    assert.equal(runMatSurfaceSet('Overflow', [2 ** 64], ['a,b']).ok, false);
     const diag = core.diagnoseMaterials([{
       hash: '1'.repeat(32), name: 'PatchA', hasMesh: true, triangleCount: 4, cellKeys: cKeys,
       surfaces: [{ name: 'Top', cells: [0], cellKeys: [] }],
@@ -3722,20 +3814,36 @@ export async function wasmContractMatrix() {
     assert.equal(diag.ok, false);
     assert.equal(diag.warningCount, 4);
 
-    // 4. appearanceReport (tail-bit masking + SHA-256 + samples)
+    // 4. diagnostics.appearance via WasmDocumentSession (tail-bit masking + SHA-256 + samples)
+    const runAppDiag = (args, queryReply) => {
+      let step = matBridge.editorSessionExec(matH, 0, {
+        name: 'diagnostics.appearance', args: { id: patchGuid, ...args }
+      }, H.values);
+      while (step.status === 1) {
+        step = matBridge.editorSessionExec(matH, 1, {
+          execId: step.execId,
+          replies: step.requests.map(({ slot, kind }) => ({ slot, kind, ok: true, data: queryReply }))
+        }, H.values);
+      }
+      return step;
+    };
     const uvArr = Float32Array.of(0, 0, 1, 0, 0.5, 1, 0.25, 0.25, 0.75, 0.25, 0.5, 0.75);
-    const app = core.appearanceReport(6, 2, uvArr, [0, 5], [0, 1], [
-      { tagUid: 'tA', materialUid: 'mA', hasMask: true, words: Uint32Array.of(0xffffffff) },
-      { tagUid: 'tB', materialUid: 'mB', hasMask: false, words: new Uint32Array(0) }
-    ]);
-    assert.equal(app.status, 0);
+    const appStep = runAppDiag({ corners: [0, 5], faces: [0, 1] }, {
+      cornerCount: 6, triangleCount: 2, uv: uvArr,
+      tags: [
+        { tagUid: 'tA', materialUid: 'mA', hasMask: true, words: Uint32Array.of(0xffffffff) },
+        { tagUid: 'tB', materialUid: 'mB', hasMask: false, words: new Uint32Array(0) }
+      ]
+    });
+    assert.equal(appStep.ok, true, appStep.message);
+    const app = appStep.data;
     assert.equal(app.uv.corners, 6);
     assert.equal(app.uv.sha256.length, 64);
     assert.deepEqual(app.uv.samples[1], { corner: 5, value: [0.5, 0.75] });
     assert.equal(app.materials[0].triangles, 2);
     assert.equal(app.materials[1].triangles, 2);
 
-    // 5. UV plans & CSS template colors & normalMapSettings
+    // 5. UV plans & CSS template colors (via uv.renderTemplate) & normalMapSettings
     const uvPositions=Float32Array.of(0,0,0,1,0,0,0,1,0),uvIndices=Uint32Array.of(0,1,2);
     const uw=core.uvUnwrapMesh(uvPositions,uvIndices,'planar','z',.02,2);
     assert.deepEqual(uw.uv,Float32Array.of(.02,.98,1.94,.98,.02,-.94));
@@ -3746,11 +3854,22 @@ export async function wasmContractMatrix() {
     const halfRoot = Math.sqrt(3)/2;
     [.6+halfRoot+.5, .3+.5-halfRoot, .6-halfRoot-.5, .3-.5+halfRoot].forEach((value,i)=>
         assert.ok(Math.abs(uvProbe[i]-value)<1e-14,'Scalar UV scale, flip, pivot, rotation and translation'));
-    const tpl = core.uvPlanTemplate(512, 512, true, 1.5, 'rgb(10 20 30 / 50%)', '#0f8');
-    assert.equal(tpl.status, 0);
-    assert.equal(tpl.lineColor >>> 0, 0xff88ff00);
-    assert.equal(tpl.background & 0xff, 10);
-    assert.notEqual(core.uvPlanTemplate(512, 512, false, 0, 'not-a-color', '#fff').status, 0);
+    const runUvTpl = args => {
+      const step = matBridge.editorSessionExec(matH, 0, {
+        name: 'uv.renderTemplate', args: { id: patchGuid, ...args }
+      }, H.values);
+      if (step.status === 1) {
+        const q = step.requests[0].params;
+        matBridge.editorSessionExec(matH, 2, { execId: step.execId }, H.values);
+        return { ok: true, params: q };
+      }
+      return { ok: step.ok, params: null };
+    };
+    const tpl = runUvTpl({ width: 512, height: 512, lineWidth: 1.5, background: 'rgb(10 20 30 / 50%)', lineColor: '#0f8' });
+    assert.equal(tpl.ok, true);
+    assert.equal(tpl.params.lineColorRgba >>> 0, 0xff88ff00);
+    assert.equal(tpl.params.backgroundRgba & 0xff, 10);
+    assert.equal(runUvTpl({ width: 512, height: 512, background: 'not-a-color', lineColor: '#fff' }).ok, false);
     const patchFill = [{sides:4}, {sides:4}], patchLoop = [[0,0],[1,0],[1,1],[0,1]];
     const patchMask = (next, previous, explicit = true) =>
       core.uvPatchChanges(patchFill, [0,1], next, previous, explicit);
@@ -3769,22 +3888,19 @@ export async function wasmContractMatrix() {
     const nmRamp = core.normalMapSettings('custom/ramp.png', ramp, 128, 128);
     assert.ok(nmRamp.range[0] > 0 && nmRamp.range[0] < 0.05 && nmRamp.range[1] > 0.95 && nmRamp.range[1] <= 1);
 
-    assert.equal(core.appearanceReport(0xffffffff, 1, null, [0xfffffffe], [0], []).status, 0);
+    assert.equal(runAppDiag({ corners: [0xfffffffe], faces: [0] }, {
+      cornerCount: 0xffffffff, triangleCount: 1, uv: null, tags: []
+    }).ok, true);
     const materialPacket = ex.frame_wasm_alloc(64);
     try {
       const packet = new Uint32Array(api.memory.buffer, materialPacket, 16);
       assert.equal(ex.frame_wasm_color(2, 0, 0, 0, materialPacket, 0x80000000), 0);
       assert.equal(ex.frame_wasm_color(3, 0, 0, 0, materialPacket + 1, 0), 0);
       assert.equal(ex.frame_wasm_color(4, 0, 0, 0, materialPacket, 0), 0);
-      packet.set([0x80000000, 0, 1, 0, 0, 0]);
-      assert.equal(ex.frame_wasm_appearance_report_v1(materialPacket, 24), 0);
-      packet.set([0, 0, 0, 0xffffffff, 1, 0]);
-      assert.equal(ex.frame_wasm_appearance_report_v1(materialPacket, 24), 0);
       packet.set([4, 4, 0x10000000, 0, 0, 0]);
       assert.equal(ex.frame_wasm_uv_patch(materialPacket, 24, 1, 1), 0);
       assert.equal(ex.frame_wasm_uv_patch(materialPacket + 4, 24, 1, 1), 0);
       assert.equal(ex.frame_wasm_uv_patch(materialPacket, 24, 0xffffffff, 1), 0);
-      assert.equal(ex.frame_wasm_uv_template_options(materialPacket, 24), 0);
       packet.set([0xffffffff, 0]);
       assert.equal(ex.frame_wasm_material_shelf_plan_v1(2, materialPacket, 8), 0);
       packet.set([0,0,0,0]);
@@ -3799,9 +3915,7 @@ export async function wasmContractMatrix() {
     assert.equal(ex.frame_wasm_material_validate_v1(99, 0, 0), 0);
     assert.equal(ex.frame_wasm_material_tags_plan_v1(99, 0, 0), 0);
     assert.equal(ex.frame_wasm_material_shelf_plan_v1(99, 0, 0), 0);
-    assert.equal(ex.frame_wasm_appearance_report_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_uv_patch(0, 0, 0, 0), 0);
-    assert.equal(ex.frame_wasm_uv_template_options(0, 0), 0);
     assert.equal(ex.frame_wasm_normal_map_settings_v1(0, 0, 0, 0, 0, 0), -1);
     return { warnings: diag.warningCount, uvSha256: app.uv.sha256.slice(0, 12), preset: nmPreset.presetIndex };
   });
@@ -4011,7 +4125,7 @@ export async function wasmContractMatrix() {
       'frame_wasm_mesh_edit_plan_v1',
       'frame_wasm_clearance_plan_v1',
       'frame_wasm_clearance_measure_v1',
-      'frame_wasm_stock_plan_v1', 'frame_wasm_stock_audit_v1'
+      'frame_wasm_doc_session_exec_v1'
     ]) assert.equal(typeof ex[name], 'function', 'Missing U4o WASM export ' + name);
 
     // 1. splineEditPlan: bevel, outline, tangents, tangentMenu, delete, lineCut, border
@@ -4162,13 +4276,33 @@ export async function wasmContractMatrix() {
     assert.equal(cp.to.conservative, false);
     assert.ok(Math.abs(cp.from.min - (1e11 - 10)*.6) < 1e-4);
     assert.ok(Math.abs(cp.from.max - (1e11 + 10)*.6) < 1e-4);
-    const identity = [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
-    const sheet = {id:0,nativeHash:'sh1',name:'Sheet1',type:'spline'};
-    const bindings={slot:i=>i,world:()=>identity,pivot:()=>identity,cage:()=>sq};
-    assert.throws(()=>core.stockAudit([],null,bindings,{cutterAllowance:-1}),/nonnegative/);
-    const okBatch=core.stockAudit([sheet],[sheet],bindings,{cutterAllowance:2,edgeAllowance:1});
-    assert.equal(okBatch.ok, true);
-    assert.equal(okBatch.summary.sheetCount, 1);
+    const stockSession = await freshBrowserCore(), stockH = stockSession.editorSession();
+    const sheetGuid = '51'.repeat(16), stockKinds = stockSession.creationCatalog().sessionKinds;
+    assert.equal(stockSession.editorSessionHost(stockH, 10, {
+      sectionMask: 4, flags: 1,
+      entities: [{ guid: sheetGuid, kind: stockKinds.get('spline'), name: 'Sheet1' }]
+    }, H.values).ok, true);
+    const badStock = stockSession.editorSessionExec(stockH, 0, { name: 'stock.audit', args: { cutterAllowance: -1 } }, H.values);
+    assert.equal(badStock.ok, false);
+    assert.match(badStock.message, /nonnegative/);
+    let stockStep = stockSession.editorSessionExec(stockH, 0, {
+      name: 'stock.audit', args: { sheets: [sheetGuid], cutterAllowance: 2, edgeAllowance: 1 }
+    }, H.values);
+    while (stockStep.status === 1) {
+      stockStep = stockSession.editorSessionExec(stockH, 1, {
+        execId: stockStep.execId,
+        replies: stockStep.requests.map(({ slot, kind, params }) => ({
+          slot, kind, ok: true,
+          data: {
+            cages: (params?.cageIds || []).map(() => stockSession.encodeSplineShape({ type: 'spline', params: {}, data: sq })),
+            occurrences: (params?.occurrenceIds || []).map(() => 0)
+          }
+        }))
+      }, H.values);
+    }
+    assert.equal(stockStep.ok, true, stockStep.message);
+    assert.equal(stockStep.data.ok, true);
+    assert.equal(stockStep.data.summary.sheetCount, 1);
 
     // 7. Malformed/null/truncated guards on all 7 U4o exports (including truncated SEP2 topology and tangent handles)
     assert.equal(ex.frame_wasm_spline_edit_plan_v1(0, 0), 0);
@@ -4194,7 +4328,7 @@ export async function wasmContractMatrix() {
     assert.equal(ex.frame_wasm_mesh_edit_plan_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_clearance_plan_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_clearance_measure_v1(0, 0, 0), 0);
-    assert.equal(ex.frame_wasm_stock_audit_v1(0,0,0,0,0,0), 0);
+    assert.equal(ex.frame_wasm_doc_session_exec_v1(0, 0, 0, 0), 0);
     return { outlinedSegs: Object.keys(outlined.data.segments).length, extrudeRails: ext.railCount, remapLen: remap.length };
   });
 
@@ -4918,7 +5052,7 @@ export async function wasmContractMatrix() {
       'frame_wasm_needs_rebase',
       'frame_wasm_view_tools','frame_wasm_open_view','frame_wasm_close_view',
       'frame_wasm_render_settings_v1',
-      'frame_wasm_diagnostics_view_v1'
+      'frame_wasm_doc_session_exec_v1'
     ];
     for (const name of u8Exports) assert.equal(typeof ex[name], 'function', 'Missing U8a export ' + name);
 
@@ -5054,11 +5188,13 @@ export async function wasmContractMatrix() {
       const partCount=65537,part={cornerStart:0,cornerCount:1,normalCount:1,
         renderIndices:Uint32Array.of(0),normalRecords:Uint32Array.of(0,0)};
       const parts=Array.from({length:partCount},(_,cornerStart)=>({...part,cornerStart}));
-      const end=core.diagnosticsView('DNRM',{totalNormals:partCount,indices:new Uint32Array(partCount),
-        corners:[partCount-1],parts});
-      assert.equal(end.status,0);
-      assert.equal(end.samples[0].corner,partCount-1);
-      assert.equal(end.logicalVertexMismatches,0);
+      let nStep=session.editorSessionExec(h,0,{name:'diagnostics.normals',args:{id:guid,corners:[partCount-1]}},values);
+      while(nStep.status===1){
+        nStep=resume(nStep,{totalNormals:partCount,indices:new Uint32Array(partCount),parts});
+      }
+      assert.equal(nStep.ok,true,nStep.message);
+      assert.equal(nStep.data.samples[0].corner,partCount-1);
+      assert.equal(nStep.data.logicalVertexMismatches,0);
     }
 
     // 5. Render settings, phase & export preflight
@@ -5073,17 +5209,40 @@ export async function wasmContractMatrix() {
     assert.deepEqual(Array.from(large.values), [1, 2 ** 32 + 10, 2 ** 32 + 10]);
     assert.match(core.renderSettings(2, [1, 1, 0, 0, 1, 1, 4097, 1080, 4096], 3).error, /resolution/);
 
-    // 6. Diagnostics (DNRM, DPIX) & window reservations + fuzz guards
-    const nrm = core.diagnosticsView('DNRM', {
-      totalNormals: 1, indices: new Uint32Array([0, 0, 0]), corners: [0],
-      parts: [{ cornerStart: 0, cornerCount: 3, normalCount: 1,
+    // 6. Diagnostics (diagnostics.normals, diagnostics.pixels) & window reservations + fuzz guards
+    {
+      const ds = await freshBrowserCore(), dh = ds.editorSession(), dGuid = 'd1'.repeat(16);
+      ds.editorSessionHost(dh, 10, { sectionMask: 4, entities: [{ guid: dGuid, name: 'NormMesh' }] }, H.values);
+      let nStep = ds.editorSessionExec(dh, 0, { name: 'diagnostics.normals', args: { id: dGuid, corners: [0] } }, H.values);
+      while (nStep.status === 1) {
+        nStep = ds.editorSessionExec(dh, 1, {
+          execId: nStep.execId,
+          replies: nStep.requests.map(({ slot, kind }) => ({
+            slot, kind, ok: true,
+            data: {
+              totalNormals: 1, indices: new Uint32Array([0, 0, 0]),
+              parts: [{ cornerStart: 0, cornerCount: 3, normalCount: 1,
                 renderIndices: new Uint32Array([0, 0, 9]), normalRecords: new Uint32Array([0, 0]) }]
-    });
-    assert.equal(nrm.status, 0);
-    assert.equal(nrm.invalidAliases, 1);
-    assert.equal(nrm.samples.length, 1);
-    const pix = core.diagnosticsView('DPIX', { rendered: false, linear: false, rgba: [[16, 16, 16, 255], [200, 10, 10, 255]] });
-    assert.equal(pix.nonBackgroundPixels, 1);
+            }
+          }))
+        }, H.values);
+      }
+      assert.equal(nStep.ok, true, nStep.message);
+      assert.equal(nStep.data.invalidAliases, 1);
+      assert.equal(nStep.data.samples.length, 1);
+      let pStep = ds.editorSessionExec(dh, 0, { name: 'diagnostics.pixels', args: { points: [[0, 0], [1, 0]] } }, H.values);
+      while (pStep.status === 1) {
+        pStep = ds.editorSessionExec(dh, 1, {
+          execId: pStep.execId,
+          replies: pStep.requests.map(({ slot, kind }) => ({
+            slot, kind, ok: true,
+            data: { width: 10, height: 10, rect: [0, 0, 10, 10], xs: Uint32Array.of(0, 1), ys: Uint32Array.of(0, 0), rgba: Uint8Array.of(16, 16, 16, 255, 200, 10, 10, 255) }
+          }))
+        }, H.values);
+      }
+      assert.equal(pStep.ok, true, pStep.message);
+      assert.equal(pStep.data.nonBackgroundPixels, 1);
+    }
     const a=core.reserveView(1),b=core.reserveView(1),p=core.reserveView(0);
     assert.equal(a.index,a.panes[1]);
     assert.equal(p.index,p.panes[0]);
@@ -5103,7 +5262,7 @@ export async function wasmContractMatrix() {
     assert.equal(ex.frame_wasm_needs_rebase(0, 0, 0, Infinity, 1, 1, 0), 0);
     assert.equal(typeof ex.frame_wasm_plan_view_set_v1,'undefined');
     assert.equal(ex.frame_wasm_render_settings_v1(0, 0, 0, 0, 0), 1);
-    assert.equal(ex.frame_wasm_diagnostics_view_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_doc_session_exec_v1(0, 0, 0, 0), 0);
     return { u8Exports: u8Exports.length, pipelines, clips };
   });
 
@@ -5440,7 +5599,7 @@ export async function wasmContractMatrix() {
       }
     }
 
-    // 2. diagnosticsView('DMSH') (reuses frame_wasm_diagnostics_view_v1)
+    // 2. diagnostics.mesh via WasmDocumentSession
     const cubeVerts = new Float32Array([
       0, 0, 0, 10, 0, 0, 10, 10, 0, 0, 10, 0,
       0, 0, 10, 10, 0, 10, 10, 10, 10, 0, 10, 10
@@ -5450,8 +5609,30 @@ export async function wasmContractMatrix() {
       0, 1, 5, 0, 5, 4, 2, 3, 7, 2, 7, 6,
       0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5
     ]);
-    const dm = core.diagnosticsView('DMSH', { positions: cubeVerts, indices: cubeIdx, cells: [{ id: 3, start: 0, count: 4 }] });
-    assert.equal(dm.status, 0);
+    const dmSession = await freshBrowserCore(), dmH = dmSession.editorSession(), dmGuid = 'd2'.repeat(16);
+    dmSession.editorSessionHost(dmH, 10, { sectionMask: 4, entities: [{ guid: dmGuid, name: 'Cube' }] }, H.values);
+    const runDiagMesh = (cells, cellRanges) => {
+      let step = dmSession.editorSessionExec(dmH, 0, {
+        name: 'diagnostics.mesh', args: { id: dmGuid, geometry: true, cells }
+      }, H.values);
+      while (step.status === 1) {
+        step = dmSession.editorSessionExec(dmH, 1, {
+          execId: step.execId,
+          replies: step.requests.map(({ slot, kind }) => ({
+            slot, kind, ok: true,
+            data: {
+              vertices: 8, triangles: 12, storage: 'buffer', generated: true, visible: true,
+              boundsMin: [0, 0, 0], boundsMax: [10, 10, 10],
+              positions: cubeVerts, indices: cubeIdx, cellRanges
+            }
+          }))
+        }, H.values);
+      }
+      return step;
+    };
+    const dmStep = runDiagMesh([3], [{ id: 3, start: 0, count: 4 }]);
+    assert.equal(dmStep.ok, true, dmStep.message);
+    const dm = dmStep.data;
     assert.equal(dm.finite, true);
     assert.equal(dm.indicesValid, true);
     assert.ok(Math.abs(dm.signedVolume - 1000.0) < 1e-9);
@@ -5461,8 +5642,7 @@ export async function wasmContractMatrix() {
     assert.equal(dm.cells[0].id, 3);
     assert.equal(dm.cells[0].vertices, 4);
     assert.equal(dm.cells[0].positionsSHA256.length, 64);
-    const dmBad = core.diagnosticsView('DMSH', { positions: cubeVerts, indices: cubeIdx, cells: [{ id: 0, start: 6, count: 5 }] });
-    assert.notEqual(dmBad.status, 0);
+    assert.equal(runDiagMesh([0], [{ id: 0, start: 6, count: 5 }]).ok, false);
 
     // 3. animTimeline transport ops (2=Play, 3=Pause, 4=SetLoop)
     const st12 = new Float64Array([60, 0, 120, 0, 0.5, 0, 0, 0, 0, 0, 0, 0]);

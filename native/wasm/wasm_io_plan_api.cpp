@@ -19,13 +19,6 @@
 #include <utility>
 #include <vector>
 
-#ifdef __EMSCRIPTEN__
-#include <emscripten/emscripten.h>
-#define FRAME_WASM_EXPORT extern "C" EMSCRIPTEN_KEEPALIVE
-#else
-#define FRAME_WASM_EXPORT extern "C"
-#endif
-
 namespace {
 
 using frame::wasm_abi::readableRange;

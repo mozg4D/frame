@@ -7,12 +7,6 @@
 
 namespace frame::io {
 
-struct DecodedRgba8 {
-    u32             width  = 0;
-    u32             height = 0;
-    std::vector<u8> pixels; // 4 * width * height RGBA8
-};
-
 // Fast signature probes (zero allocations).
 bool isPngBytes(std::span<const u8> bytes) noexcept;
 bool isBmpBytes(std::span<const u8> bytes) noexcept;

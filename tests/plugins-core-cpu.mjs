@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import {readFile, writeFile, mkdir} from "node:fs/promises";
 import vm, {runInNewContext} from "node:vm";
 import {extractCommandCatalog, extractStatement, extractValue, hasCode, replaceCode, extractBetween, extractFunction, findCode} from "./source-extract.mjs";
-import {keySource, codecSource} from "./hash-codec-fixture.mjs";
-import {authorRuntime, html, fragment} from "./scene-data-runtime.mjs";
+import {keySource, codecSource, FrameValue} from "./hash-codec-fixture.mjs";
+import {authorRuntime, createSessionFields, html, fragment} from "./scene-data-runtime.mjs";
 import {createHash, webcrypto} from "node:crypto";
 
 // Plugin navigation
@@ -261,7 +261,30 @@ const materials=['Electrical Steel M19','Electrical Steel M27','Pure Iron','NdFe
 const tagDefinitions={magneto:{plugin:'magneto',fields:tags.declaration({fields:{Material:materials}})},marker:{plugin:'old',fields:{}},scalar:{plugin:'test',fields:{Count:1,Enabled:true,Choice:[1,2]}}},tagOwners=new Map(Object.keys(tagDefinitions).map(k=>[k,{manifest:{id:tagDefinitions[k].plugin}}]));
 let commits=0,uid=0;const history=[];
 let owners=[{id:'a',nativeHash:'a'.repeat(32),type:'mesh',tags:[{kind:'material',uid:'f'.repeat(32),params:{},material:3}]},{id:'b',nativeHash:'b'.repeat(32),type:'mesh',tags:[]}];
-const runtime=new Function('FramePluginTags','tagDefinitions','tagOwners','commit','FrameHash',[line('  function tagPlan('),line('  function setTags('),line('  function readTags('),line('  function tagList(')].join('\n')+';return {tagPlan,setTags,readTags,tagList};')(tags,tagDefinitions,tagOwners,fn=>{history.push(structuredClone(owners));commits++;fn();},{newId:()=> (++uid).toString(16).padStart(32,'0')});
+const runtime=new Function('FramePluginTags','tagDefinitions','tagOwners','commit','FrameHash',[line('  function tagPlan('),line('  function setTags('),line('  function tagList(')].join('\n')+';return {tagPlan,setTags,tagList};')(tags,tagDefinitions,tagOwners,fn=>{history.push(structuredClone(owners));commits++;fn();},{newId:()=> (++uid).toString(16).padStart(32,'0')});
+runtime.readTags=(targets,kind)=>{
+  const core=globalThis.frameWasm,h=core.editorSession();
+  core.editorSessionHost(h,1,{owners:owners.map(o=>({hash:o.nativeHash||'',parentHash:''}))},FrameValue);
+  let step=core.editorSessionExec(h,0,{name:'tag.read',args:{ids:targets.map(n=>n.nativeHash),kind}},FrameValue);
+  while(step.status===1){
+    const replies=step.requests.map(({slot,kind:rk})=>({
+      slot,kind:rk,ok:true,data:{
+        decl:tagDefinitions[kind]?.plugin?tagDefinitions[kind]:null,
+        objects:targets.map(n=>({
+          id:n.id,hash:n.nativeHash||null,
+          tags:(n.tags||[]).filter(t=>t.kind===kind).map(t=>({
+            ...(t.uid!==undefined?{uid:t.uid}:{}),
+            kind:t.kind,
+            ...(t.params!==undefined?{params:t.params}:{})
+          }))
+        }))
+      }
+    }));
+    step=core.editorSessionExec(h,1,{execId:step.execId,replies},FrameValue);
+  }
+  if(!step.ok)throw Object.assign(Error(step.message||'Tag read failed'),{code:step.code||'INVALID_ARGUMENT'});
+  return step.data.objects;
+};
 check('fieldless declarations stay empty',()=>assert.deepEqual(tags.declaration({}),{}));
 check('enum declarations clone and default to first option',()=>{assert.deepEqual(tags.params(tagDefinitions.magneto),{Material:materials[0]});assert.notEqual(tagDefinitions.magneto.fields.Material,materials);});
 for(const fields of [null,[],{X:''},{X:{}},{X:[]},{X:[1,'2']},{X:[NaN]},{X:['a','a']},{X:Infinity},{constructor:1},{['X'+'\ud800']:0}])check('invalid field declaration '+JSON.stringify(fields),()=>assert.throws(()=>tags.fields(fields)));
@@ -333,7 +356,8 @@ const animation=new Function('tagDefinitions','FramePluginTags','frameTarget','F
 check('native animation executes against exact tag container and validates finite numeric values',()=>{const tag=owners[0].tags.find(t=>t.kind==='magneto'),path='tag:'+tag.uid+':Material';animation.frameWriteAttribute('a',path,2);assert.equal(tag.params.Material,materials[2]);animation.frameWriteAttribute('a',path,99);assert.equal(tag.params.Material,materials[5]);assert.throws(()=>animation.frameWriteAttribute('a',path,NaN));assert.equal(tag.params.Material,materials[5]);});
 const updateSource=extractStatement(extractFunction(html,'renderAttributes'),'const update=(key,value)=>{');
 check('native Attributes update executes strict before-mutation validation',()=>{const tag=owners[0].tags.find(t=>t.kind==='magneto'),values=tag.params,n=owners[0];const update=new Function('tag','tagDefinitions','FramePluginTags','n','values','hardwareName','frameCreaseAngleKey','window','choices',updateSource+';return update;')(tag,tagDefinitions,tags,n,values,()=>null,'crease angle',{},false);const prior=structuredClone(values);assert.throws(()=>update('Material','invalid'));assert.deepEqual(values,prior);update('Material',materials[1]);assert.equal(values.Material,materials[1]);});
-check('API schemas expose params/read and validate before module activation',()=>{const tagSet=line('const runTagSet =');const planAt=findCode(tagSet,'FramePlugins.tagPlan('),ensureAt=findCode(tagSet,'await FramePlugins.ensureTag');assert.ok(planAt&&ensureAt&&planAt.start<ensureAt.start);const {catalog}=extractCommandCatalog(html);assert.deepEqual(catalog['tag.read'][2].required,['ids','kind']);assert.equal(catalog['tag.set'][2].properties.params.type,'object');assert.ok(line('const runTagRead ='));});
+const tagSetCpp=await readFile(new URL('../native/src/editor/frame_ai_materials.cpp',import.meta.url),'utf8');
+check('API schemas expose params/read and validate before module activation',()=>{const tagSet=line('const runTagSet =');const queryBlock=extractStatement(tagSet,"if (a.phase === 'queryAsync')"),queryAt=findCode(tagSet,"if (a.phase === 'queryAsync')"),ensureAfter=queryAt&&findCode(tagSet.slice(queryAt.end),'await FramePlugins.ensureTag');assert.ok(queryBlock&&!findCode(queryBlock,'ensureTag')&&ensureAfter);const cppStart=tagSetCpp.indexOf('Operation::TagSet'),cppBody=tagSetCpp.slice(cppStart,cppStart+8000),cppQuery=cppBody.indexOf('"queryAsync"'),cppPlan=cppBody.indexOf('plugin::planPluginTagSet('),cppApply=cppBody.indexOf('"apply"');assert.ok(cppStart>=0&&cppQuery>=0&&cppPlan>cppQuery&&cppApply>cppPlan);const {catalog}=extractCommandCatalog(html);assert.deepEqual(catalog['tag.read'][2].required,['ids','kind']);assert.equal(catalog['tag.set'][2].properties.params.type,'object');assert.ok(line('const runTagRead ='));});
 const start=performance.now();for(let i=0;i<100;i++)runtime.setTags(owners,'magneto',true,{Material:materials[i%6]});const ms=performance.now()-start;timings.push({name:'100 completed two-owner edits',ms,limit:500});check('completed-operation CPU latency under 500ms',()=>assert.ok(ms<500));
 const result={pass:true,indexSHA256:createHash('sha256').update(bytes).digest('hex'),checks,timings,scope:'CPU source-extracted native paths only. Browser/GPU/full suite not run.'};await mkdir(new URL('./results/',import.meta.url),{recursive:true});await writeFile(new URL('./results/plugin-tag-fields-cpu.json',import.meta.url),JSON.stringify(result,null,2));console.log(JSON.stringify(result,null,2));
     return finalizeCapturedScript("pluginTagFields", _logs);
@@ -363,7 +387,8 @@ function authoringStampFixture(){
  c.redoDepth=()=>c.frameSessionHistory(2).redoDepth;
  c.lastUiSnapshot=()=>{const rows=c.frameSessionHistory(22,{branchKind:1}).rows;const last=rows.filter(r=>r.kind===1).at(-1);return last?frameHostLeases.get(last.leaseId)?.uiSnapshot:null;};
  vm.createContext(c);
- vm.runInContext(extractFunction(html,'setMaterialRows')+codecSource+'const FrameHash=createFrameHashCodec(),FrameValue=FrameHash.values;'+keySource+fragment('const FramePluginTags=','// Author data')+fragment('const FrameAuthorData=','const FrameDocumentation=')+'\n'+['function snapshot(){return FrameHash.snapshot({authorData:','function checkpoint(before)','function commit(action, refresh=true)','function restore(value,heldAnimation=null){','  function tagPlan(','  function setTags(','    function pluginAuthoringStamp()'].map(x=>fragment(x,x.includes('pluginAuthoringStamp')?'    function pluginSnapshot':'\n')).join('\n')+'\n'+fragment('let documentationWindow=null;','      async function settleDocument')+'\n'+fragment('async function call(name,args={},bridgeGuard=')+'\nthis.F=FrameAuthorData;this.fields=FrameFields;FrameAuthorData.attach(()=>root,v=>root=v);FrameAuthorData.installed();',c);
+ vm.runInContext(extractFunction(html,'setMaterialRows')+codecSource+'const FrameHash=createFrameHashCodec(),FrameValue=FrameHash.values;'+keySource+fragment('const FramePluginTags=','// Author data')+fragment('const FrameAuthorData=','const FrameDocumentation=')+'\n'+['function snapshot(){return FrameHash.snapshot({authorData:','function checkpoint(before)','function commit(action, refresh=true)','function restore(value,heldAnimation=null){','  function tagPlan(','  function setTags(','    function pluginAuthoringStamp()'].map(x=>fragment(x,x.includes('pluginAuthoringStamp')?'    function pluginSnapshot':'\n')).join('\n')+'\n'+fragment('let documentationWindow=null;','      async function settleDocument')+'\n'+fragment('async function call(name,args={},bridgeGuard=')+'\nthis.F=FrameAuthorData;this.FrameFields=FrameFields;FrameAuthorData.attach(()=>root,v=>root=v);FrameAuthorData.installed();',c);
+ c.fields=createSessionFields({FrameFields:c.FrameFields,nodes:()=>c.nodes,wasm:()=>c.frameWasm});
  c.run=source=>vm.runInContext(source,c);c.stamp=()=>c.pluginAuthoringStamp();c.same=(a,b)=>a.epoch===b.epoch&&a.revision===b.revision;
  c.write=(field,value)=>{c.input={...plain(c.fields.read(A,field)),owner:A,field,value};c.run('fields.write([{owner:input.owner,field:input.field,value:input.value,epoch:input.epoch,revision:input.revision}])');};
  c.tag=heater=>{c.heater=heater;c.run('setTags([nodes[0]],"thermal",true,{Heater:heater})');};

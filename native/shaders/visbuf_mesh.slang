@@ -247,11 +247,8 @@ inline float4 visSampleCutoutTex(uint srvIdx, bool hasUv, float2 aUv, float3 loc
         return tex.SampleLevel(gSampLinearWrap, aUv, 0.0f);
     }
     float3 a = abs(normalize(localN));
-    float2 cuv;
-    if (a.x >= a.y && a.x >= a.z)      cuv = float2(localN.x < 0.0f ? localP.z : -localP.z, -localP.y) + 0.5f;
-    else if (a.y >= a.z)               cuv = float2(localP.x, localN.y < 0.0f ? -localP.z : localP.z) + 0.5f;
-    else                               cuv = float2(localN.z < 0.0f ? -localP.x : localP.x, -localP.y) + 0.5f;
-    return tex.SampleLevel(gSampLinearWrap, cuv, 0.0f);
+    uint axis = (a.x >= a.y && a.x >= a.z) ? 0u : ((a.y >= a.z) ? 1u : 2u);
+    return tex.SampleLevel(gSampLinearWrap, frameCubeAxisUV(localP, localN, axis), 0.0f);
 }
 
 [shader("pixel")]
@@ -293,8 +290,7 @@ uint2 psVisBufCutout(VisVertexOut pin, VisPrimPsInFiltered primIn, float3 bary :
         float cov = 1.0f;
         if (gm.mapSrv0.y != kInvalidVisId) {
             float4 os = visSampleCutoutTex(gm.mapSrv0.y, hasUv, aUv, lP, lN);
-            uint ch = gm.channels.x;
-            cov = (ch == 0u) ? os.r : ((ch == 1u) ? os.g : ((ch == 2u) ? os.b : ((ch == 3u) ? os.a : dot(os.rgb, float3(0.299f, 0.587f, 0.114f)) * os.a)));
+            cov = frameMapChannel(os, gm.channels.x);
         } else if (gm.mapSrv0.x != kInvalidVisId) {
             cov = visSampleCutoutTex(gm.mapSrv0.x, hasUv, aUv, lP, lN).a;
         }

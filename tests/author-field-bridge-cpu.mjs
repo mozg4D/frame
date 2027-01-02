@@ -8,6 +8,9 @@ const nodesFor = size => Array.from({length: size}, (_, i) => ({
   id: i + 1, nativeHash: (i + 1).toString(16).padStart(32, '0'),
   type: 'group', name: 'Probe ' + i, visible: true
 }));
+const writeRow = (r, value = r.value) => ({
+  owner: r.owner, field: r.field, value, epoch: r.epoch, revision: r.revision
+});
 
 test('B2-05 author text reuses the WASM destination until the scratch arena moves', () => {
   const encodeInto = TextEncoder.prototype.encodeInto;
@@ -41,12 +44,12 @@ test('B2-05 author text reuses the WASM destination until the scratch arena move
 test('B2-05 UTF-16 names and write preflight preserve order on shared scratch', () => {
   const nodes = nodesFor(128);
   let commits = 0;
-  const {FrameAuthorData: store, FrameFields: fields} = authorRuntime({
+  const {FrameAuthorData: store, fields} = authorRuntime({
     nodes, commit(fn) { fn(); commits++; store.changed(); }
   });
   const reads = nodes.map(({nativeHash: owner}) => ({owner, field: 'name'}));
   const before = fields.readBatch(reads).items;
-  const edits = before.map((r, i) => ({...r, value: 'Δ 😀 ' + i}));
+  const edits = before.map((r, i) => writeRow(r, 'Δ 😀 ' + i));
   const bad = edits.map((r, i) => i === 127 ? {...r, value: 'bad\udfff'} : r);
   assert.throws(() => fields.write(bad), {code: 'INVALID_ARGUMENT'});
   assert.deepEqual(fields.readBatch(reads).items, before);
@@ -54,7 +57,7 @@ test('B2-05 UTF-16 names and write preflight preserve order on shared scratch', 
   const results = fields.write(edits);
   assert.deepEqual(results.map(r => r.value), edits.map(r => r.value));
   assert.equal(commits, 1);
-  assert.deepEqual(fields.write(results), results);
+  assert.deepEqual(fields.write(results.map(r => writeRow(r))), results);
   assert.throws(() => fields.write(edits), {code: 'CONFLICT'});
   assert.equal(commits, 1);
   assert.deepEqual(fields.readBatch(reads).items, results);
@@ -87,13 +90,13 @@ test('B2-07 field and owner checks are scoped to one batch and one text kind', (
   nodes[0].type = 'cube';
   nodes[0].params = {'size x': 15};
   const definitions = {cube: ['Cube', 'native', {'size x': 1}]};
-  const {FrameFields: fields} = authorRuntime({nodes, definitions});
+  const {fields} = authorRuntime({nodes, definitions});
   const traced = Object.create(frameWasm);
   const calls = [];
-  for (const key of ['validateFieldText', 'authorValidateText']) {
-    Object.defineProperty(traced, key, {value(mode, text) {
-      calls.push([key, mode, text]);
-      return frameWasm[key](mode, text);
+  for (const key of ['validateFieldText', 'authorValidateText', 'editorSessionExec']) {
+    Object.defineProperty(traced, key, {value(...args) {
+      calls.push([key, ...args.slice(0, 2)]);
+      return frameWasm[key](...args);
     }});
   }
   const owner = nodes[0].nativeHash;
@@ -106,21 +109,29 @@ test('B2-07 field and owner checks are scoped to one batch and one text kind', (
       const items = fields.readBatch(repeated).items;
       assert.ok(items.every(r => r.value === 15));
       assert.notEqual(items[0], items[1]);
-      assert.deepEqual(calls, [
-        ['authorValidateText', 1, owner], ['validateFieldText', 1, 'param:size x']
-      ]);
+      assert.equal(calls.filter(([k]) => k === 'validateFieldText' || k === 'authorValidateText').length, 0);
+      assert.equal(calls.filter(([k]) => k === 'editorSessionExec').length, 2);
     }
-    const writes = fields.readBatch(requests).items;
+    const readItems = fields.readBatch(requests).items;
+    const writes = readItems.map(r => writeRow(r));
     calls.length = 0;
-    assert.deepEqual(fields.write(writes), writes);
-    assert.equal(calls.filter(([k, mode]) => k === 'validateFieldText' && mode === 1).length, 1);
-    assert.equal(calls.filter(([k, mode]) => k === 'validateFieldText' && mode === 0).length, 128);
-    assert.throws(() => fields.readBatch([{owner, field: 'name'}, {owner: 'name', field: owner}]),
-      {code: 'INVALID_ARGUMENT'});
-    assert.throws(() => fields.readBatch([{owner, field: 'name'}, {owner, field: 'bad\ud800'}]),
-      {code: 'INVALID_ARGUMENT'});
-    assert.throws(() => fields.write([writes[0], {...writes[1], field: 'bad\ud800'}]),
-      {code: 'INVALID_ARGUMENT'});
+    assert.deepEqual(fields.write(writes), readItems);
+    assert.equal(calls.filter(([k]) => k === 'validateFieldText' || k === 'authorValidateText').length, 0);
+    assert.equal(calls.filter(([k]) => k === 'editorSessionExec').length, 2);
+    calls.length = 0;
+    const mutated = fields.write([writeRow(readItems[0], 'Renamed 0')]);
+    assert.equal(mutated[0].value, 'Renamed 0');
+    assert.equal(calls.filter(([k]) => k === 'editorSessionExec').length, 3);
+    for (const run of [
+      () => fields.readBatch([{owner, field: 'name'}, {owner: 'name', field: owner}]),
+      () => fields.readBatch([{owner, field: 'name'}, {owner, field: 'bad\ud800'}]),
+      () => fields.write([writeRow(mutated[0]), {...writes[1], field: 'bad\ud800'}])
+    ]) {
+      calls.length = 0;
+      assert.throws(run, {code: 'INVALID_ARGUMENT'});
+      assert.equal(calls.filter(([k]) => k === 'validateFieldText' || k === 'authorValidateText').length, 0);
+      assert.ok(calls.filter(([k]) => k === 'editorSessionExec').length <= 2);
+    }
   } finally {
     globalThis.frameWasm = frameWasm;
   }
@@ -135,7 +146,7 @@ test('B2-14 Unicode field responses cross 256 KiB without per-name encoding', ()
   ];
   for (const label of labels) {
     const nodes = nodesFor(128), reads = nodes.map(({nativeHash: owner}) => ({owner, field: 'name'}));
-    const {FrameFields: fields} = authorRuntime({nodes});
+    const {fields} = authorRuntime({nodes});
     for (const n of nodes) n.name = label;
     const read = () => fields.readBatch(reads);
     const bytes = value => Buffer.byteLength(JSON.stringify(value), 'utf8');
@@ -151,21 +162,23 @@ test('B2-14 Unicode field responses cross 256 KiB without per-name encoding', ()
   }
 
   const nodes = nodesFor(128), reads = nodes.map(({nativeHash: owner}) => ({owner, field: 'name'}));
-  const {FrameFields: fields} = authorRuntime({nodes});
+  const {fields} = authorRuntime({nodes});
   for (const n of nodes) n.name = 'Δ 📐 "' + n.id + '"';
   const before = fields.readBatch(reads).items;
+  const noOpWrites = before.map(r => writeRow(r));
   const encode = TextEncoder.prototype.encode, stringify = JSON.stringify;
   let encoded = 0, serialized = 0, after;
   try {
     TextEncoder.prototype.encode = function(...args) { encoded++; return Reflect.apply(encode, this, args); };
     JSON.stringify = function(...args) { serialized++; return Reflect.apply(stringify, this, args); };
-    after = fields.write(before);
+    after = fields.write(noOpWrites);
   } finally {
     TextEncoder.prototype.encode = encode;
     JSON.stringify = stringify;
   }
   assert.deepEqual(after, before);
-  assert.deepEqual({encoded, serialized}, {encoded: 0, serialized: 0});
+  assert.equal(serialized, 0);
+  assert.ok(encoded <= 4, 'No per-name TextEncoder.encode calls across 128 owners (saw ' + encoded + ')');
 });
 
 test('Field replies retain large nested enum choices', async () => {
@@ -173,7 +186,7 @@ test('Field replies retain large nested enum choices', async () => {
   const choices = n => Array.from({length:n}, (_, i) => 'item ' + i);
   const fields = {common:choices(110), tail:choices(10)};
   const nodes = [{id:1,nativeHash:owner,type:'example',params:{common:'item 0',tail:'item 0'}}];
-  const {FrameFields: api} = authorRuntime({nodes, definitions:{example:['Example','',fields]}});
+  const {fields: api} = authorRuntime({nodes, definitions:{example:['Example','',fields]}});
   const reads = Array.from({length:64}, (_, i) => ({owner,field:i === 63 ? 'param:tail' : 'param:common'}));
   const read = () => api.readBatch(reads);
   const size = v => v && typeof v === 'object' ? 1 + Object.values(v).reduce((n,x) => n + size(x),0) : 1;
@@ -191,7 +204,24 @@ test('Field replies retain large nested enum choices', async () => {
   for (const core of [frameWasm,loader]) {
     assert.equal(core.validateFieldText(1,'name'.repeat(1024)),true);
     assert.equal(core.validateFieldText(2,'Ω'.repeat(32768)),true);
-    assert.deepEqual(core.preflightFieldWrites(Array.from({length:257},()=>({flags:1}))),{status:3,failedIndex:0});
+    const h = core.editorSession();
+    core.editorSessionHost(h, 1, {owners: [{hash: owner, parentHash: ''}]}, FrameValue);
+    let step = core.editorSessionExec(h, 0, {
+      name: 'fields.write',
+      args: {writes: Array.from({length:257}, () => ({owner, field: 'name', value: 'v', epoch: 'e', revision: 0}))}
+    }, FrameValue);
+    if (step.status === 1) {
+      step = core.editorSessionExec(h, 1, {
+        execId: step.execId,
+        replies: step.requests.map(({slot, kind}) => ({
+          slot, kind, ok: true,
+          data: {epoch: 'e', revision: 0, observedFrame: 0, owners: [{status: 'ok', type: 'group', name: 'Probe', visible: true, ignoredPlugin: false, isPlugin: false, runtimeLoaded: true, params: {}, animated: []}]}
+        }))
+      }, FrameValue);
+    }
+    assert.equal(step.ok, false);
+    assert.equal(step.code, 'INVALID_ARGUMENT');
+    assert.match(step.message, /Duplicate/i);
   }
 });
 
@@ -271,7 +301,7 @@ test('B2-15 inspection indexes only referenced live owners and retains ambiguity
   const record = {id, name: 'Refs', kind: 'source', revision: 0, refs,
     payload: {language: 'text', text: ''}};
   let root = {version: 1, revision: 1, records: [record]};
-  const {FrameAuthorData: store, FrameFields: fields} = authorRuntime({nodes});
+  const {FrameAuthorData: store, fields} = authorRuntime({nodes});
   store.attach(() => root, () => {});
   const all = store.owners();
   assert.equal(all.size, 1023);

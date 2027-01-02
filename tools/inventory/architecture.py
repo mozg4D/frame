@@ -430,7 +430,7 @@ RETIRED = [
     ('U4m', 'native/src/editor/frame_ai_tools.cpp', 'if (!ok && ck.rfind("h:", 0) == 0)', 'Desktop-only find(\':\', 2) spline handle parser superseded by comp_sel::validateSplineSelectionBatch'),
     ('U4m', 'native/src/app_frame/main.cpp', 'if (inc.size() == 2u)', 'Desktop degree-2-only spline loop walk superseded by comp_sel::walkSplineLoop'),
     ('U4m', 'native/src/app_frame/main.cpp', 'if (ek == EntityKind::Light || ek == EntityKind::Camera || ek == EntityKind::Target)', 'Desktop object marquee helper-inclusion branch violating PWA marquee contract'),
-    ('U4m', WEB, '/^free:.+:(in|out)$/.test(k)', 'Inline JS scene.select spline token regex loop superseded by FrameWasmCore.validateComponentSelect'),
+    ('U4m', WEB, '/^free:.+:(in|out)$/.test(k)', 'Inline JS scene.select spline token regex loop superseded by WasmDocumentSession scene.select'),
     ('U4m', WEB, 'const a=+s.slice(0,sep),b=+s.slice(sep+1);', 'Loose JS parseEdgePair unary-plus parser superseded by frame_wasm_comp_set_op_v1'),
     ('U4m', WEB, 'if (!next || candidates.length > 1 && next.score > -.7071 || chosen.has(next.id))', 'Inline JS FrameSpline.loopAt cosine walk superseded by globalThis.frameWasm.splineLoop'),
     ('U4m', WEB, 'const out = new Set(operation === \'replace\' ? [] : base);', 'Inline JS frameMergeSelection loop superseded by globalThis.frameWasm.mergeSelectionKeys'),

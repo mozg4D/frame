@@ -126,7 +126,21 @@ function fixture(html){
  // Register the real public command with inert completion/draw, never a second mutation model.
  const {catalog}=extractCommandCatalog(html);
  c.commands=new Map();c.register=(name,run)=>{const [,description,schema]=catalog[name];c.commands.set(name,{description,schema,run});};
- c.fail=(code,message)=>{throw Object.assign(Error(message),{code});};c.settle=async()=>{};c.materialLibraryGPU=()=>({assetsReady:Promise.resolve()});c.draw=async()=>{};c.run(line(html,'const runMaterialTexture =')+";register('material.texture',runMaterialTexture);");
+ c.fail=(code,message)=>{throw Object.assign(Error(message),{code});};c.settle=async()=>{};c.materialLibraryGPU=()=>({assetsReady:Promise.resolve()});c.draw=async()=>{};c.frameMaterialUV=()=>c.uv;c.run(line(html,'const runMaterialTexture =')+";this.runMaterialTexture=runMaterialTexture;");
+ c.register('material.texture',async args=>{
+   const h=frameWasm.editorSession(),fv=c.FrameHash.values;
+   let step=frameWasm.editorSessionExec(h,0,{name:'material.texture',args},fv);
+   while(step.status===1){
+     const replies=[];
+     for(const req of step.requests||[]){
+       try{const data=await c.runMaterialTexture(req.params,null,false,req.blob);replies.push({slot:req.slot,kind:req.kind,ok:true,data});}
+       catch(e){replies.push({slot:req.slot,kind:req.kind,ok:false,code:e.code||'INTERNAL',message:e.message||String(e)});}
+     }
+     step=frameWasm.editorSessionExec(h,1,{execId:step.execId,replies},fv);
+   }
+   if(!step.ok)c.fail(step.code||'INVALID_ARGUMENT',step.message||'material.texture failed');
+   return step.data;
+ });
  return c;
 }
 async function textureSlotDragChecks(){
@@ -420,25 +434,46 @@ export async function materialLayoutChecks(){
  assert.deepEqual(Object.keys(boot.frameMaterialDefaults),boot.frameMaterialKeys.slice(8));
  checks.push({name:'Material identity, presence and order exist synchronously before the core starts',pass:true});
  const core=await loadActualBrowserFrameWasmCore();
- const values=core.validateMaterialCreate('Default',null).values;
+ const {FrameValue}=await import('./hash-codec-fixture.mjs');
+ const h=core.editorSession();
+ const planCreate=(name,params)=>{
+  const step=core.editorSessionExec(h,0,{name:'material.create',args:{name,...params?{params}:{}}},FrameValue);
+  assert.equal(step.status,1,step.message);
+  try{return step.requests[0].params;}
+  finally{core.editorSessionExec(h,2,{execId:step.execId},FrameValue);}
+ };
+ const values=planCreate('Default',null).values;
  assert.deepEqual([...boot.frameMaterialValues(initial)],values);
  const params={h:15.125,s:16,l:17,emm:18,rough:19,metal:20,opac:21,bump:22,
   opacityChannel:4,roughChannel:1,metalChannel:2,aoChannel:3,alphaMode:2,alphaCutoff:24,
   aoStrength:25,heightBump:-26,normalY:-1,ior:1.75,sss:27,sssRadius:28.125};
  assert.deepEqual(boot.frameMaterialKeys,Object.keys(params));
- assert.deepEqual([...boot.frameMaterialValues(params)],core.validateMaterialCreate('Ordered',params).values);
+ assert.deepEqual([...boot.frameMaterialValues(params)],planCreate('Ordered',params).values);
+ const matUid='a'.repeat(32);
+ const planTextureSlot=name=>{
+  const q=core.editorSessionExec(h,0,{name:'material.texture',args:{material:matUid,slot:name,remove:true}},FrameValue);
+  if(q.status===0)return {ok:false,code:q.code,message:q.message};
+  const [{slot,kind}]=q.requests;
+  const a=core.editorSessionExec(h,1,{execId:q.execId,replies:[{slot,kind,ok:true,data:{materials:[{uid:matUid,name:'Default',isDefault:true,hasUv:true}]}}]},FrameValue);
+  assert.equal(a.status,1,a.message);
+  try{return {ok:true,slot:a.requests[0].params.slotIndex};}
+  finally{core.editorSessionExec(h,2,{execId:a.execId},FrameValue);}
+ };
  for(const [name,[field,channel]] of Object.entries(boot.frameTextureSlots)){
-  const slot=core.parseTextureSlot(name);
+  const slot=planTextureSlot(name);
   assert.equal(slot.ok,true);assert.equal(boot.frameMapFields[slot.slot],field);
   if(channel)assert.equal(channel,field.replace(/Asset$/,'Channel'));
  }
  assert.equal(Object.keys(boot.frameTextureSlots).length,7);
- assert.equal(boot.frameMapFields[core.parseTextureSlot('mr').slot],'metalRoughAsset');
+ assert.equal(planTextureSlot('mr').ok,false);
+ const packed={};core.materialTexture(packed,'metalRoughAsset','asset0',null,0);
+ assert.equal(boot.frameMapFields[3],'metalRoughAsset');assert.equal(packed.metalRoughAsset,'asset0');
  checks.push({name:'Material order, defaults, editable maps and packed map agree with the shared operations',pass:true});
  return {pass:true,checks,browserVerified:false,gpuVerified:false};
 }
 
 export async function pathEmitterChecks(){
+ globalThis.frameWasm??=await loadActualBrowserFrameWasmCore();
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
  const check=(name,value)=>{assert.ok(value,name);checks.push({name,pass:true});};
  const pack=Function(extractFunction(html,'pathFaceMaterials')+';return pathFaceMaterials')();

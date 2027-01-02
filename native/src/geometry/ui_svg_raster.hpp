@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/math.hpp"
+#include "core/text_encoding.hpp"
 #include "core/types.hpp"
 
 #include <algorithm>
@@ -215,18 +216,6 @@ inline bool isSpace(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
 }
 
-inline char toLowerAscii(char c) {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
-inline bool iequals(std::string_view a, std::string_view b) {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (toLowerAscii(a[i]) != toLowerAscii(b[i])) return false;
-    }
-    return true;
-}
-
 inline std::string_view trim(std::string_view s) {
     while (!s.empty() && isSpace(s.front())) s.remove_prefix(1);
     while (!s.empty() && isSpace(s.back())) s.remove_suffix(1);
@@ -342,17 +331,17 @@ inline bool parseLength(std::string_view s, f64& outVal, bool& outIsPercent) {
     if (unit == "%") {
         outIsPercent = true;
         outVal = v * 0.01;
-    } else if (unit.empty() || iequals(unit, "px")) {
+    } else if (unit.empty() || iequalsAscii(unit, "px")) {
         outVal = v;
-    } else if (iequals(unit, "pt")) {
+    } else if (iequalsAscii(unit, "pt")) {
         outVal = v * (96.0 / 72.0);
-    } else if (iequals(unit, "pc")) {
+    } else if (iequalsAscii(unit, "pc")) {
         outVal = v * 16.0;
-    } else if (iequals(unit, "in")) {
+    } else if (iequalsAscii(unit, "in")) {
         outVal = v * 96.0;
-    } else if (iequals(unit, "cm")) {
+    } else if (iequalsAscii(unit, "cm")) {
         outVal = v * (96.0 / 2.54);
-    } else if (iequals(unit, "mm")) {
+    } else if (iequalsAscii(unit, "mm")) {
         outVal = v * (96.0 / 25.4);
     } else {
         outVal = v;
@@ -365,13 +354,6 @@ inline f64 parseLengthDefault(std::string_view s, f64 fallback, f64 percentRef =
     bool pct = false;
     if (!parseLength(s, v, pct)) return fallback;
     return pct ? v * percentRef : v;
-}
-
-inline int hexDigit(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
 }
 
 inline RgbaF unpackRgba8F(u32 rgba8) {
@@ -390,10 +372,10 @@ inline bool parseColorValue(std::string_view raw, RgbaF& out) {
     if (s[0] == '#') {
         s.remove_prefix(1);
         if (s.size() == 3 || s.size() == 4) {
-            const int r = hexDigit(s[0]);
-            const int g = hexDigit(s[1]);
-            const int b = hexDigit(s[2]);
-            const int a = (s.size() == 4) ? hexDigit(s[3]) : 15;
+            const int r = unicode::hexDigit(s[0]);
+            const int g = unicode::hexDigit(s[1]);
+            const int b = unicode::hexDigit(s[2]);
+            const int a = (s.size() == 4) ? unicode::hexDigit(s[3]) : 15;
             if (r < 0 || g < 0 || b < 0 || a < 0) return false;
             out = {
                 static_cast<f32>(r * 17) / 255.0f,
@@ -405,8 +387,8 @@ inline bool parseColorValue(std::string_view raw, RgbaF& out) {
         }
         if (s.size() == 6 || s.size() == 8) {
             auto byteAt = [&](size_t i) -> int {
-                const int hi = hexDigit(s[i]);
-                const int lo = hexDigit(s[i + 1]);
+                const int hi = unicode::hexDigit(s[i]);
+                const int lo = unicode::hexDigit(s[i + 1]);
                 return (hi < 0 || lo < 0) ? -1 : ((hi << 4) | lo);
             };
             const int r = byteAt(0);
@@ -425,7 +407,7 @@ inline bool parseColorValue(std::string_view raw, RgbaF& out) {
         return false;
     }
 
-    if (s.size() >= 5 && (iequals(s.substr(0, 4), "rgb(") || iequals(s.substr(0, 5), "rgba("))) {
+    if (s.size() >= 5 && (iequalsAscii(s.substr(0, 4), "rgb(") || iequalsAscii(s.substr(0, 5), "rgba("))) {
         const size_t open = s.find('(');
         const size_t close = s.rfind(')');
         if (open == std::string_view::npos || close == std::string_view::npos || close <= open) return false;
@@ -457,7 +439,7 @@ inline bool parseColorValue(std::string_view raw, RgbaF& out) {
         return true;
     }
 
-    if (iequals(s, "transparent")) {
+    if (iequalsAscii(s, "transparent")) {
         out = {0.0f, 0.0f, 0.0f, 0.0f};
         return true;
     }
@@ -473,7 +455,7 @@ inline bool parseColorValue(std::string_view raw, RgbaF& out) {
         {"navy",    0x000080u}, {"orange",  0xFFA500u},
     };
     for (const auto& nc : kNamed) {
-        if (iequals(s, nc.name)) {
+        if (iequalsAscii(s, nc.name)) {
             out = {
                 static_cast<f32>((nc.rgb >> 16) & 0xFFu) / 255.0f,
                 static_cast<f32>((nc.rgb >> 8) & 0xFFu) / 255.0f,
@@ -488,7 +470,7 @@ inline bool parseColorValue(std::string_view raw, RgbaF& out) {
 
 inline bool parseUrlId(std::string_view raw, std::string_view& outId) {
     const std::string_view s = trim(raw);
-    if (s.size() < 6 || !iequals(s.substr(0, 4), "url(")) return false;
+    if (s.size() < 6 || !iequalsAscii(s.substr(0, 4), "url(")) return false;
     const size_t close = s.find(')', 4);
     if (close == std::string_view::npos) return false;
     std::string_view inner = trim(s.substr(4, close - 4));
@@ -506,11 +488,11 @@ inline bool parseUrlId(std::string_view raw, std::string_view& outId) {
 inline bool parsePaint(std::string_view raw, Paint& out) {
     const std::string_view s = trim(raw);
     if (s.empty()) return false;
-    if (iequals(s, "none")) {
+    if (iequalsAscii(s, "none")) {
         out = {PaintKind::None, {0.0f, 0.0f, 0.0f, 0.0f}, {}};
         return true;
     }
-    if (iequals(s, "currentColor")) {
+    if (iequalsAscii(s, "currentColor")) {
         out = {PaintKind::CurrentColor, {0.0f, 0.0f, 0.0f, 1.0f}, {}};
         return true;
     }
@@ -550,11 +532,11 @@ inline Affine2D parseTransformList(std::string_view s) {
         while (count < 6 && parseSvgNumber(argsStr, ap, args[count])) ++count;
 
         Affine2D m = Affine2D::identity();
-        if (iequals(fn, "translate") && count >= 1) {
+        if (iequalsAscii(fn, "translate") && count >= 1) {
             m = Affine2D::translation(args[0], count >= 2 ? args[1] : 0.0);
-        } else if (iequals(fn, "scale") && count >= 1) {
+        } else if (iequalsAscii(fn, "scale") && count >= 1) {
             m = Affine2D::scaling(args[0], count >= 2 ? args[1] : args[0]);
-        } else if (iequals(fn, "rotate") && count >= 1) {
+        } else if (iequalsAscii(fn, "rotate") && count >= 1) {
             if (count >= 3) {
                 m = Affine2D::mul(
                     Affine2D::mul(Affine2D::translation(args[1], args[2]), Affine2D::rotationDeg(args[0])),
@@ -562,11 +544,11 @@ inline Affine2D parseTransformList(std::string_view s) {
             } else {
                 m = Affine2D::rotationDeg(args[0]);
             }
-        } else if (iequals(fn, "matrix") && count == 6) {
+        } else if (iequalsAscii(fn, "matrix") && count == 6) {
             m = {args[0], args[1], args[2], args[3], args[4], args[5]};
-        } else if (iequals(fn, "skewX") && count >= 1) {
+        } else if (iequalsAscii(fn, "skewX") && count >= 1) {
             m = {1.0, 0.0, std::tan(args[0] * (kPiD / 180.0)), 1.0, 0.0, 0.0};
-        } else if (iequals(fn, "skewY") && count >= 1) {
+        } else if (iequalsAscii(fn, "skewY") && count >= 1) {
             m = {1.0, std::tan(args[0] * (kPiD / 180.0)), 0.0, 1.0, 0.0, 0.0};
         }
         result = Affine2D::mul(result, m);
@@ -1813,7 +1795,7 @@ public:
         Affine2D vbM = Affine2D::identity();
         if (hasViewBox) {
             const std::string_view par = trim(findAttr(rootNode, s_.attrs, "preserveAspectRatio"));
-            if (iequals(par, "none")) {
+            if (iequalsAscii(par, "none")) {
                 const f64 sx = svgW / vbW;
                 const f64 sy = svgH / vbH;
                 vbM = Affine2D::mul(Affine2D::scaling(sx, sy), Affine2D::translation(-vbX, -vbY));
@@ -1871,12 +1853,12 @@ private:
                 g.isRadial = (node.tag == "radialGradient");
 
                 const std::string_view unitsAttr = findAttr(node, s_.attrs, "gradientUnits");
-                if (iequals(trim(unitsAttr), "userSpaceOnUse")) {
+                if (iequalsAscii(trim(unitsAttr), "userSpaceOnUse")) {
                     g.units = GradUnits::UserSpaceOnUse;
                 }
                 const std::string_view spreadAttr = findAttr(node, s_.attrs, "spreadMethod");
-                if (iequals(trim(spreadAttr), "reflect")) g.spread = SpreadMethod::Reflect;
-                else if (iequals(trim(spreadAttr), "repeat")) g.spread = SpreadMethod::Repeat;
+                if (iequalsAscii(trim(spreadAttr), "reflect")) g.spread = SpreadMethod::Reflect;
+                else if (iequalsAscii(trim(spreadAttr), "repeat")) g.spread = SpreadMethod::Repeat;
 
                 const std::string_view gtAttr = findAttr(node, s_.attrs, "gradientTransform");
                 if (!gtAttr.empty()) {
@@ -1947,8 +1929,8 @@ private:
                     const std::string_view styleAttr = findAttr(st, s_.attrs, "style");
                     if (!styleAttr.empty()) {
                         parseInlineStylePairs(styleAttr, [&](std::string_view k, std::string_view v) {
-                            if (iequals(k, "stop-color")) parseColorValue(v, col);
-                            else if (iequals(k, "stop-opacity")) {
+                            if (iequalsAscii(k, "stop-color")) parseColorValue(v, col);
+                            else if (iequalsAscii(k, "stop-opacity")) {
                                 f64 fv = 1.0; bool p = false;
                                 if (parseLength(v, fv, p)) stopOp = std::clamp(static_cast<f32>(fv), 0.0f, 1.0f);
                             }
@@ -2022,7 +2004,7 @@ private:
 
     void applyPresentationProp(StyleState& st, std::string_view k, std::string_view v) const {
         v = trim(v);
-        if (v.empty() || iequals(v, "inherit")) return;
+        if (v.empty() || iequalsAscii(v, "inherit")) return;
 
         if (k == "fill") {
             parsePaint(v, st.fill);
@@ -2046,22 +2028,22 @@ private:
             f64 fv = 4.0; bool pct = false;
             if (parseLength(v, fv, pct)) st.miterLimit = std::max(1.0, fv);
         } else if (k == "stroke-linecap") {
-            if (iequals(v, "round")) st.lineCap = LineCap::Round;
-            else if (iequals(v, "square")) st.lineCap = LineCap::Square;
-            else if (iequals(v, "butt")) st.lineCap = LineCap::Butt;
+            if (iequalsAscii(v, "round")) st.lineCap = LineCap::Round;
+            else if (iequalsAscii(v, "square")) st.lineCap = LineCap::Square;
+            else if (iequalsAscii(v, "butt")) st.lineCap = LineCap::Butt;
         } else if (k == "stroke-linejoin") {
-            if (iequals(v, "round")) st.lineJoin = LineJoin::Round;
-            else if (iequals(v, "bevel")) st.lineJoin = LineJoin::Bevel;
-            else if (iequals(v, "miter")) st.lineJoin = LineJoin::Miter;
+            if (iequalsAscii(v, "round")) st.lineJoin = LineJoin::Round;
+            else if (iequalsAscii(v, "bevel")) st.lineJoin = LineJoin::Bevel;
+            else if (iequalsAscii(v, "miter")) st.lineJoin = LineJoin::Miter;
         } else if (k == "fill-rule") {
-            if (iequals(v, "evenodd")) st.fillRule = FillRule::EvenOdd;
-            else if (iequals(v, "nonzero")) st.fillRule = FillRule::NonZero;
+            if (iequalsAscii(v, "evenodd")) st.fillRule = FillRule::EvenOdd;
+            else if (iequalsAscii(v, "nonzero")) st.fillRule = FillRule::NonZero;
         } else if (k == "clip-rule") {
-            if (iequals(v, "evenodd")) st.clipRule = FillRule::EvenOdd;
-            else if (iequals(v, "nonzero")) st.clipRule = FillRule::NonZero;
+            if (iequalsAscii(v, "evenodd")) st.clipRule = FillRule::EvenOdd;
+            else if (iequalsAscii(v, "nonzero")) st.clipRule = FillRule::NonZero;
         } else if (k == "stroke-dasharray") {
             st.dashCount = 0;
-            if (!iequals(v, "none")) {
+            if (!iequalsAscii(v, "none")) {
                 size_t p = 0;
                 f64 val = 0.0;
                 while (st.dashCount < StyleState::kMaxDash && parseSvgNumber(v, p, val)) {
@@ -2072,8 +2054,8 @@ private:
             f64 fv = 0.0; bool pct = false;
             if (parseLength(v, fv, pct)) st.dashOffset = fv;
         } else if (k == "shape-rendering") {
-            if (iequals(v, "crispEdges")) st.crispEdges = true;
-            else if (iequals(v, "auto") || iequals(v, "geometricPrecision") || iequals(v, "optimizeSpeed")) {
+            if (iequalsAscii(v, "crispEdges")) st.crispEdges = true;
+            else if (iequalsAscii(v, "auto") || iequalsAscii(v, "geometricPrecision") || iequalsAscii(v, "optimizeSpeed")) {
                 st.crispEdges = false;
             }
         }
@@ -2092,9 +2074,9 @@ private:
                 st.ctm = Affine2D::mul(st.ctm, parseTransformList(a.value));
             } else if (a.name == "clip-path") {
                 parseUrlId(a.value, outClipUrl);
-            } else if (a.name == "display" && iequals(trim(a.value), "none")) {
+            } else if (a.name == "display" && iequalsAscii(trim(a.value), "none")) {
                 outHidden = true;
-            } else if (a.name == "visibility" && (iequals(trim(a.value), "hidden") || iequals(trim(a.value), "collapse"))) {
+            } else if (a.name == "visibility" && (iequalsAscii(trim(a.value), "hidden") || iequalsAscii(trim(a.value), "collapse"))) {
                 outHidden = true;
             } else if (a.name == "style") {
                 styleAttr = a.value;
@@ -2104,9 +2086,9 @@ private:
         }
         if (!styleAttr.empty()) {
             parseInlineStylePairs(styleAttr, [&](std::string_view k, std::string_view v) {
-                if (iequals(k, "display") && iequals(v, "none")) outHidden = true;
-                else if (iequals(k, "visibility") && (iequals(v, "hidden") || iequals(v, "collapse"))) outHidden = true;
-                else if (iequals(k, "clip-path")) parseUrlId(v, outClipUrl);
+                if (iequalsAscii(k, "display") && iequalsAscii(v, "none")) outHidden = true;
+                else if (iequalsAscii(k, "visibility") && (iequalsAscii(v, "hidden") || iequalsAscii(v, "collapse"))) outHidden = true;
+                else if (iequalsAscii(k, "clip-path")) parseUrlId(v, outClipUrl);
                 else applyPresentationProp(st, k, v);
             });
         }

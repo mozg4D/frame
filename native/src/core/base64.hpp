@@ -2,14 +2,66 @@
 
 #include "core/types.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
+#include <limits>
+#include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
 namespace frame {
 
 enum class Base64Kind { Raw, LegacyShare, ShareV1 };
+
+inline std::string encodeBase64(std::span<const u8> bytes,
+                                bool url = false,
+                                std::string_view prefix = {},
+                                u64 maxOutputBytes = std::numeric_limits<u64>::max()) {
+    const char* kAlpha = url
+        ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    const size_t tail = bytes.size() % 3u;
+    const size_t tailChars = tail ? (url ? tail + 1u : 4u) : 0u;
+    const u64 capacity = std::min<u64>(out.max_size(), maxOutputBytes);
+    if (tailChars > capacity || prefix.size() > capacity - tailChars ||
+        bytes.size() / 3u > (capacity - tailChars - prefix.size()) / 4u) {
+        return {};
+    }
+    out.reserve(prefix.size() + bytes.size() / 3u * 4u + tailChars);
+    out.append(prefix);
+    size_t i = 0;
+    while (i + 3u <= bytes.size()) {
+        const u32 v = (static_cast<u32>(bytes[i]) << 16) |
+                      (static_cast<u32>(bytes[i + 1u]) << 8) |
+                       static_cast<u32>(bytes[i + 2u]);
+        out.push_back(kAlpha[(v >> 18) & 63u]);
+        out.push_back(kAlpha[(v >> 12) & 63u]);
+        out.push_back(kAlpha[(v >>  6) & 63u]);
+        out.push_back(kAlpha[ v        & 63u]);
+        i += 3u;
+    }
+    const size_t rem = bytes.size() - i;
+    if (rem == 1u) {
+        const u32 v = static_cast<u32>(bytes[i]) << 16;
+        out.push_back(kAlpha[(v >> 18) & 63u]);
+        out.push_back(kAlpha[(v >> 12) & 63u]);
+    } else if (rem == 2u) {
+        const u32 v = (static_cast<u32>(bytes[i]) << 16) |
+                      (static_cast<u32>(bytes[i + 1u]) << 8);
+        out.push_back(kAlpha[(v >> 18) & 63u]);
+        out.push_back(kAlpha[(v >> 12) & 63u]);
+        out.push_back(kAlpha[(v >>  6) & 63u]);
+    }
+    if (!url && rem) out.append(3u - rem, '=');
+    return out;
+}
+
+inline std::string base64Encode(const u8* data, size_t len) {
+    return encodeBase64(data && len ? std::span<const u8>(data, len) : std::span<const u8>{});
+}
 
 // API payloads and data URIs allow unpadded standard and URL-safe input.
 // Scene links additionally validate padding, alphabet and unused bits.

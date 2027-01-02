@@ -48,7 +48,6 @@ struct PropertyBatch {
 
     bool empty() const noexcept { return edits.empty(); }
     u32 summaryMask() const noexcept;
-    bool touchesEnabled() const noexcept { return (summaryMask() & Enabled) != 0; }
     u64 heapBytes() const noexcept;
 };
 

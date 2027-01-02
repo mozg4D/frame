@@ -1,25 +1,14 @@
 #include "editor/render_diagnostics.hpp"
 
 #include "core/sha256.hpp"
+#include "core/text_encoding.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <limits>
 #include <unordered_set>
 
 namespace frame::editor::render_cfg {
-namespace {
-
-std::string toLowerAscii(std::string_view s) {
-    std::string out(s.size(), '\0');
-    for (size_t i = 0u; i < s.size(); ++i) {
-        out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
-    }
-    return out;
-}
-
-} // namespace
 
 std::string_view renderPhaseName(RenderPhase p) noexcept {
     switch (p) {

@@ -218,7 +218,6 @@ struct alignas(8) HostMeshMeta {
 
     bool valid() const noexcept { return (flags & kHostMeshValid) != 0u; }
     bool hasUvs() const noexcept { return (flags & kHostMeshHasUvs) != 0u; }
-    bool hasColors() const noexcept { return (flags & kHostMeshHasColors) != 0u; }
     bool hasEdgeFlags() const noexcept { return (flags & kHostMeshHasEdgeFlags) != 0u; }
     bool hasLocalOrigin() const noexcept { return (flags & kHostMeshHasLocalOrigin) != 0u; }
 };

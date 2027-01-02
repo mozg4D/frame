@@ -52,12 +52,6 @@ enum class TargetKind : u8 {
     SplinePatch = 3,
 };
 
-enum class ConnectedPolicy : u8 {
-    CursorOnly = 0,
-    Fallback   = 1,
-    Prefer     = 2,
-};
-
 enum class SplineTokenKind : u8 {
     Invalid    = 0,
     Vertex     = 1, // raw vt.id (NOT "v:<id>" — morph-only prefix)

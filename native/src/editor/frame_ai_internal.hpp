@@ -14,6 +14,7 @@
 
 #include "core/base64.hpp"
 #include "core/job_system.hpp"
+#include "core/text_encoding.hpp"
 #include "core/utf8_path.hpp"
 #include "geometry/frame_parametric.hpp"
 #include "geometry/mesh_edit.hpp"
@@ -72,7 +73,7 @@ std::optional<hash::FrameValue> pluginAuthoring(const SceneStore& scene, EntityI
 bool commandKeys(const FrameValue& value, std::initializer_list<std::string_view> allowed);
 
 
-std::string toLowerCopy(std::string_view s);
+inline std::string toLowerCopy(std::string_view s) { return frame::toLowerAscii(s); }
 
 u32 inspectionMeshIndex(SceneStore& scene, std::vector<CanonicalMesh>* meshes,
                         EntityId owner, Mat4d* placement = nullptr);
@@ -125,8 +126,6 @@ struct FrameAiSessionState {
     std::string                              requestedFilePath;
     bool                                     hostConnected    = false;
     std::string                              hostEndpoint;
-    std::string                              collabSessionId;
-    u64                                      collabRevision   = 0;
     bool                                     softSelEnabled   = false;
     f64                                      softSelRadius    = 100.0;
     std::string                              softSelFalloff   = "smooth";

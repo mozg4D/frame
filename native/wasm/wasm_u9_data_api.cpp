@@ -17,13 +17,6 @@
 #include <string_view>
 #include <vector>
 
-#ifdef __EMSCRIPTEN__
-#include <emscripten/emscripten.h>
-#define FRAME_WASM_EXPORT extern "C" EMSCRIPTEN_KEEPALIVE
-#else
-#define FRAME_WASM_EXPORT extern "C"
-#endif
-
 namespace {
 
 using namespace frame;
@@ -54,12 +47,6 @@ struct ByteReader {
         if (!rem(4u)) return false;
         std::memcpy(&out, ptr + pos, 4u);
         pos += 4u;
-        return true;
-    }
-    bool readU64(u64& out) noexcept {
-        if (!rem(8u)) return false;
-        std::memcpy(&out, ptr + pos, 8u);
-        pos += 8u;
         return true;
     }
     bool readF64(f64& out) noexcept {

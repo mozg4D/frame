@@ -435,14 +435,14 @@ std::string handleMcpRequest(FrameHubServer& hub, std::string_view rawJson) {
         // Post-filter for frame_tools_search (supports both PWA raw array and native {"tools":[...]})
         if (toolName == "frame_tools_search") {
             const Json* toolsArrPtr = result.isArray() ? &result : (result.isObject() ? result.findKey("tools") : nullptr);
-            const std::string q = net::toLowerAscii(args.getString("query"));
+            const std::string q = frame::toLowerAscii(args.getString("query"));
             if (toolsArrPtr && toolsArrPtr->isArray()) {
                 if (!q.empty()) {
                     Json filtered = Json::makeArray();
                     for (const auto& item : toolsArrPtr->arrayVal) {
                         const std::string rawName = item.getString("name");
-                        const std::string nm = net::toLowerAscii(rawName);
-                        const std::string ds = net::toLowerAscii(item.getString("description"));
+                        const std::string nm = frame::toLowerAscii(rawName);
+                        const std::string ds = frame::toLowerAscii(item.getString("description"));
                         if (nm.find(q) != std::string::npos || ds.find(q) != std::string::npos) {
                             filtered.arrayVal.push_back(item);
                         }

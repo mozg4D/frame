@@ -122,9 +122,6 @@ using EmbeddedAssetLookupFn = std::function<bool(std::string_view relPath, std::
 void setEmbeddedAssetLookup(EmbeddedAssetLookupFn fn);
 bool lookupEmbeddedAsset(std::string_view relPath, std::vector<u8>& outBytes);
 
-// Deterministic FNV-1a 64-bit checksum helper.
-u64 overlayFnv1a64(std::span<const u8> data, u64 seed = kFnv1a64Offset);
-
 // Computes the end of the PE image sections [0 .. peEnd) if the file starts with MZ/PE headers.
 // Returns false if the file is not a PE image (does not fail raw synthetic container tests).
 bool detectPeSectionsEnd(const std::filesystem::path& filePath, u64& outPeEnd);

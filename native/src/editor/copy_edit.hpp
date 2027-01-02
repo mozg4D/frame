@@ -32,12 +32,6 @@ enum class Status : u32 {
     LimitExceeded      = 6u, // row count overflow (count + added >= newGroup)
 };
 
-enum class CopyMode : u32 {
-    Duplicate   = 0u, // scene.duplicate, Ctrl+D, Viewport Ctrl-drag
-    BrowserDrop = 1u, // Browser Ctrl-drag copy / reparentOrReorderRootsWithUndo(..., copyMode=true)
-    Paste       = 2u, // edit.paste, Ctrl+V, cross-tab / HASH clipboard paste
-};
-
 enum class RefKind : u32 {
     Instance        = 0u, // InstanceParams::sourceGuid / spline.params.object
     Target          = 1u, // TargetParams::targetGuid / spline.params.object

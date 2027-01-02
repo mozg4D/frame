@@ -32271,7 +32271,7 @@ static void testPortableUngroup(JobSystem& jobs) {
               reference(false, false, 1, "field", false).empty() &&
               reference(false, false, 1, "object", false) == "available",
               "Only one live field target asks the host for its descriptor");
-        CHECK(ai_detail::jsonEscapeStr("a\b\f\t\r\n\"\\\x01") == "\"a\\b\\f\\t\\r\\n\\\"\\\\\\u0001\"",
+        CHECK(unicode::jsonEscape("a\b\f\t\r\n\"\\\x01") == "\"a\\b\\f\\t\\r\\n\\\"\\\\\\u0001\"",
               "Desktop pipe and author data share JSON escaping");
     }
     {

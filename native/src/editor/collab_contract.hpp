@@ -211,8 +211,6 @@ public:
     const DocumentStamp& document() const noexcept { return doc_; }
     size_t               eventBytes() const noexcept { return eventBytes_; }
     size_t               resultBytes() const noexcept { return resultBytes_; }
-    size_t               sessionCount() const noexcept { return sessions_.size(); }
-    size_t               claimCount() const noexcept { return claims_.size(); }
 
     void sync(const DocumentStamp& nextDoc, i64 nowMs,
               std::vector<RetainedKey>* outEvicted = nullptr);

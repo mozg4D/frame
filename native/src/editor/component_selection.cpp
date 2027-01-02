@@ -1,4 +1,5 @@
 #include "editor/component_selection.hpp"
+#include "core/text_encoding.hpp"
 #include "geometry/incident_rows.hpp"
 
 #include <algorithm>
@@ -11,18 +12,6 @@
 namespace frame::editor::comp_sel {
 
 namespace {
-
-inline char asciiLower(char c) noexcept {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
-inline bool iequalsAscii(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (asciiLower(a[i]) != asciiLower(b[i])) return false;
-    }
-    return true;
-}
 
 inline bool ptInRect2D(Vec2f p, f64 rx0, f64 ry0, f64 rx1, f64 ry1) noexcept {
     return std::isfinite(p.x) && std::isfinite(p.y) &&

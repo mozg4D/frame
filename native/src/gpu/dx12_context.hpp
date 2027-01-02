@@ -172,7 +172,6 @@ public:
     void waitForComputeFenceValue(u64 value);
     u64  signalComputeQueue();
     ID3D12Fence* computeFence() const { return computeFence_.Get(); }
-    u64  lastComputeFenceValue() const { return lastSignaledComputeFence_; }
 
     void waitForCopyFenceValue(u64 value);
     u64  signalCopyQueue();
